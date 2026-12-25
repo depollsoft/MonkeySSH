@@ -5,6 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
+import '../../helpers/test_directory.dart';
+
 String _decodeInstaller(String command) {
   final payload = RegExp(r"FromBase64String\('([^']+)'\)")
       .firstMatch(command)![1]!;
@@ -141,10 +143,7 @@ void registerDomainServicesOfficialAgentInstallersTests() {
         test(
           '${entry.key} POSIX installer $scenario preserves status and cleanup',
           () async {
-            final root = await Directory.systemTemp.createTemp(
-              'official-posix-',
-            );
-            addTearDown(() => root.delete(recursive: true));
+            final root = createTestDirectory('official-posix-');
             final command = buildAgentInstallCommand(
               definition,
               windows: false,
@@ -205,10 +204,7 @@ curl() {
         test(
           '${entry.key} Windows installer $scenario preserves output, status and cleanup',
           () async {
-            final root = await Directory.systemTemp.createTemp(
-              'official-agent-',
-            );
-            addTearDown(() => root.delete(recursive: true));
+            final root = createTestDirectory('official-agent-');
             final fixture = File('${root.path}/fixture.ps1');
             final downloaded = File('${root.path}/download-path.txt');
             final ran = File('${root.path}/ran.txt');

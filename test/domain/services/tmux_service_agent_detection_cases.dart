@@ -19,6 +19,7 @@ import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
 import '../../helpers/host_script_shell.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/test_directory.dart';
 
 class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
@@ -50,8 +51,7 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
       test(
         'finds Copilot outside the interactive PATH and ignores startup output',
         () async {
-          final home = await Directory.systemTemp.createTemp('picker-');
-          addTearDown(() => home.delete(recursive: true));
+          final home = createTestDirectory('picker-');
           final brew = Directory('${home.path}/opt/homebrew/bin')
             ..createSync(recursive: true);
           final custom = Directory('${home.path}/custom bin')..createSync();
@@ -103,8 +103,7 @@ void registerDomainServicesTmuxServiceAgentDetectionTests() {
       );
 
       test('login-only tool directories reach the picker, management and native chat', () async {
-        final home = await Directory.systemTemp.createTemp('login-path-');
-        addTearDown(() => home.delete(recursive: true));
+        final home = createTestDirectory('login-path-');
         final bin = Directory('${home.path}/login bin')..createSync();
         final cli = '${bin.path}/copilot';
         Link(cli).createSync('/bin/sh');
@@ -526,10 +525,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
       );
 
       test('Claude titles prefer a rename, then the generated title', () async {
-        final directory = await Directory.systemTemp.createTemp(
-          'monkeyssh-claude-title-test-',
-        );
-        addTearDown(() => directory.delete(recursive: true));
+        final directory = createTestDirectory('monkeyssh-claude-title-test-');
         final session = File('${directory.path}/session.jsonl');
         final command = buildAgentActiveSessionMetadataCommand(const {42});
         // Run only the probe's title helpers against a sample session file.
@@ -568,10 +564,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
       test(
         'Codex titles fall back to the first prompt in either format',
         () async {
-          final home = await Directory.systemTemp.createTemp(
-            'monkeyssh-codex-title-test-',
-          );
-          addTearDown(() => home.delete(recursive: true));
+          final home = createTestDirectory('monkeyssh-codex-title-test-');
           await Directory('${home.path}/.codex').create();
           final rollout = File('${home.path}/rollout.jsonl');
           final command = buildAgentActiveSessionMetadataCommand(const {42});
@@ -625,10 +618,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
       );
 
       test('ignores stale Copilot locks when a pane PID is reused', () async {
-        final home = await Directory.systemTemp.createTemp(
-          'monkeyssh-copilot-lock-test-',
-        );
-        addTearDown(() => home.delete(recursive: true));
+        final home = createTestDirectory('monkeyssh-copilot-lock-test-');
         final fakeBin = await Directory('${home.path}/bin')
             .create(recursive: true);
         final fakePs = File('${fakeBin.path}/ps');
@@ -728,10 +718,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
       }, skip: Platform.isWindows ? 'Requires a POSIX shell.' : false);
 
       test('identifies Antigravity by its presence lock and keeps its title', () async {
-        final home = await Directory.systemTemp.createTemp(
-          'monkeyssh-antigravity-probe-test-',
-        );
-        addTearDown(() => home.delete(recursive: true));
+        final home = createTestDirectory('monkeyssh-antigravity-probe-test-');
         const conversation = '44444444-4444-4444-8444-444444444444';
         final root = '${home.path}/.gemini/antigravity-cli';
         await Directory('$root/annotations').create(recursive: true);

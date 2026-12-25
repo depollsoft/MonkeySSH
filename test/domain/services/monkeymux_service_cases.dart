@@ -24,6 +24,7 @@ import 'package:monkeyssh/domain/services/user_engagement.dart';
 import '../../helpers/host_script_shell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/test_directory.dart';
 
 /// Registers tests from monkeymux_service_test.dart.
 void registerDomainServicesMonkeymuxServiceTests() {
@@ -159,8 +160,7 @@ void registerDomainServicesMonkeymuxServiceTests() {
         test(
           'signed $platform attach follows current only while it holds the pinned build',
           () async {
-            final home = await Directory.systemTemp.createTemp("mux 'home' ");
-            addTearDown(() => home.delete(recursive: true));
+            final home = createTestDirectory("mux 'home' ");
             final root = '${home.path}/.monkeyssh/bin/monkeymux';
             final slot = "signed-0.1.312-${'a' * 64}";
             final pin = File('$root/$slot/$platform/monkeymux');
@@ -4200,10 +4200,7 @@ exit 17
     });
 
     test('selects the server binary version rather than the first installed helper', () async {
-      final home = await Directory.systemTemp.createTemp(
-        'monkeymux selection ',
-      );
-      addTearDown(() => home.delete(recursive: true));
+      final home = createTestDirectory('monkeymux selection ');
       final client = MockSshClient();
       final installer = _MockMonkeyMuxInstaller();
       final session = _buildSession(client, connectionId: 920);
@@ -4328,10 +4325,7 @@ exit 17
 
       test('discovers newest compatible installed helper when bundled install '
           'requires confirmation', () async {
-        final home = await Directory.systemTemp.createTemp(
-          'monkeymux orch helper ',
-        );
-        addTearDown(() => home.delete(recursive: true));
+        final home = createTestDirectory('monkeymux orch helper ');
         final client = MockSshClient();
         final installer = _MockMonkeyMuxInstaller();
         final session = _buildSession(client, connectionId: 925);
@@ -4404,10 +4398,7 @@ exit 17
 
       test('returns false when bundled install requires confirmation and only '
           'incompatible helpers exist', () async {
-        final home = await Directory.systemTemp.createTemp(
-          'monkeymux orch old ',
-        );
-        addTearDown(() => home.delete(recursive: true));
+        final home = createTestDirectory('monkeymux orch old ');
         final client = MockSshClient();
         final installer = _MockMonkeyMuxInstaller();
         final session = _buildSession(client, connectionId: 926);

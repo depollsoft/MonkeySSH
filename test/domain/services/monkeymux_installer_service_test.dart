@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
+import '../../helpers/test_directory.dart';
 
 class _FakeAssetBundle extends CachingAssetBundle {
   _FakeAssetBundle(this.assets);
@@ -288,8 +289,7 @@ void main() {
   test(
     'Windows share replaces an existing helper without a backup under Windows PowerShell',
     () async {
-      final dir = await Directory.systemTemp.createTemp('share-publish');
-      addTearDown(() => dir.delete(recursive: true));
+      final dir = createTestDirectory('share-publish');
       final source = File('${dir.path}/verified.tmp')..writeAsStringSync('new');
       final target = File('${dir.path}/current.exe')..writeAsStringSync('old');
       final result = await Process.run('powershell.exe', [
@@ -823,8 +823,7 @@ void main() {
     test(
       'Mac connection pins a build while the launcher stays stable on $arch',
       () async {
-        final home = await Directory.systemTemp.createTemp("monkeymux 'mac' ");
-        addTearDown(() => home.delete(recursive: true));
+        final home = createTestDirectory("monkeymux 'mac' ");
         final platform = 'darwin-$arch';
         final root = '${home.path}/.monkeyssh/bin/monkeymux';
         final current = File('$root/current/$platform/monkeymux');
@@ -956,8 +955,7 @@ void main() {
     'rename-failure',
   ]) {
     test('POSIX finalization stops on failure: $scenario', () async {
-      final directory = await Directory.systemTemp.createTemp('monkeymux-test');
-      addTearDown(() => directory.delete(recursive: true));
+      final directory = createTestDirectory('monkeymux-test');
       final remote = _FakeRemoteFileService(
         homeDirectory: "${directory.path}/home with 'quotes'",
         writeUploads: true,
@@ -1031,10 +1029,7 @@ void main() {
   test(
     'Windows launcher command runs through cmd and prunes unused builds',
     () async {
-      final directory = await Directory.systemTemp.createTemp(
-        'monkeymux-launcher-',
-      );
-      addTearDown(() => directory.delete(recursive: true));
+      final directory = createTestDirectory('monkeymux-launcher-');
       final home = '${directory.path}/home’s folder';
       final harness = _InstallHarness(
         windows: true,

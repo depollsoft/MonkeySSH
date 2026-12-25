@@ -42,6 +42,7 @@ import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
+import '../../helpers/test_directory.dart';
 import '../../support/acp_timeline_description.dart';
 
 const _bridgeId = '0123456789abcdef0123456789abcdef';
@@ -808,10 +809,7 @@ void main() {
     );
 
     test('wraps POSIX terminal login with browser shim that emits OSC and cleans up', () async {
-      final home = await Directory.systemTemp.createTemp(
-        'acp-sign-in-browser-home',
-      );
-      addTearDown(() => home.delete(recursive: true));
+      final home = createTestDirectory('acp-sign-in-browser-home');
       const nonce = '0123456789abcdef0123456789abcdef';
       final command = buildAcpTerminalAuthCommand(
         launchFor(
@@ -1539,8 +1537,7 @@ void main() {
     });
 
     test('uses the host CLI unless CODEX_PATH was set', () async {
-      final home = await Directory.systemTemp.createTemp("acp codex's home ");
-      addTearDown(() => home.delete(recursive: true));
+      final home = createTestDirectory("acp codex's home ");
       final bin = await Directory('${home.path}/bin').create();
       final cli = File('${bin.path}/codex');
       // A relative PATH entry must not pick up a project-local executable.
@@ -1587,8 +1584,7 @@ void main() {
     }, testOn: 'mac-os || linux');
 
     test('keeps NO_BROWSER when set, even an empty value', () async {
-      final home = await Directory.systemTemp.createTemp('acp-no-browser');
-      addTearDown(() => home.delete(recursive: true));
+      final home = createTestDirectory('acp-no-browser');
       final command = buildMonkeyMuxAcpProviderCommand(
         const [
           '/bin/sh',

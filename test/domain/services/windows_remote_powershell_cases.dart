@@ -7,6 +7,8 @@ import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/shell_completion_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
+import '../../helpers/test_directory.dart';
+
 /// Decodes a UTF-16LE `-EncodedCommand` payload back to its script text.
 String _decodeUtf16le(String base64Text) {
   final bytes = base64.decode(base64Text);
@@ -123,10 +125,7 @@ void registerDomainServicesWindowsRemotePowershellTests() {
       test(
         'Windows output is plain text and retains errors, large=$large',
         () async {
-          final root = await Directory.systemTemp.createTemp(
-            'powershell-output-',
-          );
-          addTearDown(() => root.delete(recursive: true));
+          final root = createTestDirectory('powershell-output-');
           // No user profiles or real installers: exercise small and large scripts
           // with the same progress, success, PowerShell error and native error streams.
           final script =
@@ -386,10 +385,7 @@ exit 7;
       test(
         'Codex Windows CODEX_HOME rollout and session_index scripts execute in PowerShell',
         () async {
-          final temp = await Directory.systemTemp.createTemp(
-            'codex windows home ',
-          );
-          addTearDown(() => temp.delete(recursive: true));
+          final temp = createTestDirectory('codex windows home ');
           // Resolve symlinks and Windows 8.3 short paths (e.g. RUNNER~1) so
           // PowerShell's expanded FullName matches the Dart File paths.
           final tempPath = await temp.resolveSymbolicLinks();
@@ -559,8 +555,7 @@ exit 7;
       });
 
       test('reads head and tail lines within the byte ceiling', () async {
-        final root = await Directory.systemTemp.createTemp('windows-snapshot-');
-        addTearDown(() => root.delete(recursive: true));
+        final root = createTestDirectory('windows-snapshot-');
         final ceiling = snapshotSegmentMaxBytes(1, withTail: true);
         final file = File('${root.path}/s.jsonl')
           ..writeAsStringSync('a\nb\nc\n${'x' * (ceiling * 2)}\nd\ne\n');

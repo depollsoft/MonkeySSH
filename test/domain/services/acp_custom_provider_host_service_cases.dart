@@ -19,6 +19,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
+import '../../helpers/test_directory.dart';
 
 /// An exec channel that speaks ACP: answers initialize and pages through
 /// session/list, ignoring stdin EOF like a stubborn agent would.
@@ -221,8 +222,7 @@ void registerDomainServicesAcpCustomProviderHostServiceTests() {
             isWindows: false,
           );
 
-          final home = await Directory.systemTemp.createTemp('acp-env-home');
-          addTearDown(() => home.delete(recursive: true));
+          final home = createTestDirectory('acp-env-home');
           final result = await Process.run(
             '/bin/sh',
             ['-c', command],
@@ -266,8 +266,7 @@ void registerDomainServicesAcpCustomProviderHostServiceTests() {
       test(
         'reports exported variables as set and others as unset, never values',
         () async {
-          final home = await Directory.systemTemp.createTemp('acp-env-home');
-          addTearDown(() => home.delete(recursive: true));
+          final home = createTestDirectory('acp-env-home');
           // A profile export is visible to the agent; a plain shell variable is
           // not exported, so the agent would not see it either.
           await File('${home.path}/.profile')

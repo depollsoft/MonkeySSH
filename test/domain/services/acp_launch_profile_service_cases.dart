@@ -6,6 +6,7 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/acp_launch_profile_service.dart';
 
 import '../../helpers/host_script_shell.dart';
+import '../../helpers/test_directory.dart';
 
 import 'acp_connection_support_cases.dart';
 import 'acp_launch_profile_picker_cases.dart';
@@ -104,10 +105,7 @@ void registerDomainServicesAcpLaunchProfileServiceTests() {
           'POSIX Hermes probe honors active profile and HERMES_HOME',
           () async {
             if (Platform.isWindows) return;
-            final home = await Directory.systemTemp.createTemp(
-              'hermes-profiles-',
-            );
-            addTearDown(() => home.delete(recursive: true));
+            final home = createTestDirectory('hermes-profiles-');
             final root = Directory('${home.path}/.hermes');
             await Directory('${root.path}/profiles/work')
                 .create(recursive: true);
@@ -152,8 +150,7 @@ void registerDomainServicesAcpLaunchProfileServiceTests() {
           'POSIX OpenClaw probe enumerates real profile directories',
           () async {
             if (Platform.isWindows) return;
-            final home = await Directory.systemTemp.createTemp('acp-profiles-');
-            addTearDown(() => home.delete(recursive: true));
+            final home = createTestDirectory('acp-profiles-');
             await Directory('${home.path}/.openclaw-work').create();
             await Directory('${home.path}/.openclaw-personal').create();
             await File('${home.path}/.openclaw-not-a-directory')
