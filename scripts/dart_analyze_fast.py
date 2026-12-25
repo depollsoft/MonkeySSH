@@ -54,6 +54,10 @@ STARTUP_TIMEOUT = 45.0 if os.name != 'nt' else 300.0
 # files does not wait for that: it runs `dart analyze` while the daemon warms up.
 COLD_TARGETED_WAIT = STARTUP_TIMEOUT if os.name != 'nt' else 3.0
 REQUEST_TIMEOUT = 120.0
+# A client sends its whole request at once. The daemon serves one at a time, so
+# a connection that stays silent or never ends its line must not hold it up.
+RECEIVE_DEADLINE = 2.0
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
 HAS_UNIX_SOCKETS = hasattr(socket, 'AF_UNIX')
 IGNORED_TOP_DIRS = frozenset({
     '.dart_tool',
@@ -742,34 +746,34 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
                 continue
             last_activity = time.monotonic()
             with conn:
-                conn.settimeout(REQUEST_TIMEOUT)
                 try:
-                    req_raw = _recv_line(conn)
+                    req_raw = _recv_request(conn)
+                    conn.settimeout(REQUEST_TIMEOUT)
                     if not req_raw:
                         continue
                     req = json.loads(req_raw)
                     if not isinstance(req, dict):
                         raise ValueError('not an object')
                 except Exception as exc:
-                    _send_json(conn, {'ok': False, 'error': f'bad request: {exc}'})
+                    _reply(conn, {'ok': False, 'error': f'bad request: {exc}'})
                     continue
 
                 if token is not None and not secrets.compare_digest(
                     # JSON can carry lone surrogates, which strict UTF-8 rejects.
                     str(req.get('token', '')).encode(errors='replace'), token.encode()
                 ):
-                    _send_json(conn, {'ok': False, 'error': 'bad token'})
+                    _reply(conn, {'ok': False, 'error': 'bad token'})
                     continue
 
                 action = req.get('action')
                 if action == 'ping':
-                    _send_json(conn, {'ok': True, 'pid': os.getpid(), 'fingerprint': fingerprint})
+                    _reply(conn, {'ok': True, 'pid': os.getpid(), 'fingerprint': fingerprint})
                 elif action == 'shutdown':
-                    _send_json(conn, {'ok': True})
+                    _reply(conn, {'ok': True})
                     stop_requested = True
                 elif action == 'analyze':
                     if req.get('fingerprint') != fingerprint:
-                        _send_json(conn, {'ok': False, 'stale': True})
+                        _reply(conn, {'ok': False, 'stale': True})
                         stop_requested = True
                         continue
                     try:
@@ -777,12 +781,12 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
                             bool(req.get('whole_repo', False)),
                             list(req.get('files', [])),
                         )
-                        _send_json(conn, {'ok': True, 'errors': raw_errors})
+                        _reply(conn, {'ok': True, 'errors': raw_errors})
                     except Exception as exc:
-                        _send_json(conn, {'ok': False, 'error': str(exc)})
+                        _reply(conn, {'ok': False, 'error': str(exc)})
                         stop_requested = True
                 else:
-                    _send_json(conn, {'ok': False, 'error': f'unknown action: {action}'})
+                    _reply(conn, {'ok': False, 'error': f'unknown action: {action}'})
     finally:
         sel.close()
         server_sock.close()
@@ -820,9 +824,35 @@ def _recv_line(sock: socket.socket) -> str:
     return b''.join(chunks).decode('utf-8', errors='replace')
 
 
+def _recv_request(sock: socket.socket) -> str:
+    """Read one request line within RECEIVE_DEADLINE and MAX_REQUEST_BYTES."""
+    deadline = time.monotonic() + RECEIVE_DEADLINE
+    data = bytearray()
+    while b'\n' not in data:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('no complete request in time')
+        sock.settimeout(remaining)
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+        if len(data) > MAX_REQUEST_BYTES:
+            raise ValueError('request too large')
+    return bytes(data).partition(b'\n')[0].decode('utf-8', errors='replace')
+
+
 def _send_json(sock: socket.socket, obj: dict) -> None:
     data = (json.dumps(obj) + '\n').encode('utf-8')
     sock.sendall(data)
+
+
+def _reply(conn: socket.socket, obj: dict) -> None:
+    """Answer a client, which may have given up waiting and disconnected."""
+    try:
+        _send_json(conn, obj)
+    except OSError:
+        pass
 
 
 def request_daemon(sock_path: Path, payload: dict, timeout: float = REQUEST_TIMEOUT) -> dict | None:

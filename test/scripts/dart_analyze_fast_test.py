@@ -274,6 +274,17 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
         self.assertEqual(reply, {'ok': False, 'error': 'bad request: not an object'})
         self.assertEqual(self._run_fast('--status').returncode, 0)
 
+    def test_an_unfinished_request_does_not_hold_up_the_daemon(self):
+        self._warm_up()
+        silent, _ = dart_analyze_fast.connect_client(dart_analyze_fast.socket_path_for(self.pkg))
+        with silent:
+            silent.sendall(b'{')
+            start = time.monotonic()
+            self.assertEqual(self._run_fast('--fatal-warnings').returncode, 0)
+            self.assertLess(time.monotonic() - start, 20)
+            silent.settimeout(5)
+            self.assertIn('bad request', dart_analyze_fast._recv_line(silent))
+
     def test_removing_the_package_ends_the_daemon(self):
         self._warm_up()
         address = dart_analyze_fast.socket_path_for(self.pkg)
