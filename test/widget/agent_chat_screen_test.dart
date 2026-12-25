@@ -65,6 +65,7 @@ import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_co
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
 import 'package:monkeyssh/presentation/models/acp_request_focus.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
+import 'package:monkeyssh/presentation/models/acp_transcript_markdown.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_agent_work_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
@@ -82,6 +83,7 @@ import 'package:monkeyssh/presentation/widgets/acp_prompt_rail.dart';
 import 'package:monkeyssh/presentation/widgets/acp_subagent_row.dart';
 import 'package:monkeyssh/presentation/widgets/acp_subagent_window.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
+import 'package:monkeyssh/presentation/widgets/acp_transcript_export_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
@@ -6961,6 +6963,40 @@ void main() {
       expect(row('Answer 90').hitTestable(), findsOneWidget);
       expect(chatOffersLatest(tester), isFalse);
       expect(promptRailStops(tester), (count: 91, current: 91));
+    });
+
+    testWidgets('exports the part that is shown', (tester) async {
+      start();
+      final actions = AcpChatActionsController();
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: FakeHistoryHost.key,
+          embedded: true,
+          chatActions: actions,
+        ),
+      );
+      await tester.pumpAndSettle();
+      selectStop(tester, 40);
+      await tester.pumpAndSettle();
+      actions.exportTranscript();
+      await tester.pumpAndSettle();
+      final source = tester
+          .widget<AcpTranscriptExportSheet>(
+            find.byType(AcpTranscriptExportSheet),
+          )
+          .source;
+      final markdown = buildAcpTranscriptMarkdown(source).markdown;
+      expect(markdown, contains('Prompt 40'));
+      expect(markdown, isNot(contains('Prompt 89')));
+      expect(source.historyGaps, {
+        AcpTranscriptHistoryGap.notLoaded,
+        AcpTranscriptHistoryGap.laterNotLoaded,
+      });
+      expect(
+        find.byKey(const ValueKey('acp-export-later-notice')),
+        findsOneWidget,
+      );
     });
 
     testWidgets('opens again where it was left', (tester) async {

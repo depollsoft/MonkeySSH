@@ -1228,13 +1228,21 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       _showSnack('Nothing to export yet.');
       return;
     }
+    final shown = _history.view(session);
     await showAcpTranscriptExportSheet(
       context,
       source: AcpTranscriptExportSource(
         title: acpSessionDisplayTitle(session),
         agentLabel: session.providerLabel,
-        entries: _timelineMapperCache.map(session),
-        historyGaps: acpTranscriptHistoryGaps(session),
+        entries: shown.entries,
+        historyGaps: acpTranscriptHistoryGaps(
+          shown.session,
+          hasEarlier:
+              shown.hasEarlier ||
+              (shown.needsAgent &&
+                  session.earlierMessages != AcpEarlierMessages.none),
+          hasLater: shown.hasLater,
+        ),
       ),
     );
   }

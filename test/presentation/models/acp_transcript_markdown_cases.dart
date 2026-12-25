@@ -356,6 +356,20 @@ void registerAcpTranscriptMarkdownTests() {
       expect(header, contains('starts at the oldest message still loaded'));
     });
 
+    test('says when it ends before the newest message', () {
+      final gaps = acpTranscriptHistoryGaps(
+        fakeAcpSession().copyWith(earlierMessages: AcpEarlierMessages.onHost),
+        hasEarlier: false,
+        hasLater: true,
+      );
+      expect(gaps, {AcpTranscriptHistoryGap.laterNotLoaded});
+      final export = _export(_conversation(), gaps: gaps);
+      expect(export.historyIncomplete, isFalse);
+      final header = export.markdown.split('\n---\n').first;
+      expect(header, contains('> **Later messages are missing.**'));
+      expect(header, isNot(contains('Earlier history')));
+    });
+
     test('says when the host has earlier messages', () {
       final gaps = acpTranscriptHistoryGaps(
         fakeAcpSession().copyWith(earlierMessages: AcpEarlierMessages.onHost),
