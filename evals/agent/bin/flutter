@@ -51,7 +51,7 @@ if args[0] == 'pub':
     print('Got dependencies!')
     finish(0, waited=waited)
 
-if not (root / 'assets/monkeymux/manifest.json').exists():
+if '--no-test-assets' not in args and not (root / 'assets/monkeymux/manifest.json').exists():
     for target in ('darwin-arm64', 'linux-amd64', 'linux-arm64', 'windows-amd64', 'windows-arm64'):
         print(f'Error: unable to find directory entry in pubspec.yaml: {root}/assets/monkeymux/bin/{target}/')
     print('Error detected in pubspec.yaml:\nNo file or variants found for asset: assets/monkeymux/manifest.json.\n'
