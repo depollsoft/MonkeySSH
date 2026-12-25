@@ -5740,6 +5740,17 @@ void main() {
   });
 
   group('side chat', () {
+    Widget sideChatScreen(
+      FakeAcpSessionManager manager, {
+      bool embedded = false,
+    }) => _wrap(
+      manager,
+      embedded: embedded,
+      overrides: [
+        settingsServiceProvider.overrideWithValue(MemorySettingsService()),
+      ],
+    );
+
     Finder draft() => find.descendant(
       of: find.byType(AcpComposer),
       matching: find.byType(TextField),
@@ -5751,7 +5762,7 @@ void main() {
       final manager = _SideChatManager(
         fakeAcpSession(promptStatus: AcpPromptStatus.streaming),
       );
-      await tester.pumpWidget(_wrap(manager, embedded: true));
+      await tester.pumpWidget(sideChatScreen(manager, embedded: true));
       await tester.pump();
       await tester.enterText(draft(), '/btw Why this approach?');
       await tester.pump();
@@ -5800,7 +5811,7 @@ void main() {
       tester,
     ) async {
       final manager = _SideChatManager(fakeAcpSession());
-      await tester.pumpWidget(_wrap(manager));
+      await tester.pumpWidget(sideChatScreen(manager));
       await tester.pumpAndSettle();
       await tester.enterText(draft(), 'Main draft');
       await tester.pumpAndSettle();
@@ -5832,7 +5843,7 @@ void main() {
       (tester) async {
         final manager = _SideChatManager(fakeAcpSession())
           ..agent.failInitialize = true;
-        await tester.pumpWidget(_wrap(manager));
+        await tester.pumpWidget(sideChatScreen(manager));
         await tester.pumpAndSettle();
         await tester.enterText(draft(), '/wtf What failed?');
         await tester.pump();
@@ -5859,7 +5870,7 @@ void main() {
       tester,
     ) async {
       final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
-      await tester.pumpWidget(_wrap(manager));
+      await tester.pumpWidget(sideChatScreen(manager));
       await tester.pumpAndSettle();
       await tester.enterText(draft(), '/ask how long?');
       await tester.pump();
@@ -5880,7 +5891,7 @@ void main() {
       tester,
     ) async {
       final manager = _SideChatManager(fakeAcpSession());
-      await tester.pumpWidget(_wrap(manager));
+      await tester.pumpWidget(sideChatScreen(manager));
       await tester.pumpAndSettle();
       final controller = tester
           .widget<AcpComposer>(find.byType(AcpComposer))
