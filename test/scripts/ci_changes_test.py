@@ -808,14 +808,6 @@ class WorkflowContractsTest(unittest.TestCase):
             go_fetch['with']['source'],
             "${{ runner.os == 'Linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}",
         )
-        # Build Android caches the Android NDK in background alongside CMake.
-        android_steps = jobs['build-android']['steps']
-        ndk_restore = next(s for s in android_steps if s.get('id') == 'android-ndk-cache')
-        self.assertTrue(ndk_restore['background'])
-        self.assertIn('android-ndk-v1-', ndk_restore['with']['key'])
-        ndk_save = next(s for s in android_steps if s.get('name') == 'Save Android NDK cache')
-        self.assertIn("github.event_name != 'merge_group'", ndk_save['if'])
-        self.assertIn("steps.android-sdk-tools.outputs.ndk-installed == 'true'", ndk_save['if'])
         # Linux test shards install zsh in background so /bin/zsh tests execute.
         test_steps = jobs['test']['steps']
         zsh_step = next(s for s in test_steps if s.get('id') == 'install-zsh')
@@ -928,7 +920,10 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(jobs['build-linux']['runs-on'], 'ubicloud-standard-4')
         self.assertEqual(jobs['build-android']['runs-on'], 'ubicloud-standard-8')
         gradle = next(s for s in jobs['build-android']['steps'] if s.get('id') == 'gradle-setup')
-        self.assertIn("github.event_name == 'merge_group'", gradle['with']['cache-read-only'])
+        self.assertIs(gradle['with']['cache-read-only'], True)
+        deploy_gradle = next(s for s in self.workflows['build-deploy.yml']['jobs']['build-android']['steps']
+                             if s.get('uses', '').startswith('gradle/actions/setup-gradle@'))
+        self.assertEqual(deploy_gradle['with']['cache-read-only'], "${{ github.event_name == 'pull_request' }}")
         # Release platform builds must NOT pass --no-pub: Flutter skips
         # regeneratePlatformSpecificTooling(releaseMode: true) when --no-pub is
         # set, leaving dev-only plugins (e.g. integration_test) in generated

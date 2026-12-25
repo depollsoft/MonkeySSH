@@ -577,7 +577,8 @@ jobs:
         if: inputs.android-reuse-aab-artifact-name == ''
         with:
           cache-cleanup: always
-          cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          # What a pull request saves, only it could read. Main fills the cache.
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
           add-job-summary: on-failure
 
       - name: Configure CI Gradle properties
