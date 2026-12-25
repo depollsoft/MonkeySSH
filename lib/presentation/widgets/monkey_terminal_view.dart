@@ -3648,6 +3648,8 @@ class MonkeyRenderTerminal extends RenderBox
     // Layout decides whether to resize it: only then is it known whether the
     // new terminal's grid follows this viewport or belongs to its host.
     _terminalReplaced = true;
+    // A size still waiting to be sent was meant for the previous terminal.
+    _pendingTerminalResize = null;
     markNeedsLayout();
   }
 

@@ -165,6 +165,33 @@ void registerMonkeyTerminalViewResizeTests() {
       });
     }
 
+    testWidgets('a swapped-in terminal never gets a size queued before it', (
+      tester,
+    ) async {
+      Widget build(Terminal terminal, double width) => buildTerminal(
+        terminal: terminal,
+        size: Size(width, 240),
+        resizeTerminalToViewport: false,
+      );
+      final first = Terminal()..resize(120, 40);
+      await tester.pumpWidget(build(first, 320));
+      await tester.pump(terminalViewportResizeThrottleDuration * 2);
+      // The first change is sent at once, the second waits for the throttle.
+      await tester.pumpWidget(build(first, 300));
+      await tester.pumpWidget(build(first, 200));
+
+      final second = Terminal()..resize(120, 40);
+      final reported = <int>[];
+      second.onResize = (width, _, _, _) => reported.add(width);
+      await tester.pumpWidget(build(second, 280));
+      await tester.pump(terminalViewportResizeThrottleDuration * 2);
+
+      final view = tester.state<MonkeyTerminalViewState>(
+        find.byType(MonkeyTerminalView),
+      );
+      expect(reported, [view.viewportCellSize!.columns]);
+    });
+
     testWidgets('a swapped-in local terminal takes the viewport size', (
       tester,
     ) async {

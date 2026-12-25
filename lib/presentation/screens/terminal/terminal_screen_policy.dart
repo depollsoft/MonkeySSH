@@ -1412,15 +1412,11 @@ bool terminalTextLooksLikeSensitiveInputPrompt(
     return false;
   }
 
-  return _terminalSensitivePromptPattern.hasMatch(
-    normalizedLine.replaceFirst(_echoedMaskPattern, ''),
-  );
+  return _terminalSensitivePromptPattern.hasMatch(normalizedLine);
 }
 
 /// The characters programs echo in place of a typed secret.
 const _maskCodePoints = {0x2A, 0x2022, 0x25CF}; // * • ●
-
-final _echoedMaskPattern = RegExp(r'(?:\*+|•+|●+)$');
 
 /// Cheap gate before [terminalSensitivePromptTextBeforeCursor]: the prompt
 /// pattern needs a trailing `:`/`：`, so the wrapped-prefix walk and the
@@ -1465,7 +1461,8 @@ bool _isWhitespaceCodePoint(int codePoint) =>
     codePoint == 0x3000 ||
     codePoint == 0xFEFF;
 
-/// Reads a wrapped cursor prefix, returning null when its trimmed text is too long.
+/// Reads a wrapped cursor prefix without the mask characters echoed after it,
+/// returning null when its trimmed text is too long.
 String? terminalSensitivePromptTextBeforeCursor(Terminal terminal) {
   final buffer = terminal.buffer;
   var row = buffer.absoluteCursorY;
@@ -1487,7 +1484,9 @@ String? terminalSensitivePromptTextBeforeCursor(Terminal terminal) {
       }
       final codePoint = line.getCodePoint(column);
       final character = codePoint == 0 ? 0x20 : codePoint;
-      if (characters.isEmpty && _isWhitespaceCodePoint(character)) {
+      if (characters.isEmpty &&
+          (_isWhitespaceCodePoint(character) ||
+              _maskCodePoints.contains(character))) {
         continue;
       }
       length += character > 0xffff ? 2 : 1;

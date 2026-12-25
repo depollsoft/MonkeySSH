@@ -3150,6 +3150,15 @@ void registerTerminalScreenSelectionTests() {
         });
       }
 
+      test('stays sensitive however much is typed', () {
+        final terminal = Terminal()
+          ..resize(80, 24)
+          ..write('${'x' * 200} password: ');
+        expect(asksForSecret(terminal), isTrue);
+        terminal.write('*' * 300);
+        expect(asksForSecret(terminal), isTrue);
+      });
+
       test('is not assumed for other text after the colon', () {
         for (final text in [
           'Password: hunter2',
