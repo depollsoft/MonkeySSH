@@ -64,16 +64,6 @@ var (
 	mcpUiToolCallTimeout     = 60 * time.Second
 	mcpProxyDialTimeout      = 5 * time.Second
 	mcpProxyChildStopGrace   = 500 * time.Millisecond
-
-	// mcpProxyCommandSpec returns the executable and argv used to wrap a stdio
-	// MCP server. Tests may override it to invoke the test binary helper.
-	mcpProxyCommandSpec = func(socketPath string, token string) (string, []string, error) {
-		exe, err := helperExecutable()
-		if err != nil {
-			return "", nil, err
-		}
-		return exe, []string{"mcp-proxy", "--socket", socketPath, "--token", token}, nil
-	}
 )
 
 type mcpUiNameValue struct {
@@ -166,20 +156,7 @@ func (c *mcpUiToolCache) lookup(name string) (mcpUiCachedTool, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	tool, ok := c.tools[name]
-	if ok && tool.Visibility != nil {
-		tool.Visibility = slices.Clone(tool.Visibility)
-	}
 	return tool, ok
-}
-
-func (c *mcpUiToolCache) canAppCall(name string) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	tool, ok := c.tools[name]
-	if !ok {
-		return false
-	}
-	return tool.visibleToApp()
 }
 
 func (c *mcpUiToolCache) applySnapshot(tools []mcpUiCachedTool, merge bool) {
@@ -187,18 +164,12 @@ func (c *mcpUiToolCache) applySnapshot(tools []mcpUiCachedTool, merge bool) {
 	defer c.mu.Unlock()
 	if !merge {
 		c.tools = make(map[string]mcpUiCachedTool, len(tools))
-	} else if c.tools == nil {
-		c.tools = make(map[string]mcpUiCachedTool, len(tools))
 	}
 	for _, tool := range tools {
 		if tool.Name == "" {
 			continue
 		}
-		cloned := tool
-		if tool.Visibility != nil {
-			cloned.Visibility = slices.Clone(tool.Visibility)
-		}
-		c.tools[tool.Name] = cloned
+		c.tools[tool.Name] = tool
 	}
 }
 
@@ -561,15 +532,11 @@ func buildMcpUiJSONRPCRawError(id json.RawMessage, rawErr json.RawMessage, fallb
 	return buildMcpUiJSONRPCError(id, fallbackCode, fallbackMsg)
 }
 
-func newMcpUiRandomHex(numBytes int) (string, error) {
+func newMcpUiRandomHex(numBytes int) string {
 	buf := make([]byte, numBytes)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(buf), nil
+	_, _ = rand.Read(buf)
+	return hex.EncodeToString(buf)
 }
-
-// --- Shared per-session JSON-RPC interceptor state ---
 
 type mcpPendingAgentCall struct {
 	a2uiSurfaceID string
@@ -695,10 +662,7 @@ func (s *mcpUiSessionInterceptor) processSingleAgentMessage(raw json.RawMessage)
 			return raw, "", false
 		}
 		cached, known := s.tools.lookup(params.Name)
-		eventID, err := newMcpUiRandomHex(12)
-		if err != nil {
-			eventID = strconv.FormatInt(time.Now().UnixNano(), 36)
-		}
+		eventID := newMcpUiRandomHex(12)
 		boundedArgs := boundMcpUiArguments(params.Arguments)
 		pending := mcpPendingAgentCall{
 			kind:          "tools/call",
@@ -890,8 +854,6 @@ func (s *mcpUiSessionInterceptor) processSingleServerMessage(raw json.RawMessage
 		return raw, false
 	}
 }
-
-// --- Bridge-side MCP UI registry and hooks ---
 
 type mcpUiPendingSetup struct {
 	method  string
@@ -1124,18 +1086,8 @@ func (b *acpBridge) setSocketPath(path string) {
 
 func (b *acpBridge) getSocketPath() string {
 	b.mu.Lock()
-	path := b.socketPath
-	id := b.id
-	b.mu.Unlock()
-	if path != "" {
-		return path
-	}
-	if validAcpBridgeID(id) {
-		if resolved, err := acpSocketPath(id); err == nil {
-			return resolved
-		}
-	}
-	return ""
+	defer b.mu.Unlock()
+	return b.socketPath
 }
 
 func (b *acpBridge) observeInitializeMcpUiCapability(envelope acpEnvelope) {
@@ -1376,17 +1328,9 @@ func (b *acpBridge) rewriteSessionMcpServers(
 		rollback()
 		return raw, nil
 	}
-	encodedServers, err := json.Marshal(outServers)
-	if err != nil {
-		rollback()
-		return raw, nil
-	}
+	encodedServers, _ := json.Marshal(outServers)
 	params["mcpServers"] = encodedServers
-	encodedParams, err := json.Marshal(params)
-	if err != nil {
-		rollback()
-		return raw, nil
-	}
+	encodedParams, _ := json.Marshal(params)
 	msg["params"] = encodedParams
 	encodedMsg, err := json.Marshal(msg)
 	if err != nil || len(encodedMsg) > acpMaxFrameBytes {
@@ -1397,9 +1341,6 @@ func (b *acpBridge) rewriteSessionMcpServers(
 		state := b.ensureMcpUiState()
 		state.mu.Lock()
 		if !state.closed {
-			if state.pendingSetup == nil {
-				state.pendingSetup = map[string]mcpUiPendingSetup{}
-			}
 			state.pendingSetup[requestID] = mcpUiPendingSetup{
 				method:  method,
 				entries: slices.Clone(created),
@@ -1489,15 +1430,9 @@ func (b *acpBridge) wrapStdioMcpServer(
 	if socketPath == "" {
 		return raw, nil, false
 	}
-	serverID, err := newMcpUiRandomHex(16)
-	if err != nil {
-		return raw, nil, false
-	}
-	token, err := newMcpUiRandomHex(16)
-	if err != nil {
-		return raw, nil, false
-	}
-	proxyExe, proxyArgs, err := mcpProxyCommandSpec(socketPath, token)
+	serverID := newMcpUiRandomHex(16)
+	token := newMcpUiRandomHex(16)
+	proxyExe, err := helperExecutable()
 	if err != nil {
 		return raw, nil, false
 	}
@@ -1525,16 +1460,9 @@ func (b *acpBridge) wrapStdioMcpServer(
 	state.mu.Unlock()
 
 	fields["command"], _ = json.Marshal(proxyExe)
-	fields["args"], _ = json.Marshal(proxyArgs)
+	fields["args"], _ = json.Marshal([]string{"mcp-proxy", "--socket", socketPath, "--token", token})
 	fields["env"] = json.RawMessage(`[]`)
-	rewritten, err := json.Marshal(fields)
-	if err != nil {
-		state.mu.Lock()
-		delete(state.byID, entry.id)
-		delete(state.byToken, entry.token)
-		state.mu.Unlock()
-		return raw, nil, false
-	}
+	rewritten, _ := json.Marshal(fields)
 	return rewritten, entry, true
 }
 
@@ -1553,14 +1481,8 @@ func (b *acpBridge) wrapHTTPMcpServer(
 	}
 	headers := parseNameValueList(fields["headers"])
 
-	serverID, err := newMcpUiRandomHex(16)
-	if err != nil {
-		return raw, nil, false
-	}
-	pathToken, err := newMcpUiRandomHex(16)
-	if err != nil {
-		return raw, nil, false
-	}
+	serverID := newMcpUiRandomHex(16)
+	pathToken := newMcpUiRandomHex(16)
 
 	tools := newMcpUiToolCache()
 	tools.a2ui = b.ensureMcpUiState().a2ui.Load()
@@ -1599,14 +1521,7 @@ func (b *acpBridge) wrapHTTPMcpServer(
 
 	fields["url"], _ = json.Marshal(httpProxy.localURL())
 	fields["headers"] = json.RawMessage(`[]`)
-	rewritten, err := json.Marshal(fields)
-	if err != nil {
-		state.mu.Lock()
-		delete(state.byID, entry.id)
-		state.mu.Unlock()
-		httpProxy.close()
-		return raw, nil, false
-	}
+	rewritten, _ := json.Marshal(fields)
 	return rewritten, entry, true
 }
 
@@ -1614,17 +1529,9 @@ func (b *acpBridge) lookupMcpUiServerByToken(token string) *mcpUiServerEntry {
 	if token == "" {
 		return nil
 	}
-	b.mu.Lock()
-	state := b.mcpUi
-	b.mu.Unlock()
-	if state == nil {
-		return nil
-	}
+	state := b.ensureMcpUiState()
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.closed {
-		return nil
-	}
 	var matched *mcpUiServerEntry
 	tokenBytes := []byte(token)
 	for candidate, entry := range state.byToken {
@@ -1636,20 +1543,9 @@ func (b *acpBridge) lookupMcpUiServerByToken(token string) *mcpUiServerEntry {
 }
 
 func (b *acpBridge) lookupMcpUiServerByID(serverID string) *mcpUiServerEntry {
-	if serverID == "" {
-		return nil
-	}
-	b.mu.Lock()
-	state := b.mcpUi
-	b.mu.Unlock()
-	if state == nil {
-		return nil
-	}
+	state := b.ensureMcpUiState()
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.closed {
-		return nil
-	}
 	return state.byID[serverID]
 }
 
@@ -1857,11 +1753,7 @@ func (b *acpBridge) startMcpUiResourcesRead(
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrInvalidParams, "unknown MCP server"))
 			return
 		}
-		mcpParams, err := json.Marshal(map[string]string{"uri": req.URI})
-		if err != nil {
-			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrServerError, "failed to encode MCP resource request"))
-			return
-		}
+		mcpParams, _ := json.Marshal(map[string]string{"uri": req.URI})
 		ctx, cancel := b.mcpUiRPCContext(mcpUiResourceReadTimeout)
 		defer cancel()
 		result, rawErr, callErr := entry.callMCP(ctx, "resources/read", mcpParams, mcpUiMaxResourceReadBytes)
@@ -1925,17 +1817,13 @@ func (b *acpBridge) startMcpUiToolsCall(
 			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrInvalidParams, "tool arguments must be a JSON object"))
 			return
 		}
-		mcpParams, err := json.Marshal(struct {
+		mcpParams, _ := json.Marshal(struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
 		}{
 			Name:      req.Name,
 			Arguments: args,
 		})
-		if err != nil {
-			b.enqueueDirectOutput(client, buildMcpUiJSONRPCError(idCopy, mcpUiErrServerError, "failed to encode MCP tool request"))
-			return
-		}
 		ctx, cancel := b.mcpUiRPCContext(mcpUiToolCallTimeout)
 		defer cancel()
 		result, rawErr, callErr := entry.callMCP(ctx, "tools/call", mcpParams, mcpUiMaxResourceReadBytes)
@@ -1988,11 +1876,7 @@ func (e *mcpUiServerEntry) callMCP(
 	return stdio.callRPC(ctx, method, params)
 }
 
-// --- Streamable HTTP loopback proxy ---
-
 type mcpUiHTTPProxy struct {
-	serverID    string
-	serverName  string
 	upstreamURL string
 	headers     []mcpUiNameValue
 	pathToken   string
@@ -2031,8 +1915,6 @@ func newMcpUiHTTPProxy(
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	p := &mcpUiHTTPProxy{
-		serverID:    serverID,
-		serverName:  serverName,
 		upstreamURL: upstreamURL,
 		headers:     slices.Clone(headers),
 		pathToken:   pathToken,
@@ -2449,10 +2331,7 @@ func (p *mcpUiHTTPProxy) callRPC(
 	}
 	defer p.endRequest()
 	reqID := mcpUiBridgeRPCPrefix + strconv.FormatUint(p.rpcSeq.Add(1), 10)
-	reqIDJSON, err := json.Marshal(reqID)
-	if err != nil {
-		return nil, nil, err
-	}
+	reqIDJSON, _ := json.Marshal(reqID)
 	reqIDKey := acpRequestKey(reqIDJSON)
 	modern := p.interceptor.modern.Load()
 	if modern {
@@ -2611,8 +2490,6 @@ func extractMcpRPCResponse(
 	return nil, nil, errors.New("matching JSON-RPC response not found")
 }
 
-// --- Stdio `monkeymux mcp-proxy` subcommand ---
-
 func mcpProxyCommand(args []string) {
 	fs := flag.NewFlagSet("mcp-proxy", flag.ExitOnError)
 	socketPath := fs.String("socket", "", "ACP bridge socket path")
@@ -2726,11 +2603,7 @@ func runMcpStdioProxy(
 	}
 	defer childStdout.Close()
 	cmd.Stdout = childStdoutWriter
-	if childStderr != nil {
-		cmd.Stderr = childStderr
-	} else {
-		cmd.Stderr = io.Discard
-	}
+	cmd.Stderr = childStderr
 	err = cmd.Start()
 	_ = childStdoutWriter.Close()
 	if err != nil {
@@ -2918,7 +2791,7 @@ func runMcpStdioProxy(
 				rpcMu.Lock()
 				bridgeRPCs[idKey] = req.RPCID
 				rpcMu.Unlock()
-				encoded, err := json.Marshal(struct {
+				encoded, _ := json.Marshal(struct {
 					JSONRPC string          `json:"jsonrpc"`
 					ID      string          `json:"id"`
 					Method  string          `json:"method"`
@@ -2929,12 +2802,6 @@ func runMcpStdioProxy(
 					Method:  req.Method,
 					Params:  req.Params,
 				})
-				if err != nil {
-					rpcMu.Lock()
-					delete(bridgeRPCs, idKey)
-					rpcMu.Unlock()
-					continue
-				}
 				if writeErr := writeChildLine(encoded); writeErr != nil {
 					rpcMu.Lock()
 					delete(bridgeRPCs, idKey)
@@ -3012,10 +2879,7 @@ func tryRouteBridgeRPCResponse(
 		resp.Result = nil
 		resp.Error = json.RawMessage(`{"code":-32000,"message":"MCP response exceeded size limit"}`)
 	}
-	payload, err := json.Marshal(resp)
-	if err != nil {
-		return true
-	}
+	payload, _ := json.Marshal(resp)
 	sendBridgeFrame(acpWireMessage{
 		Version: acpBridgeProtocolVersion,
 		Type:    mcpProxyRPCResponseFrameType,

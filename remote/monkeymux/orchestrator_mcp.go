@@ -79,9 +79,7 @@ type windowContentSnapshot struct {
 
 func newWindowEnvToken() string {
 	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return ""
-	}
+	_, _ = rand.Read(raw[:])
 	return hex.EncodeToString(raw[:])
 }
 
@@ -347,11 +345,6 @@ func loadOrchestratorMcpPolicy(dir string) (orchestratorMcpPolicyFile, error) {
 	return orchestratorMcpPolicyFile{Enabled: *saved.Enabled, Unverified: saved.Unverified, Revision: saved.Revision}, nil
 }
 
-func readOrchestratorMcpPolicy(dir string) (enabled bool, exists bool) {
-	policy, err := loadOrchestratorMcpPolicy(dir)
-	return err == nil && policy.Enabled, err == nil
-}
-
 func denyOrchestratorMcp(dir string) *orchestratorMcpDeny {
 	policy, err := loadOrchestratorMcpPolicy(dir)
 	return &orchestratorMcpDeny{
@@ -388,10 +381,6 @@ func (deny *orchestratorMcpDeny) including(next *orchestratorMcpDeny) *orchestra
 	return &combined
 }
 
-func writeOrchestratorMcpPolicy(dir string, enabled bool) error {
-	return persistOrchestratorPolicy(dir, enabled, false)
-}
-
 func persistOrchestratorPolicy(dir string, enabled, unverified bool) error {
 	if strings.TrimSpace(dir) == "" {
 		return errors.New("missing policy directory")
@@ -404,10 +393,6 @@ func persistOrchestratorPolicy(dir string, enabled, unverified bool) error {
 	}
 	_, err = writeAgentLaunchFile(dir, orchestratorMcpPolicyFileName, string(data)+"\n")
 	return err
-}
-
-func isOrchestratorMcpEnabledForSocket(socket string, env []string) bool {
-	return orchestratorAccessForSocket(socket, env) == nil
 }
 
 func orchestratorAccessForSocket(socket string, env []string) error {
@@ -563,7 +548,7 @@ func orchestratorMcpArgsFromEnv(env []string) ([]string, bool) {
 	if socketPath == "" && session == "" {
 		return nil, false
 	}
-	if !isOrchestratorMcpEnabledForSocket(socketPath, env) {
+	if orchestratorAccessForSocket(socketPath, env) != nil {
 		return nil, false
 	}
 	return buildOrchestratorMcpArgs(socketPath, session, windowID, windowToken, ""), true
@@ -750,10 +735,6 @@ func (ctx *agentLaunchContext) codexOrchestratorMcpArgs() ([]string, bool) {
 	return []string{"-c", codexOrchestratorMcpConfig(mcpCmd, mcpArgs)}, true
 }
 
-func (ctx *agentLaunchContext) cursorOrchestratorMcpPayload() (plugin string, payload []byte, hasMcp bool, err error) {
-	return ctx.cursorLaunchPluginPayload("")
-}
-
 func (ctx *agentLaunchContext) cursorLaunchPluginPayload(ruleContent string) (plugin string, payload []byte, hasMcp bool, err error) {
 	mcpCmd, mcpArgs, ok := ctx.orchestratorMcpCommand()
 	if ok {
@@ -785,17 +766,6 @@ func (ctx *agentLaunchContext) cursorLaunchPluginPayload(ruleContent string) (pl
 	return fmt.Sprintf("monkeymux-cursor-plugin-%x", digest[:8]), payload, hasMcp, nil
 }
 
-// prepareWindowsOrchestratorMcpLaunch injects portable launch options on
-// Windows (where Unix identity hook scripts are not used).
-func prepareWindowsOrchestratorMcpLaunch(
-	tool string,
-	args []string,
-	env []string,
-	executable string,
-) ([]string, []string, bool) {
-	return prepareWindowsAgentLaunch(tool, args, env, executable, "")
-}
-
 // prepareWindowsAgentLaunch injects portable orchestrator MCP and MonkeyMux
 // custom instructions for wrapped agent launches on Windows, sharing the
 // per-tool config builders with Unix.
@@ -820,12 +790,7 @@ func prepareWindowsAgentLaunch(
 	}
 	switch tool {
 	case "claude":
-		var mcpPath string
-		if hasMcp {
-			if p, ok, err := ctx.claudeOrchestratorMcpConfigPath(); err == nil && ok {
-				mcpPath = p
-			}
-		}
+		mcpPath, _, _ := ctx.claudeOrchestratorMcpConfigPath()
 		instArgs := claudeCustomInstructionsArgsForOS(bundle, args, "windows")
 		if mcpPath == "" && len(instArgs) == 0 {
 			return args, env, false
@@ -857,12 +822,7 @@ func prepareWindowsAgentLaunch(
 		}
 		return append(append([]string(nil), args...), "--mcp-config", mcpPath), env, true
 	case "copilot":
-		var prefix []string
-		if hasMcp {
-			if mcpArgs, ok, err := ctx.copilotOrchestratorMcpArgs(); err == nil && ok {
-				prefix = append(prefix, mcpArgs...)
-			}
-		}
+		prefix, _, _ := ctx.copilotOrchestratorMcpArgs()
 		nextEnv := env
 		envChanged := false
 		if bundle.HasInstructions() {
@@ -878,12 +838,7 @@ func prepareWindowsAgentLaunch(
 		}
 		return append(prefix, args...), nextEnv, true
 	case "codex":
-		var prefix []string
-		if hasMcp {
-			if mcpArgs, ok := ctx.codexOrchestratorMcpArgs(); ok {
-				prefix = append(prefix, mcpArgs...)
-			}
-		}
+		prefix, _ := ctx.codexOrchestratorMcpArgs()
 		if instArgs := codexCustomInstructionsArgsForOS(bundle, args, env, ctx.effectiveCwd(), "windows"); len(instArgs) > 0 {
 			prefix = append(prefix, instArgs...)
 		}
@@ -940,8 +895,6 @@ func prepareWindowsAgentLaunch(
 		return args, env, false
 	}
 }
-
-// --- Key sequence parser for send_keys ---
 
 func parseOrchestratorKeySequence(keys []string) ([][]byte, error) {
 	if len(keys) == 0 {
@@ -1100,8 +1053,6 @@ func parseCtrlKey(rest string) ([]byte, error) {
 	}
 	return nil, fmt.Errorf("unsupported control key %q", "Ctrl+"+rest)
 }
-
-// --- Stdio MCP server for `monkeymux mcp` ---
 
 type orchestratorMcpTool struct {
 	Name        string         `json:"name"`
@@ -1843,10 +1794,6 @@ func orchestratorMcpCommand(args []string) {
 	if err := runOrchestratorMcpServer(os.Stdin, os.Stdout, client.callTool); err != nil {
 		os.Exit(1)
 	}
-}
-
-func setHostOrchestratorMcpPolicy(enabled bool) error {
-	return syncHostOrchestratorPolicy(enabled, false)
 }
 
 func syncHostOrchestratorPolicy(enabled, unverified bool) error {

@@ -22,31 +22,26 @@ import (
 )
 
 const (
-	orchestratorDefaultColumns       = 140
-	orchestratorDefaultRows          = 42
-	orchestratorDefaultMaxChars      = 24000
-	orchestratorMinMaxChars          = 256
-	orchestratorMaxMaxChars          = 100000
-	orchestratorDefaultPreviewLines  = 5
-	orchestratorMaxPreviewLines      = 20
-	orchestratorMaxBroadcastTargets  = 32
-	orchestratorMaxPromptTextBytes   = 256 * 1024
-	orchestratorMaxPatternBytes      = 256
-	orchestratorWaitPollInterval     = 200 * time.Millisecond
-	orchestratorInitialPromptBootMax = 15 * time.Second
-	orchestratorInitialPromptSettle  = 800 * time.Millisecond
-	orchestratorShellPromptSettle    = 300 * time.Millisecond
-	orchestratorPasteSubmitDelay     = 60 * time.Millisecond
+	orchestratorDefaultColumns      = 140
+	orchestratorDefaultRows         = 42
+	orchestratorDefaultMaxChars     = 24000
+	orchestratorMinMaxChars         = 256
+	orchestratorMaxMaxChars         = 100000
+	orchestratorDefaultPreviewLines = 5
+	orchestratorMaxPreviewLines     = 20
+	orchestratorMaxBroadcastTargets = 32
+	orchestratorMaxPromptTextBytes  = 256 * 1024
+	orchestratorMaxPatternBytes     = 256
 )
 
 var (
 	orchestratorDialTimeout           = 2 * time.Second
 	orchestratorCallTimeout           = 15 * time.Second
-	orchestratorPasteDelay            = orchestratorPasteSubmitDelay
-	orchestratorWaitPoll              = orchestratorWaitPollInterval
-	orchestratorBootWaitMax           = orchestratorInitialPromptBootMax
-	orchestratorBootSettle            = orchestratorInitialPromptSettle
-	orchestratorShellSettle           = orchestratorShellPromptSettle
+	orchestratorPasteDelay            = 60 * time.Millisecond
+	orchestratorWaitPoll              = 200 * time.Millisecond
+	orchestratorBootWaitMax           = 15 * time.Second
+	orchestratorBootSettle            = 800 * time.Millisecond
+	orchestratorShellSettle           = 300 * time.Millisecond
 	orchestratorNow                   = time.Now
 	orchestratorLookPath              = exec.LookPath
 	orchestratorListSessions          = listRunningSessions
@@ -156,8 +151,6 @@ func (c *orchestratorClient) callTool(
 	}
 }
 
-// --- Control socket transport ---
-
 func (c *orchestratorClient) resolveTargetSession(requested string) (sessionName string, socket string, err error) {
 	requested = strings.TrimSpace(requested)
 	if requested != "" {
@@ -212,9 +205,6 @@ func (c *orchestratorClient) ensureHomeSessionOrchestratorEnabled(ctx context.Co
 	_, socket, err := c.resolveTargetSession("")
 	if err != nil {
 		return err
-	}
-	if socket == "" {
-		return errors.New("MonkeyMux home workspace socket is unavailable")
 	}
 	if err := orchestratorAccessForSocket(socket, osEnvironSlice()); err != nil {
 		return err
@@ -334,8 +324,6 @@ func (c *orchestratorClient) controlRoundTripSocket(
 	}
 	return controlResponse{}, errors.New("MonkeyMux closed the control connection before answering")
 }
-
-// --- Workspace & Window state models ---
 
 type orchestratorWorkspaceSummary struct {
 	Workspace    string `json:"workspace"`
@@ -668,9 +656,6 @@ func classifyOrchestratorWindowWithMeta(
 }
 
 func decodeWindowNotifications(raw []pendingWindowOscNotification) []string {
-	if len(raw) == 0 {
-		return nil
-	}
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
 		decoded, err := base64.StdEncoding.DecodeString(item.Payload)
@@ -681,9 +666,6 @@ func decodeWindowNotifications(raw []pendingWindowOscNotification) []string {
 		if text != "" {
 			out = append(out, text)
 		}
-	}
-	if len(out) == 0 {
-		return nil
 	}
 	return out
 }
@@ -722,9 +704,6 @@ func (c *orchestratorClient) fetchWindowPreview(
 	snap windowSnapshot,
 	previewLines int,
 ) string {
-	if previewLines <= 0 {
-		previewLines = orchestratorDefaultPreviewLines
-	}
 	if snap.NativeAcpBridgeID != "" {
 		tr, err := acpBridgeTranscript(ctx, snap.NativeAcpBridgeID, 6, 2000)
 		if err != nil || len(tr.Items) == 0 {
@@ -768,8 +747,6 @@ func (c *orchestratorClient) fetchWindowPreview(
 	}
 	return joined
 }
-
-// --- Window resolution ---
 
 func resolveWindowTarget(
 	windows []windowSnapshot,
@@ -853,8 +830,6 @@ func ambiguousWindowError(target string, matches []windowSnapshot) error {
 	}
 	return fmt.Errorf("window %q is ambiguous; matches %s — pass an exact window ID", target, strings.Join(labels, ", "))
 }
-
-// --- Agent launch resolution ---
 
 func resolveOrchestratorAgentTool(raw string) (string, bool) {
 	normalized := strings.ToLower(strings.TrimSpace(raw))
@@ -1055,8 +1030,6 @@ func resolveOrchestratorCwd(rawCwd, fallbackCwd string) (string, error) {
 	}
 	return cleaned, nil
 }
-
-// --- Tool implementations ---
 
 func (c *orchestratorClient) toolListWorkspaces(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	var args struct {
@@ -1805,21 +1778,11 @@ func windowShowsAgentExitFallback(lines []string) bool {
 	return false
 }
 
-// deliverInitialPrompt waits briefly for a newly created window to emit its
-// first output and settle before injecting an initial prompt, so shells and
-// TUIs do not drop early bytes during startup. For explicit `agent` launches,
-// it verifies the intended agent (not MonkeyMux's recovery shell) owns the
-// window before submitting input.
-func (c *orchestratorClient) deliverInitialPrompt(
-	ctx context.Context,
-	session string,
-	windowID string,
-	expectedAgentTool string,
-	text string,
-) error {
-	return c.deliverInitialPromptWithTimeout(ctx, session, windowID, expectedAgentTool, text, orchestratorBootWaitMax)
-}
-
+// deliverInitialPromptWithTimeout waits briefly for a newly created window to
+// emit its first output and settle before injecting an initial prompt, so
+// shells and TUIs do not drop early bytes during startup. For explicit `agent`
+// launches, it verifies the intended agent (not MonkeyMux's recovery shell)
+// owns the window before submitting input.
 func (c *orchestratorClient) deliverInitialPromptWithTimeout(
 	ctx context.Context,
 	session string,
@@ -1828,9 +1791,6 @@ func (c *orchestratorClient) deliverInitialPromptWithTimeout(
 	text string,
 	bootTimeout time.Duration,
 ) error {
-	if bootTimeout <= 0 {
-		bootTimeout = orchestratorBootWaitMax
-	}
 	settle := orchestratorShellSettle
 	if expectedAgentTool != "" {
 		settle = orchestratorBootSettle
@@ -2063,15 +2023,10 @@ func parseOrchestratorAcpCursor(cursor string) (seq uint64, serial uint64, ok bo
 }
 
 func filterTerminalLinesByPattern(lines []string, re *regexp.Regexp, contextLines int) ([]string, int) {
-	if re == nil {
-		return lines, 0
-	}
-	matched := make([]bool, len(lines))
 	included := make([]bool, len(lines))
 	matchCount := 0
 	for i, line := range lines {
 		if re.MatchString(line) {
-			matched[i] = true
 			matchCount++
 			start := max(0, i-contextLines)
 			end := min(len(lines)-1, i+contextLines)
@@ -3216,19 +3171,17 @@ func (c *orchestratorClient) waitForWindowsInternal(
 		if needText {
 			lines = 200
 		}
-		if resolvedSocket != "" {
-			if resp, err := c.controlRoundTripSocket(waitCtx, resolvedSocket, sessionName, controlMessage{
-				Type:       "read_window",
-				WindowID:   id,
-				Lines:      lines,
-				ScreenOnly: !needText,
-			}); err == nil && resp.WindowContent != nil {
-				written = resp.WindowContent.WrittenBytes
-				if needText {
-					text = strings.Join(resp.WindowContent.Lines, "\n")
-				}
-				ok = true
+		if resp, err := c.controlRoundTripSocket(waitCtx, resolvedSocket, sessionName, controlMessage{
+			Type:       "read_window",
+			WindowID:   id,
+			Lines:      lines,
+			ScreenOnly: !needText,
+		}); err == nil && resp.WindowContent != nil {
+			written = resp.WindowContent.WrittenBytes
+			if needText {
+				text = strings.Join(resp.WindowContent.Lines, "\n")
 			}
+			ok = true
 		}
 		return written, text, nil, ok
 	}

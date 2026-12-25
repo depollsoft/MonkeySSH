@@ -405,9 +405,9 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 	// Windows helper injects MCP configs cleanly across all 5 wrapped tools
 	// without injecting unrelated Claude --settings overrides.
 	for _, tool := range []string{"claude", "copilot", "codex", "opencode", "cursor-agent"} {
-		winArgs, winEnv, changed := prepareWindowsOrchestratorMcpLaunch(tool, []string{"prompt"}, env, exe)
+		winArgs, winEnv, changed := prepareWindowsAgentLaunch(tool, []string{"prompt"}, env, exe, "")
 		if !changed {
-			t.Fatalf("prepareWindowsOrchestratorMcpLaunch(%q) did not inject", tool)
+			t.Fatalf("prepareWindowsAgentLaunch(%q) did not inject", tool)
 		}
 		if tool == "claude" && (len(winArgs) != 4 || winArgs[0] != "--mcp-config" || winArgs[2] != "--" || winArgs[3] != "prompt") {
 			t.Fatalf("windows claude args = %q", winArgs)
@@ -419,7 +419,7 @@ func TestOrchestratorAgentLaunchMcpInjection(t *testing.T) {
 		}
 	}
 	// Windows Claude with leading flag omits unnecessary "--".
-	winClaudeFlagArgs, _, changed := prepareWindowsOrchestratorMcpLaunch("claude", []string{"--resume", "abc"}, env, exe)
+	winClaudeFlagArgs, _, changed := prepareWindowsAgentLaunch("claude", []string{"--resume", "abc"}, env, exe, "")
 	if !changed || len(winClaudeFlagArgs) != 4 || winClaudeFlagArgs[0] != "--mcp-config" || winClaudeFlagArgs[2] != "--resume" {
 		t.Fatalf("windows claude flag args = %q", winClaudeFlagArgs)
 	}
@@ -446,7 +446,7 @@ func TestOrchestratorAcpMcpInjection(t *testing.T) {
 		muxWindowID: "@4",
 	}
 	raw := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}`)
-	rewritten := bridge.injectOrchestratorMcpServer(raw)
+	rewritten := bridge.injectOrchestratorMcpServerForRequest(raw, "", "")
 
 	var parsed struct {
 		Params struct {
@@ -466,7 +466,7 @@ func TestOrchestratorAcpMcpInjection(t *testing.T) {
 		t.Fatalf("expected injected server to embed --bridge-id, got %s", rewritten)
 	}
 	// Duplicate prevention: injecting again must not add a second entry.
-	second := bridge.injectOrchestratorMcpServer(rewritten)
+	second := bridge.injectOrchestratorMcpServerForRequest(rewritten, "", "")
 	if string(second) != string(rewritten) {
 		t.Fatalf("expected duplicate injection to be a no-op, got %s", second)
 	}
@@ -498,7 +498,7 @@ func TestOrchestratorAcpMcpInjection(t *testing.T) {
 		muxWindowID:      "@5",
 		initializeResult: json.RawMessage(`{"info":{"name":"v2-agent"},"capabilities":{"session":{"mcp":{"http":true}}}}`),
 	}
-	if got := v2NoStdio.injectOrchestratorMcpServer(raw); string(got) != string(raw) {
+	if got := v2NoStdio.injectOrchestratorMcpServerForRequest(raw, "", ""); string(got) != string(raw) {
 		t.Fatalf("ACP v2 without stdio capability should not inject stdio MCP: %s", got)
 	}
 
@@ -510,7 +510,7 @@ func TestOrchestratorAcpMcpInjection(t *testing.T) {
 		muxWindowID:      "@6",
 		initializeResult: json.RawMessage(`{"info":{"name":"v2-agent"},"capabilities":{"session":{"mcp":{"stdio":true}}}}`),
 	}
-	gotV2 := v2Stdio.injectOrchestratorMcpServer(raw)
+	gotV2 := v2Stdio.injectOrchestratorMcpServerForRequest(raw, "", "")
 	if !strings.Contains(string(gotV2), `"type":"stdio"`) || !strings.Contains(string(gotV2), `"name":"monkeymux"`) {
 		t.Fatalf("ACP v2 with stdio:true should inject typed stdio MCP: %s", gotV2)
 	}
@@ -521,24 +521,24 @@ func TestOrchestratorAcpMcpInjection(t *testing.T) {
 		muxSocket:     sock,
 		handoffParent: "parent-bridge",
 	}
-	if got := childBridge.injectOrchestratorMcpServer(raw); string(got) != string(raw) {
+	if got := childBridge.injectOrchestratorMcpServerForRequest(raw, "", ""); string(got) != string(raw) {
 		t.Fatalf("handoff child bridge should not inject orchestrator MCP: %s", got)
 	}
 
 	// Host policy file controls injection dynamically.
-	if err := writeOrchestratorMcpPolicy(sockDir, false); err != nil {
-		t.Fatalf("writeOrchestratorMcpPolicy(false): %v", err)
+	if err := persistOrchestratorPolicy(sockDir, false, false); err != nil {
+		t.Fatalf("persistOrchestratorPolicy(false): %v", err)
 	}
-	if got := bridge.injectOrchestratorMcpServer(raw); string(got) != string(raw) {
+	if got := bridge.injectOrchestratorMcpServerForRequest(raw, "", ""); string(got) != string(raw) {
 		t.Fatalf("disabled host policy should block ACP injection: %s", got)
 	}
-	if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
-		t.Fatalf("writeOrchestratorMcpPolicy(true): %v", err)
+	if err := persistOrchestratorPolicy(sockDir, true, false); err != nil {
+		t.Fatalf("persistOrchestratorPolicy(true): %v", err)
 	}
 
 	// Opt-out via MONKEYMUX_ORCHESTRATOR_MCP=0 disables ACP injection.
 	osEnvironSlice = func() []string { return []string{orchestratorMcpEnableEnvVar + "=0"} }
-	if got := bridge.injectOrchestratorMcpServer(raw); string(got) != string(raw) {
+	if got := bridge.injectOrchestratorMcpServerForRequest(raw, "", ""); string(got) != string(raw) {
 		t.Fatalf("opt-out should disable ACP injection: %s", got)
 	}
 }
@@ -655,7 +655,7 @@ func TestOrchestratorAcpTranscriptExtraction(t *testing.T) {
 		{
 			sessionID: "sess-1",
 			prompt:    true,
-			data:      json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"sess-1","prompt":[{"type":"text","text":"Run tests"}]}}`),
+			data:      json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Run tests"}}}}`),
 		},
 		{
 			sessionID: "sess-1",
@@ -668,7 +668,7 @@ func TestOrchestratorAcpTranscriptExtraction(t *testing.T) {
 			data:      json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All 42 tests passed."}}}}`),
 		},
 	}
-	snap := b.orchestratorTranscriptSnapshot(10, 4096)
+	snap := b.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{}, 10, 4096)
 	if len(snap.Items) != 3 {
 		t.Fatalf("expected 3 transcript items, got %+v", snap.Items)
 	}
@@ -703,7 +703,7 @@ func TestOrchestratorAcpTranscriptExtraction(t *testing.T) {
 			data:      json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v2","update":{"sessionUpdate":"agent_message","messageId":"m2","content":[{"type":"text","text":"Second message"}]}}}`),
 		},
 	}
-	v2Snap := bV2.orchestratorTranscriptSnapshot(10, 4096)
+	v2Snap := bV2.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{}, 10, 4096)
 	if len(v2Snap.Items) != 2 {
 		t.Fatalf("expected 2 distinct v2 messages, got %+v", v2Snap.Items)
 	}
@@ -799,7 +799,7 @@ func TestOrchestratorAcpTranscriptTitleTruncationBudget(t *testing.T) {
 	b.nextSequence = 1
 	b.transcript.serial = 1
 
-	snap := b.orchestratorTranscriptSnapshot(10, 256)
+	snap := b.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{}, 10, 256)
 	if !snap.Truncated {
 		t.Fatal("expected oversized tool-call title snapshot to report Truncated=true")
 	}
@@ -865,7 +865,7 @@ func TestOrchestratorAcpPendingOptionsSubagentsAndIncrementalCursor(t *testing.T
 	b.nextSequence = 1
 	b.transcript.serial = 1
 
-	snap := b.orchestratorTranscriptSnapshot(10, 4096)
+	snap := b.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{}, 10, 4096)
 	if len(snap.PendingRequests) != 2 {
 		t.Fatalf("expected 2 pending requests, got %+v", snap.PendingRequests)
 	}
