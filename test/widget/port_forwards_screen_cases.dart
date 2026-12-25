@@ -19,24 +19,6 @@ import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 
-PortForward _buildPortForward({
-  required int id,
-  required int hostId,
-  required String name,
-  String forwardType = 'local',
-}) => PortForward(
-  id: id,
-  hostId: hostId,
-  name: name,
-  localHost: '127.0.0.1',
-  localPort: 8080,
-  remoteHost: 'example.com',
-  remotePort: 80,
-  forwardType: forwardType,
-  autoStart: false,
-  createdAt: DateTime(2026),
-);
-
 Host _buildHost({required int id, required String label}) =>
     testHost(id: id, label: label, hostname: 'example.com', username: 'user');
 
@@ -51,18 +33,29 @@ void registerWidgetPortForwardsScreenTests() {
       hostRepository = MockHostRepository();
     });
 
-    Widget buildWidget() => ProviderScope(
+    Widget buildWidget({
+      SocksBrowserRoutingSupport? socksSupport,
+      Widget app = const MaterialApp(home: PortForwardsScreen()),
+    }) => ProviderScope(
       overrides: [
         portForwardRepositoryProvider.overrideWithValue(portForwardRepository),
         hostRepositoryProvider.overrideWithValue(hostRepository),
+        if (socksSupport != null)
+          socksBrowserRoutingSupportProvider.overrideWithValue(
+            AsyncData(socksSupport),
+          ),
       ],
-      child: const MaterialApp(home: PortForwardsScreen()),
+      child: app,
     );
 
     group('PortForwardsScreen', () {
       testWidgets('shows port forwards grouped by host', (tester) async {
         final host = _buildHost(id: 1, label: 'My Server');
-        final pf = _buildPortForward(id: 1, hostId: 1, name: 'Web Forward');
+        final pf = testPortForward(
+          hostId: 1,
+          name: 'Web Forward',
+          autoStart: false,
+        );
 
         when(portForwardRepository.watchAll)
             .thenAnswer((_) => Stream.value([pf]));
@@ -80,16 +73,17 @@ void registerWidgetPortForwardsScreenTests() {
         tester,
       ) async {
         final host = _buildHost(id: 1, label: 'My Server');
-        final localForward = _buildPortForward(
-          id: 1,
+        final localForward = testPortForward(
           hostId: 1,
           name: 'Web Forward',
+          autoStart: false,
         );
-        final remoteForward = _buildPortForward(
+        final remoteForward = testPortForward(
           id: 2,
           hostId: 1,
           name: 'Remote Forward',
           forwardType: 'remote',
+          autoStart: false,
         );
 
         when(portForwardRepository.watchAll)
@@ -105,28 +99,21 @@ void registerWidgetPortForwardsScreenTests() {
 
       testWidgets('opens SOCKS forwards in the routed browser', (tester) async {
         final host = _buildHost(id: 1, label: 'My Server');
-        final socksForward = _buildPortForward(
+        final socksForward = testPortForward(
           id: 3,
           hostId: 1,
           name: 'Office',
           forwardType: 'dynamic',
+          autoStart: false,
         );
         when(portForwardRepository.watchAll)
             .thenAnswer((_) => Stream.value([socksForward]));
         when(hostRepository.watchAll).thenAnswer((_) => Stream.value([host]));
 
         await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              portForwardRepositoryProvider.overrideWithValue(
-                portForwardRepository,
-              ),
-              hostRepositoryProvider.overrideWithValue(hostRepository),
-              socksBrowserRoutingSupportProvider.overrideWithValue(
-                const AsyncData(SocksBrowserRoutingSupport.supported),
-              ),
-            ],
-            child: MaterialApp.router(
+          buildWidget(
+            socksSupport: SocksBrowserRoutingSupport.supported,
+            app: MaterialApp.router(
               routerConfig: GoRouter(
                 routes: [
                   GoRoute(
@@ -172,30 +159,18 @@ void registerWidgetPortForwardsScreenTests() {
       ]) {
         testWidgets('notes SOCKS rows when ${support.name}', (tester) async {
           final host = _buildHost(id: 1, label: 'My Server');
-          final socksForward = _buildPortForward(
+          final socksForward = testPortForward(
             id: 3,
             hostId: 1,
             name: 'Office',
             forwardType: 'dynamic',
+            autoStart: false,
           );
           when(portForwardRepository.watchAll)
               .thenAnswer((_) => Stream.value([socksForward]));
           when(hostRepository.watchAll).thenAnswer((_) => Stream.value([host]));
 
-          await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                portForwardRepositoryProvider.overrideWithValue(
-                  portForwardRepository,
-                ),
-                hostRepositoryProvider.overrideWithValue(hostRepository),
-                socksBrowserRoutingSupportProvider.overrideWithValue(
-                  AsyncData(support),
-                ),
-              ],
-              child: const MaterialApp(home: PortForwardsScreen()),
-            ),
-          );
+          await tester.pumpWidget(buildWidget(socksSupport: support));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 100));
 
@@ -223,7 +198,11 @@ void registerWidgetPortForwardsScreenTests() {
         expect(find.text('no forwards yet'), findsOneWidget);
 
         final host = _buildHost(id: 1, label: 'Server');
-        final pf = _buildPortForward(id: 1, hostId: 1, name: 'SSH Tunnel');
+        final pf = testPortForward(
+          hostId: 1,
+          name: 'SSH Tunnel',
+          autoStart: false,
+        );
         controller.add([pf]);
         // Host provider is a broadcast stream; swap in a controller for hosts too
         when(hostRepository.watchAll).thenAnswer((_) => Stream.value([host]));
@@ -240,14 +219,8 @@ void registerWidgetPortForwardsScreenTests() {
             .thenAnswer((_) => Stream.value(const <Host>[]));
 
         await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              portForwardRepositoryProvider.overrideWithValue(
-                portForwardRepository,
-              ),
-              hostRepositoryProvider.overrideWithValue(hostRepository),
-            ],
-            child: MaterialApp.router(
+          buildWidget(
+            app: MaterialApp.router(
               routerConfig: GoRouter(
                 routes: [
                   GoRoute(

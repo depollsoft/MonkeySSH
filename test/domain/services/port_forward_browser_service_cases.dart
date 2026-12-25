@@ -3,45 +3,29 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/port_proxy_name.dart';
 import 'package:monkeyssh/domain/services/port_forward_browser_service.dart';
 
-PortForward _buildPortForward({
-  String forwardType = 'local',
-  String localHost = '127.0.0.1',
-  int localPort = 8080,
-}) => PortForward(
-  id: 1,
-  name: 'Web',
-  hostId: 1,
-  forwardType: forwardType,
-  localHost: localHost,
-  localPort: localPort,
-  remoteHost: 'localhost',
-  remotePort: 80,
-  autoStart: false,
-  createdAt: DateTime(2026),
-);
+import '../../helpers/test_fixtures.dart';
 
 /// Registers tests from port_forward_browser_service_test.dart.
 void registerUnitDomainServicesPortForwardBrowserServiceTests() {
   group('port_forward_browser_service', () {
     group('canOpenPortForwardInBrowser', () {
       test('allows only local loopback forwards', () {
-        expect(canOpenPortForwardInBrowser(_buildPortForward()), isTrue);
+        expect(canOpenPortForwardInBrowser(testPortForward()), isTrue);
         expect(
-          canOpenPortForwardInBrowser(_buildPortForward(forwardType: 'remote')),
+          canOpenPortForwardInBrowser(testPortForward(forwardType: 'remote')),
           isFalse,
         );
         expect(
           canOpenPortForwardInBrowser(
-            _buildPortForward(localHost: '192.168.1.20'),
+            testPortForward(localHost: '192.168.1.20'),
           ),
           isFalse,
         );
         expect(
-          canOpenPortForwardInBrowser(_buildPortForward(localPort: 0)),
+          canOpenPortForwardInBrowser(testPortForward(localPort: 0)),
           isFalse,
         );
       });

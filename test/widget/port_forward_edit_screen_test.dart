@@ -16,6 +16,7 @@ import 'package:monkeyssh/presentation/widgets/host_port_forward_editor_sheet.da
 
 import '../helpers/mocks.dart';
 import '../helpers/terminal_session_fixture.dart';
+import '../helpers/test_fixtures.dart' show testPortForward;
 
 class _MockPortForwardRepository extends Mock
     implements PortForwardRepository {}
@@ -130,17 +131,11 @@ void main() {
       if (attempts++ == 0) {
         throw Exception('read failed');
       }
-      return PortForward(
+      return testPortForward(
         id: 999,
         name: 'Recovered forward',
-        hostId: 10,
-        forwardType: 'local',
-        localHost: '127.0.0.1',
-        localPort: 8080,
-        remoteHost: 'localhost',
         remotePort: 3000,
         autoStart: false,
-        createdAt: DateTime(2026),
       );
     });
     await tester.pumpWidget(
@@ -193,18 +188,8 @@ void main() {
         );
         when(hostRepository.getAll).thenAnswer((_) async => [_host()]);
         when(() => portForwardRepository.getById(11)).thenAnswer(
-          (_) async => PortForward(
-            id: 11,
-            name: 'Web preview',
-            hostId: 10,
-            forwardType: 'local',
-            localHost: '127.0.0.1',
-            localPort: 8080,
-            remoteHost: 'localhost',
-            remotePort: 3000,
-            autoStart: true,
-            createdAt: DateTime(2026),
-          ),
+          (_) async =>
+              testPortForward(id: 11, name: 'Web preview', remotePort: 3000),
         );
         when(() => portForwardRepository.insert(any()))
             .thenAnswer((_) async => 11);
@@ -394,17 +379,11 @@ void main() {
   testWidgets(
     'an existing auto-start rule turned into SOCKS keeps auto-start',
     (tester) async {
-      final existing = PortForward(
+      final existing = testPortForward(
         id: 4,
         name: 'Grafana',
-        hostId: 10,
-        forwardType: 'local',
-        localHost: '127.0.0.1',
         localPort: 3000,
-        remoteHost: 'localhost',
         remotePort: 3000,
-        autoStart: true,
-        createdAt: DateTime(2026),
       );
       registerFallbackValue(existing);
       final portForwardRepository = _MockPortForwardRepository();

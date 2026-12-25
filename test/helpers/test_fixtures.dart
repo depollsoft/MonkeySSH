@@ -161,6 +161,48 @@ class NoopHomeScreenShortcutService extends HomeScreenShortcutService {
   Future<void> dispose() async {}
 }
 
+/// Builds a local [PortForward] that starts with its host.
+PortForward testPortForward({
+  int id = 1,
+  int hostId = 10,
+  String name = 'Web',
+  String forwardType = 'local',
+  String localHost = '127.0.0.1',
+  int localPort = 8080,
+  String remoteHost = 'localhost',
+  int remotePort = 80,
+  bool autoStart = true,
+}) => PortForward(
+  id: id,
+  name: name,
+  hostId: hostId,
+  forwardType: forwardType,
+  localHost: localHost,
+  localPort: localPort,
+  remoteHost: remoteHost,
+  remotePort: remotePort,
+  autoStart: autoStart,
+  createdAt: DateTime(2026),
+);
+
+/// Builds a SOCKS [PortForward] on a port that the system picks.
+PortForward testSocksForward({
+  int id = 7,
+  int hostId = 42,
+  String name = 'Office',
+  String localHost = '127.0.0.1',
+}) => testPortForward(
+  id: id,
+  hostId: hostId,
+  name: name,
+  forwardType: 'dynamic',
+  localHost: localHost,
+  localPort: 0,
+  remoteHost: '',
+  remotePort: 0,
+  autoStart: false,
+);
+
 /// Builds a [Host] fixture with sensible defaults for all required columns.
 Host testHost({
   int id = 1,

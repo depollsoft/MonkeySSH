@@ -11,7 +11,6 @@ import 'package:monkeyssh/app/routes.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/port_forward_repository.dart';
-import 'package:monkeyssh/domain/services/port_forward_browser_service.dart';
 import 'package:monkeyssh/domain/services/socks_browser_proxy_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
@@ -20,105 +19,9 @@ import 'package:monkeyssh/presentation/widgets/brand_list_skeleton.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_port_forwards_sheet.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/recording_ssh_session.dart';
+import '../helpers/test_fixtures.dart';
 import '../helpers/view_size.dart';
-
-class _MockPortForwardRepository extends Mock
-    implements PortForwardRepository {}
-
-class _LiveTestSession extends SshSession {
-  _LiveTestSession({
-    required super.connectionId,
-    required super.hostId,
-    required super.client,
-  }) : super(
-         config: const SshConnectionConfig(
-           hostname: 'example.com',
-           port: 22,
-           username: 'user',
-         ),
-       );
-
-  final Map<int, ActiveTunnelInfo> tunnels = {};
-  final changes = StreamController<void>.broadcast();
-  final List<int> starts = [];
-  final List<int> stops = [];
-
-  @override
-  List<ActiveTunnelInfo> get activeTunnels => tunnels.values.toList();
-
-  @override
-  Stream<void> get portForwardChanges => changes.stream;
-
-  @override
-  Future<bool> startLocalForward({
-    required int portForwardId,
-    required String localHost,
-    required int localPort,
-    required String remoteHost,
-    required int remotePort,
-  }) async {
-    starts.add(portForwardId);
-    tunnels[portForwardId] = ActiveTunnelInfo(
-      portForwardId: portForwardId,
-      localHost: localHost,
-      localPort: localPort,
-      browserHost: portForwardBrowserHostForPortForwardId(portForwardId),
-      browserPort: localPort,
-      remoteHost: remoteHost,
-      remotePort: remotePort,
-      isLocal: true,
-    );
-    changes.add(null);
-    return true;
-  }
-
-  @override
-  Future<bool> startRemoteForward({
-    required int portForwardId,
-    required String remoteHost,
-    required int remotePort,
-    required String localHost,
-    required int localPort,
-  }) async {
-    starts.add(portForwardId);
-    tunnels[portForwardId] = ActiveTunnelInfo(
-      portForwardId: portForwardId,
-      localHost: localHost,
-      localPort: localPort,
-      remoteHost: remoteHost,
-      remotePort: remotePort,
-      isLocal: false,
-    );
-    changes.add(null);
-    return true;
-  }
-
-  @override
-  Future<bool> startDynamicForward({
-    required int portForwardId,
-    required int localPort,
-  }) async {
-    starts.add(portForwardId);
-    tunnels[portForwardId] = ActiveTunnelInfo(
-      portForwardId: portForwardId,
-      localHost: '127.0.0.1',
-      localPort: localPort == 0 ? 41080 : localPort,
-      remoteHost: '',
-      remotePort: 0,
-      isLocal: true,
-      isDynamic: true,
-    );
-    changes.add(null);
-    return true;
-  }
-
-  @override
-  Future<void> stopForward(int portForwardId) async {
-    stops.add(portForwardId);
-    tunnels.remove(portForwardId);
-    changes.add(null);
-  }
-}
 
 class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   _TestActiveSessionsNotifier(
@@ -178,33 +81,21 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
       .toList(growable: false);
 }
 
-Host _host({bool autoForwardPorts = false}) => Host(
+Host _host({bool autoForwardPorts = false}) => testHost(
   id: 10,
   label: 'Dev box',
   hostname: 'example.com',
-  port: 22,
   username: 'user',
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
   autoForwardPorts: autoForwardPorts,
-  isFavorite: false,
-  autoConnectRequiresConfirmation: false,
-  sortOrder: 0,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
 Widget _buildSheetHost({
-  required _LiveTestSession session,
+  required RecordingSshSession session,
   required _TestActiveSessionsNotifier notifier,
   required PortForwardRepository portForwardRepository,
   required HostRepository hostRepository,
   required Stream<Host?> hostStream,
+  Future<void> Function(ActiveTunnelInfo tunnel)? onOpenInBrowser,
 }) => ProviderScope(
   overrides: [
     portForwardRepositoryProvider.overrideWithValue(portForwardRepository),
@@ -222,7 +113,7 @@ Widget _buildSheetHost({
               hostId: session.hostId,
               connectionId: session.connectionId,
               session: session,
-              onOpenInBrowser: (_) async {},
+              onOpenInBrowser: onOpenInBrowser ?? (_) async {},
             ),
           ),
           child: const Text('Open'),
@@ -232,32 +123,17 @@ Widget _buildSheetHost({
   ),
 );
 
-PortForward _portForward() => PortForward(
-  id: 1,
-  name: 'Web preview',
-  hostId: 10,
-  forwardType: 'local',
-  localHost: '127.0.0.1',
-  localPort: 8080,
-  remoteHost: 'localhost',
-  remotePort: 3000,
-  autoStart: true,
-  createdAt: DateTime(2026),
-);
+PortForward _portForward() =>
+    testPortForward(name: 'Web preview', remotePort: 3000);
 
 void registerTerminalPortForwardsSheetTests() {
   group('terminal_port_forwards_sheet', () {
     testWidgets('a link hold shows detection paused with a start action', (
       tester,
     ) async {
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       final hostRepository = MockHostRepository();
-      final session = _LiveTestSession(
-        connectionId: 7,
-        hostId: 10,
-        client: MockSshClient(),
-      );
-      addTearDown(session.changes.close);
+      final session = RecordingSshSession();
       final notifier = _TestActiveSessionsNotifier([session])
         ..heldAutomaticForwardHostIds.add(10);
       when(() => portForwardRepository.watchByHostId(session.hostId))
@@ -319,14 +195,9 @@ void registerTerminalPortForwardsSheetTests() {
     testWidgets('closing releases host streams and reopening loads again', (
       tester,
     ) async {
-      final repository = _MockPortForwardRepository();
+      final repository = MockPortForwardRepository();
       final hostRepository = MockHostRepository();
-      final session = _LiveTestSession(
-        connectionId: 7,
-        hostId: 10,
-        client: MockSshClient(),
-      );
-      addTearDown(session.changes.close);
+      final session = RecordingSshSession();
       var hostListens = 0;
       var forwardListens = 0;
       var hostCancels = 0;
@@ -374,7 +245,7 @@ void registerTerminalPortForwardsSheetTests() {
       tester,
     ) async {
       useViewSize(tester, const Size(390, 844));
-      final repository = _MockPortForwardRepository();
+      final repository = MockPortForwardRepository();
       when(() => repository.getById(1)).thenAnswer((_) async => _portForward());
       when(() => repository.getById(11)).thenAnswer(
         (_) async => _portForward().copyWith(
@@ -387,16 +258,8 @@ void registerTerminalPortForwardsSheetTests() {
         ),
       );
       final insertCompleter = Completer<int>();
-      final session = _LiveTestSession(
-        connectionId: 7,
-        hostId: 10,
-        client: MockSshClient(),
-      );
-      final automaticOwner = _LiveTestSession(
-        connectionId: 8,
-        hostId: 10,
-        client: MockSshClient(),
-      );
+      final session = RecordingSshSession();
+      final automaticOwner = RecordingSshSession(connectionId: 8);
       final openedTunnels = <ActiveTunnelInfo>[];
       automaticOwner.tunnels[-3000] = const ActiveTunnelInfo(
         portForwardId: -3000,
@@ -421,43 +284,19 @@ void registerTerminalPortForwardsSheetTests() {
         isLocal: true,
         isAutomatic: true,
       );
-      addTearDown(session.changes.close);
-      addTearDown(automaticOwner.changes.close);
       when(() => repository.watchByHostId(session.hostId))
           .thenAnswer((_) => Stream.value([_portForward()]));
       when(() => repository.insert(any()))
           .thenAnswer((_) => insertCompleter.future);
 
       await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            portForwardRepositoryProvider.overrideWithValue(repository),
-            hostByIdProvider(session.hostId)
-                .overrideWith((ref) => Stream.value(_host())),
-            activeSessionsProvider.overrideWith(
-              () => _TestActiveSessionsNotifier([session, automaticOwner]),
-            ),
-          ],
-          child: MaterialApp(
-            home: Scaffold(
-              body: Builder(
-                builder: (context) => FilledButton(
-                  onPressed: () => unawaited(
-                    showTerminalPortForwardsSheet(
-                      context: context,
-                      hostId: session.hostId,
-                      connectionId: session.connectionId,
-                      session: session,
-                      onOpenInBrowser: (tunnel) async {
-                        openedTunnels.add(tunnel);
-                      },
-                    ),
-                  ),
-                  child: const Text('Open'),
-                ),
-              ),
-            ),
-          ),
+        _buildSheetHost(
+          session: session,
+          notifier: _TestActiveSessionsNotifier([session, automaticOwner]),
+          portForwardRepository: repository,
+          hostRepository: MockHostRepository(),
+          hostStream: Stream.value(_host()),
+          onOpenInBrowser: (tunnel) async => openedTunnels.add(tunnel),
         ),
       );
 
@@ -579,14 +418,9 @@ void registerTerminalPortForwardsSheetTests() {
       'auto-forward switch persists the host setting and reconfigures',
       (tester) async {
         useViewSize(tester, const Size(390, 844));
-        final portForwardRepository = _MockPortForwardRepository();
+        final portForwardRepository = MockPortForwardRepository();
         final hostRepository = MockHostRepository();
-        final session = _LiveTestSession(
-          connectionId: 7,
-          hostId: 10,
-          client: MockSshClient(),
-        );
-        addTearDown(session.changes.close);
+        final session = RecordingSshSession();
         final hosts = StreamController<Host?>.broadcast();
         addTearDown(hosts.close);
         final notifier = _TestActiveSessionsNotifier([session]);
@@ -604,36 +438,15 @@ void registerTerminalPortForwardsSheetTests() {
         });
 
         await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              portForwardRepositoryProvider.overrideWithValue(
-                portForwardRepository,
-              ),
-              hostRepositoryProvider.overrideWithValue(hostRepository),
-              hostByIdProvider(session.hostId).overrideWith((ref) async* {
-                yield _host();
-                yield* hosts.stream;
-              }),
-              activeSessionsProvider.overrideWith(() => notifier),
-            ],
-            child: MaterialApp(
-              home: Scaffold(
-                body: Builder(
-                  builder: (context) => FilledButton(
-                    onPressed: () => unawaited(
-                      showTerminalPortForwardsSheet(
-                        context: context,
-                        hostId: session.hostId,
-                        connectionId: session.connectionId,
-                        session: session,
-                        onOpenInBrowser: (_) async {},
-                      ),
-                    ),
-                    child: const Text('Open'),
-                  ),
-                ),
-              ),
-            ),
+          _buildSheetHost(
+            session: session,
+            notifier: notifier,
+            portForwardRepository: portForwardRepository,
+            hostRepository: hostRepository,
+            hostStream: () async* {
+              yield _host();
+              yield* hosts.stream;
+            }(),
           ),
         );
 
@@ -670,19 +483,9 @@ void registerTerminalPortForwardsSheetTests() {
         'turning off detection keeps share holds (disconnect=$disconnect)',
         (tester) async {
           final hostRepository = MockHostRepository();
-          final portForwardRepository = _MockPortForwardRepository();
-          final session = _LiveTestSession(
-            connectionId: 7,
-            hostId: 10,
-            client: MockSshClient(),
-          );
-          final sibling = _LiveTestSession(
-            connectionId: 8,
-            hostId: 10,
-            client: MockSshClient(),
-          );
-          addTearDown(session.changes.close);
-          addTearDown(sibling.changes.close);
+          final portForwardRepository = MockPortForwardRepository();
+          final session = RecordingSshSession();
+          final sibling = RecordingSshSession(connectionId: 8);
           final notifier = _TestActiveSessionsNotifier([session, sibling]);
           final save = Completer<bool>();
           when(() => portForwardRepository.watchByHostId(10))
@@ -690,35 +493,12 @@ void registerTerminalPortForwardsSheetTests() {
           when(() => hostRepository.setAutoForwardPorts(10, enabled: false))
               .thenAnswer((_) => save.future);
           await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                portForwardRepositoryProvider.overrideWithValue(
-                  portForwardRepository,
-                ),
-                hostRepositoryProvider.overrideWithValue(hostRepository),
-                hostByIdProvider(10).overrideWith(
-                  (_) => Stream.value(_host(autoForwardPorts: true)),
-                ),
-                activeSessionsProvider.overrideWith(() => notifier),
-              ],
-              child: MaterialApp(
-                home: Builder(
-                  builder: (context) => Scaffold(
-                    body: TextButton(
-                      onPressed: () => unawaited(
-                        showTerminalPortForwardsSheet(
-                          context: context,
-                          hostId: 10,
-                          connectionId: 7,
-                          session: session,
-                          onOpenInBrowser: (_) async {},
-                        ),
-                      ),
-                      child: const Text('Open'),
-                    ),
-                  ),
-                ),
-              ),
+            _buildSheetHost(
+              session: session,
+              notifier: notifier,
+              portForwardRepository: portForwardRepository,
+              hostRepository: hostRepository,
+              hostStream: Stream.value(_host(autoForwardPorts: true)),
             ),
           );
           await tester.tap(find.text('Open'));
@@ -739,14 +519,9 @@ void registerTerminalPortForwardsSheetTests() {
     testWidgets('auto-forward switch stays usable while saved forwards load', (
       tester,
     ) async {
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       final hostRepository = MockHostRepository();
-      final session = _LiveTestSession(
-        connectionId: 7,
-        hostId: 10,
-        client: MockSshClient(),
-      );
-      addTearDown(session.changes.close);
+      final session = RecordingSshSession();
       final notifier = _TestActiveSessionsNotifier([session]);
 
       // Saved forwards never resolve, so the sheet stays in its loading state.
@@ -789,14 +564,9 @@ void registerTerminalPortForwardsSheetTests() {
     testWidgets('auto-forward subtitle reflects a disconnected session', (
       tester,
     ) async {
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       final hostRepository = MockHostRepository();
-      final session = _LiveTestSession(
-        connectionId: 7,
-        hostId: 10,
-        client: MockSshClient(),
-      );
-      addTearDown(session.changes.close);
+      final session = RecordingSshSession();
 
       when(() => portForwardRepository.watchByHostId(session.hostId))
           .thenAnswer((_) => Stream.value([_portForward()]));
@@ -825,14 +595,9 @@ void registerTerminalPortForwardsSheetTests() {
     testWidgets('dismissing the sheet mid-save still reconfigures sessions', (
       tester,
     ) async {
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       final hostRepository = MockHostRepository();
-      final session = _LiveTestSession(
-        connectionId: 7,
-        hostId: 10,
-        client: MockSshClient(),
-      );
-      addTearDown(session.changes.close);
+      final session = RecordingSshSession();
       final notifier = _TestActiveSessionsNotifier([session]);
       final saveCompleter = Completer<bool>();
 
@@ -874,28 +639,12 @@ void registerTerminalPortForwardsSheetTests() {
       expect(notifier.reconfiguredHostIds, [10]);
     });
 
-    testWidgets('SOCKS rule shows its listener and opens the routed browser', (
-      tester,
-    ) async {
-      final repository = _MockPortForwardRepository();
-      final session = _LiveTestSession(
-        connectionId: 7,
-        hostId: 10,
-        client: MockSshClient(),
-      );
-      addTearDown(session.changes.close);
-      final socksForward = PortForward(
-        id: 5,
-        name: 'Office',
-        hostId: 10,
-        forwardType: 'dynamic',
-        localHost: '127.0.0.1',
-        localPort: 0,
-        remoteHost: '',
-        remotePort: 0,
-        autoStart: false,
-        createdAt: DateTime(2026),
-      );
+    /// Shows a sheet with one stopped SOCKS forward, in an app whose browser
+    /// route names the forward and its host.
+    Future<RecordingSshSession> pumpSocksSheet(WidgetTester tester) async {
+      final repository = MockPortForwardRepository();
+      final session = RecordingSshSession();
+      final socksForward = testSocksForward(id: 5, hostId: 10);
       when(() => repository.getById(5)).thenAnswer((_) async => socksForward);
       when(() => repository.watchByHostId(10))
           .thenAnswer((_) => Stream.value([socksForward]));
@@ -947,6 +696,13 @@ void registerTerminalPortForwardsSheetTests() {
           child: MaterialApp.router(routerConfig: router),
         ),
       );
+      return session;
+    }
+
+    testWidgets('SOCKS rule shows its listener and opens the routed browser', (
+      tester,
+    ) async {
+      final session = await pumpSocksSheet(tester);
 
       await tester.tap(find.text('Open'));
       await tester.pumpAndSettle();
@@ -968,75 +724,7 @@ void registerTerminalPortForwardsSheetTests() {
       tester,
     ) async {
       final semantics = tester.ensureSemantics();
-      final repository = _MockPortForwardRepository();
-      final session = _LiveTestSession(
-        connectionId: 7,
-        hostId: 10,
-        client: MockSshClient(),
-      );
-      addTearDown(session.changes.close);
-      when(() => repository.watchByHostId(10)).thenAnswer(
-        (_) => Stream.value([
-          PortForward(
-            id: 5,
-            name: 'Office',
-            hostId: 10,
-            forwardType: 'dynamic',
-            localHost: '127.0.0.1',
-            localPort: 0,
-            remoteHost: '',
-            remotePort: 0,
-            autoStart: false,
-            createdAt: DateTime(2026),
-          ),
-        ]),
-      );
-      final router = GoRouter(
-        routes: [
-          GoRoute(
-            path: '/',
-            builder: (context, state) => Scaffold(
-              body: FilledButton(
-                onPressed: () => unawaited(
-                  showTerminalPortForwardsSheet(
-                    context: context,
-                    hostId: 10,
-                    connectionId: 7,
-                    session: session,
-                    onOpenInBrowser: (_) async {},
-                  ),
-                ),
-                child: const Text('Open'),
-              ),
-            ),
-          ),
-          GoRoute(
-            path: '/port-forwards/browser',
-            name: Routes.portForwardBrowser,
-            builder: (context, state) {
-              final launch = state.extra! as PortForwardBrowserSocksLaunch;
-              return Text('socks ${launch.portForward.name}');
-            },
-          ),
-        ],
-      );
-      addTearDown(router.dispose);
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            portForwardRepositoryProvider.overrideWithValue(repository),
-            hostRepositoryProvider.overrideWithValue(MockHostRepository()),
-            hostByIdProvider(10).overrideWith((ref) => Stream.value(_host())),
-            activeSessionsProvider.overrideWith(
-              () => _TestActiveSessionsNotifier([session]),
-            ),
-            socksBrowserRoutingSupportProvider.overrideWithValue(
-              const AsyncData(SocksBrowserRoutingSupport.supported),
-            ),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
+      final session = await pumpSocksSheet(tester);
 
       await tester.tap(find.text('Open'));
       await tester.pumpAndSettle();
@@ -1048,7 +736,7 @@ void registerTerminalPortForwardsSheetTests() {
 
       await tester.tap(find.text('Office'));
       await tester.pumpAndSettle();
-      expect(find.text('socks Office'), findsOneWidget);
+      expect(find.text('socks Office via Dev box'), findsOneWidget);
       // The browser starts the forward; the sheet does not.
       expect(session.starts, isEmpty);
       semantics.dispose();
