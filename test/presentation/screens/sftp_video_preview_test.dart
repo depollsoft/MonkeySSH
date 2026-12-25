@@ -60,7 +60,11 @@ class _Player extends ValueNotifier<VideoPlayerValue>
     seeks.add(position);
     if (failsToSeek) throw PlatformException(code: 'seek');
     await holdSeek?.future;
-    if (!disposed) value = value.copyWith(position: position);
+    if (disposed) return;
+    value = value.copyWith(
+      position: position,
+      isCompleted: position == value.duration,
+    );
   }
 
   @override
@@ -378,6 +382,79 @@ void main() {
     expect(players.last.value.isPlaying, isTrue);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('playing again from the end minds what happens meanwhile', (
+    tester,
+  ) async {
+    await pump(tester);
+    final player = players.single;
+    await play(tester);
+    await player.seekTo(player.value.duration);
+    await player.pause();
+    await tester.pump();
+    player.holdSeek = Completer<void>();
+    await play(tester);
+    // Loading goes on while the player rewinds.
+    player.value = player.value.copyWith(
+      buffered: [DurationRange(Duration.zero, const Duration(seconds: 5))],
+    );
+    move(tester, leave);
+    player.holdSeek!.complete();
+    await tester.pump();
+    expect(player.value.position, Duration.zero);
+    expect(player.value.isPlaying, isFalse);
+    move(tester, comeBack);
+    await tester.pump();
+    expect(player.value.isPlaying, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a failed player does not count as paused', (tester) async {
+    await pump(tester);
+    await play(tester);
+    source.failure.value = SftpAbortError('SFTP channel closed');
+    players.single.value = const VideoPlayerValue.erroneous('gone');
+    await tester.pump();
+    move(tester, leave);
+    move(tester, comeBack);
+    await tester.pump();
+    await tester.tap(find.text('Try again'));
+    await tester.pumpAndSettle();
+    expect(players.last.value.isPlaying, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final leaves in [false, true]) {
+    testWidgets(
+      leaves
+          ? 'saving opens nothing after the page was left'
+          : 'pressing Save twice saves once',
+      (tester) async {
+        playerFails = true;
+        await pump(tester, pushed: true);
+        expect(tester.takeException(), isNotNull);
+        source.failure.value = SftpAbortError('SFTP channel closed');
+        source.holdReconnect = Completer<void>();
+        await tester.pump();
+        await tester.tap(find.text('Save copy'));
+        await tester.pump();
+        if (leaves) {
+          await tester.binding.handlePopRoute();
+        } else {
+          await tester.tap(find.text('Save copy'));
+        }
+        await tester.pump(const Duration(milliseconds: 20));
+        source.holdReconnect!.complete();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(
+          find.text('Downloading video', skipOffstage: false),
+          leaves ? findsNothing : findsOneWidget,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
 
   testWidgets('one lost server is replaced once', (tester) async {
     await pump(tester);

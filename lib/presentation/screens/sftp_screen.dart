@@ -4731,6 +4731,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
 
   /// Whether [_syncPlayer] last told the player to play.
   var _toldToPlay = false;
+  var _completed = false;
   var _tooLarge = false;
   var _loads = 0;
 
@@ -4776,6 +4777,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
       final value = _controller?.value;
       if (_toldToPlay &&
           value != null &&
+          value.isInitialized &&
           !value.isPlaying &&
           !value.isBuffering) {
         // Something else, such as a phone call, has stopped it.
@@ -4806,19 +4808,21 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
   Future<void> _syncPlayer() async {
     final controller = _controller;
     if (controller == null || !controller.value.isInitialized) return;
-    bool play;
-    do {
-      play = _toldToPlay = _shouldPlay;
-      try {
-        await (play ? controller.play() : controller.pause());
-      } on PlatformException catch (error) {
-        if (_isOpen && identical(controller, _controller)) {
-          await _handlePlayerError(error.message);
-        }
-        return;
+    try {
+      final VideoPlayerValue(:position, :duration) = controller.value;
+      if (_shouldPlay && position >= duration) {
+        // Playing would rewind first, and then play whatever happened since.
+        _toldToPlay = false;
+        await controller.seekTo(Duration.zero);
+        if (!identical(controller, _controller)) return;
       }
-      // Playing from the end seeks first, so a pause may have overtaken it.
-    } while (play && identical(controller, _controller) && !_shouldPlay);
+      _toldToPlay = _shouldPlay;
+      await (_toldToPlay ? controller.play() : controller.pause());
+    } on PlatformException catch (error) {
+      if (_isOpen && identical(controller, _controller)) {
+        await _handlePlayerError(error.message);
+      }
+    }
   }
 
   /// Runs when the page starts to close, which it takes a moment to do.
@@ -4991,7 +4995,9 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
     }
     if (!_restoring && value.isInitialized) {
       _position = value.position;
-      if (value.isCompleted) _wantsPlay = false;
+      // It stays set until a rewind has ended.
+      if (value.isCompleted && !_completed) _wantsPlay = false;
+      _completed = value.isCompleted;
       _watchBuffering(value);
     }
     if (_fullScreen) _leaveFullScreenWhenStalled();
@@ -5473,15 +5479,15 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
 
   Future<void> _exportCachedCopy({bool share = false}) async {
     final source = _source;
-    if (source == null) return;
+    if (source == null || _activeExports > 0) return;
     _activeExports++;
     try {
       if (source.failure.value != null) {
         await _repairSource(source);
-        if (!mounted) return;
+        if (!_isOpen) return;
       }
       final file = await _completeCopy(source);
-      if (file == null || !mounted) return;
+      if (file == null || !mounted || !_isOpen) return;
       final result = await _exportLocalFile(
         context,
         file: file,
