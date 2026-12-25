@@ -3460,6 +3460,14 @@ class AcpTimelineBuilder {
     }
   }
 
+  /// Whether the user message [messageId] is here.
+  bool hasUserMessage(String messageId) => _entries.any(
+    (entry) =>
+        entry is AcpMessageEntry &&
+        entry.role == AcpMessageRole.user &&
+        entry.messageId == messageId,
+  );
+
   /// Whether the agent may still echo a prompt that is here.
   bool get awaitsPromptEcho => _promptEchoes.isNotEmpty;
 

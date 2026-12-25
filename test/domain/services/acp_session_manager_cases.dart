@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/models/acp_active_model.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
@@ -3367,10 +3368,9 @@ void registerDomainServicesAcpSessionManagerTests() {
             ..bridgeStatusInFlightTurnCount = 0
             ..waitForReplay = null;
           await _waitUntil(
-            () => stateOf(manager).promptStatus == AcpPromptStatus.idle,
+            () => textsOf(stateOf(manager)).join() == 'All of it',
           );
           expect(asked(connector), ['session/load']);
-          expect(textsOf(stateOf(manager)), ['All of it']);
         });
 
         test('is not asked for without end when that fails', () async {
@@ -3597,42 +3597,102 @@ void registerDomainServicesAcpSessionManagerTests() {
           },
         );
 
-        test('is not loaded again when its load lost a part', () async {
-          final gate = Completer<void>();
-          final connector = bridge(alsoOnLoad: large);
-          final manager = buildManagerWith(connector);
-          final key = await open(manager);
-          connector.servers['bridge']!.loadAnswerGate = gate.future;
-          manager.loadEarlierMessages(key);
-          await _waitUntil(() => asked(connector).contains('session/load'));
-          for (final status in [
-            MonkeyMuxAcpTransportStatus.reconnecting,
-            MonkeyMuxAcpTransportStatus.connected,
-          ]) {
-            connector
-                .statesFor('bridge')
-                .add(
-                  MonkeyMuxAcpTransportState(
-                    status: status,
-                    bridgeId: 'bridge',
-                    lastDeliveredSequence: 40,
-                  ),
-                );
-          }
-          losesOutput(connector);
-          await _pump();
-          gate.complete();
-          await _waitUntil(
-            () => stateOf(manager).earlierMessages == AcpEarlierMessages.onHost,
+        for (final (who, method) in [
+          ('the host', kAcpHostPromptMethod),
+          ('another device', kAcpPeerPromptMethod),
+        ]) {
+          test('shows what $who asked while it opened', () async {
+            final gate = Completer<void>();
+            final connector = bridge();
+            final replay = connector.waitForReplay!;
+            Map<String, Object?> asks(String text) => {
+              'sessionId': session,
+              'requestId': text,
+              'prompt': [
+                {'type': 'text', 'text': text},
+              ],
+            };
+            connector.waitForReplay = (server) async {
+              server.resumeGate = gate.future;
+              await replay(server);
+            };
+            final manager = buildManagerWith(connector);
+            final opened = open(manager);
+            await _waitUntil(() => connector.servers.isNotEmpty);
+            await _waitUntil(() => asked(connector).isNotEmpty);
+            connector.servers['bridge']!
+              ..pushNotification(method, asks('Go on'))
+              ..pushNotification(method, asks('Never sent'))
+              ..pushNotification(kAcpPeerPromptWithdrawnMethod, const {
+                'sessionId': session,
+                'requestId': 'Never sent',
+              })
+              ..pushUpdate(session, said('Going on'));
+            await _pump();
+            gate.complete();
+            await opened;
+            await _pump();
+            expect(asked(connector), ['session/resume']);
+            expect(textsOf(stateOf(manager)), [
+              'The end, attach 1',
+              'Go on',
+              'Going on',
+            ]);
+            await _waitUntil(
+              () => stateOf(manager).promptStatus == AcpPromptStatus.idle,
+            );
+          });
+        }
+
+        for (final (left, rest) in [
+          ('most', large),
+          ('little', const <Map<String, Object?>>[]),
+        ]) {
+          test(
+            'is not loaded again when its load brought $left of it',
+            () async {
+              final gate = Completer<void>();
+              final connector = bridge(alsoOnLoad: rest);
+              final manager = buildManagerWith(connector);
+              final key = await open(manager);
+              connector.servers['bridge']!.loadAnswerGate = gate.future;
+              manager.loadEarlierMessages(key);
+              await _waitUntil(() => asked(connector).contains('session/load'));
+              for (final status in [
+                MonkeyMuxAcpTransportStatus.reconnecting,
+                MonkeyMuxAcpTransportStatus.connected,
+              ]) {
+                connector
+                    .statesFor('bridge')
+                    .add(
+                      MonkeyMuxAcpTransportState(
+                        status: status,
+                        bridgeId: 'bridge',
+                        lastDeliveredSequence: 40,
+                      ),
+                    );
+              }
+              losesOutput(connector);
+              await _pump();
+              gate.complete();
+              await _waitUntil(
+                () =>
+                    stateOf(manager).earlierMessages ==
+                    AcpEarlierMessages.onHost,
+              );
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+              expect(asked(connector), ['session/resume', 'session/load']);
+              expect(
+                stateOf(manager).earlierMessages,
+                AcpEarlierMessages.onHost,
+              );
+              expect(
+                stateOf(manager).warning?.kind,
+                AcpSessionErrorKind.replayOverflow,
+              );
+            },
           );
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-          expect(asked(connector), ['session/resume', 'session/load']);
-          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
-          expect(
-            stateOf(manager).warning?.kind,
-            AcpSessionErrorKind.replayOverflow,
-          );
-        });
+        }
 
         test('keeps a waiting prompt instead of reopening', () async {
           final connector = bridge();

@@ -7331,6 +7331,15 @@ final class _V2TurnOutcome {
   final Object? error;
 }
 
+/// A prompt from another device, or from the bridge without [peer], that came
+/// while the conversation could not be shown. [messageId] names it there.
+typedef _HeldRemotePrompt = ({
+  List<AcpContentBlock> content,
+  Object? requestId,
+  AcpPeerPrompt? peer,
+  String? messageId,
+});
+
 final class _V2SteerChunkEcho {
   _V2SteerChunkEcho(
     this.blocks, {
@@ -8391,7 +8400,7 @@ class _SessionController {
         _pendingV2SteerTurn == null &&
         _concurrentV1Turn == null &&
         _bridgeTurns.isEmpty &&
-        _heldPeerPrompts.isEmpty &&
+        _heldRemotePrompts.isEmpty &&
         _pendingBridgeSessionSetups.isEmpty &&
         _setupStatus == null &&
         _historyLoadDone == null &&
@@ -9057,12 +9066,13 @@ class _SessionController {
   var _reseedActiveModelFromRemote = false;
   // Questions to the bridge, still unanswered, about whether such a turn runs.
   var _crossedRemotePromptChecks = 0;
-  // Prompts other devices sent while this one was loading the conversation.
-  final _heldPeerPrompts = <AcpPeerPrompt>[];
+  // Prompts from elsewhere that arrived while this device was loading the
+  // conversation.
+  final _heldRemotePrompts = <_HeldRemotePrompt>[];
   // How many of them came before a load was answered. The conversation the
   // load brought may include those, and cannot include the later ones.
-  var _heldPeerPromptsBeforeLoad = 0;
-  static const _maxHeldPeerPrompts = 16;
+  var _heldRemotePromptsBeforeLoad = 0;
+  static const _maxHeldRemotePrompts = 16;
   // The latest prompts shown for other devices, by the ID of the request
   // that carried each, for a steer the agent then declines.
   final _peerPromptMessageIds = <Object, String>{};
@@ -9475,29 +9485,57 @@ class _SessionController {
   }
 
   /// The bridge sent this session a prompt itself.
-  void _onHostPrompt(AcpHostPrompt prompt) => _showRemotePrompt(
+  void _onHostPrompt(AcpHostPrompt prompt) => _onRemotePrompt(
     prompt.sessionId,
     [AcpTextContent(prompt.text)],
     requestId: prompt.requestId,
   );
 
   /// Another device sharing this chat sent the agent a prompt or a steer.
-  void _onPeerPrompt(AcpPeerPrompt prompt) {
-    if (_disposed || prompt.sessionId != _key.acpSessionId) return;
+  void _onPeerPrompt(AcpPeerPrompt prompt) => _onRemotePrompt(
+    prompt.sessionId,
+    prompt.content,
+    requestId: prompt.requestId,
+    peer: prompt,
+  );
+
+  void _onRemotePrompt(
+    String sessionId,
+    List<AcpContentBlock> content, {
+    required Object? requestId,
+    AcpPeerPrompt? peer,
+  }) {
+    if (_disposed || sessionId != _key.acpSessionId) return;
     if (!_historyReplayPublicationHeld) {
-      _showRemotePrompt(
-        prompt.sessionId,
-        prompt.content,
-        requestId: prompt.requestId,
-        peer: prompt,
-      );
+      _showRemotePrompt(content, requestId: requestId, peer: peer);
       return;
     }
     // Shown once the conversation has loaded, unless that already has it.
-    if (_heldPeerPrompts.length < _maxHeldPeerPrompts) {
-      _heldPeerPrompts.add(prompt);
+    if (_heldRemotePrompts.length >= _maxHeldRemotePrompts) return;
+    String? messageId;
+    if (_historyLoadDone == null &&
+        content.isNotEmpty &&
+        peer?.queueId == null) {
+      // The conversation may be here already, and then takes the answer
+      // before the prompt is shown. A load replaces both.
+      _applyReceivedSessionUpdates();
+      messageId = _appendRemotePrompt(content, peer);
     }
+    _heldRemotePrompts.add((
+      content: content,
+      requestId: requestId,
+      peer: peer,
+      messageId: messageId,
+    ));
   }
+
+  String _appendRemotePrompt(
+    List<AcpContentBlock> content,
+    AcpPeerPrompt? peer,
+  ) => peer == null
+      ? _timelineBuilder.appendLocalUserPrompt(content)
+      // The agent may not have echoed this client's own prompt yet.
+      : _timelineBuilder.appendPeerUserPrompt(content);
 
   /// Whether a prompt that has to wait is queued in the bridge, which sends
   /// it, and not here. Every device sharing the chat then shows the same
@@ -10030,12 +10068,15 @@ class _SessionController {
   /// it is sent.
   void _onPeerPromptWithdrawn(AcpPeerPromptWithdrawn withdrawn) {
     if (_disposed || withdrawn.sessionId != _key.acpSessionId) return;
-    final held = _heldPeerPrompts.indexWhere(
+    final held = _heldRemotePrompts.indexWhere(
       (prompt) => prompt.requestId == withdrawn.requestId,
     );
     if (held >= 0) {
-      _heldPeerPrompts.removeAt(held);
-      if (held < _heldPeerPromptsBeforeLoad) _heldPeerPromptsBeforeLoad--;
+      final prompt = _heldRemotePrompts.removeAt(held);
+      if (held < _heldRemotePromptsBeforeLoad) _heldRemotePromptsBeforeLoad--;
+      if (prompt.messageId case final messageId?) {
+        _timelineBuilder.removeLocalUserPrompt(messageId);
+      }
       return;
     }
     final messageId = _peerPromptMessageIds.remove(withdrawn.requestId);
@@ -10082,28 +10123,28 @@ class _SessionController {
   void _holdHistoryReplayPublication() {
     if (_historyReplayPublicationHeld) return;
     _historyReplayPublicationHeld = true;
-    _heldPeerPrompts.clear();
-    _heldPeerPromptsBeforeLoad = 0;
+    _heldRemotePrompts.clear();
+    _heldRemotePromptsBeforeLoad = 0;
   }
 
   /// A load of the conversation was answered, or its replay ended.
   void _noteHistoryLoadAnswered() {
     if (_historyReplayPublicationHeld) {
-      _heldPeerPromptsBeforeLoad = _heldPeerPrompts.length;
+      _heldRemotePromptsBeforeLoad = _heldRemotePrompts.length;
     }
   }
 
-  /// Shows the prompts other devices sent while the conversation loaded.
-  void _showHeldPeerPrompts() {
-    if (_heldPeerPrompts.isEmpty ||
+  /// Shows the prompts from elsewhere that came while the conversation loaded.
+  void _showHeldRemotePrompts() {
+    if (_heldRemotePrompts.isEmpty ||
         _disposed ||
         _historyReplayPublicationHeld) {
       return;
     }
-    final held = List.of(_heldPeerPrompts);
-    final beforeLoad = _heldPeerPromptsBeforeLoad;
-    _heldPeerPrompts.clear();
-    _heldPeerPromptsBeforeLoad = 0;
+    final held = List.of(_heldRemotePrompts);
+    final beforeLoad = _heldRemotePromptsBeforeLoad;
+    _heldRemotePrompts.clear();
+    _heldRemotePromptsBeforeLoad = 0;
     // A load replays the prompts the agent had when it answered, so only a
     // prompt announced before the load's answer can be among them. It is
     // announced before the agent names it, which leaves its text to find it
@@ -10130,15 +10171,22 @@ class _SessionController {
         }
       }
     }
-    for (final prompt in held.skip(firstNew)) {
+    var shown = false;
+    for (final (index, prompt) in held.indexed) {
+      // The load has what the host asked before it was answered, though it
+      // may read differently there.
+      if (index < firstNew || (index < beforeLoad && prompt.peer == null)) {
+        continue;
+      }
+      shown = true;
       _showRemotePrompt(
-        _key.acpSessionId,
         prompt.content,
         requestId: prompt.requestId,
-        peer: prompt,
+        peer: prompt.peer,
+        appendedId: prompt.messageId,
       );
     }
-    if (firstNew < held.length) return;
+    if (shown) return;
     // The conversation shows them all; the turn they started may still run.
     _remotePromptCrossedOwnTurn = true;
     unawaited(_followCrossedRemotePrompt());
@@ -10151,24 +10199,25 @@ class _SessionController {
   /// working until the bridge reports no turn in flight: no response for the
   /// request arrives here. [peer] is set for a prompt from another device,
   /// and left out for one the bridge sent. A withdrawal names [requestId].
+  /// [appendedId] is the message it already has in the conversation, unless a
+  /// load has replaced that since.
   void _showRemotePrompt(
-    String sessionId,
     List<AcpContentBlock> content, {
     required Object? requestId,
     AcpPeerPrompt? peer,
+    String? appendedId,
   }) {
-    if (_disposed ||
-        sessionId != _key.acpSessionId ||
-        _historyReplayPublicationHeld) {
-      return;
-    }
     _startedEmptyWithoutHistory = false;
     _loadedHistoryCleanly = false;
     _applyReceivedSessionUpdates();
     final ownTurnRunning = _promptActive;
+    var messageId =
+        appendedId != null && _timelineBuilder.hasUserMessage(appendedId)
+        ? appendedId
+        : null;
     final turnModelChange =
         !ownTurnRunning && _state.promptStatus == AcpPromptStatus.idle
-        ? _beginTurnModel(recordChange: true)
+        ? _beginTurnModel(recordChange: true, beforeMessageId: messageId)
         : null;
     // A prompt the bridge sent from its queue leaves this chat's queue for
     // the conversation, as this chat has it: the notice leaves out a block
@@ -10177,7 +10226,6 @@ class _SessionController {
     final queued = queueId == null
         ? null
         : _promptQueue.firstWhereOrNull((item) => item.sharedId == queueId);
-    String? messageId;
     if (queued != null) {
       _promptQueue.remove(queued);
       _queuedPromptBytes -= queued.encodedBytes;
@@ -10191,12 +10239,7 @@ class _SessionController {
     // A prompt whose blocks were all too large to announce has nothing to
     // show, and its turn runs all the same.
     if (messageId == null && content.isNotEmpty) {
-      if (peer == null) {
-        messageId = _timelineBuilder.appendLocalUserPrompt(content);
-      } else {
-        // The agent may not have echoed this client's own prompt yet.
-        messageId = _timelineBuilder.appendPeerUserPrompt(content);
-      }
+      messageId = _appendRemotePrompt(content, peer);
     }
     if (messageId != null && requestId != null) {
       while (_peerPromptMessageIds.length >= _maxPeerPromptMessageIds) {
@@ -10689,7 +10732,7 @@ class _SessionController {
     } finally {
       _setupStatus = null;
     }
-    _showHeldPeerPrompts();
+    _showHeldRemotePrompts();
     if (reattachingActiveTurn) _startDetachedTurnMonitor();
     // SSH recovery may have restored readiness while history was still held,
     // so the readiness transition's earlier drain could not send input.
@@ -12367,8 +12410,9 @@ class _SessionController {
           // unless the user asks again.
           final incomplete =
               _loadMissedOutput &&
-              approximateTimelineBytes(replayed.snapshot()) >=
-                  _longConversationBytes;
+              (_isLongConversation ||
+                  approximateTimelineBytes(replayed.snapshot()) >=
+                      _longConversationBytes);
           _state = _state.copyWith(
             earlierMessages: incomplete
                 ? AcpEarlierMessages.onHost
@@ -12412,7 +12456,7 @@ class _SessionController {
         _update(
           (state) => state.copyWith(timeline: _timelineBuilder.snapshot()),
         );
-        _showHeldPeerPrompts();
+        _showHeldRemotePrompts();
       }
     }
   }
@@ -17911,7 +17955,7 @@ class _SessionController {
         );
       }, fromRemoteBaseline: !detachedTurnRunning);
       if (_backgroundIngest) setBackgroundIngest(background: false);
-      _showHeldPeerPrompts();
+      _showHeldRemotePrompts();
       if (detachedTurnRunning) {
         _startDetachedTurnMonitor();
       } else {
