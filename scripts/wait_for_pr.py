@@ -28,6 +28,8 @@ READY_LABEL = 'ready-for-ci'
 # A run of ci.yml for some other label skips this job and only repeats the
 # previous verdict, or fails while a real run is still going.
 CHANGES_JOB = 'Detect Changes'
+# This one takes the label off, and the required check does not depend on it.
+LABEL_JOB = 'Clear ready-for-ci label'
 FAILED = {'FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED'}
 # GitHub takes a moment to create a run after a label or a push, and a merged
 # PR leaves the queue some seconds before its state changes.
@@ -130,7 +132,7 @@ def current_run(checks: list[dict]) -> list[dict]:
     runs: dict[str, dict[str, dict]] = {}
     for check in sorted(checks, key=lambda check: int(check['databaseId'])):
         run = (check.get('checkSuite') or {}).get('workflowRun')
-        if run and run['workflow']['name'] == WORKFLOW:
+        if run and run['workflow']['name'] == WORKFLOW and check['name'] != LABEL_JOB:
             # A job that ran again replaces its earlier result.
             runs.setdefault(run['id'], {})[check['name']] = check
 

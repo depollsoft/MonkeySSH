@@ -92,6 +92,12 @@ class CiTest(unittest.TestCase):
         cancelled = [{**job(name, 'CANCELLED', run=2), 'startedAt': None} for name in ('Detect Changes', 'CI')]
         self.assertEqual(step(pull(), [*PASSED, *cancelled])[0], BAD)
 
+    def test_taking_the_label_off_is_not_part_of_the_verdict(self):
+        for result in (None, 'TIMED_OUT', 'SUCCESS'):
+            clear = job('Clear ready-for-ci label', result, started=9)
+            self.assertEqual(step(pull(), [*PASSED, clear])[0], OK)
+            self.assertEqual(step(pull(), [*RUNNING, clear])[0], PENDING)
+
     def test_a_run_that_starts_again_waits_for_its_new_results(self):
         for result in ('SUCCESS', 'FAILURE'):
             before = [job('Detect Changes', 'SUCCESS'), job('Go', result, started=2), job('CI', result, started=3)]
