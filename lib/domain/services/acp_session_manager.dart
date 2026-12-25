@@ -62,6 +62,7 @@ import 'acp_quota_tracker.dart';
 import 'acp_recent_sessions_service.dart';
 import 'acp_saved_chat_store.dart';
 import 'acp_session_page_cache.dart';
+import 'acp_side_chat.dart';
 import 'acp_telemetry.dart';
 import 'acp_telemetry_adapter.dart';
 import 'acp_transport.dart';
@@ -470,7 +471,7 @@ class AcpSessionManager {
   }
 
   /// Canonical values of every currently live session.
-  Set<String> get liveSessionKeyValues => _state.liveSessionKeyValues;
+  Set<String> get liveSessionKeyValues => state.liveSessionKeyValues;
 
   /// Opaque identity of this exact conversation's current attachment lease.
   /// A new controller or reattach invalidates it, even on a shared bridge.
@@ -490,6 +491,92 @@ class AcpSessionManager {
       return null;
     }
     return controller._attachmentLease;
+  }
+
+  final _sideChats = <AcpSideChat>{};
+
+  /// A side chat needs a second live session. Its parent must stay connected.
+  AcpConcurrencyRequiresChoice? get sideChatBlock {
+    final decision = _evaluate('\u0000side');
+    return decision is AcpConcurrencyRequiresChoice ? decision : null;
+  }
+
+  /// Captures the visible conversation for an independent, sheet-owned client.
+  /// No session setup or prompt is written to the main bridge: even a fork
+  /// would change the bridge's primary session on reconnect.
+  AcpSideChat createSideChat(AcpSessionKey key) {
+    final cwd = state.byKeyValue(key.value)?.cwd;
+    final lease = liveSessionLease(key);
+    if (cwd == null || lease == null || sideChatBlock != null) {
+      throw StateError('Side chat unavailable');
+    }
+    late final AcpSideChat chat;
+    chat = AcpSideChat(
+      currentSource: () => identical(liveSessionLease(key), lease)
+          ? state.byKeyValue(key.value)
+          : null,
+      applyProviders: _savedModelProviderApplier(
+        key.hostId,
+        key.providerId,
+        cancelled: () =>
+            !_sideChats.contains(chat) ||
+            !identical(liveSessionLease(key), lease),
+        requireSavedRouting: true,
+      ),
+      onClose: () => _sideChats.remove(chat),
+      connect: (cancelled) async {
+        final connector = _connector;
+        if (connector is! AcpSideChatConnector || sideChatBlock != null) {
+          throw StateError('Side chat unavailable');
+        }
+        final builtin = acpBuiltinProviderForId(key.providerId);
+        final List<String> argv;
+        if (builtin == null) {
+          // Never launch a custom command that changed since the main chat
+          // started or whose approval has been revoked.
+          final resolved = await _resolveLaunch(key.providerId);
+          if (resolved is! _ResolvedLaunch ||
+              !listEquals(
+                resolved.argv,
+                _controllers[key.value]?._launchArgv,
+              )) {
+            throw StateError('Custom agent unavailable');
+          }
+          argv = resolved.argv;
+        } else {
+          // Keep the profile and adapter choice without passing any of the
+          // main agent's automatic-approval arguments.
+          final original = _controllers[key.value]!._launchArgv;
+          final fallback = builtin.adapterFallbackCommand;
+          if (fallback != null &&
+              listEquals(original.skip(1).toList(), fallback.arguments)) {
+            argv = original;
+          } else {
+            final base = AcpLaunchCommand(
+              executable: original.first,
+              arguments: builtin.launchCommand.arguments,
+            );
+            argv =
+                (builtin.launchProfileSupport?.apply(
+                          base,
+                          launchProfileForSession(key),
+                        ) ??
+                        base)
+                    .argv;
+          }
+        }
+        if (cancelled()) throw const AcpConnectionClosedException();
+        return (connector as AcpSideChatConnector).openSideChatClient(
+          hostId: key.hostId,
+          providerId: key.providerId,
+          launchArgv: argv,
+          cwd: cwd,
+          cancelled: cancelled,
+        );
+      },
+    );
+    _sideChats.add(chat);
+    return chat;
   }
 
   /// Starts a brand-new provider bridge and ACP session on [hostId].
@@ -2038,6 +2125,9 @@ class AcpSessionManager {
     if (!locked) return;
     _savedChatEpoch++;
     _readAheadChats.clear();
+    for (final chat in _sideChats.toList()) {
+      unawaited(chat.close());
+    }
     for (final attach in _backgroundAttaches) {
       attach.hurry();
     }
@@ -3246,6 +3336,7 @@ class AcpSessionManager {
     int hostId,
     String agentId, {
     bool Function()? cancelled,
+    bool requireSavedRouting = false,
     String? recoveryBridgeId,
     String? recoverySessionId,
   }) {
@@ -3279,6 +3370,7 @@ class AcpSessionManager {
         agentId: agentId,
         diagnostics: _diagnostics,
         cancelled: cancelled,
+        requireSavedRouting: requireSavedRouting,
       );
     };
   }
@@ -4446,6 +4538,7 @@ class AcpSessionManager {
     _disposed = true;
     _readAheadExpiry?.cancel();
     _readAheadChats.clear();
+    await Future.wait(_sideChats.toList().map((chat) => chat.close()));
     await _mutationQueue.pending;
     final controllers = _controllers.values.toList(growable: false);
     _controllers.clear();

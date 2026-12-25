@@ -13,6 +13,7 @@ const _maxLowPriorityExecJobsPerConnection = 1;
 const _nativeChannelCapacityTimeout = Duration(seconds: 10);
 
 final _execQueues = <int, _SshExecQueue>{};
+final _sideChatSlots = <int, Future<void>>{};
 
 /// Priority for queued SSH exec jobs.
 enum SshExecPriority {
@@ -46,6 +47,37 @@ Future<SSHSession> openNativeChatSshChannel(
   int connectionId,
   Future<SSHSession> Function() open,
 ) => _queueFor(connectionId).openNativeChat(open);
+
+/// Holds one separate SSH channel per connection for a side chat. Counting it
+/// as a second native attachment would leave no slot for short commands while
+/// the main chat is open. Reopening waits for the previous channel to close.
+Future<SSHSession> openSideChatSshChannel(
+  int connectionId,
+  Future<SSHSession> Function() open,
+) async {
+  while (true) {
+    final previous = _sideChatSlots[connectionId];
+    if (previous == null) break;
+    await previous.timeout(_nativeChannelCapacityTimeout);
+  }
+  final released = Completer<void>();
+  _sideChatSlots[connectionId] = released.future;
+  void release() {
+    if (identical(_sideChatSlots[connectionId], released.future)) {
+      _sideChatSlots.remove(connectionId);
+    }
+    released.complete();
+  }
+
+  try {
+    final channel = await open();
+    channel.done.whenComplete(release).ignore();
+    return channel;
+  } on Object {
+    release();
+    rethrow;
+  }
+}
 
 /// How long an abandoned channel may finish after EOF before it is destroyed.
 const abandonedSshExecCloseGrace = Duration(seconds: 2);
@@ -168,6 +200,7 @@ Future<CappedSshExecOutput> readCappedSshExecOutput(
 @visibleForTesting
 void resetQueuedSshExecsForTesting() {
   _execQueues.clear();
+  _sideChatSlots.clear();
 }
 
 /// Returns the number of active queued exec jobs for tests.

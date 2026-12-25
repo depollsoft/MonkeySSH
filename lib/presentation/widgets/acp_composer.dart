@@ -1009,6 +1009,8 @@ class _AcpComposerState extends State<AcpComposer>
   Future<void> _handleAddAction(_AcpAddAction action) async {
     final actions = widget.attachmentActions;
     switch (action) {
+      case _AcpAddAction.sideChat:
+        await _controller.onSideChat?.call('');
       case _AcpAddAction.photos:
         await _addAttachments(actions.pickPhotos);
       case _AcpAddAction.files:
@@ -1212,6 +1214,10 @@ class _AcpComposerState extends State<AcpComposer>
         final busy = _controller.activity != AcpComposerActivity.idle;
         final shellMode = _controller.isShellCommandMode;
         final editingQueued = _controller.isEditingQueuedPrompt;
+        final sideChat =
+            _controller.onSideChat != null &&
+            _controller.isSessionReady &&
+            !_controller.sendingPaused;
         final queueing =
             busy && (_controller.canSend || shellMode || editingQueued);
         final isDark = theme.brightness == Brightness.dark;
@@ -1536,14 +1542,17 @@ class _AcpComposerState extends State<AcpComposer>
                                     children: [
                                       _AddButton(
                                         actions: widget.attachmentActions,
+                                        sideChat: sideChat,
                                         enabled:
                                             !shellMode &&
                                             _controller.isEditable &&
-                                            widget.attachmentActions.hasAnyFor(
-                                              audioSupported: _controller
-                                                  .promptCapabilities
-                                                  .audio,
-                                            ),
+                                            (sideChat ||
+                                                widget.attachmentActions
+                                                    .hasAnyFor(
+                                                      audioSupported: _controller
+                                                          .promptCapabilities
+                                                          .audio,
+                                                    )),
                                         attachmentsEnabled:
                                             _controller.canAddAttachment,
                                         audioSupported: _controller
@@ -1618,6 +1627,7 @@ class _AcpComposerState extends State<AcpComposer>
                                         queuesUntilReady:
                                             _controller.queuesUntilReady,
                                         shellMode: shellMode,
+                                        sideChat: _controller.isSideChat,
                                         editingQueued: editingQueued,
                                         onSend: _handlePrimaryAction,
                                         onStop: _stopActiveTurn,
@@ -1653,7 +1663,7 @@ const _composerControlVisualDimension = 38.0;
 // concentric with the 55 px folded capsule ends (8.5 px margin all around).
 const _composerToolbarInset = 4.0;
 
-enum _AcpAddAction { photos, files, audio, remoteFiles }
+enum _AcpAddAction { photos, files, audio, remoteFiles, sideChat }
 
 class _ComposerToolbarButton extends StatelessWidget {
   const _ComposerToolbarButton({
@@ -1702,6 +1712,7 @@ class _ComposerToolbarButton extends StatelessWidget {
 class _AddButton extends StatefulWidget {
   const _AddButton({
     required this.actions,
+    required this.sideChat,
     required this.enabled,
     required this.attachmentsEnabled,
     required this.audioSupported,
@@ -1711,6 +1722,7 @@ class _AddButton extends StatefulWidget {
   });
 
   final AcpComposerAttachmentActions actions;
+  final bool sideChat;
   final bool enabled;
   final bool attachmentsEnabled;
   final bool audioSupported;
@@ -1801,6 +1813,16 @@ class _AddButtonState extends State<_AddButton> {
         minimumSize: const Size(210, 0),
       ).copyWith(alignment: AlignmentDirectional.bottomStart),
       menuChildren: [
+        if (widget.sideChat)
+          TextFieldTapRegion(
+            child: MenuItemButton(
+              requestFocusOnHover: false,
+              style: itemStyle,
+              leadingIcon: const Icon(Icons.forum_outlined),
+              onPressed: () => widget.onSelected(_AcpAddAction.sideChat),
+              child: const Text('Side chat'),
+            ),
+          ),
         if (widget.actions.pickPhotos != null)
           TextFieldTapRegion(
             child: MenuItemButton(
@@ -2222,6 +2244,7 @@ class _PrimaryActionButton extends StatefulWidget {
     required this.canCancel,
     required this.queuesUntilReady,
     required this.shellMode,
+    required this.sideChat,
     required this.editingQueued,
     required this.onSend,
     required this.onStop,
@@ -2237,6 +2260,8 @@ class _PrimaryActionButton extends StatefulWidget {
 
   /// Whether the draft starts with `!` to run directly in an inline terminal.
   final bool shellMode;
+
+  final bool sideChat;
 
   /// Whether submitting replaces an existing queued prompt in-place.
   final bool editingQueued;
@@ -2911,7 +2936,9 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
         busy && (widget.canSend || widget.shellMode || widget.editingQueued);
     final stopping = busy && !queueing;
     final enabled = stopping ? widget.canCancel : widget.canSend;
-    final label = widget.editingQueued
+    final label = widget.sideChat && !stopping
+        ? 'Ask in side chat'
+        : widget.editingQueued
         ? 'Save edit'
         : widget.shellMode
         ? 'Run command'
@@ -2928,7 +2955,9 @@ class _PrimaryActionButtonState extends State<_PrimaryActionButton> {
         : widget.shellMode
         ? scheme.onTertiary
         : (stopping ? scheme.error : scheme.onPrimary);
-    final icon = widget.editingQueued
+    final icon = widget.sideChat && !stopping
+        ? Icons.forum_outlined
+        : widget.editingQueued
         ? Icons.check_rounded
         : widget.shellMode
         ? Icons.play_arrow_rounded

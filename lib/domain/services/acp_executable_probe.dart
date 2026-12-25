@@ -229,6 +229,19 @@ void markBuiltinAcpSupportVerified(
   );
 }
 
+/// Whether this exact executable already passed the compatibility check on
+/// [session]. The verification survives path discovery cache expiry, but is
+/// cleared on install or explicit invalidation.
+bool hasVerifiedBuiltinAcpSupport(
+  SshSession session,
+  AcpBuiltinProvider provider,
+  String executable,
+) =>
+    _acpSupportedExecutables[session]?.contains(
+      _acpSupportCacheKey(provider, executable),
+    ) ??
+    false;
+
 /// Runs [provider]'s declared [AcpBuiltinProvider.supportCheck] against
 /// [executable].
 ///
@@ -243,9 +256,10 @@ Future<AcpSupportStatus> checkBuiltinAcpSupport(
 }) async {
   final check = provider.supportCheck;
   if (check == null) return AcpSupportStatus.supported;
-  final cacheKey = _acpSupportCacheKey(provider, executable);
+  if (hasVerifiedBuiltinAcpSupport(session, provider, executable)) {
+    return AcpSupportStatus.supported;
+  }
   final supported = _acpSupportedExecutables[session] ??= <String>{};
-  if (supported.contains(cacheKey)) return AcpSupportStatus.supported;
   final startedAt = DateTime.now();
   try {
     final result = await runAcpSupportCommand(
@@ -264,7 +278,9 @@ Future<AcpSupportStatus> checkBuiltinAcpSupport(
       output: result.output,
       exitCode: result.exitCode,
     );
-    if (status == AcpSupportStatus.supported) supported.add(cacheKey);
+    if (status == AcpSupportStatus.supported) {
+      supported.add(_acpSupportCacheKey(provider, executable));
+    }
     DiagnosticsLogService.instance.info(
       'acp.launch',
       'support_check_complete',
