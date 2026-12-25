@@ -28,6 +28,7 @@ import '../models/acp_protocol.dart';
 import '../models/acp_provider.dart';
 import '../models/acp_quota.dart';
 import '../models/acp_recent_session.dart';
+import '../models/acp_saved_chat.dart';
 import '../models/acp_session_keys.dart';
 import '../models/acp_session_state.dart';
 import '../models/acp_session_workspace.dart';
@@ -59,10 +60,12 @@ import 'acp_model_provider_store.dart';
 import 'acp_provider_service.dart';
 import 'acp_quota_tracker.dart';
 import 'acp_recent_sessions_service.dart';
+import 'acp_saved_chat_store.dart';
 import 'acp_session_page_cache.dart';
 import 'acp_side_chat.dart';
 import 'acp_telemetry.dart';
 import 'acp_telemetry_adapter.dart';
+import 'acp_transport.dart';
 import 'acp_workspace_instructions_store.dart';
 import 'background_ingest_pace.dart';
 import 'diagnostics_log_service.dart';
@@ -256,8 +259,9 @@ typedef AcpAuthBrowserSessionFactory = AcpAuthBrowserSession Function(
 ///
 /// Each session runs in an isolated failure domain: one failed SSH connection,
 /// bridge, or provider can never tear down unrelated sessions. Transcript
-/// content lives only in each session's in-memory timeline and is never
-/// persisted or logged.
+/// content is never logged. It lives in each session's in-memory timeline and,
+/// for idle sessions, in the encrypted copies of an [AcpSavedChatStore], from
+/// which a session continues after the app restarts.
 class AcpSessionManager {
   /// Creates a session manager.
   AcpSessionManager({
@@ -269,6 +273,7 @@ class AcpSessionManager {
     AcpCustomProviderLookup? customProviders,
     AcpModelProviderStore? modelProviders,
     AcpAgentConfigStore? agentConfig,
+    AcpSavedChatStore? savedChats,
     AcpAuthBrowserSessionFactory? authBrowserSessionFactory,
     AcpConcurrencyPolicy concurrencyPolicy = const AcpConcurrencyPolicy(),
     DiagnosticsLogger? diagnostics,
@@ -280,6 +285,7 @@ class AcpSessionManager {
     Duration authStatusRefreshWait = acpAuthStatusRefreshWait,
     Duration handoffRetryBaseDelay = const Duration(seconds: 1),
     Duration streamCoalesceInterval = defaultStreamCoalesceInterval,
+    Duration savedChatDelay = const Duration(seconds: 3),
     int maxDetachedTimelineBytes = defaultMaxDetachedTimelineBytes,
     String Function()? idempotencyKeyFactory,
   }) : _connector = connector,
@@ -290,6 +296,7 @@ class AcpSessionManager {
        _customProviders = customProviders,
        _modelProviders = modelProviders,
        _agentConfig = agentConfig,
+       _savedChats = savedChats,
        _authBrowserSessionFactory =
            authBrowserSessionFactory ?? ((_) => AcpAuthBrowserSession()),
        _policy = concurrencyPolicy,
@@ -302,6 +309,7 @@ class AcpSessionManager {
        _authStatusRefreshWait = authStatusRefreshWait,
        _handoffRetryBaseDelay = handoffRetryBaseDelay,
        _streamCoalesceInterval = streamCoalesceInterval,
+       _savedChatDelay = savedChatDelay,
        _maxDetachedTimelineBytes = maxDetachedTimelineBytes,
        _idempotencyKeyFactory = idempotencyKeyFactory ?? const Uuid().v4;
 
@@ -321,6 +329,7 @@ class AcpSessionManager {
   final AcpCustomProviderLookup? _customProviders;
   final AcpModelProviderStore? _modelProviders;
   final AcpAgentConfigStore? _agentConfig;
+  final AcpSavedChatStore? _savedChats;
   final AcpAuthBrowserSessionFactory _authBrowserSessionFactory;
 
   AcpAuthBrowserSession _createAuthBrowserSession(int hostId) =>
@@ -338,6 +347,9 @@ class AcpSessionManager {
   final Duration _authStatusRefreshWait;
   final Duration _handoffRetryBaseDelay;
   final Duration _streamCoalesceInterval;
+
+  /// How long a chat is idle before it is saved on the device.
+  final Duration _savedChatDelay;
   final int _maxDetachedTimelineBytes;
   final String Function() _idempotencyKeyFactory;
 
@@ -362,6 +374,12 @@ class AcpSessionManager {
 
   // Background reconnects from their call until they return.
   final Set<_BackgroundAttach> _backgroundAttaches = <_BackgroundAttach>{};
+
+  // Saved chats read ahead of the connection to their host, by session key,
+  // the one saved last first; see [loadSavedChats].
+  final _readAheadChats = <String, AcpReopenedChat>{};
+  final _readingAheadHosts = <int>{};
+  Timer? _readAheadExpiry;
 
   // Whether the app is locked; see [setAppLocked].
   var _appLocked = false;
@@ -1234,6 +1252,132 @@ class AcpSessionManager {
     }
   }
 
+  /// Reads the chats saved for [hostId] while the connection to it is made, so
+  /// that [showSavedChat] can show one the moment its window is known.
+  ///
+  /// Does nothing for a host whose chats are open here already. What no
+  /// window asked for within a minute is let go.
+  Future<void> loadSavedChats(int hostId) async {
+    final store = _savedChats;
+    if (store == null ||
+        _disposed ||
+        _appLocked ||
+        _controllers.values.any((c) => c.state.key.hostId == hostId) ||
+        _readAheadChats.values.any((r) => r.chat.key.hostId == hostId) ||
+        !_readingAheadHosts.add(hostId)) {
+      return;
+    }
+    try {
+      var epoch = _savedChatEpoch;
+      await for (final reopened in store.readHost(hostId)) {
+        if (_disposed || _appLocked) break;
+        if (epoch != _savedChatEpoch) {
+          // This may be the one that was deleted while it was being read.
+          epoch = _savedChatEpoch;
+          continue;
+        }
+        final keyValue = reopened.chat.key.value;
+        if (_controllers.containsKey(keyValue)) continue;
+        _readAheadChats[keyValue] = reopened;
+        if (_enforceGlobalTimelineMemoryBudget()) _emit();
+        if (!_readAheadChats.containsKey(keyValue)) break;
+      }
+    } finally {
+      _readingAheadHosts.remove(hostId);
+    }
+    if (_readAheadChats.isEmpty) return;
+    _readAheadExpiry?.cancel();
+    _readAheadExpiry = Timer(const Duration(minutes: 1), _readAheadChats.clear);
+  }
+
+  /// Shows the chat of a window on [hostId] as this device saved it, if
+  /// [loadSavedChats] found one that [matches], and returns its state.
+  ///
+  /// The chat is tracked like one that lost its connection:
+  /// [reconnectSession] continues it from where the copy ends.
+  AcpSessionState? showSavedChat({
+    required int hostId,
+    required String providerId,
+    required String bridgeId,
+    required bool Function(String acpSessionId) matches,
+  }) {
+    final reopened = _readAheadChats.values.firstWhereOrNull(
+      (reopened) =>
+          reopened.chat.key.hostId == hostId &&
+          reopened.chat.key.providerId == providerId &&
+          reopened.chat.key.bridgeId == bridgeId &&
+          matches(reopened.chat.key.acpSessionId),
+    );
+    if (reopened == null ||
+        _disposed ||
+        _appLocked ||
+        _closedWindowBridges.contains(reopened.chat.key.bridge.value) ||
+        _controllers.containsKey(reopened.chat.key.value) ||
+        _evaluate(reopened.chat.key.value) is! AcpConcurrencyAllowed) {
+      return null;
+    }
+    return _trackSavedChat(reopened).publishedState;
+  }
+
+  /// Reads the copy of [key], with the [_savedChatEpoch] it is good for.
+  Future<(AcpReopenedChat?, int)> _readSavedChat(AcpSessionKey key) async {
+    while (true) {
+      final epoch = _savedChatEpoch;
+      final saved =
+          _readAheadChats[key.value] ??
+          (_appLocked ? null : await _savedChats?.read(key));
+      if (epoch == _savedChatEpoch) return (saved, epoch);
+    }
+  }
+
+  _SessionController _trackSavedChat(AcpReopenedChat reopened) {
+    final key = reopened.chat.key;
+    _readAheadChats.remove(key.value);
+    final controller = _SessionController.fromSavedChat(
+      reopened,
+      manager: this,
+      clock: _clock,
+      diagnostics: _diagnostics,
+      detachedTurnPollInterval: _detachedTurnPollInterval,
+    );
+    _controllers[key.value] = controller;
+    _diagnostics.info(
+      'acp.manager',
+      'saved_chat_shown',
+      fields: {'hostId': key.hostId},
+    );
+    _emit();
+    return controller;
+  }
+
+  /// Raised when a saved chat that is being read may no longer be shown: one
+  /// was deleted, or the app was locked.
+  var _savedChatEpoch = 0;
+
+  /// Deletes what this device saved of the conversation in [key].
+  void _forgetSavedChat(AcpSessionKey key) {
+    final store = _savedChats;
+    if (store == null || key.acpSessionId.isEmpty) return;
+    _savedChatEpoch++;
+    _readAheadChats.removeWhere(
+      (_, reopened) =>
+          reopened.chat.key.hostId == key.hostId &&
+          reopened.chat.key.providerId == key.providerId &&
+          reopened.chat.key.acpSessionId == key.acpSessionId,
+    );
+    unawaited(store.forget(key));
+  }
+
+  /// Deletes what this device saved of the chats on [hostId], a host that is
+  /// being deleted, and saves no more of them.
+  Future<void> forgetHost(int hostId) async {
+    _savedChatEpoch++;
+    _readAheadChats.removeWhere(
+      (_, reopened) => reopened.chat.key.hostId == hostId,
+    );
+    await _savedChats?.forgetHost(hostId);
+  }
+
   /// Nudges a live session currently in [AcpConnectionStatus.reconnecting] to
   /// retry transport recovery immediately (or reconciles its state when the
   /// underlying transport already completed its handshake).
@@ -1247,6 +1391,16 @@ class AcpSessionManager {
     final controller = _controllerFor(key);
     if (controller == null) return false;
     return controller.retryReconnect(resetAttempts: resetAttempts);
+  }
+
+  /// Loads the messages that a long chat left on the host when it opened.
+  ///
+  /// The agent sends the whole conversation again, once it has no turn to work
+  /// on, and takes no prompt until then. Returns whether there was anything to
+  /// ask for.
+  bool loadEarlierMessages(AcpSessionKey key) {
+    if (_disposed || _appLocked) return false;
+    return _controllerFor(key)?.loadEarlierMessages() ?? false;
   }
 
   /// Body of [reconnectSession]. A [background] preload is one that does not
@@ -1342,6 +1496,11 @@ class AcpSessionManager {
       });
     }
 
+    // Whoever takes the input over opens the chat afresh.
+    final savedRead = snapshot == null && !takeOver
+        ? _readSavedChat(key)
+        : null;
+
     // Resolving and looking up the bridge change nothing here, so they
     // happen outside the queue.
     final launch = await _resolveLaunch(
@@ -1381,7 +1540,9 @@ class AcpSessionManager {
       cwd: resolvedCwd,
       options:
           workspace ??
-          snapshot?._workspace.options ??
+          (snapshot?._savedChat == null
+              ? snapshot?._workspace.options
+              : null) ??
           await _recentWorkspaceFor(key),
       trustAbsolute: true,
     );
@@ -1475,6 +1636,10 @@ class AcpSessionManager {
     } on Object catch (error) {
       return AcpSessionLaunchFailed(key, _mapBridgeError(error));
     }
+    final read = await savedRead ?? (null, _savedChatEpoch);
+    final (saved, savedEpoch) = read.$2 == _savedChatEpoch
+        ? read
+        : await _readSavedChat(key);
 
     return _runOnBridges([key.bridge], () async {
       if (cancelled()) {
@@ -1483,8 +1648,8 @@ class AcpSessionManager {
         );
       }
       // Another operation may have opened or closed it meanwhile.
-      final existing = _controllers[key.value];
-      if (existing != null && existing.state.isLive) {
+      final tracked = _controllers[key.value];
+      if (tracked != null && tracked.state.isLive) {
         if (selectOnSuccess) _select(key.value);
         return _Done(AcpSessionLaunchStarted(key));
       }
@@ -1516,9 +1681,9 @@ class AcpSessionManager {
       if (background != null) {
         // Never undo a detach the user or the lock asked for, even one that
         // ran while this waited, or attach a window the user is closing.
-        final reason = existing?.state.detachReason;
+        final reason = tracked?.state.detachReason;
         if (_closedWindowBridges.contains(key.bridge.value) ||
-            (existing?.state.status == AcpConnectionStatus.detached &&
+            (tracked?.state.status == AcpConnectionStatus.detached &&
                 reason != null &&
                 reason != AcpDetachReason.connectionLost &&
                 !(background.userInitiated &&
@@ -1553,8 +1718,8 @@ class AcpSessionManager {
         }
         // A revoked share must leave a detached transcript available even
         // if the replacement gets a different bridge ID.
-        final prior = foregroundCancelled == null ? null : existing;
-        if (existing != null && prior == null) {
+        final prior = foregroundCancelled == null ? null : tracked;
+        if (tracked != null && prior == null) {
           _controllers.remove(key.value);
           _emit();
         }
@@ -1567,7 +1732,7 @@ class AcpSessionManager {
         // holding this session's slot until the new one is tracked.
         final reservation = _reserveSlot();
         final pending = () async {
-          if (prior == null) await existing?.disposeLocal();
+          if (prior == null) await tracked?.disposeLocal();
           if (cancelled()) {
             reservation.release();
             return AcpSessionLaunchFailed(key, acpBackgroundReconnectDeferred);
@@ -1587,7 +1752,7 @@ class AcpSessionManager {
             reservation: reservation,
             pendingHandoffContext:
                 prior?.state.pendingHandoffContext ??
-                existing?.state.pendingHandoffContext,
+                tracked?.state.pendingHandoffContext,
           );
           if (restarted is AcpSessionLaunchStarted) {
             if (prior != null &&
@@ -1606,6 +1771,13 @@ class AcpSessionManager {
       }
 
       final liveBridge = remoteBridge!;
+      final existing =
+          tracked ??
+          (saved != null &&
+                  savedEpoch == _savedChatEpoch &&
+                  saved.chat.continuesOn(liveBridge)
+              ? _trackSavedChat(saved)
+              : null);
       var resolved = resolvedLaunch;
       if (deferredLaunchError != null && existing == null) {
         // Show the label the running agent was started with.
@@ -1648,7 +1820,10 @@ class AcpSessionManager {
       // initialization and pending permission requests belong to the old one.
       final restored =
           existing != null && existing.attachment.bridgeKey != key.bridge;
-      if (existing != null && !heldElsewhere && !restored) {
+      // Only what the bridge still has can be added to a saved chat. It shows
+      // until the chat opened in its place is ready.
+      final outdated = existing?.isOutdatedCopyFor(liveBridge) ?? false;
+      if (existing != null && !heldElsewhere && !restored && !outdated) {
         final selectedBefore = _selectedKeyValue;
         background?.hold(existing, priorReason: existing.state.detachReason);
         final held = foregroundCancelled == null ? null : _holdDispatch([key]);
@@ -1665,18 +1840,37 @@ class AcpSessionManager {
             _selectedKeyValue != key.value) {
           existing.openedByUser = false;
         }
+        var copyOutdated = false;
         final pending =
             () async {
               // Re-send this workspace on the reattached session's load/resume.
-              existing
-                ..updateWorkingDirectory(resolvedCwd)
-                .._useWorkspace(reconnectWorkspace);
+              existing.updateWorkingDirectory(resolvedCwd);
+              if (existing._savedChat == null) {
+                existing._useWorkspace(reconnectWorkspace);
+              } else {
+                existing._openFromCopyAs(
+                  resolved,
+                  permissionPolicy: permissionPolicy,
+                  preserveHostYoloPermissions: preserveHostYoloPermissions,
+                  workspace: reconnectWorkspace,
+                  workspaceChosen: workspace != null,
+                );
+              }
               try {
                 await existing.reconnect(
                   remoteBridge: liveBridge,
                   cancelled: foregroundCancelled,
                   chooseAuthentication: chooseAuthentication,
                   background: background,
+                );
+              } on _OutdatedCopyException {
+                copyOutdated = true;
+                if (background != null && background.held.remove(existing)) {
+                  _releaseDispatch([existing]);
+                }
+                return AcpSessionLaunchFailed(
+                  key,
+                  acpBackgroundReconnectCancelled,
                 );
               } on AcpConnectionClosedException catch (error) {
                 return AcpSessionLaunchFailed(key, _mapBridgeError(error));
@@ -1739,7 +1933,10 @@ class AcpSessionManager {
               reservation?.release();
             });
         _trackBridgeWork(key.bridge, pending);
-        return _Continue(pending);
+        // Opening the chat afresh waits for this work, so it is no part of it.
+        return _Continue(
+          pending.then((result) => copyOutdated ? again() : result),
+        );
       }
 
       // A disconnect can interrupt setup after initialize but before the
@@ -1772,7 +1969,7 @@ class AcpSessionManager {
               : foregroundCancelled,
           selectOnSuccess: selectOnSuccess,
           takeOver: takeOver,
-          replacing: heldElsewhere || restored ? existing : null,
+          replacing: heldElsewhere || restored || outdated ? existing : null,
           loadStoredSession: restored || freshAdapter,
           freshHelperAdapter: freshAdapter,
           restoredWindow: recoveredWindow,
@@ -1901,6 +2098,8 @@ class AcpSessionManager {
   void setAppLocked({required bool locked}) {
     _appLocked = locked;
     if (!locked) return;
+    _savedChatEpoch++;
+    _readAheadChats.clear();
     for (final chat in _sideChats.toList()) {
       unawaited(chat.close());
     }
@@ -3405,6 +3604,12 @@ class AcpSessionManager {
           .map((controller) => controller.state.key)
           .toList(growable: false);
       await _stopAll(keys, stopRemoteBridges: false);
+      // Also of chats that were not opened here since the app started.
+      _savedChatEpoch++;
+      _readAheadChats.removeWhere(
+        (_, reopened) => reopened.chat.key.bridge == bridge,
+      );
+      unawaited(_savedChats?.forgetBridge(hostId, bridgeId));
       return const _Done(null);
     });
   }
@@ -3441,6 +3646,8 @@ class AcpSessionManager {
           current.acpSessionId,
         );
         await controller?.deleteRemoteSession();
+        controller?._savesCopies = false;
+        _forgetSavedChat(current);
         await _stopAll([current]);
         await _recentSessions.remove(current);
       }();
@@ -3469,6 +3676,9 @@ class AcpSessionManager {
       }
       final archiving = () async {
         await controller.archiveRemoteSession();
+        // Also when its window cannot be stopped.
+        controller._savesCopies = false;
+        _forgetSavedChat(current);
         _forgetSessionFromPageCaches(
           hostId: current.hostId,
           providerId: current.providerId,
@@ -3558,6 +3768,20 @@ class AcpSessionManager {
       return controller._mapClientError(error);
     }
     _diagnostics.info('acp.session', 'session_archived');
+    for (final candidate in _controllers.values) {
+      final open = candidate.state.key;
+      if (open.bridge == key.bridge && open.acpSessionId == acpSessionId) {
+        candidate._savesCopies = false;
+      }
+    }
+    _forgetSavedChat(
+      AcpSessionKey.of(
+        hostId: key.hostId,
+        providerId: key.providerId,
+        bridgeId: key.bridgeId,
+        acpSessionId: acpSessionId,
+      ),
+    );
     _forgetSessionFromPageCaches(
       hostId: key.hostId,
       providerId: key.providerId,
@@ -4287,6 +4511,8 @@ class AcpSessionManager {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _readAheadExpiry?.cancel();
+    _readAheadChats.clear();
     await Future.wait(_sideChats.toList().map((chat) => chat.close()));
     await _mutationQueue.pending;
     final controllers = _controllers.values.toList(growable: false);
@@ -5533,6 +5759,9 @@ class AcpSessionManager {
         }
 
         _controllers.remove(key.value);
+        // Its bridge has gone, and with it what a copy could continue from.
+        controller._savesCopies = false;
+        _forgetSavedChat(key);
         // A mux close has its own confirmation. Restarts temporarily remove
         // their controller while retaining the conversation.
         if (stopRemoteBridges &&
@@ -5995,7 +6224,9 @@ class AcpSessionManager {
 
   void _onControllerChanged(_SessionController controller) {
     if (!_controllers.containsValue(controller)) return;
-    controller._commitPublishedState();
+    controller
+      .._commitPublishedState()
+      .._scheduleSave();
     _enforceGlobalTimelineMemoryBudget();
     _emit();
   }
@@ -6009,6 +6240,10 @@ class AcpSessionManager {
         selectedKeyValue: _selectedKeyValue,
         exemptKeyValue: exemptKeyValue,
       )) {
+        // A saved chat takes room before it is attached too.
+        if (controller._savedChat != null && !controller.state.attached) {
+          detachedBytes += controller.estimatedTimelineBytes;
+        }
         continue;
       }
       final bytes = controller.estimatedTimelineBytes;
@@ -6016,6 +6251,17 @@ class AcpSessionManager {
       if (controller.state.timeline.entries.isNotEmpty) {
         candidates.add(controller);
       }
+    }
+    // What no window has asked for yet goes first, the last read before the
+    // others.
+    var readAheadBytes = 0;
+    for (final reopened in _readAheadChats.values) {
+      readAheadBytes += reopened.bytes;
+    }
+    while (_readAheadChats.isNotEmpty &&
+        detachedBytes + readAheadBytes > _maxDetachedTimelineBytes) {
+      final last = _readAheadChats.remove(_readAheadChats.keys.last)!;
+      readAheadBytes -= last.bytes;
     }
     if (detachedBytes <= _maxDetachedTimelineBytes || candidates.isEmpty) {
       return false;
@@ -6504,6 +6750,29 @@ class _BridgeAttachment {
     );
   }
 
+  /// The attachment of a chat shown from its saved copy, which has none until
+  /// it reattaches.
+  factory _BridgeAttachment.closed(AcpSessionKey key) {
+    final client = AcpClient(
+      AcpJsonRpcConnection(transport: const _ClosedTransport()),
+    );
+    final attachment = _BridgeAttachment(
+      bridgeKey: key.bridge,
+      providerId: key.providerId,
+      session: AcpBridgeSession(
+        client: client,
+        readStatus: () async => throw const AcpConnectionClosedException(),
+        transportStates: const Stream.empty(),
+        transportErrors: const Stream.empty(),
+        onClose: client.close,
+      ),
+      capabilityServiceFactory: () async =>
+          throw const AcpConnectionClosedException(),
+    );
+    unawaited(attachment.forceClose());
+    return attachment;
+  }
+
   static const int _maxMcpUiEventOwners = 512;
   static const int _maxTrackedChildParents = 512;
 
@@ -6663,9 +6932,11 @@ class _BridgeAttachment {
   bool deliveredWholeConversation(String sessionId) =>
       _session.deliveredWholeConversation(sessionId);
   bool agentHasOpen(String sessionId) => _session.agentHasOpen(sessionId);
+  int replayedBytes(String sessionId) => _session.replayedBytes(sessionId);
   MonkeyMuxAcpBridgeMetadata? get handshakeMetadata =>
       _session.handshakeMetadata;
   bool get supportsAgentHandoff => _session.supportsAgentHandoff;
+  bool get sharesAttach => _session.sharesAttach;
   bool get supportsPrivateAuthUrlPolling =>
       _session.supportsPrivateAuthUrlPolling;
   bool get isTransportConnected => _session.isTransportConnected;
@@ -6829,6 +7100,26 @@ class _BridgeAttachment {
     if (applySaved != null) failedModelProviderCount = await applySaved(client);
     return result;
   }
+}
+
+final class _ClosedTransport implements AcpTransport {
+  const _ClosedTransport();
+
+  @override
+  Stream<List<int>> get incoming => const Stream.empty();
+
+  @override
+  Future<void> write(List<int> bytes) async =>
+      throw const AcpTransportClosedException();
+
+  @override
+  Future<void> close() async {}
+}
+
+/// Thrown when a chat cannot go on from its saved copy, because its bridge no
+/// longer has all that came after it.
+final class _OutdatedCopyException implements Exception {
+  const _OutdatedCopyException();
 }
 
 /// Maximum number of submitted prompts retained while another turn runs.
@@ -7141,6 +7432,15 @@ final class _V2TurnOutcome {
   final AcpPromptResult? result;
   final Object? error;
 }
+
+/// A prompt from another device, or from the bridge without [peer], that came
+/// while the conversation could not be shown. [messageId] names it there.
+typedef _HeldRemotePrompt = ({
+  List<AcpContentBlock> content,
+  Object? requestId,
+  AcpPeerPrompt? peer,
+  String? messageId,
+});
 
 final class _V2SteerChunkEcho {
   _V2SteerChunkEcho(
@@ -8039,7 +8339,218 @@ class _SessionController {
        _initialPendingHandoffContext = initialPendingHandoffContext,
        _lastViewedAt = clock();
 
+  /// A chat as [reopened] has it, detached as if its connection had just been
+  /// lost.
+  factory _SessionController.fromSavedChat(
+    AcpReopenedChat reopened, {
+    required AcpSessionManager manager,
+    required DateTime Function() clock,
+    required DiagnosticsLogger diagnostics,
+    required Duration detachedTurnPollInterval,
+  }) {
+    final AcpReopenedChat(:chat, :timeline) = reopened;
+    final controller = _SessionController(
+      manager: manager,
+      attachment: _BridgeAttachment.closed(chat.key),
+      providerLabel: chat.state.providerLabel,
+      launchArgv: const <String>[],
+      cwd: chat.state.cwd,
+      workspace: const _ResolvedWorkspace(),
+      clock: clock,
+      diagnostics: diagnostics,
+      permissionPolicy: chat.state.permissionPolicy,
+      freshBridge: false,
+      detachedTurnPollInterval: detachedTurnPollInterval,
+      hadConfirmedHistory: true,
+      openedByUser: false,
+    );
+    return controller
+      .._savedChat = chat
+      .._key = chat.key
+      .._openSessionId = chat.key.acpSessionId
+      .._timelineBuilder = (timeline..rebindClock(clock))
+      .._lastAcknowledgedBridgeSequence = chat.sequence
+      .._savedThrough = (chat.key.bridge, chat.sequence)
+      .._childParents.addAll(chat.childParents)
+      .._childCwds.addAll(chat.childCwds)
+      .._childDirectories.addAll(chat.childDirectories)
+      .._childPermissionOverrides.addAll({
+        for (final child in chat.askingChildren) child: AcpPermissionPolicy.ask,
+      })
+      .._rewoundChildren.addAll(chat.rewoundChildren)
+      .._childLabels.addAll(timeline.childLabels)
+      .._remoteToLocalUserMessageIds.addAll(chat.localUserMessageIds)
+      .._state = chat.state.copyWith(timeline: timeline.snapshot());
+  }
+
   final AcpSessionManager _manager;
+
+  /// The copy this chat was shown from after the app restarted, until it has
+  /// reattached.
+  AcpSavedChat? _savedChat;
+
+  /// Whether a reattach found that the bridge no longer had all that came
+  /// after [_savedChat].
+  var _copyOutdated = false;
+
+  /// Whether what the bridge sends does not go on from [_savedChat]: some of
+  /// it is missing, or the bridge has started anew since it was looked up. The
+  /// copy then stays as it is until the chat is opened afresh.
+  bool _leavesSavedChat() {
+    final saved = _savedChat;
+    if (saved == null) return false;
+    final startedAt = attachment.handshakeMetadata?.startedAt;
+    if (startedAt != null &&
+        !startedAt.isAtSameMomentAs(saved.bridgeStartedAt)) {
+      _copyOutdated = true;
+    }
+    return _copyOutdated;
+  }
+
+  /// Listens to what the bridge sends this chat, none of which may reach a
+  /// saved copy that it does not go on from.
+  StreamSubscription<T> _listenToBridge<T>(
+    Stream<T> stream,
+    void Function(T event) onEvent,
+  ) => stream.listen((event) {
+    if (!_leavesSavedChat()) onEvent(event);
+  });
+
+  /// Whether the reattach in progress joins a turn that already ran when the
+  /// bridge was looked up.
+  var _joiningTurn = false;
+
+  /// Whether a turn ran when the bridge took this device in.
+  bool get _turnRanAtAttach =>
+      attachment.handshakeMetadata?.hasTurnInFlightFor(_key.acpSessionId) ??
+      false;
+
+  /// Whether this chat is a saved copy that [bridge] cannot bring up to date.
+  bool isOutdatedCopyFor(MonkeyMuxAcpBridgeMetadata bridge) {
+    final saved = _savedChat;
+    return saved != null && (_copyOutdated || !saved.continuesOn(bridge));
+  }
+
+  /// Takes what a chat opened now would be given, before the reattach that
+  /// opens this one from its saved copy.
+  void _openFromCopyAs(
+    _ResolvedLaunch launch, {
+    required AcpPermissionPolicy permissionPolicy,
+    required bool preserveHostYoloPermissions,
+    required _ResolvedWorkspace workspace,
+    required bool workspaceChosen,
+  }) {
+    _launchArgv = List<String>.unmodifiable(launch.argv);
+    _permissionPolicy = permissionPolicy;
+    _preserveHostYoloPermissions = preserveHostYoloPermissions;
+    _workspace = workspace;
+    if (workspaceChosen) _workspaceUnsent = true;
+    _update((s) => s.copyWith(permissionPolicy: permissionPolicy));
+  }
+
+  Timer? _saveTimer;
+  DateTime? _savedAt;
+  // The bridge output the last saved copy includes.
+  (AcpBridgeKey, int)? _savedThrough;
+
+  /// Cleared once this chat was stopped or deleted, and its copy with it.
+  var _savesCopies = true;
+
+  static const _saveInterval = Duration(minutes: 1);
+
+  /// Saves this chat on the device soon, if it is idle and has new output,
+  /// but not more than once in [_saveInterval].
+  void _scheduleSave() {
+    if (_saveTimer != null || !_canSave) return;
+    final delay = _manager._savedChatDelay;
+    final next = _savedAt?.add(_saveInterval).difference(_clock());
+    _saveTimer = Timer(next == null || next < delay ? delay : next, _save);
+  }
+
+  /// Whether a copy made now would be complete: every output up to
+  /// [_BridgeAttachment.lastDeliveredSequence] is in the conversation, and
+  /// nothing waits here that a restart would lose.
+  bool get _canSave {
+    if (_manager._savedChats == null ||
+        !_savesCopies ||
+        _disposed ||
+        !_holdsAttachment ||
+        !_state.attached ||
+        _state.status != AcpConnectionStatus.ready ||
+        _isAgentWorking ||
+        _promptQueue.isNotEmpty ||
+        _historyReplayPublicationHeld ||
+        _sessionUpdatesApplied != _sessionUpdatesEnqueued ||
+        !attachment.sharesAttach) {
+      return false;
+    }
+    final registry = attachment.capabilityService?.registry;
+    final warning = _state.warning?.kind;
+    return attachment.lastDeliveredSequence > 0 &&
+        _savedThrough !=
+            (attachment.bridgeKey, attachment.lastDeliveredSequence) &&
+        attachment.handshakeMetadata != null &&
+        _key.acpSessionId.isNotEmpty &&
+        !_timelineBuilder.isEmpty &&
+        // Requests are not saved, and an attach with this mark would not
+        // bring back one that came before it. Another chat's count too.
+        (registry == null ||
+            (registry.requests.isEmpty &&
+                registry.awaitingElicitations.isEmpty)) &&
+        _state.pendingHandoffContext == null &&
+        _pendingV2Turn == null &&
+        _pendingV2SteerTurn == null &&
+        _concurrentV1Turn == null &&
+        _bridgeTurns.isEmpty &&
+        _heldRemotePrompts.isEmpty &&
+        _pendingBridgeSessionSetups.isEmpty &&
+        _setupStatus == null &&
+        _historyLoadDone == null &&
+        _replacementSessionId == null &&
+        !_needsInitialHistory &&
+        !_historyGap &&
+        !_repeatsHistory &&
+        !_historyRestoreUnavailable &&
+        warning != AcpSessionErrorKind.historyUnavailable &&
+        warning != AcpSessionErrorKind.replayOverflow;
+  }
+
+  void _save() {
+    _saveTimer?.cancel();
+    _saveTimer = null;
+    if (!_canSave) return;
+    final store = _manager._savedChats!;
+    _savedAt = _clock();
+    _savedThrough = (attachment.bridgeKey, attachment.lastDeliveredSequence);
+    final timeline = estimatedTimelineBytes > store.maxChatBytes
+        ? null
+        : _timelineBuilder.record();
+    if (timeline == null) {
+      // An earlier copy would only fall further behind.
+      unawaited(store.forget(_key));
+      return;
+    }
+    unawaited(
+      store.save(
+        AcpSavedChat(
+          state: _state.copyWith(timeline: const AcpTimeline.empty()),
+          sequence: attachment.lastDeliveredSequence,
+          bridgeStartedAt: attachment.handshakeMetadata!.startedAt,
+          childParents: Map.of(_childParents),
+          childCwds: Map.of(_childCwds),
+          childDirectories: Map.of(_childDirectories),
+          askingChildren: [
+            for (final MapEntry(:key, :value)
+                in _childPermissionOverrides.entries)
+              if (value == AcpPermissionPolicy.ask) key,
+          ],
+          rewoundChildren: _rewoundChildren.toList(growable: false),
+          localUserMessageIds: Map.of(_remoteToLocalUserMessageIds),
+        ),
+        timeline,
+      ),
+    );
+  }
 
   DateTime _lastViewedAt;
 
@@ -8052,17 +8563,7 @@ class _SessionController {
   }
 
   /// Approximate in-memory size of this controller's retained timeline.
-  int get estimatedTimelineBytes {
-    var total = 0;
-    final timeline = _state.timeline;
-    for (final entry in timeline.entries) {
-      total += approximateTimelineEntryBytes(entry);
-    }
-    for (final queued in timeline.queuedPrompts) {
-      total += approximateTimelineEntryBytes(queued);
-    }
-    return total;
-  }
+  int get estimatedTimelineBytes => approximateTimelineBytes(_state.timeline);
 
   bool _isDetachedForMemoryBudget({
     required String? selectedKeyValue,
@@ -8133,7 +8634,9 @@ class _SessionController {
       );
     // Reset replay cursor and require full history recovery on reopen (even if
     // the provider also supports `session/resume`, if a turn is active on
-    // reopen, or if a sibling opens a shared attachment in the meantime).
+    // reopen, or if a sibling opens a shared attachment in the meantime). A
+    // long conversation opens from its end again.
+    final long = _isLongConversation;
     _lastAcknowledgedBridgeSequence = 0;
     _needsInitialHistory = true;
     _historyGap = true;
@@ -8145,6 +8648,9 @@ class _SessionController {
     _mergedPermissionToolCalls.clear();
     _state = _state.copyWith(
       timeline: _timelineBuilder.snapshot(),
+      earlierMessages: long && _agentLoadsHistory
+          ? AcpEarlierMessages.onHost
+          : null,
       clearHandoffContextResetAfterOrder: true,
     );
     _commitPublishedState();
@@ -8158,7 +8664,7 @@ class _SessionController {
 
   /// Exact provider argv this session's agent was launched with. Reused, with
   /// a method's arguments appended, to rerun the agent for terminal sign-in.
-  final List<String> _launchArgv;
+  List<String> _launchArgv;
   String _cwd;
   _ResolvedWorkspace _workspace;
   // A child is registered synchronously on receipt, ahead of any capability
@@ -8205,7 +8711,7 @@ class _SessionController {
   final DateTime Function() _clock;
   final DiagnosticsLogger _diagnostics;
   AcpPermissionPolicy _permissionPolicy;
-  final bool _preserveHostYoloPermissions;
+  bool _preserveHostYoloPermissions;
   bool get _autoApprovePermissions =>
       _permissionPolicy == AcpPermissionPolicy.yolo;
   bool _freshBridge;
@@ -8293,9 +8799,187 @@ class _SessionController {
   /// One repeat covers a connection that dropped by chance.
   static const _maxLossyHistoryLoads = 2;
 
-  /// Whether this copy has a gap and loading may still fill it.
+  /// Whether this copy lacks something that a load should bring now.
   bool get _historyGapFillable =>
-      _historyGap && _lossyHistoryLoads < _maxLossyHistoryLoads;
+      (_wantsEarlierMessages ||
+          _repeatsHistory ||
+          (_historyGap && !_isLongConversation)) &&
+      _lossyHistoryLoads < _maxLossyHistoryLoads;
+
+  /// Whether the user asked for the messages left on the host.
+  bool _wantsEarlierMessages = false;
+
+  /// Whether this copy may have parts of the conversation twice: the replay of
+  /// a load it does not listen for came as new output, or still can.
+  bool _repeatsHistory = false;
+
+  /// Whether what ran as this chat attached can be such a load. The bridge
+  /// says only that a request runs.
+  bool _watchesForReplay = false;
+
+  /// How large a conversation is that does not load unless the user asks.
+  ///
+  /// The agent sends all of it, during which the chat cannot be used. Over a
+  /// phone's connection that has taken minutes, and a connection that dropped
+  /// meanwhile began it again. Such a chat opens with the end that the bridge
+  /// sends by itself, and offers the rest.
+  static const _longConversationBytes = 2 * 1024 * 1024;
+
+  bool get _isLongConversation =>
+      _state.earlierMessages != AcpEarlierMessages.none ||
+      estimatedTimelineBytes >= _longConversationBytes;
+
+  /// Marks output as missing from this copy, and offers to load it where that
+  /// does not happen by itself.
+  void _noteHistoryGap() {
+    _historyGap = true;
+    if (_state.earlierMessages == AcpEarlierMessages.none &&
+        _isLongConversation) {
+      _offerEarlierMessages();
+    }
+  }
+
+  bool get _agentLoadsHistory =>
+      _knownInitialization?.agentCapabilities.loadSession ?? false;
+
+  void _offerEarlierMessages() {
+    if (!_agentLoadsHistory) return;
+    _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.onHost));
+  }
+
+  /// Takes the end of the conversation, which came with the attach, as the
+  /// history of this chat if it is long. Returns whether it did.
+  bool _takeLongTail() {
+    if (!_needsInitialHistory ||
+        _freshBridge ||
+        !_openedBlank ||
+        !identical(_openedAttachment, attachment) ||
+        attachment.replayedBytes(_key.acpSessionId) < _longConversationBytes ||
+        // All of it can belong to another chat on this bridge.
+        _timelineBuilder.isEmpty) {
+      return false;
+    }
+    _needsInitialHistory = false;
+    _historyLoadedOn = attachment;
+    if (attachment.deliveredWholeConversation(_key.acpSessionId)) {
+      _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.none));
+    } else {
+      _offerEarlierMessages();
+    }
+    _diagnostics.info(
+      'acp.session',
+      'opened_from_tail',
+      fields: {'replayedBytes': attachment.replayedBytes(_key.acpSessionId)},
+    );
+    return true;
+  }
+
+  /// Waits for what the bridge sends with the attach to be in the timeline.
+  Future<void> _takeInReplay(bool Function()? cancelled) async {
+    final epoch = _listeningEpoch;
+    await attachment.waitForReplay();
+    await _drainHistoryReplayNotifications();
+    _checkSetupAuthorization(cancelled);
+    if (epoch != _listeningEpoch) throw const AcpConnectionClosedException();
+  }
+
+  /// Opens a chat whose agent works already. The agent can be asked for its
+  /// history only once it is done, but the end of a long one is enough.
+  Future<void> _joinRunningTurn(bool Function()? cancelled) async {
+    if (!_needsInitialHistory) return;
+    _watchesForReplay = true;
+    try {
+      await _takeInReplay(cancelled);
+    } on TimeoutException {
+      // A chat that shows nothing yet can fill while it is open.
+      if (_beforeReopen != null) rethrow;
+      return;
+    }
+    if (!_takeLongTail()) _keepCopyOverShortTail();
+  }
+
+  /// Goes back to the copy that this chat was to be opened anew in place of,
+  /// when the bridge has only a short part of the conversation. Showing that
+  /// would take messages away, and the rest is long to load.
+  void _keepCopyOverShortTail() {
+    if (_beforeReopen?.needsInitialHistory ?? true) return;
+    _tailFallsShort = true;
+    throw const _OutdatedCopyException();
+  }
+
+  /// Set until the reattach that goes on from the old copy has ended.
+  bool _tailFallsShort = false;
+
+  /// What this chat held when a reattach began to open it anew. It shows this
+  /// until the new copy is ready, and keeps it if the connection drops first.
+  ({
+    AcpTimelineBuilder timeline,
+    int acknowledged,
+    bool needsInitialHistory,
+    bool repeatsHistory,
+    Map<String, String> messageIds,
+  })?
+  _beforeReopen;
+
+  /// Whether a reattach should open this chat anew, from the end of the
+  /// conversation that the bridge sends, instead of going on after a gap.
+  bool get _reopensFromTail =>
+      (_historyGap || _repeatsHistory) &&
+      _isLongConversation &&
+      _savedChat == null &&
+      _beforeReopen == null &&
+      !_tailFallsShort &&
+      _promptQueue.isEmpty &&
+      !_promptActive;
+
+  void _beginReopen() {
+    _holdHistoryReplayPublication();
+    _beforeReopen = (
+      timeline: _timelineBuilder,
+      acknowledged: _lastAcknowledgedBridgeSequence,
+      needsInitialHistory: _needsInitialHistory,
+      repeatsHistory: _repeatsHistory,
+      messageIds: Map.of(_remoteToLocalUserMessageIds),
+    );
+    // Reserve the local message IDs, which the agent may still name.
+    _timelineBuilder = AcpTimelineBuilder(clock: _clock)
+      ..retainPendingPromptsFrom(_timelineBuilder, pendingMessageIds: const {});
+    _lastAcknowledgedBridgeSequence = 0;
+    _needsInitialHistory = true;
+    _historyGap = false;
+    _repeatsHistory = false;
+    _historyLoadedOn = null;
+    _remoteToLocalUserMessageIds.clear();
+    _mergedPermissionToolCalls.clear();
+    _offerEarlierMessages();
+  }
+
+  void _finishReopen() {
+    if (_beforeReopen == null) return;
+    _beforeReopen = null;
+    // Its place was in the copy this one replaces.
+    _state = _state.copyWith(clearHandoffContextResetAfterOrder: true);
+    _finishHistoryReplayPublication();
+    if (!_historyGap) _clearReplayOverflowWarning();
+    _diagnostics.info('acp.session', 'reopened_from_tail');
+  }
+
+  void _undoReopen() {
+    final before = _beforeReopen;
+    if (before == null) return;
+    _beforeReopen = null;
+    _timelineBuilder = before.timeline;
+    _lastAcknowledgedBridgeSequence = before.acknowledged;
+    _needsInitialHistory = before.needsInitialHistory;
+    _historyGap = true;
+    _repeatsHistory = before.repeatsHistory;
+    _remoteToLocalUserMessageIds
+      ..clear()
+      ..addAll(before.messageIds);
+    _finishHistoryReplayPublication();
+    _state = _state.copyWith(timeline: _timelineBuilder.snapshot());
+    _managerNotificationPending = true;
+  }
 
   /// The attachment this chat already loaded its history on.
   _BridgeAttachment? _historyLoadedOn;
@@ -8359,6 +9043,17 @@ class _SessionController {
       _detachedTurnInFlight ||
       _state.promptStatus != AcpPromptStatus.idle;
 
+  /// Whether the agent or a subagent works, on a prompt or by itself. What
+  /// comes next can refer to what only this run of the app knows.
+  bool get _isAgentWorking =>
+      _isPromptOpen ||
+      _backgroundWork.state.agentTurn ||
+      _liveRootExecutionState == AcpSessionExecutionState.running ||
+      _liveRootExecutionState == AcpSessionExecutionState.requiresAction ||
+      _state.v2BackgroundWork.isNotEmpty ||
+      _state.childStates.values.any((child) => _isChildWorking(child.status)) ||
+      (_copilotBridge?.hasActiveTasks ?? false);
+
   bool get _isActivelyLoadingSession =>
       attachment.client.connection.isLoadingSession(_key.acpSessionId);
 
@@ -8368,7 +9063,14 @@ class _SessionController {
       providerId: _key.providerId,
       agentInfo: _knownInitialization?.agentInfo,
     )) {
-      _copilotBridge = AcpCopilotEventBridge(clock: _clock);
+      _copilotBridge = AcpCopilotEventBridge(
+        clock: _clock,
+        knownCompactions: _timelineBuilder
+            .snapshot()
+            .entries
+            .whereType<AcpActivityRecord>()
+            .map((entry) => entry.id),
+      );
     }
     return _copilotBridge;
   }
@@ -8480,12 +9182,13 @@ class _SessionController {
   var _reseedActiveModelFromRemote = false;
   // Questions to the bridge, still unanswered, about whether such a turn runs.
   var _crossedRemotePromptChecks = 0;
-  // Prompts other devices sent while this one was loading the conversation.
-  final _heldPeerPrompts = <AcpPeerPrompt>[];
+  // Prompts from elsewhere that arrived while this device was loading the
+  // conversation.
+  final _heldRemotePrompts = <_HeldRemotePrompt>[];
   // How many of them came before a load was answered. The conversation the
   // load brought may include those, and cannot include the later ones.
-  var _heldPeerPromptsBeforeLoad = 0;
-  static const _maxHeldPeerPrompts = 16;
+  var _heldRemotePromptsBeforeLoad = 0;
+  static const _maxHeldRemotePrompts = 16;
   // The latest prompts shown for other devices, by the ID of the request
   // that carried each, for a steer the agent then declines.
   final _peerPromptMessageIds = <Object, String>{};
@@ -8898,21 +9601,89 @@ class _SessionController {
   }
 
   /// The bridge sent this session a prompt itself.
-  void _onHostPrompt(AcpHostPrompt prompt) =>
-      _showRemotePrompt(prompt.sessionId, [AcpTextContent(prompt.text)]);
+  void _onHostPrompt(AcpHostPrompt prompt) => _onRemotePrompt(
+    prompt.sessionId,
+    [AcpTextContent(prompt.text)],
+    requestId: prompt.requestId,
+  );
 
   /// Another device sharing this chat sent the agent a prompt or a steer.
-  void _onPeerPrompt(AcpPeerPrompt prompt) {
-    if (_disposed || prompt.sessionId != _key.acpSessionId) return;
+  void _onPeerPrompt(AcpPeerPrompt prompt) => _onRemotePrompt(
+    prompt.sessionId,
+    prompt.content,
+    requestId: prompt.requestId,
+    peer: prompt,
+  );
+
+  void _onRemotePrompt(
+    String sessionId,
+    List<AcpContentBlock> content, {
+    required Object? requestId,
+    AcpPeerPrompt? peer,
+  }) {
+    if (_disposed || sessionId != _key.acpSessionId) return;
     if (!_historyReplayPublicationHeld) {
-      _showRemotePrompt(prompt.sessionId, prompt.content, peer: prompt);
+      _showRemotePrompt(content, requestId: requestId, peer: peer);
       return;
     }
     // Shown once the conversation has loaded, unless that already has it.
-    if (_heldPeerPrompts.length < _maxHeldPeerPrompts) {
-      _heldPeerPrompts.add(prompt);
+    String? messageId;
+    if (content.isNotEmpty && peer?.queueId == null) {
+      // The conversation may be here already, and then takes the answer
+      // before the prompt is shown. A load that brings it replaces both.
+      if (_loadingTimelineBuilder == null) {
+        _applyReceivedSessionUpdates();
+      } else {
+        _applyLoadReplayedTail();
+      }
+      messageId = _appendRemotePrompt(content, peer);
     }
+    if (_heldRemotePrompts.length >= _maxHeldRemotePrompts) {
+      // One that is in the conversation needs only its withdrawal looked for.
+      final placed = _heldRemotePrompts.indexWhere(
+        (prompt) => prompt.messageId != null,
+      );
+      if (placed < 0) {
+        _historyGap = true;
+        return;
+      }
+      final prompt = _heldRemotePrompts.removeAt(placed);
+      if (placed < _heldRemotePromptsBeforeLoad) _heldRemotePromptsBeforeLoad--;
+      _rememberPeerPrompt(prompt.requestId, prompt.messageId);
+    }
+    _heldRemotePrompts.add((
+      content: content,
+      requestId: requestId,
+      peer: peer,
+      messageId: messageId,
+    ));
   }
+
+  /// Puts what the attach replayed ahead of a load into the conversation that
+  /// the load may replace.
+  void _applyLoadReplayedTail() {
+    for (final notification in _loadReplayedTail) {
+      _applyUpdateToTimeline(notification, _timelineBuilder);
+    }
+    _loadReplayedTail.clear();
+  }
+
+  /// Keeps which message a withdrawal of [requestId] takes out.
+  void _rememberPeerPrompt(Object? requestId, String? messageId) {
+    if (requestId == null || messageId == null) return;
+    while (_peerPromptMessageIds.length >= _maxPeerPromptMessageIds) {
+      _peerPromptMessageIds.remove(_peerPromptMessageIds.keys.first);
+    }
+    _peerPromptMessageIds[requestId] = messageId;
+  }
+
+  String _appendRemotePrompt(
+    List<AcpContentBlock> content,
+    AcpPeerPrompt? peer,
+  ) => peer == null
+      ? _timelineBuilder.appendLocalUserPrompt(content)
+      // The agent may not have echoed this client's own prompt yet.
+      : _timelineBuilder.appendPeerUserPrompt(content);
 
   /// Whether a prompt that has to wait is queued in the bridge, which sends
   /// it, and not here. Every device sharing the chat then shows the same
@@ -9445,12 +10216,15 @@ class _SessionController {
   /// it is sent.
   void _onPeerPromptWithdrawn(AcpPeerPromptWithdrawn withdrawn) {
     if (_disposed || withdrawn.sessionId != _key.acpSessionId) return;
-    final held = _heldPeerPrompts.indexWhere(
+    final held = _heldRemotePrompts.indexWhere(
       (prompt) => prompt.requestId == withdrawn.requestId,
     );
     if (held >= 0) {
-      _heldPeerPrompts.removeAt(held);
-      if (held < _heldPeerPromptsBeforeLoad) _heldPeerPromptsBeforeLoad--;
+      final prompt = _heldRemotePrompts.removeAt(held);
+      if (held < _heldRemotePromptsBeforeLoad) _heldRemotePromptsBeforeLoad--;
+      if (prompt.messageId case final messageId?) {
+        _timelineBuilder.removeLocalUserPrompt(messageId);
+      }
       return;
     }
     final messageId = _peerPromptMessageIds.remove(withdrawn.requestId);
@@ -9497,28 +10271,28 @@ class _SessionController {
   void _holdHistoryReplayPublication() {
     if (_historyReplayPublicationHeld) return;
     _historyReplayPublicationHeld = true;
-    _heldPeerPrompts.clear();
-    _heldPeerPromptsBeforeLoad = 0;
+    _heldRemotePrompts.clear();
+    _heldRemotePromptsBeforeLoad = 0;
   }
 
   /// A load of the conversation was answered, or its replay ended.
   void _noteHistoryLoadAnswered() {
     if (_historyReplayPublicationHeld) {
-      _heldPeerPromptsBeforeLoad = _heldPeerPrompts.length;
+      _heldRemotePromptsBeforeLoad = _heldRemotePrompts.length;
     }
   }
 
-  /// Shows the prompts other devices sent while the conversation loaded.
-  void _showHeldPeerPrompts() {
-    if (_heldPeerPrompts.isEmpty ||
+  /// Shows the prompts from elsewhere that came while the conversation loaded.
+  void _showHeldRemotePrompts() {
+    if (_heldRemotePrompts.isEmpty ||
         _disposed ||
         _historyReplayPublicationHeld) {
       return;
     }
-    final held = List.of(_heldPeerPrompts);
-    final beforeLoad = _heldPeerPromptsBeforeLoad;
-    _heldPeerPrompts.clear();
-    _heldPeerPromptsBeforeLoad = 0;
+    final held = List.of(_heldRemotePrompts);
+    final beforeLoad = _heldRemotePromptsBeforeLoad;
+    _heldRemotePrompts.clear();
+    _heldRemotePromptsBeforeLoad = 0;
     // A load replays the prompts the agent had when it answered, so only a
     // prompt announced before the load's answer can be among them. It is
     // announced before the agent names it, which leaves its text to find it
@@ -9545,10 +10319,24 @@ class _SessionController {
         }
       }
     }
-    for (final prompt in held.skip(firstNew)) {
-      _showRemotePrompt(_key.acpSessionId, prompt.content, peer: prompt);
+    var shown = false;
+    for (final (index, prompt) in held.indexed) {
+      final placed = prompt.messageId;
+      // The load has what the host asked before it was answered, though it
+      // may read differently there.
+      if ((placed == null || !_timelineBuilder.hasUserMessage(placed)) &&
+          (index < firstNew || (index < beforeLoad && prompt.peer == null))) {
+        continue;
+      }
+      shown = true;
+      _showRemotePrompt(
+        prompt.content,
+        requestId: prompt.requestId,
+        peer: prompt.peer,
+        appendedId: prompt.messageId,
+      );
     }
-    if (firstNew < held.length) return;
+    if (shown) return;
     // The conversation shows them all; the turn they started may still run.
     _remotePromptCrossedOwnTurn = true;
     unawaited(_followCrossedRemotePrompt());
@@ -9560,24 +10348,26 @@ class _SessionController {
   /// Shows a prompt this client did not send, and treats the agent as
   /// working until the bridge reports no turn in flight: no response for the
   /// request arrives here. [peer] is set for a prompt from another device,
-  /// and left out for one the bridge sent.
+  /// and left out for one the bridge sent. A withdrawal names [requestId].
+  /// [appendedId] is the message it already has in the conversation, unless a
+  /// load has replaced that since.
   void _showRemotePrompt(
-    String sessionId,
     List<AcpContentBlock> content, {
+    required Object? requestId,
     AcpPeerPrompt? peer,
+    String? appendedId,
   }) {
-    if (_disposed ||
-        sessionId != _key.acpSessionId ||
-        _historyReplayPublicationHeld) {
-      return;
-    }
     _startedEmptyWithoutHistory = false;
     _loadedHistoryCleanly = false;
     _applyReceivedSessionUpdates();
     final ownTurnRunning = _promptActive;
+    var messageId =
+        appendedId != null && _timelineBuilder.hasUserMessage(appendedId)
+        ? appendedId
+        : null;
     final turnModelChange =
         !ownTurnRunning && _state.promptStatus == AcpPromptStatus.idle
-        ? _beginTurnModel(recordChange: true)
+        ? _beginTurnModel(recordChange: true, beforeMessageId: messageId)
         : null;
     // A prompt the bridge sent from its queue leaves this chat's queue for
     // the conversation, as this chat has it: the notice leaves out a block
@@ -9586,7 +10376,6 @@ class _SessionController {
     final queued = queueId == null
         ? null
         : _promptQueue.firstWhereOrNull((item) => item.sharedId == queueId);
-    String? messageId;
     if (queued != null) {
       _promptQueue.remove(queued);
       _queuedPromptBytes -= queued.encodedBytes;
@@ -9600,20 +10389,9 @@ class _SessionController {
     // A prompt whose blocks were all too large to announce has nothing to
     // show, and its turn runs all the same.
     if (messageId == null && content.isNotEmpty) {
-      if (peer == null) {
-        messageId = _timelineBuilder.appendLocalUserPrompt(content);
-      } else {
-        // The agent may not have echoed this client's own prompt yet.
-        messageId = _timelineBuilder.appendPeerUserPrompt(content);
-      }
+      messageId = _appendRemotePrompt(content, peer);
     }
-    final requestId = peer?.requestId;
-    if (messageId != null && requestId != null) {
-      while (_peerPromptMessageIds.length >= _maxPeerPromptMessageIds) {
-        _peerPromptMessageIds.remove(_peerPromptMessageIds.keys.first);
-      }
-      _peerPromptMessageIds[requestId] = messageId;
-    }
+    _rememberPeerPrompt(requestId, messageId);
     if (requestId != null && turnModelChange != null) {
       while (_peerPromptModelChanges.length >= _maxPeerPromptMessageIds) {
         _peerPromptModelChanges.remove(_peerPromptModelChanges.keys.first);
@@ -9993,10 +10771,19 @@ class _SessionController {
                 chooseAuthentication,
                 liveBridge: setupBridge,
                 cancelled: cancelled,
-                attaching: !requireLoad && !recovering,
+                mustLoad: requireLoad || recovering,
               );
         if (!reattachingActiveTurn) {
           reattachingActiveTurn = _joinedRunningTurn;
+        }
+        if (reattachingActiveTurn) {
+          try {
+            await _joinRunningTurn(cancelled);
+          } on _LaunchException {
+            rethrow;
+          } on Object catch (error) {
+            throw _LaunchException(_key, _mapClientError(error));
+          }
         }
         if (holdHistoryReplay) {
           await _drainHistoryReplayNotifications();
@@ -10090,7 +10877,7 @@ class _SessionController {
     } finally {
       _setupStatus = null;
     }
-    _showHeldPeerPrompts();
+    _showHeldRemotePrompts();
     if (reattachingActiveTurn) _startDetachedTurnMonitor();
     // SSH recovery may have restored readiness while history was still held,
     // so the readiness transition's earlier drain could not send input.
@@ -10151,7 +10938,7 @@ class _SessionController {
     AcpInitializeResult init,
     AcpAuthenticationChooser? chooseAuthentication, {
     required MonkeyMuxAcpBridgeMetadata? liveBridge,
-    required bool attaching,
+    required bool mustLoad,
     bool Function()? cancelled,
   }) async {
     // A new attachment's liveness was reset when it was acquired (see
@@ -10168,7 +10955,8 @@ class _SessionController {
         existingSessionId,
         init,
         liveBridge: liveBridge,
-        attaching: attaching,
+        attaching: !mustLoad,
+        mustLoad: mustLoad,
         cancelled: cancelled,
       );
     } on _LaunchException catch (error) {
@@ -10208,6 +10996,7 @@ class _SessionController {
             _freshBridge && _fellBackToFreshSession ? null : existingSessionId,
             init,
             liveBridge: liveBridge,
+            mustLoad: mustLoad,
             cancelled: cancelled,
           );
         case AcpAuthenticationInTerminal(:final method):
@@ -10954,6 +11743,7 @@ class _SessionController {
       }
       _needsInitialHistory = false;
       _historyLoadedOn = attached;
+      _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.none));
       _loadedHistoryCleanly = true;
       _clearHistoryUnavailableWarning();
     } else if (_historyGapFillable ||
@@ -10973,16 +11763,16 @@ class _SessionController {
   /// Whether the setup that just ended asked the agent nothing and found a
   /// turn running. The list this chat was opened from may be older than the
   /// turn, and no answer of the agent told of it.
-  bool get _joinedRunningTurn =>
-      _setupSkipped &&
-      (attachment.handshakeMetadata?.hasTurnInFlightFor(_key.acpSessionId) ??
-          false);
+  bool get _joinedRunningTurn => _setupSkipped && _turnRanAtAttach;
 
+  /// With [mustLoad] the agent has to read the session's conversation back,
+  /// whatever the bridge had of it.
   Future<String> _establishSession(
     String? existingSessionId,
     AcpInitializeResult init, {
     MonkeyMuxAcpBridgeMetadata? liveBridge,
     bool attaching = false,
+    bool mustLoad = false,
     bool Function()? cancelled,
   }) async {
     _setupSkipped = false;
@@ -11078,6 +11868,17 @@ class _SessionController {
           _freshBridge ||
           (attachment.skippedHistoricalReplay &&
               !identical(_historyLoadedOn, attachment));
+      if (needsHistory &&
+          !mustLoad &&
+          caps.loadSession &&
+          await _openFromTail(
+            existingSessionId,
+            workspace,
+            cancelled,
+            canResume: caps.session.resume,
+          )) {
+        return existingSessionId;
+      }
       if ((needsHistory || _historyGapFillable) && caps.loadSession) {
         final fillsGap = _historyGap;
         final epoch = _listeningEpoch;
@@ -11164,7 +11965,10 @@ class _SessionController {
         _applySetupResult(result);
         return existingSessionId;
       }
-      if (caps.loadSession) {
+      if (caps.loadSession &&
+          !(_isLongConversation &&
+              !_workspaceUnsent &&
+              attachment.agentHasOpen(existingSessionId))) {
         final result = await _loadExistingSession(
           existingSessionId,
           workspace,
@@ -11296,9 +12100,94 @@ class _SessionController {
           },
         );
       }
+      _forgetEarlierMessagesRequest();
       _historyLoadDone = null;
       done.complete();
     }
+  }
+
+  /// Offers the messages left on the host again, unless a load brought them.
+  void _forgetEarlierMessagesRequest() {
+    _wantsEarlierMessages = false;
+    if (_state.earlierMessages != AcpEarlierMessages.loading) return;
+    _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.onHost));
+  }
+
+  /// Loads the messages left on the host, once no turn runs.
+  bool loadEarlierMessages() {
+    if (_disposed ||
+        !_holdsAttachment ||
+        !_state.attached ||
+        _setupStatus != null ||
+        !_agentLoadsHistory ||
+        _state.earlierMessages != AcpEarlierMessages.onHost) {
+      return false;
+    }
+    _wantsEarlierMessages = true;
+    _historyGapTried = false;
+    _lossyHistoryLoads = 0;
+    _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.loading));
+    _fillHistoryGap();
+    return true;
+  }
+
+  /// Whether the end of a long conversation, which came with the attach, is
+  /// enough to open the chat with.
+  ///
+  /// `session/resume` has the agent open the session without sending the
+  /// conversation again. If the agent refuses, or cannot do that and may not
+  /// have the session open, a load has to do both.
+  Future<bool> _openFromTail(
+    String sessionId,
+    AcpSessionWorkspaceSetup workspace,
+    bool Function()? cancelled, {
+    required bool canResume,
+  }) async {
+    await _takeInReplay(cancelled);
+    if (!_takeLongTail()) {
+      _keepCopyOverShortTail();
+      return false;
+    }
+    if (_turnRanAtAttach) {
+      // It began after the bridge was looked up.
+      _setupSkipped = true;
+      _watchesForReplay = true;
+      return true;
+    }
+    final epoch = _listeningEpoch;
+    void checkStillOpening() {
+      _checkSetupAuthorization(cancelled);
+      if (epoch != _listeningEpoch) throw const AcpConnectionClosedException();
+    }
+
+    if (canResume) {
+      try {
+        final setup = await attachment.client.resumeSession(
+          sessionId: sessionId,
+          cwd: _cwd,
+          mcpServers: workspace.mcpServers,
+          instructions: workspace.instructions,
+          systemPromptMode: workspace.systemPromptMode,
+          additionalDirectories: workspace.additionalDirectories,
+        );
+        checkStillOpening();
+        _applySetupResult(setup);
+      } on AcpRemoteException catch (error) {
+        checkStillOpening();
+        if (!_isAcpSessionAlreadyLoadedError(error, sessionId)) {
+          _diagnostics.info(
+            'acp.session',
+            'open_from_tail_refused',
+            fields: {'errorCode': error.code},
+          );
+          return false;
+        }
+      }
+      _workspaceUnsent = false;
+    } else if (_workspaceUnsent || !attachment.agentHasOpen(sessionId)) {
+      return false;
+    }
+    return true;
   }
 
   /// Cancels the load this chat detaches from, which completes [ended],
@@ -11608,9 +12497,7 @@ class _SessionController {
       if (!revoked && (!loaded || historyLost || !hasHistory)) {
         // The load did not bring the conversation: keep what the bridge
         // replayed.
-        for (final notification in replayedTail) {
-          _applyUpdateToTimeline(notification, _timelineBuilder);
-        }
+        _applyLoadReplayedTail();
       }
       if (!revoked &&
           loaded &&
@@ -11620,6 +12507,8 @@ class _SessionController {
         // Output missing from a connection opened before the load asked for
         // the history is part of that history.
         if (!_loadMissedOutput) _historyGap = false;
+        _repeatsHistory = false;
+        _watchesForReplay = false;
         final loadedLabels = <String, AcpChildLabel>{
           ...replayed.childLabels,
           ...?_loadingChildLabels,
@@ -11662,7 +12551,21 @@ class _SessionController {
           _state = _state.copyWith(clearHandoffContextResetAfterOrder: true);
         }
         _remoteToLocalUserMessageIds.clear();
-        if (hasHistory && !_loadMissedOutput) _clearReplayOverflowWarning();
+        if (hasHistory) {
+          // One that lost a part of a long conversation is not repeated
+          // unless the user asks again.
+          final incomplete =
+              _loadMissedOutput &&
+              (_isLongConversation ||
+                  approximateTimelineBytes(replayed.snapshot()) >=
+                      _longConversationBytes);
+          _state = _state.copyWith(
+            earlierMessages: incomplete
+                ? AcpEarlierMessages.onHost
+                : AcpEarlierMessages.none,
+          );
+          if (!_loadMissedOutput) _clearReplayOverflowWarning();
+        }
         _timelineBuilder = replayed
           ..retainPendingToolCalls({
             for (final request in _pendingPermissionRequests)
@@ -11699,7 +12602,7 @@ class _SessionController {
         _update(
           (state) => state.copyWith(timeline: _timelineBuilder.snapshot()),
         );
-        _showHeldPeerPrompts();
+        _showHeldRemotePrompts();
       }
     }
   }
@@ -11832,34 +12735,46 @@ class _SessionController {
     _updatesSub?.cancel();
     _extensionNotificationsSub?.cancel();
     _mcpUiToolEventsSub?.cancel();
-    _updatesSub = attachment.notifications
-        .where((notification) => _ownsSession(notification.sessionId))
-        .listen(_onSessionUpdate);
-    _extensionNotificationsSub = attachment.client.extensionNotifications
-        .listen(_onExtensionNotification);
-    _mcpUiToolEventsSub = attachment.mcpUiToolEvents.listen(_onMcpUiToolEvent);
+    final client = attachment.client;
+    _updatesSub = _listenToBridge(
+      attachment.notifications.where(
+        (notification) => _ownsSession(notification.sessionId),
+      ),
+      _onSessionUpdate,
+    );
+    _extensionNotificationsSub = _listenToBridge(
+      client.extensionNotifications,
+      _onExtensionNotification,
+    );
+    _mcpUiToolEventsSub = _listenToBridge(
+      attachment.mcpUiToolEvents,
+      _onMcpUiToolEvent,
+    );
     _hostPromptsSub?.cancel();
-    _hostPromptsSub = attachment.client.hostPrompts.listen(_onHostPrompt);
+    _hostPromptsSub = _listenToBridge(client.hostPrompts, _onHostPrompt);
     _peerPromptsSub?.cancel();
-    _peerPromptsSub = attachment.client.peerPrompts.listen(_onPeerPrompt);
+    _peerPromptsSub = _listenToBridge(client.peerPrompts, _onPeerPrompt);
     _peerPromptWithdrawalsSub?.cancel();
-    _peerPromptWithdrawalsSub = attachment.client.peerPromptWithdrawals.listen(
+    _peerPromptWithdrawalsSub = _listenToBridge(
+      client.peerPromptWithdrawals,
       _onPeerPromptWithdrawn,
     );
     _sharedQueuesSub?.cancel();
-    _sharedQueuesSub = attachment.client.sharedQueues.listen(_onSharedQueue);
+    _sharedQueuesSub = _listenToBridge(client.sharedQueues, _onSharedQueue);
     _queueRepliesSub?.cancel();
-    _queueRepliesSub = attachment.client.queueReplies.listen(_onQueueReply);
+    _queueRepliesSub = _listenToBridge(client.queueReplies, _onQueueReply);
     _queueDoneSub?.cancel();
-    _queueDoneSub = attachment.client.queueDone.listen(_onQueueDone);
+    _queueDoneSub = _listenToBridge(client.queueDone, _onQueueDone);
     _adoptSharedQueue();
     _backgroundWorkChangesSub?.cancel();
-    _backgroundWorkChangesSub = attachment.backgroundWorkChanges.listen(
+    _backgroundWorkChangesSub = _listenToBridge(
+      attachment.backgroundWorkChanges,
       (_) => _syncBackgroundWork(),
     );
     _syncBackgroundWork();
     _sessionSetupsSub?.cancel();
-    _sessionSetupsSub = attachment.client.sessionSetups.listen(
+    _sessionSetupsSub = _listenToBridge(
+      client.sessionSetups,
       _onBridgeSessionSetup,
     );
     if (_key.acpSessionId.isNotEmpty) {
@@ -13151,7 +14066,8 @@ class _SessionController {
   }
 
   void _finishHistoryReplayPublication() {
-    if (!_historyReplayPublicationHeld) return;
+    // A chat that opens anew shows its old copy until all of it is ready.
+    if (!_historyReplayPublicationHeld || _beforeReopen != null) return;
     _lastStreamPumpElapsed = null;
     _streamCoalesceResetEpoch += 1;
     _state = _state.copyWith(timeline: _timelineBuilder.snapshot());
@@ -13305,6 +14221,20 @@ class _SessionController {
     recordTimestamps: _historicalNotifications[notification] != true,
   );
 
+  /// Whether [update] can only come from a load: the agent sends what the user
+  /// said, though nobody has prompted it since, or starts a tool call that has
+  /// already ended here.
+  bool _isRepeatedHistory(AcpSessionUpdate update) => switch (update) {
+    AcpContentChunkUpdate(kind: 'user_message_chunk', :final meta) ||
+    AcpMessageUpdate(
+      kind: 'user_message',
+      :final meta,
+    ) => !acpMetaIsSubagentTurn(meta) && !_timelineBuilder.awaitsEcho(update),
+    AcpToolCallUpdate(isInitial: true, :final toolCallId) =>
+      _timelineBuilder.hasFinishedToolCall(toolCallId),
+    _ => false,
+  };
+
   /// Applies [notification] to the session's state and, unless [toTimeline]
   /// is false, to its timeline.
   void _applySessionUpdate(
@@ -13314,6 +14244,13 @@ class _SessionController {
     final update = notification.update;
     // Sent before the rewind that removed the subagent was applied.
     if (_isRewoundChild(notification.sessionId)) return;
+    if (_watchesForReplay &&
+        !notification.isReplay &&
+        _loadNotifications[notification] != true &&
+        notification.sessionId == _key.acpSessionId &&
+        _isRepeatedHistory(update)) {
+      _repeatsHistory = true;
+    }
     final rewinds =
         update is AcpSessionRewoundUpdate &&
         notification.sessionId == _key.acpSessionId &&
@@ -16735,6 +17672,8 @@ class _SessionController {
       }
       return;
     }
+    // The app may end before this chat attaches again.
+    if (_saveTimer != null) _save();
     _stopDetachedTurnMonitor();
     _failPendingV2Turn(const AcpConnectionClosedException());
     _liveRootExecutionState = null;
@@ -16999,7 +17938,7 @@ class _SessionController {
       // Another session here kept or reopened this connection. What it
       // delivered while this one was detached does not come again.
       if (existing.lastDeliveredSequence != _lastAcknowledgedBridgeSequence) {
-        _historyGap = true;
+        _noteHistoryGap();
       }
     } else {
       if (existing != null) {
@@ -17010,6 +17949,7 @@ class _SessionController {
       }
       if (_manager._disposed) throw const AcpConnectionClosedException();
       if (cancelled?.call() == true) return;
+      if (_reopensFromTail) _beginReopen();
       target = _BridgeAttachment(
         bridgeKey: bridgeKey,
         providerId: providerId,
@@ -17054,31 +17994,46 @@ class _SessionController {
         clearError: true,
       ),
     );
+    if (_historyReplayPublicationHeld) _publishConnectionStatusDuringReplay();
     _reseedActiveModelFromRemote = true;
+    final requireLoad =
+        background?.userInitiated == true &&
+        !remoteBridge.reportsSession(sessionId);
+    var detachedTurnRunning =
+        (wasDetached || background?.userInitiated == true) &&
+        !requireLoad &&
+        (background?.userInitiated == true
+            ? remoteBridge.hasTurnInFlightFor(sessionId)
+            : remoteBridge.inFlightTurnCount > 0);
+    _joiningTurn = detachedTurnRunning;
     try {
       _subscribeTransport();
       _subscribeSessionNotifications();
       final init = await attachment.ensureInitialized();
+      // A chat that has its conversation is sent what it missed. That comes
+      // before the setup, which holds back the prompts among it until the
+      // end. An agent initialized earlier is not waited for above.
+      if (!_needsInitialHistory) await attachment.waitForReplay();
+      if (_savedChat != null) {
+        // The bridge may have started anew or taken a prompt since it was
+        // looked up.
+        if (_leavesSavedChat()) throw const _OutdatedCopyException();
+        detachedTurnRunning |= !requireLoad && _turnRanAtAttach;
+      } else if (_openedAttachment != null && _reopensFromTail) {
+        // The bridge no longer had all that this chat missed.
+        throw const _OutdatedCopyException();
+      }
       _update((s) => s.copyWith(initialization: init));
       unawaited(_configureHandoff());
       unawaited(attachment.authStatus.refresh());
       _syncPermissionPolicies();
       _syncAllowedRoots();
       _subscribeCapabilityRequests();
-      final requireLoad =
-          background?.userInitiated == true &&
-          !remoteBridge.reportsSession(sessionId);
       if (requireLoad &&
           !init.agentCapabilities.loadSession &&
           !init.agentCapabilities.session.resume) {
         throw const AcpUnsupportedCapabilityException('session/load');
       }
-      var detachedTurnRunning =
-          (wasDetached || background?.userInitiated == true) &&
-          !requireLoad &&
-          (background?.userInitiated == true
-              ? remoteBridge.hasTurnInFlightFor(sessionId)
-              : remoteBridge.inFlightTurnCount > 0);
       _historyRestoreUnavailable = false;
       _startedEmptyWithoutHistory = false;
       _loadedHistoryCleanly = false;
@@ -17091,7 +18046,7 @@ class _SessionController {
             chooseAuthentication,
             liveBridge: remoteBridge,
             cancelled: cancelled,
-            attaching: !requireLoad,
+            mustLoad: requireLoad,
           );
           detachedTurnRunning = _joinedRunningTurn;
           await _drainHistoryReplayNotifications();
@@ -17108,7 +18063,14 @@ class _SessionController {
         } finally {
           _finishHistoryReplayPublication();
         }
+      } else {
+        await _joinRunningTurn(cancelled);
       }
+      _finishReopen();
+      // It can also turn out while the setup waits for the replay.
+      if (_leavesSavedChat()) throw const _OutdatedCopyException();
+      _savedChat = null;
+      _tailFallsShort = false;
       _setupStatus = null;
       if (cancelled?.call() == true ||
           (background != null &&
@@ -17140,7 +18102,7 @@ class _SessionController {
         );
       }, fromRemoteBaseline: !detachedTurnRunning);
       if (_backgroundIngest) setBackgroundIngest(background: false);
-      _showHeldPeerPrompts();
+      _showHeldRemotePrompts();
       if (detachedTurnRunning) {
         _startDetachedTurnMonitor();
       } else {
@@ -17156,6 +18118,19 @@ class _SessionController {
               : priorReason ?? AcpDetachReason.connectionLost,
         );
         return;
+      }
+      final tailFellShort = _tailFallsShort && _beforeReopen != null;
+      if (_copyOutdated || tailFellShort || error is _OutdatedCopyException) {
+        _diagnostics.info(
+          'acp.session',
+          _copyOutdated
+              ? 'saved_chat_outdated'
+              : tailFellShort
+              ? 'reopen_tail_too_short'
+              : 'reattach_found_gap',
+        );
+        await detach(priorReason ?? AcpDetachReason.connectionLost);
+        throw const _OutdatedCopyException();
       }
       final mapped = error is _LaunchException
           ? error.error
@@ -17351,6 +18326,10 @@ class _SessionController {
   /// that is still to load.
   Future<void> _refreshDetachedSetup(AcpInitializeResult init) async {
     final epoch = _listeningEpoch;
+    // What ran as this chat attached has ended. Its last updates can still
+    // wait to be shown together with others.
+    _flushPendingSessionUpdates();
+    _watchesForReplay = false;
     try {
       await _establishSession(
         _key.acpSessionId,
@@ -17365,6 +18344,11 @@ class _SessionController {
         'detached_setup_refresh_failed',
         fields: {'errorType': error.runtimeType},
       );
+      // Also when it failed before the load: another try would do the same.
+      if (epoch == _listeningEpoch) _historyGapTried = true;
+    } finally {
+      // Whatever came of it, the user can ask again.
+      if (epoch == _listeningEpoch) _forgetEarlierMessagesRequest();
     }
   }
 
@@ -17653,18 +18637,31 @@ class _SessionController {
   }
 
   void _onTransportError(MonkeyMuxAcpBridgeException error) {
+    // While a turn runs the agent cannot send the conversation again, and
+    // opened afresh the chat could show only the end of it. The copy goes on
+    // after a gap then, like any other chat, until the turn has ended.
+    if (_savedChat != null &&
+        ((error.kind == MonkeyMuxAcpBridgeErrorKind.replayOverflow &&
+                !_joiningTurn &&
+                !_turnRanAtAttach) ||
+            error.kind == MonkeyMuxAcpBridgeErrorKind.sequenceGap)) {
+      _copyOutdated = true;
+      return;
+    }
     // A replay-buffer overflow is a non-fatal warning: older history could
     // not be replayed, but the session remains usable. Preserve it in `warning`,
     // distinct from a fatal `error`, and never change connection status.
     if (error.kind == MonkeyMuxAcpBridgeErrorKind.replayOverflow) {
       _update(
         (s) => s.copyWith(
-          warning: const AcpSessionError(
+          warning: AcpSessionError(
             kind: AcpSessionErrorKind.replayOverflow,
-            message:
-                'Some earlier history exceeds the session replay buffer. '
-                'You can continue, but the missing portion cannot be restored '
-                'in this view.',
+            message: _isLongConversation
+                ? 'Some messages are missing here. You can continue, and load '
+                      'earlier messages to bring them back.'
+                : 'Some earlier history exceeds the session replay buffer. '
+                      'You can continue, but the missing portion cannot be '
+                      'restored in this view.',
           ),
         ),
       );
@@ -17673,7 +18670,7 @@ class _SessionController {
         'replay_overflow',
         fields: {'attached': _state.attached},
       );
-      _historyGap = true;
+      _noteHistoryGap();
       _historyGapTried = false;
       if (_loadLostConnection) _loadMissedOutput = true;
       _fillHistoryGap();
@@ -17727,6 +18724,7 @@ class _SessionController {
     _handoffRetryTimer = null;
     _recentPersistTimer?.cancel();
     _recentPersistTimer = null;
+    _saveTimer?.cancel();
     _backgroundWork.dispose();
     _stopDetachedTurnMonitor();
     _failPendingV2Turn(const AcpConnectionClosedException());
@@ -17794,7 +18792,8 @@ class _SessionController {
     // this moment the queue holds all it counted and nothing else. Later the
     // two part: the transport still reads what it has buffered, which nobody
     // here takes in any more. The bridge sends that again after a reattach.
-    if (_updatesSub != null && _holdsAttachment) {
+    // What an outdated copy left out was not taken in either.
+    if (_updatesSub != null && _holdsAttachment && !_copyOutdated) {
       _lastAcknowledgedBridgeSequence = max(
         _lastAcknowledgedBridgeSequence,
         attachment.lastDeliveredSequence,
@@ -17805,8 +18804,10 @@ class _SessionController {
     // A load that runs now misses the rest of its replay. What it took in
     // was counted as delivered, so the next attachment loads again.
     final abandonedLoad = _historyLoadDone;
+    _forgetEarlierMessagesRequest();
     if (abandonedLoad != null) {
       _historyGap = true;
+      _repeatsHistory = true;
       unawaited(_limitAbandonedLoad(abandonedLoad));
     }
     await _updatesSub?.cancel();
@@ -17853,10 +18854,7 @@ class _SessionController {
     if (abandonedLoad != null) {
       // Until then the conversation stays as it was, with the tail the load
       // held back, and takes later output itself.
-      for (final notification in _loadReplayedTail) {
-        _applyUpdateToTimeline(notification, _timelineBuilder);
-      }
-      _loadReplayedTail.clear();
+      _applyLoadReplayedTail();
       _loadingTimelineBuilder = null;
       _loadingChildLabels = null;
       _deferredLoadLabelFields = null;
@@ -17864,6 +18862,15 @@ class _SessionController {
       _onLoadReplayActivity = null;
       _discardChildrenBackInLoad();
       _finishHistoryReplayPublication();
+    }
+    // The next attach goes on from here, and does not bring it again.
+    _takeLongTail();
+    _undoReopen();
+    if (_managerNotificationPending &&
+        !_historyReplayPublicationHeld &&
+        !_disposed) {
+      _managerNotificationPending = false;
+      _manager._onControllerChanged(this);
     }
     _pendingSessionUpdates.clear();
     _pendingBridgeSessionSetups.clear();
@@ -18368,6 +19375,7 @@ final acpSessionManagerProvider = Provider<AcpSessionManager>((ref) {
     customProviders: ref.watch(acpCustomProviderServiceProvider),
     modelProviders: ref.watch(acpModelProviderStoreProvider),
     agentConfig: ref.watch(acpAgentConfigStoreProvider),
+    savedChats: ref.watch(acpSavedChatStoreProvider),
     authBrowserSessionFactory: (hostId) => AcpAuthBrowserSession(
       sshSession: sshService.getSessionsForHost(hostId).firstOrNull,
     ),

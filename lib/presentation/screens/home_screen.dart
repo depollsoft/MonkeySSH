@@ -2195,6 +2195,7 @@ class _HostRow extends ConsumerWidget {
         unawaited(
           ref.read(acpInlineTranscriptStoreProvider).forgetHost(host.id),
         );
+        unawaited(ref.read(acpSessionManagerProvider).forgetHost(host.id));
         unawaited(
           ref.read(socksBrowserStoreServiceProvider).forgetHost(host.id),
         );

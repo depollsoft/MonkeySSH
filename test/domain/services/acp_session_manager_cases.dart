@@ -12,7 +12,9 @@ import 'package:monkeyssh/domain/models/acp_active_model.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_activity.dart';
@@ -201,6 +203,9 @@ class _FakeAcpServer implements AcpTransport {
   /// Holds back only the answer to `session/load`, and no later request.
   Future<void>? loadAnswerGate;
 
+  /// Holds back `session/resume`.
+  Future<void>? resumeGate;
+
   /// Runs when the client cancels a request it made.
   void Function()? onCancelRequest;
   final Future<void>? newResponseGate;
@@ -355,6 +360,7 @@ class _FakeAcpServer implements AcpTransport {
         final params = (message['params']! as Map).cast<String, Object?>();
         final sessionId = params['sessionId'] as String? ?? '';
         resumedIds.add(sessionId);
+        if (resumeGate != null) await resumeGate;
         if (resumeInvalidParams case final message?) {
           _replyError(id, -32602, message);
           break;
@@ -427,7 +433,14 @@ class _FakeAcpServer implements AcpTransport {
         if (loadResponseGate != null) await loadResponseGate;
         final answerGate = loadAnswerGate;
         if (answerGate != null) {
-          unawaited(answerGate.then((_) => _reply(id, <String, Object?>{})));
+          final refusal = loadErrorMessage;
+          unawaited(
+            answerGate.then(
+              (_) => refusal == null
+                  ? _reply(id, <String, Object?>{})
+                  : _replyError(id, -32603, refusal),
+            ),
+          );
           break;
         }
         if (loadErrorMessage != null) {
@@ -830,6 +843,15 @@ class _FakeConnector
   /// Whether the bridge says the agent has the session open.
   bool agentHasOpen = true;
 
+  /// How large the bridge says the conversation it replayed was.
+  int replayedBytes = 0;
+
+  /// The same by session, for a bridge of several chats.
+  Map<String, int>? replayedBytesOf;
+
+  /// Runs as an attached client asks for the status, ahead of the answer.
+  void Function()? onReadStatus;
+
   /// The turns each new connection's hello says are in flight.
   int? handshakeInFlightTurnCount;
   final Map<String, int> lastDeliveredSequences = <String, int>{};
@@ -998,9 +1020,16 @@ class _FakeConnector
     final handshakeInFlight = handshakeInFlightTurnCount;
     return AcpBridgeSession(
       client: client,
-      readStatus: () => bridgeStatus(hostId, bridgeId),
+      readStatus: () {
+        onReadStatus?.call();
+        return bridgeStatus(hostId, bridgeId);
+      },
       deliveredWholeConversation: (_) => deliveredWholeConversation,
       agentHasOpen: (_) => agentHasOpen,
+      replayedBytes: (sessionId) => switch (replayedBytesOf) {
+        final sizes? => sizes[sessionId] ?? 0,
+        null => replayedBytes,
+      },
       handshakeMetadata: () => handshakeInFlight == null
           ? null
           : MonkeyMuxAcpBridgeMetadata(
@@ -1030,7 +1059,14 @@ class _FakeConnector
         ));
         return reconnectNowResult;
       },
-      waitForReplay: () async => replay ??= waitForReplay?.call(server),
+      waitForReplay: () async {
+        try {
+          await (replay ??= waitForReplay?.call(server));
+        } on TimeoutException {
+          replay = null;
+          rethrow;
+        }
+      },
       setBackgroundIngest: ({required background}) => backgroundIngest
           .putIfAbsent(bridgeId, () => <bool>[])
           .add(background),
@@ -1077,9 +1113,11 @@ void registerDomainServicesAcpSessionManagerTests() {
       _FakeConnector custom, {
       AcpTelemetrySink telemetry = const NoopAcpTelemetrySink(),
       Duration abandonedLoadQuietLimit = const Duration(seconds: 15),
+      Duration streamCoalesceInterval = const Duration(milliseconds: 16),
     }) {
       final built = AcpSessionManager(
         connector: custom,
+        streamCoalesceInterval: streamCoalesceInterval,
         abandonedLoadQuietLimit: abandonedLoadQuietLimit,
         recentSessions: recentSessions,
         isProUnlocked: () => isPro,
@@ -2646,11 +2684,15 @@ void registerDomainServicesAcpSessionManagerTests() {
 
         Future<AcpSessionState> reconnect({
           required List<Map<String, Object?>> loaded,
+          void Function(_FakeAcpServer server)? andThen,
+          void Function(_FakeAcpServer server)? whileLoading,
         }) async {
+          final gate = Completer<void>();
           final connector =
               _FakeConnector(
                   serverFactory: (_, _) => _FakeAcpServer(
                     supportsResume: false,
+                    loadResponseGate: gate.future,
                     replayUpdatesOnLoad: loaded,
                   ),
                 )
@@ -2667,15 +2709,25 @@ void registerDomainServicesAcpSessionManagerTests() {
                         {'name': 'review', 'description': 'Review code'},
                       ],
                     });
+                  andThen?.call(server);
                 };
           final loadManager = buildManagerWith(connector);
-          final launched = await loadManager.reconnectSession(
+          final opening = loadManager.reconnectSession(
             hostId: 1,
             providerId: AcpBuiltinProviderIds.copilotCli,
             bridgeId: 'replay-bridge',
             acpSessionId: 'hist-session',
             cwd: '/repo',
           );
+          await _waitUntil(
+            () =>
+                connector.servers['replay-bridge']?.loadRequests.isNotEmpty ??
+                false,
+          );
+          whileLoading?.call(connector.servers['replay-bridge']!);
+          await _pump();
+          gate.complete();
+          final launched = await opening;
           final key = (launched as AcpSessionLaunchStarted).key;
           return loadManager.state.byKeyValue(key.value)!;
         }
@@ -2703,6 +2755,52 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(texts(state), ['Replayed tail']);
           expect(state.availableCommands.single.name, 'review');
         });
+
+        test('is before what the host asks while the load runs', () async {
+          final state = await reconnect(
+            loaded: const [],
+            whileLoading: (server) =>
+                server.pushNotification(kAcpHostPromptMethod, const {
+                  'sessionId': 'hist-session',
+                  'requestId': 'request',
+                  'prompt': [
+                    {'type': 'text', 'text': 'Go on'},
+                  ],
+                }),
+          );
+          expect(texts(state), ['Replayed tail', 'Go on']);
+        });
+
+        for (final (loaded, shown) in [
+          (<String>[], ['Replayed tail', 'Go on', 'Going on']),
+          (['All of it'], ['All of it']),
+        ]) {
+          test('${loaded.isEmpty ? 'has' : 'gives way with'} what the host '
+              'asked meanwhile', () async {
+            final state = await reconnect(
+              loaded: [
+                for (final text in loaded)
+                  {
+                    'sessionUpdate': 'agent_message_chunk',
+                    'content': {'type': 'text', 'text': text},
+                  },
+              ],
+              andThen: (server) => server
+                ..pushNotification(kAcpHostPromptMethod, const {
+                  'sessionId': 'hist-session',
+                  'requestId': 'request',
+                  'prompt': [
+                    {'type': 'text', 'text': 'Go on'},
+                  ],
+                })
+                ..pushUpdate('hist-session', {
+                  'sessionUpdate': 'agent_message_chunk',
+                  'content': {'type': 'text', 'text': 'Going on'},
+                }),
+            );
+            expect(texts(state), shown);
+          });
+        }
       });
 
       group('a chat the attach alone brings up to date', () {
@@ -2972,6 +3070,969 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(asked(connector), ['session/load']);
           expect(texts(manager, key), ['From the agent']);
         });
+      });
+
+      group('a long conversation', () {
+        const session = 'hist-session';
+
+        Map<String, Object?> said(String text, {String by = 'agent'}) => {
+          'sessionUpdate': '${by}_message_chunk',
+          'content': {'type': 'text', 'text': text},
+        };
+
+        // More than a chat loads unasked. A single message is cut short.
+        final large = [
+          for (var i = 0; i < 40; i++) ...[
+            said('question $i ${'x' * 32000}', by: 'user'),
+            said('answer $i ${'x' * 32000}'),
+          ],
+        ];
+
+        // The bridge replays the end of the conversation to each connection
+        // that asks from the start, and nothing to one that goes on.
+        _FakeConnector bridge({
+          bool supportsResume = true,
+          bool supportsLoad = true,
+          bool rejectResume = false,
+          Future<void>? loadGate,
+          List<Map<String, Object?>> alsoOnLoad = const [],
+        }) {
+          late final _FakeConnector connector;
+          return connector =
+              _FakeConnector(
+                  serverFactory: (_, _) => _FakeAcpServer(
+                    supportsResume: supportsResume,
+                    supportsLoad: supportsLoad,
+                    rejectResume: rejectResume,
+                    replayTextOnLoad: 'All of it',
+                    replayUpdatesOnLoad: alsoOnLoad,
+                    loadResponseGate: loadGate,
+                  ),
+                )
+                ..availableBridges.add('bridge')
+                ..replayedBytes = 3 * 1024 * 1024
+                ..waitForReplay = (server) async {
+                  final from = connector.connectionAcknowledgements['bridge']!;
+                  if (from.last == 0) {
+                    server.pushUpdate(
+                      session,
+                      said('The end, attach ${from.length}'),
+                    );
+                    connector.lastDeliveredSequences['bridge'] = 40;
+                  }
+                };
+        }
+
+        Future<AcpSessionLaunchResult> attach(
+          AcpSessionManager manager, {
+          String acpSessionId = session,
+        }) => manager.reconnectSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.copilotCli,
+          bridgeId: 'bridge',
+          acpSessionId: acpSessionId,
+          cwd: '/repo',
+        );
+
+        Future<AcpSessionKey> open(AcpSessionManager manager) async =>
+            (await attach(manager) as AcpSessionLaunchStarted).key;
+
+        List<String> textsOf(AcpSessionState state) => [
+          for (final entry
+              in state.timeline.entries.whereType<AcpMessageEntry>())
+            entry.content
+                .whereType<AcpTextContent>()
+                .map((content) => content.text)
+                .join(),
+        ];
+
+        // What the agent was asked for on the newest connection.
+        List<String> asked(_FakeConnector connector) => [
+          for (final method in connector.servers['bridge']!.methods)
+            if (method == 'session/load' || method == 'session/resume') method,
+        ];
+
+        void losesOutput(_FakeConnector connector) => connector
+            .errorsFor('bridge')
+            .add(
+              const MonkeyMuxAcpBridgeException(
+                MonkeyMuxAcpBridgeErrorKind.replayOverflow,
+                'gap',
+              ),
+            );
+
+        AcpSessionState stateOf(AcpSessionManager manager) => manager
+            .state
+            .sessions
+            .singleWhere((state) => state.key.acpSessionId == session);
+
+        test('opens with the end that the bridge sent', () async {
+          final connector = bridge();
+          final manager = buildManagerWith(connector);
+          await open(manager);
+          final state = stateOf(manager);
+          expect(asked(connector), ['session/resume']);
+          expect(textsOf(state), ['The end, attach 1']);
+          expect(state.status, AcpConnectionStatus.ready);
+          expect(state.promptStatus, AcpPromptStatus.idle);
+          expect(state.earlierMessages, AcpEarlierMessages.onHost);
+          expect(state.warning, isNull);
+        });
+
+        test('needs nothing from an agent that cannot resume', () async {
+          final connector = bridge(supportsResume: false);
+          final manager = buildManagerWith(connector);
+          await open(manager);
+          expect(asked(connector), isEmpty);
+          expect(textsOf(stateOf(manager)), ['The end, attach 1']);
+          expect(stateOf(manager).status, AcpConnectionStatus.ready);
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
+        });
+
+        test('offers nothing that its agent cannot load', () async {
+          final connector = bridge(supportsLoad: false);
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          losesOutput(connector);
+          await _pump();
+          expect(textsOf(stateOf(manager)), ['The end, attach 1']);
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.none);
+          expect(manager.loadEarlierMessages(key), isFalse);
+          await manager.detachSession(key);
+          await attach(manager);
+          expect(stateOf(manager).status, AcpConnectionStatus.ready);
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.none);
+        });
+
+        for (final (why, connector) in [
+          ('the agent refuses to resume it', bridge(rejectResume: true)),
+          (
+            'its agent cannot resume and may not have it open',
+            bridge(supportsResume: false)..agentHasOpen = false,
+          ),
+          ('it is short', bridge()..replayedBytes = 1024 * 1024),
+          (
+            'only another chat of the bridge is long',
+            bridge()
+              ..replayedBytesOf = {session: 1024, 'fork': 3 * 1024 * 1024},
+          ),
+        ]) {
+          test('is loaded when $why', () async {
+            final manager = buildManagerWith(connector);
+            await open(manager);
+            final state = stateOf(manager);
+            expect(asked(connector).last, 'session/load');
+            expect(textsOf(state), ['All of it']);
+            expect(state.earlierMessages, AcpEarlierMessages.none);
+          });
+        }
+
+        test('is loaded over a connection another chat opened', () async {
+          isPro = true;
+          final connector = bridge();
+          final manager = buildManagerWith(connector);
+          await open(manager);
+          await attach(manager, acpSessionId: 'sibling');
+          expect(connector.servers['bridge']!.loadRequests, [
+            ('sibling', '/repo'),
+          ]);
+        });
+
+        test('loads the rest when asked, once', () async {
+          final gate = Completer<void>();
+          final connector = bridge(loadGate: gate.future);
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          expect(manager.loadEarlierMessages(key), isTrue);
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.loading);
+          expect(manager.loadEarlierMessages(key), isFalse);
+          await _waitUntil(() => asked(connector).contains('session/load'));
+          expect(textsOf(stateOf(manager)), ['The end, attach 1']);
+
+          gate.complete();
+          await _waitUntil(
+            () => stateOf(manager).earlierMessages == AcpEarlierMessages.none,
+          );
+          expect(textsOf(stateOf(manager)), ['All of it']);
+          expect(asked(connector), ['session/resume', 'session/load']);
+          expect(manager.loadEarlierMessages(key), isFalse);
+          await manager.prompt(key, const [AcpTextContent('next')]);
+        });
+
+        test('loads the rest once the agent is done', () async {
+          final connector = bridge();
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          connector.bridgeStatusInFlightTurnCount = 1;
+          expect(manager.loadEarlierMessages(key), isTrue);
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(asked(connector), ['session/resume']);
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.loading);
+
+          connector.bridgeStatusInFlightTurnCount = 0;
+          await _waitUntil(
+            () => stateOf(manager).earlierMessages == AcpEarlierMessages.none,
+          );
+          expect(textsOf(stateOf(manager)), ['All of it']);
+        });
+
+        test('offers the rest again when the load fails', () async {
+          final connector = bridge();
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          connector.servers['bridge']!.loadErrorMessage = 'no';
+          expect(manager.loadEarlierMessages(key), isTrue);
+          await _waitUntil(
+            () => stateOf(manager).earlierMessages == AcpEarlierMessages.onHost,
+          );
+          expect(textsOf(stateOf(manager)), ['The end, attach 1']);
+          expect(stateOf(manager).status, AcpConnectionStatus.ready);
+        });
+
+        test('offers the rest again when asked too early', () async {
+          final gate = Completer<void>();
+          final connector = bridge()..bridgeStatusInFlightTurnCount = 1;
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          // What the end of a turn asks for by itself.
+          connector.servers['bridge']!.resumeGate = gate.future;
+          connector.bridgeStatusInFlightTurnCount = 0;
+          await _waitUntil(() => asked(connector).isNotEmpty);
+          expect(manager.loadEarlierMessages(key), isTrue);
+          gate.complete();
+          await _waitUntil(
+            () => stateOf(manager).promptStatus == AcpPromptStatus.idle,
+          );
+          expect(asked(connector), ['session/resume']);
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
+          expect(manager.loadEarlierMessages(key), isTrue);
+          await _waitUntil(
+            () => stateOf(manager).earlierMessages == AcpEarlierMessages.none,
+          );
+        });
+
+        // Opens the chat while the bridge has a request of its session in
+        // flight, which ends after [meanwhile].
+        Future<(_FakeConnector, AcpSessionManager)> join(
+          void Function(_FakeAcpServer server) meanwhile, {
+          void Function(_FakeAcpServer server)? tail,
+          void Function(_FakeAcpServer server)? last,
+          bool whole = false,
+        }) async {
+          final connector = bridge()
+            ..deliveredWholeConversation = whole
+            ..handshakeInFlightTurnCount = 1
+            ..bridgeStatusInFlightTurnCount = 1;
+          final replay = connector.waitForReplay!;
+          connector.waitForReplay = (server) async {
+            tail?.call(server);
+            await replay(server);
+          };
+          final manager = buildManagerWith(
+            connector,
+            // What comes [last] waits until something asks for it.
+            streamCoalesceInterval: last == null
+                ? const Duration(milliseconds: 16)
+                : const Duration(minutes: 1),
+          );
+          await open(manager);
+          expect(textsOf(stateOf(manager)), ['The end, attach 1']);
+          expect(stateOf(manager).status, AcpConnectionStatus.ready);
+          expect(stateOf(manager).promptStatus, AcpPromptStatus.streaming);
+          expect(
+            stateOf(manager).earlierMessages,
+            whole ? AcpEarlierMessages.none : AcpEarlierMessages.onHost,
+          );
+          expect(asked(connector), isEmpty);
+          meanwhile(connector.servers['bridge']!);
+          await _pump();
+          connector
+            ..bridgeStatusInFlightTurnCount = 0
+            ..onReadStatus = () {
+              connector.onReadStatus = null;
+              last?.call(connector.servers['bridge']!);
+            };
+          await _waitUntil(
+            () => stateOf(manager).promptStatus == AcpPromptStatus.idle,
+          );
+          return (connector, manager);
+        }
+
+        test('is not loaded after a turn that ran when it opened', () async {
+          final (connector, manager) = await join(
+            (server) => server
+              ..pushUpdate(session, const {
+                'sessionUpdate': 'tool_call',
+                'toolCallId': 'new',
+                'title': 'New',
+              })
+              ..pushUpdate(session, said(' goes on')),
+          );
+          expect(asked(connector), ['session/resume']);
+          expect(textsOf(stateOf(manager)).join(), contains(' goes on'));
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
+        });
+
+        test('is not loaded after the agent echoed a prompt', () async {
+          final (connector, manager) = await join(
+            (server) => server
+              ..pushNotification(kAcpPeerPromptMethod, const {
+                'sessionId': session,
+                'prompt': [
+                  {'type': 'text', 'text': 'and this'},
+                ],
+              })
+              ..pushUpdate(session, said('and this', by: 'user'))
+              ..pushUpdate(session, said('Sure')),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(asked(connector), isNot(contains('session/load')));
+          expect(textsOf(stateOf(manager)), [
+            'The end, attach 1',
+            'and this',
+            'Sure',
+          ]);
+        });
+
+        test('offers nothing when it came whole during a turn', () async {
+          final (connector, manager) = await join((_) {}, whole: true);
+          expect(asked(connector), ['session/resume']);
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.none);
+        });
+
+        const finished = {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'old',
+          'title': 'Old',
+          'status': 'completed',
+        };
+        for (final (what, repeated) in [
+          ('what the user said', said('Hello', by: 'user')),
+          ('a tool call that had ended', finished),
+        ]) {
+          test('does not show twice what a load it joined replays, '
+              'which begins with $what', () async {
+            final (connector, manager) = await join(
+              (server) => server
+                ..pushUpdate(session, repeated)
+                ..pushUpdate(session, said('The end, attach 1')),
+              tail: (server) => server.pushUpdate(session, finished),
+            );
+            expect(asked(connector).last, 'session/load');
+            expect(textsOf(stateOf(manager)), ['All of it']);
+          });
+        }
+
+        test('does not show twice what a load it joined replays just before '
+            'it ends', () async {
+          final (connector, manager) = await join(
+            (server) => server.pushUpdate(session, said(' goes on')),
+            last: (server) => server
+              ..pushUpdate(session, said('Hello', by: 'user'))
+              ..pushUpdate(session, said('The end, attach 1')),
+          );
+          expect(asked(connector).last, 'session/load');
+          expect(textsOf(stateOf(manager)), ['All of it']);
+        });
+
+        test('shows what comes just before the turn ends', () async {
+          final (connector, manager) = await join(
+            (server) => server.pushUpdate(session, said(' goes on')),
+            last: (server) => server.pushUpdate(session, said(' and ends')),
+          );
+          expect(asked(connector), ['session/resume']);
+          expect(textsOf(stateOf(manager)), [
+            'The end, attach 1 goes on and ends',
+          ]);
+        });
+
+        test('opens without the end when that takes too long', () async {
+          final connector = bridge()
+            ..bridgeStatusInFlightTurnCount = 1
+            ..waitForReplay = (_) async => throw TimeoutException('slow');
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          expect(stateOf(manager).status, AcpConnectionStatus.ready);
+          expect(stateOf(manager).promptStatus, AcpPromptStatus.streaming);
+
+          // It has come by the time the connection drops.
+          connector.lastDeliveredSequences['bridge'] = 40;
+          connector.servers['bridge']!.pushUpdate(session, said('The end'));
+          await _pump();
+          await manager.detachSession(
+            key,
+            reason: AcpDetachReason.connectionLost,
+          );
+          connector
+            ..bridgeStatusInFlightTurnCount = 0
+            ..waitForReplay = null;
+          await attach(manager);
+          expect(stateOf(manager).status, AcpConnectionStatus.ready);
+          expect(connector.connectionAcknowledgements['bridge'], [0, 40]);
+          expect(asked(connector), ['session/resume']);
+          expect(textsOf(stateOf(manager)), ['The end']);
+        });
+
+        test('is loaded when a load it joined replays before its end '
+            'came', () async {
+          final connector = bridge()
+            ..handshakeInFlightTurnCount = 1
+            ..bridgeStatusInFlightTurnCount = 1
+            ..waitForReplay = (_) async => throw TimeoutException('slow');
+          final manager = buildManagerWith(connector);
+          await open(manager);
+          connector.servers['bridge']!
+            ..pushUpdate(session, said('Hello', by: 'user'))
+            ..pushUpdate(session, said('The end'));
+          await _pump();
+          connector
+            ..bridgeStatusInFlightTurnCount = 0
+            ..waitForReplay = null;
+          await _waitUntil(
+            () => textsOf(stateOf(manager)).join() == 'All of it',
+          );
+          expect(asked(connector), ['session/load']);
+        });
+
+        test('is not asked for without end when that fails', () async {
+          var waits = 0;
+          final connector = bridge()
+            ..handshakeInFlightTurnCount = 1
+            ..bridgeStatusInFlightTurnCount = 1
+            ..waitForReplay = (_) async {
+              // Fails the test instead of hanging it.
+              if (++waits > 20) return;
+              throw TimeoutException('slow');
+            };
+          final manager = buildManagerWith(connector);
+          await open(manager);
+          connector.servers['bridge']!.pushUpdate(
+            session,
+            said('Hello', by: 'user'),
+          );
+          await _pump();
+          connector.bridgeStatusInFlightTurnCount = 0;
+          await _waitUntil(
+            () => stateOf(manager).promptStatus == AcpPromptStatus.idle,
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(waits, lessThan(4));
+          expect(stateOf(manager).status, AcpConnectionStatus.ready);
+        });
+
+        test('goes on after a gap and offers to load', () async {
+          final connector = bridge();
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          losesOutput(connector);
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          connector.servers['bridge']!.pushUpdate(session, said(' and on'));
+          await _pump();
+          final state = stateOf(manager);
+          expect(asked(connector), ['session/resume']);
+          expect(textsOf(state), ['The end, attach 1 and on']);
+          expect(state.earlierMessages, AcpEarlierMessages.onHost);
+          expect(state.warning?.kind, AcpSessionErrorKind.replayOverflow);
+          expect(state.warning?.message, contains('load earlier messages'));
+
+          manager.loadEarlierMessages(key);
+          await _waitUntil(
+            () => stateOf(manager).earlierMessages == AcpEarlierMessages.none,
+          );
+          expect(textsOf(stateOf(manager)), ['All of it']);
+          expect(stateOf(manager).warning, isNull);
+        });
+
+        test('that came whole offers to load once it has a gap', () async {
+          final connector = bridge()
+            ..deliveredWholeConversation = true
+            ..waitForReplay = (server) async =>
+                large.forEach((update) => server.pushUpdate(session, update));
+          final manager = buildManagerWith(connector);
+          await open(manager);
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.none);
+          losesOutput(connector);
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(asked(connector), isEmpty);
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
+        });
+
+        test('reopens from its end after a gap', () async {
+          final connector = bridge();
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          await manager.setPermissionPolicy(key, AcpPermissionPolicy.yolo);
+          losesOutput(connector);
+          await _pump();
+          await manager.detachSession(key);
+
+          final shown = <List<String>>[];
+          final replay = connector.waitForReplay!;
+          connector.waitForReplay = (server) async {
+            await replay(server);
+            await _pump();
+            shown.add(textsOf(stateOf(manager)));
+            expect(
+              stateOf(manager).status,
+              isNot(AcpConnectionStatus.detached),
+            );
+          };
+          await attach(manager);
+          expect(connector.connectionAcknowledgements['bridge'], [0, 0]);
+          expect(shown, [
+            ['The end, attach 1'],
+          ]);
+          final state = stateOf(manager);
+          expect(textsOf(state), ['The end, attach 2']);
+          expect(asked(connector), ['session/resume']);
+          expect(state.status, AcpConnectionStatus.ready);
+          expect(state.earlierMessages, AcpEarlierMessages.onHost);
+          expect(state.warning, isNull);
+          expect(state.permissionPolicy, AcpPermissionPolicy.yolo);
+          await manager.prompt(key, const [AcpTextContent('next')]);
+        });
+
+        test('reopens from its end when a reattach finds a gap', () async {
+          final connector = bridge();
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          await manager.detachSession(key);
+          final replay = connector.waitForReplay!;
+          connector.waitForReplay = (server) async {
+            if (connector.connectionAcknowledgements['bridge']!.last > 0) {
+              losesOutput(connector);
+              await _pump();
+              server.pushUpdate(session, said(' then more'));
+            }
+            await replay(server);
+          };
+          expect(await attach(manager), isA<AcpSessionLaunchStarted>());
+          expect(connector.connectionAcknowledgements['bridge'], [0, 40, 0]);
+          final state = stateOf(manager);
+          expect(textsOf(state), ['The end, attach 3']);
+          expect(asked(connector), ['session/resume']);
+          expect(state.status, AcpConnectionStatus.ready);
+          expect(state.warning, isNull);
+        });
+
+        test('reopens from its end while the agent works', () async {
+          final connector = bridge();
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          losesOutput(connector);
+          await _pump();
+          await manager.detachSession(key);
+          connector.bridgeStatusInFlightTurnCount = 1;
+          await attach(manager);
+          expect(textsOf(stateOf(manager)), ['The end, attach 2']);
+          expect(stateOf(manager).promptStatus, AcpPromptStatus.streaming);
+          expect(asked(connector), isEmpty);
+          connector.servers['bridge']!.pushUpdate(session, said(' and on'));
+          connector.bridgeStatusInFlightTurnCount = 0;
+          await _waitUntil(
+            () => stateOf(manager).promptStatus == AcpPromptStatus.idle,
+          );
+          expect(textsOf(stateOf(manager)), ['The end, attach 2 and on']);
+          expect(asked(connector), ['session/resume']);
+        });
+
+        for (final works in [true, false]) {
+          test('keeps its old copy when the bridge has only a short part '
+              'and the agent ${works ? 'works' : 'is idle'}', () async {
+            final connector = bridge();
+            final manager = buildManagerWith(connector);
+            final key = await open(manager);
+            losesOutput(connector);
+            await _pump();
+            await manager.detachSession(key);
+            connector
+              ..replayedBytes = 1024
+              ..bridgeStatusInFlightTurnCount = works ? 1 : 0;
+            final shown = <String>{};
+            final changes = manager.states.listen(
+              (_) => shown.add(textsOf(stateOf(manager)).join('|')),
+            );
+            expect(await attach(manager), isA<AcpSessionLaunchStarted>());
+            await changes.cancel();
+            expect(shown, {'The end, attach 1'});
+            expect(connector.connectionAcknowledgements['bridge'], [0, 0, 40]);
+            expect(stateOf(manager).status, AcpConnectionStatus.ready);
+            expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
+
+            connector.servers['bridge']!.pushUpdate(session, said(' and on'));
+            connector.bridgeStatusInFlightTurnCount = 0;
+            await _waitUntil(
+              () => stateOf(manager).promptStatus == AcpPromptStatus.idle,
+            );
+            await _pump();
+            expect(textsOf(stateOf(manager)), ['The end, attach 1 and on']);
+            expect(asked(connector), ['session/resume']);
+
+            // The next time it is tried again.
+            await manager.detachSession(key);
+            connector.replayedBytes = 3 * 1024 * 1024;
+            await attach(manager);
+            expect(textsOf(stateOf(manager)), ['The end, attach 4']);
+          });
+        }
+
+        test('keeps its old copy when the reopening is cut off', () async {
+          final connector = bridge();
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          losesOutput(connector);
+          await _pump();
+          await manager.detachSession(key);
+
+          final replay = connector.waitForReplay!;
+          connector.waitForReplay = (server) async {
+            await replay(server);
+            await _pump();
+            throw const MonkeyMuxAcpBridgeException(
+              MonkeyMuxAcpBridgeErrorKind.sshChannel,
+              'lost',
+            );
+          };
+          final shown = <String>{};
+          final changes = manager.states.listen(
+            (_) => shown.add(textsOf(stateOf(manager)).join('|')),
+          );
+          expect(await attach(manager), isA<AcpSessionLaunchFailed>());
+          await changes.cancel();
+          expect(shown, {'The end, attach 1'});
+          expect(textsOf(stateOf(manager)), ['The end, attach 1']);
+          expect(stateOf(manager).status, AcpConnectionStatus.failed);
+
+          connector.waitForReplay = replay;
+          await attach(manager);
+          expect(connector.connectionAcknowledgements['bridge'], [0, 0, 0]);
+          expect(textsOf(stateOf(manager)), ['The end, attach 3']);
+        });
+
+        test('reopens from its end after a load was cut off', () async {
+          final gate = Completer<void>();
+          addTearDown(gate.complete);
+          final connector = bridge(loadGate: gate.future);
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          manager.loadEarlierMessages(key);
+          await _waitUntil(() => asked(connector).contains('session/load'));
+          await manager.detachSession(
+            key,
+            reason: AcpDetachReason.connectionLost,
+          );
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
+          await attach(manager);
+          expect(asked(connector), ['session/resume']);
+          expect(textsOf(stateOf(manager)), ['The end, attach 2']);
+        });
+
+        test(
+          'is loaded again after a cut-off load when a prompt waits',
+          () async {
+            final gate = Completer<void>();
+            final connector = bridge(loadGate: gate.future);
+            final manager = buildManagerWith(connector);
+            final key = await open(manager);
+            manager.loadEarlierMessages(key);
+            await _waitUntil(() => asked(connector).contains('session/load'));
+            await manager.detachSession(
+              key,
+              reason: AcpDetachReason.connectionLost,
+            );
+            final waiting = manager.prompt(key, const [
+              AcpTextContent('later'),
+            ]);
+            gate.complete();
+            // The rest of what the first load replays.
+            final replay = connector.waitForReplay!;
+            connector.waitForReplay = (server) async {
+              await replay(server);
+              server.pushUpdate(session, said('The end, attach 1'));
+            };
+            await attach(manager);
+            await waiting;
+            expect(connector.connectionAcknowledgements['bridge'], [0, 40]);
+            expect(asked(connector), ['session/load']);
+            expect(textsOf(stateOf(manager)), ['All of it', 'later']);
+          },
+        );
+
+        for (final (who, method) in [
+          ('the host', kAcpHostPromptMethod),
+          ('another device', kAcpPeerPromptMethod),
+        ]) {
+          test('shows what $who asked while it opened', () async {
+            final gate = Completer<void>();
+            final connector = bridge();
+            final replay = connector.waitForReplay!;
+            Map<String, Object?> asks(String text) => {
+              'sessionId': session,
+              'requestId': text,
+              'prompt': [
+                {'type': 'text', 'text': text},
+              ],
+            };
+            connector.waitForReplay = (server) async {
+              server.resumeGate = gate.future;
+              await replay(server);
+            };
+            final manager = buildManagerWith(connector);
+            final opened = open(manager);
+            await _waitUntil(() => connector.servers.isNotEmpty);
+            await _waitUntil(() => asked(connector).isNotEmpty);
+            connector.servers['bridge']!
+              ..pushNotification(method, asks('Go on'))
+              ..pushNotification(method, asks('Never sent'))
+              ..pushNotification(kAcpPeerPromptWithdrawnMethod, const {
+                'sessionId': session,
+                'requestId': 'Never sent',
+              })
+              ..pushUpdate(session, said('Going on'));
+            await _pump();
+            gate.complete();
+            await opened;
+            await _pump();
+            expect(asked(connector), ['session/resume']);
+            expect(textsOf(stateOf(manager)), [
+              'The end, attach 1',
+              'Go on',
+              'Going on',
+            ]);
+            await _waitUntil(
+              () => stateOf(manager).promptStatus == AcpPromptStatus.idle,
+            );
+          });
+        }
+
+        for (final (who, method) in [
+          ('the host', kAcpHostPromptMethod),
+          ('another device', kAcpPeerPromptMethod),
+        ]) {
+          for (final (outcome, brought, error) in [
+            ('brought nothing', null, null),
+            ('was refused', null, 'no'),
+            ('brought it', 'Ask 19', null),
+          ]) {
+            test('shows what $who asked during a load that $outcome', () async {
+              final gate = Completer<void>();
+              final connector = bridge();
+              final manager = buildManagerWith(connector);
+              final key = await open(manager);
+              final server = connector.servers['bridge']!
+                ..replayTextOnLoad = null
+                ..loadAnswerGate = gate.future
+                ..loadErrorMessage = error;
+              expect(manager.loadEarlierMessages(key), isTrue);
+              await _waitUntil(() => asked(connector).contains('session/load'));
+              for (var index = 0; index < 20; index++) {
+                server.pushNotification(method, {
+                  'sessionId': session,
+                  'requestId': 'request-$index',
+                  'prompt': [
+                    {'type': 'text', 'text': 'Ask $index'},
+                  ],
+                });
+              }
+              if (brought != null) {
+                server.pushUpdate(session, {
+                  'sessionUpdate': 'user_message_chunk',
+                  'content': {'type': 'text', 'text': brought},
+                });
+              }
+              await _pump();
+              gate.complete();
+              await _waitUntil(
+                () =>
+                    stateOf(manager).earlierMessages !=
+                    AcpEarlierMessages.loading,
+              );
+              await _pump();
+              if (brought != null) {
+                expect(textsOf(stateOf(manager)), [brought]);
+                return;
+              }
+              expect(textsOf(stateOf(manager)), [
+                'The end, attach 1',
+                for (var index = 0; index < 20; index++) 'Ask $index',
+              ]);
+              // The agent never got the last one.
+              server.pushNotification(kAcpPeerPromptWithdrawnMethod, const {
+                'sessionId': session,
+                'requestId': 'request-19',
+              });
+              await _pump();
+              expect(textsOf(stateOf(manager)).last, 'Ask 18');
+            });
+          }
+        }
+
+        test(
+          'shows all of the many prompts that came while it opened',
+          () async {
+            final connector = bridge();
+            final replay = connector.waitForReplay!;
+            connector.waitForReplay = (server) async {
+              await replay(server);
+              for (var index = 0; index < 20; index++) {
+                server.pushNotification(kAcpHostPromptMethod, {
+                  'sessionId': session,
+                  'requestId': 'request-$index',
+                  'prompt': [
+                    {'type': 'text', 'text': 'Ask $index'},
+                  ],
+                });
+              }
+              // Taken back though it is no longer held.
+              server.pushNotification(kAcpPeerPromptWithdrawnMethod, const {
+                'sessionId': session,
+                'requestId': 'request-1',
+              });
+            };
+            final manager = buildManagerWith(connector);
+            await open(manager);
+            await _pump();
+            expect(textsOf(stateOf(manager)), [
+              'The end, attach 1',
+              for (var index = 0; index < 20; index++)
+                if (index != 1) 'Ask $index',
+            ]);
+          },
+        );
+
+        for (final (left, rest) in [
+          ('most', large),
+          ('little', const <Map<String, Object?>>[]),
+        ]) {
+          test(
+            'is not loaded again when its load brought $left of it',
+            () async {
+              final gate = Completer<void>();
+              final connector = bridge(alsoOnLoad: rest);
+              final manager = buildManagerWith(connector);
+              final key = await open(manager);
+              connector.servers['bridge']!.loadAnswerGate = gate.future;
+              manager.loadEarlierMessages(key);
+              await _waitUntil(() => asked(connector).contains('session/load'));
+              for (final status in [
+                MonkeyMuxAcpTransportStatus.reconnecting,
+                MonkeyMuxAcpTransportStatus.connected,
+              ]) {
+                connector
+                    .statesFor('bridge')
+                    .add(
+                      MonkeyMuxAcpTransportState(
+                        status: status,
+                        bridgeId: 'bridge',
+                        lastDeliveredSequence: 40,
+                      ),
+                    );
+              }
+              losesOutput(connector);
+              await _pump();
+              gate.complete();
+              await _waitUntil(
+                () =>
+                    stateOf(manager).earlierMessages ==
+                    AcpEarlierMessages.onHost,
+              );
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+              expect(asked(connector), ['session/resume', 'session/load']);
+              expect(
+                stateOf(manager).earlierMessages,
+                AcpEarlierMessages.onHost,
+              );
+              expect(
+                stateOf(manager).warning?.kind,
+                AcpSessionErrorKind.replayOverflow,
+              );
+            },
+          );
+        }
+
+        test('keeps a waiting prompt instead of reopening', () async {
+          final connector = bridge();
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          losesOutput(connector);
+          await _pump();
+          await manager.detachSession(key);
+          final waiting = manager.prompt(key, const [AcpTextContent('later')]);
+          await attach(manager);
+          await waiting;
+          expect(connector.connectionAcknowledgements['bridge'], [0, 40]);
+          expect(asked(connector), isNot(contains('session/load')));
+          expect(textsOf(stateOf(manager)), contains('later'));
+        });
+
+        test('opens from its end again after its memory was freed', () async {
+          isPro = true;
+          final connector = bridge();
+          final manager = AcpSessionManager(
+            connector: connector,
+            recentSessions: recentSessions,
+            isProUnlocked: () => isPro,
+            diagnostics: const NoopDiagnosticsLogger(),
+            detachedTurnPollInterval: const Duration(milliseconds: 10),
+            maxDetachedTimelineBytes: 1,
+          );
+          addTearDown(manager.dispose);
+          final key = await open(manager);
+          await manager.startNewSession(
+            hostId: 1,
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            cwd: '/other',
+          );
+          await manager.detachSession(key);
+          expect(textsOf(stateOf(manager)), isEmpty);
+          await attach(manager);
+          expect(asked(connector), ['session/resume']);
+          expect(textsOf(stateOf(manager)), ['The end, attach 2']);
+          expect(stateOf(manager).timeline.overflowed, isFalse);
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
+        });
+
+        for (final whole in [true, false]) {
+          test('that came whole and was freed opens from what the bridge sent, '
+              'which is ${whole ? 'all of it' : 'its end'}', () async {
+            isPro = true;
+            final connector = bridge()..deliveredWholeConversation = true;
+            final replay = connector.waitForReplay!;
+            connector.waitForReplay = (server) async {
+              for (final update in large) {
+                server.pushUpdate(session, update);
+              }
+            };
+            final manager = AcpSessionManager(
+              connector: connector,
+              recentSessions: recentSessions,
+              isProUnlocked: () => isPro,
+              diagnostics: const NoopDiagnosticsLogger(),
+              detachedTurnPollInterval: const Duration(milliseconds: 10),
+              maxDetachedTimelineBytes: 1,
+            );
+            addTearDown(manager.dispose);
+            final key = await open(manager);
+            expect(stateOf(manager).earlierMessages, AcpEarlierMessages.none);
+            await manager.startNewSession(
+              hostId: 1,
+              providerId: AcpBuiltinProviderIds.copilotCli,
+              cwd: '/other',
+            );
+            await manager.detachSession(key);
+            expect(textsOf(stateOf(manager)), isEmpty);
+            connector
+              ..deliveredWholeConversation = whole
+              ..waitForReplay = replay;
+            await attach(manager);
+            expect(asked(connector), isNot(contains('session/load')));
+            expect(textsOf(stateOf(manager)), ['The end, attach 2']);
+            expect(
+              stateOf(manager).earlierMessages,
+              whole ? AcpEarlierMessages.none : AcpEarlierMessages.onHost,
+            );
+          });
+        }
       });
 
       group('a history load built on a worker', () {

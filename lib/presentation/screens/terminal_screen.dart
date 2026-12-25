@@ -4318,6 +4318,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     _sessionsNotifier = ref.read(activeSessionsProvider.notifier);
     _unconfirmedNotificationReuseConnectionId = null;
+    if (!widget.openedFromShare) {
+      // By the time the host names its windows, their chats are ready to show.
+      unawaited(
+        ref.read(acpSessionManagerProvider).loadSavedChats(widget.hostId),
+      );
+    }
 
     Future<bool> openReusedSession(SshSession reusedSession) async {
       _connectionId = reusedSession.connectionId;
@@ -12191,15 +12197,24 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     final manager = ref.read(acpSessionManagerProvider);
-    final tracked = manager.state.sessions
-        .where(
-          (session) =>
-              session.key.hostId == sshSession.hostId &&
-              session.key.bridgeId == bridgeId &&
-              session.key.providerId == providerId &&
-              matchesRequestedSession(session.key.acpSessionId),
-        )
-        .firstOrNull;
+    final tracked =
+        manager.state.sessions
+            .where(
+              (session) =>
+                  session.key.hostId == sshSession.hostId &&
+                  session.key.bridgeId == bridgeId &&
+                  session.key.providerId == providerId &&
+                  matchesRequestedSession(session.key.acpSessionId),
+            )
+            .firstOrNull ??
+        (share == null
+            ? manager.showSavedChat(
+                hostId: sshSession.hostId,
+                providerId: providerId,
+                bridgeId: bridgeId,
+                matches: matchesRequestedSession,
+              )
+            : null);
     final showNow =
         showLiveChatImmediately && tracked != null && tracked.isLive;
     // A second notification can show its attached conversation immediately,
@@ -12256,7 +12271,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final retained =
         !showNow &&
             share == null &&
-            defaultWindow == null &&
             tracked != null &&
             tracked.status == AcpConnectionStatus.detached &&
             tracked.detachReason == AcpDetachReason.connectionLost &&
@@ -12283,10 +12297,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ),
       );
     }
+    // The host did not say whether the window still runs.
+    var lookupFailed = false;
     unawaited(() async {
       try {
         await _performOpenServerOwnedNativeAcpWindow(
           sshSession,
+          onLookupFailed: () => lookupFailed = true,
           windowIndex: windowIndex,
           windowId: windowId,
           bridgeId: bridgeId,
@@ -12327,6 +12344,18 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           _nativeAcpReconnectOwnedKeyValues.remove(retained.value);
           // The chat says it is reattaching for as long as this open runs.
           if (mounted) setState(() {});
+          // A window that was not chosen here, and did not attach either,
+          // leaves the choice as open as it was.
+          if (defaultWindow != null &&
+              !lookupFailed &&
+              mounted &&
+              _activeNativeAcpSessionKey == retained &&
+              requestedNavigationGeneration == _nativeAcpNavigationGeneration &&
+              manager.state.byKeyValue(retained.value)?.status ==
+                  AcpConnectionStatus.detached &&
+              manager.state.byKeyValue(retained.value)?.remoteWriter == null) {
+            _showTerminalViewport(navigated: false);
+          }
         }
         if (showNow || retained != null) {
           // No launch overlay will finish for an already visible chat.
@@ -12404,6 +12433,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required _DefaultMuxWindow? defaultWindow,
     required Future<void> cancellation,
     required int navigationGeneration,
+    required VoidCallback onLookupFailed,
     String? windowId,
     String? workingDirectory,
     String? requestedSessionId,
@@ -12461,6 +12491,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         'remote_lookup_failed',
         fields: {'hostId': sshSession.hostId, 'errorType': error.runtimeType},
       );
+      onLookupFailed();
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('The native agent window is unavailable.'),
@@ -13117,12 +13148,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _showTerminalViewport();
   }
 
-  void _showTerminalViewport() {
+  /// Shows the terminal in place of a native chat. Unless [navigated], a
+  /// window still to be opened by default may take its place.
+  void _showTerminalViewport({bool navigated = true}) {
     if (!mounted || _activeNativeAcpSessionKey == null) {
       return;
     }
     _pendingNativeAcpCloseRecovery = null;
-    _nativeAcpNavigationGeneration++;
+    if (navigated) _nativeAcpNavigationGeneration++;
     final session = _observedSession ?? _activeSession();
     // Paint the frozen terminal immediately. Only after that first frame do we
     // resume parsing and request one frame-budgeted MonkeyMux replay, so the

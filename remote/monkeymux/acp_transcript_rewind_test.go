@@ -636,8 +636,10 @@ func TestHandoffRequestShownAfterItsTaskWasForgottenIsWithdrawn(t *testing.T) {
 	state.forgetRewound(rig.parent, map[string]bool{shown: true})
 	select {
 	case <-child.answers:
+	case <-child.bridge.done:
+		// It is ended as well, which can come before it reads the answer.
 	case <-time.After(5 * time.Second):
-		t.Fatal("the agent got no answer")
+		t.Fatal("the agent still waits for an answer")
 	}
 	rig.parent.mu.Lock()
 	delete(rig.parent.loadingSessions, "load-1")

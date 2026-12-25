@@ -2428,6 +2428,11 @@ final class MonkeyMuxAcpTransport
       _wholeSessions.contains(sessionId);
   var _wholeSessions = const <String>{};
 
+  /// How much of [sessionId]'s conversation the last fresh handshake replayed,
+  /// in bytes and with the work of its subagents.
+  int replayedBytes(String sessionId) => _replayedBytes[sessionId] ?? 0;
+  var _replayedBytes = const <String, int>{};
+
   /// Whether the agent had [sessionId] open at the last handshake, as the
   /// bridge itself said. An older bridge does not say.
   bool agentHasOpen(String sessionId) => _agentSessions.contains(sessionId);
@@ -3814,6 +3819,7 @@ final class MonkeyMuxAcpTransport
       },
     );
     _pendingHandshakeRequestCount = 0;
+    _replayedBytes = _bytesBySession(_pendingReplayFrames);
     while (_pendingReplayFrames.isNotEmpty && !_closed && !_terminalFailure) {
       _deliverOutput(_pendingReplayFrames.removeFirst());
     }
@@ -4003,6 +4009,41 @@ final class MonkeyMuxAcpTransport
     // followed by a channel loss that leaves the client at ACK 0 with nothing
     // left for the helper to replay.
     _pendingReplayFrames.add(output!);
+  }
+
+  /// The size of each session's updates in [frames], with those of the
+  /// subagents below it.
+  static Map<String, int> _bytesBySession(Iterable<AcpDecodedFrame> frames) {
+    final own = <String, int>{};
+    final parents = <String, String>{};
+    for (final frame in frames) {
+      if (frame.message case {
+        'method': 'session/update',
+        'params': {
+          'sessionId': final String session,
+          'update': final Map<Object?, Object?> update,
+        },
+      }) {
+        own[session] = (own[session] ?? 0) + frame.byteLength;
+        if (update
+            case {
+              'sessionUpdate': 'subagent_update',
+              'sessionId': final String child,
+            }
+            when child != session) {
+          parents.putIfAbsent(child, () => session);
+        }
+      }
+    }
+    final bytes = Map.of(own);
+    for (final MapEntry(key: session, value: size) in own.entries) {
+      var parent = parents[session];
+      for (var depth = 0; parent != null && depth < 32; depth++) {
+        bytes[parent] = (bytes[parent] ?? 0) + size;
+        parent = parents[parent];
+      }
+    }
+    return bytes;
   }
 
   void _deliverOutput(AcpDecodedFrame output) => _incoming.add(output);

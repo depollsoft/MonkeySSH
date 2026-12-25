@@ -190,13 +190,21 @@ abstract interface class AcpHandoffHost {
 @immutable
 final class AcpHostPrompt {
   /// Creates a prompt.
-  const AcpHostPrompt({required this.sessionId, required this.text});
+  const AcpHostPrompt({
+    required this.sessionId,
+    required this.text,
+    this.requestId,
+  });
 
   /// Session the prompt went to.
   final String sessionId;
 
   /// What the agent was sent.
   final String text;
+
+  /// JSON-RPC ID of the request that carried the prompt, which a later
+  /// `AcpPeerPromptWithdrawn` names. Not sent by an older helper.
+  final Object? requestId;
 
   /// Parses notification params, or returns `null` when they are malformed.
   static AcpHostPrompt? tryFromJson(AcpJsonMap json) {
@@ -211,7 +219,12 @@ final class AcpHostPrompt {
           t,
     ].join('\n\n');
     if (text.isEmpty) return null;
-    return AcpHostPrompt(sessionId: sessionId, text: text);
+    final requestId = json['requestId'];
+    return AcpHostPrompt(
+      sessionId: sessionId,
+      text: text,
+      requestId: requestId is String || requestId is int ? requestId : null,
+    );
   }
 }
 

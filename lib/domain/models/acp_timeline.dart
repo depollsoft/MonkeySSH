@@ -15,6 +15,8 @@ import 'acp_tool_meta.dart';
 import 'acp_updates.dart';
 import 'mcp_ui.dart';
 
+part 'acp_timeline_record.dart';
+
 /// Prefix of synthetic [AcpToolCallEntry.toolCallId]s created for
 /// `monkeyssh/mcp_ui/tool_event` notifications that have not yet correlated
 /// with an ACP `tool_call`.
@@ -115,7 +117,8 @@ enum AcpMessageRole {
 /// Timeline entries are an in-memory, presentation-independent normalization
 /// of streamed ACP updates. They deliberately expose raw content blocks and
 /// tool data so a later presentation layer can map them, but they are never
-/// persisted or written to diagnostics.
+/// written to diagnostics, and saved only in the encrypted copy that
+/// `AcpSavedChatStore` keeps on this device.
 @immutable
 sealed class AcpTimelineEntry {
   const AcpTimelineEntry();
@@ -1697,6 +1700,22 @@ int approximateTimelineEntryBytes(AcpTimelineEntry entry) => switch (entry) {
   AcpMessageEntry() => _approximateMessageBytes(entry),
   AcpToolCallEntry() => _approximateToolCallBytes(entry),
 };
+
+/// Approximates the retained byte footprint of [timeline]: its entries, its
+/// queued prompts and the output of its terminals.
+int approximateTimelineBytes(AcpTimeline timeline) {
+  var total = 0;
+  for (final entry in timeline.entries) {
+    total += approximateTimelineEntryBytes(entry);
+  }
+  for (final queued in timeline.queuedPrompts) {
+    total += approximateTimelineEntryBytes(queued);
+  }
+  for (final terminal in timeline.terminals.values) {
+    total += terminal.output.length + (terminal.command?.length ?? 0);
+  }
+  return total;
+}
 
 const _assistantOnlyAnnotations = AcpAnnotations(audience: ['assistant']);
 
@@ -3439,6 +3458,55 @@ class AcpTimelineBuilder {
       final queued = previous._queuedPrompts[id];
       if (queued != null) _queuedPrompts[id] = queued;
     }
+  }
+
+  /// Whether the user message [messageId] is here.
+  bool hasUserMessage(String messageId) => _entries.any(
+    (entry) =>
+        entry is AcpMessageEntry &&
+        entry.role == AcpMessageRole.user &&
+        entry.messageId == messageId,
+  );
+
+  /// Whether [update] can be the agent echoing a prompt that is here, or a part
+  /// of it: one sent from here, or one that a replay brought before its echo.
+  bool awaitsEcho(AcpSessionUpdate update) {
+    if (_promptEchoes.isNotEmpty) return true;
+    final last = _entries.lastIndexWhere((entry) => !_childOutput(entry));
+    if (last < 0) return false;
+    // What has come of the echo so far is a row of its own after the prompt.
+    final echo = switch (_entries[last]) {
+      final AcpMessageEntry entry
+          when entry.role == AcpMessageRole.user &&
+              entry.startedAt != null &&
+              entry.order > _reconciledThroughOrder &&
+              !entry.isLocalPrompt =>
+        entry,
+      _ => null,
+    };
+    final parts = _promptParts([
+      ...switch (update) {
+        AcpContentChunkUpdate(:final content) => [...?echo?.content, content],
+        AcpMessageUpdate(:final content) => content,
+        _ => const [],
+      },
+    ]).toList();
+    return _replayedInputsBefore(echo == null ? last + 1 : last).any((index) {
+      final input = _entries[index] as AcpMessageEntry;
+      _PromptEcho? match = _PromptEcho(_promptParts(input.content).toList());
+      for (final part in parts) {
+        match = match?.advance(part, null);
+      }
+      return match != null;
+    });
+  }
+
+  /// Whether tool call [id] is here and has ended.
+  bool hasFinishedToolCall(String id) {
+    final index = _toolCallIndex[id];
+    if (index == null) return false;
+    final entry = _entries[index];
+    return entry is AcpToolCallEntry && _isTerminalToolStatus(entry.status);
   }
 
   /// Restores outstanding permission tools absent from loaded history.
