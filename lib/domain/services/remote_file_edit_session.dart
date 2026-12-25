@@ -195,17 +195,8 @@ class RemoteFileEditSession {
   /// the two shows as a changed file at save time rather than going
   /// unnoticed. The result only becomes the baseline through [accept].
   Future<RemoteFileSnapshot> read(SftpClient sftp, {required int maxBytes}) =>
-      _read(sftp, maxBytes: maxBytes, withAttributes: true);
-
-  Future<RemoteFileSnapshot> _read(
-    SftpClient sftp, {
-    required int maxBytes,
-    required bool withAttributes,
-  }) async {
-    final file = await sftp.open(remotePath);
-    try {
-      SftpFileAttrs? attrs;
-      if (withAttributes) {
+      _withOpenFile(sftp, (file) async {
+        SftpFileAttrs? attrs;
         try {
           attrs = await file.stat();
         } on SftpStatusError {
@@ -214,12 +205,43 @@ class RemoteFileEditSession {
           // recreated file or a copy should get.
           attrs = await _accessOf(sftp);
         }
-      }
-      final bytes = await file.readBytes(length: maxBytes);
-      return RemoteFileSnapshot(bytes, RemoteFileVersion.of(bytes, attrs));
+        Uint8List? bytes;
+        final size = attrs?.size;
+        // A size of 0 may be a file that does not report one, as in /proc.
+        if (size != null && size > 0 && size < maxBytes) {
+          bytes = await _readWhole(file, size);
+        }
+        bytes ??= await file.readBytes(length: maxBytes);
+        return RemoteFileSnapshot(bytes, RemoteFileVersion.of(bytes, attrs));
+      });
+
+  /// Runs [action] on the file opened for reading, then closes it.
+  ///
+  /// The close is sent but not waited for: its reply says nothing about bytes
+  /// already read, and a dropped connection fails the next request too.
+  Future<T> _withOpenFile<T>(
+    SftpClient sftp,
+    Future<T> Function(SftpFile file) action,
+  ) async {
+    final file = await sftp.open(remotePath);
+    try {
+      return await action(file);
     } finally {
-      await file.close();
+      file.close().ignore();
     }
+  }
+
+  /// Reads the first [length] bytes of [file], or fewer when it ends sooner.
+  /// Returns null when the file is longer than [length].
+  ///
+  /// The byte after them is requested at the same time, which saves the round
+  /// trip of finding the end of the file afterwards.
+  Future<Uint8List?> _readWhole(SftpFile file, int length) async {
+    final [bytes, beyond] = await Future.wait([
+      file.readBytes(length: length),
+      file.readBytes(length: 1, offset: length),
+    ], eagerError: true);
+    return beyond.isEmpty ? bytes : null;
   }
 
   /// The permissions and group at [remotePath], without the size and time
@@ -299,13 +321,11 @@ class RemoteFileEditSession {
         baseline.modifyTimeUncertain(attrs) ||
         baseline.length <= remoteEditRehashMaxBytes;
     if (needsRead) {
-      final RemoteFileSnapshot current;
+      final Uint8List? current;
       try {
-        // One byte past the baseline shows a file that grew.
-        current = await _read(
+        current = await _withOpenFile(
           sftp,
-          maxBytes: baseline.length + 1,
-          withAttributes: false,
+          (file) => _readWhole(file, baseline.length),
         );
       } on SftpStatusError catch (error) {
         if (error.code == SftpStatusCode.noSuchFile) {
@@ -313,7 +333,8 @@ class RemoteFileEditSession {
         }
         rethrow;
       }
-      if (current.version.digest != baseline.digest) {
+      if (current == null ||
+          crypto.sha256.convert(current) != baseline.digest) {
         return RemoteFileChange.modified;
       }
       _baseline = baseline.withAttributes(attrs);

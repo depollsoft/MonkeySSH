@@ -3,6 +3,10 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:dartssh2/src/message/msg_channel.dart';
+import 'package:dartssh2/src/sftp/sftp_packet.dart';
+import 'package:dartssh2/src/ssh_channel.dart';
+import 'package:dartssh2/src/ssh_message.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/remote_file_edit_session.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
@@ -63,6 +67,155 @@ class _StalledCleanupServer extends _ShareStagingServer {
     attempts++;
     await cleanup.future;
     await super.rmdir(dirname);
+  }
+}
+
+/// Serves one file to a real [SftpClient], holding every reply until [run]
+/// answers all requests that are waiting. Each such batch is a round trip.
+class _RoundTripServer {
+  _RoundTripServer(this.content) {
+    _controller = SSHChannelController(
+      localId: 1,
+      localMaximumPacketSize: 32768,
+      localInitialWindowSize: 8 << 20,
+      remoteId: 2,
+      remoteInitialWindowSize: 8 << 20,
+      remoteMaximumPacketSize: 32768,
+      sendMessage: _receive,
+    );
+    sftp = SftpClient(_controller.channel);
+    addTearDown(() {
+      _controller.destroy();
+      unawaited(sftp.close());
+    });
+  }
+
+  late final SSHChannelController _controller;
+  late final SftpClient sftp;
+  Uint8List content;
+  int mode = 0x81A4;
+  int modifyTime = 1700000000;
+
+  /// Reports a size of 0 whatever the content, like files in /proc.
+  bool hidesSize = false;
+
+  /// Most bytes in one READ reply.
+  int maxReadReply = 256 * 1024;
+  bool reverseReplies = false;
+
+  /// Status that CLOSE gets, or null to never answer it.
+  int? closeStatus = SftpStatusCode.ok;
+
+  /// Runs before the replies of the round with that number, from 1.
+  final beforeRound = <int, void Function()>{};
+
+  /// What each round trip asked for.
+  final rounds = <List<String>>[];
+  final closes = <int>[];
+  var _pending = <(String, SftpPacket Function())>[];
+  var _opened = 0;
+
+  /// Answers one round trip after another until [operation] finishes.
+  Future<T> run<T>(Future<T> Function() operation) async {
+    rounds.clear();
+    var done = false;
+    final result = operation().whenComplete(() => done = true)..ignore();
+    await pumpEventQueue();
+    while (!done) {
+      if (_pending.isEmpty) fail('Stuck after $rounds');
+      final round = _pending;
+      _pending = [];
+      rounds.add([for (final (name, _) in round) name]);
+      beforeRound[rounds.length]?.call();
+      for (final (_, reply) in reverseReplies ? round.reversed : round) {
+        _send(reply());
+      }
+      await pumpEventQueue();
+    }
+    return result;
+  }
+
+  SftpPacket _status(int id, int code) =>
+      SftpStatusPacket(requestId: id, code: code, message: '');
+
+  SftpPacket _attrs(int id) => SftpAttrsPacket(
+    id,
+    SftpFileAttrs(
+      size: hidesSize ? 0 : content.length,
+      mode: SftpFileMode.value(mode),
+      accessTime: modifyTime,
+      modifyTime: modifyTime,
+    ),
+  );
+
+  SftpPacket _read(SftpReadPacket request) {
+    final start = request.offset;
+    if (start >= content.length) {
+      return _status(request.requestId, SftpStatusCode.eof);
+    }
+    final end = [
+      start + request.length,
+      start + maxReadReply,
+      content.length,
+    ].reduce((a, b) => a < b ? a : b);
+    return SftpDataPacket(
+      request.requestId,
+      Uint8List.sublistView(content, start, end),
+    );
+  }
+
+  void _send(SftpPacket packet) {
+    final payload = packet.encode();
+    final data =
+        (SSHMessageWriter()
+              ..writeUint32(payload.length)
+              ..writeBytes(payload))
+            .takeBytes();
+    for (var start = 0; start < data.length; start += 32768) {
+      final end = start + 32768 < data.length ? start + 32768 : data.length;
+      _controller.handleMessage(
+        SSH_Message_Channel_Data(
+          recipientChannel: 1,
+          data: Uint8List.sublistView(data, start, end),
+        ),
+      );
+    }
+  }
+
+  void _receive(SSHMessage message) {
+    if (message is! SSH_Message_Channel_Data) return;
+    final reader = SSHMessageReader(message.data);
+    while (!reader.isDone) {
+      final payload = reader.readBytes(reader.readUint32());
+      switch (payload[0]) {
+        case SftpInitPacket.packetType:
+          _send(SftpVersionPacket(3));
+        case SftpStatPacket.packetType:
+          final id = SftpStatPacket.decode(payload).requestId;
+          _pending.add(('stat', () => _attrs(id)));
+        case SftpFStatPacket.packetType:
+          final id = SftpFStatPacket.decode(payload).requestId;
+          _pending.add(('fstat', () => _attrs(id)));
+        case SftpOpenPacket.packetType:
+          final id = SftpOpenPacket.decode(payload).requestId;
+          final handle = Uint8List.fromList([++_opened]);
+          _pending.add(('open', () => SftpHandlePacket(id, handle)));
+        case SftpReadPacket.packetType:
+          final request = SftpReadPacket.decode(payload);
+          _pending.add((
+            'read ${request.offset}+${request.length}',
+            () => _read(request),
+          ));
+        case SftpClosePacket.packetType:
+          final request = SftpClosePacket.decode(payload);
+          closes.add(request.handle.single);
+          if (closeStatus case final code?) {
+            _pending.add(('close', () => _status(request.requestId, code)));
+          }
+        default:
+          fail('Unexpected request type ${payload[0]}');
+      }
+    }
   }
 }
 
@@ -853,6 +1006,240 @@ void registerDomainServicesRemoteFileEditSessionTests() {
           expect(server.modes[_path], 0x1A4);
         },
       );
+    });
+
+    group('round trips', () {
+      const limit = 1024 * 1024 + 1;
+
+      /// Opens [server]'s file and accepts it. The CLOSE that is still
+      /// unanswered then is dropped, so later rounds hold only new requests.
+      Future<RemoteFileEditSession> open(_RoundTripServer server) async {
+        final session = RemoteFileEditSession(remotePath: _path);
+        session.accept(
+          await server.run(() => session.read(server.sftp, maxBytes: limit)),
+        );
+        server._pending.clear();
+        return session;
+      }
+
+      Uint8List pattern(int length) =>
+          Uint8List.fromList([for (var i = 0; i < length; i++) i * 7 % 251]);
+
+      test('opening and checking take three each', () async {
+        final server = _RoundTripServer(_bytes('original\n'));
+        final session = RemoteFileEditSession(remotePath: _path);
+        final snapshot = await server.run(
+          () => session.read(server.sftp, maxBytes: limit),
+        );
+        session.accept(snapshot);
+
+        expect(utf8.decode(snapshot.bytes), 'original\n');
+        // Attributes come before content, never with it.
+        expect(server.rounds, [
+          ['open'],
+          ['fstat'],
+          ['read 0+9', 'read 9+1'],
+        ]);
+        expect(server.closes, [1]);
+
+        server._pending.clear();
+        final change = await server.run(
+          () => session.checkForChanges(server.sftp),
+        );
+        expect(change, RemoteFileChange.unchanged);
+        expect(server.rounds, [
+          ['stat'],
+          ['open'],
+          ['read 0+9', 'read 9+1'],
+        ]);
+        expect(server.closes, [1, 2]);
+      });
+
+      test('a pipe at the path is never opened', () async {
+        final server = _RoundTripServer(_bytes('original\n'));
+        final session = await open(server);
+        server.mode = 0x11A4;
+
+        expect(
+          await server.run(() => session.checkForChanges(server.sftp)),
+          RemoteFileChange.notAFile,
+        );
+        expect(server.rounds, [
+          ['stat'],
+        ]);
+      });
+
+      for (final (name, text) in [
+        ('one byte longer', 'original\n+'),
+        ('one byte shorter', 'original'),
+        ('the same size and time but new content', 'ORIGINAL\n'),
+        ('empty', ''),
+      ]) {
+        test('a file that is $name is a change', () async {
+          for (final afterStat in [false, true]) {
+            final server = _RoundTripServer(_bytes('original\n'));
+            final session = await open(server);
+            void change() => server.content = _bytes(text);
+            // With the change after the stat, only the content shows it.
+            afterStat ? server.beforeRound[2] = change : change();
+
+            expect(
+              await server.run(() => session.checkForChanges(server.sftp)),
+              RemoteFileChange.modified,
+              reason: 'afterStat: $afterStat',
+            );
+          }
+        });
+
+        test('a file that becomes $name while it opens', () async {
+          final server = _RoundTripServer(_bytes('original\n'));
+          final session = RemoteFileEditSession(remotePath: _path);
+          server.beforeRound[3] = () => server.content = _bytes(text);
+          final snapshot = await server.run(
+            () => session.read(server.sftp, maxBytes: limit),
+          );
+
+          expect(utf8.decode(snapshot.bytes), text);
+          expect(snapshot.version.size, 9);
+          session.accept(snapshot);
+          server._pending.clear();
+          // A size other than the one loaded shows as a change at save time.
+          expect(
+            await server.run(() => session.checkForChanges(server.sftp)),
+            text.length == 9
+                ? RemoteFileChange.unchanged
+                : RemoteFileChange.modified,
+          );
+        });
+      }
+
+      test('an empty file', () async {
+        final server = _RoundTripServer(Uint8List(0));
+        final session = await open(server);
+        expect(session.baseline!.length, 0);
+        expect(server.rounds, hasLength(3));
+
+        expect(
+          await server.run(() => session.checkForChanges(server.sftp)),
+          RemoteFileChange.unchanged,
+        );
+        expect(server.rounds, [
+          ['stat'],
+          ['open'],
+          ['read 0+1'],
+        ]);
+
+        server._pending.clear();
+        server.beforeRound[3] = () => server.content = _bytes('x');
+        expect(
+          await server.run(() => session.checkForChanges(server.sftp)),
+          RemoteFileChange.modified,
+        );
+      });
+
+      test('a file that reports a size of 0 is read to its end', () async {
+        final server = _RoundTripServer(_bytes('cpu 1 2 3\n'))
+          ..hidesSize = true;
+        final session = await open(server);
+        expect(session.baseline!.length, 10);
+        expect(
+          await server.run(() => session.checkForChanges(server.sftp)),
+          RemoteFileChange.unchanged,
+        );
+        expect(server.rounds, hasLength(3));
+
+        server._pending.clear();
+        server.content = _bytes('cpu 1 2 3\ncpu0 1\n');
+        expect(
+          await server.run(() => session.checkForChanges(server.sftp)),
+          RemoteFileChange.modified,
+        );
+      });
+
+      test('files over one chunk, short reads and reordered replies', () async {
+        for (final length in [64 * 1024, 64 * 1024 + 1, 200 * 1024]) {
+          for (final maxReadReply in [256 * 1024, 32 * 1024, 1000]) {
+            for (final reverse in [false, true]) {
+              final server = _RoundTripServer(pattern(length))
+                ..maxReadReply = maxReadReply
+                ..reverseReplies = reverse;
+              final session = RemoteFileEditSession(remotePath: _path);
+              final snapshot = await server.run(
+                () => session.read(server.sftp, maxBytes: limit),
+              );
+              expect(snapshot.bytes, server.content);
+              if (maxReadReply > 64 * 1024) {
+                expect(server.rounds, hasLength(3));
+              }
+              session.accept(snapshot);
+              server._pending.clear();
+
+              expect(
+                await server.run(() => session.checkForChanges(server.sftp)),
+                RemoteFileChange.unchanged,
+              );
+              if (maxReadReply > 64 * 1024) {
+                expect(server.rounds, hasLength(3));
+              }
+              server._pending.clear();
+              server.content = Uint8List.fromList(server.content)
+                ..[length - 1] ^= 1;
+              expect(
+                await server.run(() => session.checkForChanges(server.sftp)),
+                RemoteFileChange.modified,
+              );
+            }
+          }
+        }
+      });
+
+      test('a file over the limit is cut off at the limit', () async {
+        for (final length in [99, 100, 101, 5000]) {
+          final server = _RoundTripServer(pattern(length));
+          final session = RemoteFileEditSession(remotePath: _path);
+          final snapshot = await server.run(
+            () => session.read(server.sftp, maxBytes: 100),
+          );
+          expect(snapshot.bytes, server.content.take(100));
+        }
+      });
+
+      test('a close that fails or never answers changes nothing', () async {
+        for (final status in [SftpStatusCode.failure, null]) {
+          final server = _RoundTripServer(_bytes('original\n'))
+            ..closeStatus = status;
+          final session = RemoteFileEditSession(remotePath: _path);
+          // The CLOSE stays queued here, so the check answers it.
+          session.accept(
+            await server.run(() => session.read(server.sftp, maxBytes: limit)),
+          );
+          expect(
+            await server.run(() => session.checkForChanges(server.sftp)),
+            RemoteFileChange.unchanged,
+          );
+          expect(server.rounds, hasLength(3));
+          expect(server.closes, [1, 2]);
+          // Dropping the channel fails a CLOSE that is still unanswered; the
+          // test zone fails on any unhandled error.
+          server._controller.destroy();
+          await server.sftp.close();
+          await pumpEventQueue();
+        }
+      });
+
+      test('a dropped channel fails the read once and closes', () async {
+        final server = _RoundTripServer(_bytes('original\n'));
+        final session = RemoteFileEditSession(remotePath: _path);
+        server.beforeRound[3] = () {
+          server._controller.destroy();
+          unawaited(server.sftp.close());
+        };
+        await expectLater(
+          server.run(() => session.read(server.sftp, maxBytes: limit)),
+          throwsA(isA<SftpError>()),
+        );
+        await pumpEventQueue();
+      });
     });
 
     group('remoteFileCopyPath', () {
