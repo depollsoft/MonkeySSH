@@ -3582,6 +3582,226 @@ void registerDomainModelsAcpTimelineTests() {
         expect(retainedBytes, lessThanOrEqualTo(maxTotalBytes));
       });
     });
+
+    group('an entry that goes on in another timeline', () {
+      Map<String, Object?> message(String text, {bool whole = false}) => {
+        'sessionUpdate': whole ? 'agent_message' : 'agent_message_chunk',
+        'messageId': 'message',
+        'content': whole
+            ? [
+                {'type': 'text', 'text': text},
+              ]
+            : {'type': 'text', 'text': text},
+      };
+      Map<String, Object?> tool(Map<String, Object?> fields) => {
+        'sessionUpdate': 'tool_call_update',
+        'toolCallId': 'tool',
+        ...fields,
+      };
+      Map<String, Object?> textContent(String text) => {
+        'type': 'content',
+        'content': {'type': 'text', 'text': text},
+      };
+      Map<String, Object?> chunk(String text) => {
+        'sessionUpdate': 'tool_call_content_chunk',
+        'toolCallId': 'tool',
+        'content': textContent(text),
+      };
+      Map<String, Object?> output(String data) => tool({
+        '_meta': {
+          'terminal_output': {'terminal_id': 'terminal', 'data': data},
+        },
+      });
+
+      String textOf(AcpMessageEntry entry) => entry.content
+          .map((block) => block is AcpTextContent ? block.text : '<other>')
+          .join();
+      Object describe(AcpTimelineEntry entry) => switch (entry) {
+        AcpMessageEntry() => textOf(entry),
+        AcpToolCallEntry() => {
+          'title': entry.title,
+          'kind': entry.toolKind,
+          'status': entry.status,
+          'content': [
+            for (final item in entry.content)
+              if (item is AcpToolContentBlock)
+                (item.content as AcpTextContent).text,
+          ],
+          'locations': [for (final location in entry.locations) location.path],
+          'input': entry.rawInput,
+          'output': entry.rawOutput,
+          'terminal': entry.streamedTerminalOutput,
+          'exit': entry.streamedTerminalExitCode,
+        },
+        AcpActivityRecord() => (
+          entry.fields['title'],
+          entry.fields['status'],
+          textOf(entry.body),
+        ),
+        _ => entry,
+      };
+      AcpTimelineEntry entryOf(Iterable<Map<String, Object?>> updates) {
+        final builder = AcpTimelineBuilder();
+        for (final update in updates) {
+          builder.apply(AcpSessionUpdate.fromJson(update));
+        }
+        return builder.snapshot().entries.single;
+      }
+
+      for (final (what, updates) in [
+        (
+          'a message in chunks',
+          [
+            message('I look at '),
+            message('the first file, '),
+            message('then at the second one, '),
+            message('and the the the third'),
+            message(' the.'),
+          ],
+        ),
+        (
+          'a message that the agent replaces',
+          [
+            message('A draft of '),
+            message('the answer'),
+            message('The answer', whole: true),
+            message(' and more'),
+          ],
+        ),
+        (
+          'a tool call',
+          [
+            tool({
+              'sessionUpdate': 'tool_call',
+              'title': 'Build',
+              'kind': 'execute',
+              'status': 'pending',
+              'rawInput': {'command': 'make'},
+              'locations': [
+                {'path': '/repo/Makefile'},
+              ],
+              'content': [textContent('Asked')],
+            }),
+            tool({'status': 'in_progress'}),
+            tool({
+              'content': [textContent('Building')],
+            }),
+            tool({'status': 'completed', 'rawOutput': 'Built'}),
+            tool({'title': 'Build it', 'content': <Object?>[]}),
+          ],
+        ),
+        (
+          'a tool call with its results in chunks',
+          [
+            tool({'sessionUpdate': 'tool_call', 'title': 'Search'}),
+            chunk('one'),
+            chunk('two'),
+            chunk('three'),
+            tool({'status': 'completed'}),
+          ],
+        ),
+        (
+          'a tool call with its output in chunks',
+          [
+            tool({'sessionUpdate': 'tool_call', 'title': 'Test'}),
+            output('00:01 passed\n'),
+            output('00:02 passed\n'),
+            output('00:02 failed\n'),
+            tool({
+              'status': 'failed',
+              '_meta': {
+                'terminal_exit': {'terminal_id': 'terminal', 'exit_code': 1},
+              },
+            }),
+          ],
+        ),
+        (
+          'a summary in chunks',
+          [
+            {
+              'sessionUpdate': 'compaction_update',
+              'compactionId': 'compaction',
+              'title': 'Compacting',
+              'status': 'in_progress',
+            },
+            for (final text in ['The user asked ', 'for a build', ' twice.'])
+              {
+                'sessionUpdate': 'compaction_summary_chunk',
+                'compactionId': 'compaction',
+                'content': {'type': 'text', 'text': text},
+              },
+            {
+              'sessionUpdate': 'compaction_update',
+              'compactionId': 'compaction',
+              'status': 'completed',
+            },
+          ],
+        ),
+      ]) {
+        test('is all there: $what', () {
+          final whole = entryOf(updates);
+          for (var through = 1; through <= updates.length; through++) {
+            final here = entryOf(updates.take(through));
+            for (var since = 0; since <= through; since++) {
+              if (since == updates.length) continue;
+              final later = entryOf(updates.skip(since));
+              final joined = switch ((here, later)) {
+                (final AcpMessageEntry a, final AcpMessageEntry b) =>
+                  a.continuedBy(b),
+                (final AcpToolCallEntry a, final AcpToolCallEntry b) =>
+                  a.continuedBy(b),
+                (final AcpActivityRecord a, final AcpActivityRecord b) =>
+                  a.continuedBy(b),
+                _ => fail('Not the same entry'),
+              };
+              expect(
+                describe(joined),
+                describe(whole),
+                reason: 'the first $through and those from $since on',
+              );
+              expect(joined.order, later.order);
+            }
+          }
+        });
+      }
+
+      test('joins a text that repeats itself where most of it meets', () {
+        final updates = [
+          message('ab'),
+          message('a' * 20),
+          message('${'a' * 30}c'),
+        ];
+        final joined = (entryOf(updates.take(2)) as AcpMessageEntry)
+            .continuedBy(entryOf(updates.skip(1)) as AcpMessageEntry);
+        expect(textOf(joined), 'ab${'a' * 50}c');
+      });
+
+      test('keeps attachments once', () {
+        final here = AcpMessageEntry(
+          role: AcpMessageRole.agent,
+          order: 1,
+          content: const [
+            AcpTextContent('Before '),
+            AcpImageContent(data: 'aGk=', mimeType: 'image/png'),
+            AcpTextContent('after'),
+          ],
+        );
+        final joined = here.continuedBy(
+          AcpMessageEntry(
+            role: AcpMessageRole.agent,
+            order: 9,
+            content: const [
+              AcpImageContent(data: 'aGk=', mimeType: 'image/png'),
+              AcpTextContent('after'),
+              AcpTextContent(' all'),
+              AcpImageContent(data: 'aG8=', mimeType: 'image/png'),
+            ],
+          ),
+        );
+        expect(textOf(joined), 'Before <other>after all<other>');
+        expect(joined.order, 9);
+      });
+    });
   });
 }
 

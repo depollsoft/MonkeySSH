@@ -620,6 +620,120 @@ void main() {
     });
   });
 
+  group('what goes on after the live timeline dropped its start', () {
+    // The pages have the start, and the live timeline what comes now.
+    Future<void> startWithPages() async {
+      start(
+        turns: 20,
+        then: (host) {
+          host.addSubagent(title: 'Scout', answer: 'Found 0');
+          for (var turn = 0; turn < 8; turn++) {
+            host.addTurn();
+          }
+        },
+      );
+      view();
+      await settle();
+      for (var asked = 0; asked < 20 && view().hasEarlier; asked++) {
+        reads(rowsOf(view()).first, nearStart: true);
+        await settle();
+      }
+      expect(view().hasEarlier, isFalse);
+    }
+
+    void comes(List<Map<String, Object?>> updates) {
+      FakeHistoryHost.apply(live, updates);
+      session = FakeHistoryHost.session(live.snapshot());
+    }
+
+    List<String> foundBy(AcpSubagentTranscriptEntry agent) => [
+      for (final entry in agent.entries) describe(entry),
+    ];
+
+    test('is all of a message of a subagent', () async {
+      await startWithPages();
+      final scout = view().entries
+          .whereType<AcpSubagentTranscriptEntry>()
+          .single;
+      final follows = history.subagent(scout.launchToolCallId)!;
+      for (final (more, all) in [
+        (' and', 'Found 0 and'),
+        (' then 1', 'Found 0 and then 1'),
+      ]) {
+        final [update] = host.addSubagentAnswer(
+          title: 'Scout',
+          answer: 'Found 0',
+        );
+        comes([
+          {
+            ...update,
+            'content': {'type': 'text', 'text': more},
+          },
+        ]);
+        final rows = view().entries.whereType<AcpSubagentTranscriptEntry>();
+        expect(foundBy(rows.single), [all]);
+        expect(foundBy(follows(session)!), [all]);
+      }
+    });
+
+    test('is what a tool call has become', () async {
+      await startWithPages();
+      final before = rowsOf(view());
+      comes([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'tool-19',
+          'status': 'failed',
+        },
+      ]);
+      expect(rowsOf(view()), before);
+      final tool = view().entries.whereType<AcpToolCallEntry>().singleWhere(
+        (row) => describe(row) == 'Tool 19',
+      );
+      expect(tool.toolCall.status, AcpToolStatus.failed);
+    });
+
+    test('is one row when the start was dropped only now', () async {
+      start(liveMaxEntries: 12);
+      view();
+      await settle();
+      reads(rowsOf(view()).first, nearStart: true);
+      await settle();
+      comes([
+        {
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'long',
+          'title': 'Long',
+          'status': 'in_progress',
+        },
+      ]);
+      for (var turn = 0; turn < 5; turn++) {
+        view();
+        liveTurn();
+      }
+      final before = rowsOf(view());
+      expect(before, contains('Long'));
+      expect(
+        live.snapshot().entries.whereType<domain.AcpToolCallEntry>().map(
+          (entry) => entry.title,
+        ),
+        isNot(contains('Long')),
+      );
+      comes([
+        {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 'long',
+          'status': 'completed',
+        },
+      ]);
+      expect(rowsOf(view()), before);
+      final tool = view().entries.whereType<AcpToolCallEntry>().singleWhere(
+        (row) => describe(row) == 'Long',
+      );
+      expect(tool.toolCall.status, AcpToolStatus.completed);
+    });
+  });
+
   test('asks again after a failure', () async {
     start();
     host.fails = true;

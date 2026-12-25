@@ -831,18 +831,53 @@ class AcpChatHistory extends ChangeNotifier {
     Iterable<domain.AcpTimelineEntry> since,
   ) {
     final entries = List.of(paged);
+    final placesSince = <Object, int>{};
     for (final entry in since) {
       final identity = _identityOf(entry);
-      final place = identity == null ? null : places[identity];
-      if (place == null) {
-        entries.add(entry);
-      } else if (entry is! domain.AcpToolCallEntry || entry.title != null) {
+      final place = places[identity] ?? placesSince[identity];
+      if (place != null) {
         // What came since the page did belongs where the entry began.
-        entries[place] = entry;
+        entries[place] = _continued(entries[place], entry);
+        continue;
       }
+      // The agent can use the ID of a message of its own again, for another
+      // one after the next prompt.
+      if (identity != null &&
+          (entry is! domain.AcpMessageEntry || _ownerOf(entry) != null)) {
+        placesSince[identity] = entries.length;
+      }
+      entries.add(entry);
     }
     return entries;
   }
+
+  /// [entry] as it went on in [later]. The live timeline can have dropped the
+  /// first part, and then begins the entry anew with what comes next.
+  static domain.AcpTimelineEntry _continued(
+    domain.AcpTimelineEntry entry,
+    domain.AcpTimelineEntry later,
+  ) {
+    if (_continuedBefore[later] case (final before, final joined)
+        when identical(before, entry)) {
+      return joined;
+    }
+    final joined = switch ((entry, later)) {
+      (final domain.AcpMessageEntry a, final domain.AcpMessageEntry b) =>
+        a.continuedBy(b),
+      (final domain.AcpToolCallEntry a, final domain.AcpToolCallEntry b) =>
+        a.continuedBy(b),
+      (final domain.AcpActivityRecord a, final domain.AcpActivityRecord b) =>
+        a.continuedBy(b),
+      _ => later,
+    };
+    _continuedBefore[later] = (entry, joined);
+    return joined;
+  }
+
+  /// What [_continued] made of an entry and the one before it. The chat goes
+  /// through all of them again whenever one changes.
+  static final _continuedBefore =
+      Expando<(domain.AcpTimelineEntry, domain.AcpTimelineEntry)>();
 
   /// A timeline of [entries], which are from [pages] and from [live].
   static domain.AcpTimeline _timelineOf(
