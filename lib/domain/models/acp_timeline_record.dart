@@ -156,7 +156,7 @@ final class AcpTimelineRecord {
                 'exitCode': ?exit.exitCode,
                 'signal': ?exit.signal,
               }),
-            if (value.canCancel) 'canCancel': true,
+            if (value.hasCapabilities) 'canCancel': value.canCancel,
           },
       },
   };
@@ -304,7 +304,8 @@ AcpTimelineBuilder acpTimelineBuilderFromRecord(
             ? null
             : AcpDisplayTerminalExitStatus.fromJson(exit)
         ..hasWholeOutput = fields['whole'] == true
-        ..canCancel = fields['canCancel'] == true ? true : null
+        ..canCancel = fields['canCancel'] == true
+        ..hasCapabilities = fields['canCancel'] != null
         ..decoder.restore(
           fields['output'] as String? ?? '',
           truncated: fields['truncated'] == true,

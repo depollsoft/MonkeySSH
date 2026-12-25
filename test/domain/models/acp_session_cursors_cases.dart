@@ -749,13 +749,18 @@ void registerDomainModelsAcpSessionCursorsTests() {
         });
 
         test('but not with one that can no longer be stopped', () {
-          final order = builder.awaitRewound();
           _wire(builder, {
             'sessionUpdate': 'terminal_update',
             'terminalId': 'term',
             'exitStatus': {'exitCode': 0},
             'capabilities': null,
           });
+          // Also once the chat was saved and opened again.
+          builder = acpTimelineBuilderFromRecord(
+            jsonDecode(jsonEncode(builder.record()!.toJson()))
+                as Map<String, Object?>,
+          );
+          final order = builder.awaitRewound();
           builder.takeRewound(rest(order, [(terminal('term'), null)]));
           final here = builder.snapshot().terminals['term']!;
           expect(here.canCancel, isFalse);

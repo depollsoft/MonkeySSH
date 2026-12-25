@@ -1468,6 +1468,7 @@ final class AcpDisplayTerminal {
     this.outputTruncated = false,
     this.exitStatus,
     this.canCancel = false,
+    this.hasCapabilities = true,
   });
 
   /// Terminal identifier.
@@ -1498,6 +1499,10 @@ final class AcpDisplayTerminal {
   /// Whether `terminal/cancel` is allowed for this terminal.
   final bool canCancel;
 
+  /// Whether any update said what [canCancel] is. Without one an earlier copy
+  /// of the terminal can know.
+  final bool hasCapabilities;
+
   /// This terminal as it went on in [later], the same one from another
   /// timeline, which can have begun after the first updates.
   AcpDisplayTerminal continuedBy(AcpDisplayTerminal later) {
@@ -1508,6 +1513,7 @@ final class AcpDisplayTerminal {
         ? later.output
         : '$output${later.output.substring(repeated)}';
     final kept = _tailSubstring(joined, kAcpToolStreamedOutputMaxChars);
+    final granting = later.hasCapabilities ? later : this;
     return AcpDisplayTerminal(
       terminalId: terminalId,
       command: later.command ?? command,
@@ -1519,7 +1525,8 @@ final class AcpDisplayTerminal {
           (repeated == null ? later.outputTruncated : outputTruncated) ||
           kept.length < joined.length,
       exitStatus: later.exitStatus ?? exitStatus,
-      canCancel: later.canCancel,
+      canCancel: granting.canCancel,
+      hasCapabilities: granting.hasCapabilities,
     );
   }
 
@@ -1535,7 +1542,8 @@ final class AcpDisplayTerminal {
           hasWholeOutput == other.hasWholeOutput &&
           outputTruncated == other.outputTruncated &&
           exitStatus == other.exitStatus &&
-          canCancel == other.canCancel;
+          canCancel == other.canCancel &&
+          hasCapabilities == other.hasCapabilities;
 
   @override
   int get hashCode => Object.hash(
@@ -1548,6 +1556,7 @@ final class AcpDisplayTerminal {
     outputTruncated,
     exitStatus,
     canCancel,
+    hasCapabilities,
   );
 
   // Never include command, cwd, or output.
@@ -3968,7 +3977,6 @@ class AcpTimelineBuilder {
           ? _MutableDisplayTerminal.of(terminal)
           : _MutableDisplayTerminal.of(
               terminal.continuedBy(later.snapshot()),
-              canCancel: later.canCancel ?? terminal.canCancel,
               pendingBytes: later.decoder.pendingBytes,
             );
     });
@@ -5026,7 +5034,9 @@ class AcpTimelineBuilder {
       }
     }
     if (update.hasCapabilities) {
-      state.canCancel = update.canCancel;
+      state
+        ..canCancel = update.canCancel
+        ..hasCapabilities = true;
     }
     _syncTerminalToToolCalls(state.snapshot(), child: child);
   }
@@ -5856,7 +5866,6 @@ final class _MutableDisplayTerminal {
   /// character.
   factory _MutableDisplayTerminal.of(
     AcpDisplayTerminal terminal, {
-    bool? canCancel,
     List<int> pendingBytes = const [],
   }) => _MutableDisplayTerminal(terminal.terminalId)
     ..command = terminal.command
@@ -5864,7 +5873,8 @@ final class _MutableDisplayTerminal {
     ..size = terminal.size
     ..exitStatus = terminal.exitStatus
     ..hasWholeOutput = terminal.hasWholeOutput
-    ..canCancel = canCancel ?? terminal.canCancel
+    ..canCancel = terminal.canCancel
+    ..hasCapabilities = terminal.hasCapabilities
     ..decoder.restore(
       terminal.output,
       truncated: terminal.outputTruncated,
@@ -5881,9 +5891,8 @@ final class _MutableDisplayTerminal {
   AcpTerminalSize? size;
   AcpDisplayTerminalExitStatus? exitStatus;
   bool hasWholeOutput = false;
-
-  /// `null` until an update says.
-  bool? canCancel;
+  bool canCancel = false;
+  bool hasCapabilities = false;
 
   AcpDisplayTerminal snapshot() => AcpDisplayTerminal(
     terminalId: terminalId,
@@ -5894,7 +5903,8 @@ final class _MutableDisplayTerminal {
     hasWholeOutput: hasWholeOutput,
     outputTruncated: decoder.truncated,
     exitStatus: exitStatus,
-    canCancel: canCancel ?? false,
+    canCancel: canCancel,
+    hasCapabilities: hasCapabilities,
   );
 }
 

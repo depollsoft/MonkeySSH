@@ -157,6 +157,7 @@ final _steps = <(String?, void Function(AcpTimelineBuilder, String?))>[
       _update('terminal_update', {
         'terminalId': 'v2',
         'exitStatus': {'exitCode': 0, 'signal': null},
+        'capabilities': null,
       }),
     ),
     (null, _update('plan', {'entries': <Object?>[]})),
