@@ -260,6 +260,7 @@ void registerAppReviewDemoSshServiceTests() {
       final sftp = await session.sftp();
       final files = await sftp.listdir('/home/reviewer/work/monkeyssh-demo');
       expect(files.map((file) => file.filename), contains('README.md'));
+      expect((await sftp.listdir('/')).map((file) => file.filename), ['home']);
 
       const uploadedText = 'streamed demo upload';
       const uploadedPath = '/home/reviewer/work/monkeyssh-demo/upload.txt';

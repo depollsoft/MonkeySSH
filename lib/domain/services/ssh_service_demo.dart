@@ -930,13 +930,12 @@ List<String> _demoSftpDirectoryChildren(
   Iterable<String> filePaths,
 ) {
   final children = <String>{};
+  final prefix = directory == '/' ? '/' : '$directory/';
   for (final path in [..._demoSftpDirectories, ...filePaths]) {
-    if (path == directory || !path.startsWith('$directory/')) {
+    if (path == directory || !path.startsWith(prefix)) {
       continue;
     }
-    final remainder = path.substring(
-      directory == '/' ? 1 : directory.length + 1,
-    );
+    final remainder = path.substring(prefix.length);
     if (remainder.isEmpty || remainder.contains('/')) {
       continue;
     }
