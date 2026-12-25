@@ -55,7 +55,7 @@ JAVA_HOME="$(/usr/libexec/java_home -v 17)" \
 A no-auth Paramiko SSH server is useful for quick simulator testing, but make it behave like the Mac default SSH environment:
 
 - Use `/bin/zsh` for both shell channels and exec probes (`/bin/zsh -lc <command>`).
-- Set `SHELL=/bin/zsh`, `TERM=xterm-256color`, `COLORTERM=truecolor`, and include Homebrew in `PATH` (`/Users/depoll/homebrew/bin`, `/opt/homebrew/bin`, `/usr/local/bin`).
+- Set `SHELL=/bin/zsh`, `TERM=xterm-256color`, `COLORTERM=truecolor`, and include Homebrew in `PATH` (`$HOME/homebrew/bin`, `/opt/homebrew/bin`, `/usr/local/bin`).
 - Do not launch `bash --noprofile --norc`; it hides Homebrew tools and does not match a normal Mac SSH session.
 - Build a clean environment instead of copying the agent process environment; inherited variables such as `TMUX` make TUIs think they are running inside tmux and can change their terminal protocol behavior.
 - Honor SSH `pty-req` and `window-change` dimensions by applying them to the local PTY with `TIOCSWINSZ`; otherwise TUIs such as Codex can think the terminal has an invalid size (for example 65,535 rows) and render a blank viewport.
