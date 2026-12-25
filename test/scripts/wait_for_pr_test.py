@@ -1,0 +1,138 @@
+import importlib.util
+from pathlib import Path
+import unittest
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parents[2] / 'scripts' / 'wait_for_pr.py'
+spec = importlib.util.spec_from_file_location('wait_for_pr', SCRIPT)
+wait_for_pr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wait_for_pr)
+
+OK, BAD = wait_for_pr.OK, wait_for_pr.BAD
+PENDING, IDLE = wait_for_pr.PENDING, wait_for_pr.IDLE
+LATER = wait_for_pr.SETTLE_SECONDS + 1
+
+
+def job(name, conclusion=None, run=1, workflow='CI'):
+    return {
+        'name': name, 'conclusion': conclusion, 'databaseId': 7,
+        'status': 'COMPLETED' if conclusion else 'IN_PROGRESS',
+        'checkSuite': {'workflowRun': {'databaseId': run, 'workflow': {'name': workflow}}},
+    }
+
+
+def pull(**changes):
+    return {
+        'state': 'OPEN', 'mergeable': 'MERGEABLE', 'isInMergeQueue': False,
+        'autoMergeRequest': None, 'labels': {'nodes': []}, 'mergeQueueEntry': None, **changes,
+    }
+
+
+def step(pr, checks=(), queue=(), merged=False, now=0.0, queue_oid=None):
+    waiter = wait_for_pr.Waiter(merged, 0.0)
+    waiter.queue_oid = queue_oid
+    return waiter.step(pr, list(checks), list(queue), now)
+
+
+PASSED = [job('Detect Changes', 'SUCCESS'), job('Tests', 'SUCCESS'), job('CI', 'SUCCESS')]
+RUNNING = [job('Detect Changes', 'SUCCESS'), job('Tests')]
+
+
+class CiTest(unittest.TestCase):
+    def test_does_not_wait_for_preview_builds(self):
+        preview = job('Build iOS', run=9, workflow='Preview iOS')
+        self.assertEqual(step(pull(), [*PASSED, preview])[0], OK)
+
+    def test_preview_failure_is_not_a_ci_failure(self):
+        preview = job('Build iOS', 'FAILURE', run=9, workflow='Preview iOS')
+        self.assertEqual(step(pull(), [*RUNNING, preview])[0], PENDING)
+
+    def test_fails_as_soon_as_one_job_has_failed(self):
+        verdict, _, failed = step(pull(), [*RUNNING, job('Go', 'FAILURE')])
+        self.assertEqual((verdict, [j['name'] for j in failed]), (BAD, ['Go']))
+
+    def test_names_the_cause_and_not_the_gate(self):
+        checks = [job('Tests', 'TIMED_OUT'), job('CI', 'FAILURE')]
+        self.assertEqual([j['name'] for j in step(pull(), checks)[2]], ['Tests'])
+
+    def test_cancelled_gate_is_not_a_pass(self):
+        self.assertEqual(step(pull(), [job('CI', 'CANCELLED')])[0], BAD)
+
+    def test_uses_the_newest_run(self):
+        old = [job('Detect Changes', 'SUCCESS'), job('CI', 'FAILURE')]
+        new = [job('Detect Changes', 'SUCCESS', run=2), job('Tests', run=2)]
+        self.assertEqual(step(pull(), [*old, *new])[0], PENDING)
+
+    def test_ignores_runs_started_by_another_label(self):
+        other = [job('Detect Changes', 'SKIPPED', run=2), job('CI', 'FAILURE', run=2)]
+        self.assertEqual(step(pull(), [*RUNNING, *other])[0], PENDING)
+        self.assertEqual(step(pull(), [*PASSED, *other])[0], OK)
+
+    def test_fresh_label_hides_the_previous_result(self):
+        label = {'labels': {'nodes': [{'name': 'ready-for-ci'}]}}
+        self.assertEqual(step(pull(**label), PASSED)[0], PENDING)
+
+    def test_gives_up_when_no_run_appears(self):
+        self.assertEqual(step(pull())[0], PENDING)
+        self.assertEqual(step(pull(), now=LATER)[0], IDLE)
+
+    def test_conflict_and_closed_end_the_wait(self):
+        self.assertEqual(step(pull(mergeable='CONFLICTING'), RUNNING)[0], BAD)
+        self.assertEqual(step(pull(state='CLOSED'), RUNNING)[0], BAD)
+
+
+class MergeTest(unittest.TestCase):
+    queued = pull(isInMergeQueue=True, mergeQueueEntry={'position': 1, 'headCommit': None})
+
+    def test_waits_through_the_queue(self):
+        self.assertEqual(step(self.queued, PASSED, RUNNING, merged=True)[0], PENDING)
+        self.assertEqual(step(self.queued, PASSED, PASSED, merged=True)[0], PENDING)
+        self.assertEqual(step(pull(state='MERGED'), merged=True)[0], OK)
+
+    def test_queue_failure_ends_the_wait_at_once(self):
+        queue = [*RUNNING, job('Build', 'FAILURE')]
+        self.assertEqual(step(self.queued, PASSED, queue, merged=True)[0], BAD)
+
+    def test_leaving_the_queue_gets_time_to_become_a_merge(self):
+        left = dict(checks=PASSED, merged=True, queue_oid='abc')
+        self.assertEqual(step(pull(), **left)[0], PENDING)
+        self.assertEqual(step(pull(), **left, now=LATER)[0], BAD)
+
+    def test_unqueued_pull_request_is_reported(self):
+        self.assertEqual(step(pull(), PASSED, merged=True, now=LATER)[0], IDLE)
+        auto = pull(autoMergeRequest={'enabledAt': 'now'})
+        self.assertEqual(step(auto, PASSED, merged=True, now=LATER)[0], PENDING)
+
+
+class LogTest(unittest.TestCase):
+    def test_log_with_colours_is_requested_again(self):
+        def fake_gh(*args):
+            if '--allow-escape-sequences' not in args:
+                raise wait_for_pr.GhError('pass --allow-escape-sequences to output it anyway')
+            return 'the log'
+
+        with mock.patch.object(wait_for_pr, 'gh', fake_gh):
+            self.assertEqual(wait_for_pr.job_log('owner/name', 7), 'the log')
+
+    def test_other_log_errors_are_reported(self):
+        with mock.patch.object(wait_for_pr, 'gh', side_effect=wait_for_pr.GhError('gone')):
+            with self.assertRaises(wait_for_pr.GhError):
+                wait_for_pr.job_log('owner/name', 7)
+
+    def test_excerpt_shows_failed_tests_and_not_passed_ones(self):
+        log = '\n'.join([
+            '##[group]❌ a: breaks', 'Expected: 1', '#0  main (a.dart:1:2)', '##[endgroup]',
+            *['✅ b: works'] * 90, *['noise'] * 60, '##[error]1 failed'])
+        excerpt = wait_for_pr.log_excerpt(log, 2).splitlines()
+        self.assertEqual(excerpt[:3], ['❌ a: breaks', 'Expected: 1', 'noise'])
+        self.assertEqual(excerpt[-1], '##[error]1 failed')
+        self.assertLess(len(excerpt), 15)
+
+    def test_excerpt_ends_at_the_first_error(self):
+        lines = [f'line {i}' for i in range(9)] + ['##[error]exit code 1', 'cleanup']
+        log = '\n'.join(f'2026-01-01T00:00:00.0000000Z {line}' for line in lines)
+        self.assertEqual(wait_for_pr.log_excerpt(log, 3), 'line 7\nline 8\n##[error]exit code 1')
+
+
+if __name__ == '__main__':
+    unittest.main()
