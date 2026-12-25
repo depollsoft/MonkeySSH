@@ -7,7 +7,7 @@
 library;
 
 import 'package:collection/collection.dart';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/foundation.dart' show immutable;
 
 import 'acp_elicitation_patterns.dart';
 import 'acp_json.dart';
@@ -383,7 +383,7 @@ final class AcpElicitationSchema {
       );
     }
     final sorted = _shouldSortNumerically(fields)
-        ? sortAcpElicitationFieldsNumerically(fields)
+        ? _sortNumerically(fields)
         : fields;
     return AcpElicitationSchema(
       fields: _linkInferredCompanions(sorted),
@@ -1095,58 +1095,33 @@ bool _shouldSortNumerically(List<AcpElicitationField> fields) =>
 
 /// Sorts `q1, q2, ..., q10` elicitation fields (and their `_other` / `_custom`
 /// companions) by numeric question index rather than lexicographic key order.
-///
-/// Any field not matching `^q\d+(?:_(?:other|custom))?$` keeps its relative
-/// order after numbered fields.
-List<AcpElicitationField> sortAcpElicitationFieldsNumerically(
-  List<AcpElicitationField> fields,
-) {
-  final indexed =
-      <
-          ({
-            int originalIndex,
-            int? number,
-            int suffixRank,
-            AcpElicitationField field,
-          })
-        >[
-          for (var i = 0; i < fields.length; i++)
-            () {
-              final match = _numberedQuestionPattern.firstMatch(fields[i].name);
-              if (match == null) {
-                return (
-                  originalIndex: i,
-                  number: null,
-                  suffixRank: 0,
-                  field: fields[i],
-                );
-              }
-              final suffix = match.group(2);
-              return (
-                originalIndex: i,
-                number: int.tryParse(match.group(1)!),
-                suffixRank: suffix == null ? 0 : (suffix == 'other' ? 1 : 2),
-                field: fields[i],
-              );
-            }(),
-        ]
-        ..sort((a, b) {
-          final aNum = a.number;
-          final bNum = b.number;
-          if (aNum != null && bNum != null) {
-            final byNumber = aNum.compareTo(bNum);
-            if (byNumber != 0) return byNumber;
-            final bySuffix = a.suffixRank.compareTo(b.suffixRank);
-            if (bySuffix != 0) return bySuffix;
-            return a.originalIndex.compareTo(b.originalIndex);
-          }
-          if (aNum != null) return -1;
-          if (bNum != null) return 1;
-          return a.originalIndex.compareTo(b.originalIndex);
-        });
-  return List<AcpElicitationField>.unmodifiable(
-    indexed.map((entry) => entry.field),
+List<AcpElicitationField> _sortNumerically(List<AcpElicitationField> fields) {
+  // A number too large for an int goes last, in the agent's order.
+  (num, int) rank(AcpElicitationField field) {
+    final match = _numberedQuestionPattern.firstMatch(field.name)!;
+    final number = int.tryParse(match.group(1)!);
+    if (number == null) return (double.infinity, 0);
+    return (
+      number,
+      switch (match.group(2)) {
+        null => 0,
+        'other' => 1,
+        _ => 2,
+      },
+    );
+  }
+
+  final sorted = [...fields];
+  mergeSort(
+    sorted,
+    compare: (a, b) {
+      final (aNumber, aSuffix) = rank(a);
+      final (bNumber, bSuffix) = rank(b);
+      final byNumber = aNumber.compareTo(bNumber);
+      return byNumber != 0 ? byNumber : aSuffix.compareTo(bSuffix);
+    },
   );
+  return List<AcpElicitationField>.unmodifiable(sorted);
 }
 
 bool _isEligibleCompanionCandidate(AcpElicitationField field) =>

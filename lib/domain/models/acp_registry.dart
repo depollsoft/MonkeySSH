@@ -374,11 +374,8 @@ final class AcpRegistryAgent {
     required this.description,
     required this.distribution,
     this.repository,
-    this.website,
     List<String> authors = const <String>[],
     this.license = '',
-    this.licenseUrl,
-    this.iconUrl,
   }) : authors = List<String>.unmodifiable(authors);
 
   /// Parses and validates an agent entry from registry JSON.
@@ -409,10 +406,6 @@ final class AcpRegistryAgent {
       map['repository'],
       fieldName: 'repository',
     );
-    final website = _parseOptionalHttpsUrl(
-      map['website'],
-      fieldName: 'website',
-    );
     final authors = _parseStringList(
       map['authors'],
       fieldName: 'authors',
@@ -422,14 +415,13 @@ final class AcpRegistryAgent {
       map['license'],
       fieldName: 'license',
     );
-    final licenseUrl = _parseOptionalHttpsUrl(
+    // An agent with any unsafe link is left out, though nothing opens these.
+    _parseOptionalHttpsUrl(map['website'], fieldName: 'website');
+    _parseOptionalHttpsUrl(
       map['license_url'] ?? map['licenseUrl'],
       fieldName: 'license_url',
     );
-    final iconUrl = _parseOptionalHttpsUrl(
-      map['icon'] ?? map['iconUrl'],
-      fieldName: 'icon',
-    );
+    _parseOptionalHttpsUrl(map['icon'] ?? map['iconUrl'], fieldName: 'icon');
     final distribution = AcpRegistryDistribution.fromJson(map['distribution']);
     if (!distribution.hasSupportedDistribution) {
       throw const FormatException(
@@ -443,11 +435,8 @@ final class AcpRegistryAgent {
       version: version,
       description: description,
       repository: repository,
-      website: website,
       authors: authors,
       license: license,
-      licenseUrl: licenseUrl,
-      iconUrl: iconUrl,
       distribution: distribution,
     );
   }
@@ -467,20 +456,11 @@ final class AcpRegistryAgent {
   /// Optional validated `https://` source repository URL.
   final String? repository;
 
-  /// Optional validated `https://` homepage URL.
-  final String? website;
-
   /// Publisher or maintainer names.
   final List<String> authors;
 
   /// License identifier or label.
   final String license;
-
-  /// Optional validated `https://` license document URL.
-  final String? licenseUrl;
-
-  /// Optional validated `https://` SVG/image icon URL.
-  final String? iconUrl;
 
   /// Available package and binary distribution channels.
   final AcpRegistryDistribution distribution;

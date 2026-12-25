@@ -46,54 +46,26 @@ final class AcpAgentConfigPreferences {
   /// Malformed entries are ignored so corrupted storage never breaks launches.
   factory AcpAgentConfigPreferences.fromJson(Object? json) {
     if (json is! Map) return empty;
-    final rawOptions = json['configOptions'];
-    final options = <String, Object>{};
-    if (rawOptions is Map) {
-      for (final entry in rawOptions.entries) {
-        if (options.length >= kAcpAgentConfigMaxOptions) break;
-        final key = entry.key;
-        final value = entry.value;
-        if (_isValidIdentifier(key) && _isValidConfigValue(value)) {
-          options[key as String] = value!;
-        }
-      }
-    }
-    List<String>? optionOrder;
-    final rawOrder = json['configOptionOrder'];
-    if (rawOrder is List) {
-      optionOrder = <String>[
-        for (final item in rawOrder)
-          if (_isValidIdentifier(item)) item as String,
-      ];
-    }
-    final permissionIds = <String>{};
-    final rawPermissionIds = json['permissionOptionIds'];
-    if (rawPermissionIds is List) {
-      for (final item in rawPermissionIds) {
-        if (_isValidIdentifier(item)) {
-          permissionIds.add(item as String);
-        }
-      }
-    }
-    final rawModel = json['legacyModelId'];
-    final rawMode = json['legacyModeId'];
-    final rawPolicy = json['permissionPolicy'];
-    AcpPermissionPolicy? policy;
-    if (rawPolicy is String) {
-      for (final candidate in AcpPermissionPolicy.values) {
-        if (candidate.name == rawPolicy) {
-          policy = candidate;
-          break;
-        }
-      }
-    }
+    final options = json['configOptions'];
+    final order = json['configOptionOrder'];
+    final permissionIds = json['permissionOptionIds'];
+    final modelId = json['legacyModelId'];
+    final modeId = json['legacyModeId'];
     return AcpAgentConfigPreferences(
-      configOptions: options,
-      configOptionOrder: optionOrder,
-      permissionOptionIds: permissionIds,
-      legacyModelId: _isValidIdentifier(rawModel) ? rawModel as String : null,
-      legacyModeId: _isValidIdentifier(rawMode) ? rawMode as String : null,
-      permissionPolicy: policy,
+      configOptions: {
+        if (options is Map)
+          for (final MapEntry(:key, :value) in options.entries)
+            if (key is String && _isValidConfigValue(value))
+              key: value as Object,
+      },
+      configOptionOrder: order is List ? [...order.whereType<String>()] : null,
+      permissionOptionIds: permissionIds is List
+          ? {...permissionIds.whereType<String>()}
+          : const {},
+      legacyModelId: modelId is String ? modelId : null,
+      legacyModeId: modeId is String ? modeId : null,
+      permissionPolicy: AcpPermissionPolicy.values
+          .asNameMap()[json['permissionPolicy']],
     );
   }
 
@@ -160,11 +132,12 @@ final class AcpAgentConfigPreferences {
       if (!_isValidIdentifier(key) || !_isValidConfigValue(value)) continue;
       merged[key] = value;
     }
-    final ordered = _reorderConfigOptions(
-      merged,
-      optionOrder: optionOrder,
-      previousOrder: configOptionOrder,
-    );
+    final ordered = optionOrder == null || optionOrder.isEmpty
+        ? _prioritizeModelOption(merged)
+        : <String, Object>{
+            for (final id in optionOrder) id: ?merged[id],
+            ...merged,
+          };
     final nextPermissionIds = <String>{
       ...this.permissionOptionIds,
       ...?permissionOptionIds,
@@ -286,31 +259,6 @@ final class AcpAgentConfigPreferences {
     for (final id in ids)
       if (_isValidIdentifier(id) && options.containsKey(id)) id,
   };
-
-  static Map<String, Object> _reorderConfigOptions(
-    Map<String, Object> entries, {
-    List<String>? optionOrder,
-    List<String> previousOrder = const <String>[],
-  }) {
-    final order = (optionOrder != null && optionOrder.isNotEmpty)
-        ? optionOrder
-        : previousOrder;
-    if (order.isEmpty) {
-      return _prioritizeModelOption(entries);
-    }
-    final ordered = <String, Object>{};
-    for (final id in order) {
-      if (entries.containsKey(id)) {
-        ordered[id] = entries[id]!;
-      }
-    }
-    for (final MapEntry(:key, :value) in entries.entries) {
-      ordered.putIfAbsent(key, () => value);
-    }
-    return (optionOrder != null && optionOrder.isNotEmpty)
-        ? ordered
-        : _prioritizeModelOption(ordered);
-  }
 }
 
 /// Whether [option] represents the session's model selector.

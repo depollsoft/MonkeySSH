@@ -923,19 +923,6 @@ final class AcpSessionInfo implements AcpExtensible {
   @override
   final AcpJsonMap extensions;
 
-  /// Encodes this session summary.
-  AcpJsonMap toJson() => <String, Object?>{
-    'sessionId': sessionId,
-    'cwd': cwd,
-    if (additionalDirectories.isNotEmpty)
-      'additionalDirectories': additionalDirectories,
-    if (title != null) 'title': title,
-    if (updatedAt != null) 'updatedAt': updatedAt,
-    if (archived != null) 'archived': archived,
-    if (meta.isNotEmpty) '_meta': meta,
-    ...extensions,
-  };
-
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||

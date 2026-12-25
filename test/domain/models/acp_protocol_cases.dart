@@ -1082,29 +1082,24 @@ void registerAcpProtocolTests() {
       expect(AcpSystemPromptMode.fromWire(null), AcpSystemPromptMode.append);
     });
 
-    test('parses AcpSessionInfo.archived with toJson and equality', () {
-      final parsed = AcpSessionInfo.fromJson(const {
+    test('parses AcpSessionInfo.archived and compares by value', () {
+      const json = {
         'sessionId': 's1',
         'cwd': '/repo',
         'title': 'Fix bug',
         'updatedAt': '2026-11-01T10:00:00Z',
         'archived': true,
         'extra': 42,
-      });
+      };
+      final parsed = AcpSessionInfo.fromJson(json);
       expect(parsed.archived, isTrue);
       expect(parsed.extensions, {'extra': 42});
-      expect(parsed.toJson(), {
-        'sessionId': 's1',
-        'cwd': '/repo',
-        'title': 'Fix bug',
-        'updatedAt': '2026-11-01T10:00:00Z',
-        'archived': true,
-        'extra': 42,
-      });
 
-      final clone = AcpSessionInfo.fromJson(parsed.toJson());
-      expect(clone, equals(parsed));
-      expect(clone.hashCode, equals(parsed.hashCode));
+      final same = AcpSessionInfo.fromJson(json);
+      expect(same, equals(parsed));
+      expect(same.hashCode, equals(parsed.hashCode));
+      final active = {...json, 'archived': false};
+      expect(AcpSessionInfo.fromJson(active), isNot(equals(parsed)));
     });
 
     test('parses typed AcpInitializeResult.agentInfo without duplicating in '

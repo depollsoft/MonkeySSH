@@ -165,14 +165,6 @@ void main() {
       expect(copilot.version, '1.0.120');
       expect(copilot.authors, ['GitHub']);
       expect(copilot.license, 'proprietary');
-      expect(
-        copilot.licenseUrl,
-        'https://github.com/github/copilot-cli/blob/main/LICENSE.md',
-      );
-      expect(
-        copilot.iconUrl,
-        'https://cdn.agentclientprotocol.com/registry/v1/latest/github-copilot-cli.svg',
-      );
       expect(copilot.distribution.npx?.package, '@github/copilot@1.0.120');
       expect(copilot.distribution.npx?.args, ['--acp']);
       expect(copilot.distribution.uvx, isNull);
