@@ -28,6 +28,15 @@ final class _Transport implements AcpTransport {
   void sendRequest(Object id, String method, Object? params) =>
       send({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': params});
 
+  void sendPermissionRequest(Object id) =>
+      sendRequest(id, 'session/request_permission', {
+        'sessionId': 'session-1',
+        'toolCall': {'toolCallId': 'call-1'},
+        'options': [
+          {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+        ],
+      });
+
   void sendCancel(Object requestId) => send({
     'jsonrpc': '2.0',
     'method': acpCancelRequestMethod,
@@ -179,13 +188,7 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
 
     group(r'agent $/cancel_request', () {
       test('drops a pending permission and answers -32800', () async {
-        transport.sendRequest('perm-1', 'session/request_permission', {
-          'sessionId': 'session-1',
-          'toolCall': {'toolCallId': 'call-1'},
-          'options': [
-            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-          ],
-        });
+        transport.sendPermissionRequest('perm-1');
         await _settle();
         expect(registry.requests, hasLength(1));
 
@@ -261,13 +264,7 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
       });
 
       test('drops a retained request bound to an earlier attachment', () async {
-        transport.sendRequest('perm-old', 'session/request_permission', {
-          'sessionId': 'session-1',
-          'toolCall': {'toolCallId': 'call-1'},
-          'options': [
-            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-          ],
-        });
+        transport.sendPermissionRequest('perm-old');
         await _settle();
         // Soft detach and reattach to a new connection, keeping the registry.
         await service.detach();
@@ -285,13 +282,7 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
 
       test('a cancel replayed before the router reattaches still drops the '
           'retained request', () async {
-        transport.sendRequest('perm-old', 'session/request_permission', {
-          'sessionId': 'session-1',
-          'toolCall': {'toolCallId': 'call-1'},
-          'options': [
-            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-          ],
-        });
+        transport.sendPermissionRequest('perm-old');
         await _settle();
         await service.detach();
         final nextTransport = _Transport();
@@ -302,13 +293,7 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
         // The bridge replays the withdrawn request and its cancel while the
         // new capability service is still being created.
         nextTransport
-          ..sendRequest('perm-old', 'session/request_permission', {
-            'sessionId': 'session-1',
-            'toolCall': {'toolCallId': 'call-1'},
-            'options': [
-              {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-            ],
-          })
+          ..sendPermissionRequest('perm-old')
           ..sendCancel('perm-old')
           ..sendComplete('elicitation-1');
         await _settle();

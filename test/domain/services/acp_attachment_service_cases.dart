@@ -44,7 +44,27 @@ class _RecordingUploader implements AcpAttachmentUploader {
   }
 }
 
-class _MockRemoteFileService extends Mock implements RemoteFileService {}
+AcpAttachmentDraft _memoryDraft(
+  String name,
+  List<int> bytes, {
+  String? mimeType,
+  AcpAttachmentFallback fallback = AcpAttachmentFallback.reject,
+}) => AcpAttachmentDraft(
+  candidate: AcpAttachmentCandidate.memory(
+    name: name,
+    bytes: Uint8List.fromList(bytes),
+    mimeType: mimeType,
+  ),
+  fallback: fallback,
+);
+
+Matcher _failsWith(AcpAttachmentFailure failure) => throwsA(
+  isA<AcpAttachmentException>().having(
+    (error) => error.failure,
+    'failure',
+    failure,
+  ),
+);
 
 /// Registers tests from acp_attachment_service_test.dart.
 void registerDomainServicesAcpAttachmentServiceTests() {
@@ -66,25 +86,10 @@ void registerDomainServicesAcpAttachmentServiceTests() {
           final blocks = await service.prepare(
             draft: AcpPromptDraft([
               const AcpPromptTextDraft('before'),
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'photo.png',
-                  bytes: Uint8List.fromList(_pngHeader),
-                ),
-              ),
+              _memoryDraft('photo.png', _pngHeader),
               const AcpPromptTextDraft('between'),
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'notes.txt',
-                  bytes: Uint8List.fromList(<int>[104, 101, 108, 108, 111]),
-                ),
-              ),
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'archive.bin',
-                  bytes: Uint8List.fromList(<int>[0, 1, 2, 3]),
-                ),
-              ),
+              _memoryDraft('notes.txt', [104, 101, 108, 108, 111]),
+              _memoryDraft('archive.bin', [0, 1, 2, 3]),
             ]),
             capabilities: capabilities,
           );
@@ -110,14 +115,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         'uses an embedded blob when image prompts are unsupported',
         () async {
           final blocks = await const AcpAttachmentPreparationService().prepare(
-            draft: AcpPromptDraft([
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'photo.png',
-                  bytes: Uint8List.fromList(_pngHeader),
-                ),
-              ),
-            ]),
+            draft: AcpPromptDraft([_memoryDraft('photo.png', _pngHeader)]),
             capabilities: const AcpPromptCapabilities(embeddedContext: true),
           );
 
@@ -132,12 +130,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         () async {
           const service = AcpAttachmentPreparationService();
           final draft = AcpPromptDraft([
-            AcpAttachmentDraft(
-              candidate: AcpAttachmentCandidate.memory(
-                name: 'notes.txt',
-                bytes: Uint8List.fromList(utf8.encode('hello')),
-              ),
-            ),
+            _memoryDraft('notes.txt', utf8.encode('hello')),
           ]);
 
           await expectLater(
@@ -146,13 +139,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
               capabilities: const AcpPromptCapabilities(),
               uploader: _RecordingUploader(),
             ),
-            throwsA(
-              isA<AcpAttachmentException>().having(
-                (error) => error.failure,
-                'failure',
-                AcpAttachmentFailure.unsupportedCapability,
-              ),
-            ),
+            _failsWith(AcpAttachmentFailure.unsupportedCapability),
           );
         },
       );
@@ -161,11 +148,9 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         final uploader = _RecordingUploader();
         final blocks = await const AcpAttachmentPreparationService().prepare(
           draft: AcpPromptDraft([
-            AcpAttachmentDraft(
-              candidate: AcpAttachmentCandidate.memory(
-                name: 'notes.txt',
-                bytes: Uint8List.fromList(utf8.encode('hello')),
-              ),
+            _memoryDraft(
+              'notes.txt',
+              utf8.encode('hello'),
               fallback: AcpAttachmentFallback.remoteUpload,
             ),
           ]),
@@ -186,14 +171,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         'detects MIME type from header bytes without an extension',
         () async {
           final blocks = await const AcpAttachmentPreparationService().prepare(
-            draft: AcpPromptDraft([
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'photo',
-                  bytes: Uint8List.fromList(_pngHeader),
-                ),
-              ),
-            ]),
+            draft: AcpPromptDraft([_memoryDraft('photo', _pngHeader)]),
             capabilities: const AcpPromptCapabilities(image: true),
           );
 
@@ -220,42 +198,19 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         ) async {
           await expectLater(
             service.prepare(draft: draft, capabilities: capabilities),
-            throwsA(
-              isA<AcpAttachmentException>().having(
-                (error) => error.failure,
-                'failure',
-                failure,
-              ),
-            ),
+            _failsWith(failure),
           );
         }
 
         await expectFailure(
           AcpPromptDraft([
-            AcpAttachmentDraft(
-              candidate: AcpAttachmentCandidate.memory(
-                name: 'a',
-                bytes: Uint8List(1),
-              ),
-            ),
-            AcpAttachmentDraft(
-              candidate: AcpAttachmentCandidate.memory(
-                name: 'b',
-                bytes: Uint8List(1),
-              ),
-            ),
+            _memoryDraft('a', Uint8List(1)),
+            _memoryDraft('b', Uint8List(1)),
           ]),
           AcpAttachmentFailure.countLimit,
         );
         await expectFailure(
-          AcpPromptDraft([
-            AcpAttachmentDraft(
-              candidate: AcpAttachmentCandidate.memory(
-                name: 'a.bin',
-                bytes: Uint8List(5),
-              ),
-            ),
-          ]),
+          AcpPromptDraft([_memoryDraft('a.bin', Uint8List(5))]),
           AcpAttachmentFailure.fileSizeLimit,
         );
 
@@ -271,49 +226,20 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         await expectLater(
           totalService.prepare(
             draft: AcpPromptDraft([
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'a.bin',
-                  bytes: Uint8List(4),
-                ),
-              ),
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'b.bin',
-                  bytes: Uint8List(3),
-                ),
-              ),
+              _memoryDraft('a.bin', Uint8List(4)),
+              _memoryDraft('b.bin', Uint8List(3)),
             ]),
             capabilities: capabilities,
           ),
-          throwsA(
-            isA<AcpAttachmentException>().having(
-              (error) => error.failure,
-              'failure',
-              AcpAttachmentFailure.totalSizeLimit,
-            ),
-          ),
+          _failsWith(AcpAttachmentFailure.totalSizeLimit),
         );
         await expectFailure(
-          AcpPromptDraft([
-            AcpAttachmentDraft(
-              candidate: AcpAttachmentCandidate.memory(
-                name: '../bad',
-                bytes: Uint8List(1),
-              ),
-            ),
-          ]),
+          AcpPromptDraft([_memoryDraft('../bad', Uint8List(1))]),
           AcpAttachmentFailure.invalidFileName,
         );
         await expectFailure(
           AcpPromptDraft([
-            AcpAttachmentDraft(
-              candidate: AcpAttachmentCandidate.memory(
-                name: 'a',
-                bytes: Uint8List(1),
-                mimeType: 'not a mime',
-              ),
-            ),
+            _memoryDraft('a', Uint8List(1), mimeType: 'not a mime'),
           ]),
           AcpAttachmentFailure.invalidMimeType,
         );
@@ -327,14 +253,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
           final bytes = Uint8List(size)
             ..setRange(0, _pngHeader.length, _pngHeader);
           final blocks = await const AcpAttachmentPreparationService().prepare(
-            draft: AcpPromptDraft([
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'large.png',
-                  bytes: bytes,
-                ),
-              ),
-            ]),
+            draft: AcpPromptDraft([_memoryDraft('large.png', bytes)]),
             capabilities: const AcpPromptCapabilities(image: true),
           );
           expect(
@@ -349,23 +268,10 @@ void registerDomainServicesAcpAttachmentServiceTests() {
           ..setRange(0, _pngHeader.length, _pngHeader);
         await expectLater(
           const AcpAttachmentPreparationService().prepare(
-            draft: AcpPromptDraft([
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'large.png',
-                  bytes: bytes,
-                ),
-              ),
-            ]),
+            draft: AcpPromptDraft([_memoryDraft('large.png', bytes)]),
             capabilities: const AcpPromptCapabilities(image: true),
           ),
-          throwsA(
-            isA<AcpAttachmentException>().having(
-              (error) => error.failure,
-              'failure',
-              AcpAttachmentFailure.imageSizeLimit,
-            ),
-          ),
+          _failsWith(AcpAttachmentFailure.imageSizeLimit),
         );
       });
 
@@ -461,13 +367,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
               capabilities: const AcpPromptCapabilities(embeddedContext: true),
               cancellationToken: token,
             ),
-            throwsA(
-              isA<AcpAttachmentException>().having(
-                (error) => error.failure,
-                'failure',
-                AcpAttachmentFailure.cancelled,
-              ),
-            ),
+            _failsWith(AcpAttachmentFailure.cancelled),
           );
           expect(sourceClosed, isTrue);
         },
@@ -620,13 +520,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
             draft: AcpPromptDraft([AcpAttachmentDraft(candidate: candidate)]),
             capabilities: const AcpPromptCapabilities(embeddedContext: true),
           ),
-          throwsA(
-            isA<AcpAttachmentException>().having(
-              (error) => error.failure,
-              'failure',
-              AcpAttachmentFailure.fileSizeLimit,
-            ),
-          ),
+          _failsWith(AcpAttachmentFailure.fileSizeLimit),
         );
         expect(chunksRead, 2);
       });
@@ -666,22 +560,11 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         await expectLater(
           const AcpAttachmentPreparationService().prepare(
             draft: AcpPromptDraft([
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'notes.txt',
-                  bytes: Uint8List.fromList(<int>[0xC3, 0x28]),
-                ),
-              ),
+              _memoryDraft('notes.txt', [0xC3, 0x28]),
             ]),
             capabilities: const AcpPromptCapabilities(embeddedContext: true),
           ),
-          throwsA(
-            isA<AcpAttachmentException>().having(
-              (error) => error.failure,
-              'failure',
-              AcpAttachmentFailure.invalidUtf8,
-            ),
-          ),
+          _failsWith(AcpAttachmentFailure.invalidUtf8),
         );
       });
 
@@ -725,13 +608,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
             capabilities: const AcpPromptCapabilities(embeddedContext: true),
             cancellationToken: token,
           ),
-          throwsA(
-            isA<AcpAttachmentException>().having(
-              (error) => error.failure,
-              'failure',
-              AcpAttachmentFailure.cancelled,
-            ),
-          ),
+          _failsWith(AcpAttachmentFailure.cancelled),
         );
         expect(opened, isFalse);
       });
@@ -757,25 +634,17 @@ void registerDomainServicesAcpAttachmentServiceTests() {
               capabilities: capabilities,
               uploader: uploader,
             ),
-            throwsA(
-              isA<AcpAttachmentException>().having(
-                (error) => error.failure,
-                'failure',
-                AcpAttachmentFailure.unsupportedCapability,
-              ),
-            ),
+            _failsWith(AcpAttachmentFailure.unsupportedCapability),
           );
           expect(uploader.calls, 0);
 
           final blocks = await const AcpAttachmentPreparationService().prepare(
             draft: AcpPromptDraft([
               const AcpPromptTextDraft('check this flicker'),
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'Pasted text · 2 lines',
-                  bytes: Uint8List.fromList(utf8.encode('line1\nline2')),
-                  mimeType: kAcpPastedTextMimeType,
-                ),
+              _memoryDraft(
+                'Pasted text · 2 lines',
+                utf8.encode('line1\nline2'),
+                mimeType: kAcpPastedTextMimeType,
                 fallback: AcpAttachmentFallback.remoteUpload,
               ),
               AcpAttachmentDraft(
@@ -812,24 +681,11 @@ void registerDomainServicesAcpAttachmentServiceTests() {
           );
           await expectLater(
             const AcpAttachmentPreparationService().prepare(
-              draft: AcpPromptDraft([
-                AcpAttachmentDraft(
-                  candidate: AcpAttachmentCandidate.memory(
-                    name: 'huge.log',
-                    bytes: oversizedText,
-                  ),
-                ),
-              ]),
+              draft: AcpPromptDraft([_memoryDraft('huge.log', oversizedText)]),
               capabilities: capabilities,
               uploader: uploader,
             ),
-            throwsA(
-              isA<AcpAttachmentException>().having(
-                (error) => error.failure,
-                'failure',
-                AcpAttachmentFailure.inlineSizeLimit,
-              ),
-            ),
+            _failsWith(AcpAttachmentFailure.inlineSizeLimit),
           );
 
           // Two 400 KiB blobs each fit under the 768 KiB per-file cap, but
@@ -839,45 +695,25 @@ void registerDomainServicesAcpAttachmentServiceTests() {
           await expectLater(
             const AcpAttachmentPreparationService().prepare(
               draft: AcpPromptDraft([
-                AcpAttachmentDraft(
-                  candidate: AcpAttachmentCandidate.memory(
-                    name: 'first.bin',
-                    bytes: blobBytes,
-                  ),
-                ),
-                AcpAttachmentDraft(
-                  candidate: AcpAttachmentCandidate.memory(
-                    name: 'second.bin',
-                    bytes: blobBytes,
-                  ),
-                ),
+                _memoryDraft('first.bin', blobBytes),
+                _memoryDraft('second.bin', blobBytes),
               ]),
               capabilities: capabilities,
               uploader: uploader,
             ),
-            throwsA(
-              isA<AcpAttachmentException>().having(
-                (error) => error.failure,
-                'failure',
-                AcpAttachmentFailure.inlineSizeLimit,
-              ),
-            ),
+            _failsWith(AcpAttachmentFailure.inlineSizeLimit),
           );
 
           final blocks = await const AcpAttachmentPreparationService().prepare(
             draft: AcpPromptDraft([
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'first.bin',
-                  bytes: blobBytes,
-                ),
+              _memoryDraft(
+                'first.bin',
+                blobBytes,
                 fallback: AcpAttachmentFallback.remoteUpload,
               ),
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'second.bin',
-                  bytes: blobBytes,
-                ),
+              _memoryDraft(
+                'second.bin',
+                blobBytes,
                 fallback: AcpAttachmentFallback.remoteUpload,
               ),
             ]),
@@ -903,35 +739,25 @@ void registerDomainServicesAcpAttachmentServiceTests() {
           await expectLater(
             service.prepare(
               draft: AcpPromptDraft([
-                AcpAttachmentDraft(
-                  candidate: AcpAttachmentCandidate.memory(
-                    name: 'Pasted text · 10 lines',
-                    bytes: oversizedPaste,
-                    mimeType: kAcpPastedTextMimeType,
-                  ),
+                _memoryDraft(
+                  'Pasted text · 10 lines',
+                  oversizedPaste,
+                  mimeType: kAcpPastedTextMimeType,
                 ),
               ]),
               capabilities: capabilities,
               uploader: uploader,
             ),
-            throwsA(
-              isA<AcpAttachmentException>().having(
-                (error) => error.failure,
-                'failure',
-                AcpAttachmentFailure.inlineSizeLimit,
-              ),
-            ),
+            _failsWith(AcpAttachmentFailure.inlineSizeLimit),
           );
           expect(uploader.calls, 0);
 
           final blocks = await service.prepare(
             draft: AcpPromptDraft([
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'Pasted text · 10 lines',
-                  bytes: oversizedPaste,
-                  mimeType: kAcpPastedTextMimeType,
-                ),
+              _memoryDraft(
+                'Pasted text · 10 lines',
+                oversizedPaste,
+                mimeType: kAcpPastedTextMimeType,
                 fallback: AcpAttachmentFallback.remoteUpload,
               ),
             ]),
@@ -956,33 +782,20 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         await expectLater(
           const AcpAttachmentPreparationService().prepare(
             draft: AcpPromptDraft([
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'report.txt',
-                  bytes: textFile,
-                ),
-              ),
+              _memoryDraft('report.txt', textFile),
               AcpPromptTextDraft(trailingPrompt),
             ]),
             capabilities: capabilities,
             uploader: uploader,
           ),
-          throwsA(
-            isA<AcpAttachmentException>().having(
-              (error) => error.failure,
-              'failure',
-              AcpAttachmentFailure.inlineSizeLimit,
-            ),
-          ),
+          _failsWith(AcpAttachmentFailure.inlineSizeLimit),
         );
 
         final blocks = await const AcpAttachmentPreparationService().prepare(
           draft: AcpPromptDraft([
-            AcpAttachmentDraft(
-              candidate: AcpAttachmentCandidate.memory(
-                name: 'report.txt',
-                bytes: textFile,
-              ),
+            _memoryDraft(
+              'report.txt',
+              textFile,
               fallback: AcpAttachmentFallback.remoteUpload,
             ),
             AcpPromptTextDraft(trailingPrompt),
@@ -1011,48 +824,32 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         await expectLater(
           service.prepare(
             draft: AcpPromptDraft([
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'Pasted text',
-                  bytes: invalidOversized,
-                  mimeType: kAcpPastedTextMimeType,
-                ),
+              _memoryDraft(
+                'Pasted text',
+                invalidOversized,
+                mimeType: kAcpPastedTextMimeType,
               ),
             ]),
             capabilities: capabilities,
             uploader: uploader,
           ),
-          throwsA(
-            isA<AcpAttachmentException>().having(
-              (error) => error.failure,
-              'failure',
-              AcpAttachmentFailure.inlineSizeLimit,
-            ),
-          ),
+          _failsWith(AcpAttachmentFailure.inlineSizeLimit),
         );
 
         await expectLater(
           service.prepare(
             draft: AcpPromptDraft([
-              AcpAttachmentDraft(
-                candidate: AcpAttachmentCandidate.memory(
-                  name: 'Pasted text',
-                  bytes: invalidOversized,
-                  mimeType: kAcpPastedTextMimeType,
-                ),
+              _memoryDraft(
+                'Pasted text',
+                invalidOversized,
+                mimeType: kAcpPastedTextMimeType,
                 fallback: AcpAttachmentFallback.remoteUpload,
               ),
             ]),
             capabilities: capabilities,
             uploader: uploader,
           ),
-          throwsA(
-            isA<AcpAttachmentException>().having(
-              (error) => error.failure,
-              'failure',
-              AcpAttachmentFailure.invalidUtf8,
-            ),
-          ),
+          _failsWith(AcpAttachmentFailure.invalidUtf8),
         );
         expect(uploader.calls, 0);
       });
@@ -1090,11 +887,11 @@ void registerDomainServicesAcpAttachmentServiceTests() {
 
     group('SftpAcpAttachmentUploader', () {
       late MockSftpClient sftp;
-      late _MockRemoteFileService remoteFileService;
+      late MockRemoteFileService remoteFileService;
 
       setUp(() {
         sftp = MockSftpClient();
-        remoteFileService = _MockRemoteFileService();
+        remoteFileService = MockRemoteFileService();
         when(() => remoteFileService.resolveInitialDirectory(sftp))
             .thenAnswer((_) async => '/home/demo');
         when(
@@ -1254,13 +1051,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
               if (progress.bytesTransferred == 2) token.cancel();
             },
           ),
-          throwsA(
-            isA<AcpAttachmentException>().having(
-              (error) => error.failure,
-              'failure',
-              AcpAttachmentFailure.cancelled,
-            ),
-          ),
+          _failsWith(AcpAttachmentFailure.cancelled),
         );
         verify(
           () => sftp.remove(
@@ -1312,13 +1103,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
                 if (progress.bytesTransferred > 0) token.cancel();
               },
             ),
-            throwsA(
-              isA<AcpAttachmentException>().having(
-                (error) => error.failure,
-                'failure',
-                AcpAttachmentFailure.cancelled,
-              ),
-            ),
+            _failsWith(AcpAttachmentFailure.cancelled),
           );
           expect(sourceClosed, isTrue);
           verify(
@@ -1357,13 +1142,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
             attachmentCount: 1,
             cancellationToken: AcpAttachmentCancellationToken(),
           ),
-          throwsA(
-            isA<AcpAttachmentException>().having(
-              (error) => error.failure,
-              'failure',
-              AcpAttachmentFailure.uploadFailed,
-            ),
-          ),
+          _failsWith(AcpAttachmentFailure.uploadFailed),
         );
         verify(
           () => sftp.remove(
@@ -1377,20 +1156,6 @@ void registerDomainServicesAcpAttachmentServiceTests() {
     group('AcpAttachmentPreparationService audio', () {
       const audioCapabilities = AcpPromptCapabilities(audio: true);
 
-      AcpAttachmentDraft memoryDraft(
-        String name,
-        List<int> bytes, {
-        String? mimeType,
-        AcpAttachmentFallback fallback = AcpAttachmentFallback.reject,
-      }) => AcpAttachmentDraft(
-        candidate: AcpAttachmentCandidate.memory(
-          name: name,
-          bytes: Uint8List.fromList(bytes),
-          mimeType: mimeType,
-        ),
-        fallback: fallback,
-      );
-
       test('sends audio inline as ACP audio content in prompt order', () async {
         final diagnostics = RecordingDiagnosticsLogger();
         final blocks =
@@ -1398,7 +1163,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
                 .prepare(
                   draft: AcpPromptDraft([
                     const AcpPromptTextDraft('before'),
-                    memoryDraft('voice memo.mp3', _mp3Header),
+                    _memoryDraft('voice memo.mp3', _mp3Header),
                     const AcpPromptTextDraft('after'),
                   ]),
                   capabilities: audioCapabilities,
@@ -1426,8 +1191,8 @@ void registerDomainServicesAcpAttachmentServiceTests() {
       test('labels inline audio with registered MIME names', () async {
         final blocks = await const AcpAttachmentPreparationService().prepare(
           draft: AcpPromptDraft([
-            memoryDraft('take.wav', _wavHeader),
-            memoryDraft('take.flac', _flacHeader),
+            _memoryDraft('take.wav', _wavHeader),
+            _memoryDraft('take.flac', _flacHeader),
           ]),
           capabilities: audioCapabilities,
         );
@@ -1438,7 +1203,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
 
       test('trusts an audio extension over an MP4 container sniff', () async {
         final blocks = await const AcpAttachmentPreparationService().prepare(
-          draft: AcpPromptDraft([memoryDraft('memo.m4a', _isomMp4Header)]),
+          draft: AcpPromptDraft([_memoryDraft('memo.m4a', _isomMp4Header)]),
           capabilities: audioCapabilities,
         );
 
@@ -1452,22 +1217,16 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         ]) {
           await expectLater(
             const AcpAttachmentPreparationService().prepare(
-              draft: AcpPromptDraft([memoryDraft('screen.webm', _ebmlHeader)]),
+              draft: AcpPromptDraft([_memoryDraft('screen.webm', _ebmlHeader)]),
               capabilities: caps,
             ),
-            throwsA(
-              isA<AcpAttachmentException>().having(
-                (error) => error.failure,
-                'failure',
-                AcpAttachmentFailure.unsupportedCapability,
-              ),
-            ),
+            _failsWith(AcpAttachmentFailure.unsupportedCapability),
           );
 
           final uploader = _RecordingUploader();
           final blocks = await const AcpAttachmentPreparationService().prepare(
             draft: AcpPromptDraft([
-              memoryDraft(
+              _memoryDraft(
                 'screen.webm',
                 _ebmlHeader,
                 fallback: AcpAttachmentFallback.remoteUpload,
@@ -1486,7 +1245,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         'falls back to an embedded blob when audio is not advertised',
         () async {
           final blocks = await const AcpAttachmentPreparationService().prepare(
-            draft: AcpPromptDraft([memoryDraft('take.wav', _wavHeader)]),
+            draft: AcpPromptDraft([_memoryDraft('take.wav', _wavHeader)]),
             capabilities: const AcpPromptCapabilities(embeddedContext: true),
           );
 
@@ -1502,16 +1261,10 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         () async {
           await expectLater(
             const AcpAttachmentPreparationService().prepare(
-              draft: AcpPromptDraft([memoryDraft('take.mp3', _mp3Header)]),
+              draft: AcpPromptDraft([_memoryDraft('take.mp3', _mp3Header)]),
               capabilities: const AcpPromptCapabilities(image: true),
             ),
-            throwsA(
-              isA<AcpAttachmentException>().having(
-                (error) => error.failure,
-                'failure',
-                AcpAttachmentFailure.unsupportedCapability,
-              ),
-            ),
+            _failsWith(AcpAttachmentFailure.unsupportedCapability),
           );
         },
       );
@@ -1527,12 +1280,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
             const AcpAttachmentPreparationService().prepare(
               draft: AcpPromptDraft([
                 const AcpPromptTextDraft('transcribe this'),
-                AcpAttachmentDraft(
-                  candidate: AcpAttachmentCandidate.memory(
-                    name: 'long.mp3',
-                    bytes: bytes,
-                  ),
-                ),
+                _memoryDraft('long.mp3', bytes),
               ]),
               capabilities: audioCapabilities,
               uploader: uploader,
@@ -1597,13 +1345,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
             ]),
             capabilities: audioCapabilities,
           ),
-          throwsA(
-            isA<AcpAttachmentException>().having(
-              (error) => error.failure,
-              'failure',
-              AcpAttachmentFailure.audioSizeLimit,
-            ),
-          ),
+          _failsWith(AcpAttachmentFailure.audioSizeLimit),
         );
       });
 
@@ -1614,7 +1356,7 @@ void registerDomainServicesAcpAttachmentServiceTests() {
               limits: AcpAttachmentLimits(maxAudioBytes: 8),
             ).prepare(
               draft: AcpPromptDraft([
-                memoryDraft('long.mp3', [
+                _memoryDraft('long.mp3', [
                   ..._mp3Header,
                   ...List<int>.filled(32, 1),
                 ], fallback: AcpAttachmentFallback.remoteUpload),
