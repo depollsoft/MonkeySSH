@@ -633,9 +633,9 @@ class _UsageReader extends Fake implements AgentManagementService {
 
 void main() => registerAgentChatScreenTests(slice: 0);
 
-/// Registers one of the two slices of this suite.
+/// Registers one of the three slices of this suite.
 void registerAgentChatScreenTests({required int slice}) {
-  final tests = TestSlice(slice, count: 2);
+  final tests = TestSlice(slice, count: 3);
   final test = tests.test;
   final testWidgets = tests.testWidgets;
 
