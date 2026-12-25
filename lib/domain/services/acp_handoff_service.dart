@@ -8,7 +8,6 @@ import 'diagnostics_log_service.dart';
 /// Finds the agents a host can run and how each is started without asking
 /// the user anything.
 // One method today; an interface so tests can list agents without a host.
-// ignore: one_member_abstracts
 abstract interface class AcpHandoffAgents {
   /// The agents installed on [hostId], each with the command that starts it
   /// or the reason it cannot be started. With [startInYoloMode] the commands

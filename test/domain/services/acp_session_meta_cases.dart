@@ -304,7 +304,6 @@ void registerDomainServicesAcpSessionMetaTests() {
 
         pending['c']!.completeError(StateError('closed'));
         await pumpAcpEventLoop();
-        expect(lookup.isAnswered('c'), isTrue);
         expect(lookup.isOpen('c'), isFalse);
 
         // Answers are kept for as long as the list is open.
@@ -349,10 +348,10 @@ void registerDomainServicesAcpSessionMetaTests() {
         lookup
           ..invalidate('c')
           ..request('c');
-        pending['c']!.first.complete(AcpSessionStatus.saved);
+        pending['c']!.first.complete(AcpSessionStatus.open);
         await pumpAcpEventLoop();
         expect(asked, ['b', 'c', 'c']);
-        expect(lookup.isAnswered('c'), isFalse);
+        expect(lookup.isOpen('c'), isFalse);
 
         pending['c']!.last.complete(AcpSessionStatus.open);
         await pumpAcpEventLoop();

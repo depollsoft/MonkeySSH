@@ -97,12 +97,4 @@ final class AcpPendingComposerContextNotifier
     state = Map<AcpSessionKey, AcpPendingComposerContext>.unmodifiable(next);
     return value;
   }
-
-  /// Clears any unconsumed entry for [sessionKey].
-  void clear(AcpSessionKey sessionKey) {
-    if (!state.containsKey(sessionKey)) return;
-    final next = Map<AcpSessionKey, AcpPendingComposerContext>.of(state)
-      ..remove(sessionKey);
-    state = Map<AcpSessionKey, AcpPendingComposerContext>.unmodifiable(next);
-  }
 }

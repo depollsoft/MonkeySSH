@@ -491,9 +491,9 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
             {'type': 'text', 'text': 'Use tabs.'},
           ],
         });
-        expect(await instructions.read(1, '/repo'), 'Use tabs.');
-        expect(await instructions.read(2, '/repo'), isNull);
-        expect(await instructions.read(1, '/other'), isNull);
+        expect((await instructions.readEntry(1, '/repo'))?.text, 'Use tabs.');
+        expect(await instructions.readEntry(2, '/repo'), isNull);
+        expect(await instructions.readEntry(1, '/other'), isNull);
         final unsupported = _Connector();
         final next = build(unsupported);
         final restored = await start(next);
@@ -520,7 +520,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
               .containsKey('systemPrompt'),
           isFalse,
         );
-        expect(await instructions.read(1, '/repo'), isNull);
+        expect(await instructions.readEntry(1, '/repo'), isNull);
       },
     );
 

@@ -28,23 +28,6 @@ class AcpAgentConfigStore {
     return AcpAgentConfigPreferences.fromJson(hostEntry[normalizedProvider]);
   }
 
-  /// Loads all remembered agent configurations for [hostId], keyed by provider.
-  Future<Map<String, AcpAgentConfigPreferences>> readForHost(int hostId) async {
-    final allHosts = await _settings.getJson(SettingKeys.acpAgentConfig);
-    final hostEntry = allHosts?[hostId.toString()];
-    if (hostEntry is! Map) return const <String, AcpAgentConfigPreferences>{};
-    final result = <String, AcpAgentConfigPreferences>{};
-    for (final entry in hostEntry.entries) {
-      final providerId = entry.key;
-      if (providerId is! String || providerId.trim().isEmpty) continue;
-      final prefs = AcpAgentConfigPreferences.fromJson(entry.value);
-      if (!prefs.isEmpty) {
-        result[providerId] = prefs;
-      }
-    }
-    return Map<String, AcpAgentConfigPreferences>.unmodifiable(result);
-  }
-
   /// Records a single generic config option choice for [providerId] on [hostId].
   Future<void> saveConfigOption(
     int hostId,
@@ -139,15 +122,6 @@ class AcpAgentConfigStore {
       return <String, dynamic>{...current, targetHostId.toString(): copied};
     });
   }
-
-  /// Deletes all remembered agent configurations for [hostId].
-  Future<void> deleteForHost(int hostId) => _mutations.run(
-    () => _settings.updateJson(SettingKeys.acpAgentConfig, (current) {
-      if (current == null) return null;
-      final next = <String, dynamic>{...current}..remove(hostId.toString());
-      return next.isEmpty ? null : next;
-    }),
-  );
 
   Future<void> _updateProvider(
     int hostId,

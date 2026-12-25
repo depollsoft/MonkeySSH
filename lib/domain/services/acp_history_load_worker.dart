@@ -58,11 +58,11 @@ typedef AcpHistoryLoadInput = ({
 /// timeline and to nothing else: messages and their content chunks, tool
 /// calls with their content and display terminals, activity and cursors of
 /// the loading session, and of its child sessions. Updates that
-/// change session state (plan, usage, modes, commands, title) pass through
-/// untouched; the timeline ignores those. It stops, leaving the rest of its
-/// input unread, at the load's response and at anything the controller
-/// writes to the timeline itself: a replayed pending frame, a permission
-/// request or an MCP UI tool event.
+/// change session state (plan, usage, modes, commands, title) pass through;
+/// of those the timeline takes only a plan, for its place in the order. It
+/// stops, leaving the rest of its input unread, at the load's response and at
+/// anything the controller writes to the timeline itself: a replayed pending
+/// frame, a permission request or an MCP UI tool event.
 ///
 /// A child session belongs to the load once the controller has taken it. At
 /// the first update that announces one, the absorber emits an
@@ -481,7 +481,6 @@ final class AcpHistoryAbsorber {
 }
 
 /// A `session/load` whose transcript a worker isolate builds.
-// ignore: one_member_abstracts
 abstract interface class AcpHistoryLoad {
   /// Ends the worker if it is still reading. Completes once its timeline has
   /// been handed over, or reported lost.

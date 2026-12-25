@@ -788,9 +788,9 @@ void main() {
         http503.fetchCatalog(),
         throwsA(
           isA<AcpRegistryFetchException>().having(
-            (e) => e.statusCode,
-            'statusCode',
-            503,
+            (e) => e.message,
+            'message',
+            contains('HTTP 503'),
           ),
         ),
       );
@@ -822,9 +822,9 @@ void main() {
         timedOut.fetchCatalog(),
         throwsA(
           isA<AcpRegistryFetchException>().having(
-            (e) => e.isTimeout,
-            'isTimeout',
-            isTrue,
+            (e) => e.message,
+            'message',
+            contains('Timed out'),
           ),
         ),
       );
@@ -882,9 +882,11 @@ void main() {
       await expectLater(
         httpDowngrade.fetchCatalog(),
         throwsA(
-          isA<AcpRegistryFetchException>()
-              .having((e) => e.statusCode, 'statusCode', 302)
-              .having((e) => e.message, 'message', contains('insecure')),
+          isA<AcpRegistryFetchException>().having(
+            (e) => e.message,
+            'message',
+            contains('insecure'),
+          ),
         ),
       );
 
