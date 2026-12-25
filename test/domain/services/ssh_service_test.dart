@@ -9267,9 +9267,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       },
     );
 
-    test('connect fails with invalid hostname', () async {
+    test('connect refuses without a host key store', () async {
       const config = SshConnectionConfig(
-        hostname: 'nonexistent.invalid.host.test',
+        hostname: 'example.invalid',
         port: 22,
         username: 'user',
         connectionTimeout: Duration(seconds: 2),
@@ -9278,7 +9278,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final result = await sshService.connect(config);
 
       expect(result.success, isFalse);
-      expect(result.error, isNotNull);
+      expect(
+        result.error,
+        contains('SSH host key verification is unavailable'),
+      );
     });
 
     for (final passphrase in <String?>[null, 'incorrect']) {

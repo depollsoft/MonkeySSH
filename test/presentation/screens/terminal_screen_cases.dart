@@ -4202,6 +4202,52 @@ void registerTerminalScreenTests({
         expect(wakelockPlatform.toggleCalls.last, false);
       });
 
+      testWidgets('a page over the terminal hides it, a dialog does not', (
+        tester,
+      ) async {
+        await SettingsService(db)
+            .setBool(SettingKeys.terminalWakeLock, value: true);
+        await pumpScreen(tester);
+        await tester.pump();
+        final navigator = Navigator.of(
+          tester.element(find.byType(TerminalScreen)),
+        );
+        void expectShown({required bool shown, required String reason}) {
+          expect(session.terminal!.visible, shown, reason: reason);
+          expect(wakelockPlatform.toggleCalls.last, shown, reason: reason);
+        }
+
+        Future<void> settle() async {
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump();
+        }
+
+        expectShown(shown: true, reason: 'at first');
+
+        unawaited(
+          showDialog<void>(
+            context: navigator.context,
+            builder: (_) => const SizedBox(),
+          ),
+        );
+        await settle();
+        expectShown(shown: true, reason: 'behind a dialog');
+        navigator.pop();
+        await settle();
+
+        unawaited(
+          navigator.push(
+            MaterialPageRoute<void>(builder: (_) => const SizedBox()),
+          ),
+        );
+        await settle();
+        expectShown(shown: false, reason: 'behind a full page');
+        navigator.pop();
+        await settle();
+        expectShown(shown: true, reason: 'after the page has gone');
+      });
+
       testWidgets(
         'stale terminal screens do not clear current input callbacks',
         (tester) async {
