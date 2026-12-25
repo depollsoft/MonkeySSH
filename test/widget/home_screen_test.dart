@@ -60,6 +60,7 @@ import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
 
 import '../helpers/mocks.dart';
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../helpers/view_size.dart';
@@ -1770,22 +1771,7 @@ void main() {
       tester,
     ) async {
       final db = openTestDatabase();
-      final copied = <String>[];
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async {
-          if (call.method == 'Clipboard.setData') {
-            copied.add((call.arguments as Map)['text'] as String);
-          }
-          return null;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        ),
-      );
+      final copied = recordPlatformCalls('Clipboard.setData');
       final snippetRepository = MockSnippetRepository();
       when(snippetRepository.watchAll).thenAnswer(
         (_) => Stream.value([
@@ -1834,7 +1820,9 @@ void main() {
       await tester.tap(find.text('Copy command'));
       await tester.pumpAndSettle();
 
-      expect(copied, ['db.c.createIndex({key:1})']);
+      expect(copied, [
+        {'text': 'db.c.createIndex({key:1})'},
+      ]);
     });
   });
 

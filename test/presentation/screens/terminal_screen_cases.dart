@@ -136,6 +136,7 @@ import '../../helpers/mocks.dart'
         MockRemoteFileService,
         MockSSHSession;
 import '../../helpers/notification_fakes.dart';
+import '../../helpers/platform_channel_recorder.dart';
 import '../../helpers/prompt_rail.dart';
 import '../../helpers/terminal_screen_mux_fixture.dart';
 import '../../helpers/test_fixtures.dart';
@@ -27842,22 +27843,7 @@ void registerTerminalScreenTests({
           'native Cursor Agent launch failure selects '
           '${keychainLocked ? 'keychain unlock' : 'sign-in'} recovery action',
           (tester) async {
-            String? copiedText;
-            tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-              SystemChannels.platform,
-              (call) async {
-                if (call.method == 'Clipboard.setData') {
-                  copiedText =
-                      (call.arguments as Map<Object?, Object?>)['text']
-                          as String?;
-                }
-                return null;
-              },
-            );
-            addTearDown(
-              () => tester.binding.defaultBinaryMessenger
-                  .setMockMethodCallHandler(SystemChannels.platform, null),
-            );
+            final copied = recordPlatformCalls('Clipboard.setData');
 
             final acpManager = FakeAcpSessionManager()
               ..startNewSessionResult = AcpSessionLaunchFailed(
@@ -27898,14 +27884,14 @@ void registerTerminalScreenTests({
                   extraFlags: any(named: 'extraFlags'),
                 ),
               ).called(1);
-              expect(copiedText, isNull);
+              expect(copied, isEmpty);
             } else {
               final ptyCommands = stubPtyExec(exitCode: 1);
               expect(find.text('Sign in'), findsOneWidget);
               expect(find.text('Unlock keychain'), findsNothing);
               await tester.tap(find.text('Sign in'));
               await _settle(tester);
-              expect(copiedText, isNull);
+              expect(copied, isEmpty);
               expect(ptyCommands, hasLength(1));
               expect(
                 decodeMonkeyMuxLoginShellSafeCommand(ptyCommands.single).last,

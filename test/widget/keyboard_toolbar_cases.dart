@@ -12,6 +12,7 @@ import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_menu_style.dart';
 import 'package:xterm/xterm.dart';
 
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/terminal_input_helpers.dart';
 import '../helpers/tooltip_finder.dart';
 import '../helpers/view_size.dart';
@@ -2070,20 +2071,7 @@ void registerKeyboardToolbarTests() {
         testWidgets('the $tooltip menu ticks each item the finger crosses', (
           tester,
         ) async {
-          final haptics = <String>[];
-          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            SystemChannels.platform,
-            (call) async {
-              if (call.method == 'HapticFeedback.vibrate') {
-                haptics.add(call.arguments as String);
-              }
-              return null;
-            },
-          );
-          addTearDown(
-            () => tester.binding.defaultBinaryMessenger
-                .setMockMethodCallHandler(SystemChannels.platform, null),
-          );
+          final haptics = recordPlatformCalls('HapticFeedback.vibrate');
 
           await tester.pumpWidget(
             bottomAnchoredToolbar(

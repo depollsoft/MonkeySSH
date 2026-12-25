@@ -1,6 +1,5 @@
 // ignore_for_file: public_member_api_docs
 
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -35,6 +34,7 @@ import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_form_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/acp_elicitation_forms.dart';
 import '../support/fake_acp_session_manager.dart';
@@ -808,22 +808,7 @@ void main() {
     testWidgets(
       'displays env_var guidance with copyable vars, Optional badge, validated docs link only, and never calls authenticate',
       (tester) async {
-        final clipboardCalls = <MethodCall>[];
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          (call) async {
-            if (call.method == 'Clipboard.setData') {
-              clipboardCalls.add(call);
-            }
-            return null;
-          },
-        );
-        addTearDown(
-          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            SystemChannels.platform,
-            null,
-          ),
-        );
+        final clipboard = recordPlatformCalls('Clipboard.setData');
 
         final authenticatedIds = <String>[];
         final openedLinks = <Uri>[];
@@ -906,10 +891,9 @@ void main() {
         // Tapping copy copies the exact variable name.
         await tester.tap(findTooltip('Copy OPENAI_API_KEY'));
         await tester.pump();
-        expect(
-          (clipboardCalls.single.arguments as Map)['text'],
-          'OPENAI_API_KEY',
-        );
+        expect(clipboard, [
+          {'text': 'OPENAI_API_KEY'},
+        ]);
 
         // Tapping the env_var card itself never calls authenticate.
         await tester.tap(find.text('OpenAI API Key'));

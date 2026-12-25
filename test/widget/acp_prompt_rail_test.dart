@@ -8,6 +8,7 @@ import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
 import 'package:monkeyssh/presentation/widgets/acp_prompt_rail.dart';
 
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/prompt_rail.dart';
 
 void main() {
@@ -79,20 +80,7 @@ void main() {
   testWidgets('names each message under the finger and jumps on release', (
     tester,
   ) async {
-    final ticks = <Object?>[];
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      SystemChannels.platform,
-      (call) async {
-        if (call.method == 'HapticFeedback.vibrate') ticks.add(call.arguments);
-        return null;
-      },
-    );
-    addTearDown(
-      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        null,
-      ),
-    );
+    final ticks = recordPlatformCalls('HapticFeedback.vibrate');
     await pumpRail(tester, count: 6);
     expect(find.textContaining('message text'), findsNothing);
 

@@ -1,6 +1,5 @@
 // ignore_for_file: public_member_api_docs
 
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -11,6 +10,7 @@ import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/keys_screen.dart';
 import 'package:monkeyssh/presentation/widgets/key_details_sheet.dart';
 
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/test_fixtures.dart' show TestAuthStateNotifier;
 
 final _testKey = SshKey(
@@ -212,21 +212,7 @@ void registerWidgetKeysScreenTests() {
           tester.view.physicalSize = const Size(800, 1200);
           tester.view.devicePixelRatio = 1.0;
 
-          final clipboardWrites = <String>[];
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-              .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-                if (call.method == 'Clipboard.setData') {
-                  final args = call.arguments as Map<Object?, Object?>;
-                  clipboardWrites.add(args['text']! as String);
-                }
-                return null;
-              });
-          addTearDown(
-            () => TestDefaultBinaryMessengerBinding
-                .instance
-                .defaultBinaryMessenger
-                .setMockMethodCallHandler(SystemChannels.platform, null),
-          );
+          final clipboardWrites = recordPlatformCalls('Clipboard.setData');
 
           await tester.pumpWidget(
             _buildKeyScreen(
