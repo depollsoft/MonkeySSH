@@ -18,24 +18,34 @@ import 'package:monkeyssh/presentation/screens/terminal/terminal_screen_policy.d
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
+import '../../helpers/test_fixtures.dart';
 
 class _MockByteSink extends Mock implements StreamSink<Uint8List> {}
 
 class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
-SshSession _buildShellCompletionSession(
-  ssh.SSHClient client, {
-  required int connectionId,
-  required int hostId,
-}) => SshSession(
-  connectionId: connectionId,
-  hostId: hostId,
-  client: client,
-  config: const SshConnectionConfig(
-    hostname: 'example.com',
-    port: 22,
-    username: 'tester',
-  ),
+const _gitArgument = ShellCompletionInvocation(
+  commandLine: 'git c',
+  cursorOffset: 5,
+  token: 'c',
+  tokenStart: 4,
+  mode: ShellCompletionMode.argument,
+  commandName: 'git',
+  words: ['git', 'c'],
+  wordIndex: 1,
+  workingDirectory: '/repo/project',
+);
+
+const _tmuxArgument = ShellCompletionInvocation(
+  commandLine: 'tmux a',
+  cursorOffset: 6,
+  token: 'a',
+  tokenStart: 5,
+  mode: ShellCompletionMode.argument,
+  commandName: 'tmux',
+  words: ['tmux', 'a'],
+  wordIndex: 1,
+  workingDirectory: '/repo',
 );
 
 /// Completes [invocation] against a session whose only exec output is the
@@ -46,26 +56,17 @@ Future<List<ShellCompletionSuggestion>> _completeFromHistory(
 ) {
   final client = MockSshClient();
   _stubHistoryExec(client, commands);
-  return ShellCompletionService().complete(
-    _buildShellCompletionSession(client, connectionId: 1, hostId: 1),
-    invocation,
-  );
+  return ShellCompletionService().complete(testSshSession(client), invocation);
 }
 
 void _stubHistoryExec(ssh.SSHClient client, List<String> commands) {
-  final exec = MockSessionWithChannel();
-  final output = [
-    '__FLUTTY_HISTORY_START__',
-    ...commands.map((command) => 'bash\t$command'),
-    '__FLUTTY_HISTORY_DONE__',
-  ].join('\n');
-  when(() => exec.stdout).thenAnswer(
-    (_) => Stream<Uint8List>.fromIterable([
-      Uint8List.fromList(utf8.encode(output)),
-    ]),
+  final exec = execOutput(
+    [
+      '__FLUTTY_HISTORY_START__',
+      ...commands.map((command) => 'bash\t$command'),
+      '__FLUTTY_HISTORY_DONE__',
+    ].join('\n'),
   );
-  when(() => exec.stderr).thenAnswer((_) => const Stream<Uint8List>.empty());
-  when(() => exec.done).thenAnswer((_) => Future<void>.value());
   when(() => client.execute(any(), pty: any(named: 'pty')))
       .thenAnswer((_) async => exec);
 }
@@ -127,7 +128,7 @@ void registerDomainServicesShellCompletionServiceTests() {
             maxOutputChars: history ? 12000 : retained.length,
           );
           final client = MockSshClient();
-          final session = _buildShellCompletionSession(
+          final session = testSshSession(
             client,
             connectionId: 101,
             hostId: 101,
@@ -171,11 +172,7 @@ void registerDomainServicesShellCompletionServiceTests() {
           historyTimeout: const Duration(milliseconds: 10),
         );
         final client = MockSshClient();
-        final session = _buildShellCompletionSession(
-          client,
-          connectionId: 102,
-          hostId: 102,
-        );
+        final session = testSshSession(client, connectionId: 102, hostId: 102);
         final execs = <ssh.SSHSession>[];
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((_) async {
@@ -207,7 +204,7 @@ void registerDomainServicesShellCompletionServiceTests() {
             historyTimeout: const Duration(milliseconds: 10),
           );
           final client = MockSshClient();
-          final session = _buildShellCompletionSession(
+          final session = testSshSession(
             client,
             connectionId: 104,
             hostId: 104,
@@ -252,11 +249,7 @@ void registerDomainServicesShellCompletionServiceTests() {
       test('interactive collector subscribes before writing and closes once '
           '(stdin close hangs: $stdinCloseHangs)', () async {
         final client = MockSshClient();
-        final session = _buildShellCompletionSession(
-          client,
-          connectionId: 103,
-          hostId: 103,
-        );
+        final session = testSshSession(client, connectionId: 103, hostId: 103);
         final exec = MockSessionWithChannel();
         final input = _MockByteSink();
         final output = StreamController<Uint8List>();
@@ -278,10 +271,7 @@ void registerDomainServicesShellCompletionServiceTests() {
           done.complete();
           if (stdinCloseHangs) await Completer<void>().future;
         });
-        final history = MockSessionWithChannel();
-        when(() => history.stdout).thenAnswer((_) => const Stream.empty());
-        when(() => history.stderr).thenAnswer((_) => const Stream.empty());
-        when(() => history.done).thenAnswer((_) => Future<void>.value());
+        final history = execOutput('');
         when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
           (invocation) async =>
               invocation.namedArguments[#pty] == null ? history : exec,
@@ -336,24 +326,16 @@ void registerDomainServicesShellCompletionServiceTests() {
         List<ShellCompletionInvocation> invocations,
       ) async {
         final client = MockSshClient();
-        final session = _buildShellCompletionSession(
-          client,
-          connectionId: 105,
-          hostId: 105,
-        );
+        final session = testSshSession(client, connectionId: 105, hostId: 105);
         var probes = 0;
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((call) async {
               final isProbe = call.namedArguments[#pty] != null;
               if (isProbe) probes++;
-              final exec = MockSessionWithChannel();
-              when(() => exec.stdout).thenAnswer((_) => const Stream.empty());
-              when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
-              when(() => exec.done).thenAnswer((_) => Future<void>.value());
+              final exec = execOutput('', exitCode: isProbe ? 78 : 0);
               final input = _MockByteSink();
               when(input.close).thenAnswer((_) async {});
               when(() => exec.stdin).thenReturn(input);
-              when(() => exec.exitCode).thenReturn(isProbe ? 78 : 0);
               return exec;
             });
         final service = ShellCompletionService();
@@ -369,7 +351,7 @@ void registerDomainServicesShellCompletionServiceTests() {
       test('that never finishes has its channel destroyed', () {
         fakeAsync((async) {
           final client = MockSshClient();
-          final session = _buildShellCompletionSession(
+          final session = testSshSession(
             client,
             connectionId: 106,
             hostId: 106,
@@ -383,10 +365,7 @@ void registerDomainServicesShellCompletionServiceTests() {
           when(() => probe.stdin).thenReturn(input);
           when(() => probe.write(any())).thenAnswer((_) {});
           when(input.close).thenAnswer((_) async {});
-          final fallback = MockSessionWithChannel();
-          when(() => fallback.stdout).thenAnswer((_) => const Stream.empty());
-          when(() => fallback.stderr).thenAnswer((_) => const Stream.empty());
-          when(() => fallback.done).thenAnswer((_) => Future<void>.value());
+          final fallback = execOutput('');
           when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
             (call) async =>
                 call.namedArguments[#pty] == null ? fallback : probe,
@@ -723,17 +702,7 @@ void registerDomainServicesShellCompletionServiceTests() {
       });
 
       test('filters tmux subcommand suggestions as the token narrows', () {
-        const invocation = ShellCompletionInvocation(
-          commandLine: 'tmux a',
-          cursorOffset: 6,
-          token: 'a',
-          tokenStart: 5,
-          mode: ShellCompletionMode.argument,
-          commandName: 'tmux',
-          words: ['tmux', 'a'],
-          wordIndex: 1,
-          workingDirectory: '/Users/depoll',
-        );
+        const invocation = _tmuxArgument;
 
         final suggestions = buildShellCompletionStaticSuggestions(invocation);
 
@@ -816,17 +785,7 @@ void registerDomainServicesShellCompletionServiceTests() {
       });
 
       test('labels dynamic argument suggestions with the command context', () {
-        const invocation = ShellCompletionInvocation(
-          commandLine: 'tmux a',
-          cursorOffset: 6,
-          token: 'a',
-          tokenStart: 5,
-          mode: ShellCompletionMode.argument,
-          commandName: 'tmux',
-          words: ['tmux', 'a'],
-          wordIndex: 1,
-          workingDirectory: '/Users/depoll',
-        );
+        const invocation = _tmuxArgument;
 
         final suggestions = parseShellCompletionOutput(
           'argument\tattach',
@@ -893,17 +852,7 @@ void registerDomainServicesShellCompletionServiceTests() {
       test(
         'history suggestions rank by token count frequency and recency',
         () async {
-          const invocation = ShellCompletionInvocation(
-            commandLine: 'git c',
-            cursorOffset: 5,
-            token: 'c',
-            tokenStart: 4,
-            mode: ShellCompletionMode.argument,
-            commandName: 'git',
-            words: ['git', 'c'],
-            wordIndex: 1,
-            workingDirectory: '/Users/depoll/project',
-          );
+          const invocation = _gitArgument;
 
           final suggestions = await _completeFromHistory(invocation, [
             'git commit',
@@ -961,27 +910,13 @@ void registerDomainServicesShellCompletionServiceTests() {
           final service = ShellCompletionService();
           final firstClient = MockSshClient();
           final secondClient = MockSshClient();
-          final firstSession = _buildShellCompletionSession(
-            firstClient,
-            connectionId: 1,
-            hostId: 42,
-          );
-          final secondSession = _buildShellCompletionSession(
+          final firstSession = testSshSession(firstClient, hostId: 42);
+          final secondSession = testSshSession(
             secondClient,
             connectionId: 2,
             hostId: 42,
           );
-          const invocation = ShellCompletionInvocation(
-            commandLine: 'git c',
-            cursorOffset: 5,
-            token: 'c',
-            tokenStart: 4,
-            mode: ShellCompletionMode.argument,
-            commandName: 'git',
-            words: ['git', 'c'],
-            wordIndex: 1,
-            workingDirectory: '/Users/depoll/project',
-          );
+          const invocation = _gitArgument;
 
           _stubHistoryExec(firstClient, ['git commit']);
           await service.complete(firstSession, invocation);
@@ -1015,11 +950,7 @@ void registerDomainServicesShellCompletionServiceTests() {
         () async {
           final service = ShellCompletionService();
           final client = MockSshClient();
-          final session = _buildShellCompletionSession(
-            client,
-            connectionId: 7,
-            hostId: 99,
-          );
+          final session = testSshSession(client, connectionId: 7, hostId: 99);
           when(() => client.remoteVersion)
               .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
           when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -1029,17 +960,7 @@ void registerDomainServicesShellCompletionServiceTests() {
                 final output = script.contains('ConsoleHost_history')
                     ? '__FLUTTY_HISTORY_START__\n__FLUTTY_HISTORY_DONE__\n'
                     : 'command\tgit\ncommand\tgitk\n';
-                final exec = MockSessionWithChannel();
-                when(() => exec.stdout).thenAnswer(
-                  (_) => Stream<Uint8List>.fromIterable([
-                    Uint8List.fromList(utf8.encode(output)),
-                  ]),
-                );
-                when(() => exec.stderr)
-                    .thenAnswer((_) => const Stream<Uint8List>.empty());
-                when(() => exec.done).thenAnswer((_) => Future<void>.value());
-                when(exec.close).thenAnswer((_) {});
-                return exec;
+                return execOutput(output);
               });
           const invocation = ShellCompletionInvocation(
             commandLine: 'gi',
@@ -1070,11 +991,7 @@ void registerDomainServicesShellCompletionServiceTests() {
       test('uses TabExpansion2 for Windows argument completions', () async {
         final service = ShellCompletionService();
         final client = MockSshClient();
-        final session = _buildShellCompletionSession(
-          client,
-          connectionId: 8,
-          hostId: 100,
-        );
+        final session = testSshSession(client, connectionId: 8, hostId: 100);
         when(() => client.remoteVersion)
             .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
         when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -1084,17 +1001,7 @@ void registerDomainServicesShellCompletionServiceTests() {
               final output = script.contains('HistorySavePath')
                   ? '__FLUTTY_HISTORY_START__\n__FLUTTY_HISTORY_DONE__\n'
                   : 'argument\tcheckout\nargument\tcherry-pick\n';
-              final exec = MockSessionWithChannel();
-              when(() => exec.stdout).thenAnswer(
-                (_) => Stream<Uint8List>.fromIterable([
-                  Uint8List.fromList(utf8.encode(output)),
-                ]),
-              );
-              when(() => exec.stderr)
-                  .thenAnswer((_) => const Stream<Uint8List>.empty());
-              when(() => exec.done).thenAnswer((_) => Future<void>.value());
-              when(exec.close).thenAnswer((_) {});
-              return exec;
+              return execOutput(output);
             });
         const invocation = ShellCompletionInvocation(
           commandLine: 'git ch',
@@ -1132,27 +1039,13 @@ void registerDomainServicesShellCompletionServiceTests() {
           final service = ShellCompletionService();
           final firstClient = MockSshClient();
           final secondClient = MockSshClient();
-          final firstSession = _buildShellCompletionSession(
-            firstClient,
-            connectionId: 1,
-            hostId: 42,
-          );
-          final secondSession = _buildShellCompletionSession(
+          final firstSession = testSshSession(firstClient, hostId: 42);
+          final secondSession = testSshSession(
             secondClient,
             connectionId: 2,
             hostId: 42,
           );
-          const invocation = ShellCompletionInvocation(
-            commandLine: 'git c',
-            cursorOffset: 5,
-            token: 'c',
-            tokenStart: 4,
-            mode: ShellCompletionMode.argument,
-            commandName: 'git',
-            words: ['git', 'c'],
-            wordIndex: 1,
-            workingDirectory: '/Users/depoll/project',
-          );
+          const invocation = _gitArgument;
 
           final pendingExec = _PendingHistoryExec(firstClient);
           final firstFuture = service.complete(firstSession, invocation);
@@ -1475,10 +1368,9 @@ void registerDomainServicesShellCompletionServiceTests() {
       final client = MockSshClient();
       when(() => client.remoteVersion)
           .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-      final session =
-          _buildShellCompletionSession(client, connectionId: 771, hostId: 77)
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'main';
+      final session = testSshSession(client, connectionId: 771, hostId: 77)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'main';
       final monkeyMux = _MockMonkeyMuxService();
       when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
           .thenAnswer((_) async => true);
@@ -1536,7 +1428,13 @@ void registerDomainServicesShellCompletionServiceTests() {
       verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
     });
 
-    test('falls back to SSH exec for quoted Windows completions on older MonkeyMux helpers', () async {
+    // Completes `gi` on a Windows host that runs MonkeyMux, and checks that the
+    // command is found over SSH exec.
+    Future<SshSession> expectCompletesOverSshExec(
+      ShellCompletionService service,
+      _MockMonkeyMuxService monkeyMux, {
+      required Future<bool> Function() supportsRawCommands,
+    }) async {
       final client = MockSshClient();
       when(() => client.remoteVersion)
           .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
@@ -1544,24 +1442,13 @@ void registerDomainServicesShellCompletionServiceTests() {
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((invocation) async {
             executed.add(invocation.positionalArguments.first as String);
-            final exec = MockSessionWithChannel();
-            when(() => exec.stdout).thenAnswer(
-              (_) => Stream<Uint8List>.fromIterable([
-                Uint8List.fromList(utf8.encode('command\tgit\n')),
-              ]),
-            );
-            when(() => exec.stderr)
-                .thenAnswer((_) => const Stream<Uint8List>.empty());
-            when(() => exec.done).thenAnswer((_) => Future<void>.value());
-            return exec;
+            return execOutput('command\tgit\n');
           });
-      final session =
-          _buildShellCompletionSession(client, connectionId: 772, hostId: 78)
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'main';
-      final monkeyMux = _MockMonkeyMuxService();
+      final session = testSshSession(client, connectionId: 772, hostId: 78)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'main';
       when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
-          .thenAnswer((_) async => false);
+          .thenAnswer((_) => supportsRawCommands());
       when(
         () => monkeyMux.runClientCommand(
           session,
@@ -1579,7 +1466,6 @@ void registerDomainServicesShellCompletionServiceTests() {
         ),
       );
 
-      final service = ShellCompletionService(monkeyMux: monkeyMux);
       final suggestions = await service.complete(
         session,
         const ShellCompletionInvocation(
@@ -1595,6 +1481,20 @@ void registerDomainServicesShellCompletionServiceTests() {
       );
 
       expect(suggestions.map((s) => s.label), contains('git'));
+      expect(executed, hasLength(1));
+      expect(executed.single, contains('"'));
+      return session;
+    }
+
+    test('falls back to SSH exec for quoted Windows completions on older MonkeyMux helpers', () async {
+      final monkeyMux = _MockMonkeyMuxService();
+      final service = ShellCompletionService(monkeyMux: monkeyMux);
+      final session = await expectCompletesOverSshExec(
+        service,
+        monkeyMux,
+        supportsRawCommands: () async => false,
+      );
+
       // Short -EncodedCommand history still uses MonkeyMux, while the compact
       // double-quoted completion script runs over SSH exec.
       verify(
@@ -1605,77 +1505,19 @@ void registerDomainServicesShellCompletionServiceTests() {
           timeout: service.historyTimeout,
         ),
       ).called(1);
-      expect(executed, hasLength(1));
-      expect(executed.single, contains('"'));
     });
 
     test('bounds MonkeyMux capability lookup so a stalled channel falls back to SSH exec', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-      final executed = <String>[];
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            executed.add(invocation.positionalArguments.first as String);
-            final exec = MockSessionWithChannel();
-            when(() => exec.stdout).thenAnswer(
-              (_) => Stream<Uint8List>.fromIterable([
-                Uint8List.fromList(utf8.encode('command\tgit\n')),
-              ]),
-            );
-            when(() => exec.stderr)
-                .thenAnswer((_) => const Stream<Uint8List>.empty());
-            when(() => exec.done).thenAnswer((_) => Future<void>.value());
-            return exec;
-          });
-      final session =
-          _buildShellCompletionSession(client, connectionId: 773, hostId: 79)
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'main';
       final monkeyMux = _MockMonkeyMuxService();
-      when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
-          .thenAnswer((_) => Completer<bool>().future);
-      when(
-        () => monkeyMux.runClientCommand(
-          session,
-          'main',
-          any(),
-          priority: any(named: 'priority'),
-          stdin: any(named: 'stdin'),
-          timeout: any(named: 'timeout'),
-          keepPartialOutputOnTimeout: any(named: 'keepPartialOutputOnTimeout'),
+      await expectCompletesOverSshExec(
+        ShellCompletionService(
+          monkeyMux: monkeyMux,
+          timeout: const Duration(milliseconds: 50),
+          historyTimeout: const Duration(milliseconds: 50),
         ),
-      ).thenAnswer(
-        (_) async => const TerminalClientCommandResult(
-          output: '__FLUTTY_HISTORY_START__\n__FLUTTY_HISTORY_DONE__\n',
-          exitCode: 0,
-        ),
-      );
-
-      final service = ShellCompletionService(
-        monkeyMux: monkeyMux,
-        timeout: const Duration(milliseconds: 50),
-        historyTimeout: const Duration(milliseconds: 50),
-      );
-      final suggestions = await service
-          .complete(
-            session,
-            const ShellCompletionInvocation(
-              commandLine: 'gi',
-              cursorOffset: 2,
-              token: 'gi',
-              tokenStart: 0,
-              mode: ShellCompletionMode.command,
-              workingDirectory: r'C:\Users\dev',
-              words: ['gi'],
-              windows: true,
-            ),
-          )
-          .timeout(const Duration(seconds: 2));
-
-      expect(suggestions.map((s) => s.label), contains('git'));
-      expect(executed, hasLength(1));
-      expect(executed.single, contains('"'));
+        monkeyMux,
+        supportsRawCommands: () => Completer<bool>().future,
+      ).timeout(const Duration(seconds: 2));
     });
   });
 }

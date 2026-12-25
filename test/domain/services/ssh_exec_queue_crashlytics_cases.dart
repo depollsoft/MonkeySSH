@@ -10,6 +10,8 @@ import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 
+import '../../helpers/unhandled_errors.dart';
+
 void registerSshExecQueueCrashlyticsTests() {
   group('ssh_exec_queue_crashlytics', () {
     const connectionId = 910;
@@ -26,7 +28,7 @@ void registerSshExecQueueCrashlyticsTests() {
     ]) {
       test(
         'background redraw owns ${error.runtimeType}',
-        () => _expectNoUnhandledErrors(() async {
+        () => expectNoUnhandledErrors(() async {
           final session = _FakeSession(
             connectionId,
             () => Future<SSHSession>.error(error),
@@ -40,7 +42,7 @@ void registerSshExecQueueCrashlyticsTests() {
 
       test(
         'background theme refresh owns ${error.runtimeType}',
-        () => _expectNoUnhandledErrors(() async {
+        () => expectNoUnhandledErrors(() async {
           final session = _FakeSession(
             connectionId,
             () => Future<SSHSession>.error(error),
@@ -65,7 +67,7 @@ void registerSshExecQueueCrashlyticsTests() {
       for (final query in queries.entries) {
         test(
           '${query.key} handles ${error.runtimeType}',
-          () => _expectNoUnhandledErrors(() async {
+          () => expectNoUnhandledErrors(() async {
             final probesPath = query.key != 'currentPaneContext';
             var calls = 0;
             final session = _FakeSession(connectionId, () {
@@ -85,7 +87,7 @@ void registerSshExecQueueCrashlyticsTests() {
       for (final synchronous in [true, false]) {
         test(
           'queue delivers ${error.runtimeType} once, synchronous=$synchronous',
-          () => _expectNoUnhandledErrors(() async {
+          () => expectNoUnhandledErrors(() async {
             final stack = StackTrace.current;
             var deliveries = 0;
             final blockers = [Completer<void>(), Completer<void>()];
@@ -119,7 +121,7 @@ void registerSshExecQueueCrashlyticsTests() {
 
         test(
           'tmux routes ${error.runtimeType}, synchronous=$synchronous',
-          () => _expectNoUnhandledErrors(() async {
+          () => expectNoUnhandledErrors(() async {
             final session = _FakeSession(connectionId, () {
               if (synchronous) {
                 Error.throwWithStackTrace(error, StackTrace.current);
@@ -185,7 +187,7 @@ void registerSshExecQueueCrashlyticsTests() {
     });
 
     test('closed clients skip exec and watcher startup', () async {
-      await _expectNoUnhandledErrors(() async {
+      await expectNoUnhandledErrors(() async {
         final client = _FakeClient()..isClosed = true;
         final session = _FakeSession(
           connectionId,
@@ -208,7 +210,7 @@ void registerSshExecQueueCrashlyticsTests() {
 
     test(
       'dead session stays dead after cache clear; replacement can execute',
-      () => _expectNoUnhandledErrors(() async {
+      () => expectNoUnhandledErrors(() async {
         final dead = _FakeSession(
           connectionId,
           () => Future<SSHSession>.error(SSHStateError('Transport is closed')),
@@ -231,7 +233,7 @@ void registerSshExecQueueCrashlyticsTests() {
 
     test(
       'refusal backoff grows across expiry and resets only after success',
-      () => _expectNoUnhandledErrors(() async {
+      () => expectNoUnhandledErrors(() async {
         var now = DateTime.utc(2026, 9, 10);
         final service = TmuxService(now: () => now);
         var refused = true;
@@ -278,7 +280,7 @@ void registerSshExecQueueCrashlyticsTests() {
     ]) {
       test(
         'timeout owns the result before late ${lateError?.runtimeType}',
-        () => _expectNoUnhandledErrors(() async {
+        () => expectNoUnhandledErrors(() async {
           const fastService = TmuxService(
             execOpenTimeout: Duration(milliseconds: 1),
           );
@@ -318,7 +320,7 @@ void registerSshExecQueueCrashlyticsTests() {
 
     test(
       'late channel cleanup tolerates a closed transport',
-      () => _expectNoUnhandledErrors(() async {
+      () => expectNoUnhandledErrors(() async {
         const fastService = TmuxService(
           execOpenTimeout: Duration(milliseconds: 1),
         );
@@ -342,19 +344,6 @@ void registerSshExecQueueCrashlyticsTests() {
       }),
     );
   });
-}
-
-Future<void> _expectNoUnhandledErrors(Future<void> Function() body) async {
-  final unhandled = <Object>[];
-  final completed = Completer<void>();
-  runZonedGuarded(() {
-    Future<void>(() async {
-      await body();
-      await pumpEventQueue();
-    }).then(completed.complete, onError: completed.completeError);
-  }, (error, stack) => unhandled.add(error));
-  await completed.future;
-  expect(unhandled, isEmpty);
 }
 
 class _FakeClient extends Fake implements SSHClient {

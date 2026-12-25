@@ -87,6 +87,18 @@ void registerDomainServicesSshConfigImportServiceTests() {
 
     tearDown(() => db.close());
 
+    // Imports the entries with [labels], or the only entry of [plan].
+    Future<SshConfigImportResult> importPicked(
+      SshConfigImportPlan plan, [
+      List<String>? labels,
+    ]) => service.importEntries(
+      plan,
+      selectedIds: labels == null
+          ? {plan.entries.single.id}
+          : {for (final label in labels) _idFor(plan, label)},
+      defaultUsername: '',
+    );
+
     test('imports hosts, jump chains, and forwards', () async {
       final plan = _plan('''
 Host bastion
@@ -100,11 +112,7 @@ Host app
   LocalForward 8080 localhost:80
   RemoteForward 9000 127.0.0.1:3000
 ''');
-      final result = await service.importEntries(
-        plan,
-        selectedIds: {_idFor(plan, 'app')},
-        defaultUsername: '',
-      );
+      final result = await importPicked(plan, ['app']);
 
       expect(result.createdHostIds.keys, {
         _idFor(plan, 'bastion'),
@@ -142,11 +150,7 @@ Host target
   User me
   ProxyJump me@outer,me@inner
 ''');
-      await service.importEntries(
-        plan,
-        selectedIds: {_idFor(plan, 'target')},
-        defaultUsername: '',
-      );
+      await importPicked(plan, ['target']);
       final saved = await hosts.getAll();
       final target = saved.singleWhere((host) => host.label == 'target');
       final inner = saved.singleWhere((host) => host.id == target.jumpHostId);
@@ -162,11 +166,7 @@ Host web
   User me
   LocalForward *:8080 localhost:80
 ''');
-      await service.importEntries(
-        plan,
-        selectedIds: {plan.entries.single.id},
-        defaultUsername: '',
-      );
+      await importPicked(plan);
       final forward = (await forwards.getAll()).single;
       expect(forward.localHost, '0.0.0.0');
       expect(forward.autoStart, isFalse);
@@ -228,11 +228,7 @@ Host app
   User deploy
   ProxyJump bastion
 ''');
-      final result = await service.importEntries(
-        plan,
-        selectedIds: {_idFor(plan, 'app'), _idFor(plan, 'bastion')},
-        defaultUsername: '',
-      );
+      final result = await importPicked(plan, ['app', 'bastion']);
       expect(result.reusedHostCount, 1);
       expect(result.createdHostIds.keys, {_idFor(plan, 'app')});
       final saved = await hosts.getAll();
@@ -249,11 +245,7 @@ Host web
   User me
   IdentityFile ~/.ssh/id_web
 ''');
-      await service.importEntries(
-        plan,
-        selectedIds: {plan.entries.single.id},
-        defaultUsername: '',
-      );
+      await importPicked(plan);
       expect((await hosts.getAll()).single.notes, contains('id_web'));
     });
 
@@ -402,11 +394,7 @@ Host web
   LocalForward 8080 localhost:80
   LocalForward 5432 db:5432
 ''');
-        final result = await service.importEntries(
-          plan,
-          selectedIds: {plan.entries.single.id},
-          defaultUsername: '',
-        );
+        final result = await importPicked(plan);
         expect(result.createdHostIds, isEmpty);
         expect(result.reusedHostCount, 1);
         expect(result.forwardCount, 1);
@@ -431,11 +419,7 @@ Host app
   User me
   ProxyJump bastion
 ''');
-      await service.importEntries(
-        plan,
-        selectedIds: {_idFor(plan, 'app')},
-        defaultUsername: '',
-      );
+      await importPicked(plan, ['app']);
       expect(await forwards.getByHostId(bastionId), isEmpty);
     });
 
@@ -446,11 +430,7 @@ Host web
   RemoteForward 9000 192.168.1.1:80
   LocalForward 8080 localhost:80
 ''');
-      await service.importEntries(
-        plan,
-        selectedIds: {plan.entries.single.id},
-        defaultUsername: '',
-      );
+      await importPicked(plan);
       final saved = await forwards.getAll();
       expect(
         saved.singleWhere((f) => f.forwardType == 'remote').autoStart,
@@ -510,11 +490,7 @@ Host c
     test('long labels are truncated to the column limit', () async {
       final alias = 'x' * 300;
       final plan = _plan('Host $alias\n  HostName h\n  User u\n');
-      await service.importEntries(
-        plan,
-        selectedIds: {plan.entries.single.id},
-        defaultUsername: '',
-      );
+      await importPicked(plan);
       expect((await hosts.getAll()).single.label.length, 255);
     });
 
@@ -528,11 +504,7 @@ Host c
         ),
       );
       final plan = _plan('Host web\n  User me\n');
-      final result = await service.importEntries(
-        plan,
-        selectedIds: {plan.entries.single.id},
-        defaultUsername: '',
-      );
+      final result = await importPicked(plan);
       expect(result.reusedHostCount, 0);
       expect(await hosts.getAll(), hasLength(2));
     });
@@ -590,11 +562,7 @@ Host app
 
       test('imported hosts take the default notification settings', () async {
         final plan = _plan(config);
-        await service.importEntries(
-          plan,
-          selectedIds: {_idFor(plan, 'app')},
-          defaultUsername: '',
-        );
+        await importPicked(plan, ['app']);
 
         final saved = await hosts.getAll();
         expect(saved, hasLength(2));

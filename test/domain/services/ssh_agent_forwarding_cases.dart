@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/services/ssh_agent_forwarding.dart';
 import 'package:monkeyssh/domain/services/ssh_wire.dart';
 import 'package:pointycastle/export.dart' as pc;
 
+import '../../helpers/host_key_blob.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
 import '../../helpers/ssh_key_fixtures.dart';
@@ -20,13 +21,7 @@ const _failure = 5;
 const _identitiesAnswer = 12;
 const _signResponse = 14;
 
-Uint8List _uint32(int value) =>
-    Uint8List(4)..buffer.asByteData().setUint32(0, value);
-
-Uint8List _string(List<int> bytes) =>
-    Uint8List.fromList([..._uint32(bytes.length), ...bytes]);
-
-Uint8List _text(String value) => _string(utf8.encode(value));
+Uint8List _text(String value) => sshString(utf8.encode(value));
 
 /// The data `ssh(1)` asks an agent to sign for publickey user auth.
 Uint8List _userauthData({
@@ -37,23 +32,23 @@ Uint8List _userauthData({
   int hasSignature = 1,
   List<int>? serverHostKey,
 }) => Uint8List.fromList([
-  ..._string(List<int>.filled(32, 7)),
+  ...sshString(List<int>.filled(32, 7)),
   50,
   ..._text(user),
   ..._text('ssh-connection'),
   ..._text(method),
   hasSignature,
   ..._text(algorithm),
-  ..._string(keyBlob),
-  if (serverHostKey != null) ..._string(serverHostKey),
+  ...sshString(keyBlob),
+  if (serverHostKey != null) ...sshString(serverHostKey),
 ]);
 
 Uint8List _signRequest(Uint8List keyBlob, Uint8List data, {int flags = 0}) =>
     Uint8List.fromList([
       13,
-      ..._string(keyBlob),
-      ..._string(data),
-      ..._uint32(flags),
+      ...sshString(keyBlob),
+      ...sshString(data),
+      ...sshUint32(flags),
     ]);
 
 final _requestIdentities = Uint8List.fromList([11]);
@@ -131,12 +126,14 @@ void registerDomainServicesSshAgentForwardingTests() {
   group('ssh_agent_forwarding', () {
     late OpenSSHEd25519KeyPair ed25519;
     late OpenSSHRsaKeyPair rsa;
+    late Uint8List blob;
 
     setUpAll(() {
       ed25519 =
           SSHKeyPair.fromPem(sshEd25519PrivateKey).single
               as OpenSSHEd25519KeyPair;
       rsa = SSHKeyPair.fromPem(sshRsaPrivateKey).single as OpenSSHRsaKeyPair;
+      blob = ed25519.toPublicKey().encode();
     });
 
     SshAgentForwarding forwarding({
@@ -145,6 +142,9 @@ void registerDomainServicesSshAgentForwardingTests() {
       bool confirmEachSignature = false,
       SshAgentSignatureConfirmer? confirm,
       RecordingDiagnosticsLogger? diagnostics,
+      Duration policyLifetime = const Duration(seconds: 2),
+      void Function()? onStop,
+      DateTime Function() clock = DateTime.now,
     }) => SshAgentForwarding(
       hostId: 7,
       hostLabel: 'build box',
@@ -160,6 +160,9 @@ void registerDomainServicesSshAgentForwardingTests() {
       initiallyConfirmEachSignature: confirmEachSignature,
       confirm: confirm,
       diagnostics: diagnostics ?? RecordingDiagnosticsLogger(),
+      policyLifetime: policyLifetime,
+      onStop: onStop,
+      clock: clock,
     );
 
     group('identities', () {
@@ -216,7 +219,6 @@ void registerDomainServicesSshAgentForwardingTests() {
     group('signing', () {
       test('signs a user-auth request with an Ed25519 key', () async {
         final agent = forwarding();
-        final blob = ed25519.toPublicKey().encode();
         final data = _userauthData(keyBlob: blob);
 
         final response = _readSignResponse(
@@ -264,7 +266,6 @@ void registerDomainServicesSshAgentForwardingTests() {
         final agent = forwarding(
           keys: [SshAgentKey(label: 'enclave', identity: identity)],
         );
-        final blob = ed25519.toPublicKey().encode();
         final data = _userauthData(keyBlob: blob);
 
         final response = _readSignResponse(
@@ -311,7 +312,6 @@ void registerDomainServicesSshAgentForwardingTests() {
 
       test('accepts the OpenSSH host-bound user-auth method', () async {
         final agent = forwarding();
-        final blob = ed25519.toPublicKey().encode();
         final data = _userauthData(
           keyBlob: blob,
           method: 'publickey-hostbound-v00@openssh.com',
@@ -330,7 +330,6 @@ void registerDomainServicesSshAgentForwardingTests() {
             SshAgentKey(label: 'deploy', identity: rsa),
           ],
         );
-        final blob = ed25519.toPublicKey().encode();
         final rsaBlob = rsa.toPublicKey().encode();
         final valid = _userauthData(keyBlob: blob);
         final notUserauth = <String, Uint8List>{
@@ -339,7 +338,7 @@ void registerDomainServicesSshAgentForwardingTests() {
             ..._text('git'),
             ..._text(''),
             ..._text('sha512'),
-            ..._string(List<int>.filled(64, 1)),
+            ...sshString(List<int>.filled(64, 1)),
           ]),
           'a request naming another key': _userauthData(keyBlob: rsaBlob),
           'a password request': _userauthData(
@@ -361,7 +360,7 @@ void registerDomainServicesSshAgentForwardingTests() {
             valid.length - 1,
           ),
           'an empty session ID': Uint8List.fromList([
-            ..._string(const []),
+            ...sshString(const []),
             ...Uint8List.sublistView(valid, 36),
           ]),
         };
@@ -377,7 +376,6 @@ void registerDomainServicesSshAgentForwardingTests() {
 
       test('refuses unknown keys and malformed sign requests', () async {
         final agent = forwarding();
-        final blob = ed25519.toPublicKey().encode();
         final rsaBlob = rsa.toPublicKey().encode();
         final valid = _signRequest(blob, _userauthData(keyBlob: blob));
 
@@ -431,7 +429,6 @@ void registerDomainServicesSshAgentForwardingTests() {
             return SshAgentSignatureDecision.approved;
           },
         );
-        final blob = ed25519.toPublicKey().encode();
 
         final response = await agent.handleRequest(
           _signRequest(blob, _userauthData(keyBlob: blob, user: 'deploy-bot')),
@@ -454,7 +451,6 @@ void registerDomainServicesSshAgentForwardingTests() {
             confirmEachSignature: true,
             confirm: (_) async => decision,
           );
-          final blob = ed25519.toPublicKey().encode();
 
           expect(
             await agent.handleRequest(
@@ -469,7 +465,6 @@ void registerDomainServicesSshAgentForwardingTests() {
 
       test('refuses without a confirmer', () async {
         final agent = forwarding(confirmEachSignature: true);
-        final blob = ed25519.toPublicKey().encode();
 
         expect(
           await agent.handleRequest(
@@ -506,7 +501,6 @@ void registerDomainServicesSshAgentForwardingTests() {
             return SshAgentSignatureDecision.approved;
           },
         )..attachClient(client);
-        final blob = ed25519.toPublicKey().encode();
         final request = _signRequest(blob, _userauthData(keyBlob: blob));
 
         await agent.handleRequest(request);
@@ -541,7 +535,6 @@ void registerDomainServicesSshAgentForwardingTests() {
             policyChanges: changes.stream,
             diagnostics: RecordingDiagnosticsLogger(),
           )..attachClient(client);
-          final blob = ed25519.toPublicKey().encode();
 
           expect(
             _readIdentities(await agent.handleRequest(_requestIdentities)),
@@ -620,7 +613,6 @@ void registerDomainServicesSshAgentForwardingTests() {
           },
           diagnostics: RecordingDiagnosticsLogger(),
         );
-        final blob = ed25519.toPublicKey().encode();
         final request = _signRequest(blob, _userauthData(keyBlob: blob));
 
         expect((await agent.handleRequest(request)).first, _signResponse);
@@ -640,15 +632,12 @@ void registerDomainServicesSshAgentForwardingTests() {
           var now = DateTime(2026, 10, 9, 12);
           var keys = [SshAgentKey(label: 'GitHub work', identity: ed25519)];
           var loads = 0;
-          final agent = SshAgentForwarding(
-            hostId: 7,
-            hostLabel: 'build box',
-            loadPolicy: () async {
+          final agent = forwarding(
+            loadKeys: () async {
               loads++;
-              return SshAgentForwardingPolicy(enabled: true, keys: keys);
+              return keys;
             },
             clock: () => now,
-            diagnostics: RecordingDiagnosticsLogger(),
           );
 
           await agent.handleRequest(_requestIdentities);
@@ -698,7 +687,6 @@ void registerDomainServicesSshAgentForwardingTests() {
       test('a request waiting on settings that turn off is refused', () async {
         final agent = waitingAgent();
         final key = SshAgentKey(label: 'GitHub work', identity: ed25519);
-        final blob = ed25519.toPublicKey().encode();
 
         final response = agent.handleRequest(
           _signRequest(blob, _userauthData(keyBlob: blob)),
@@ -722,7 +710,6 @@ void registerDomainServicesSshAgentForwardingTests() {
           },
         );
         final key = SshAgentKey(label: 'GitHub work', identity: ed25519);
-        final blob = ed25519.toPublicKey().encode();
 
         final response = agent.handleRequest(
           _signRequest(blob, _userauthData(keyBlob: blob)),
@@ -742,7 +729,6 @@ void registerDomainServicesSshAgentForwardingTests() {
         final agent = waitingAgent(confirm: (_) => answer.future);
         final key = SshAgentKey(label: 'GitHub work', identity: ed25519);
         final other = SshAgentKey(label: 'deploy', identity: rsa);
-        final blob = ed25519.toPublicKey().encode();
 
         final response = agent.handleRequest(
           _signRequest(blob, _userauthData(keyBlob: blob)),
@@ -775,7 +761,6 @@ void registerDomainServicesSshAgentForwardingTests() {
             ),
           );
           final agent = waitingAgent();
-          final blob = ed25519.toPublicKey().encode();
 
           final response = agent.handleRequest(
             _signRequest(blob, _userauthData(keyBlob: blob)),
@@ -796,18 +781,10 @@ void registerDomainServicesSshAgentForwardingTests() {
 
     test('signs a burst, then at the set rate', () async {
       var now = DateTime(2026, 10, 9, 12);
-      final agent = SshAgentForwarding(
-        hostId: 7,
-        hostLabel: 'build box',
-        loadPolicy: () async => SshAgentForwardingPolicy(
-          enabled: true,
-          keys: [SshAgentKey(label: 'GitHub work', identity: ed25519)],
-        ),
+      final agent = forwarding(
         policyLifetime: const Duration(days: 1),
         clock: () => now,
-        diagnostics: RecordingDiagnosticsLogger(),
       );
-      final blob = ed25519.toPublicKey().encode();
       final request = _signRequest(blob, _userauthData(keyBlob: blob));
       Future<int> signed(int count) async {
         var made = 0;
@@ -828,19 +805,11 @@ void registerDomainServicesSshAgentForwardingTests() {
 
     test('deny and turn off reports the stop once', () async {
       var stops = 0;
-      final agent = SshAgentForwarding(
-        hostId: 7,
-        hostLabel: 'build box',
-        loadPolicy: () async => SshAgentForwardingPolicy(
-          enabled: true,
-          confirmEachSignature: true,
-          keys: [SshAgentKey(label: 'GitHub work', identity: ed25519)],
-        ),
+      final agent = forwarding(
+        confirmEachSignature: true,
         confirm: (_) async => SshAgentSignatureDecision.stopForwarding,
         onStop: () => stops++,
-        diagnostics: RecordingDiagnosticsLogger(),
       );
-      final blob = ed25519.toPublicKey().encode();
 
       await agent.handleRequest(
         _signRequest(blob, _userauthData(keyBlob: blob)),
@@ -861,7 +830,6 @@ void registerDomainServicesSshAgentForwardingTests() {
             return answer.future;
           },
         );
-        final blob = ed25519.toPublicKey().encode();
         final request = _signRequest(blob, _userauthData(keyBlob: blob));
 
         final first = agent.handleRequest(request);
@@ -876,22 +844,14 @@ void registerDomainServicesSshAgentForwardingTests() {
       test('refuses without asking for a while after a refusal', () async {
         var now = DateTime(2026, 10, 9, 12);
         var asked = 0;
-        final agent = SshAgentForwarding(
-          hostId: 7,
-          hostLabel: 'build box',
-          loadPolicy: () async => SshAgentForwardingPolicy(
-            enabled: true,
-            confirmEachSignature: true,
-            keys: [SshAgentKey(label: 'GitHub work', identity: ed25519)],
-          ),
+        final agent = forwarding(
+          confirmEachSignature: true,
           confirm: (_) async {
             asked++;
             return SshAgentSignatureDecision.declined;
           },
           clock: () => now,
-          diagnostics: RecordingDiagnosticsLogger(),
         );
-        final blob = ed25519.toPublicKey().encode();
         final request = _signRequest(blob, _userauthData(keyBlob: blob));
 
         expect(await agent.handleRequest(request), [_failure]);
@@ -913,7 +873,6 @@ void registerDomainServicesSshAgentForwardingTests() {
             return SshAgentSignatureDecision.stopForwarding;
           },
         );
-        final blob = ed25519.toPublicKey().encode();
         final request = _signRequest(blob, _userauthData(keyBlob: blob));
 
         expect(await agent.handleRequest(request), [_failure]);
@@ -947,7 +906,6 @@ void registerDomainServicesSshAgentForwardingTests() {
           confirmEachSignature: true,
           confirm: (_) async => SshAgentSignatureDecision.approved,
         );
-        final blob = ed25519.toPublicKey().encode();
         final data = _userauthData(keyBlob: blob, user: 'secret-user');
 
         await agent.handleRequest(_requestIdentities);

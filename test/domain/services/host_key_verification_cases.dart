@@ -9,6 +9,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/known_hosts_repository.dart';
 import 'package:monkeyssh/domain/services/host_key_verification.dart';
 
+import '../../helpers/host_key_blob.dart';
 import 'host_key_prompt_cases.dart';
 import 'host_key_trust_dialog_cases.dart';
 import 'known_hosts_repository_cases.dart';
@@ -29,17 +30,27 @@ void registerDomainServicesHostKeyVerificationTests() {
         await db.close();
       });
 
+      Future<void> seedTrusted(VerifiedHostKey key) =>
+          repository.upsertTrustedHost(
+            hostname: key.hostname,
+            port: key.port,
+            keyType: key.keyType,
+            fingerprint: key.fingerprint,
+            encodedHostKey: key.encodedHostKey,
+            resetFirstSeen: true,
+          );
+
       group('HostKeyVerificationService', () {
         test('accepts and persists an unknown host after TOFU trust', () async {
           final service = HostKeyVerificationService(
             knownHostsRepository: repository,
             promptHandler: (_) async => HostKeyTrustDecision.trust,
           );
-          final presentedHostKey = _verifiedHostKey('new.example.com', 22, [
-            1,
-            2,
-            3,
-          ]);
+          final presentedHostKey = ed25519VerifiedHostKey(
+            'new.example.com',
+            22,
+            [1, 2, 3],
+          );
 
           final update = await service.verify(presentedHostKey);
           await update.persistTrustDecision(repository);
@@ -59,11 +70,11 @@ void registerDomainServicesHostKeyVerificationTests() {
               return HostKeyTrustDecision.reject;
             },
           );
-          final presentedHostKey = _verifiedHostKey('reject.example.com', 22, [
-            1,
-            3,
-            5,
-          ]);
+          final presentedHostKey = ed25519VerifiedHostKey(
+            'reject.example.com',
+            22,
+            [1, 3, 5],
+          );
 
           await expectLater(
             service.verify(presentedHostKey),
@@ -85,7 +96,7 @@ void registerDomainServicesHostKeyVerificationTests() {
             final service = HostKeyVerificationService(
               knownHostsRepository: repository,
             );
-            final presentedHostKey = _verifiedHostKey(
+            final presentedHostKey = ed25519VerifiedHostKey(
               'headless.example.com',
               22,
               [2, 4, 6],
@@ -112,28 +123,21 @@ void registerDomainServicesHostKeyVerificationTests() {
         );
 
         test('rejects changed host keys by default', () async {
-          final originalHostKey = _verifiedHostKey('change.example.com', 22, [
-            4,
-            5,
-            6,
-          ]);
-          await repository.upsertTrustedHost(
-            hostname: originalHostKey.hostname,
-            port: originalHostKey.port,
-            keyType: originalHostKey.keyType,
-            fingerprint: originalHostKey.fingerprint,
-            encodedHostKey: originalHostKey.encodedHostKey,
-            resetFirstSeen: true,
+          final originalHostKey = ed25519VerifiedHostKey(
+            'change.example.com',
+            22,
+            [4, 5, 6],
           );
+          await seedTrusted(originalHostKey);
           final service = HostKeyVerificationService(
             knownHostsRepository: repository,
             promptHandler: (_) async => HostKeyTrustDecision.reject,
           );
-          final presentedHostKey = _verifiedHostKey('change.example.com', 22, [
-            7,
-            8,
-            9,
-          ]);
+          final presentedHostKey = ed25519VerifiedHostKey(
+            'change.example.com',
+            22,
+            [7, 8, 9],
+          );
 
           await expectLater(
             service.verify(presentedHostKey),
@@ -158,23 +162,16 @@ void registerDomainServicesHostKeyVerificationTests() {
         test(
           'fails closed for changed host keys when no prompt is available',
           () async {
-            final originalHostKey = _verifiedHostKey(
+            final originalHostKey = ed25519VerifiedHostKey(
               'noprompt.example.com',
               22,
               [4, 5, 6],
             );
-            await repository.upsertTrustedHost(
-              hostname: originalHostKey.hostname,
-              port: originalHostKey.port,
-              keyType: originalHostKey.keyType,
-              fingerprint: originalHostKey.fingerprint,
-              encodedHostKey: originalHostKey.encodedHostKey,
-              resetFirstSeen: true,
-            );
+            await seedTrusted(originalHostKey);
             final service = HostKeyVerificationService(
               knownHostsRepository: repository,
             );
-            final presentedHostKey = _verifiedHostKey(
+            final presentedHostKey = ed25519VerifiedHostKey(
               'noprompt.example.com',
               22,
               [7, 8, 9],
@@ -203,19 +200,12 @@ void registerDomainServicesHostKeyVerificationTests() {
         test(
           'allows explicit replacement of a changed trusted host key',
           () async {
-            final originalHostKey = _verifiedHostKey(
+            final originalHostKey = ed25519VerifiedHostKey(
               'replace.example.com',
               22,
               [4, 5, 6],
             );
-            await repository.upsertTrustedHost(
-              hostname: originalHostKey.hostname,
-              port: originalHostKey.port,
-              keyType: originalHostKey.keyType,
-              fingerprint: originalHostKey.fingerprint,
-              encodedHostKey: originalHostKey.encodedHostKey,
-              resetFirstSeen: true,
-            );
+            await seedTrusted(originalHostKey);
             final service = HostKeyVerificationService(
               knownHostsRepository: repository,
               promptHandler: (request) async {
@@ -227,7 +217,7 @@ void registerDomainServicesHostKeyVerificationTests() {
                 return HostKeyTrustDecision.replace;
               },
             );
-            final replacementHostKey = _verifiedHostKey(
+            final replacementHostKey = ed25519VerifiedHostKey(
               'replace.example.com',
               22,
               [7, 8, 9],
@@ -253,19 +243,12 @@ void registerDomainServicesHostKeyVerificationTests() {
         );
 
         test('accepts a pretrusted host key without prompting', () async {
-          final trustedHostKey = _verifiedHostKey('trusted.example.com', 22, [
-            1,
-            2,
-            3,
-          ]);
-          await repository.upsertTrustedHost(
-            hostname: trustedHostKey.hostname,
-            port: trustedHostKey.port,
-            keyType: trustedHostKey.keyType,
-            fingerprint: trustedHostKey.fingerprint,
-            encodedHostKey: trustedHostKey.encodedHostKey,
-            resetFirstSeen: true,
+          final trustedHostKey = ed25519VerifiedHostKey(
+            'trusted.example.com',
+            22,
+            [1, 2, 3],
           );
+          await seedTrusted(trustedHostKey);
 
           var prompted = false;
           final service = HostKeyVerificationService(
@@ -298,14 +281,7 @@ void registerDomainServicesHostKeyVerificationTests() {
               modulus: const [1, 2, 3, 4, 5, 6, 7, 8],
               keyType: 'rsa-sha2-256',
             );
-            await repository.upsertTrustedHost(
-              hostname: storedHostKey.hostname,
-              port: storedHostKey.port,
-              keyType: storedHostKey.keyType,
-              fingerprint: storedHostKey.fingerprint,
-              encodedHostKey: storedHostKey.encodedHostKey,
-              resetFirstSeen: true,
-            );
+            await seedTrusted(storedHostKey);
 
             var prompted = false;
             final service = HostKeyVerificationService(
@@ -344,7 +320,7 @@ void registerDomainServicesHostKeyVerificationTests() {
           'produces the correct SHA-256 fingerprint for a known key blob',
           () {
             // A minimal ed25519 host key blob for a known byte sequence.
-            final keyBlob = _ed25519HostKeyBlob([0x01, 0x02, 0x03, 0x04]);
+            final keyBlob = ed25519HostKeyBlob([0x01, 0x02, 0x03, 0x04]);
             final fingerprint = formatSshHostKeyFingerprint(keyBlob);
 
             // Expected value pre-computed with SHA-256 for this exact blob:
@@ -358,7 +334,7 @@ void registerDomainServicesHostKeyVerificationTests() {
         test(
           'formatLegacySshHostKeyFingerprint produces colon-separated MD5',
           () {
-            final keyBlob = _ed25519HostKeyBlob([0x01, 0x02, 0x03]);
+            final keyBlob = ed25519HostKeyBlob([0x01, 0x02, 0x03]);
             final md5Fingerprint = formatLegacySshHostKeyFingerprint(keyBlob);
 
             // Legacy format: 16 hex pairs joined by colons (47 chars total).
@@ -374,24 +350,6 @@ void registerDomainServicesHostKeyVerificationTests() {
     registerHostKeyTrustDialogTests();
     registerKnownHostsRepositoryTests();
   });
-}
-
-VerifiedHostKey _verifiedHostKey(
-  String hostname,
-  int port,
-  List<int> keyData,
-) => VerifiedHostKey(
-  hostname: hostname,
-  port: port,
-  keyType: 'ssh-ed25519',
-  hostKeyBytes: _ed25519HostKeyBlob(keyData),
-);
-
-Uint8List _ed25519HostKeyBlob(List<int> keyData) {
-  final writer = BytesBuilder(copy: false)
-    ..add(_sshString(utf8.encode('ssh-ed25519')))
-    ..add(_sshString(keyData));
-  return writer.takeBytes();
 }
 
 VerifiedHostKey _rsaVerifiedHostKey(
@@ -412,7 +370,7 @@ Uint8List _rsaHostKeyBlob({
   required List<int> modulus,
 }) {
   final writer = BytesBuilder(copy: false)
-    ..add(_sshString(utf8.encode('ssh-rsa')))
+    ..add(sshString(utf8.encode('ssh-rsa')))
     ..add(_mpInt(exponent))
     ..add(_mpInt(modulus));
   return writer.takeBytes();
@@ -422,15 +380,5 @@ Uint8List _mpInt(List<int> bytes) {
   final normalizedBytes = bytes.isNotEmpty && bytes.first >= 0x80
       ? <int>[0, ...bytes]
       : bytes;
-  return _sshString(normalizedBytes);
+  return sshString(normalizedBytes);
 }
-
-Uint8List _sshString(List<int> bytes) =>
-    Uint8List.fromList([..._uint32(bytes.length), ...bytes]);
-
-Uint8List _uint32(int value) => Uint8List.fromList([
-  (value >> 24) & 0xFF,
-  (value >> 16) & 0xFF,
-  (value >> 8) & 0xFF,
-  value & 0xFF,
-]);

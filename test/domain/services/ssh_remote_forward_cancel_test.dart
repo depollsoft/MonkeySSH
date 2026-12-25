@@ -12,6 +12,9 @@ import 'package:dartssh2/src/ssh_transport.dart' show transportTestHooks;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
+import '../../helpers/test_fixtures.dart';
+import '../../helpers/unhandled_errors.dart';
+
 class _LoopbackTestSshSocket implements SSHSocket {
   _LoopbackTestSshSocket() {
     _sink.stream.listen((chunk) {
@@ -78,13 +81,16 @@ Uint8List _tcpipForwardSuccessPayload(int assignedPort) {
 }
 
 class _FastTimeoutSshSession extends SshSession {
-  _FastTimeoutSshSession({
-    required super.connectionId,
-    required super.hostId,
-    required super.client,
-    required super.config,
-    this.startTimeout = const Duration(milliseconds: 20),
-  });
+  _FastTimeoutSshSession({required super.client, required this.startTimeout})
+    : super(
+        connectionId: 1,
+        hostId: 10,
+        config: const SshConnectionConfig(
+          hostname: 'example.com',
+          port: 22,
+          username: 'tester',
+        ),
+      );
 
   final Duration startTimeout;
 
@@ -93,6 +99,57 @@ class _FastTimeoutSshSession extends SshSession {
 
   @override
   Duration get remoteForwardCancelTimeout => const Duration(milliseconds: 20);
+}
+
+/// The server of a loopback connection, whose replies the test sends.
+class _FakeServer {
+  final socket = _LoopbackTestSshSocket();
+  late final client = _authenticatedTestClient(socket);
+  late final hooks = clientTestHooks(client);
+
+  /// Accepts the oldest open request. A new forward listens on [port].
+  void accept([int? port]) => hooks.transport.onMessage!(
+    port == null
+        ? SSH_Message_Request_Success(Uint8List(0)).encode()
+        : _tcpipForwardSuccessPayload(port),
+  );
+
+  /// Rejects the oldest open request.
+  void reject() =>
+      hooks.transport.onMessage!(SSH_Message_Request_Failure().encode());
+
+  Future<SSHRemoteForward> forwardRemote(int port) async {
+    final forward = client.forwardRemote(host: '127.0.0.1', port: port);
+    await Future<void>.delayed(Duration.zero);
+    accept(port);
+    return (await forward)!;
+  }
+
+  /// Opens a session, whose cancellations also time out within milliseconds
+  /// when [startTimeout] is set.
+  SshSession openSession({Duration? startTimeout}) {
+    final session = startTimeout == null
+        ? testSshSession(client, hostId: 10)
+        : _FastTimeoutSshSession(client: client, startTimeout: startTimeout);
+    addTearDown(() async {
+      hooks.handleTransportClosed(null);
+      await session.close();
+    });
+    return session;
+  }
+
+  Future<void> startForward(SshSession session, int id, int port) async {
+    final started = session.startRemoteForward(
+      portForwardId: id,
+      remoteHost: '127.0.0.1',
+      remotePort: port,
+      localHost: '127.0.0.1',
+      localPort: 3000,
+    );
+    await Future<void>.delayed(Duration.zero);
+    accept(port);
+    expect(await started, isTrue);
+  }
 }
 
 List<int> _outboundMessageIds(_LoopbackTestSshSocket socket, {int from = 0}) =>
@@ -104,14 +161,15 @@ List<int> _outboundMessageIds(_LoopbackTestSshSocket socket, {int from = 0}) =>
 void main() {
   group('SSHClient reverse-forward cancellation', () {
     test('waits for server reply, removes from registry on success, and keeps registry on rejection', () async {
-      final socket = _LoopbackTestSshSocket();
-      final client = _authenticatedTestClient(socket);
-      final hooks = clientTestHooks(client);
-      addTearDown(client.close);
+      final server = _FakeServer();
+      addTearDown(server.client.close);
 
-      final forwardFuture = client.forwardRemote(host: '127.0.0.1', port: 0);
+      final forwardFuture = server.client.forwardRemote(
+        host: '127.0.0.1',
+        port: 0,
+      );
       await Future<void>.delayed(Duration.zero);
-      hooks.transport.onMessage!(_tcpipForwardSuccessPayload(9123));
+      server.accept(9123);
       final forward = await forwardFuture;
       expect(forward, isNotNull);
       expect(forward!.port, 9123);
@@ -122,7 +180,7 @@ void main() {
         timeout: const Duration(seconds: 2),
       );
       await Future<void>.delayed(Duration.zero);
-      hooks.transport.onMessage!(SSH_Message_Request_Failure().encode());
+      server.reject();
       expect(await rejectedFuture, isFalse);
 
       // Retry cancellation -> server accepts -> returns true and removes from
@@ -132,121 +190,63 @@ void main() {
         timeout: const Duration(seconds: 2),
       );
       await Future<void>.delayed(Duration.zero);
-      hooks.transport.onMessage!(
-        SSH_Message_Request_Success(Uint8List(0)).encode(),
-      );
+      server.accept();
       expect(await acceptedFuture, isTrue);
-      final chunksBeforeRepeat = socket.sentChunks.length;
+      final chunksBeforeRepeat = server.socket.sentChunks.length;
       expect(await forward.cancel(), isTrue);
-      expect(socket.sentChunks.length, chunksBeforeRepeat);
+      expect(server.socket.sentChunks.length, chunksBeforeRepeat);
     });
 
     test('disconnected transport during cancellation completes cleanly with no unhandled zone errors', () async {
-      final zoneErrors = <Object>[];
-      await runZonedGuarded(
-        () async {
-          final socket = _LoopbackTestSshSocket();
-          final client = _authenticatedTestClient(socket);
-          final hooks = clientTestHooks(client);
+      await expectNoUnhandledErrors(() async {
+        final server = _FakeServer();
+        final forward = await server.forwardRemote(8022);
 
-          final forwardFuture = client.forwardRemote(
-            host: '127.0.0.1',
-            port: 8022,
-          );
-          await Future<void>.delayed(Duration.zero);
-          hooks.transport.onMessage!(_tcpipForwardSuccessPayload(8022));
-          final forward = (await forwardFuture)!;
+        final cancelFuture = forward.cancel(
+          timeout: const Duration(seconds: 2),
+        );
+        await Future<void>.delayed(Duration.zero);
 
-          final cancelFuture = forward.cancel(
-            timeout: const Duration(seconds: 2),
-          );
-          await Future<void>.delayed(Duration.zero);
+        // Tear down the transport before the server replies.
+        server.hooks.handleTransportClosed(SSHSocketError('transport dropped'));
+        await server.socket.close();
 
-          // Tear down the transport before the server replies.
-          hooks.handleTransportClosed(SSHSocketError('transport dropped'));
-          await socket.close();
-
-          expect(await cancelFuture, isFalse);
-          // Legacy fire-and-forget close() after disconnect must also not leak.
-          forward.close();
-          await pumpEventQueue();
-        },
-        (error, _) {
-          zoneErrors.add(error);
-        },
-      );
-      expect(zoneErrors, isEmpty);
+        expect(await cancelFuture, isFalse);
+        // Legacy fire-and-forget close() after disconnect must also not leak.
+        forward.close();
+        await pumpEventQueue();
+      });
     });
 
     test('bounded timeout throws TimeoutException and late transport close leaks no zone error', () async {
-      final zoneErrors = <Object>[];
-      await runZonedGuarded(
-        () async {
-          final socket = _LoopbackTestSshSocket();
-          final client = _authenticatedTestClient(socket);
-          final hooks = clientTestHooks(client);
+      await expectNoUnhandledErrors(() async {
+        final server = _FakeServer();
+        final forward = await server.forwardRemote(8022);
 
-          final forwardFuture = client.forwardRemote(
-            host: '127.0.0.1',
-            port: 8022,
-          );
-          await Future<void>.delayed(Duration.zero);
-          hooks.transport.onMessage!(_tcpipForwardSuccessPayload(8022));
-          final forward = (await forwardFuture)!;
+        await expectLater(
+          forward.cancel(timeout: const Duration(milliseconds: 20)),
+          throwsA(isA<TimeoutException>()),
+        );
 
-          await expectLater(
-            forward.cancel(timeout: const Duration(milliseconds: 20)),
-            throwsA(isA<TimeoutException>()),
-          );
-
-          hooks.handleTransportClosed(SSHSocketError('late disconnect'));
-          await socket.close();
-          await pumpEventQueue();
-        },
-        (error, _) {
-          zoneErrors.add(error);
-        },
-      );
-      expect(zoneErrors, isEmpty);
+        server.hooks.handleTransportClosed(SSHSocketError('late disconnect'));
+        await server.socket.close();
+        await pumpEventQueue();
+      });
     });
   });
 
   group('SshSession.stopForward reverse-forward cancellation', () {
     test('keeps tunnel registered when server rejects cancel-tcpip-forward and removes it when accepted', () async {
-      final socket = _LoopbackTestSshSocket();
-      final client = _authenticatedTestClient(socket);
-      final hooks = clientTestHooks(client);
-      final session = SshSession(
-        connectionId: 1,
-        hostId: 10,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'tester',
-        ),
-      );
-      addTearDown(() async {
-        hooks.handleTransportClosed(null);
-        await session.close();
-      });
+      final server = _FakeServer();
+      final session = server.openSession();
 
-      final startFuture = session.startRemoteForward(
-        portForwardId: 5,
-        remoteHost: '127.0.0.1',
-        remotePort: 8022,
-        localHost: '127.0.0.1',
-        localPort: 3000,
-      );
-      await Future<void>.delayed(Duration.zero);
-      hooks.transport.onMessage!(_tcpipForwardSuccessPayload(8022));
-      expect(await startFuture, isTrue);
+      await server.startForward(session, 5, 8022);
       expect(session.isPortForwardActive(5), isTrue);
 
       // Server rejects cancellation: stopForward throws and keeps tunnel active.
       final rejectedStop = session.stopForward(5);
       await Future<void>.delayed(Duration.zero);
-      hooks.transport.onMessage!(SSH_Message_Request_Failure().encode());
+      server.reject();
       await expectLater(
         rejectedStop,
         throwsA(isA<SshRemoteForwardCancelException>()),
@@ -256,9 +256,7 @@ void main() {
       // Retry when server accepts: tunnel is removed cleanly.
       final acceptedStop = session.stopForward(5);
       await Future<void>.delayed(Duration.zero);
-      hooks.transport.onMessage!(
-        SSH_Message_Request_Success(Uint8List(0)).encode(),
-      );
+      server.accept();
       await acceptedStop;
       expect(session.isPortForwardActive(5), isFalse);
     });
@@ -266,82 +264,31 @@ void main() {
     test(
       'disconnected transport during stopForward removes tunnel without error',
       () async {
-        final zoneErrors = <Object>[];
-        await runZonedGuarded(
-          () async {
-            final socket = _LoopbackTestSshSocket();
-            final client = _authenticatedTestClient(socket);
-            final hooks = clientTestHooks(client);
-            final session = SshSession(
-              connectionId: 2,
-              hostId: 10,
-              client: client,
-              config: const SshConnectionConfig(
-                hostname: 'example.com',
-                port: 22,
-                username: 'tester',
-              ),
-            );
-            addTearDown(session.close);
+        await expectNoUnhandledErrors(() async {
+          final server = _FakeServer();
+          final session = server.openSession();
 
-            final startFuture = session.startRemoteForward(
-              portForwardId: 6,
-              remoteHost: '127.0.0.1',
-              remotePort: 8023,
-              localHost: '127.0.0.1',
-              localPort: 3001,
-            );
-            await Future<void>.delayed(Duration.zero);
-            hooks.transport.onMessage!(_tcpipForwardSuccessPayload(8023));
-            expect(await startFuture, isTrue);
+          await server.startForward(session, 6, 8023);
 
-            final stopFuture = session.stopForward(6);
-            await Future<void>.delayed(Duration.zero);
-            hooks.handleTransportClosed(SSHSocketError('network lost'));
-            await socket.close();
+          final stopFuture = session.stopForward(6);
+          await Future<void>.delayed(Duration.zero);
+          server.hooks.handleTransportClosed(SSHSocketError('network lost'));
+          await server.socket.close();
 
-            await stopFuture;
-            expect(session.isPortForwardActive(6), isFalse);
-            await pumpEventQueue();
-          },
-          (error, _) {
-            zoneErrors.add(error);
-          },
-        );
-        expect(zoneErrors, isEmpty);
+          await stopFuture;
+          expect(session.isPortForwardActive(6), isFalse);
+          await pumpEventQueue();
+        });
       },
     );
 
     test('reconciles tunnel registry on late server acceptance after timeout and allows retry/restart', () async {
-      final socket = _LoopbackTestSshSocket();
-      final client = _authenticatedTestClient(socket);
-      final hooks = clientTestHooks(client);
-      final session = _FastTimeoutSshSession(
-        connectionId: 3,
-        hostId: 10,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'tester',
-        ),
+      final server = _FakeServer();
+      final session = server.openSession(
         startTimeout: const Duration(seconds: 2),
       );
-      addTearDown(() async {
-        hooks.handleTransportClosed(null);
-        await session.close();
-      });
 
-      final startFuture = session.startRemoteForward(
-        portForwardId: 7,
-        remoteHost: '127.0.0.1',
-        remotePort: 8024,
-        localHost: '127.0.0.1',
-        localPort: 3002,
-      );
-      await Future<void>.delayed(Duration.zero);
-      hooks.transport.onMessage!(_tcpipForwardSuccessPayload(8024));
-      expect(await startFuture, isTrue);
+      await server.startForward(session, 7, 8024);
       expect(session.isPortForwardActive(7), isTrue);
 
       // Stop times out while server is slow; tunnel stays registered.
@@ -352,64 +299,30 @@ void main() {
       expect(session.isPortForwardActive(7), isTrue);
 
       // Server later accepts the in-flight cancel-tcpip-forward request.
-      final chunksBeforeAccept = socket.sentChunks.length;
-      hooks.transport.onMessage!(
-        SSH_Message_Request_Success(Uint8List(0)).encode(),
-      );
+      final chunksBeforeAccept = server.socket.sentChunks.length;
+      server.accept();
       await pumpEventQueue();
 
       // Registry is reconciled automatically without disconnecting SSH.
       expect(session.isPortForwardActive(7), isFalse);
-      expect(socket.sentChunks.length, chunksBeforeAccept);
+      expect(server.socket.sentChunks.length, chunksBeforeAccept);
 
       // Retrying Stop succeeds cleanly instead of throwing rejection.
       await session.stopForward(7);
       expect(session.isPortForwardActive(7), isFalse);
 
       // Restarting the same forward ID works on the existing SSH client.
-      final restartFuture = session.startRemoteForward(
-        portForwardId: 7,
-        remoteHost: '127.0.0.1',
-        remotePort: 8024,
-        localHost: '127.0.0.1',
-        localPort: 3002,
-      );
-      await Future<void>.delayed(Duration.zero);
-      hooks.transport.onMessage!(_tcpipForwardSuccessPayload(8024));
-      expect(await restartFuture, isTrue);
+      await server.startForward(session, 7, 8024);
       expect(session.isPortForwardActive(7), isTrue);
     });
 
     test('retrying stopForward immediately after late server acceptance succeeds without rejection', () async {
-      final socket = _LoopbackTestSshSocket();
-      final client = _authenticatedTestClient(socket);
-      final hooks = clientTestHooks(client);
-      final session = _FastTimeoutSshSession(
-        connectionId: 4,
-        hostId: 10,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'tester',
-        ),
+      final server = _FakeServer();
+      final session = server.openSession(
         startTimeout: const Duration(seconds: 2),
       );
-      addTearDown(() async {
-        hooks.handleTransportClosed(null);
-        await session.close();
-      });
 
-      final startFuture = session.startRemoteForward(
-        portForwardId: 8,
-        remoteHost: '127.0.0.1',
-        remotePort: 8025,
-        localHost: '127.0.0.1',
-        localPort: 3003,
-      );
-      await Future<void>.delayed(Duration.zero);
-      hooks.transport.onMessage!(_tcpipForwardSuccessPayload(8025));
-      expect(await startFuture, isTrue);
+      await server.startForward(session, 8, 8025);
 
       await expectLater(
         session.stopForward(8),
@@ -418,100 +331,76 @@ void main() {
 
       // Server accepts and user immediately retries stopForward in the same
       // turn before background reconciliation finishes.
-      hooks.transport.onMessage!(
-        SSH_Message_Request_Success(Uint8List(0)).encode(),
-      );
+      server.accept();
       await session.stopForward(8);
       expect(session.isPortForwardActive(8), isFalse);
     });
 
     test('late abandoned remote forward closes local stream even when cancel is rejected or times out', () async {
       for (final rejectCancel in [true, false]) {
-        final zoneErrors = <Object>[];
-        await runZonedGuarded(
-          () async {
-            final socket = _LoopbackTestSshSocket();
-            final client = _authenticatedTestClient(socket);
-            final hooks = clientTestHooks(client);
-            final session = _FastTimeoutSshSession(
-              connectionId: rejectCancel ? 5 : 6,
-              hostId: 10,
-              client: client,
-              config: const SshConnectionConfig(
-                hostname: 'example.com',
-                port: 22,
-                username: 'tester',
-              ),
-            );
-            addTearDown(() async {
-              hooks.handleTransportClosed(null);
-              await session.close();
-            });
+        await expectNoUnhandledErrors(() async {
+          final server = _FakeServer();
+          final session = server.openSession(
+            startTimeout: const Duration(milliseconds: 20),
+          );
 
-            final port = rejectCancel ? 8026 : 8027;
-            // startRemoteForward times out and schedules _closeLateRemoteForward.
-            expect(
-              await session.startRemoteForward(
-                portForwardId: 9,
-                remoteHost: '127.0.0.1',
-                remotePort: port,
-                localHost: '127.0.0.1',
-                localPort: 3004,
-              ),
-              isFalse,
-            );
-            expect(session.isPortForwardActive(9), isFalse);
+          final port = rejectCancel ? 8026 : 8027;
+          // startRemoteForward times out and schedules _closeLateRemoteForward.
+          expect(
+            await session.startRemoteForward(
+              portForwardId: 9,
+              remoteHost: '127.0.0.1',
+              remotePort: port,
+              localHost: '127.0.0.1',
+              localPort: 3004,
+            ),
+            isFalse,
+          );
+          expect(session.isPortForwardActive(9), isFalse);
 
-            // Server replies late to tcpip-forward, triggering best-effort cancel.
-            hooks.transport.onMessage!(_tcpipForwardSuccessPayload(port));
-            await Future<void>.delayed(Duration.zero);
+          // Server replies late to tcpip-forward, triggering best-effort cancel.
+          server.accept(port);
+          await Future<void>.delayed(Duration.zero);
 
-            if (rejectCancel) {
-              // Server rejects cancel-tcpip-forward.
-              hooks.transport.onMessage!(
-                SSH_Message_Request_Failure().encode(),
-              );
-              await pumpEventQueue();
-            } else {
-              // Server never replies to cancel-tcpip-forward -> timeout.
-              await Future<void>.delayed(const Duration(milliseconds: 40));
-              await pumpEventQueue();
-            }
-
-            // Incoming forwarded-tcpip channel must be rejected locally with
-            // SSH_Message_Channel_Open_Failure rather than accepted/buffered.
-            final chunksBeforeOpen = socket.sentChunks.length;
-            hooks.transport.onMessage!(
-              SSH_Message_Channel_Open.forwardedTcpip(
-                senderChannel: 42,
-                initialWindowSize: 65536,
-                maximumPacketSize: 32768,
-                host: '127.0.0.1',
-                port: port,
-                originatorIP: '127.0.0.1',
-                originatorPort: 54321,
-              ).encode(),
-            );
+          if (rejectCancel) {
+            // Server rejects cancel-tcpip-forward.
+            server.reject();
             await pumpEventQueue();
+          } else {
+            // Server never replies to cancel-tcpip-forward -> timeout.
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+            await pumpEventQueue();
+          }
 
-            final replyIds = _outboundMessageIds(
-              socket,
-              from: chunksBeforeOpen,
-            );
-            expect(
-              replyIds,
-              contains(SSH_Message_Channel_Open_Failure.messageId),
-            );
-            expect(
-              replyIds,
-              isNot(contains(SSH_Message_Channel_Confirmation.messageId)),
-            );
-          },
-          (error, _) {
-            zoneErrors.add(error);
-          },
-        );
-        expect(zoneErrors, isEmpty);
+          // Incoming forwarded-tcpip channel must be rejected locally with
+          // SSH_Message_Channel_Open_Failure rather than accepted/buffered.
+          final chunksBeforeOpen = server.socket.sentChunks.length;
+          server.hooks.transport.onMessage!(
+            SSH_Message_Channel_Open.forwardedTcpip(
+              senderChannel: 42,
+              initialWindowSize: 65536,
+              maximumPacketSize: 32768,
+              host: '127.0.0.1',
+              port: port,
+              originatorIP: '127.0.0.1',
+              originatorPort: 54321,
+            ).encode(),
+          );
+          await pumpEventQueue();
+
+          final replyIds = _outboundMessageIds(
+            server.socket,
+            from: chunksBeforeOpen,
+          );
+          expect(
+            replyIds,
+            contains(SSH_Message_Channel_Open_Failure.messageId),
+          );
+          expect(
+            replyIds,
+            isNot(contains(SSH_Message_Channel_Confirmation.messageId)),
+          );
+        });
       }
     });
   });
