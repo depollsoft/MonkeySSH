@@ -22,6 +22,10 @@ typedef RecordedAcpBridgeStart = ({
 /// Builds a [MonkeyMuxAcpBridgeMetadata] stub with sensible test defaults.
 MonkeyMuxAcpBridgeMetadata fakeAcpBridgeMetadata(
   String bridgeId, {
+  String? providerId,
+  String? sessionId,
+  String? sessionTitle,
+  String? cwd,
   String provider = 'Copilot CLI',
   String commandHash = 'hash',
   MonkeyMuxAcpProviderState state = MonkeyMuxAcpProviderState.running,
@@ -29,10 +33,15 @@ MonkeyMuxAcpBridgeMetadata fakeAcpBridgeMetadata(
   int pendingRequestCount = 0,
   int inFlightTurnCount = 0,
   int nextSequence = 1,
+  DateTime? lastActivity,
   Set<String>? inFlightSessionRefs,
   MonkeyMuxAcpLeaseHolder? writer,
 }) => MonkeyMuxAcpBridgeMetadata(
   id: bridgeId,
+  providerId: providerId,
+  sessionId: sessionId,
+  sessionTitle: sessionTitle,
+  cwd: cwd,
   provider: provider,
   commandHash: commandHash,
   state: state,
@@ -40,8 +49,8 @@ MonkeyMuxAcpBridgeMetadata fakeAcpBridgeMetadata(
   pendingRequestCount: pendingRequestCount,
   inFlightTurnCount: inFlightTurnCount,
   inFlightSessionRefs: inFlightSessionRefs,
-  lastActivity: DateTime.now(),
-  startedAt: DateTime.now(),
+  lastActivity: lastActivity ?? DateTime.now(),
+  startedAt: lastActivity ?? DateTime.now(),
   nextSequence: nextSequence,
   writer: writer,
 );

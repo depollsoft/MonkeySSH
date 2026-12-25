@@ -57,11 +57,6 @@ class TerminalScreenMuxFixture {
   /// example when the tmux backend is active) never completes `close()`.
   void dispose() => unawaited(windowEvents.close());
 
-  void stubPrefetch() {
-    when(() => tmuxService.prefetchInstalledAgentTools(session))
-        .thenAnswer((_) async {});
-  }
-
   void stubForegroundClient() {
     when(
       () => monkeyMuxService.hasForegroundClientOrThrow(
