@@ -180,7 +180,6 @@ jobs:
 
   sign-windows:
     name: Sign Windows Helpers
-    needs: compute-version
     if: vars.MONKEYMUX_WINDOWS_SIGNING == 'true' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.label.name == 'ready-for-ci'
     permissions:
       actions: read
@@ -194,8 +193,10 @@ jobs:
 
   build-android:
     name: Build Android Preview
-    needs: [compute-version, sign-windows]
-    if: ${{ !cancelled() && (needs.sign-windows.result == 'success' || needs.sign-windows.result == 'skipped') && needs.compute-version.result == 'success' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.label.name == 'ready-for-ci' }}
+    # Does not list sign-windows: the build starts beside it, waits for the
+    # signed helpers before it packages them, and fails if signing failed.
+    needs: compute-version
+    if: ${{ needs.compute-version.result == 'success' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.label.name == 'ready-for-ci' }}
     permissions:
       actions: read
       contents: read
@@ -209,7 +210,7 @@ jobs:
       enable-diagnostics: true
       flavor: private
       source-ref: ${{ github.event.pull_request.head.sha }}
-      signed-windows-artifact-name: ${{ needs.sign-windows.result == 'success' && 'monkeymux-windows-signed' || '' }}
+      signed-windows-artifact-name: ${{ vars.MONKEYMUX_WINDOWS_SIGNING == 'true' && 'monkeymux-windows-signed' || '' }}
       deploy-ios-to: none
       deploy-android-to: none
       build-ios: false

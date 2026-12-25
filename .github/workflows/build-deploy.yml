@@ -290,6 +290,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      source-sha: ${{ steps.source-sha.outputs.value }}
       signed-preview-key: ${{ steps.preview-cache.outputs.hit == 'true' && steps.preview-inputs.outputs.key || '' }}
     env:
       BUILD_FLAVOR: ${{ inputs.flavor }}
@@ -317,6 +318,22 @@ jobs:
             echo "::error title=Invalid source ref::monkeymux-assets-reuse-existing requires source-ref to be empty or a 40-character lowercase commit SHA."
             exit 1
           fi
+
+      # Every job of this call builds this one commit.
+      - name: Resolve source SHA
+        id: source-sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source_sha="${SOURCE_REF:-$GITHUB_SHA}"
+          if [[ ! "$source_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            source_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$(jq -rn --arg ref "$SOURCE_REF" '$ref | @uri')" --jq .sha)"
+          fi
+          if [[ ! "$source_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=Invalid source ref::Could not resolve source-ref to a commit."
+            exit 1
+          fi
+          echo "value=$source_sha" >> "$GITHUB_OUTPUT"
 
       # A preview can reuse already-signed releases, never sign PR code.
       # Compare the two original parents, not the merged tree (a stale PR
@@ -371,7 +388,9 @@ jobs:
   # Source builds need the six ignored MonkeyMux payloads. Build them once for
   # the requested source ref and share the exact bytes between Android and iOS.
   # Skip this job when every requested platform reuses a prebuilt package
-  # artifact or when the caller already uploaded monkeymux-assets in this run.
+  # artifact or when the caller builds monkeymux-assets itself in this run.
+  # The platform builds do not list this job in `needs`: they start beside it
+  # and wait for the artifact just before the first step that packages it.
   monkeymux-assets:
     name: Build MonkeyMux Assets
     needs: validate-build-inputs
@@ -383,37 +402,12 @@ jobs:
     # Use Apple's verifier on a Mac only for a matching signed cache entry.
     runs-on: ${{ needs.validate-build-inputs.outputs.signed-preview-key != '' && 'macos-26' || 'ubicloud-standard-4' }}
     timeout-minutes: 10
-    outputs:
-      android-source-sha: ${{ inputs.android-reuse-source-sha || steps.source-sha.outputs.value }}
-      ios-source-sha: ${{ inputs.ios-reuse-source-sha || steps.source-sha.outputs.value }}
-      macos-source-sha: ${{ steps.source-sha.outputs.value }}
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ github.sha }}
-          fetch-depth: 2
-
-      - name: Resolve source SHA
-        id: source-sha
-        env:
-          REQUESTED_SOURCE_REF: ${{ inputs.source-ref }}
-        run: |
-          if echo "$REQUESTED_SOURCE_REF" | grep -Eq '^[0-9a-f]{40}$'; then
-            source_sha="$REQUESTED_SOURCE_REF"
-          elif [ -n "$REQUESTED_SOURCE_REF" ]; then
-            git fetch --no-tags --depth=1 origin -- "$REQUESTED_SOURCE_REF"
-            source_sha="$(git rev-parse FETCH_HEAD)"
-          else
-            source_sha="$(git rev-parse HEAD)"
-          fi
-          echo "value=$source_sha" >> "$GITHUB_OUTPUT"
-
       - name: Checkout resolved source SHA
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ steps.source-sha.outputs.value }}
+          ref: ${{ needs.validate-build-inputs.outputs.source-sha }}
           fetch-depth: 1
 
       - name: Fingerprint MonkeyMux inputs
@@ -482,10 +476,12 @@ jobs:
 
       - name: Download signed Windows helpers
         if: inputs.signed-windows-artifact-name != ''
-        uses: actions/download-artifact@v8.0.2
+        uses: $/.github/actions/fetch-monkeymux-assets
         with:
-          name: ${{ inputs.signed-windows-artifact-name }}
+          source: artifact
+          artifact-name: ${{ inputs.signed-windows-artifact-name }}
           path: ${{ runner.temp }}/windows-signed
+          wait-seconds: '600'
 
       # A PR head from before Windows signing has no packaging script.
       - name: Package signed Windows helpers
@@ -514,12 +510,8 @@ jobs:
 
   build-android:
     name: Build & Deploy Android (${{ inputs.flavor }})
-    needs: [validate-build-inputs, monkeymux-assets]
-    if: >-
-      !cancelled() &&
-      needs.validate-build-inputs.result == 'success' &&
-      (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
-      inputs.build-android
+    needs: validate-build-inputs
+    if: inputs.build-android
     runs-on: ${{ inputs.android-reuse-aab-artifact-name != '' && 'ubuntu-latest' || inputs.android-runner }}
     timeout-minutes: 30
     concurrency:
@@ -534,11 +526,11 @@ jobs:
       FLUTTY_DIAGNOSTICS_ENABLED: ${{ inputs.enable-diagnostics || inputs.pr-number != '' }}
       FLUTTY_FIREBASE_ENABLED: 'false'
       FLUTTY_SOURCE_BRANCH: ${{ inputs.source-branch }}
-      SOURCE_SHA: ${{ inputs.android-reuse-source-sha || needs.monkeymux-assets.outputs.android-source-sha || inputs.source-ref || github.sha }}
+      SOURCE_SHA: ${{ inputs.android-reuse-source-sha || needs.validate-build-inputs.outputs.source-sha }}
     outputs:
       store-uploaded: ${{ inputs.run-android-deploy && (inputs.deploy-android-to == 'internal' || inputs.deploy-android-to == 'production') && steps.android-deploy.outcome == 'success' }}
       apk-artifact-id: ${{ steps.upload-apk.outputs.artifact-id }}
-      source-sha: ${{ inputs.android-reuse-source-sha || needs.monkeymux-assets.outputs.android-source-sha || inputs.source-ref || github.sha }}
+      source-sha: ${{ inputs.android-reuse-source-sha || needs.validate-build-inputs.outputs.source-sha }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -559,13 +551,6 @@ jobs:
 
       - name: Restore workflow tooling
         run: tar -xf "$RUNNER_TEMP/workflow-tooling.tar"
-
-      - name: Download MonkeyMux assets
-        if: inputs.android-reuse-aab-artifact-name == ''
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: ${{ inputs.monkeymux-assets-artifact-name }}
-          path: assets/monkeymux/
 
       - uses: actions/setup-java@v6.3.0
         if: inputs.android-reuse-aab-artifact-name == '' || (inputs.deploy-android-to != 'none' && inputs.android-reuse-aab-is-unsigned)
@@ -698,6 +683,14 @@ jobs:
           keyAlias=$ANDROID_KEY_ALIAS
           storeFile=upload-keystore.jks
           EOF_KEY_PROPERTIES
+
+      # The first step that reads the helpers comes next.
+      - name: Fetch MonkeyMux assets
+        uses: $/.github/actions/fetch-monkeymux-assets
+        with:
+          source: ${{ inputs.android-reuse-aab-artifact-name == '' && 'artifact' || 'none' }}
+          artifact-name: ${{ inputs.monkeymux-assets-artifact-name }}
+          wait-seconds: '900'
 
       # Exactly one package build applies. Play deploys sign an AAB through
       # key.properties; Firebase App Distribution serves APKs to testers
@@ -959,12 +952,8 @@ jobs:
 
   build-ios:
     name: Build & Deploy iOS (${{ inputs.flavor }})
-    needs: [validate-build-inputs, monkeymux-assets]
-    if: >-
-      !cancelled() &&
-      needs.validate-build-inputs.result == 'success' &&
-      (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
-      inputs.build-ios
+    needs: validate-build-inputs
+    if: inputs.build-ios
     runs-on: xcode-27
     timeout-minutes: 30
     concurrency:
@@ -982,11 +971,11 @@ jobs:
       FLUTTY_DIAGNOSTICS_ENABLED: ${{ inputs.enable-diagnostics || inputs.pr-number != '' }}
       FLUTTY_FIREBASE_ENABLED: 'false'
       FLUTTY_SOURCE_BRANCH: ${{ inputs.source-branch }}
-      SOURCE_SHA: ${{ inputs.ios-reuse-source-sha || needs.monkeymux-assets.outputs.ios-source-sha || inputs.source-ref || github.sha }}
+      SOURCE_SHA: ${{ inputs.ios-reuse-source-sha || needs.validate-build-inputs.outputs.source-sha }}
     outputs:
       deployment-id: ${{ steps.start-ios-deployment.outputs.deployment-id }}
       store-uploaded: ${{ inputs.run-ios-deploy && (inputs.deploy-ios-to == 'testflight' || inputs.deploy-ios-to == 'appstore') && steps.ios-deploy.outcome == 'success' }}
-      source-sha: ${{ inputs.ios-reuse-source-sha || needs.monkeymux-assets.outputs.ios-source-sha || inputs.source-ref || github.sha }}
+      source-sha: ${{ inputs.ios-reuse-source-sha || needs.validate-build-inputs.outputs.source-sha }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1007,14 +996,6 @@ jobs:
 
       - name: Restore workflow tooling
         run: tar -xf "$RUNNER_TEMP/workflow-tooling.tar"
-
-      # download-artifact reads the event file, which every step start rewrites,
-      # so it runs in the foreground before the background restores start.
-      - name: Fetch MonkeyMux assets
-        uses: $/.github/actions/fetch-monkeymux-assets
-        with:
-          source: ${{ inputs.ios-reuse-ipa-artifact-name == '' && 'artifact' || 'none' }}
-          artifact-name: ${{ inputs.monkeymux-assets-artifact-name }}
 
       # Overlap the SwiftPM and Apple build cache restores with flutter-setup on
       # disjoint paths. Each composite action gates its own work via inputs so
@@ -1062,6 +1043,15 @@ jobs:
           flavor: ${{ inputs.flavor }}
           config: ${{ secrets[format('FIREBASE_IOS_{0}_GOOGLE_SERVICE_INFO_PLIST', inputs.flavor == 'private' && 'PRIVATE' || 'PRODUCTION')] }}
           required: ${{ inputs.deploy-ios-to != 'none' }}
+
+      # download-artifact reads the event file, which every step start rewrites,
+      # so it runs in the foreground after the background restores ended.
+      - name: Fetch MonkeyMux assets
+        uses: $/.github/actions/fetch-monkeymux-assets
+        with:
+          source: ${{ inputs.ios-reuse-ipa-artifact-name == '' && 'artifact' || 'none' }}
+          artifact-name: ${{ inputs.monkeymux-assets-artifact-name }}
+          wait-seconds: '900'
 
       - name: Build or configure iOS
         id: ios-build
@@ -1433,12 +1423,8 @@ jobs:
 
   build-macos:
     name: Build & Deploy macOS (${{ inputs.flavor }})
-    needs: [validate-build-inputs, monkeymux-assets]
-    if: >-
-      !cancelled() &&
-      needs.validate-build-inputs.result == 'success' &&
-      (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
-      inputs.build-macos
+    needs: validate-build-inputs
+    if: inputs.build-macos
     runs-on: macos-26
     timeout-minutes: 30
     concurrency:
@@ -1453,11 +1439,11 @@ jobs:
       FLUTTY_DIAGNOSTICS_ENABLED: ${{ inputs.enable-diagnostics || inputs.pr-number != '' }}
       FLUTTY_FIREBASE_ENABLED: 'false'
       FLUTTY_SOURCE_BRANCH: ${{ inputs.source-branch }}
-      SOURCE_SHA: ${{ needs.monkeymux-assets.outputs.macos-source-sha || inputs.source-ref || github.sha }}
+      SOURCE_SHA: ${{ needs.validate-build-inputs.outputs.source-sha }}
     outputs:
       deployment-id: ${{ steps.start-macos-deployment.outputs.deployment-id }}
       store-uploaded: ${{ inputs.run-macos-deploy && (inputs.deploy-macos-to == 'testflight' || inputs.deploy-macos-to == 'appstore') && steps.macos-deploy.outcome == 'success' }}
-      source-sha: ${{ needs.monkeymux-assets.outputs.macos-source-sha || inputs.source-ref || github.sha }}
+      source-sha: ${{ needs.validate-build-inputs.outputs.source-sha }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -1477,12 +1463,6 @@ jobs:
 
       - name: Restore workflow tooling
         run: tar -xf "$RUNNER_TEMP/workflow-tooling.tar"
-
-      - name: Fetch MonkeyMux assets
-        uses: $/.github/actions/fetch-monkeymux-assets
-        with:
-          source: artifact
-          artifact-name: ${{ inputs.monkeymux-assets-artifact-name }}
 
       - name: Restore SwiftPM cache
         id: spm-cache
@@ -1517,6 +1497,14 @@ jobs:
         with:
           ruby-version: '3.3'
           bundler-cache: true
+
+      # In the foreground, after the background restores ended, as in build-ios.
+      - name: Fetch MonkeyMux assets
+        uses: $/.github/actions/fetch-monkeymux-assets
+        with:
+          source: artifact
+          artifact-name: ${{ inputs.monkeymux-assets-artifact-name }}
+          wait-seconds: '900'
 
       - name: Build or configure macOS
         id: macos-build

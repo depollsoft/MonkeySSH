@@ -118,9 +118,11 @@ jobs:
       MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
       MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
 
+  # The builds below do not list monkeymux-assets in `needs`. They start beside
+  # it, wait for its artifact before they package it, and fail if it failed.
   build-android:
     name: Build Private Android
-    needs: [compute-version, monkeymux-assets]
+    needs: compute-version
     uses: ./.github/workflows/build-deploy.yml
     with:
       build-name: ${{ needs.compute-version.outputs.build-name }}
@@ -206,7 +208,7 @@ jobs:
 
   build-ios:
     name: Build Private iOS
-    needs: [compute-version, monkeymux-assets]
+    needs: compute-version
     uses: ./.github/workflows/build-deploy.yml
     with:
       build-name: ${{ needs.compute-version.outputs.build-name }}
@@ -291,7 +293,7 @@ jobs:
 
   distribute-macos-store:
     name: Build & Distribute macOS to TestFlight
-    needs: [compute-version, monkeymux-assets]
+    needs: compute-version
     permissions:
       actions: read
       contents: read
