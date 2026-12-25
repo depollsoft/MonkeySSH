@@ -8,6 +8,10 @@ It answers "does this fail on main too?" and "how was it before my change?"
 without touching your edits, this worktree's index or the stash list, which all
 worktrees of a clone share. The copy is a temporary worktree of the commit this
 branch started from (`--ref` picks another) and is removed afterwards.
+
+With pyenv on Windows, `python3` is a batch file that drops every `^` from its
+arguments. Write `-run NONE` for no tests, not `-run '^$'`, which would arrive
+as `$` and run them all.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -58,9 +63,12 @@ def main() -> int:
     args = parser.parse_args()
     if not args.command:
         parser.error('name the command to run')
+    if os.name == 'nt' and '$' in args.command:
+        parser.error("an argument arrived as `$`. The python3 of pyenv drops `^`, so write `-run NONE` instead of `-run '^$'`")
     with clean_copy(args.ref) as tree:
         if any('flutter' in word for word in args.command):
             prepare_checkout(tree)
+        print(f'Running {shlex.join(args.command)}', file=sys.stderr, flush=True)
         program = shutil.which(args.command[0]) or args.command[0]
         return subprocess.run([program, *args.command[1:]], cwd=tree / args.dir, env={**os.environ}).returncode
 

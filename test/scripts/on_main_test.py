@@ -54,6 +54,14 @@ class OnMainTest(unittest.TestCase):
         done = self.on_main('--dir', 'scripts', sys.executable, '-c', 'import os, sys; print(os.listdir()); sys.exit(4)')
         self.assertEqual(done.returncode, 4)
         self.assertIn('on_main.py', done.stdout)
+        self.assertIn('Running ', done.stderr)
+
+    @unittest.skipUnless(os.name == 'nt', 'only a batch file drops characters')
+    def test_refuses_a_pattern_that_lost_its_caret(self):
+        done = self.on_main('go', 'test', '-run', '$')
+        self.assertEqual(done.returncode, 2)
+        self.assertIn('-run NONE', done.stderr)
+        self.assertNotIn('Checking out', done.stderr)
 
 
 if __name__ == '__main__':
