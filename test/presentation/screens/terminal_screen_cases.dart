@@ -561,16 +561,10 @@ class _MockSftpClient extends Mock implements SftpClient {
 
 class _FakeAndroidDeviceDebugPlatform implements AndroidDeviceDebugPlatform {
   @override
-  bool get supported => true;
-
-  @override
   Stream<String> get submittedPairingCodes => const Stream<String>.empty();
 
   @override
-  Future<bool> showPairingCodePrompt({
-    required String status,
-    bool busy = false,
-  }) async => true;
+  Future<bool> showPairingCodePrompt({required String status}) async => true;
 
   @override
   Future<void> hidePairingCodePrompt() async {}

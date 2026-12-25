@@ -1477,7 +1477,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   late final MonkeyMuxInstallerService _monkeyMuxInstallerService;
   late final Listenable _uploadProgressListenable;
   late final TerminalConnectionBackendService _terminalBackendService;
-  late final DeviceDebugSessionRegistry _deviceDebugSessionRegistry;
+  late final DeviceDebugSessionService _deviceDebugSessionRegistry;
   DeviceDebugSessionController? _deviceDebugController;
   int? _deviceDebugConnectionId;
   RemoteMuxBackend _activeMuxBackend = RemoteMuxBackend.tmux;
