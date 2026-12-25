@@ -68,22 +68,35 @@ func TestMain(m *testing.M) {
 	// Probes against real ps, lsof and sqlite3 must not fail a test because
 	// the machine was busy (see processMetadataTimeout).
 	processMetadataTimeout = 30 * time.Second
+	history, err := os.MkdirTemp("", "monkeymux-test-history-")
+	if err != nil {
+		panic(err)
+	}
+	acpSpillDirectory = func() (string, error) { return history, nil }
 	// The resume tests must not depend on whether the suite runs as root.
 	nativeProgramResumeElevated = programResumeElevated
 	programResumeElevated = func() bool { return false }
-	os.Exit(runWithEmptyHome(m))
+	code := runWithEmptyHome(m)
+	_ = os.RemoveAll(history)
+	os.Exit(code)
 }
 
 // runWithEmptyHome keeps the developer's own files, such as
-// ~/.agents/monkeymux.md, from changing what the tests see.
+// ~/.agents/monkeymux.md, from changing what the tests see. A helper process
+// that a test starts from this binary keeps the home the test gave it. Many
+// helpers call os.Exit, so they could not remove one of their own.
 func runWithEmptyHome(m *testing.M) int {
+	const isolated = "MONKEYMUX_TEST_HOME_ISOLATED"
+	if os.Getenv(isolated) != "" {
+		return m.Run()
+	}
 	home, err := os.MkdirTemp("", "monkeymux-test-home-")
 	if err != nil {
 		panic(err)
 	}
 	defer os.RemoveAll(home)
-	for _, name := range []string{"HOME", "USERPROFILE"} {
-		if err := os.Setenv(name, home); err != nil {
+	for name, value := range map[string]string{"HOME": home, "USERPROFILE": home, isolated: "1"} {
+		if err := os.Setenv(name, value); err != nil {
 			panic(err)
 		}
 	}

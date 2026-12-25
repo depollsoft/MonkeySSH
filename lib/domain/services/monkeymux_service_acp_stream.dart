@@ -13,7 +13,7 @@ const _acpStreamWriteChunkCodeUnits = 128 * 1024;
 /// instead of an SSH channel of its own.
 abstract interface class MonkeyMuxAcpStream {
   /// Bridge output. It ends when the bridge, the stream or its control channel
-  /// closes.
+  /// closes, after an error if the server could not reach the bridge.
   Stream<Uint8List> get output;
 
   /// Reports that the next [bytes] of [output] were processed. The server
@@ -174,6 +174,11 @@ final class _MonkeyMuxAcpControlStream
   late final StreamController<Uint8List> _output;
   SSHSession? _controlSession;
   var _ended = false;
+
+  // Until the server answers the open. It drops the stream of a close it gets
+  // before then without ever answering, and the control channel would be taken
+  // for dead, so such a close waits.
+  var _opening = true;
   final _unconsumed = Queue<_UnconsumedAcpOutput>();
   var _creditDue = 0;
 
@@ -330,21 +335,49 @@ final class _MonkeyMuxAcpControlStream
   @override
   void close() {
     if (_ended) return;
-    if (_isLive) {
-      try {
-        _writeFrame({'type': 'acp_stream_close', 'stream': id});
-      } on Object {
-        // The server closes every stream of a control connection that ends.
-      }
+    if (_opening && _isLive) {
+      // Stays registered until the answer comes.
+      _endOutput();
+      return;
+    }
+    _tellServerClosed();
+    _end();
+  }
+
+  void _tellServerClosed() {
+    final controlSession = _controlSession;
+    if (controlSession == null ||
+        !identical(controlSession, _observer._controlSession)) {
+      return;
+    }
+    try {
+      _writeFrame({'type': 'acp_stream_close', 'stream': id});
+    } on Object {
+      // The server closes every stream of a control connection that ends.
+    }
+  }
+
+  void _openAnswered({Object? error}) {
+    _opening = false;
+    if (_ended) {
+      if (error == null) _tellServerClosed();
+    } else if (error != null) {
+      _output.addError(error);
+    } else {
+      return;
     }
     _end();
   }
 
   /// Ends the stream without telling the server, which already knows.
   void _end() {
+    _observer._removeAcpStream(this);
+    _endOutput();
+  }
+
+  void _endOutput() {
     if (_ended) return;
     _ended = true;
-    _observer._removeAcpStream(this);
     if (!_output.isClosed) unawaited(_output.close());
   }
 }

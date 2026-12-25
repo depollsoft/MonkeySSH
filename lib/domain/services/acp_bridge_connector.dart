@@ -11,6 +11,7 @@ import 'acp_executable_probe.dart';
 import 'acp_history_load_worker.dart';
 import 'acp_json_rpc_connection.dart';
 import 'acp_ssh_exec_transport.dart';
+import 'acp_transport.dart';
 import 'host_agent_features_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_installer_service.dart';
@@ -73,6 +74,10 @@ final class AcpBridgeSession {
     required Future<void> Function() onClose,
     Stream<Uri>? authBrowserUrls,
     bool Function()? skippedHistoricalReplay,
+    bool Function(String sessionId)? deliveredWholeConversation,
+    bool Function(String sessionId)? agentHasOpen,
+    int Function(String sessionId)? replayedBytes,
+    MonkeyMuxAcpBridgeMetadata? Function()? handshakeMetadata,
     int Function()? lastDeliveredSequence,
     AcpInputDelivery Function(String sessionId)? promptDelivery,
     AcpInputDelivery Function(String sessionId, Object requestId)?
@@ -87,6 +92,9 @@ final class AcpBridgeSession {
     void Function(Set<String> sessions)? setOpenSessions,
     bool Function()? sharesQueue,
     bool Function(Map<String, Object?> op)? sendQueueOp,
+    bool Function(String sessionId)? leftEarlierMessages,
+    bool Function()? pagesHistory,
+    Future<String> Function(Map<String, Object?> request)? requestHistory,
     this.beginHistoryLoad,
   }) : authBrowserUrls = authBrowserUrls ?? const Stream<Uri>.empty(),
        _onClose = onClose,
@@ -96,6 +104,10 @@ final class AcpBridgeSession {
        _isTransportConnected = isTransportConnected,
        _reconnectNow = reconnectNow,
        _skippedHistoricalReplay = skippedHistoricalReplay,
+       _deliveredWholeConversation = deliveredWholeConversation,
+       _agentHasOpen = agentHasOpen,
+       _replayedBytes = replayedBytes,
+       _handshakeMetadata = handshakeMetadata,
        _lastDeliveredSequence = lastDeliveredSequence,
        _promptDelivery = promptDelivery,
        _promptDeliveryByRequestId = promptDeliveryByRequestId,
@@ -103,7 +115,10 @@ final class AcpBridgeSession {
        _setBackgroundIngest = setBackgroundIngest,
        _setOpenSessions = setOpenSessions,
        _sharesQueue = sharesQueue,
-       _sendQueueOp = sendQueueOp;
+       _sendQueueOp = sendQueueOp,
+       _leftEarlierMessages = leftEarlierMessages,
+       _pagesHistory = pagesHistory,
+       _requestHistory = requestHistory;
 
   /// Requests current bridge metadata over the attached transport.
   final Future<MonkeyMuxAcpBridgeMetadata> Function() readStatus;
@@ -122,6 +137,10 @@ final class AcpBridgeSession {
   final Stream<Uri> authBrowserUrls;
 
   final bool Function()? _skippedHistoricalReplay;
+  final bool Function(String sessionId)? _deliveredWholeConversation;
+  final bool Function(String sessionId)? _agentHasOpen;
+  final int Function(String sessionId)? _replayedBytes;
+  final MonkeyMuxAcpBridgeMetadata? Function()? _handshakeMetadata;
   final int Function()? _lastDeliveredSequence;
   final AcpInputDelivery Function(String sessionId)? _promptDelivery;
   final AcpInputDelivery Function(String sessionId, Object requestId)?
@@ -176,6 +195,29 @@ final class AcpBridgeSession {
   /// [AcpClient.queueReplies].
   bool sendQueueOp(Map<String, Object?> op) => _sendQueueOp?.call(op) ?? false;
 
+  final bool Function(String sessionId)? _leftEarlierMessages;
+  final bool Function()? _pagesHistory;
+  final Future<String> Function(Map<String, Object?> request)? _requestHistory;
+
+  /// Whether the bridge sent only the end of [sessionId]'s conversation when
+  /// this attachment opened, and has what came before. Known after
+  /// [waitForReplay].
+  bool leftEarlierMessages(String sessionId) =>
+      _leftEarlierMessages?.call(sessionId) ?? false;
+
+  /// Whether [requestHistory] brings any part of a conversation. Known once
+  /// the bridge has said hello.
+  bool get pagesHistory => _pagesHistory?.call() ?? false;
+
+  /// Asks the bridge for the list of a conversation's prompts or for a page of
+  /// it. Completes with the body of its answer, and fails when the connection
+  /// drops first.
+  Future<String> requestHistory(Map<String, Object?> request) =>
+      _requestHistory?.call(request) ??
+      Future.error(
+        const AcpTransportClosedException('The bridge sends no history.'),
+      );
+
   /// Starts a worker isolate that builds a loading session's transcript, on
   /// transports that can hand their output to one.
   final AcpHistoryLoadStarter? beginHistoryLoad;
@@ -202,6 +244,26 @@ final class AcpBridgeSession {
   /// Whether fresh transport attach established a remote high-water baseline
   /// instead of downloading historical bridge output.
   bool get skippedHistoricalReplay => _skippedHistoricalReplay?.call() ?? false;
+
+  /// Whether the bridge replayed [sessionId]'s conversation from its first
+  /// message when this attachment opened. Known after [waitForReplay].
+  bool deliveredWholeConversation(String sessionId) =>
+      _deliveredWholeConversation?.call(sessionId) ?? false;
+
+  /// Whether the bridge said, when this attachment last connected, that the
+  /// agent has [sessionId] open. Another device may have ended it since this
+  /// one was attached before.
+  bool agentHasOpen(String sessionId) =>
+      _agentHasOpen?.call(sessionId) ?? false;
+
+  /// How much of [sessionId]'s conversation the bridge replayed when this
+  /// attachment opened, in bytes. Known after [waitForReplay], and 0 where
+  /// the bridge replayed none.
+  int replayedBytes(String sessionId) => _replayedBytes?.call(sessionId) ?? 0;
+
+  /// The bridge as it described itself when this attachment last connected.
+  MonkeyMuxAcpBridgeMetadata? get handshakeMetadata =>
+      _handshakeMetadata?.call();
 
   final Future<void> Function() _onClose;
   Future<void>? _closeFuture;
@@ -828,6 +890,10 @@ final class MonkeyMuxAcpBridgeConnector
       transportErrors: transport.errors,
       authBrowserUrls: transport.authBrowserUrls,
       skippedHistoricalReplay: transport.didSkipHistoricalReplay,
+      deliveredWholeConversation: transport.deliveredWholeConversation,
+      agentHasOpen: transport.agentHasOpen,
+      replayedBytes: transport.replayedBytes,
+      handshakeMetadata: () => transport.handshakeMetadata,
       lastDeliveredSequence: () => transport.lastDeliveredSequence,
       promptDelivery: transport.promptDelivery,
       promptDeliveryByRequestId: (sessionId, requestId) =>
@@ -845,6 +911,9 @@ final class MonkeyMuxAcpBridgeConnector
       setOpenSessions: transport.setOpenSessions,
       sharesQueue: () => transport.sharesQueue,
       sendQueueOp: transport.sendQueueOp,
+      leftEarlierMessages: transport.leftEarlierMessages,
+      pagesHistory: () => transport.pagesHistory,
+      requestHistory: transport.requestHistory,
       beginHistoryLoad: transport.beginHistoryLoad,
       onClose: client.close,
     );

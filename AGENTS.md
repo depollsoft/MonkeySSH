@@ -288,10 +288,12 @@ the user is `interacting` (touched in the last 3 to 6 seconds), `watching` or
   touch, such as the clipboard; the first touch catches up.
 - Work for a preview of a connection (`SshSession.previewed`,
   `activeSessionsProvider` previews) runs only while a preview is on screen.
-  `previewedConnectionsProvider` counts them; a widget that shows one watches
-  `connectionPreviewProvider`. In the same way, put a list of MonkeyMux windows in
+  `previewedConnectionsProvider` counts them; put a widget that shows one in a
+  `ConnectionPreviewViewer`. In the same way, put a list of MonkeyMux windows in
   a `WindowTitleViewer`: the titles of windows other than the active one, which
-  agents animate, are only sent while such a list is on screen.
+  agents animate, are only sent while such a list is on screen. Never count from a
+  provider: Riverpod drops a provider's dependencies on every rebuild, so each
+  update would leave and come back, and each change is a message to the host.
 - Motion that lasts as long as some work does must not make its surroundings
   repaint or rebuild: put it in a `RepaintBoundary`. A blinking cursor uses
   `CursorBlock`, which shares one timer through `AmbientClock` and draws only

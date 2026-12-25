@@ -346,6 +346,18 @@ class _AcpTranscriptExportSheetState extends State<AcpTranscriptExportSheet> {
                               'Earlier history isn’t loaded. The export says '
                               'so at the top.',
                         ),
+                      if (widget.source.historyGaps.contains(
+                        AcpTranscriptHistoryGap.laterNotLoaded,
+                      ))
+                        _Notice(
+                          key: const ValueKey('acp-export-later-notice'),
+                          icon: Icons.history_toggle_off,
+                          color: scheme.tertiary,
+                          text:
+                              'The chat shows an earlier part of the '
+                              'conversation. Go to the latest message to '
+                              'export the newest.',
+                        ),
                       if (export.omittedAttachments > 0)
                         _Notice(
                           icon: Icons.attach_file,

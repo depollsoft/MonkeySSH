@@ -2,6 +2,7 @@
 
 import 'acp_audio_clip_cache_cases.dart';
 import 'acp_json_rpc_cancellation_cases.dart';
+import 'acp_saved_chat_store_cases.dart';
 import 'app_review_prompt_service_cases.dart';
 import 'diagnostics_log_service_cases.dart';
 import 'monkeymux_assets_cases.dart';
@@ -20,6 +21,7 @@ import 'wifi_network_service_cases.dart';
 void main() {
   registerDomainServicesAcpAudioClipCacheTests();
   registerDomainServicesAcpJsonRpcCancellationTests();
+  registerDomainServicesAcpSavedChatStoreTests();
   registerDomainServicesAppReviewPromptServiceTests();
   registerDomainServicesDiagnosticsLogServiceTests();
   registerDomainServicesMonkeymuxAssetsTests();

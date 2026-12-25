@@ -58,12 +58,14 @@ import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
+import 'package:monkeyssh/presentation/controllers/acp_chat_history.dart';
 import 'package:monkeyssh/presentation/controllers/acp_open_chats.dart';
 import 'package:monkeyssh/presentation/controllers/acp_unread_tracker.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
 import 'package:monkeyssh/presentation/models/acp_ongoing_activity.dart';
 import 'package:monkeyssh/presentation/models/acp_request_focus.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
+import 'package:monkeyssh/presentation/models/acp_transcript_markdown.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_agent_work_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
@@ -77,9 +79,11 @@ import 'package:monkeyssh/presentation/widgets/acp_live_tool_ticker.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
+import 'package:monkeyssh/presentation/widgets/acp_prompt_rail.dart';
 import 'package:monkeyssh/presentation/widgets/acp_subagent_row.dart';
 import 'package:monkeyssh/presentation/widgets/acp_subagent_window.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
+import 'package:monkeyssh/presentation/widgets/acp_transcript_export_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
@@ -100,6 +104,7 @@ import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_git_working_tree_service.dart';
+import '../support/fake_history_host.dart';
 import '../support/memory_settings_service.dart';
 
 class _FakeSftpClient extends Fake implements SftpClient {}
@@ -250,6 +255,24 @@ class _SteeringChatManager extends FakeAcpSessionManager {
     }
     return outcome;
   }
+}
+
+/// A manager whose chat is one that [host] keeps.
+class _PagingAcpSessionManager extends FakeAcpSessionManager {
+  _PagingAcpSessionManager(this.host, List<AcpSessionState> sessions)
+    : super(sessions: sessions);
+
+  final FakeHistoryHost host;
+  bool connected = true;
+
+  @override
+  bool pagesHistory(AcpSessionKey key) => connected;
+
+  @override
+  Future<String> requestHistory(
+    AcpSessionKey key,
+    Map<String, Object?> request,
+  ) => host.request(request);
 }
 
 Widget _wrap(
@@ -6800,6 +6823,289 @@ void main() {
 
     expect(position.pixels, closeTo(userPosition, 1));
     expect(chatOffersLatest(tester), isTrue);
+  });
+
+  for (final (what, loaded, from, until) in [
+    ('the rest came', AcpEarlierMessages.none, 0, 60),
+    // The end of it is missing too.
+    ('a part came', AcpEarlierMessages.onHost, 5, 55),
+    ('nothing came', AcpEarlierMessages.onHost, 30, 60),
+  ]) {
+    testWidgets('loads earlier messages from the top and keeps the place when '
+        '$what', (tester) async {
+      // The conversation has 60 messages. The chat opens with the last 30, and
+      // numbers what it has from the first one.
+      AcpSessionState chat(
+        AcpEarlierMessages earlier, {
+        int from = 30,
+        int until = 60,
+      }) =>
+          fakeAcpSession(
+            timeline: AcpTimeline(
+              entries: [
+                for (var index = from; index < until; index++)
+                  AcpMessageEntry(
+                    order: index - from,
+                    role: AcpMessageRole.agent,
+                    content: [AcpTextContent('Response $index. ' * 12)],
+                  ),
+              ],
+            ),
+          ).copyWith(
+            earlierMessages: earlier,
+            // Says that messages are missing, below the last one.
+            warning: earlier == AcpEarlierMessages.none
+                ? null
+                : const AcpSessionError(
+                    kind: AcpSessionErrorKind.replayOverflow,
+                    message: 'Some messages are missing here.',
+                  ),
+          );
+      final manager = FakeAcpSessionManager(
+        sessions: [chat(AcpEarlierMessages.onHost)],
+      );
+      await tester.pumpWidget(_wrap(manager));
+      await tester.pumpAndSettle();
+      final button = find.text('Load earlier messages');
+      final scrollable = find.descendant(
+        of: find.byType(AcpMessageThread),
+        matching: find.byType(Scrollable),
+      );
+      final position = tester.state<ScrollableState>(scrollable.first).position;
+      for (var i = 0; i < 40 && button.hitTestable().evaluate().isEmpty; i++) {
+        await tester.drag(find.byType(AcpMessageThread), const Offset(0, 400));
+        await tester.pumpAndSettle();
+      }
+      final first = find.textContaining('Response 30.', findRichText: true);
+      expect(
+        tester.getRect(button).bottom,
+        lessThan(tester.getRect(first.first).top),
+      );
+      await tester.tap(button);
+      expect(manager.earlierMessageLoads, [
+        manager.state.sessions.single.key.value,
+      ]);
+
+      manager.emit(
+        AcpSessionManagerState(sessions: [chat(AcpEarlierMessages.loading)]),
+      );
+      await tester.pumpAndSettle();
+      expect(button, findsNothing);
+      expect(find.textContaining('Loading earlier messages'), findsOneWidget);
+      final top = tester.getRect(first.first).top;
+
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [chat(loaded, from: from, until: until)],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Loading earlier messages'), findsNothing);
+      expect(tester.getRect(first.first).top, closeTo(top, 1));
+      if (from < 30) expect(position.extentBefore, greaterThan(400));
+    });
+  }
+
+  group('a conversation that the host sends in parts', () {
+    late FakeHistoryHost host;
+    late AcpTimelineBuilder live;
+    late _PagingAcpSessionManager manager;
+
+    AcpSessionManagerState state() => AcpSessionManagerState(
+      sessions: [FakeHistoryHost.session(live.snapshot())],
+    );
+
+    void start({void Function(FakeHistoryHost host)? earlier}) {
+      host = FakeHistoryHost(turns: 12);
+      earlier?.call(host);
+      for (var turn = 12; turn < 90; turn++) {
+        host.addTurn();
+      }
+      live = host.live(turns: 6);
+      manager = _PagingAcpSessionManager(host, state().sessions);
+      addTearDown(manager.dispose);
+    }
+
+    Finder row(String text) => find.descendant(
+      of: find.byType(AcpMessageThread),
+      matching: find.text(text, findRichText: true),
+    );
+
+    void selectStop(WidgetTester tester, int stop) => tester
+        .widget<AcpPromptRail>(find.byType(AcpPromptRail))
+        .onSelected(stop);
+
+    testWidgets('has all its prompts on the rail', (tester) async {
+      start();
+      await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
+      await tester.pumpAndSettle();
+      expect(row('Answer 89').hitTestable(), findsOneWidget);
+      expect(promptRailStops(tester), (count: 90, current: 90));
+      expect(find.text('Load earlier messages'), findsNothing);
+
+      selectStop(tester, 20);
+      await tester.pumpAndSettle();
+      expect(row('Prompt 20').hitTestable(), findsOneWidget);
+      expect(row('Answer 89'), findsNothing);
+      expect(promptRailStops(tester), (count: 90, current: 20));
+      expect(chatOffersLatest(tester), isTrue);
+
+      // The agent goes on meanwhile, and the reader stays.
+      final top = tester.getTopLeft(row('Prompt 20')).dy;
+      FakeHistoryHost.apply(live, host.addTurn());
+      manager.emit(state());
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(row('Prompt 20')).dy, top);
+      expect(promptRailStops(tester), (count: 91, current: 20));
+
+      await tester.tapAt(latestLine(tester));
+      await tester.pumpAndSettle();
+      expect(row('Answer 90').hitTestable(), findsOneWidget);
+      expect(chatOffersLatest(tester), isFalse);
+      expect(promptRailStops(tester), (count: 91, current: 91));
+    });
+
+    testWidgets('exports the part that is shown', (tester) async {
+      start();
+      final actions = AcpChatActionsController();
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: FakeHistoryHost.key,
+          embedded: true,
+          chatActions: actions,
+        ),
+      );
+      await tester.pumpAndSettle();
+      selectStop(tester, 40);
+      await tester.pumpAndSettle();
+      actions.exportTranscript();
+      await tester.pumpAndSettle();
+      final source = tester
+          .widget<AcpTranscriptExportSheet>(
+            find.byType(AcpTranscriptExportSheet),
+          )
+          .source;
+      final markdown = buildAcpTranscriptMarkdown(source).markdown;
+      expect(markdown, contains('Prompt 40'));
+      expect(markdown, isNot(contains('Prompt 89')));
+      expect(source.historyGaps, {
+        AcpTranscriptHistoryGap.notLoaded,
+        AcpTranscriptHistoryGap.laterNotLoaded,
+      });
+      expect(
+        find.byKey(const ValueKey('acp-export-later-notice')),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('opens again where it was left', (tester) async {
+      start();
+      final histories = AcpChatHistories(manager);
+      addTearDown(histories.dispose);
+      AcpChatScrollState? left;
+      Future<void> show(AcpChatHistories histories) async {
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            routeKey: FakeHistoryHost.key,
+            embedded: true,
+            initialScrollState: left,
+            onScrollChanged: (_, state) => left = state,
+            overrides: [acpChatHistoriesProvider.overrideWithValue(histories)],
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await show(histories);
+      selectStop(tester, 20);
+      await tester.pumpAndSettle();
+      final top = tester.getTopLeft(row('Prompt 20')).dy;
+      await tester.pumpWidget(const SizedBox.shrink());
+      await show(histories);
+      expect(tester.getTopLeft(row('Prompt 20')).dy, closeTo(top, 1));
+
+      // A place no longer remembered gives way to the newest messages.
+      await tester.pumpWidget(const SizedBox.shrink());
+      final others = AcpChatHistories(manager);
+      addTearDown(others.dispose);
+      await show(others);
+      expect(row('Answer 89').hitTestable(), findsOneWidget);
+      expect(chatOffersLatest(tester), isFalse);
+    });
+
+    testWidgets('opens a subagent with its earlier part and what it does now', (
+      tester,
+    ) async {
+      start(
+        earlier: (host) =>
+            host.addSubagent(title: 'Scout', answer: 'Found it long ago'),
+      );
+      await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
+      await tester.pumpAndSettle();
+      selectStop(tester, 11);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Scout').first);
+      await tester.pumpAndSettle();
+      expect(find.byType(AcpSubagentWindow), findsOneWidget);
+      Finder said(String text) => find.descendant(
+        of: find.byType(AcpSubagentWindow),
+        matching: find.textContaining(text, findRichText: true),
+      );
+      expect(said('Found it long ago'), findsWidgets);
+
+      // The newest messages, which the chat does not show now, get the rest.
+      FakeHistoryHost.apply(
+        live,
+        host.addSubagentAnswer(title: 'Scout', answer: 'Found another'),
+      );
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [
+            FakeHistoryHost.session(live.snapshot()).copyWith(
+              childStates: {
+                'Scout': (
+                  title: 'Scout',
+                  description: null,
+                  status: 'running',
+                  canCancel: false,
+                  stopping: false,
+                ),
+              },
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(said('Found it long ago'), findsWidgets);
+      expect(said('Found another'), findsWidgets);
+    });
+
+    testWidgets('waits for its connection', (tester) async {
+      start();
+      manager
+        ..connected = false
+        ..emit(
+          AcpSessionManagerState(
+            sessions: [
+              FakeHistoryHost.session(
+                live.snapshot(),
+                status: AcpConnectionStatus.connecting,
+              ),
+            ],
+          ),
+        );
+      await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
+      await tester.pumpAndSettle();
+      expect(promptRailStops(tester).count, 6);
+      expect(host.requests, isEmpty);
+      manager
+        ..connected = true
+        ..emit(state());
+      await tester.pumpAndSettle();
+      expect(promptRailStops(tester).count, 90);
+    });
   });
 
   group('the keyboard pushes the transcript up', () {

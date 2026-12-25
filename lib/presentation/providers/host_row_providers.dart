@@ -181,32 +181,14 @@ final secondaryMuxAttachmentsProvider = Provider.autoDispose<Set<int>>((ref) {
   return Set.unmodifiable(secondary);
 });
 
-/// Keeps a connection's previews live while [connectionPreviewProvider] is
-/// watched. Its own provider, because that one is rebuilt by every update.
-///
-/// A screen that another one covers pauses its providers, so its previews rest
-/// until it shows again.
-final _previewViewerProvider = Provider.autoDispose.family<void, int>((
-  ref,
-  connectionId,
-) {
-  final viewers = ref.read(previewedConnectionsProvider);
-  var release = viewers.add(connectionId);
-  ref
-    ..onCancel(() => release())
-    ..onResume(() => release = viewers.add(connectionId))
-    ..onDispose(() => release());
-});
-
-/// Value-equal preview shared by host and connection rows.
+/// Value-equal preview shared by host and connection rows. It is kept live only
+/// inside a `ConnectionPreviewViewer`.
 final connectionPreviewProvider = Provider.autoDispose
     .family<ConnectionPreviewStackEntry, ConnectionPreviewProviderArgs>((
       ref,
       args,
     ) {
-      ref
-        ..watch(_previewViewerProvider(args.connectionId))
-        ..watch(connectionPreviewRevisionForProvider(args.connectionId));
+      ref.watch(connectionPreviewRevisionForProvider(args.connectionId));
       final metadata = ref.watch(
         activeConnectionProvider(args.connectionId).select(
           (connection) => (

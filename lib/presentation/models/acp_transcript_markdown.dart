@@ -26,17 +26,32 @@ enum AcpTranscriptHistoryGap {
 
   /// The agent could not replay earlier messages into this view.
   unavailable,
+
+  /// Earlier messages are on the host and were not loaded.
+  notLoaded,
+
+  /// The chat shows an earlier part of the conversation, and ends before the
+  /// newest message.
+  laterNotLoaded,
 }
 
 /// The history gaps [session] reports for its loaded transcript.
+///
+/// A chat that shows more or less than the live transcript says with
+/// [hasEarlier] and [hasLater] what there is on either side of it.
 Set<AcpTranscriptHistoryGap> acpTranscriptHistoryGaps(
-  d.AcpSessionState session,
-) => <AcpTranscriptHistoryGap>{
+  d.AcpSessionState session, {
+  bool? hasEarlier,
+  bool hasLater = false,
+}) => <AcpTranscriptHistoryGap>{
   if (session.timeline.overflowed) AcpTranscriptHistoryGap.trimmed,
   if (session.warning?.kind == d.AcpSessionErrorKind.replayOverflow)
     AcpTranscriptHistoryGap.replayOverflow,
   if (session.warning?.kind == d.AcpSessionErrorKind.historyUnavailable)
     AcpTranscriptHistoryGap.unavailable,
+  if (hasEarlier ?? session.earlierMessages != d.AcpEarlierMessages.none)
+    AcpTranscriptHistoryGap.notLoaded,
+  if (hasLater) AcpTranscriptHistoryGap.laterNotLoaded,
 };
 
 /// The conversation to export.
@@ -59,7 +74,7 @@ final class AcpTranscriptExportSource {
   /// The loaded presentation timeline.
   final List<AcpTimelineEntry> entries;
 
-  /// Reasons earlier history is missing from [entries].
+  /// Reasons history is missing from [entries].
   final Set<AcpTranscriptHistoryGap> historyGaps;
 
   /// Whether any reasoning block exists that the export could include.
@@ -145,13 +160,23 @@ AcpTranscriptExport buildAcpTranscriptMarkdown(
       '${_count(writer.toolCalls, 'tool call')}',
     );
 
-  final gaps = source.historyGaps;
+  final gaps = source.historyGaps.difference({
+    AcpTranscriptHistoryGap.laterNotLoaded,
+  });
   if (gaps.isNotEmpty) {
     header
       ..writeln()
       ..writeln(
         '> **Earlier history is missing.** ${_gapExplanation(gaps)} '
         'This export starts at the oldest message still loaded.',
+      );
+  }
+  if (source.historyGaps.contains(AcpTranscriptHistoryGap.laterNotLoaded)) {
+    header
+      ..writeln()
+      ..writeln(
+        '> **Later messages are missing.** The chat showed an earlier part of '
+        'the conversation when it was exported.',
       );
   }
   final reasoning = _count(writer.omittedReasoning, 'block');
@@ -189,12 +214,16 @@ const _unavailableNote =
 const _replayOverflowNote =
     'The host’s replay buffer overflowed, so some earlier history never '
     'reached this device.';
+const _notLoadedNote =
+    'This device had only the end of the conversation when it was exported. '
+    'There may be earlier messages on the host.';
 const _trimmedNote =
     'Older messages were dropped, or long ones shortened, to stay within the '
     'app’s memory limit.';
 
 String _gapExplanation(Set<AcpTranscriptHistoryGap> gaps) => [
   if (gaps.contains(AcpTranscriptHistoryGap.unavailable)) _unavailableNote,
+  if (gaps.contains(AcpTranscriptHistoryGap.notLoaded)) _notLoadedNote,
   if (gaps.contains(AcpTranscriptHistoryGap.replayOverflow))
     _replayOverflowNote,
   if (gaps.contains(AcpTranscriptHistoryGap.trimmed)) _trimmedNote,
