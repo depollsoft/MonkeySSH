@@ -113,7 +113,7 @@ HABITS = {
     'piped a test run without pipefail': lambda c: PIPED_TEST.search(c['command']) and 'pipefail' not in c['command'],
 }
 PIPED_TEST = re.compile(
-    r'(flutter test|python3? (-m )?\S*(flutter_test_fast\.py|run_script_tests\.py|unittest))\b[^\n;&|]*(2>&1)?\s*\|(?!\|)'
+    r'(flutter test|python3? (-\S+ )*\S*(flutter_test_fast\.py|run_script_tests\.py|unittest))\b[^\n;&|]*(2>&1)?\s*\|(?!\|)'
 )
 
 

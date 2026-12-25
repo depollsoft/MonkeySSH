@@ -1,6 +1,9 @@
+from pathlib import Path
+import sys
 import unittest
 
-import version_codename
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+import version_codename  # noqa: E402
 
 
 def make(index):

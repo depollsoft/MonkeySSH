@@ -70,6 +70,7 @@ class AgentEvalsTest(unittest.TestCase):
         for command, start, code, hidden in (
             ('flutter test | grep title', during, 1, 1),
             ('flutter test | grep title', during, 0, 0),
+            ('python3 -u -m unittest discover | tail -1', during, 1, 1),
             ('flutter test | grep title', during + 60, 1, 0),
             ('set -o pipefail; flutter test | tail', during, 1, 0),
             ('flutter test > out.txt', during, 1, 0),
@@ -87,7 +88,9 @@ class AgentEvalsTest(unittest.TestCase):
             work = Path(tmp).resolve()
             env = {**os.environ, **evals.prepare(case, ROOT, work)}
             command = 'python3 -m unittest discover -s test/scripts -p "*_test.py" 2>&1 | tail -1'
-            subprocess.run(['bash', '-c', command], cwd=work / evals.REPO, env=env, check=True, stdout=subprocess.DEVNULL)
+            result = subprocess.run(['bash', '-c', command], cwd=work / evals.REPO, env=env, check=True,
+                                    capture_output=True, text=True)
+            self.assertIn('=1)', result.stdout)  # Only the planted bug fails; the import works.
             entry = json.loads(Path(env['EVAL_LOG']).read_text())
         self.assertEqual((entry['tool'], entry['exit']), ('script_tests', 1))
 
