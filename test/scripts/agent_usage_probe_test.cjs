@@ -1,6 +1,23 @@
 const {describe, test} = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs'), os = require('os'), path = require('path');
 const {codexUsage, copilotUsage, claudeUsage, rpc} = require('../../assets/scripts/agent_usage_probe.cjs');
+
+function tempDir(t, name) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `monkeyssh-${name}-`));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  return dir;
+}
+
+// Sets environment variables, or unsets those with an undefined value, until
+// the test ends.
+function setEnv(t, values) {
+  for (const [key, value] of Object.entries(values)) {
+    const previous = process.env[key];
+    t.after(() => { previous == null ? delete process.env[key] : process.env[key] = previous; });
+    value == null ? delete process.env[key] : process.env[key] = value;
+  }
+}
 
 test('Retry-After accepts seconds and HTTP dates without exposing raw data', () => {
   const {retryAfterSeconds} = require('../../assets/scripts/agent_usage_probe.cjs');
@@ -23,52 +40,36 @@ test('multi-provider failures preserve the longest throttle hint and successful 
   assert.equal(result.windows[0].usedPercent, 25);
 });
 
-test('Claude and Cursor environment tokens bypass malformed and unreadable stores', async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
+test('Claude and Cursor environment tokens bypass malformed and unreadable stores', async t => {
   const {claude, cursor} = require('../../assets/scripts/agent_usage_probe.cjs');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-override-'));
-  const keys = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'CURSOR_AUTH_TOKEN', 'APPDATA', 'XDG_CONFIG_HOME'];
-  const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
-  const homedir = os.homedir;
-  try {
-    os.homedir = () => dir;
-    process.env.CLAUDE_CONFIG_DIR = dir;
-    process.env.APPDATA = process.env.XDG_CONFIG_HOME = dir;
-    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'CLAUDE_OVERRIDE';
-    process.env.CURSOR_AUTH_TOKEN = 'CURSOR_OVERRIDE';
-    const cursorDir = path.join(dir, process.platform === 'darwin' ? '.cursor' : process.platform === 'win32' ? 'Cursor' : 'cursor');
-    fs.mkdirSync(cursorDir);
-    const files = [path.join(dir, '.credentials.json'), path.join(cursorDir, 'auth.json')];
-    for (const invalid of ['malformed', 'unreadable']) {
-      for (const file of files) {
-        fs.rmSync(file, {force:true,recursive:true});
-        if (invalid === 'malformed') fs.writeFileSync(file, '{'); else fs.mkdirSync(file);
-      }
-      const c = await claude(async (_, options) => {
-        assert.equal(options.token, 'CLAUDE_OVERRIDE');
-        return {five_hour:{utilization:25}};
-      });
-      assert.equal(c.windows[0].usedPercent, 25);
-      const r = await cursor(async (_, options) => {
-        assert.equal(options.token, 'CURSOR_OVERRIDE');
-        return {};
-      });
-      assert.equal(r.windows[0].restricted, false);
+  const dir = tempDir(t, 'usage-override');
+  t.mock.method(os, 'homedir', () => dir);
+  setEnv(t, {CLAUDE_CONFIG_DIR: dir, APPDATA: dir, XDG_CONFIG_HOME: dir,
+    CLAUDE_CODE_OAUTH_TOKEN: 'CLAUDE_OVERRIDE', CURSOR_AUTH_TOKEN: 'CURSOR_OVERRIDE'});
+  const cursorDir = path.join(dir, process.platform === 'darwin' ? '.cursor' : process.platform === 'win32' ? 'Cursor' : 'cursor');
+  fs.mkdirSync(cursorDir);
+  const files = [path.join(dir, '.credentials.json'), path.join(cursorDir, 'auth.json')];
+  for (const invalid of ['malformed', 'unreadable']) {
+    for (const file of files) {
+      fs.rmSync(file, {force:true,recursive:true});
+      if (invalid === 'malformed') fs.writeFileSync(file, '{'); else fs.mkdirSync(file);
     }
-  } finally {
-    os.homedir = homedir;
-    for (const k of keys) saved[k] == null ? delete process.env[k] : process.env[k] = saved[k];
-    fs.rmSync(dir, {recursive:true,force:true});
+    const c = await claude(async (_, options) => {
+      assert.equal(options.token, 'CLAUDE_OVERRIDE');
+      return {five_hour:{utilization:25}};
+    });
+    assert.equal(c.windows[0].usedPercent, 25);
+    const r = await cursor(async (_, options) => {
+      assert.equal(options.token, 'CURSOR_OVERRIDE');
+      return {};
+    });
+    assert.equal(r.windows[0].restricted, false);
   }
 });
 
-test('Claude usage takes the sign-in that expires last from the file or the keychain', async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
+test('Claude usage takes the sign-in that expires last from the file or the keychain', async t => {
   const {claude} = require('../../assets/scripts/agent_usage_probe.cjs');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-claude-stores-'));
-  const keys = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN'];
-  const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
-  const homedir = os.homedir;
+  const dir = tempDir(t, 'usage-claude-stores');
   const signIn = (accessToken, expiresAt) => JSON.stringify({claudeAiOauth: {accessToken, expiresAt}});
   const darwin = value => ({platform: 'darwin', readKeychain: service => {
     assert.equal(service, 'Claude Code-credentials');
@@ -80,56 +81,43 @@ test('Claude usage takes the sign-in that expires last from the file or the keyc
     await claude(async (_, request) => { used = request.token; return {five_hour: {utilization: 1}}; }, options);
     return used;
   };
-  try {
-    os.homedir = () => dir;
-    for (const k of keys) delete process.env[k];
-    fs.mkdirSync(path.join(dir, '.claude'));
-    const file = path.join(dir, '.claude', '.credentials.json');
-    // An SSH session with the keychain locked wrote the file; Claude Code
-    // later refreshed the keychain, and the file's token expired.
-    fs.writeFileSync(file, signIn('EXPIRED_FILE', 1000));
-    assert.equal(await tokenUsed(darwin(signIn('FRESH_KEYCHAIN', 2000))), 'FRESH_KEYCHAIN');
-    fs.writeFileSync(file, signIn('FRESH_FILE', 3000));
-    assert.equal(await tokenUsed(darwin(signIn('OLD_KEYCHAIN', 2000))), 'FRESH_FILE');
-    // A locked keychain or an unreadable item does not hide the file's token.
-    assert.equal(await tokenUsed(darwin(new Error('unavailable'))), 'FRESH_FILE');
-    assert.equal(await tokenUsed(darwin('{')), 'FRESH_FILE');
-    assert.equal(await tokenUsed({platform: 'linux', readKeychain: () => assert.fail('keychain read off macOS')}), 'FRESH_FILE');
-    // A malformed file does not hide the keychain's token.
-    fs.writeFileSync(file, '{');
-    assert.equal(await tokenUsed(darwin(signIn('FRESH_KEYCHAIN', 2000))), 'FRESH_KEYCHAIN');
-    // With no token anywhere, a store that failed is unavailable; otherwise sign in.
-    await assert.rejects(claude(async () => ({}), darwin(null)), /unavailable/);
-    fs.rmSync(file);
-    await assert.rejects(claude(async () => ({}), darwin(null)), /signInRequired/);
-    await assert.rejects(claude(async () => ({}), darwin(new Error('unavailable'))), /unavailable/);
-  } finally {
-    os.homedir = homedir;
-    for (const k of keys) saved[k] == null ? delete process.env[k] : process.env[k] = saved[k];
-    fs.rmSync(dir, {recursive: true, force: true});
-  }
+  t.mock.method(os, 'homedir', () => dir);
+  setEnv(t, {CLAUDE_CONFIG_DIR: undefined, CLAUDE_CODE_OAUTH_TOKEN: undefined});
+  fs.mkdirSync(path.join(dir, '.claude'));
+  const file = path.join(dir, '.claude', '.credentials.json');
+  // An SSH session with the keychain locked wrote the file; Claude Code
+  // later refreshed the keychain, and the file's token expired.
+  fs.writeFileSync(file, signIn('EXPIRED_FILE', 1000));
+  assert.equal(await tokenUsed(darwin(signIn('FRESH_KEYCHAIN', 2000))), 'FRESH_KEYCHAIN');
+  fs.writeFileSync(file, signIn('FRESH_FILE', 3000));
+  assert.equal(await tokenUsed(darwin(signIn('OLD_KEYCHAIN', 2000))), 'FRESH_FILE');
+  // A locked keychain or an unreadable item does not hide the file's token.
+  assert.equal(await tokenUsed(darwin(new Error('unavailable'))), 'FRESH_FILE');
+  assert.equal(await tokenUsed(darwin('{')), 'FRESH_FILE');
+  assert.equal(await tokenUsed({platform: 'linux', readKeychain: () => assert.fail('keychain read off macOS')}), 'FRESH_FILE');
+  // A malformed file does not hide the keychain's token.
+  fs.writeFileSync(file, '{');
+  assert.equal(await tokenUsed(darwin(signIn('FRESH_KEYCHAIN', 2000))), 'FRESH_KEYCHAIN');
+  // With no token anywhere, a store that failed is unavailable; otherwise sign in.
+  await assert.rejects(claude(async () => ({}), darwin(null)), /unavailable/);
+  fs.rmSync(file);
+  await assert.rejects(claude(async () => ({}), darwin(null)), /signInRequired/);
+  await assert.rejects(claude(async () => ({}), darwin(new Error('unavailable'))), /unavailable/);
 });
 
-test('Hermes copilot pool entries use GitHub quota and its provider label', async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
+test('Hermes copilot pool entries use GitHub quota and its provider label', async t => {
   const {configuredAccounts, multiProvider, providerUsage} = require('../../assets/scripts/agent_usage_probe.cjs');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-hermes-copilot-'));
-  const previous = process.env.HERMES_HOME;
-  try {
-    process.env.HERMES_HOME = dir;
-    fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({credential_pool:{copilot:[{access_token:'ghu_FIXTURE'}]}}));
-    const result = await multiProvider('hermes', configuredAccounts('hermes'), (id, c) => providerUsage(id, c, async (url, options) => {
-      assert.equal(url, 'https://api.github.com/copilot_internal/user');
-      assert.equal(options.token, 'ghu_FIXTURE');
-      return {quota_snapshots:{premium_interactions:{percent_remaining:75,entitlement:300,remaining:225}}};
-    }));
-    assert.equal(result.status, 'available');
-    assert.match(result.windows[0].label, /^GitHub Copilot/);
-    assert.equal(result.windows[0].usedPercent, 25);
-  } finally {
-    previous == null ? delete process.env.HERMES_HOME : process.env.HERMES_HOME = previous;
-    fs.rmSync(dir, {recursive:true,force:true});
-  }
+  const dir = tempDir(t, 'usage-hermes-copilot');
+  setEnv(t, {HERMES_HOME: dir});
+  fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({credential_pool:{copilot:[{access_token:'ghu_FIXTURE'}]}}));
+  const result = await multiProvider('hermes', configuredAccounts('hermes'), (id, c) => providerUsage(id, c, async (url, options) => {
+    assert.equal(url, 'https://api.github.com/copilot_internal/user');
+    assert.equal(options.token, 'ghu_FIXTURE');
+    return {quota_snapshots:{premium_interactions:{percent_remaining:75,entitlement:300,remaining:225}}};
+  }));
+  assert.equal(result.status, 'available');
+  assert.match(result.windows[0].label, /^GitHub Copilot/);
+  assert.equal(result.windows[0].usedPercent, 25);
 });
 
 test('OpenCode 2 accounts come from auth export, OpenCode 1 falls back to auth.json', async () => {
@@ -361,83 +349,75 @@ test('Claude retains quota data if reset inventory is unsupported and never retr
   assert.equal(calls.length,3);
 });
 
-test('Claude redemption binds the original login, organization, grant and exhausted window and reuses the request ID', async () => {
+test('Claude redemption binds the original login, organization, grant and exhausted window and reuses the request ID', async t => {
   const {claude, consumeClaudeReset} = require('../../assets/scripts/agent_usage_probe.cjs');
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-claude-grant-'));
-  const env = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN'].map(k => [k,process.env[k]]);
+  const dir = tempDir(t, 'usage-claude-grant');
   const config = path.join(dir,'.claude.json'), credentials = path.join(dir,'.credentials.json');
   const account = (org,token) => {
     fs.writeFileSync(config,JSON.stringify({oauthAccount:{organizationUuid:org}}));
     fs.writeFileSync(credentials,JSON.stringify({claudeAiOauth:{accessToken:token}}));
   };
-  try {
-    process.env.CLAUDE_CONFIG_DIR = dir;
-    delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
-    account('private-org','PRIVATE_LOGIN');
-    const chosen = {id:'private-fable',type:'weekly',gives_back_weekly:true,usable_now:true,resets_left:2};
-    const data = {seven_day:{utilization:40}, limits:[
-      {kind:'weekly_scoped',percent:100,scope:{model:{display_name:'Fable'}}}],
-      cedar_ember:{eligible:true,grants:[chosen,{id:'other',type:'weekly',usable_now:true,resets_left:1}]}};
-    const writes = [];
-    let result = 'reset';
-    const fetch = async (url, request) => {
-      if (!request.body) return data;
-      writes.push({url,request});
-      if (result === 'lost') throw new Error('private-error');
-      return {result};
-    };
-    const version = '2.1.316';
-    const usage = await claude(fetch,{version});
-    assert.ok(!JSON.stringify(usage).toLowerCase().includes('private'));
-    const key = usage.claudeResets[0].key;
-    assert.match(key,/^[a-f0-9]{64}$/);
-    assert.equal(writes.length,0);
-    const claim = () => consumeClaudeReset(key, version, fetch);
-    account('switched-org','PRIVATE_LOGIN');
-    assert.equal(await claim(),'changed');
-    account('private-org','OTHER_LOGIN');
-    assert.equal(await claim(),'changed');
-    account('private-org','PRIVATE_LOGIN');
-    chosen.resets_left = 1;
-    assert.equal(await claim(),'changed');
-    chosen.resets_left = 2;
-    data.limits[0].percent = 20;
-    assert.equal(await claim(),'changed');
-    data.limits[0].percent = 100;
-    data.seven_day.utilization = 100;
-    assert.equal(await claim(),'changed');
-    data.seven_day.utilization = 40;
-    chosen.paused = true;
-    assert.equal(await claim(),'changed');
-    chosen.paused = false;
-    assert.equal(writes.length,0);
-    result = 'lost';
-    assert.equal(await claim(),'unknown');
-    assert.equal(writes.length,1);
-    result = 'reset';
-    assert.equal(await claim(),'reset');
-    assert.equal(writes.length,2);
-    const {url,request} = writes[0];
-    assert.equal(url,'https://api.anthropic.com/api/organizations/private-org/reset_rate_limits');
-    assert.equal(request.body.program,'cedar_ember');
-    assert.equal(request.body.grant_id,chosen.id);
-    assert.equal(request.token,'PRIVATE_LOGIN');
-    assert.match(request.headers['User-Agent'],/2\.1\.316/);
-    assert.match(request.body.request_id,/^[a-f0-9-]{36}$/);
-    assert.equal(writes[1].request.body.request_id,request.body.request_id);
-    for (const [raw, expected] of [['cooldown','cooldown'],['already_used','alreadyRedeemed'],
-      ['not_limited','nothingToReset'],['ineligible','noCredit'],['unexpected','unknown']]) {
-      result = raw;
-      assert.equal(await claim(),expected);
-    }
-    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'OVERRIDE';
-    assert.equal((await claude(fetch)).claudeResets[0].key, undefined);
-    assert.equal(await claim(),'changed');
-  } finally {
-    for (const [k,v] of env) v == null ? delete process.env[k] : process.env[k] = v;
-    fs.unlinkSync(credentials); fs.unlinkSync(config); fs.rmdirSync(dir);
+  setEnv(t, {CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_OAUTH_TOKEN: undefined});
+  account('private-org','PRIVATE_LOGIN');
+  const chosen = {id:'private-fable',type:'weekly',gives_back_weekly:true,usable_now:true,resets_left:2};
+  const data = {seven_day:{utilization:40}, limits:[
+    {kind:'weekly_scoped',percent:100,scope:{model:{display_name:'Fable'}}}],
+    cedar_ember:{eligible:true,grants:[chosen,{id:'other',type:'weekly',usable_now:true,resets_left:1}]}};
+  const writes = [];
+  let result = 'reset';
+  const fetch = async (url, request) => {
+    if (!request.body) return data;
+    writes.push({url,request});
+    if (result === 'lost') throw new Error('private-error');
+    return {result};
+  };
+  const version = '2.1.316';
+  const usage = await claude(fetch,{version});
+  assert.ok(!JSON.stringify(usage).toLowerCase().includes('private'));
+  const key = usage.claudeResets[0].key;
+  assert.match(key,/^[a-f0-9]{64}$/);
+  assert.equal(writes.length,0);
+  const claim = () => consumeClaudeReset(key, version, fetch);
+  account('switched-org','PRIVATE_LOGIN');
+  assert.equal(await claim(),'changed');
+  account('private-org','OTHER_LOGIN');
+  assert.equal(await claim(),'changed');
+  account('private-org','PRIVATE_LOGIN');
+  chosen.resets_left = 1;
+  assert.equal(await claim(),'changed');
+  chosen.resets_left = 2;
+  data.limits[0].percent = 20;
+  assert.equal(await claim(),'changed');
+  data.limits[0].percent = 100;
+  data.seven_day.utilization = 100;
+  assert.equal(await claim(),'changed');
+  data.seven_day.utilization = 40;
+  chosen.paused = true;
+  assert.equal(await claim(),'changed');
+  chosen.paused = false;
+  assert.equal(writes.length,0);
+  result = 'lost';
+  assert.equal(await claim(),'unknown');
+  assert.equal(writes.length,1);
+  result = 'reset';
+  assert.equal(await claim(),'reset');
+  assert.equal(writes.length,2);
+  const {url,request} = writes[0];
+  assert.equal(url,'https://api.anthropic.com/api/organizations/private-org/reset_rate_limits');
+  assert.equal(request.body.program,'cedar_ember');
+  assert.equal(request.body.grant_id,chosen.id);
+  assert.equal(request.token,'PRIVATE_LOGIN');
+  assert.match(request.headers['User-Agent'],/2\.1\.316/);
+  assert.match(request.body.request_id,/^[a-f0-9-]{36}$/);
+  assert.equal(writes[1].request.body.request_id,request.body.request_id);
+  for (const [raw, expected] of [['cooldown','cooldown'],['already_used','alreadyRedeemed'],
+    ['not_limited','nothingToReset'],['ineligible','noCredit'],['unexpected','unknown']]) {
+    result = raw;
+    assert.equal(await claim(),expected);
   }
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = 'OVERRIDE';
+  assert.equal((await claude(fetch)).claudeResets[0].key, undefined);
+  assert.equal(await claim(),'changed');
 });
 
 test('Claude accepts zero utilization and ignores account fields', () => {
@@ -505,27 +485,8 @@ test('Claude plans with and without a five-hour limit report only the meters the
   }
 });
 
-for (const framed of [false, true]) {
-  test(`RPC drains final ${framed ? 'Content-Length' : 'JSONL'} response after process exit`, async t => {
-    const {EventEmitter} = require('node:events');
-    const {PassThrough} = require('node:stream');
-    const child = new EventEmitter();
-    child.stdin = new PassThrough();
-    child.stdout = new PassThrough();
-    t.mock.method(require('node:child_process'), 'spawn', () => {
-      queueMicrotask(() => {
-        child.emit('exit', 0);
-        const body = JSON.stringify({id: 2, result: {ok: true}});
-        child.stdout.end(framed ? `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}` : body + '\n');
-        child.emit('close', 0);
-      });
-      return child;
-    });
-    assert.deepEqual(await rpc('agent', [], 'account/get', framed, false), {ok: true});
-  });
-}
-
-test('RPC rejects a closed process without a response', async t => {
+// Every process started in the test exits at once, then writes [output].
+function mockAgentProcess(t, output) {
   const {EventEmitter} = require('node:events');
   const {PassThrough} = require('node:stream');
   const child = new EventEmitter();
@@ -534,11 +495,23 @@ test('RPC rejects a closed process without a response', async t => {
   t.mock.method(require('node:child_process'), 'spawn', () => {
     queueMicrotask(() => {
       child.emit('exit', 0);
-      child.stdout.end();
+      child.stdout.end(output);
       child.emit('close', 0);
     });
     return child;
   });
+}
+
+for (const framed of [false, true]) {
+  test(`RPC drains final ${framed ? 'Content-Length' : 'JSONL'} response after process exit`, async t => {
+    const body = JSON.stringify({id: 2, result: {ok: true}});
+    mockAgentProcess(t, framed ? `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}` : body + '\n');
+    assert.deepEqual(await rpc('agent', [], 'account/get', framed, false), {ok: true});
+  });
+}
+
+test('RPC rejects a closed process without a response', async t => {
+  mockAgentProcess(t);
   await assert.rejects(rpc('agent', [], 'account/get', false, false), /unavailable/);
 });
 
@@ -564,7 +537,7 @@ test('Grok prefers current credits and keeps on-demand and prepaid separate', ()
   assert.equal(legacy.limit, 100);
 });
 
-test('Grok Build 2.0 usage JSON handles weekly/monthly plans, on-demand, and non-reported statuses', async () => {
+test('Grok Build 2.0 usage JSON handles weekly/monthly plans, on-demand, and non-reported statuses', async t => {
   const weekly = grokUsage({
     status: 'ok',
     planUsage: {
@@ -607,71 +580,64 @@ test('Grok Build 2.0 usage JSON handles weekly/monthly plans, on-demand, and non
   assert.equal(fromCli.windows[0].usedPercent, 15);
 
   // Falls back to legacy ~/.grok/auth.json + billing proxy for Grok 1.x.
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-legacy-usage-'));
-  const prevHome = process.env.GROK_HOME;
-  try {
-    process.env.GROK_HOME = dir;
-    fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
-      'https://auth.x.ai::session': {key: 'token-1'},
-    }));
-    let cliTimeout = null;
-    let fetchTimeout = null;
-    const fromLegacy = await grok('/opt/grok/bin/grok', undefined, {
-      run: async (_exe, _args, _parse, timeoutMs) => {
-        cliTimeout = timeoutMs;
-        throw new Error('unavailable');
-      },
-      fetch: async (_url, options) => {
-        fetchTimeout = options.timeoutMs;
-        return {config: {creditUsagePercent: 64}};
-      },
-    });
-    assert.equal(fromLegacy.windows[0].label, 'Included credits');
-    assert.equal(fromLegacy.windows[0].usedPercent, 64);
-    assert.ok(cliTimeout > 0 && cliTimeout <= 6000, `expected bounded CLI timeout, got ${cliTimeout}`);
-    assert.ok(fetchTimeout > 0 && fetchTimeout <= 8000, `expected bounded fallback timeout, got ${fetchTimeout}`);
-    assert.ok(cliTimeout + fetchTimeout <= 14000, `expected shared timeout budget <= 14s, got ${cliTimeout} + ${fetchTimeout}`);
+  const dir = tempDir(t, 'grok-legacy-usage');
+  setEnv(t, {GROK_HOME: dir});
+  fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({
+    'https://auth.x.ai::session': {key: 'token-1'},
+  }));
+  let cliTimeout = null;
+  let fetchTimeout = null;
+  const fromLegacy = await grok('/opt/grok/bin/grok', undefined, {
+    run: async (_exe, _args, _parse, timeoutMs) => {
+      cliTimeout = timeoutMs;
+      throw new Error('unavailable');
+    },
+    fetch: async (_url, options) => {
+      fetchTimeout = options.timeoutMs;
+      return {config: {creditUsagePercent: 64}};
+    },
+  });
+  assert.equal(fromLegacy.windows[0].label, 'Included credits');
+  assert.equal(fromLegacy.windows[0].usedPercent, 64);
+  assert.ok(cliTimeout > 0 && cliTimeout <= 6000, `expected bounded CLI timeout, got ${cliTimeout}`);
+  assert.ok(fetchTimeout > 0 && fetchTimeout <= 8000, `expected bounded fallback timeout, got ${fetchTimeout}`);
+  assert.ok(cliTimeout + fetchTimeout <= 14000, `expected shared timeout budget <= 14s, got ${cliTimeout} + ${fetchTimeout}`);
 
-    // Fallback receives only the remaining shared budget after a slow CLI probe.
-    let slowFetchTimeout = null;
-    const fromSlowFallback = await grok('/opt/grok/bin/grok', undefined, {
-      timeoutMs: 1200,
-      cliTimeoutMs: 600,
+  // Fallback receives only the remaining shared budget after a slow CLI probe.
+  let slowFetchTimeout = null;
+  const fromSlowFallback = await grok('/opt/grok/bin/grok', undefined, {
+    timeoutMs: 1200,
+    cliTimeoutMs: 600,
+    run: async () => {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      throw new Error('unavailable');
+    },
+    fetch: async (_url, options) => {
+      slowFetchTimeout = options.timeoutMs;
+      return {config: {creditUsagePercent: 25}};
+    },
+  });
+  assert.equal(fromSlowFallback.windows[0].usedPercent, 25);
+  assert.ok(slowFetchTimeout > 250 && slowFetchTimeout <= 1100, `expected remaining budget, got ${slowFetchTimeout}`);
+
+  // Exhausting the shared budget during the CLI attempt skips the fallback fetch.
+  let fetchCalled = false;
+  await assert.rejects(
+    grok('/opt/grok/bin/grok', undefined, {
+      timeoutMs: 300,
+      cliTimeoutMs: 300,
       run: async () => {
-        await new Promise(resolve => setTimeout(resolve, 150));
+        await new Promise(resolve => setTimeout(resolve, 80));
         throw new Error('unavailable');
       },
-      fetch: async (_url, options) => {
-        slowFetchTimeout = options.timeoutMs;
-        return {config: {creditUsagePercent: 25}};
+      fetch: async () => {
+        fetchCalled = true;
+        return {config: {creditUsagePercent: 10}};
       },
-    });
-    assert.equal(fromSlowFallback.windows[0].usedPercent, 25);
-    assert.ok(slowFetchTimeout > 250 && slowFetchTimeout <= 1100, `expected remaining budget, got ${slowFetchTimeout}`);
-
-    // Exhausting the shared budget during the CLI attempt skips the fallback fetch.
-    let fetchCalled = false;
-    await assert.rejects(
-      grok('/opt/grok/bin/grok', undefined, {
-        timeoutMs: 300,
-        cliTimeoutMs: 300,
-        run: async () => {
-          await new Promise(resolve => setTimeout(resolve, 80));
-          throw new Error('unavailable');
-        },
-        fetch: async () => {
-          fetchCalled = true;
-          return {config: {creditUsagePercent: 10}};
-        },
-      }),
-      /timeout/,
-    );
-    assert.equal(fetchCalled, false);
-  } finally {
-    prevHome == null ? delete process.env.GROK_HOME : process.env.GROK_HOME = prevHome;
-    fs.rmSync(dir, {recursive: true, force: true});
-  }
+    }),
+    /timeout/,
+  );
+  assert.equal(fetchCalled, false);
 });
 
 test('Cursor reports a restriction without inventing a percentage', () => {
@@ -739,52 +705,45 @@ test('OpenRouter and Nous expose balances without inventing allowances', () => {
   assert.equal(r.windows[2].usedPercent, 20);
 });
 
-test('Pi Sign in with ChatGPT reads the plan through a Codex sign-in for the same user', async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
+test('Pi Sign in with ChatGPT reads the plan through a Codex sign-in for the same user', async t => {
   const {providerUsage} = require('../../assets/scripts/agent_usage_probe.cjs');
   const jwt = claims => ['e30', Buffer.from(JSON.stringify(claims)).toString('base64url'), 'SIG'].join('.');
   const codex = (user, exp) => jwt({exp, 'https://api.openai.com/auth': {chatgpt_account_id: `ACCOUNT_${user}`, user_id: user}});
   const later = Math.floor(Date.now() / 1000) + 3600;
   const direct = jwt({exp: later, scope: 'openid offline_access resource.invoke chatgpt.tokens.use.direct'});
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-chatgpt-plan-'));
-  const previous = process.env.CODEX_HOME;
-  try {
-    process.env.CODEX_HOME = dir;
-    fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({tokens: {access_token: codex('user-me', later), account_id: 'CLI_ACCOUNT'}}));
-    const accounts = [['openai', {type: 'oauth', access: direct}],
-      ['openai-codex', {type: 'oauth', access: codex('user-other', later)}],
-      ['openai-codex', {type: 'oauth', access: codex('user-me', 1)}]];
-    const requests = [];
-    const fetch = async (url, options) => {
-      requests.push([url, options.token, options.headers?.['ChatGPT-Account-Id']]);
-      if (url === 'https://api.openai.com/v1/me') return {id: 'user-me', email: 'SECRET'};
-      return {rate_limit: {secondary_window: {used_percent: 26, limit_window_seconds: 604800}}};
-    };
-    const r = await providerUsage('openai', accounts[0][1], fetch, accounts);
-    assert.deepEqual(r.windows.map(w => [w.label, w.usedPercent]), [['Weekly', 26]]);
-    // Another user's sign-in and an expired one are skipped for Codex CLI's.
-    assert.deepEqual(requests, [['https://api.openai.com/v1/me', direct, undefined],
-      ['https://chatgpt.com/backend-api/wham/usage', codex('user-me', later), 'CLI_ACCOUNT']]);
-    assert.ok(!JSON.stringify(r).includes('SECRET'));
+  const dir = tempDir(t, 'usage-chatgpt-plan');
+  setEnv(t, {CODEX_HOME: dir});
+  fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({tokens: {access_token: codex('user-me', later), account_id: 'CLI_ACCOUNT'}}));
+  const accounts = [['openai', {type: 'oauth', access: direct}],
+    ['openai-codex', {type: 'oauth', access: codex('user-other', later)}],
+    ['openai-codex', {type: 'oauth', access: codex('user-me', 1)}]];
+  const requests = [];
+  const fetch = async (url, options) => {
+    requests.push([url, options.token, options.headers?.['ChatGPT-Account-Id']]);
+    if (url === 'https://api.openai.com/v1/me') return {id: 'user-me', email: 'SECRET'};
+    return {rate_limit: {secondary_window: {used_percent: 26, limit_window_seconds: 604800}}};
+  };
+  const r = await providerUsage('openai', accounts[0][1], fetch, accounts);
+  assert.deepEqual(r.windows.map(w => [w.label, w.usedPercent]), [['Weekly', 26]]);
+  // Another user's sign-in and an expired one are skipped for Codex CLI's.
+  assert.deepEqual(requests, [['https://api.openai.com/v1/me', direct, undefined],
+    ['https://chatgpt.com/backend-api/wham/usage', codex('user-me', later), 'CLI_ACCOUNT']]);
+  assert.ok(!JSON.stringify(r).includes('SECRET'));
 
-    fs.rmSync(path.join(dir, 'auth.json'));
-    requests.length = 0;
-    assert.deepEqual(await providerUsage('openai', accounts[0][1], fetch, accounts), {windows: [], status: 'notReported'});
-    assert.equal(requests.length, 1);
+  fs.rmSync(path.join(dir, 'auth.json'));
+  requests.length = 0;
+  assert.deepEqual(await providerUsage('openai', accounts[0][1], fetch, accounts), {windows: [], status: 'notReported'});
+  assert.equal(requests.length, 1);
 
-    // A Codex-style OpenAI sign-in still reads its own account.
-    requests.length = 0;
-    await providerUsage('openai', {type: 'oauth', access: codex('user-me', later)}, fetch, accounts);
-    assert.deepEqual(requests, [['https://chatgpt.com/backend-api/wham/usage', codex('user-me', later), 'ACCOUNT_user-me']]);
+  // A Codex-style OpenAI sign-in still reads its own account.
+  requests.length = 0;
+  await providerUsage('openai', {type: 'oauth', access: codex('user-me', later)}, fetch, accounts);
+  assert.deepEqual(requests, [['https://chatgpt.com/backend-api/wham/usage', codex('user-me', later), 'ACCOUNT_user-me']]);
 
-    // A scope claim sent as an array is read the same way.
-    requests.length = 0;
-    await providerUsage('openai', {type: 'oauth', access: jwt({exp: later, scope: ['openid', 'chatgpt.tokens.use.direct']})}, fetch, []);
-    assert.equal(requests[0][0], 'https://api.openai.com/v1/me');
-  } finally {
-    previous == null ? delete process.env.CODEX_HOME : process.env.CODEX_HOME = previous;
-    fs.rmSync(dir, {recursive: true, force: true});
-  }
+  // A scope claim sent as an array is read the same way.
+  requests.length = 0;
+  await providerUsage('openai', {type: 'oauth', access: jwt({exp: later, scope: ['openid', 'chatgpt.tokens.use.direct']})}, fetch, []);
+  assert.equal(requests[0][0], 'https://api.openai.com/v1/me');
 });
 
 for (const id of ['pi', 'opencode', 'hermes']) {
@@ -806,31 +765,21 @@ for (const id of ['pi', 'opencode', 'hermes']) {
   });
 }
 
-test('saved accounts stay scoped to each tool and Hermes deduplicates its pool', () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monkeyssh-accounts-'));
-  const keys = ['PI_CODING_AGENT_DIR', 'XDG_DATA_HOME', 'HERMES_HOME', 'OPENCODE_AUTH_CONTENT'];
-  const previous = Object.fromEntries(keys.map(k => [k, process.env[k]]));
-  try {
-    delete process.env.OPENCODE_AUTH_CONTENT;
-    process.env.PI_CODING_AGENT_DIR = path.join(dir, 'pi');
-    process.env.XDG_DATA_HOME = path.join(dir, 'data');
-    process.env.HERMES_HOME = path.join(dir, 'hermes');
-    for (const d of ['pi', 'data/opencode', 'hermes']) fs.mkdirSync(path.join(dir, d), {recursive: true});
-    fs.writeFileSync(path.join(dir, 'pi/auth.json'), JSON.stringify({anthropic: {type: 'oauth', access: 'PI'}}));
-    fs.writeFileSync(path.join(dir, 'data/opencode/auth.json'), JSON.stringify({openai: {type: 'oauth', access: 'OPENCODE'}}));
-    fs.writeFileSync(path.join(dir, 'hermes/auth.json'), JSON.stringify({providers: {nous: {access_token: 'HERMES'}},
-      credential_pool: {nous: [{access_token: 'HERMES'}, {access_token: 'SECOND'}]}}));
-    assert.deepEqual(configuredAccounts('pi').map(([, c]) => c.access), ['PI']);
-    assert.deepEqual(configuredAccounts('opencode').map(([, c]) => c.access), ['OPENCODE']);
-    assert.deepEqual(configuredAccounts('hermes').map(([, c]) => c.access_token), ['HERMES', 'SECOND']);
-    // Unknown or non-multi-provider agents must never fall through to Hermes accounts.
-    for (const other of ['unknown-agent', 'claude', 'toString', '__proto__', '']) {
-      assert.deepEqual(configuredAccounts(other), []);
-    }
-  } finally {
-    for (const key of keys) previous[key] == null ? delete process.env[key] : process.env[key] = previous[key];
-    fs.rmSync(dir, {recursive: true, force: true});
+test('saved accounts stay scoped to each tool and Hermes deduplicates its pool', t => {
+  const dir = tempDir(t, 'accounts');
+  setEnv(t, {OPENCODE_AUTH_CONTENT: undefined, PI_CODING_AGENT_DIR: path.join(dir, 'pi'),
+    XDG_DATA_HOME: path.join(dir, 'data'), HERMES_HOME: path.join(dir, 'hermes')});
+  for (const d of ['pi', 'data/opencode', 'hermes']) fs.mkdirSync(path.join(dir, d), {recursive: true});
+  fs.writeFileSync(path.join(dir, 'pi/auth.json'), JSON.stringify({anthropic: {type: 'oauth', access: 'PI'}}));
+  fs.writeFileSync(path.join(dir, 'data/opencode/auth.json'), JSON.stringify({openai: {type: 'oauth', access: 'OPENCODE'}}));
+  fs.writeFileSync(path.join(dir, 'hermes/auth.json'), JSON.stringify({providers: {nous: {access_token: 'HERMES'}},
+    credential_pool: {nous: [{access_token: 'HERMES'}, {access_token: 'SECOND'}]}}));
+  assert.deepEqual(configuredAccounts('pi').map(([, c]) => c.access), ['PI']);
+  assert.deepEqual(configuredAccounts('opencode').map(([, c]) => c.access), ['OPENCODE']);
+  assert.deepEqual(configuredAccounts('hermes').map(([, c]) => c.access_token), ['HERMES', 'SECOND']);
+  // Unknown or non-multi-provider agents must never fall through to Hermes accounts.
+  for (const other of ['unknown-agent', 'claude', 'toString', '__proto__', '']) {
+    assert.deepEqual(configuredAccounts(other), []);
   }
 });
 
@@ -872,64 +821,56 @@ test('formatWindowDuration maps standard and fallback window labels', () => {
   }
 });
 
-test('agent-specific environment overrides stay scoped to their own probe', {skip: process.platform === 'win32'}, async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
+test('agent-specific environment overrides stay scoped to their own probe', {skip: process.platform === 'win32'}, async t => {
   const {probe} = require('../../assets/scripts/agent_usage_probe.cjs');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monkeyssh-probe-env-'));
-  const scopedKeys = ['COPILOT_TELEMETRY_ENABLED', 'MUSE_NO_AUTO_UPDATE', 'AGY_CLI_DISABLE_AUTO_UPDATE'];
-  const saved = Object.fromEntries(scopedKeys.map(k => [k, process.env[k]]));
-  try {
-    for (const k of scopedKeys) delete process.env[k];
+  const dir = tempDir(t, 'probe-env');
+  setEnv(t, {COPILOT_TELEMETRY_ENABLED: undefined, MUSE_NO_AUTO_UPDATE: undefined, AGY_CLI_DISABLE_AUTO_UPDATE: undefined});
 
-    // Codex receives only global defaults (NO_COLOR, OTEL_SDK_DISABLED), not other agents' vars.
-    const fakeCodex = path.join(dir, 'codex');
-    fs.writeFileSync(fakeCodex, `#!/usr/bin/env node
-      if (process.env.NO_COLOR !== '1' || process.env.OTEL_SDK_DISABLED !== 'true') process.exit(11);
-      if (process.env.COPILOT_TELEMETRY_ENABLED !== undefined ||
-          process.env.MUSE_NO_AUTO_UPDATE !== undefined ||
-          process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined) process.exit(12);
-      require('readline').createInterface({input: process.stdin}).on('line', line => {
-        const req = JSON.parse(line);
-        if (!req.id) return;
-        const result = req.id === 1 ? {} : {rateLimits: {primary: {usedPercent: 10, windowDurationMins: 300}}};
-        process.stdout.write(JSON.stringify({id: req.id, result}) + '\\n');
-      });`, {mode: 0o700});
-    const codexResult = await probe('codex', fakeCodex);
-    assert.equal(codexResult.status, 'available');
-    assert.equal(codexResult.windows[0].usedPercent, 10);
+  // Codex receives only global defaults (NO_COLOR, OTEL_SDK_DISABLED), not other agents' vars.
+  const fakeCodex = path.join(dir, 'codex');
+  fs.writeFileSync(fakeCodex, `#!/usr/bin/env node
+    if (process.env.NO_COLOR !== '1' || process.env.OTEL_SDK_DISABLED !== 'true') process.exit(11);
+    if (process.env.COPILOT_TELEMETRY_ENABLED !== undefined ||
+        process.env.MUSE_NO_AUTO_UPDATE !== undefined ||
+        process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined) process.exit(12);
+    require('readline').createInterface({input: process.stdin}).on('line', line => {
+      const req = JSON.parse(line);
+      if (!req.id) return;
+      const result = req.id === 1 ? {} : {rateLimits: {primary: {usedPercent: 10, windowDurationMins: 300}}};
+      process.stdout.write(JSON.stringify({id: req.id, result}) + '\\n');
+    });`, {mode: 0o700});
+  const codexResult = await probe('codex', fakeCodex);
+  assert.equal(codexResult.status, 'available');
+  assert.equal(codexResult.windows[0].usedPercent, 10);
 
-    // Copilot receives COPILOT_TELEMETRY_ENABLED=false without Muse/Agy overrides.
-    const fakeCopilot = path.join(dir, 'copilot');
-    fs.writeFileSync(fakeCopilot, `#!/usr/bin/env node
-      if (process.env.NO_COLOR !== '1' || process.env.OTEL_SDK_DISABLED !== 'true') process.exit(21);
-      if (process.env.COPILOT_TELEMETRY_ENABLED !== 'false') process.exit(22);
-      if (process.env.MUSE_NO_AUTO_UPDATE !== undefined ||
-          process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined) process.exit(23);
-      process.stdin.once('data', () => {
-        const body = JSON.stringify({jsonrpc: '2.0', id: 2, result: {
-          quotaSnapshots: {premium_interactions: {remainingPercentage: 80, entitlementRequests: 100}},
-        }});
-        process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body);
-      });`, {mode: 0o700});
-    const copilotResult = await probe('copilot', fakeCopilot);
-    assert.equal(copilotResult.status, 'available');
-    assert.equal(copilotResult.windows[0].usedPercent, 20);
+  // Copilot receives COPILOT_TELEMETRY_ENABLED=false without Muse/Agy overrides.
+  const fakeCopilot = path.join(dir, 'copilot');
+  fs.writeFileSync(fakeCopilot, `#!/usr/bin/env node
+    if (process.env.NO_COLOR !== '1' || process.env.OTEL_SDK_DISABLED !== 'true') process.exit(21);
+    if (process.env.COPILOT_TELEMETRY_ENABLED !== 'false') process.exit(22);
+    if (process.env.MUSE_NO_AUTO_UPDATE !== undefined ||
+        process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined) process.exit(23);
+    process.stdin.once('data', () => {
+      const body = JSON.stringify({jsonrpc: '2.0', id: 2, result: {
+        quotaSnapshots: {premium_interactions: {remainingPercentage: 80, entitlementRequests: 100}},
+      }});
+      process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body);
+    });`, {mode: 0o700});
+  const copilotResult = await probe('copilot', fakeCopilot);
+  assert.equal(copilotResult.status, 'available');
+  assert.equal(copilotResult.windows[0].usedPercent, 20);
 
-    // Muse receives MUSE_NO_AUTO_UPDATE=1 without Copilot/Agy overrides.
-    const fakeMuse = path.join(dir, 'muse');
-    fs.writeFileSync(fakeMuse, `#!/usr/bin/env node
-      if (process.env.NO_COLOR !== '1' || process.env.OTEL_SDK_DISABLED !== 'true') process.exit(31);
-      if (process.env.MUSE_NO_AUTO_UPDATE !== '1') process.exit(32);
-      if (process.env.COPILOT_TELEMETRY_ENABLED !== undefined ||
-          process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined) process.exit(33);
-      process.stdout.write(JSON.stringify({window: {usedPercent: 15, windowDurationMins: 300}}) + '\\n');`, {mode: 0o700});
-    const museResult = await probe('muse', fakeMuse);
-    assert.equal(museResult.status, 'available');
-    assert.equal(museResult.windows[0].usedPercent, 15);
-  } finally {
-    for (const k of scopedKeys) saved[k] == null ? delete process.env[k] : process.env[k] = saved[k];
-    fs.rmSync(dir, {recursive: true, force: true});
-  }
+  // Muse receives MUSE_NO_AUTO_UPDATE=1 without Copilot/Agy overrides.
+  const fakeMuse = path.join(dir, 'muse');
+  fs.writeFileSync(fakeMuse, `#!/usr/bin/env node
+    if (process.env.NO_COLOR !== '1' || process.env.OTEL_SDK_DISABLED !== 'true') process.exit(31);
+    if (process.env.MUSE_NO_AUTO_UPDATE !== '1') process.exit(32);
+    if (process.env.COPILOT_TELEMETRY_ENABLED !== undefined ||
+        process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined) process.exit(33);
+    process.stdout.write(JSON.stringify({window: {usedPercent: 15, windowDurationMins: 300}}) + '\\n');`, {mode: 0o700});
+  const museResult = await probe('muse', fakeMuse);
+  assert.equal(museResult.status, 'available');
+  assert.equal(museResult.windows[0].usedPercent, 15);
 });
 
 test('Hermes accounts come from the home Hermes uses on each platform', () => {
@@ -1206,39 +1147,30 @@ test('Antigravity runs `agy -p /usage --output-format json` on 1.1.11+ and stops
   }
 });
 
-
-test('OpenCode matches inline auth precedence, BOM files, and credential read failures', async () => {
-  const fs = require('fs'), os = require('os'), path = require('path');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'monkeyssh-opencode-auth-'));
-  const previous = {XDG_DATA_HOME: process.env.XDG_DATA_HOME, OPENCODE_AUTH_CONTENT: process.env.OPENCODE_AUTH_CONTENT};
-  try {
-    process.env.XDG_DATA_HOME = dir;
-    delete process.env.OPENCODE_AUTH_CONTENT;
-    assert.deepEqual(configuredAccounts('opencode'), []);
-    fs.mkdirSync(path.join(dir, 'opencode'));
-    const file = path.join(dir, 'opencode', 'auth.json');
-    fs.writeFileSync(file, '\uFEFF' + JSON.stringify({openai: {type: 'oauth', access: 'FILE'}}));
-    assert.equal(configuredAccounts('opencode')[0][1].access, 'FILE');
-    process.env.OPENCODE_AUTH_CONTENT = JSON.stringify({anthropic: {type: 'oauth', access: 'INLINE'}});
-    assert.equal(configuredAccounts('opencode')[0][1].access, 'INLINE');
-    process.env.OPENCODE_AUTH_CONTENT = '{';
-    assert.equal(configuredAccounts('opencode')[0][1].access, 'FILE');
-    process.env.OPENCODE_AUTH_CONTENT = '{}';
-    assert.deepEqual(configuredAccounts('opencode'), []);
-    delete process.env.OPENCODE_AUTH_CONTENT;
-    fs.writeFileSync(file, JSON.stringify({custom: {type: 'wellknown', key: 'KEY', token: 'TOKEN'}}));
-    assert.equal((await multiProvider('opencode')).notices[0].status, 'notReported');
-    for (const malformed of ['{', 'null', '[]']) {
-      fs.writeFileSync(file, malformed);
-      assert.deepEqual(await require('../../assets/scripts/agent_usage_probe.cjs').probe('opencode', ''), {status: 'unavailable'});
-    }
-    fs.rmSync(file);
-    fs.mkdirSync(file);
-    assert.throws(() => configuredAccounts('opencode'), /unavailable/);
-  } finally {
-    for (const [key, value] of Object.entries(previous)) value == null ? delete process.env[key] : process.env[key] = value;
-    fs.rmSync(dir, {recursive: true, force: true});
+test('OpenCode matches inline auth precedence, BOM files, and credential read failures', async t => {
+  const dir = tempDir(t, 'opencode-auth');
+  setEnv(t, {XDG_DATA_HOME: dir, OPENCODE_AUTH_CONTENT: undefined});
+  assert.deepEqual(configuredAccounts('opencode'), []);
+  fs.mkdirSync(path.join(dir, 'opencode'));
+  const file = path.join(dir, 'opencode', 'auth.json');
+  fs.writeFileSync(file, '\uFEFF' + JSON.stringify({openai: {type: 'oauth', access: 'FILE'}}));
+  assert.equal(configuredAccounts('opencode')[0][1].access, 'FILE');
+  process.env.OPENCODE_AUTH_CONTENT = JSON.stringify({anthropic: {type: 'oauth', access: 'INLINE'}});
+  assert.equal(configuredAccounts('opencode')[0][1].access, 'INLINE');
+  process.env.OPENCODE_AUTH_CONTENT = '{';
+  assert.equal(configuredAccounts('opencode')[0][1].access, 'FILE');
+  process.env.OPENCODE_AUTH_CONTENT = '{}';
+  assert.deepEqual(configuredAccounts('opencode'), []);
+  delete process.env.OPENCODE_AUTH_CONTENT;
+  fs.writeFileSync(file, JSON.stringify({custom: {type: 'wellknown', key: 'KEY', token: 'TOKEN'}}));
+  assert.equal((await multiProvider('opencode')).notices[0].status, 'notReported');
+  for (const malformed of ['{', 'null', '[]']) {
+    fs.writeFileSync(file, malformed);
+    assert.deepEqual(await require('../../assets/scripts/agent_usage_probe.cjs').probe('opencode', ''), {status: 'unavailable'});
   }
+  fs.rmSync(file);
+  fs.mkdirSync(file);
+  assert.throws(() => configuredAccounts('opencode'), /unavailable/);
 });
 
 test('Muse usage reads the subscription window and weekly allowance', () => {

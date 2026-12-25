@@ -312,9 +312,7 @@ class GitDiffTest(unittest.TestCase):
             ('README.md', '../../docs/daemon.md', False, False),
         ]:
             with self.subTest(source=source, target=target):
-                self.write('remote/monkeymux/' + source, 'fixture')
-                self.git('add', '.')
-                self.git('commit', '-qm', 'daemon input')
+                self.commit('remote/monkeymux/' + source, 'fixture', 'daemon input')
                 base = self.git('rev-parse', 'HEAD')
                 dest = self.root / 'remote/monkeymux' / target
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -338,20 +336,15 @@ class GitDiffTest(unittest.TestCase):
         return result, dict(line.split('=', 1) for line in output.read_text().splitlines())
 
     def test_security_fetches_older_before_commit_in_shallow_multicommit_push(self):
-        self.write('pubspec.lock', 'changed dependency')
-        self.git('add', '.')
-        self.git('commit', '-qm', 'dependency update')
+        self.commit('pubspec.lock', 'changed dependency', 'dependency update')
         for index in range(3):
-            self.write('docs/new.md', str(index))
-            self.git('add', '.')
-            self.git('commit', '-qm', 'documentation update')
+            self.commit('docs/new.md', str(index), 'documentation update')
         origin = self.root
         clone = origin / 'shallow'
         self.git('clone', '--depth=2', origin.as_uri(), str(clone))
         self.root = clone
         self.assertEqual(self.git('rev-parse', '--is-shallow-repository'), 'true')
-        self.assertNotEqual(subprocess.run(['git', 'cat-file', '-e', self.base], cwd=clone,
-                                          capture_output=True).returncode, 0)
+        self.assertFalse(self.has_commit(self.base))
         head = self.git('rev-parse', 'HEAD')
         result, outputs = self.resolve_security_commits(self.base, head)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -377,17 +370,13 @@ class GitDiffTest(unittest.TestCase):
         result, outputs = self.resolve_security_commits('0' * 40, self.base)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(outputs['base'], '')
-        self.write('README.md', 'documentation')
-        self.git('add', '.')
-        self.git('commit', '-qm', 'second commit')
+        self.commit('README.md', 'documentation', 'second commit')
         result, outputs = self.resolve_security_commits('0' * 40, self.git('rev-parse', 'HEAD'))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(outputs['base'], self.base)
 
     def test_nul_separation_prevents_newlines_in_names_from_inventing_paths(self):
-        self.write('docs/newline\nlib/fake.dart', 'documentation')
-        self.git('add', '.')
-        self.git('commit', '-qm', 'newline')
+        self.commit('docs/newline\nlib/fake.dart', 'documentation', 'newline')
         # It is a .dart path, so analysis is conservative, but it must not
         # invent a native path from the newline inside a single filename.
         result = self.classify()

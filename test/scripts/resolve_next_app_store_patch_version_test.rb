@@ -309,22 +309,7 @@ class AppStorePatchVersionTest < Minitest::Test
   end
 
   def test_prepare_cancels_review_and_advances_exact_version
-    reviewed = fake_version('0.2.1', 'WAITING_FOR_REVIEW')
-    ready_submissions = []
-    submission = FakeReviewSubmission.new(
-      version: reviewed,
-      on_cancel: lambda do |version|
-        ready_submissions << FakeReadyReviewSubmission.new(
-          id: 'ready-after-cancel',
-          items: [FakeReviewSubmissionItem.new(id: 'item-1', app_store_version: version)]
-        )
-      end
-    )
-    app = FakeAppStoreApp.new(
-      versions: [reviewed],
-      submission: submission,
-      ready_submissions: ready_submissions
-    )
+    reviewed, submission, app = version_in_review
 
     result = prepare(
       app: app,
@@ -340,22 +325,7 @@ class AppStorePatchVersionTest < Minitest::Test
   end
 
   def test_prepare_cancels_review_for_same_exact_version
-    reviewed = fake_version('0.2.1', 'WAITING_FOR_REVIEW')
-    ready_submissions = []
-    submission = FakeReviewSubmission.new(
-      version: reviewed,
-      on_cancel: lambda do |version|
-        ready_submissions << FakeReadyReviewSubmission.new(
-          id: 'ready-after-cancel',
-          items: [FakeReviewSubmissionItem.new(id: 'item-1', app_store_version: version)]
-        )
-      end
-    )
-    app = FakeAppStoreApp.new(
-      versions: [reviewed],
-      submission: submission,
-      ready_submissions: ready_submissions
-    )
+    reviewed, submission, app = version_in_review
 
     result = prepare(
       app: app,
@@ -586,6 +556,28 @@ class AppStorePatchVersionTest < Minitest::Test
   end
 
   private
+
+  # An app whose version is in review; canceling the review leaves its item
+  # in a submission that is ready.
+  def version_in_review
+    reviewed = fake_version('0.2.1', 'WAITING_FOR_REVIEW')
+    ready_submissions = []
+    submission = FakeReviewSubmission.new(
+      version: reviewed,
+      on_cancel: lambda do |version|
+        ready_submissions << FakeReadyReviewSubmission.new(
+          id: 'ready-after-cancel',
+          items: [FakeReviewSubmissionItem.new(id: 'item-1', app_store_version: version)]
+        )
+      end
+    )
+    app = FakeAppStoreApp.new(
+      versions: [reviewed],
+      submission: submission,
+      ready_submissions: ready_submissions
+    )
+    [reviewed, submission, app]
+  end
 
   def resolve(base_version, versions, requested_version: nil)
     AppStorePatchVersion.resolve(
