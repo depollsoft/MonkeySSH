@@ -1,0 +1,209 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[2] / 'scripts' / 'flutter_test_warm.py'
+spec = importlib.util.spec_from_file_location('flutter_test_warm', SCRIPT)
+warm = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(warm)
+
+# Speaks the protocol of Flutter's compiler. It records every request, lists the
+# sources in sources.txt that it has not listed before, and fails while a file
+# named `broken` exists.
+FAKE_COMPILER = '''
+import pathlib, sys, uuid
+root = pathlib.Path(sys.argv[1])
+output = sys.argv[sys.argv.index('--output-dill') + 1]
+quiet = '--no-print-incremental-dependencies' in sys.argv
+listed = set()
+log = open(root / 'requests.txt', 'a')
+def say(text):
+    print(text, flush=True)
+while True:
+    line = sys.stdin.readline().strip()
+    if not line:
+        break
+    log.write(line + '\\n')
+    if line.startswith('recompile '):
+        _, uri, end = line.split()
+        while (item := sys.stdin.readline().strip()) != end:
+            log.write('  ' + item + '\\n')
+    elif line.startswith('compile '):
+        uri = line.split()[1]
+    else:
+        if line == 'reject':
+            key = uuid.uuid4()
+            say(f'result {key}'); say(key)
+        log.flush()
+        continue
+    log.flush()
+    broken = (root / 'broken').exists()
+    key = uuid.uuid4()
+    say(f'result {key}')
+    if broken:
+        say('a.dart:1:1: Error: broken')
+    say(key)
+    for source in [uri, *(root / 'sources.txt').read_text().split()]:
+        if source not in listed and not quiet:
+            listed.add(source)
+            say('+' + source)
+    pathlib.Path(output).write_text('kernel')
+    say(f'{key} {output} {int(broken)}')
+'''
+
+
+@unittest.skipIf(os.name == 'nt', 'Windows uses flutter_test_fast.py')
+class CompilerTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        for name in ('lib', 'test', '.dart_tool', 'build/test_warm'):
+            (self.root / name).mkdir(parents=True)
+        (self.root / '.dart_tool' / 'package_config.json').write_text(json.dumps({'packages': [
+            {'name': 'app', 'rootUri': '../', 'packageUri': 'lib/'},
+            {'name': 'elsewhere', 'rootUri': 'file:///opt/elsewhere', 'packageUri': 'lib/'},
+        ]}))
+        self.library = self.root / 'lib' / 'a.dart'
+        self.library.write_text('one')
+        self.main = self.root / 'build' / 'test_warm' / 'main.dart'
+        self.main.write_text('main')
+        self.sources('package:app/a.dart', 'package:elsewhere/b.dart', 'dart:core')
+        fake = self.root / 'fake.py'
+        fake.write_text(FAKE_COMPILER)
+        self.compiler = warm.Compiler(self.root, [
+            sys.executable, str(fake), str(self.root),
+            '--no-print-incremental-dependencies', '--output-dill', 'x'])
+        self.addCleanup(self.compiler.process.stdin.close)
+        self.addCleanup(self.compiler.process.stdout.close)
+        self.addCleanup(self.compiler.close)
+        time.sleep(0.02)
+
+    def sources(self, *uris):
+        (self.root / 'sources.txt').write_text('\n'.join(uris))
+
+    def sent(self):
+        """Compile and return the files the compiler was told to read again."""
+        log = self.root / 'requests.txt'
+        before = len(log.read_text().splitlines()) if log.exists() else 0
+        kernel, errors = self.compiler.compile(self.main)
+        lines = log.read_text().splitlines()[before:]
+        return kernel, errors, [line.strip() for line in lines
+                                if line.startswith('  ') and line.strip() != self.main.as_uri()]
+
+    def test_only_sends_what_changed(self):
+        self.assertTrue(self.sent()[0].is_file())
+        self.assertEqual(self.sent()[2], [])
+        self.library.write_text('two')
+        self.assertEqual(self.sent()[2], ['package:app/a.dart'])
+        self.assertEqual(self.sent()[2], [])
+
+    def test_notices_an_edit_that_kept_its_size_and_time(self):
+        self.sent()
+        before = self.library.stat()
+        self.library.write_text('two')
+        os.utime(self.library, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(self.sent()[2], ['package:app/a.dart'])
+
+    def test_notices_a_deleted_file(self):
+        self.sent()
+        self.library.unlink()
+        self.assertEqual(self.sent()[2], ['package:app/a.dart'])
+
+    def test_keeps_sending_an_edit_until_it_compiles(self):
+        self.sent()
+        self.library.write_text('bad')
+        (self.root / 'broken').touch()
+        for _ in range(2):
+            kernel, errors, sent = self.sent()
+            self.assertIsNone(kernel)
+            self.assertIn('Error: broken', errors)
+            self.assertEqual(sent, ['package:app/a.dart'])
+        (self.root / 'broken').unlink()
+        self.assertEqual(self.sent()[2], ['package:app/a.dart'])
+        self.assertEqual(self.sent()[2], [])
+
+    def test_watches_a_file_first_seen_in_a_failed_compile(self):
+        self.sent()
+        (self.root / 'lib' / 'new.dart').write_text('new')
+        self.sources('package:app/new.dart')
+        (self.root / 'broken').touch()
+        self.sent()
+        (self.root / 'broken').unlink()
+        self.assertEqual(self.sent()[2], ['package:app/new.dart'])
+
+    def test_reads_again_what_was_written_during_the_compile(self):
+        future = time.time_ns() + 10 ** 12
+        os.utime(self.library, ns=(future, future))
+        self.sent()
+        self.assertEqual(self.sent()[2], ['package:app/a.dart'])
+
+    def test_does_not_trust_a_compiler_that_lists_no_sources(self):
+        self.compiler._read_result = lambda: ([], [], [], (str(self.compiler.output), 0))
+        with self.assertRaises(RuntimeError):
+            self.compiler.compile(self.main)
+
+
+@unittest.skipIf(os.name == 'nt', 'Windows uses flutter_test_fast.py')
+class ArgumentsTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        (self.root / 'test' / 'sub').mkdir(parents=True)
+        (self.root / 'test' / 'a_test.dart').write_text('void main() {}')
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+
+    def parse(self, *argv):
+        return warm.parse_arguments(list(argv), self.root)
+
+    def test_accepts_a_targeted_run(self):
+        args = self.parse('--no-pub', 'test/a_test.dart', '--plain-name', 'x y', '-r', 'expanded')
+        self.assertEqual((args.files, args.plain_name), (['test/a_test.dart'], ['x y']))
+
+    def test_leaves_everything_else_to_flutter(self):
+        (self.root / 'test' / 'marked_test.dart').write_text("@TestOn('linux')\nlibrary;\n")
+        (self.root / 'test' / 'sub' / 'b_test.dart').write_text('void main() {}')
+        (self.root / 'test' / 'sub' / 'flutter_test_config.dart').write_text('')
+        for argv in ([], ['test'], ['test/missing_test.dart'], ['test/marked_test.dart'],
+                     ['test/sub/b_test.dart'], ['test/a_test.dart', '--coverage'],
+                     ['test/a_test.dart', '--update-goldens'], ['test/a_test.dart', '--plain', 'x'],
+                     ['test/a_test.dart', '--dart-define=A=1'], ['/etc/hosts']):
+            with self.subTest(argv), self.assertRaises(warm.Unsupported):
+                self.parse(*argv)
+
+    def test_fingerprint_follows_packages_and_assets(self):
+        (self.root / 'art').mkdir()
+        (self.root / 'art' / 'one.png').write_text('1')
+        (self.root / 'pubspec.yaml').write_text('flutter:\n  assets:\n    - art/\n')
+        seen = {warm.fingerprint(self.root, self.root)}
+        self.assertEqual(seen, {warm.fingerprint(self.root, self.root)})
+        for path, text in (('art/one.png', '22'), ('art/two.png', '1'), ('pubspec.lock', 'x')):
+            (self.root / path).write_text(text)
+            seen.add(warm.fingerprint(self.root, self.root))
+        self.assertEqual(len(seen), 4)
+
+
+class CommandsTest(unittest.TestCase):
+    def test_reads_the_commands_of_a_verbose_run(self):
+        compiler, tester = warm.parse_commands(
+            '[  +1 ms] /sdk/dartaotruntime /sdk/frontend_server_aot.dart.snapshot --sdk-root /s '
+            '--output-dill /tmp/o.dill\n'
+            '[ ] test 0: Starting flutter_tester process with command=[/e/flutter_tester, --a, '
+            '/tmp/listener.dill], environment={A: b}\n')
+        self.assertEqual(compiler[-2:], ['--output-dill', '/tmp/o.dill'])
+        self.assertEqual(tester, ['/e/flutter_tester', '--a'])
+
+    def test_unknown_output_is_not_used(self):
+        with self.assertRaises(warm.Unsupported):
+            warm.parse_commands('something else')
+
+
+if __name__ == '__main__':
+    unittest.main()

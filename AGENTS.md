@@ -4,7 +4,7 @@
 - Use JDK 17 for Android/Gradle builds in this repo. JDK 25 fails in the Android/Kotlin toolchain with `IllegalArgumentException: 25.0.1`.
 - Analyze with `python3 scripts/dart_analyze_fast.py --fatal-infos [files]` instead of `flutter analyze`. It reports the same issues from a warm per-worktree server, in about a second instead of 5 to 40. The first call in a worktree starts the server; `--stop` ends it early.
 - On macOS, set `JAVA_HOME="$(/usr/libexec/java_home -v 17)"` before running `flutter build ...` or `./gradlew ...` for Android.
-- Run targeted tests with `python3 scripts/flutter_test_fast.py` instead of `flutter test`. It takes the same arguments and runs the same tests, but keeps the compiled app between small and large tests.
+- Run targeted tests with `python3 scripts/flutter_test_warm.py test/foo_test.dart [--plain-name ...]` instead of `flutter test`. It keeps the compiler running, so a run after an edit takes about a second or two instead of 5 to 30. Other options, whole directories, CI and Windows go to `scripts/flutter_test_fast.py`, which takes every `flutter test` argument. The compiler holds up to 2 GB until 10 idle minutes have passed; `--stop` ends it early.
 
 ## Material and Cupertino imports
 
