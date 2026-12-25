@@ -1098,7 +1098,7 @@ class AcpInlineTerminalRegistry extends ChangeNotifier {
     if (from.acpSessionId.isNotEmpty ||
         to.acpSessionId.isEmpty ||
         from.bridge != to.bridge ||
-        from.provider != to.provider) {
+        from.providerId != to.providerId) {
       return;
     }
     _opened.remove(from.value);

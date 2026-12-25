@@ -48,11 +48,7 @@ void registerAcpSessionKeysTests() {
           bridgeId: 'bridge-9',
           acpSessionId: 's',
         );
-        expect(key.host, const AcpHostKey(3));
-        expect(
-          key.bridge,
-          const AcpBridgeKey(host: AcpHostKey(3), bridgeId: 'bridge-9'),
-        );
+        expect(key.bridge, const AcpBridgeKey(hostId: 3, bridgeId: 'bridge-9'));
         expect(key.hostId, 3);
         expect(key.providerId, 'p');
       });
@@ -73,8 +69,8 @@ void registerAcpSessionKeysTests() {
 
     group('AcpBridgeKey', () {
       test('distinguishes bridges on the same host', () {
-        const a = AcpBridgeKey(host: AcpHostKey(1), bridgeId: 'a');
-        const b = AcpBridgeKey(host: AcpHostKey(1), bridgeId: 'b');
+        const a = AcpBridgeKey(hostId: 1, bridgeId: 'a');
+        const b = AcpBridgeKey(hostId: 1, bridgeId: 'b');
         expect(a, isNot(b));
         expect(a.value, isNot(b.value));
       });

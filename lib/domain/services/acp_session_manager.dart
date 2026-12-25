@@ -1165,7 +1165,7 @@ class AcpSessionManager {
     final background = selectOnSuccess && verifyResume == null
         ? null
         : _BackgroundAttach(
-            AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId),
+            AcpBridgeKey(hostId: hostId, bridgeId: bridgeId),
             sessionId: acpSessionId,
             verifyResume: verifyResume,
             stillWanted: stillWanted,
@@ -3477,9 +3477,9 @@ class AcpSessionManager {
       return;
     }
     for (final id in previousBridgeIds.reversed) {
-      final old = AcpSessionKey(
-        host: key.host,
-        provider: key.provider,
+      final old = AcpSessionKey.of(
+        hostId: key.hostId,
+        providerId: key.providerId,
         bridgeId: id,
         acpSessionId: key.acpSessionId,
       );
@@ -3563,10 +3563,7 @@ class AcpSessionManager {
     required int hostId,
     required String bridgeId,
   }) {
-    final value = AcpBridgeKey(
-      host: AcpHostKey(hostId),
-      bridgeId: bridgeId,
-    ).value;
+    final value = AcpBridgeKey(hostId: hostId, bridgeId: bridgeId).value;
     _closedWindowBridges
       ..remove(value)
       ..add(value);
@@ -3605,7 +3602,7 @@ class AcpSessionManager {
     required String bridgeId,
   }) async {
     closingMuxWindow(hostId: hostId, bridgeId: bridgeId);
-    final bridge = AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId);
+    final bridge = AcpBridgeKey(hostId: hostId, bridgeId: bridgeId);
     if (_hasBridgeWork({bridge.value})) {
       // Closing the connection fails the request the work is waiting on.
       final attachment = _attachments.remove(bridge.value);
@@ -3917,7 +3914,7 @@ class AcpSessionManager {
     if (acpSessionId.isEmpty) return;
     for (final attachment in _attachments.values) {
       if (bridgeKey != null && attachment.bridgeKey != bridgeKey) continue;
-      if (attachment.bridgeKey.host.hostId == hostId &&
+      if (attachment.bridgeKey.hostId == hostId &&
           attachment.providerId == providerId) {
         attachment.sessionPageCache.forgetSession(acpSessionId);
       }
@@ -5175,10 +5172,7 @@ class AcpSessionManager {
     bool publishProvisional = false,
     AcpPendingHandoffContext? pendingHandoffContext,
   }) async {
-    final bridgeKey = AcpBridgeKey(
-      host: AcpHostKey(hostId),
-      bridgeId: bridgeId,
-    );
+    final bridgeKey = AcpBridgeKey(hostId: hostId, bridgeId: bridgeId);
     final sharedAttachment = _liveAttachment(bridgeKey);
     final attachment =
         sharedAttachment ??
@@ -5414,7 +5408,7 @@ class AcpSessionManager {
           cancelled?.call() == true ||
           // The user closed its window: nothing failed.
           _closedWindowBridges.contains(
-            AcpBridgeKey(host: AcpHostKey(hostId), bridgeId: bridgeId).value,
+            AcpBridgeKey(hostId: hostId, bridgeId: bridgeId).value,
           ) ||
           !(startedBridge ||
               (onSessionPublished != null && reattachedId != null) ||
@@ -5673,10 +5667,7 @@ class AcpSessionManager {
     required String bridgeId,
   }) async {
     if (!startedBridge) return;
-    final bridgeKey = AcpBridgeKey(
-      host: AcpHostKey(hostId),
-      bridgeId: bridgeId,
-    );
+    final bridgeKey = AcpBridgeKey(hostId: hostId, bridgeId: bridgeId);
     final stillUsed = _controllers.values.any(
       (controller) => controller.bridgeKey == bridgeKey,
     );
@@ -17869,10 +17860,7 @@ class _SessionController {
     final hostId = _key.hostId;
     final providerId = _key.providerId;
     final bridgeId = _key.bridgeId;
-    final bridgeKey = AcpBridgeKey(
-      host: AcpHostKey(hostId),
-      bridgeId: bridgeId,
-    );
+    final bridgeKey = AcpBridgeKey(hostId: hostId, bridgeId: bridgeId);
     final usableCapabilityService =
         priorCapabilityService != null && !priorCapabilityService.isClosed
         ? priorCapabilityService
@@ -18043,10 +18031,7 @@ class _SessionController {
     final providerId = _key.providerId;
     final bridgeId = _key.bridgeId;
     final sessionId = _key.acpSessionId;
-    final bridgeKey = AcpBridgeKey(
-      host: AcpHostKey(hostId),
-      bridgeId: bridgeId,
-    );
+    final bridgeKey = AcpBridgeKey(hostId: hostId, bridgeId: bridgeId);
 
     final existing = _manager._attachments[bridgeKey.value];
     final _BridgeAttachment target;

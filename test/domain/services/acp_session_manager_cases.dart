@@ -10475,9 +10475,9 @@ void registerDomainServicesAcpSessionManagerTests() {
                 old,
                 reason: AcpDetachReason.connectionLost,
               );
-              final next = AcpSessionKey(
-                host: old.host,
-                provider: old.provider,
+              final next = AcpSessionKey.of(
+                hostId: old.hostId,
+                providerId: old.providerId,
                 bridgeId: 'new',
                 acpSessionId: old.acpSessionId,
               );
@@ -10508,9 +10508,9 @@ void registerDomainServicesAcpSessionManagerTests() {
           'a restored bridge waits for a detach already requested',
           () async {
             final old = await start(manager);
-            final next = AcpSessionKey(
-              host: old.host,
-              provider: old.provider,
+            final next = AcpSessionKey.of(
+              hostId: old.hostId,
+              providerId: old.providerId,
               bridgeId: 'new',
               acpSessionId: old.acpSessionId,
             );
@@ -10576,9 +10576,9 @@ void registerDomainServicesAcpSessionManagerTests() {
             fresh.adoptRestoredBridge(next, previousBridgeIds: [old.bridgeId]);
             for (var i = 1; i < 40; i++) {
               fresh.adoptRestoredBridge(
-                AcpSessionKey(
-                  host: next.host,
-                  provider: next.provider,
+                AcpSessionKey.of(
+                  hostId: next.hostId,
+                  providerId: next.providerId,
                   bridgeId: 'bridge-$i-new',
                   acpSessionId: 'chat-$i',
                 ),
@@ -10645,9 +10645,9 @@ void registerDomainServicesAcpSessionManagerTests() {
               custom.availableBridges
                 ..clear()
                 ..add('restored');
-              final next = AcpSessionKey(
-                host: old.host,
-                provider: old.provider,
+              final next = AcpSessionKey.of(
+                hostId: old.hostId,
+                providerId: old.providerId,
                 bridgeId: 'restored',
                 acpSessionId: old.acpSessionId,
               );
@@ -10695,9 +10695,9 @@ void registerDomainServicesAcpSessionManagerTests() {
             connector.availableBridges
               ..clear()
               ..add('restored');
-            final next = AcpSessionKey(
-              host: old.host,
-              provider: old.provider,
+            final next = AcpSessionKey.of(
+              hostId: old.hostId,
+              providerId: old.providerId,
               bridgeId: 'restored',
               acpSessionId: old.acpSessionId,
             );
@@ -10735,9 +10735,9 @@ void registerDomainServicesAcpSessionManagerTests() {
           () async {
             final old = await start(manager);
             void adopt(String sessionId) => manager.adoptRestoredBridge(
-              AcpSessionKey(
-                host: old.host,
-                provider: old.provider,
+              AcpSessionKey.of(
+                hostId: old.hostId,
+                providerId: old.providerId,
                 bridgeId: 'new',
                 acpSessionId: sessionId,
               ),

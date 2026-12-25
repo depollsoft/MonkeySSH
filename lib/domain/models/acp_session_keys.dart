@@ -2,56 +2,6 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
-/// Stable identity of a saved SSH host that can run ACP providers.
-///
-/// Host keys are derived only from the saved host's integer identifier, never
-/// from hostnames, usernames, or any other connection content.
-@immutable
-final class AcpHostKey {
-  /// Creates a host key for [hostId].
-  const AcpHostKey(this.hostId);
-
-  /// Saved host identifier.
-  final int hostId;
-
-  /// Canonical, content-free string form used for equality and diagnostics.
-  String get value => 'h:$hostId';
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) || other is AcpHostKey && hostId == other.hostId;
-
-  @override
-  int get hashCode => hostId.hashCode;
-
-  @override
-  String toString() => 'AcpHostKey($value)';
-}
-
-/// Stable identity of an ACP provider definition (built-in or custom).
-@immutable
-final class AcpProviderKey {
-  /// Creates a provider key for [providerId].
-  const AcpProviderKey(this.providerId);
-
-  /// Provider identifier.
-  final String providerId;
-
-  /// Canonical string form.
-  String get value => 'p:$providerId';
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpProviderKey && providerId == other.providerId;
-
-  @override
-  int get hashCode => providerId.hashCode;
-
-  @override
-  String toString() => 'AcpProviderKey($value)';
-}
-
 /// Stable identity of a persistent remote MonkeyMux ACP bridge on one host.
 ///
 /// A bridge is uniquely identified by the host it runs on plus the opaque
@@ -59,30 +9,29 @@ final class AcpProviderKey {
 @immutable
 final class AcpBridgeKey {
   /// Creates a bridge key.
-  const AcpBridgeKey({required this.host, required this.bridgeId});
+  const AcpBridgeKey({required this.hostId, required this.bridgeId});
 
-  /// Host running the bridge.
-  final AcpHostKey host;
+  /// Saved host running the bridge.
+  final int hostId;
 
   /// Opaque remote bridge identifier.
   final String bridgeId;
 
-  /// Host identifier convenience accessor.
-  int get hostId => host.hostId;
-
   /// Canonical string form.
-  String get value => jsonEncode(<Object?>['bridge', host.hostId, bridgeId]);
+  String get value => jsonEncode(<Object?>['bridge', hostId, bridgeId]);
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is AcpBridgeKey && host == other.host && bridgeId == other.bridgeId;
+      other is AcpBridgeKey &&
+          hostId == other.hostId &&
+          bridgeId == other.bridgeId;
 
   @override
-  int get hashCode => Object.hash(host, bridgeId);
+  int get hashCode => Object.hash(hostId, bridgeId);
 
   @override
-  String toString() => 'AcpBridgeKey(host: ${host.hostId})';
+  String toString() => 'AcpBridgeKey(host: $hostId)';
 }
 
 /// Stable composite identity of one live ACP session.
@@ -93,32 +42,26 @@ final class AcpBridgeKey {
 /// diagnostics. It never contains transcript content.
 @immutable
 final class AcpSessionKey {
-  /// Creates a session key from its components.
-  const AcpSessionKey({
-    required this.host,
-    required this.provider,
-    required this.bridgeId,
-    required this.acpSessionId,
-  });
+  const AcpSessionKey._(
+    this.hostId,
+    this.providerId,
+    this.bridgeId,
+    this.acpSessionId,
+  );
 
-  /// Creates a session key from raw identifiers.
+  /// Creates a session key.
   factory AcpSessionKey.of({
     required int hostId,
     required String providerId,
     required String bridgeId,
     required String acpSessionId,
-  }) => AcpSessionKey(
-    host: AcpHostKey(hostId),
-    provider: AcpProviderKey(providerId),
-    bridgeId: bridgeId,
-    acpSessionId: acpSessionId,
-  );
+  }) => AcpSessionKey._(hostId, providerId, bridgeId, acpSessionId);
 
-  /// Host running the provider.
-  final AcpHostKey host;
+  /// Saved host running the provider.
+  final int hostId;
 
   /// Provider definition backing the session.
-  final AcpProviderKey provider;
+  final String providerId;
 
   /// Opaque remote bridge identifier hosting the provider process.
   final String bridgeId;
@@ -126,39 +69,28 @@ final class AcpSessionKey {
   /// Remote ACP session identifier.
   final String acpSessionId;
 
-  /// Host identifier convenience accessor.
-  int get hostId => host.hostId;
-
-  /// Provider identifier convenience accessor.
-  String get providerId => provider.providerId;
-
   /// Bridge key convenience accessor.
-  AcpBridgeKey get bridge => AcpBridgeKey(host: host, bridgeId: bridgeId);
+  AcpBridgeKey get bridge => AcpBridgeKey(hostId: hostId, bridgeId: bridgeId);
 
   /// Canonical, content-free string form.
   ///
   /// Built with a JSON array so the four components can never collide even
   /// when an identifier happens to contain a separator character.
-  String get value => jsonEncode(<Object?>[
-    host.hostId,
-    provider.providerId,
-    bridgeId,
-    acpSessionId,
-  ]);
+  String get value =>
+      jsonEncode(<Object?>[hostId, providerId, bridgeId, acpSessionId]);
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is AcpSessionKey &&
-          host == other.host &&
-          provider == other.provider &&
+          hostId == other.hostId &&
+          providerId == other.providerId &&
           bridgeId == other.bridgeId &&
           acpSessionId == other.acpSessionId;
 
   @override
-  int get hashCode => Object.hash(host, provider, bridgeId, acpSessionId);
+  int get hashCode => Object.hash(hostId, providerId, bridgeId, acpSessionId);
 
   @override
-  String toString() =>
-      'AcpSessionKey(host: ${host.hostId}, provider: ${provider.providerId})';
+  String toString() => 'AcpSessionKey(host: $hostId, provider: $providerId)';
 }

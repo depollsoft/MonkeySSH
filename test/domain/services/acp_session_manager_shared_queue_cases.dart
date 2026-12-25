@@ -1154,9 +1154,9 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
           key,
           reason: AcpDetachReason.connectionLost,
         );
-        final next = AcpSessionKey(
-          host: key.host,
-          provider: key.provider,
+        final next = AcpSessionKey.of(
+          hostId: key.hostId,
+          providerId: key.providerId,
           bridgeId: 'restored',
           acpSessionId: key.acpSessionId,
         );
