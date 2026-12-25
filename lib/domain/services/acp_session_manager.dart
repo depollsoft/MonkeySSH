@@ -286,6 +286,7 @@ class AcpSessionManager {
     Duration handoffRetryBaseDelay = const Duration(seconds: 1),
     Duration streamCoalesceInterval = defaultStreamCoalesceInterval,
     Duration savedChatDelay = const Duration(seconds: 3),
+    Duration catchUpStep = const Duration(seconds: 2),
     int maxDetachedTimelineBytes = defaultMaxDetachedTimelineBytes,
     String Function()? idempotencyKeyFactory,
   }) : _connector = connector,
@@ -310,6 +311,7 @@ class AcpSessionManager {
        _handoffRetryBaseDelay = handoffRetryBaseDelay,
        _streamCoalesceInterval = streamCoalesceInterval,
        _savedChatDelay = savedChatDelay,
+       _catchUpStep = catchUpStep,
        _maxDetachedTimelineBytes = maxDetachedTimelineBytes,
        _idempotencyKeyFactory = idempotencyKeyFactory ?? const Uuid().v4;
 
@@ -350,6 +352,10 @@ class AcpSessionManager {
 
   /// How long a chat is idle before it is saved on the device.
   final Duration _savedChatDelay;
+
+  /// How long messages that a chat missed are held back at most before those
+  /// that are here are shown, so that a slow connection does not look stuck.
+  final Duration _catchUpStep;
   final int _maxDetachedTimelineBytes;
   final String Function() _idempotencyKeyFactory;
 
@@ -1401,6 +1407,25 @@ class AcpSessionManager {
   bool loadEarlierMessages(AcpSessionKey key) {
     if (_disposed || _appLocked) return false;
     return _controllerFor(key)?.loadEarlierMessages() ?? false;
+  }
+
+  /// Whether [requestHistory] brings any part of the conversation of [key].
+  ///
+  /// The bridge itself has it and sends it in pages, which goes on beside the
+  /// agent's work. A bridge that an older helper started cannot, until its
+  /// agent restarts; then there is only [loadEarlierMessages].
+  bool pagesHistory(AcpSessionKey key) =>
+      !_disposed && !_appLocked && (_controllerFor(key)?.pagesHistory ?? false);
+
+  /// Asks the host for the list of prompts of [key] or for a page of its
+  /// conversation, and completes with the body of the answer, which
+  /// `acp_history_pages.dart` reads.
+  Future<String> requestHistory(AcpSessionKey key, AcpJsonMap request) {
+    final controller = _controllerFor(key);
+    if (!pagesHistory(key) || controller == null) {
+      return Future.error(const AcpConnectionClosedException());
+    }
+    return controller.requestHistory(request);
   }
 
   /// Body of [reconnectSession]. A [background] preload is one that does not
@@ -6931,6 +6956,8 @@ class _BridgeAttachment {
   bool get skippedHistoricalReplay => _session.skippedHistoricalReplay;
   bool deliveredWholeConversation(String sessionId) =>
       _session.deliveredWholeConversation(sessionId);
+  bool leftEarlierMessages(String sessionId) =>
+      _session.leftEarlierMessages(sessionId);
   bool agentHasOpen(String sessionId) => _session.agentHasOpen(sessionId);
   int replayedBytes(String sessionId) => _session.replayedBytes(sessionId);
   MonkeyMuxAcpBridgeMetadata? get handshakeMetadata =>
@@ -6997,6 +7024,13 @@ class _BridgeAttachment {
   /// Sends the bridge one change to a session's queue, and returns whether
   /// it was written.
   bool sendQueueOp(AcpJsonMap op) => _session.sendQueueOp(op);
+
+  /// Whether [requestHistory] brings any part of a conversation.
+  bool get pagesHistory => _session.pagesHistory;
+
+  /// Asks the bridge for a part of a conversation.
+  Future<String> requestHistory(AcpJsonMap request) =>
+      _session.requestHistory(request);
 
   /// Releases one lease, [holder]'s when given. Returns `true` only when this
   /// call dropped the last lease and closed the transport. Never decrements
@@ -8843,7 +8877,10 @@ class _SessionController {
       _knownInitialization?.agentCapabilities.loadSession ?? false;
 
   void _offerEarlierMessages() {
-    if (!_agentLoadsHistory) return;
+    if (!_agentLoadsHistory &&
+        !attachment.leftEarlierMessages(_key.acpSessionId)) {
+      return;
+    }
     _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.onHost));
   }
 
@@ -8854,7 +8891,9 @@ class _SessionController {
         _freshBridge ||
         !_openedBlank ||
         !identical(_openedAttachment, attachment) ||
-        attachment.replayedBytes(_key.acpSessionId) < _longConversationBytes ||
+        (attachment.replayedBytes(_key.acpSessionId) < _longConversationBytes &&
+            // The bridge has the rest, and sends it as the user goes there.
+            !attachment.leftEarlierMessages(_key.acpSessionId)) ||
         // All of it can belong to another chat on this bridge.
         _timelineBuilder.isEmpty) {
       return false;
@@ -9260,9 +9299,69 @@ class _SessionController {
       };
 
   void _commitPublishedState() {
-    _publishedState = _restoringSession
+    var next = _restoringSession
         ? _state.copyWith(restoringSession: true)
         : _state;
+    if (_catchUp case final catchUp?) {
+      final left = _manager._catchUpStep - catchUp.elapsed;
+      if (left <= Duration.zero) {
+        _catchUpTimer?.cancel();
+        _catchUpTimer = null;
+        catchUp.reset();
+      } else if (!identical(next.timeline, publishedState.timeline)) {
+        next = next.copyWith(timeline: publishedState.timeline);
+        // Nothing else may come to show them.
+        _catchUpTimer ??= Timer(left, () {
+          _catchUpTimer = null;
+          if (_catchUp != null && !_disposed) {
+            _manager._onControllerChanged(this);
+          }
+        });
+      }
+    }
+    _publishedState = next;
+  }
+
+  /// Runs while the bridge sends what this chat missed, from when messages
+  /// were last shown.
+  Stopwatch? _catchUp;
+
+  /// Shows the messages held back once they have waited long enough.
+  Timer? _catchUpTimer;
+
+  bool get _holdsMissed => switch (_catchUp) {
+    final catchUp? => catchUp.elapsed < _manager._catchUpStep,
+    null => false,
+  };
+
+  void _endCatchUp() {
+    _catchUp = null;
+    _catchUpTimer?.cancel();
+    _catchUpTimer = null;
+  }
+
+  /// Completes once what the chat missed is shown.
+  Future<void>? _caughtUp;
+
+  /// Shows what the bridge sends on a new connection in one step.
+  ///
+  /// It sends every update the chat missed. Shown as they come, minutes of
+  /// messages run past the reader in a second.
+  Future<void> _showMissedAtOnce() async {
+    if (_historyReplayPublicationHeld || _timelineBuilder.isEmpty) return;
+    _endCatchUp();
+    final catchUp = _catchUp = Stopwatch()..start();
+    try {
+      await attachment.waitForReplay();
+      await _drainHistoryReplayNotifications();
+    } on Object {
+      // What has come is shown. The next connection brings the rest.
+    }
+    if (!identical(_catchUp, catchUp)) return;
+    _endCatchUp();
+    if (!_disposed && !_historyReplayPublicationHeld) {
+      _manager._onControllerChanged(this);
+    }
   }
 
   /// Bridge key of the attachment currently backing this session.
@@ -11704,10 +11803,10 @@ class _SessionController {
   /// `session/load` has the agent replay the whole conversation, which for a
   /// long one takes seconds, and even `session/resume` costs a round trip. A
   /// chat this device did not have needs neither when the bridge says it sent
-  /// the conversation from its first message. One that only lost its
-  /// connection needs neither when the bridge still had all that it missed and
-  /// says that the agent has the session open. The bridge sends the session's
-  /// current setup along with either.
+  /// the conversation from its first message, or its end and has the rest. One
+  /// that only lost its connection needs neither when the bridge still had all
+  /// that it missed and says that the agent has the session open. The bridge
+  /// sends the session's current setup along with either.
   ///
   /// Only an [attaching] chat skips the agent altogether. One whose turn just
   /// ended still asks for its setup, but no longer for its history.
@@ -11736,14 +11835,19 @@ class _SessionController {
         (attached.skippedHistoricalReplay &&
             !identical(_historyLoadedOn, attached));
     if (needsHistory) {
+      final hasEarlier = attached.leftEarlierMessages(sessionId);
       if (!_openedBlank ||
           _historyGap ||
-          !attached.deliveredWholeConversation(sessionId)) {
+          !(hasEarlier || attached.deliveredWholeConversation(sessionId))) {
         return false;
       }
       _needsInitialHistory = false;
       _historyLoadedOn = attached;
-      _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.none));
+      if (hasEarlier) {
+        _offerEarlierMessages();
+      } else {
+        _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.none));
+      }
       _loadedHistoryCleanly = true;
       _clearHistoryUnavailableWarning();
     } else if (_historyGapFillable ||
@@ -12112,6 +12216,16 @@ class _SessionController {
     if (_state.earlierMessages != AcpEarlierMessages.loading) return;
     _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.onHost));
   }
+
+  bool get pagesHistory =>
+      !_disposed &&
+      _holdsAttachment &&
+      _state.attached &&
+      _key.acpSessionId.isNotEmpty &&
+      attachment.pagesHistory;
+
+  Future<String> requestHistory(AcpJsonMap request) =>
+      attachment.requestHistory({...request, 'sessionId': _key.acpSessionId});
 
   /// Loads the messages left on the host, once no turn runs.
   bool loadEarlierMessages() {
@@ -13957,6 +14071,7 @@ class _SessionController {
         if (_sessionUpdatesApplied < targetAppliedCount) {
           if (!_historyReplayPublicationHeld &&
               !_disposed &&
+              !_holdsMissed &&
               turnHadToolUpdate) {
             _state = _state.copyWith(timeline: _timelineBuilder.snapshot());
             _managerNotificationPending = false;
@@ -14942,6 +15057,8 @@ class _SessionController {
       return Future<AcpPromptResult>.error(const AcpPromptQueueFullException());
     }
 
+    // A prompt shows at once, with what has come before it.
+    _endCatchUp();
     final localMessageId = _timelineBuilder.appendLocalUserPrompt(
       snapshot,
       queued: true,
@@ -18013,7 +18130,11 @@ class _SessionController {
       // A chat that has its conversation is sent what it missed. That comes
       // before the setup, which holds back the prompts among it until the
       // end. An agent initialized earlier is not waited for above.
-      if (!_needsInitialHistory) await attachment.waitForReplay();
+      if (!_needsInitialHistory) {
+        await attachment.waitForReplay();
+        // Shown now, and not after the setup, which can wait for the agent.
+        await _caughtUp;
+      }
       if (_savedChat != null) {
         // The bridge may have started anew or taken a prompt since it was
         // looked up.
@@ -18436,7 +18557,9 @@ class _SessionController {
     final reconnected = connected && !_queueTransportConnected;
     _queueTransportConnected = connected;
     if (!connected && _historyLoadDone != null) _loadLostConnection = true;
+    if (!connected) _endCatchUp();
     if (reconnected) {
+      _caughtUp = _showMissedAtOnce();
       // An agent that refused to load the history may do so by now. On the
       // first connection the setup is still to ask.
       if (_hadTransportConnect) _historyGapTried = false;
@@ -18725,6 +18848,7 @@ class _SessionController {
     _recentPersistTimer?.cancel();
     _recentPersistTimer = null;
     _saveTimer?.cancel();
+    _endCatchUp();
     _backgroundWork.dispose();
     _stopDetachedTurnMonitor();
     _failPendingV2Turn(const AcpConnectionClosedException());

@@ -480,6 +480,33 @@ sharing client is sent the `lease` frame and disconnected, since it could no
 longer write. A sharing client cannot join a writer that does not share; it
 gets `canSend:false` and may take over.
 
+The bridge also keeps each session's conversation, apart from the replay
+buffer. The newest 8 MB stay in memory. What is older goes to files in
+`~/.monkeyssh/history`, readable only by the user and up to 512 MB for a
+bridge. Where the system allows it the file is deleted as soon as it is open,
+so it ends with the bridge; elsewhere the bridge deletes it as it stops, and a
+later one deletes what a crash left.
+
+A client that lists `history_pages`, which the bridge hello advertises, gets
+about the last 1 MB of a longer conversation as it attaches. The `replay_end`
+frame then names the session in `earlierSessions`. The client asks for the
+rest with `{"version":1,"type":"history","data":{"ref":N,"sessionId":...,"op":...}}`:
+
+- `"op":"index"` lists every prompt with the position where it starts and its
+  first 160 characters. `anchors` names entries the client has, as
+  `{"entity":"message","id":...}` or `{"prompt":...}`, and the answer says
+  where the first of them is that has one place in the conversation.
+  `complete` means that the conversation starts with what the bridge has.
+- `"op":"page"` returns the notifications before the position `before`, or
+  from the position `from` up to `until`. A page has up to 768 KB or 400
+  entries, starts at a prompt where it can, and never splits a message or a
+  tool call from its later updates.
+
+The answer is a `history` frame whose `data` has the `ref` and a `body`, which
+is gzipped JSON in base64. A page request carries the `epoch` of the index. A
+load that replaces the conversation or a rewind that shortens it starts a new
+epoch, and the bridge answers a request of an older one with `stale`.
+
 The replay buffer is memory-only. Bridge metadata exposed by `list` and
 `status` contains bounded provider/session IDs, working directory, state,
 counts, timing, and a command hash so clients can rediscover native windows; it

@@ -438,6 +438,28 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
   return List<AcpTimelineEntry>.unmodifiable(entries);
 }
 
+/// Maps the timeline of [state] when it ends before the newest message: the
+/// conversation alone, without what describes the chat as it is now, such as
+/// its plan, its usage and the state of its connection.
+List<AcpTimelineEntry> mapAcpSessionHistory(d.AcpSessionState state) =>
+    List.unmodifiable(
+      mapAcpSessionTimeline(
+        state.copyWith(
+          promptStatus: d.AcpPromptStatus.idle,
+          backgroundWork: d.AcpBackgroundWork.none,
+          liveTools: const {},
+          plan: const [],
+          clearPendingHandoffContext: true,
+        ),
+      ).where(
+        (entry) => switch (entry) {
+          AcpUsageEntry(id: 'usage') => false,
+          AcpStatusEntry(:final id) => !id.startsWith('status-'),
+          _ => true,
+        },
+      ),
+    );
+
 /// The first prompt of this chat that delivered a handoff note.
 ({d.AcpMessageEntry entry, AcpParsedHandoffPrompt handoff})? _handoffDelivery(
   List<d.AcpTimelineEntry> entries,

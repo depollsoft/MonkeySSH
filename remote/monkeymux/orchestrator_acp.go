@@ -570,7 +570,7 @@ func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
 		tracked = make([]trackedItem, 0, len(b.transcript.entries))
 		byMessageID := map[msgKey]int{}
 		for _, entry := range b.transcript.entries {
-			if b.stagedLoadLocked(entry) != nil {
+			if b.stagedLoadLocked(entry) != nil || entry.spilled.file != nil {
 				continue
 			}
 			extracted, ok := extractOrchestratorTranscriptItem(entry)

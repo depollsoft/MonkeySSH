@@ -28,6 +28,11 @@ const monkeyMuxAcpSharedAttachCapability = 'shared_attach';
 /// prompts and sends from it, and a client when it queues prompts there.
 const monkeyMuxAcpSharedQueueCapability = 'shared_queue';
 
+/// Capability a bridge advertises when it sends the earlier part of a
+/// conversation in pages, and a client when it asks for them. The attach then
+/// brings only the end of a long conversation.
+const monkeyMuxAcpHistoryPagesCapability = 'history_pages';
+
 /// Helper failure message for a locked Cursor Agent login keychain.
 ///
 /// Mirrors `errCursorAgentKeychainLocked` in `remote/monkeymux/acp_bridge.go`;

@@ -233,6 +233,7 @@ List<Object?> _shown(AcpToolCallEntry tool) => [
       AcpUnknownToolContent(:final raw) => raw,
       AcpToolDiff() => item,
     },
+  tool.hasWholeContent,
   tool.imageResults,
   for (final location in tool.locations) (location.path, location.line),
   tool.rawInput,
@@ -313,6 +314,11 @@ void registerDomainModelsAcpTimelineRecordTests() {
         ],
       ];
       expect(messages(after), messages(before));
+      expect(tool.hasWholeContent, isTrue);
+      final summary = after.entries.whereType<AcpActivityRecord>().singleWhere(
+        (entry) => entry.kind == 'compaction',
+      );
+      expect(summary.body.isWhole, isTrue);
       expect(after.terminals, before.terminals);
       expect(after.terminals.values.single.output, 'file\nmore\n \u{1F600}\n');
       expect(after.cursors, before.cursors);

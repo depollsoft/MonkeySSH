@@ -172,6 +172,10 @@ type acpWireMessage struct {
 	// WholeSessions names, in a replay_end frame, the sessions whose entire
 	// conversation came before it. See acp_transcript_whole.go.
 	WholeSessions []string `json:"wholeSessions,omitempty"`
+	// EarlierSessions names, in a replay_end frame, the sessions of which only
+	// the end came before it. The view asks for the rest in "history" frames;
+	// see acp_transcript_pages.go.
+	EarlierSessions []string `json:"earlierSessions,omitempty"`
 	// Existing marks a "started" frame that names a bridge which was already
 	// running the session the start asked for; see acp_session_claim.go.
 	Existing bool `json:"existing,omitempty"`
@@ -433,6 +437,7 @@ type acpBridge struct {
 	loadingSessions        map[string]string // request ID to session/load root
 	loadClientStall        time.Duration     // acpLoadClientStall unless set
 	transcript             acpTranscriptState
+	spillClosed            bool
 	sessionSetupRequests   map[string]string
 	openSessions           map[string]struct{}
 	endingSessions         map[string]string // request ID to the session it ends
@@ -4139,11 +4144,17 @@ func (b *acpBridge) handleAttach(
 		// Send the conversation since the last load that replayed it through
 		// the same atomic baseline as pending requests. Older clients keep
 		// pending-only replay.
-		var wholeSessions []string
+		var wholeSessions, earlierSessions []string
 		if takesTranscript {
-			primed = b.appendTranscriptTailLocked(primed)
+			takes := acpWholeTail
+			if slices.Contains(hello.Capabilities, acpHistoryPagesCapability) {
+				takes, earlierSessions = b.pagedTailLocked()
+			}
+			primed = b.appendTranscriptTailLocked(primed, takes)
 			primed = b.appendLiveChildrenLocked(primed)
-			wholeSessions = b.wholeSessionsLocked()
+			wholeSessions = slices.DeleteFunc(b.wholeSessionsLocked(), func(sessionID string) bool {
+				return slices.Contains(earlierSessions, sessionID) || b.hasSpilledLocked(sessionID)
+			})
 		}
 		// Send the authoritative setup snapshot after transcript_tail so
 		// earlier retained selector updates cannot overwrite newer values
@@ -4181,7 +4192,8 @@ func (b *acpBridge) handleAttach(
 			BridgeID:   b.id,
 			ReplayMode: "pending",
 			// What the view has now needs no session/load.
-			WholeSessions: wholeSessions,
+			WholeSessions:   wholeSessions,
+			EarlierSessions: earlierSessions,
 		})
 	} else {
 		if replayIncomplete {
@@ -4340,6 +4352,8 @@ func (b *acpBridge) handleAttach(
 			}
 		case "queue":
 			b.queueOp(client, message.Data)
+		case "history":
+			b.historyOp(client, message.Data)
 		case "status":
 			info := b.snapshot()
 			b.enqueue(client, acpWireMessage{
@@ -5123,6 +5137,7 @@ func (b *acpBridge) stop() {
 	b.stopOnce.Do(func() {
 		b.stopProviderProcess()
 		b.cleanupBrowserShims()
+		b.closeSpills()
 		close(b.done)
 	})
 }

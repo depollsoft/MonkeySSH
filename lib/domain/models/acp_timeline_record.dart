@@ -147,6 +147,7 @@ final class AcpTimelineRecord {
             'cwd': ?value.cwd,
             if (value.size case final size?) 'size': [size.cols, size.rows],
             if (value.output.isNotEmpty) 'output': value.output,
+            if (value.hasWholeOutput) 'whole': true,
             if (value.outputTruncated) 'truncated': true,
             'pending': ?terminalPendingBytes[key],
             if (value.exitStatus case final exit?)
@@ -301,6 +302,7 @@ AcpTimelineBuilder acpTimelineBuilderFromRecord(
         ..exitStatus = exit == null
             ? null
             : AcpDisplayTerminalExitStatus.fromJson(exit)
+        ..hasWholeOutput = fields['whole'] == true
         ..canCancel = fields['canCancel'] == true
         ..decoder.restore(
           fields['output'] as String? ?? '',
@@ -343,6 +345,7 @@ AcpJsonMap _entryToJson(AcpTimelineEntry entry) => switch (entry) {
     'status': ?entry.status?.value,
     if (entry.content.isNotEmpty)
       'content': [for (final item in entry.content) _toolContentToJson(item)],
+    if (entry.hasWholeContent) 'whole': true,
     'images': [
       entry._imageState.embedded,
       entry._imageState.links,
@@ -426,6 +429,7 @@ AcpTimelineEntry _entryFromJson(AcpJsonMap json) {
           _ => null,
         },
         content: AcpJson.objectList(json['content'], AcpToolContent.fromJson),
+        hasWholeContent: json['whole'] == true,
         imageState: (embedded: embedded, links: links, restricted: restricted),
         locations: AcpJson.objectList(
           json['locations'],
@@ -493,6 +497,7 @@ AcpJsonMap _messageToJson(AcpMessageEntry entry) => <String, Object?>{
   'order': entry.order,
   'id': ?entry.messageId,
   'parent': ?entry.parentToolCallId,
+  if (entry.isWhole) 'whole': true,
   if (entry.droppedSize != 0) 'dropped': entry.droppedSize,
   'at': ?_timeToJson(entry.startedAt),
   'content': [for (final block in entry.content) block.toJson()],
@@ -503,6 +508,7 @@ AcpMessageEntry _messageFromJson(AcpJsonMap json) => AcpMessageEntry(
   order: json['order']! as int,
   messageId: json['id'] as String?,
   parentToolCallId: json['parent'] as String?,
+  isWhole: json['whole'] == true,
   droppedSize: json['dropped'] as int? ?? 0,
   startedAt: _timeFromJson(json['at']),
   content: AcpJson.objectList(json['content'], AcpContentBlock.fromJson),

@@ -141,6 +141,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
     this.messageId,
     this.parentToolCallId,
     this.queued = false,
+    this.isWhole = false,
     this.droppedSize = 0,
     this.startedAt,
     List<AcpContentBlock> content = const <AcpContentBlock>[],
@@ -160,6 +161,10 @@ final class AcpMessageEntry extends AcpTimelineEntry {
 
   /// Whether this local user prompt is waiting behind an active turn.
   final bool queued;
+
+  /// Whether the agent sent the message as a whole, replacing what it had sent
+  /// of it before, and not only in chunks.
+  final bool isWhole;
 
   /// When this client sent the prompt, or saw the message's first chunk
   /// arrive live. Null for replayed or loaded history, which carries no time.
@@ -232,6 +237,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
       messageId: messageId,
       parentToolCallId: parentToolCallId,
       queued: queued,
+      isWhole: isWhole,
       droppedSize: droppedSize,
       startedAt: startedAt,
       content: merged == null
@@ -239,6 +245,51 @@ final class AcpMessageEntry extends AcpTimelineEntry {
           : [...content.sublist(0, content.length - 1), merged],
     );
   }
+
+  /// This message as it went on in [later], the same one from another
+  /// timeline.
+  ///
+  /// A timeline that has dropped a message begins it again with the next
+  /// chunk, so [later] can be only a part, which may repeat some of this one.
+  AcpMessageEntry continuedBy(AcpMessageEntry later) {
+    if (later.isWhole) return later;
+    var repeated = _repeatedLength(_textOf(content), _textOf(later.content));
+    if (repeated == null) return later;
+    final joined = [...content];
+    for (final block in later.content) {
+      if (block is! AcpTextContent) {
+        if (!content.contains(block)) joined.add(block);
+      } else if (repeated! >= block.text.length) {
+        repeated -= block.text.length;
+      } else {
+        joined.add(
+          repeated == 0
+              ? block
+              : AcpTextContent(
+                  block.text.substring(repeated),
+                  annotations: block.annotations,
+                  meta: block.meta,
+                  extensions: block.extensions,
+                ),
+        );
+        repeated = 0;
+      }
+    }
+    return AcpMessageEntry(
+      role: later.role,
+      order: later.order,
+      messageId: later.messageId,
+      parentToolCallId: later.parentToolCallId,
+      queued: later.queued,
+      isWhole: isWhole,
+      droppedSize: droppedSize,
+      startedAt: later.startedAt,
+      content: joined,
+    );
+  }
+
+  static String _textOf(List<AcpContentBlock> content) =>
+      content.whereType<AcpTextContent>().map((block) => block.text).join();
 
   static bool _sameTextShape(AcpTextContent a, AcpTextContent b) {
     if (identical(a.meta, b.meta) &&
@@ -263,6 +314,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
           messageId == other.messageId &&
           parentToolCallId == other.parentToolCallId &&
           queued == other.queued &&
+          isWhole == other.isWhole &&
           droppedSize == other.droppedSize &&
           startedAt == other.startedAt &&
           const ListEquality<AcpContentBlock>().equals(content, other.content);
@@ -274,10 +326,48 @@ final class AcpMessageEntry extends AcpTimelineEntry {
     messageId,
     parentToolCallId,
     queued,
+    isWhole,
     droppedSize,
     startedAt,
     const ListEquality<AcpContentBlock>().hash(content),
   );
+}
+
+/// How much of the start of [later] is in [earlier] already, when both are
+/// from one text that only grows, or `null` when [later] has all of it.
+int? _repeatedLength(String earlier, String later) {
+  if (later.contains(earlier)) return null;
+  // A few characters can be anywhere in it by chance.
+  if (earlier.startsWith(later) ||
+      later.length >= 16 && earlier.contains(later)) {
+    return later.length;
+  }
+  return _overlap(earlier.codeUnits, later.codeUnits);
+}
+
+/// The length of the longest end of [earlier] that [later] starts with.
+int _overlap<T>(List<T> earlier, List<T> later) {
+  // Knuth-Morris-Pratt: a text that repeats itself takes no longer.
+  final borders = Int32List(later.length);
+  for (var i = 1, length = 0; i < later.length; i++) {
+    while (length > 0 && later[i] != later[length]) {
+      length = borders[length - 1];
+    }
+    if (later[i] == later[length]) length++;
+    borders[i] = length;
+  }
+  var length = 0;
+  for (
+    var i = math.max(0, earlier.length - later.length);
+    i < earlier.length && later.isNotEmpty;
+    i++
+  ) {
+    while (length > 0 && earlier[i] != later[length]) {
+      length = borders[length - 1];
+    }
+    if (earlier[i] == later[length]) length++;
+  }
+  return length;
 }
 
 /// Raster image file extensions recognized for tool `resource_link` previews.
@@ -481,6 +571,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     AcpToolKind? toolKind,
     AcpToolStatus? status,
     List<AcpToolContent> content = const <AcpToolContent>[],
+    bool hasWholeContent = false,
     AcpToolImageResults? imageResults,
     List<AcpToolLocation> locations = const <AcpToolLocation>[],
     Object? rawInput,
@@ -509,6 +600,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     toolKind: toolKind,
     status: status,
     content: content,
+    hasWholeContent: hasWholeContent,
     imageState: imageResults == null
         ? _toolImageStateFromContent(content)
         : _toolImageStateFromResults(imageResults),
@@ -542,6 +634,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     this.toolKind,
     this.status,
     List<AcpToolContent> content = const <AcpToolContent>[],
+    this.hasWholeContent = false,
     List<AcpToolLocation> locations = const <AcpToolLocation>[],
     this.rawInput,
     this.rawOutput,
@@ -591,6 +684,10 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
 
   /// Latest known content payloads.
   final List<AcpToolContent> content;
+
+  /// Whether [content] has been here since the call began or the agent last
+  /// replaced it, so that nothing goes before it.
+  final bool hasWholeContent;
 
   final _AcpToolImageState _imageState;
 
@@ -780,6 +877,10 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       toolKind: update.toolKind ?? toolKind,
       status: nextStatus,
       content: nextContent,
+      hasWholeContent:
+          hasWholeContent ||
+          update.content != null ||
+          (update.isInitial && streamUpdateCount == 0),
       locations: nextLocations,
       imageState: update.content == null
           ? _imageState
@@ -824,6 +925,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     toolKind: toolKind,
     status: status,
     content: [...content, item],
+    hasWholeContent: hasWholeContent,
     imageState: _appendToolImageState(_imageState, item),
     locations: locations,
     rawInput: rawInput,
@@ -845,6 +947,96 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     streamedTerminalSignal: streamedTerminalSignal,
   );
 
+  /// This tool call as it went on in [later], the same one from another
+  /// timeline.
+  ///
+  /// A timeline that has dropped a tool call begins it again with the next
+  /// update, so [later] can lack what only earlier updates said.
+  AcpToolCallEntry continuedBy(AcpToolCallEntry later) {
+    final merged = merge(
+      AcpToolCallUpdate(
+        toolCallId: toolCallId,
+        title: later.title,
+        name: later.name,
+        reason: later.reason,
+        toolKind: later.toolKind,
+        status: later.status,
+        content: later.hasWholeContent
+            ? later.content
+            : later.content.isEmpty
+            ? null
+            : [
+                ...content,
+                ...later.content.skip(
+                  _overlap(_asJson(content), _asJson(later.content)),
+                ),
+              ],
+        locations: later.locations.isEmpty ? null : later.locations,
+        rawInput: later.rawInput,
+        rawOutput: later.rawOutput,
+        hasCapabilities: later.canCancel,
+        canCancel: later.canCancel,
+        meta: later.meta,
+      ),
+    );
+    var output = later.streamedTerminalOutput ?? streamedTerminalOutput;
+    var outputTruncated = later.streamedTerminalOutput == null
+        ? streamedTerminalOutputTruncated
+        : later.streamedTerminalOutputTruncated;
+    if ((streamedTerminalOutput, later.streamedTerminalOutput) case (
+      final earlier?,
+      final since?,
+    )) {
+      if (_repeatedLength(earlier, since) case final repeated?) {
+        final joined = '$earlier${since.substring(repeated)}';
+        output = _tailSubstring(joined, kAcpToolStreamedOutputMaxChars);
+        outputTruncated =
+            streamedTerminalOutputTruncated || output.length < joined.length;
+      }
+    }
+    return AcpToolCallEntry._(
+      toolCallId: toolCallId,
+      order: later.order,
+      title: merged.title,
+      name: merged.name,
+      reason: merged.reason,
+      toolKind: merged.toolKind,
+      status: merged.status,
+      content: merged.content,
+      hasWholeContent: merged.hasWholeContent,
+      imageState: later.hasWholeContent
+          ? later._imageState
+          : merged._imageState,
+      locations: merged.locations,
+      rawInput: merged.rawInput,
+      rawOutput: merged.rawOutput,
+      canCancel: merged.canCancel,
+      parentToolCallId: later.parentToolCallId ?? merged.parentToolCallId,
+      isSubagent: merged.isSubagent || later.isSubagent,
+      meta: merged.meta,
+      mcpUiAttachments: later.mcpUiAttachments.isEmpty
+          ? merged.mcpUiAttachments
+          : later.mcpUiAttachments,
+      // Without its title it began here later than it did.
+      startedAt: later.title == null ? startedAt : later.startedAt,
+      updatedAt: later.updatedAt ?? updatedAt,
+      completedAt: later.completedAt ?? completedAt,
+      streamUpdateCount: streamUpdateCount + later.streamUpdateCount,
+      streamedTerminalOutput: output,
+      streamedTerminalOutputTruncated: outputTruncated,
+      streamedTerminalId: later.streamedTerminalId ?? streamedTerminalId,
+      streamedTerminalCwd: later.streamedTerminalCwd ?? streamedTerminalCwd,
+      streamedTerminalExitCode:
+          later.streamedTerminalExitCode ?? streamedTerminalExitCode,
+      streamedTerminalSignal:
+          later.streamedTerminalSignal ?? streamedTerminalSignal,
+    );
+  }
+
+  static List<String> _asJson(List<AcpToolContent> content) => [
+    for (final item in content) jsonEncode(_toolContentToJson(item)),
+  ];
+
   /// Returns a copy synced with an ACP v2 agent-owned display terminal state.
   AcpToolCallEntry withDisplayTerminal(AcpDisplayTerminal terminal) =>
       AcpToolCallEntry._(
@@ -856,6 +1048,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
         toolKind: toolKind,
         status: status,
         content: content,
+        hasWholeContent: hasWholeContent,
         locations: locations,
         imageState: _imageState,
         rawInput: rawInput,
@@ -897,6 +1090,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     toolKind: toolKind,
     status: status ?? this.status,
     content: content,
+    hasWholeContent: hasWholeContent,
     locations: locations,
     imageState: _imageState,
     rawInput: rawInput ?? this.rawInput,
@@ -951,6 +1145,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
             mcpUiAttachments,
             other.mcpUiAttachments,
           ) &&
+          hasWholeContent == other.hasWholeContent &&
           const ListEquality<AcpToolContent>().equals(content, other.content) &&
           const ListEquality<AcpToolLocation>().equals(
             locations,
@@ -985,6 +1180,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       streamedTerminalSignal,
       const DeepCollectionEquality().hash(meta),
       const ListEquality<McpUiAttachment>().hash(mcpUiAttachments),
+      hasWholeContent,
       const ListEquality<AcpToolContent>().hash(content),
       const ListEquality<AcpToolLocation>().hash(locations),
     ),
@@ -1031,6 +1227,24 @@ final class AcpActivityRecord extends AcpTimelineEntry {
 
   /// Content assembled from snapshots and streamed chunks.
   final AcpMessageEntry body;
+
+  /// This record as it went on in [later], the same one from another timeline,
+  /// which can have begun after the first updates. A plan always comes whole.
+  AcpActivityRecord continuedBy(AcpActivityRecord later) =>
+      kind == 'plan' || kind == 'legacyPlan'
+      ? later
+      : AcpActivityRecord(
+          order: later.order,
+          kind: later.kind,
+          id: later.id,
+          scope: later.scope,
+          fields: Map.unmodifiable({...fields, ...later.fields}),
+          body: body.continuedBy(later.body),
+          contentRevision: later.body.isWhole
+              ? later.contentRevision
+              : contentRevision,
+          updateSequence: later.updateSequence,
+        );
 }
 
 /// An answer sent to the agent during a turn. It has no prompt ID, queue
@@ -1217,6 +1431,7 @@ final class AcpDisplayTerminal {
     this.cwd,
     this.size,
     this.output = '',
+    this.hasWholeOutput = false,
     this.outputTruncated = false,
     this.exitStatus,
     this.canCancel = false,
@@ -1237,6 +1452,10 @@ final class AcpDisplayTerminal {
   /// Bounded UTF-8 decoded output (never logged).
   final String output;
 
+  /// Whether the agent sent all output so far at once, replacing what came
+  /// before, so that nothing goes before [output].
+  final bool hasWholeOutput;
+
   /// Whether earlier output was dropped to stay within memory limits.
   final bool outputTruncated;
 
@@ -1245,6 +1464,31 @@ final class AcpDisplayTerminal {
 
   /// Whether `terminal/cancel` is allowed for this terminal.
   final bool canCancel;
+
+  /// This terminal as it went on in [later], the same one from another
+  /// timeline, which can have begun after the first updates.
+  AcpDisplayTerminal continuedBy(AcpDisplayTerminal later) {
+    final repeated = later.hasWholeOutput
+        ? null
+        : _repeatedLength(output, later.output);
+    final joined = repeated == null
+        ? later.output
+        : '$output${later.output.substring(repeated)}';
+    final kept = _tailSubstring(joined, kAcpToolStreamedOutputMaxChars);
+    return AcpDisplayTerminal(
+      terminalId: terminalId,
+      command: later.command ?? command,
+      cwd: later.cwd ?? cwd,
+      size: later.size ?? size,
+      output: kept,
+      hasWholeOutput: later.hasWholeOutput || hasWholeOutput,
+      outputTruncated:
+          (repeated == null ? later.outputTruncated : outputTruncated) ||
+          kept.length < joined.length,
+      exitStatus: later.exitStatus ?? exitStatus,
+      canCancel: later.canCancel,
+    );
+  }
 
   @override
   bool operator ==(Object other) =>
@@ -1255,6 +1499,7 @@ final class AcpDisplayTerminal {
           cwd == other.cwd &&
           size == other.size &&
           output == other.output &&
+          hasWholeOutput == other.hasWholeOutput &&
           outputTruncated == other.outputTruncated &&
           exitStatus == other.exitStatus &&
           canCancel == other.canCancel;
@@ -1266,6 +1511,7 @@ final class AcpDisplayTerminal {
     cwd,
     size,
     output,
+    hasWholeOutput,
     outputTruncated,
     exitStatus,
     canCancel,
@@ -1293,6 +1539,7 @@ final class AcpTimeline {
     Map<String, AcpChildRuntime> childRuntimes = const {},
     Map<String, AcpDisplayTerminal> terminals = const {},
     this.legacyPlanUpdateSequence = 0,
+    this.rewinds = 0,
   }) : entries = List<AcpTimelineEntry>.unmodifiable(entries),
        queuedPrompts = List.unmodifiable(queuedPrompts),
        childLabels = Map<String, AcpChildLabel>.unmodifiable(childLabels),
@@ -1310,7 +1557,8 @@ final class AcpTimeline {
       childLabels = const <String, AcpChildLabel>{},
       childRuntimes = const <String, AcpChildRuntime>{},
       terminals = const <String, AcpDisplayTerminal>{},
-      legacyPlanUpdateSequence = 0;
+      legacyPlanUpdateSequence = 0,
+      rewinds = 0;
 
   /// Conversation history in delivery order.
   final List<AcpTimelineEntry> entries;
@@ -1356,6 +1604,10 @@ final class AcpTimeline {
   /// `plan_update` records and v1 plans stay strictly ordered.
   final int legacyPlanUpdateSequence;
 
+  /// How many times the agent rewound the conversation, whether or not the
+  /// place it went back to is in [entries].
+  final int rewinds;
+
   /// Whether the timeline currently holds no entries.
   bool get isEmpty => entries.isEmpty && queuedPrompts.isEmpty;
 
@@ -1367,6 +1619,7 @@ final class AcpTimeline {
       identical(this, other) ||
       other is AcpTimeline &&
           overflowed == other.overflowed &&
+          rewinds == other.rewinds &&
           cursors == other.cursors &&
           const MapEquality<String, String>().equals(
             userMessageAliases,
@@ -2073,15 +2326,23 @@ final class _DisplacedRemoteUserEcho {
 /// protocol data never corrupts the timeline.
 class AcpTimelineBuilder {
   /// Creates a timeline builder bounded by [limits].
+  ///
+  /// Its first entry gets [firstOrder]. An earlier part of a conversation
+  /// that is built on its own counts from below the orders of the rest.
   AcpTimelineBuilder({
     AcpTimelineLimits limits = const AcpTimelineLimits(),
     Map<String, AcpToolCallEntry> toolCallDefaults = const {},
     DateTime Function()? clock,
     bool recordTimestamps = true,
+    int firstOrder = 0,
   }) : _limits = limits,
        _toolCallDefaults = Map.of(toolCallDefaults),
        _clock = clock ?? DateTime.now,
-       _recordTimestamps = recordTimestamps;
+       _recordTimestamps = recordTimestamps,
+       _nextOrder = firstOrder,
+       _nextActivityUpdateSequence = firstOrder,
+       _reconciledThroughOrder = firstOrder - 1,
+       _turnStartOrder = firstOrder;
 
   final AcpTimelineLimits _limits;
   final Object _source = Object();
@@ -2091,17 +2352,18 @@ class AcpTimelineBuilder {
   DateTime Function() _clock;
   final bool _recordTimestamps;
   final _queuedPrompts = <String, AcpMessageEntry>{};
-  int _nextOrder = 0;
+  int _nextOrder;
   // Avoid scanning the history for local answers during ordinary replays.
   int _lastResponseOrder = -1;
-  int _nextActivityUpdateSequence = 0;
+  int _nextActivityUpdateSequence;
   int _legacyPlanUpdateSequence = 0;
   final _openMessages = <String?, ({int index, int order, bool plain})>{};
   int? _lastChunkOrder;
   // An echo adopts the replayed row's earlier order. Its later chunks and
   // edits must never consume a second replayed prompt.
-  int _reconciledThroughOrder = -1;
-  int _turnStartOrder = 0;
+  int _reconciledThroughOrder;
+  int _turnStartOrder;
+  var _rewinds = 0;
   ({int order, int target})? _ambiguousReplayEcho;
   AcpJsonMap? _openTailMeta;
   AcpJsonMap? _openTailExtensions;
@@ -3169,6 +3431,7 @@ class AcpTimelineBuilder {
         if (!_cursors.apply(cursor)) return null;
         return createSnapshot ? snapshot() : null;
       case AcpSessionRewoundUpdate(:final cursorId) when childSessionId == null:
+        _rewinds++;
         if (!_rewindTo(cursorId)) return null;
         return createSnapshot ? snapshot() : null;
       // Root v1 plans live on AcpSessionState.plan rather than as timeline
@@ -3299,6 +3562,7 @@ class AcpTimelineBuilder {
 
   /// Returns an immutable snapshot of the current timeline.
   AcpTimeline snapshot() => AcpTimeline(
+    rewinds: _rewinds,
     entries: _entries,
     queuedPrompts: _queuedPrompts.values,
     overflowed: _overflowed,
@@ -3534,6 +3798,7 @@ class AcpTimelineBuilder {
       toolKind: defaults?.toolKind,
       status: defaults?.status,
       content: defaults?.content ?? const [],
+      hasWholeContent: defaults?.hasWholeContent ?? false,
       imageState: defaults?._imageState ?? _emptyToolImageState,
       locations: defaults?.locations ?? const [],
       rawInput: defaults?.rawInput,
@@ -3812,6 +4077,7 @@ class AcpTimelineBuilder {
         body = AcpMessageEntry(
           role: body.role,
           order: order,
+          isWhole: true,
           content: AcpJson.objectList(wire[field], AcpContentBlock.fromJson),
         );
       }
@@ -4139,6 +4405,7 @@ class AcpTimelineBuilder {
             messageId: entry.messageId,
             parentToolCallId: entry.parentToolCallId,
             queued: entry.queued,
+            isWhole: true,
             startedAt: entry.startedAt,
             content: update.content,
           ),
@@ -4186,6 +4453,7 @@ class AcpTimelineBuilder {
         order: _nextOrder++,
         messageId: messageId,
         parentToolCallId: parentToolCallId,
+        isWhole: update.hasContent,
         startedAt: live ? _clock() : null,
         content: update.hasContent ? update.content : const <AcpContentBlock>[],
       ),
@@ -4437,6 +4705,7 @@ class AcpTimelineBuilder {
     if (update.hasSize) state.size = update.size;
     if (update.hasOutput) {
       state.decoder.replaceBase64Snapshot(update.outputBase64);
+      state.hasWholeOutput = true;
     }
     if (update.hasExitStatus) {
       state.exitStatus = update.exitStatus;
@@ -4695,6 +4964,7 @@ class AcpTimelineBuilder {
       messageId: entry.messageId,
       parentToolCallId: entry.parentToolCallId,
       queued: entry.queued,
+      isWhole: entry.isWhole,
       droppedSize:
           entry.droppedSize +
           math.max(0, acpContentSize(entry.content) - acpContentSize(content)),
@@ -4941,6 +5211,7 @@ class AcpTimelineBuilder {
         for (var i = 0; i < entry.content.length; i++)
           if (keptContent.contains(i)) entry.content[i],
       ],
+      hasWholeContent: entry.hasWholeContent,
       locations: locations,
       rawInput: rawInput,
       rawOutput: rawOutput,
@@ -5275,6 +5546,7 @@ final class _MutableDisplayTerminal {
   String? cwd;
   AcpTerminalSize? size;
   AcpDisplayTerminalExitStatus? exitStatus;
+  bool hasWholeOutput = false;
   bool canCancel = false;
 
   AcpDisplayTerminal snapshot() => AcpDisplayTerminal(
@@ -5283,6 +5555,7 @@ final class _MutableDisplayTerminal {
     cwd: cwd,
     size: size,
     output: decoder.output,
+    hasWholeOutput: hasWholeOutput,
     outputTruncated: decoder.truncated,
     exitStatus: exitStatus,
     canCancel: canCancel,

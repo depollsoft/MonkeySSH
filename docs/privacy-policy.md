@@ -44,6 +44,8 @@ When you run a command in a native chat, `!` sends the command, exit status and 
 
 MonkeySSH saves an encrypted copy of your native chats on this device, so that a chat shows at once when you open the app again and your server sends only what is new. A copy holds the conversation, including tool output and attachments shown in it. MonkeySSH keeps up to 64 MB of copies, each for up to seven days after it was last updated. They stay on this device, and backups and migration transfers leave them out. MonkeySSH removes a copy when you close, archive or delete the chat on this device, or delete its saved host.
 
+While an agent runs in a native window, MonkeyMux keeps the older part of a long conversation in files on your own server, in `~/.monkeyssh/history`, so that you can scroll back to the first message. These files are not encrypted. Only your account on that server can read them. They take up to 512 MB for each running agent, and past that the oldest messages are dropped. MonkeyMux deletes them when the agent ends. If it was interrupted before it could, the next agent that needs such files deletes what was left.
+
 Agent Management runs package-manager commands (npm, pipx, Homebrew, or the agent's own update command) on your server over SSH to install, repair, or update agents. Those commands download packages from the corresponding registries from your server, not from your device. Version checks query the same registries from your server.
 
 ## Purchases

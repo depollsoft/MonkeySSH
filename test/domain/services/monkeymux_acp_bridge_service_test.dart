@@ -25,6 +25,7 @@ import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
@@ -1149,6 +1150,128 @@ void main() {
       // What the subagent does now is not history, and keeps its place in the
       // order the bridge sent.
       expect(replayed, [false, true, true, true, true]);
+    });
+
+    group('a conversation kept by the bridge', () {
+      Future<({MonkeyMuxAcpTransport transport, _TestChannel channel})> open({
+        required List<String> capabilities,
+      }) async {
+        late _TestChannel channel;
+        channel = _TestChannel(
+          onWrite: (value) {
+            if (_decodeFrame(utf8.encode(value))['type'] != 'hello') return;
+            for (final frame in [
+              {
+                'type': 'hello',
+                'clientId': _otherBridgeId,
+                'canSend': true,
+                'replayMode': 'pending',
+                'capabilities': capabilities,
+                'bridge': _metadata(nextSequence: 5, pendingRequestCount: 0),
+              },
+              {
+                'type': 'replay_end',
+                'replayMode': 'pending',
+                'earlierSessions': ['session-1'],
+              },
+            ]) {
+              channel.addText(
+                _frame({'version': 1, 'bridgeId': _bridgeId, ...frame}),
+              );
+            }
+          },
+        );
+        final client = MockSshClient();
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => channel.session);
+        final transport = _bridgeService().connect(
+          sessionProvider: () async => _sshSession(client),
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+          reconnectBackoff: const [],
+        );
+        addTearDown(transport.close);
+        await transport.waitForReplay().timeout(const Duration(seconds: 5));
+        return (transport: transport, channel: channel);
+      }
+
+      List<Map<String, Object?>> asked(_TestChannel channel) => [
+        for (final write in channel.writes)
+          if (_decodeFrame(write) case {
+            'type': 'history',
+            'data': final Map<String, Object?> data,
+          })
+            data,
+      ];
+
+      void answer(_TestChannel channel, Map<String, Object?> data) =>
+          channel.addText(
+            _frame({
+              'version': 1,
+              'type': 'history',
+              'bridgeId': _bridgeId,
+              'data': data,
+            }),
+          );
+
+      test('is asked for in parts, each with its own answer', () async {
+        final (:transport, :channel) = await open(
+          capabilities: [monkeyMuxAcpHistoryPagesCapability],
+        );
+        expect(
+          _decodeFrame(channel.writes.first)['capabilities'],
+          contains(monkeyMuxAcpHistoryPagesCapability),
+        );
+        expect(transport.leftEarlierMessages('session-1'), isTrue);
+        expect(transport.leftEarlierMessages('session-2'), isFalse);
+        expect(transport.pagesHistory, isTrue);
+
+        final index = transport.requestHistory({'op': 'index'});
+        final page = transport.requestHistory({'op': 'page', 'before': 7});
+        final refs = [for (final request in asked(channel)) request['ref']];
+        expect(asked(channel), [
+          {'op': 'index', 'ref': refs[0]},
+          {'op': 'page', 'before': 7, 'ref': refs[1]},
+        ]);
+        expect(refs[0], isNot(refs[1]));
+        answer(channel, {'ref': 99, 'body': 'nobody asked'});
+        answer(channel, {'ref': refs[1], 'body': 'the page'});
+        answer(channel, {'ref': refs[0], 'body': 'the index'});
+        expect(await page, 'the page');
+        expect(await index, 'the index');
+        expect(transport.isConnected, isTrue);
+
+        final refused = transport.requestHistory({'op': 'index'});
+        answer(channel, {'ref': asked(channel).last['ref']});
+        await expectLater(refused, throwsFormatException);
+        expect(transport.isConnected, isTrue);
+      });
+
+      test('is not waited for once the connection is gone', () async {
+        final (:transport, :channel) = await open(
+          capabilities: [monkeyMuxAcpHistoryPagesCapability],
+        );
+        final page = expectLater(
+          transport.requestHistory({'op': 'page', 'before': 7}),
+          throwsA(isA<AcpTransportClosedException>()),
+        );
+        await channel.remoteClose();
+        await page.timeout(const Duration(seconds: 5));
+        await expectLater(
+          transport.requestHistory({'op': 'index'}),
+          throwsA(isA<AcpTransportClosedException>()),
+        );
+      });
+
+      test('is not asked for where an older helper runs', () async {
+        final (:transport, :channel) = await open(capabilities: const []);
+        expect(transport.pagesHistory, isFalse);
+        await expectLater(
+          transport.requestHistory({'op': 'index'}),
+          throwsA(isA<AcpTransportClosedException>()),
+        );
+        expect(asked(channel), isEmpty);
+      });
     });
   });
 

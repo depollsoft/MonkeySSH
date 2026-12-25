@@ -176,6 +176,7 @@ func (b *acpBridge) rewindTranscriptLocked(sessionID string, data json.RawMessag
 		return
 	}
 	b.sealTranscriptLocked()
+	b.transcript.epoch++
 	placed, units := b.placeTranscriptLocked(sessionID)
 	found := false
 	removed := func(uint64) bool { return true }
@@ -234,6 +235,11 @@ type acpTranscriptUnitKey struct {
 type acpTranscriptUnit struct {
 	first uint64
 	last  uint64
+	// newest is the entry of it that came last, and recurs whether one came
+	// after a later message of the user in the same part. A load can replay
+	// answers of several turns under one ID.
+	newest uint64
+	recurs bool
 }
 
 // placeTranscriptLocked returns where the unit each entry of sessionID's
@@ -245,15 +251,34 @@ func (b *acpBridge) placeTranscriptLocked(sessionID string) (
 	map[*acpTranscriptEntry]uint64,
 	map[acpTranscriptUnitKey]acpTranscriptUnit,
 ) {
+	placed := b.placeConversationsLocked(func(other string) bool { return other == sessionID })
+	return placed.starts, placed.units[sessionID]
+}
+
+// placeConversationsLocked does the same for each session that include picks.
+func (b *acpBridge) placeConversationsLocked(include func(sessionID string) bool) acpHistoryUnits {
 	placed := make(map[*acpTranscriptEntry]uint64)
-	units := make(map[acpTranscriptUnitKey]acpTranscriptUnit)
-	var lastPrompt uint64
-	prompted := false
+	conversations := make(map[string]map[acpTranscriptUnitKey]acpTranscriptUnit)
+	lastPrompts := make(map[string]uint64)
+	// The message without an ID that each session said last, which its next
+	// chunk of that kind goes on with.
+	type message struct {
+		kind  string
+		start uint64
+	}
+	open := make(map[string]message)
+	lastSaid := make(map[string]uint64)
 	for _, entry := range b.transcript.entries {
-		if entry.sessionID != sessionID || !acpConversationKind(entry.kind) ||
+		if !acpConversationKind(entry.kind) || !include(entry.sessionID) ||
 			b.stagedLoadLocked(entry) != nil {
 			continue
 		}
+		units := conversations[entry.sessionID]
+		if units == nil {
+			units = make(map[acpTranscriptUnitKey]acpTranscriptUnit)
+			conversations[entry.sessionID] = units
+		}
+		lastPrompt, prompted := lastPrompts[entry.sessionID]
 		start := entry.serial
 		if key := acpTranscriptUnitOf(entry); key.id != "" {
 			unit, known := units[key]
@@ -266,15 +291,28 @@ func (b *acpBridge) placeTranscriptLocked(sessionID string) (
 				unit.last = start
 			default:
 				start = unit.last
+				unit.recurs = unit.recurs || (strings.HasPrefix(entry.kind, "agent_") &&
+					lastSaid[entry.sessionID] > unit.newest)
 			}
+			unit.newest = entry.serial
 			units[key] = unit
+			delete(open, entry.sessionID)
+		} else {
+			if last, ok := open[entry.sessionID]; ok && last.kind == entry.kind &&
+				strings.HasSuffix(entry.kind, "_chunk") && !entry.prompt && !entry.sent {
+				start = last.start
+			}
+			open[entry.sessionID] = message{entry.kind, start}
 		}
 		placed[entry] = start
+		if strings.HasPrefix(entry.kind, "user_message") && !entry.promptText().subagent {
+			lastSaid[entry.sessionID] = entry.serial
+		}
 		if entry.prompt || entry.sent {
-			lastPrompt, prompted = start, true
+			lastPrompts[entry.sessionID] = start
 		}
 	}
-	return placed, units
+	return acpHistoryUnits{starts: placed, units: conversations}
 }
 
 func acpTranscriptUnitOf(entry *acpTranscriptEntry) acpTranscriptUnitKey {
@@ -290,12 +328,14 @@ func acpTranscriptUnitOf(entry *acpTranscriptEntry) acpTranscriptUnitKey {
 	if entry.messageID != "" {
 		return acpTranscriptUnitKey{entity, entry.messageID}
 	}
-	// Merging text never changes the IDs, so the unmerged form will do.
-	update, ok := parseAcpTranscriptEntity(entry.data)
-	if !ok {
-		return acpTranscriptUnitKey{}
+	if entry.unit == nil {
+		entry.unit = &acpTranscriptUnitKey{}
+		// Merging text never changes the IDs, so the unmerged form will do.
+		if update, ok := parseAcpTranscriptEntity(entry.data); ok {
+			*entry.unit = acpTranscriptUnitKey{entity, update.of(entity)}
+		}
 	}
-	return acpTranscriptUnitKey{entity, update.of(entity)}
+	return *entry.unit
 }
 
 // forgetChildrenLocked drops the subagents forget picks, and every session

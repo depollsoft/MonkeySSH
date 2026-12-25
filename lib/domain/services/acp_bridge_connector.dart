@@ -11,6 +11,7 @@ import 'acp_executable_probe.dart';
 import 'acp_history_load_worker.dart';
 import 'acp_json_rpc_connection.dart';
 import 'acp_ssh_exec_transport.dart';
+import 'acp_transport.dart';
 import 'host_agent_features_service.dart';
 import 'monkeymux_acp_bridge_service.dart';
 import 'monkeymux_installer_service.dart';
@@ -91,6 +92,9 @@ final class AcpBridgeSession {
     void Function(Set<String> sessions)? setOpenSessions,
     bool Function()? sharesQueue,
     bool Function(Map<String, Object?> op)? sendQueueOp,
+    bool Function(String sessionId)? leftEarlierMessages,
+    bool Function()? pagesHistory,
+    Future<String> Function(Map<String, Object?> request)? requestHistory,
     this.beginHistoryLoad,
   }) : authBrowserUrls = authBrowserUrls ?? const Stream<Uri>.empty(),
        _onClose = onClose,
@@ -111,7 +115,10 @@ final class AcpBridgeSession {
        _setBackgroundIngest = setBackgroundIngest,
        _setOpenSessions = setOpenSessions,
        _sharesQueue = sharesQueue,
-       _sendQueueOp = sendQueueOp;
+       _sendQueueOp = sendQueueOp,
+       _leftEarlierMessages = leftEarlierMessages,
+       _pagesHistory = pagesHistory,
+       _requestHistory = requestHistory;
 
   /// Requests current bridge metadata over the attached transport.
   final Future<MonkeyMuxAcpBridgeMetadata> Function() readStatus;
@@ -187,6 +194,29 @@ final class AcpBridgeSession {
   /// it was written. The bridge answers a change that carries a `ref` on
   /// [AcpClient.queueReplies].
   bool sendQueueOp(Map<String, Object?> op) => _sendQueueOp?.call(op) ?? false;
+
+  final bool Function(String sessionId)? _leftEarlierMessages;
+  final bool Function()? _pagesHistory;
+  final Future<String> Function(Map<String, Object?> request)? _requestHistory;
+
+  /// Whether the bridge sent only the end of [sessionId]'s conversation when
+  /// this attachment opened, and has what came before. Known after
+  /// [waitForReplay].
+  bool leftEarlierMessages(String sessionId) =>
+      _leftEarlierMessages?.call(sessionId) ?? false;
+
+  /// Whether [requestHistory] brings any part of a conversation. Known once
+  /// the bridge has said hello.
+  bool get pagesHistory => _pagesHistory?.call() ?? false;
+
+  /// Asks the bridge for the list of a conversation's prompts or for a page of
+  /// it. Completes with the body of its answer, and fails when the connection
+  /// drops first.
+  Future<String> requestHistory(Map<String, Object?> request) =>
+      _requestHistory?.call(request) ??
+      Future.error(
+        const AcpTransportClosedException('The bridge sends no history.'),
+      );
 
   /// Starts a worker isolate that builds a loading session's transcript, on
   /// transports that can hand their output to one.
@@ -881,6 +911,9 @@ final class MonkeyMuxAcpBridgeConnector
       setOpenSessions: transport.setOpenSessions,
       sharesQueue: () => transport.sharesQueue,
       sendQueueOp: transport.sendQueueOp,
+      leftEarlierMessages: transport.leftEarlierMessages,
+      pagesHistory: () => transport.pagesHistory,
+      requestHistory: transport.requestHistory,
       beginHistoryLoad: transport.beginHistoryLoad,
       onClose: client.close,
     );

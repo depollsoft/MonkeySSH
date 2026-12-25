@@ -1088,7 +1088,9 @@ func (b *acpBridge) hostChildFramesLocked(child string) []json.RawMessage {
 			!b.sessionInTreeLocked(entry.sessionID, child) {
 			continue
 		}
-		frames = append(frames, entry.encoded())
+		if data := b.entryDataLocked(entry); data != nil {
+			frames = append(frames, data)
+		}
 	}
 	return frames
 }
