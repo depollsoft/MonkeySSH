@@ -30,6 +30,7 @@ import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
+import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 
@@ -680,9 +681,12 @@ void main() {
 
       // A caller arriving after invalidation must NOT join the obsolete probe;
       // it starts a fresh probe at the new revision and publishes 2.1.55.
+      // Only one low-priority command runs at a time, so a second one would
+      // wait here until the first had timed out.
       final postInvalidation = await service.probeInstalledVersion(
         session,
         claude,
+        priority: SshExecPriority.normal,
       );
       expect(postInvalidation, '2.1.55');
       expect(probeCalls, 2);

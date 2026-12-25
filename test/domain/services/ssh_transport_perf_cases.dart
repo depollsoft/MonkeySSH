@@ -151,6 +151,9 @@ void registerDomainServicesSshTransportPerfTests() {
               final pt = Uint8List.fromList(
                 List.generate(len, (_) => rng.nextInt(256)),
               );
+              // The sequence only changes the nonce, whatever the length, so
+              // the long messages run under one sequence per key.
+              if (len > 64 && seq != 0) continue;
 
               // Reference PointyCastle AES-GCM with RFC 5647 nonce = iv + seq
               final refNonce = Uint8List.fromList(iv);

@@ -22154,9 +22154,9 @@ void registerTerminalScreenTests({
 
         // A chat that is loading animates until it is ready, so nothing
         // settles by itself here.
-        Future<void> settle(WidgetTester tester, {int frames = 12}) async {
+        Future<void> settle(WidgetTester tester, {int frames = 8}) async {
           for (var i = 0; i < frames; i++) {
-            await tester.pump(const Duration(milliseconds: 50));
+            await tester.pump(const Duration(milliseconds: 75));
           }
         }
 
@@ -22416,7 +22416,7 @@ void registerTerminalScreenTests({
           for (final step in ['Copilot CLI', 'Saved chat', 'Native chat']) {
             // The agent's own row is below any window named after it.
             await tester.tap(find.text(step).last);
-            await settle(tester, frames: 6);
+            await settle(tester, frames: 4);
           }
         }
 

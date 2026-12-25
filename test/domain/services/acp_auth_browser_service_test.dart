@@ -315,6 +315,8 @@ void main() {
       expect(channels, hasLength(1));
       expect(utf8.decode(channels.single.sent.single), contains('code=abc'));
 
+      // The browser hangs up, so close() has no relay left to drain.
+      await socket.close();
       await session.close();
       expect(closedInApp, isTrue);
       expect(session.hasActiveLoopbackForward, isFalse);
@@ -815,6 +817,8 @@ void main() {
       await socket.flush();
       final response = await utf8.decoder.bind(socket).join();
       expect(response, contains('200 OK'));
+      // Hang up, so the tear-down close() has no relay left to drain.
+      await socket.close();
     });
 
     test('reuses 127.0.0.1 listener for localhost and expands remote fallback candidates', () async {
@@ -872,6 +876,8 @@ void main() {
       final response = await utf8.decoder.bind(socket).join();
       expect(response, contains('200 OK'));
       expect(attemptedRemoteHosts, ['127.0.0.1', '::1']);
+      // Hang up, so the tear-down close() has no relay left to drain.
+      await socket.close();
     });
 
     test('serializes concurrent overlapping localhost and 127.0.0.1 bindings on the same port', () async {
@@ -975,6 +981,8 @@ void main() {
       socket.write('GET /cb?code=still-live HTTP/1.1\r\n\r\n');
       await socket.flush();
       expect(await utf8.decoder.bind(socket).join(), contains('200 OK'));
+      // Hang up, so the tear-down close() has no relay left to drain.
+      await socket.close();
 
       simulateV6Conflict = false;
       final retry = await session.openUrl(authUri);
@@ -1110,6 +1118,8 @@ void main() {
       final response = await utf8.decoder.bind(socket).join();
       expect(response, contains('200 OK'));
       expect(attemptedRemoteHosts, ['::1', '127.0.0.1']);
+      // Hang up, so the tear-down close() has no relay left to drain.
+      await socket.close();
     });
   });
 

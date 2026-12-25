@@ -286,40 +286,46 @@ esac
           ),
         ];
 
-        for (final (expectedTool, processCmd, expectedSessionId) in cases) {
-          await probe.processes([
-            '42 1 $processCmd',
-            // `/home/pi/app.py` must never match `pi`, and flag values like
-            // `--yolo` / `--last` must never be emitted as session IDs.
-            '43 1 python3 python3 /home/pi/app.py --session-id not-pi',
-            '44 1 claude claude --resume --yolo',
-            '45 1 muse muse resume --last',
-          ]);
-          final result = await Process.run(
-            '/bin/sh',
-            [
-              '-c',
-              buildAgentActiveSessionMetadataCommand(const {42, 43, 44, 45}),
-            ],
-            environment: {
-              'HOME': probe.home.path,
-              'PATH': '${probe.bin}:/usr/bin:/bin',
-              ...hostScriptShell,
-            },
-            includeParentEnvironment: false,
+        // One pane per case, all read by a single run of the script.
+        await probe.processes([
+          for (final (index, (_, processCmd, _)) in cases.indexed)
+            '${100 + index} 1 $processCmd',
+          // `/home/pi/app.py` must never match `pi`, and flag values like
+          // `--yolo` / `--last` must never be emitted as session IDs.
+          '43 1 python3 python3 /home/pi/app.py --session-id not-pi',
+          '44 1 claude claude --resume --yolo',
+          '45 1 muse muse resume --last',
+        ]);
+        final casePids = [for (var i = 0; i < cases.length; i++) 100 + i];
+        final panePids = {43, 44, 45, ...casePids};
+        final result = await Process.run(
+          '/bin/sh',
+          ['-c', buildAgentActiveSessionMetadataCommand(panePids)],
+          environment: {
+            'HOME': probe.home.path,
+            'PATH': '${probe.bin}:/usr/bin:/bin',
+            ...hostScriptShell,
+          },
+          includeParentEnvironment: false,
+        );
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+        expect(result.stderr.toString(), isEmpty);
+        final metadata = parseAgentActiveSessionMetadataOutput(
+          result.stdout.toString(),
+          panePids,
+        );
+        expect(metadata.keys, unorderedEquals(casePids));
+        for (final (index, (expectedTool, processCmd, expectedSessionId))
+            in cases.indexed) {
+          final found = metadata[100 + index];
+          final reason = 'Failed for $expectedTool ($processCmd)';
+          expect(found?.tool, expectedTool, reason: reason);
+          expect(found?.sessionId, expectedSessionId, reason: reason);
+          expect(
+            found?.confidence,
+            AgentSessionConfidence.medium,
+            reason: reason,
           );
-          expect(result.exitCode, 0, reason: result.stderr.toString());
-          expect(result.stderr.toString(), isEmpty);
-          final metadata = parseAgentActiveSessionMetadataOutput(
-            result.stdout.toString(),
-            const {42, 43, 44, 45},
-          );
-          expect(metadata.keys, [
-            42,
-          ], reason: 'Failed for $expectedTool ($processCmd)');
-          expect(metadata[42]?.tool, expectedTool);
-          expect(metadata[42]?.sessionId, expectedSessionId);
-          expect(metadata[42]?.confidence, AgentSessionConfidence.medium);
         }
       });
 

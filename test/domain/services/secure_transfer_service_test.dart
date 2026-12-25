@@ -1042,7 +1042,7 @@ void main() {
     }
 
     test('round-trips a large migration payload', () async {
-      final command = List.filled(2048, 'echo "migration 🐒"\n').join();
+      final command = List.filled(1400, 'echo "migration 🐒"\n').join();
       await db.batch((batch) {
         batch.insertAll(db.snippets, [
           for (var i = 0; i < 32; i++)

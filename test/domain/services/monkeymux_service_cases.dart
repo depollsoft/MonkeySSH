@@ -2447,9 +2447,10 @@ exit 17
       test(
         'resends a failed change, and the state on every reconnection',
         () async {
-          final (:service, :session, :server) = await start(
-            capabilities: ['client-visibility'],
-            connectionId: 943,
+          var now = DateTime.utc(2026);
+          final (:service, :session, :server) = await withClock(
+            Clock(() => now),
+            () => start(capabilities: ['client-visibility'], connectionId: 943),
           );
           service.setClientHidden(session, 'work', hidden: true);
           await pumpEventQueue();
@@ -2487,6 +2488,8 @@ exit 17
           expect(server.requests.last, (1, false));
           final sent = server.requests.length;
 
+          // A connection that stayed up resets the reconnection backoff.
+          now = now.add(const Duration(seconds: 10));
           server.dropConnection();
           await requestAfter(sent);
           await pumpEventQueue();

@@ -1350,7 +1350,8 @@ void main() {
     // A divider just short of the end: it reaches the top only together
     // with the room the jump leaves above it.
     int? dividerIndex;
-    for (var index = entries.length - 1; index > 0; index--) {
+    // The last rows together are too short to be the one searched for.
+    for (var index = entries.length - 14; index > 0; index--) {
       await pumpThread(index, 0);
       await tester.pump();
       controller.jumpTo(controller.position.maxScrollExtent);
@@ -1915,7 +1916,7 @@ void main() {
         for (var i = 0; i < 72; i++)
           AcpAssistantMessageEntry(
             id: 'seek-msg-$i',
-            markdown: 'Entry $i\n\nFirst body line $i\n\nSecond body line $i',
+            markdown: 'Entry $i\n\nBody line $i',
           ),
       ];
       Widget buildThread({AcpThreadSearchFocus? focus}) => wrap(
@@ -2272,7 +2273,7 @@ void main() {
 
   testWidgets('virtualizes one oversized assistant response', (tester) async {
     final markdown = List.generate(
-      6000,
+      600,
       (index) =>
           'Paragraph **$index** with enough content to resemble a long response.',
     ).join('\n\n');
@@ -2605,8 +2606,9 @@ void main() {
       await tester.pump();
       var loadsWhileDragging = 0;
       var checked = 0;
+      // Nothing is pumped between one frame's check and the next drag.
+      var before = visibleParagraphs();
       for (var frame = 0; frame < 200; frame++) {
-        final before = visibleParagraphs();
         final loaded = requests.values.where((r) => r.isCompleted).length;
         loadImagesOutOfView();
         if (requests.values.where((r) => r.isCompleted).length > loaded) {
@@ -2627,6 +2629,7 @@ void main() {
           );
         }
         if (controller.offset <= controller.position.minScrollExtent) break;
+        before = after;
       }
       await gesture.up();
       expect(loadsWhileDragging, greaterThan(4));

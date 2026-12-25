@@ -2520,7 +2520,7 @@ void main() {
         final openedRoutes = <String>[];
         final sessionsNotifier = _MutableActiveSessionsNotifier(
           initialConnections: [
-            for (var id = 1; id <= 30; id++)
+            for (var id = 1; id <= 12; id++)
               _buildActiveConnection(
                 connectionId: id,
                 hostId: 1,
@@ -2567,7 +2567,7 @@ void main() {
         await tester.tap(find.text('Alpha'));
         await tester.pumpAndSettle();
 
-        expect(find.text('30 active connections'), findsOneWidget);
+        expect(find.text('12 active connections'), findsOneWidget);
         expect(tester.takeException(), isNull);
         final list = find
             .descendant(

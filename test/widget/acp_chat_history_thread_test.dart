@@ -138,19 +138,29 @@ void main() {
   ScrollPosition position() => chat.currentState!.scroll.position;
 
   /// The rows laid out, from the top down, and where each one is.
-  Map<String, Rect> rows(WidgetTester tester) => {
-    for (final row in chat.currentState!.shown.entries)
-      if (find.byKey(ValueKey(row.id)).evaluate().isNotEmpty)
-        switch (row) {
-          AcpUserPromptEntry(:final parts) =>
-            (parts.single as AcpTextPart).text,
-          AcpAssistantMessageEntry(:final markdown) => markdown,
-          AcpToolCallEntry(:final toolCall) => toolCall.title,
-          _ => row.id,
-        }: tester.getRect(
-          find.byKey(ValueKey(row.id)),
-        ),
-  };
+  Map<String, Rect> rows(WidgetTester tester) {
+    // One walk of the tree finds them, where asking for each row of a long
+    // chat would walk it once a row.
+    final keys = {
+      for (final widget in tester.widgetList(
+        find.byWidgetPredicate((widget) => widget.key is ValueKey<String>),
+      ))
+        widget.key,
+    };
+    return {
+      for (final row in chat.currentState!.shown.entries)
+        if (keys.contains(ValueKey(row.id)))
+          switch (row) {
+            AcpUserPromptEntry(:final parts) =>
+              (parts.single as AcpTextPart).text,
+            AcpAssistantMessageEntry(:final markdown) => markdown,
+            AcpToolCallEntry(:final toolCall) => toolCall.title,
+            _ => row.id,
+          }: tester.getRect(
+            find.byKey(ValueKey(row.id)),
+          ),
+    };
+  }
 
   double topOf(WidgetTester tester, String text) => rows(tester)[text]!.top;
 

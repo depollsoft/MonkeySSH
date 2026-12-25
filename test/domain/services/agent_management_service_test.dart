@@ -4484,34 +4484,41 @@ EOF
       final hangs = probe('hangs', definitions, 1);
       final shells = <String>['bash'];
       if (File('/bin/zsh').existsSync()) shells.add('/bin/zsh');
-      for (final shell in shells) {
-        Future<({Map<String, AgentProbeSnapshot> rows, Duration elapsed})> run(
-          File script,
-        ) async {
-          final stopwatch = Stopwatch()..start();
-          final result = await Process.run(
-            shell,
-            [script.path],
-            environment: {
-              'HOME': root.path,
-              'PATH': '${bin.path}:/usr/bin:/bin',
-              'TMPDIR': root.path,
-              ...hostScriptShell,
-            },
-          );
-          stopwatch.stop();
-          expect(
-            result.exitCode,
-            0,
-            reason: '$shell: ${result.stderr as String}',
-          );
-          return (
-            rows: parseAgentBatchProbeOutput(result.stdout as String),
-            elapsed: stopwatch.elapsed,
-          );
-        }
+      Future<({Map<String, AgentProbeSnapshot> rows, Duration elapsed})> run(
+        String shell,
+        File script,
+      ) async {
+        final stopwatch = Stopwatch()..start();
+        final result = await Process.run(
+          shell,
+          [script.path],
+          environment: {
+            'HOME': root.path,
+            'PATH': '${bin.path}:/usr/bin:/bin',
+            'TMPDIR': root.path,
+            ...hostScriptShell,
+          },
+        );
+        stopwatch.stop();
+        expect(
+          result.exitCode,
+          0,
+          reason: '$shell: ${result.stderr as String}',
+        );
+        return (
+          rows: parseAgentBatchProbeOutput(result.stdout as String),
+          elapsed: stopwatch.elapsed,
+        );
+      }
 
-        final answered = await run(answers);
+      // Every batch starts at once, so the answers and the hanging CLI's
+      // deadlines are waited for together.
+      final runs = [
+        for (final shell in shells)
+          (shell, run(shell, answers), run(shell, hangs)),
+      ];
+      for (final (shell, answeredRun, hungRun) in runs) {
+        final answered = await answeredRun;
         expect(
           answered.rows['cli:quick']?.versionOutput,
           'quick-agent 1.2.3',
@@ -4519,7 +4526,7 @@ EOF
         );
         expect(answered.rows['cli:broken']?.needsRepair, isTrue, reason: shell);
 
-        final hung = await run(hangs);
+        final hung = await hungRun;
         // Far short of the hanging CLI's 20 seconds.
         expect(
           hung.elapsed,
@@ -6347,6 +6354,8 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       expect(command, isNot(contains('__fl_emit')));
       expect(command, isNot(contains('.lock')));
 
+      // The shells run side by side, so that their pauses overlap.
+      final runs = <(String, Process, Future<String>)>[];
       for (final shell in [
         '/bin/sh',
         'bash',
@@ -6373,13 +6382,16 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
               onError: done.completeError,
             );
         addTearDown(sub.cancel);
+        runs.add((shell, process, done.future));
+      }
 
+      for (final (shell, process, done) in runs) {
         expect(
           await process.exitCode.timeout(const Duration(seconds: 10)),
           0,
           reason: 'shell=$shell',
         );
-        final output = await done.future.timeout(const Duration(seconds: 5));
+        final output = await done.timeout(const Duration(seconds: 5));
 
         // Verify strict non-interleaved record framing line by line.
         String? activeId;

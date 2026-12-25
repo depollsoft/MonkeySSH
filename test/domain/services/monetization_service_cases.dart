@@ -621,7 +621,7 @@ void registerDomainServicesMonetizationServiceTests() {
           useStore(TargetPlatform.iOS);
           stubBuy(() async => true);
           final service = buildService(
-            purchaseTimeout: const Duration(milliseconds: 500),
+            purchaseTimeout: const Duration(milliseconds: 300),
           );
           await service.initialize();
           final slow = acceptedPurchase(MonetizationProductIds.iosAnnualProd);

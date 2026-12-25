@@ -2597,7 +2597,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             contains("send-keys -t 'main:4' 'echo ready' Enter"),
           );
           final cleanup = service.clearCache(session.connectionId);
-          final lateChannel = _buildOpenExecSession();
+          final lateChannel = _buildOpenExecSession(done: Future<void>.value());
           opening.complete(lateChannel);
           await cleanup;
           await subscription.cancel();
@@ -2792,8 +2792,10 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             '',
             '@9',
           ].join(sep);
+          final controlDone = Completer<void>();
           final controlSession = _buildInteractiveExecSession(
             stdoutController: stdoutController,
+            done: controlDone.future,
             onWrite: (value) {
               writes.add(value);
               if (value.startsWith('refresh-client ')) {
@@ -2834,6 +2836,9 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           final subscription = service
               .watchWindowChanges(session, 'main')
               .listen((_) {});
+          when(controlSession.close).thenAnswer((_) {
+            if (!controlDone.isCompleted) controlDone.complete();
+          });
           addTearDown(() async {
             await service.clearCache(72);
             await subscription.cancel();
@@ -3321,8 +3326,10 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         addTearDown(stdoutController.close);
 
         final written = <String>[];
+        final controlDone = Completer<void>();
         final controlExec = _buildInteractiveExecSession(
           stdoutController: stdoutController,
+          done: controlDone.future,
           onWrite: (cmd) {
             written.add(cmd.trim());
             if (cmd.contains('refresh-client -B')) {
@@ -3360,6 +3367,10 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         final sub = service.watchWindowChanges(session, 'main').listen((_) {});
         addTearDown(sub.cancel);
         await pumpEventQueue();
+
+        when(controlExec.close).thenAnswer((_) {
+          if (!controlDone.isCompleted) controlDone.complete();
+        });
 
         final windows = await service.listWindows(session, 'main');
         expect(windows.map((w) => w.id).toList(), ['@1', '@2']);

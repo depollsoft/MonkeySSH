@@ -2107,7 +2107,10 @@ void main() {
       find.byKey(const ValueKey('agent-management-list')),
       const Offset(0, 320),
     );
-    await pumpFrames(tester, count: 30);
+    // Start the pull-to-refresh snap, then finish it so onRefresh runs.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 500));
     final recheck = find.byKey(const ValueKey('agent-recheck-acp:claude'));
     await tester.ensureVisible(recheck);
     await pumpFrames(tester);

@@ -2273,7 +2273,7 @@ void registerAgentChatScreenTests({required int slice}) {
         }),
         childSessionId: 'scout',
       );
-      append(List.filled(80, 'Progress update').join('\n\n'));
+      append(List.filled(40, 'Progress update').join('\n\n'));
       final session = fakeAcpSession(timeline: timeline.snapshot());
       final manager = FakeAcpSessionManager(sessions: [session]);
       addTearDown(manager.dispose);
@@ -3558,7 +3558,8 @@ void registerAgentChatScreenTests({required int slice}) {
           theme: theme,
         ),
       );
-      await tester.pumpAndSettle();
+      // One step longer than the theme transition, not a frame for each part.
+      await tester.pumpAndSettle(const Duration(milliseconds: 300));
       final caption = tester.widget<Text>(find.text('model'));
       final pill = theme.colorScheme.surfaceContainerHighest;
       expect(

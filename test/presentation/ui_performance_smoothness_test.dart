@@ -154,11 +154,12 @@ void main() {
 
         // Streaming a new block across > 64 throttle ticks must not evict the
         // completed block cached above from the global LRU cache.
+        // Each pump first lets the previous block's throttle run out.
         for (var i = 0; i < 70; i++) {
           await tester.pumpWidget(
             buildStreamingMarkdown('final streamed = $i;', streaming: true),
+            duration: const Duration(milliseconds: 260),
           );
-          await tester.pump(const Duration(milliseconds: 260));
         }
         final parsesBeforeCachedRemount = parseCount;
         await tester.pumpWidget(

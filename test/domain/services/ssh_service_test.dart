@@ -7344,7 +7344,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       addTearDown(subscription.close);
       addTearDown(previewSubscription.close);
       await receive('unseen');
-      await Future<void>.delayed(terminalPreviewInterval * 3);
+      // Longer than the one interval a preview may be held back.
+      await Future<void>.delayed(
+        terminalPreviewInterval + const Duration(milliseconds: 50),
+      );
       expect(preview(), isNull);
       expect(activeSessionUpdates, 0);
       expect(previewRevisionUpdates, 0);
