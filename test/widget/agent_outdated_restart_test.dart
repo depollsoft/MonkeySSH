@@ -171,22 +171,25 @@ Future<void> _sendDraft(WidgetTester tester, String text) async {
 }
 
 void main() {
+  final banner = find.byKey(const ValueKey('agent-outdated-restart-banner'));
+
   setUpAll(() {
     FluttyTheme.debugUseSystemFonts = true;
   });
 
   group('AgentOutdatedRestartBanner', () {
+    const offer = AgentOutdatedRestartOffer(
+      agentLabel: 'Claude Code',
+      runningVersion: '2.1.50',
+      installedVersion: '2.1.55',
+      dismissalKey: 'term:@1:42:2.1.50->2.1.55',
+    );
+
     testWidgets(
       'renders versions, handles Restart and Dismiss, and stacks narrowly',
       (tester) async {
         var restarted = 0;
         var dismissed = 0;
-        const offer = AgentOutdatedRestartOffer(
-          agentLabel: 'Claude Code',
-          runningVersion: '2.1.50',
-          installedVersion: '2.1.55',
-          dismissalKey: 'term:@1:42:2.1.50->2.1.55',
-        );
 
         await tester.pumpWidget(
           MaterialApp(
@@ -207,10 +210,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(
-          find.byKey(const ValueKey('agent-outdated-restart-banner')),
-          findsOneWidget,
-        );
+        expect(banner, findsOneWidget);
         expect(
           find.textContaining('2.1.55', findRichText: true),
           findsOneWidget,
@@ -239,12 +239,6 @@ void main() {
       tester,
     ) async {
       var restarted = 0;
-      const offer = AgentOutdatedRestartOffer(
-        agentLabel: 'Claude Code',
-        runningVersion: '2.1.50',
-        installedVersion: '2.1.55',
-        dismissalKey: 'term:@1:42:2.1.50->2.1.55',
-      );
       await tester.pumpWidget(
         MaterialApp(
           theme: FluttyTheme.dark,
@@ -463,10 +457,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // Offer appears when idle, resumable, and outdated.
-        expect(
-          find.byKey(const ValueKey('agent-outdated-restart-banner')),
-          findsOneWidget,
-        );
+        expect(banner, findsOneWidget);
 
         // Hides immediately when a turn starts.
         manager.emit(
@@ -478,53 +469,35 @@ void main() {
         );
         await tester.pump();
         await tester.pump();
-        expect(
-          find.byKey(const ValueKey('agent-outdated-restart-banner')),
-          findsNothing,
-        );
+        expect(banner, findsNothing);
 
         // Returns when idle again.
         manager.emit(AcpSessionManagerState(sessions: [_session(key: oldKey)]));
         await tester.pump();
         await tester.pump();
-        expect(
-          find.byKey(const ValueKey('agent-outdated-restart-banner')),
-          findsOneWidget,
-        );
+        expect(banner, findsOneWidget);
 
         // Dismiss hides this version transition.
         await tester.tap(
           find.byKey(const ValueKey('agent-outdated-restart-dismiss')),
         );
         await tester.pump();
-        expect(
-          find.byKey(const ValueKey('agent-outdated-restart-banner')),
-          findsNothing,
-        );
+        expect(banner, findsNothing);
 
         // An even newer installed version re-offers gently.
         agentManagement.emitVersion(9, 'cli:copilot', '0.0.420');
         await tester.pump();
-        expect(
-          find.byKey(const ValueKey('agent-outdated-restart-banner')),
-          findsOneWidget,
-        );
+        expect(banner, findsOneWidget);
 
         // Removing the executable emits null and hides the restart offer.
         agentManagement.emitVersion(9, 'cli:copilot', null);
         await tester.pump();
-        expect(
-          find.byKey(const ValueKey('agent-outdated-restart-banner')),
-          findsNothing,
-        );
+        expect(banner, findsNothing);
 
         // Reinstalling the newer version restores the offer.
         agentManagement.emitVersion(9, 'cli:copilot', '0.0.420');
         await tester.pump();
-        expect(
-          find.byKey(const ValueKey('agent-outdated-restart-banner')),
-          findsOneWidget,
-        );
+        expect(banner, findsOneWidget);
 
         // Tapping Restart restarts onto the newer session.
         manager.restartSessionState = _session(
@@ -537,10 +510,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(manager.restartedSessions, [oldKey]);
-        expect(
-          find.byKey(const ValueKey('agent-outdated-restart-banner')),
-          findsNothing,
-        );
+        expect(banner, findsNothing);
       },
     );
   });

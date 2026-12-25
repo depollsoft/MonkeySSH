@@ -9,7 +9,15 @@ import 'package:monkeyssh/presentation/widgets/ai_session_picker.dart';
 
 import '../helpers/view_size.dart';
 
-Widget _wrap(Widget child) => MaterialApp(home: Scaffold(body: child));
+Widget _wrap(Widget child, {TextScaler? textScaler}) => MaterialApp(
+  builder: textScaler == null
+      ? null
+      : (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(textScaler: textScaler),
+          child: child!,
+        ),
+  home: Scaffold(body: child),
+);
 
 /// Registers tests from ai_session_picker_test.dart.
 void registerWidgetAiSessionPickerTests() {
@@ -117,6 +125,15 @@ void registerWidgetAiSessionPickerTests() {
       });
     });
 
+    /// Closes [controller] after the test unless the test already did.
+    /// Awaiting the done future of one closed inside the test would wait
+    /// on the test's own zone, which no longer runs by then.
+    void closeAtTearDown(
+      StreamController<DiscoveredSessionsResult> controller,
+    ) => addTearDown(() async {
+      if (!controller.isClosed) await controller.close();
+    });
+
     group('AiSessionProviderList', () {
       testWidgets('accepts typed tools and populates provider.tool', (
         tester,
@@ -143,11 +160,7 @@ void registerWidgetAiSessionPickerTests() {
       testWidgets('live updates provider rows in place', (tester) async {
         final controller = StreamController<DiscoveredSessionsResult>();
         var loadCount = 0;
-        addTearDown(() async {
-          if (!controller.isClosed) {
-            await controller.close();
-          }
-        });
+        closeAtTearDown(controller);
 
         await tester.pumpWidget(
           _wrap(
@@ -201,11 +214,7 @@ void registerWidgetAiSessionPickerTests() {
 
       testWidgets('keeps the visible provider order stable', (tester) async {
         final controller = StreamController<DiscoveredSessionsResult>();
-        addTearDown(() async {
-          if (!controller.isClosed) {
-            await controller.close();
-          }
-        });
+        closeAtTearDown(controller);
 
         var orderedTools = const ['Claude Code', 'Codex'];
 
@@ -261,11 +270,7 @@ void registerWidgetAiSessionPickerTests() {
       ) async {
         final controller = StreamController<DiscoveredSessionsResult>();
         final buildCounts = <String, int>{};
-        addTearDown(() async {
-          if (!controller.isClosed) {
-            await controller.close();
-          }
-        });
+        closeAtTearDown(controller);
 
         await tester.pumpWidget(
           _wrap(
@@ -420,15 +425,6 @@ void registerWidgetAiSessionPickerTests() {
         await tester.pump();
       }
 
-      /// Closes [controller] after the test unless the test already did.
-      /// Awaiting the done future of one closed inside the test would wait
-      /// on the test's own zone, which no longer runs by then.
-      void closeAtTearDown(
-        StreamController<DiscoveredSessionsResult> controller,
-      ) => addTearDown(() async {
-        if (!controller.isClosed) await controller.close();
-      });
-
       List<ToolSessionInfo> numbered(int count) => [
         for (var index = 0; index < count; index++)
           codex('session-$index', summary: 'Session $index'),
@@ -444,6 +440,7 @@ void registerWidgetAiSessionPickerTests() {
         String? longPressHint,
         String? currentSessionId,
         String? title,
+        TextScaler? textScaler,
       }) async {
         ToolSessionInfo? picked;
         await tester.pumpWidget(
@@ -465,6 +462,7 @@ void registerWidgetAiSessionPickerTests() {
                 child: const Text('Open'),
               ),
             ),
+            textScaler: textScaler,
           ),
         );
         await tester.tap(find.text('Open'));
@@ -1157,7 +1155,6 @@ void registerWidgetAiSessionPickerTests() {
         tester,
       ) async {
         useViewSize(tester, const Size(320, 568));
-        ToolSessionInfo? picked;
         final sessions = [
           codex(
             'session-long',
@@ -1169,37 +1166,15 @@ void registerWidgetAiSessionPickerTests() {
           ...numbered(9),
         ];
 
-        await tester.pumpWidget(
-          MaterialApp(
-            builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context)
-                  .copyWith(textScaler: const TextScaler.linear(2)),
-              child: child!,
-            ),
-            home: Scaffold(
-              body: Builder(
-                builder: (context) => TextButton(
-                  onPressed: () async {
-                    picked = await showAiSessionPickerDialog(
-                      context: context,
-                      toolName: 'Codex',
-                      currentSessionId: 'session-3',
-                      onSessionLongPress: (_) {},
-                      longPressHint: 'Hold a session to choose a mode.',
-                      loadSessions: (_) =>
-                          Stream<DiscoveredSessionsResult>.value(
-                            result(sessions),
-                          ),
-                    );
-                  },
-                  child: const Text('Open'),
-                ),
-              ),
-            ),
-          ),
+        final picked = await openPicker(
+          tester,
+          textScaler: const TextScaler.linear(2),
+          currentSessionId: 'session-3',
+          onSessionLongPress: (_) {},
+          longPressHint: 'Hold a session to choose a mode.',
+          loadSessions: (_) =>
+              Stream<DiscoveredSessionsResult>.value(result(sessions)),
         );
-        await tester.tap(find.text('Open'));
-        await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
         expect(find.byKey(filterKey), findsOneWidget);
@@ -1223,7 +1198,7 @@ void registerWidgetAiSessionPickerTests() {
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
-        expect(picked?.sessionId, 'session-long');
+        expect(picked()?.sessionId, 'session-long');
       });
     });
   });
