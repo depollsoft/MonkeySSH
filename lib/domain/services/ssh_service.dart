@@ -6487,6 +6487,13 @@ class SshSession {
       await _closeAutomaticPortForwardWatcherSession(watcher);
       return false;
     }
+    if (command != buildAutomaticPortForwardWatcherCommand()) {
+      // The process roots changed while the channel opened. This watcher would
+      // classify every listener by the old ones, so replace it before it
+      // reports. The setter cannot: it sees no watcher to restart yet.
+      await _closeAutomaticPortForwardWatcherSession(watcher);
+      return startAutomaticPortForwardWatcher(generation: generation);
+    }
 
     final ready = Completer<bool>();
     _automaticPortForwardWatcherSession = watcher;
