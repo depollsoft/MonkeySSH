@@ -422,11 +422,18 @@ _AnsiCellStyle _applySgr(
   AcpAnsiPalette palette,
 ) {
   if (paramsText.isEmpty) return _AnsiCellStyle.plain;
+  // A private sequence, such as xterm's `CSI > 4 ; 2 m`, sets no style.
+  if (paramsText.startsWith(RegExp('[<-?]'))) return current;
   final rawParts = paramsText.split(';');
   final codes = <int>[for (final part in rawParts) int.tryParse(part) ?? 0];
   var style = current;
   var i = 0;
   while (i < codes.length) {
+    if (rawParts[i].contains(':')) {
+      style = _applySubParameters(style, rawParts[i], palette);
+      i++;
+      continue;
+    }
     final code = codes[i];
     switch (code) {
       case 0:
@@ -481,6 +488,26 @@ _AnsiCellStyle _applySgr(
     i++;
   }
   return style;
+}
+
+/// Applies one attribute that carries its values after colons: `4:3` for a
+/// curly underline, or `38:5:n` and `38:2:[space]:r:g:b` for a color.
+_AnsiCellStyle _applySubParameters(
+  _AnsiCellStyle current,
+  String part,
+  AcpAnsiPalette palette,
+) {
+  final values = <int>[
+    for (final value in part.split(':')) int.tryParse(value) ?? 0,
+  ];
+  final code = values.first;
+  if (code == 4) return current.copyWith(underline: values[1] != 0);
+  if (code != 38 && code != 48) return current;
+  // The color space is optional, and nothing here depends on it.
+  if (values[1] == 2 && values.length > 5) values.removeAt(2);
+  final color = _parseExtendedColor(values, 1, palette)?.$1;
+  if (color == null) return current;
+  return code == 38 ? current.copyWith(fg: color) : current.copyWith(bg: color);
 }
 
 (Color, int)? _parseExtendedColor(

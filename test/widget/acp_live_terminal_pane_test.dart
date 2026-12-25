@@ -107,6 +107,42 @@ void main() {
       expect(spans.map((s) => s.text), ['hi', ' x']);
     });
 
+    test('applies colon sub-parameters without resetting the style', () {
+      final palette = AcpAnsiPalette.of(
+        FluttyTheme.dark.colorScheme,
+        brightness: Brightness.dark,
+      );
+      List<TextSpan> parse(String raw) => acpStyledTerminalSpans(
+        raw,
+        baseStyle: const TextStyle(fontSize: 12),
+        palette: palette,
+      );
+
+      final spans = parse(
+        '\x1B[1;31mred\x1B[4:3mcurly\x1B[4:0mnone\x1B[58:2::1:2:3m same\x1B[>4;2m private',
+      );
+      expect(spans.map((s) => s.text), ['red', 'curly', 'none same private']);
+      for (final span in spans) {
+        expect(span.style?.fontWeight, FontWeight.w700);
+        expect(span.style?.color, spans.first.style?.color);
+      }
+      expect(spans[1].style?.decoration, TextDecoration.underline);
+      expect(spans[2].style?.decoration, spans[0].style?.decoration);
+
+      for (final (colon, semicolon) in [
+        ('38:2::100:200:250', '38;2;100;200;250'),
+        ('38:2:100:200:250', '38;2;100;200;250'),
+        ('38:5:208', '38;5;208'),
+        ('48:5:208', '48;5;208'),
+      ]) {
+        expect(
+          parse('\x1B[${colon}mX').single.style,
+          parse('\x1B[${semicolon}mX').single.style,
+          reason: colon,
+        );
+      }
+    });
+
     test('caps CSI G and C cursor jumps so malformed escapes stay bounded', () {
       final scheme = FluttyTheme.dark.colorScheme;
       final palette = AcpAnsiPalette.of(scheme, brightness: Brightness.dark);
