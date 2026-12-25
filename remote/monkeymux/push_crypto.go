@@ -64,9 +64,6 @@ func encryptPushPayloadWith(
 	ephemeral *ecdh.PrivateKey,
 	nonce []byte,
 ) (string, error) {
-	if devicePublic == nil || ephemeral == nil || len(nonce) != pushNonceBytes {
-		return "", errPushPublicKey
-	}
 	// crypto/ecdh rejects an all-zero shared secret (a low-order public key).
 	shared, err := ephemeral.ECDH(devicePublic)
 	if err != nil {
