@@ -96,8 +96,8 @@ def run(box: Box, prompt: str, *, model: str, effort: str, timeout: int, budget:
         gate = Gate(box.log / 'slots', timeout, lambda: stop_tree(process))
         for line in process.stdout:
             out.write(json.dumps({'at': time.time(), 'line': line.rstrip('\n')}) + '\n')
-            for call in re.findall(r'"tool_use_id":"(\w+)","type":"tool_result"|"type":"tool_result","tool_use_id":"(\w+)"', line):
-                gate.finished(call[0] or call[1])
+            for call in finished_calls(line):
+                gate.finished(call)
         process.wait()
         gate.close()
     box.stop_leftovers()
@@ -110,6 +110,15 @@ def run(box: Box, prompt: str, *, model: str, effort: str, timeout: int, budget:
     if gate.timed_out:
         session.stopped = 'timeout'
     return session
+
+
+def finished_calls(line: str) -> list[str]:
+    """The tool calls whose result is in this line of the output."""
+    if '"tool_result"' not in line:
+        return []
+    content = (json.loads(line).get('message') or {}).get('content')
+    return [item['tool_use_id'] for item in content if isinstance(item, dict) and item.get('type') == 'tool_result'] \
+        if isinstance(content, list) else []
 
 
 def private_paths() -> list[str]:

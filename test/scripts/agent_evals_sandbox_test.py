@@ -247,6 +247,27 @@ class TranscriptTest(unittest.TestCase):
         self.assertTrue(session.saw(r'go\.mod')[0].error)
 
 
+    def test_finds_finished_calls_whatever_the_order_of_the_fields(self):
+        for item in ('{"tool_use_id":"t1","type":"tool_result","content":"ok"}',
+                     '{"type":"tool_result","content":"Exit code 1","is_error":true,"tool_use_id":"t1"}'):
+            line = '{"type":"user","message":{"role":"user","content":[' + item + ']}}'
+            self.assertEqual(sessions.finished_calls(line), ['t1'])
+        self.assertEqual(sessions.finished_calls('{"type":"assistant","message":{"content":[{"type":"text","text":"x"}]}}'), [])
+
+
+class GuardTest(unittest.TestCase):
+    def test_only_commands_that_run_something_heavy_need_a_slot(self):
+        with unittest.mock.patch.dict(os.environ, AGENT_EVAL_BOX='.'), unittest.mock.patch.object(sys, 'path', [str(EVALS / 'shims')]):
+            import guard
+        for command in ('flutter test test/a_test.dart', 'cd remote/monkeymux && go vet ./...', 'scripts/dev_check.sh --test',
+                        'git add -A && ./scripts/dev_check.sh', 'time python3 scripts/flutter_test_fast.py test/a_test.dart',
+                        'python3 /c/box/scripts/on_main.py go test .', "cat > a.txt <<'EOF'\nx\nEOF\ngo test ./..."):
+            self.assertTrue(guard.HEAVY.search(guard.bare(command)), command)
+        for command in ('cat scripts/dev_check.sh', 'grep -n x scripts/flutter_test_fast.py', 'git commit -m "test: go test is slow"',
+                        "gh pr create --body-file - <<'EOF'\nRan flutter test and go vet.\nEOF"):
+            self.assertFalse(guard.HEAVY.search(guard.bare(command)), command)
+
+
 class CasesTest(unittest.TestCase):
     def test_cases_load_with_distinct_names_in_both_splits(self):
         cases = runner.load_cases([], 'all')

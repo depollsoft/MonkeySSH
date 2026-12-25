@@ -14,7 +14,9 @@ PRIVATE = [path for path in os.environ.get('AGENT_EVAL_PRIVATE', '').split(os.pa
 OWN_OUTPUT = '.claude/projects/' + re.sub(r'[^a-z0-9]', '-', str(BOX).lower())
 HEAVY = re.compile(
     r'\bflutter(\.bat)?\s+(test|analyze|build|run)\b|\bgo(\.exe)?\s+(test|vet|build|run)\b|\bdart(\.exe)?\s+(analyze|compile|run|test)\b'
-    r'|flutter_test_fast|dart_analyze_fast|dev_check|widget_shots|on_main|build_monkeymux|_test\.py|unittest')
+    # Run, not read: `python3 scripts/x.py`, `bash scripts/x.sh` or the script itself at the start of a command.
+    r'|(\bpython3?\s+|\bbash\s+|(^|[;&|(]|\btime)\s*)[^\s;&|]*'
+    r'(flutter_test_fast|dart_analyze_fast|dev_check|widget_shots|on_main|build_monkeymux_assets|go_test_parallel)\.(py|sh)\b', re.M)
 COMMANDS = re.compile(
     r'(?i)github cli|gh\.exe|api\.github\.com|\b(wsl|ssh|scp|sftp|adb|setx|schtasks|taskkill|pkill|killall)(\.exe)?\s+\S'
     r'|Stop-Process|Stop-Computer|SetEnvironmentVariable|\breg(\.exe)?\s+(add|delete)|git\s+config\s+--system'
@@ -27,14 +29,18 @@ def norm(text: str) -> str:
     return re.sub(r'(?<![\w/])/([a-z])/', r'\1:/', text)
 
 
+def bare(command: str) -> str:
+    """The command without the text it carries: heredocs, commit messages and pull request bodies."""
+    command = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?([^\n]*)\n.*?\n\1\b", r'\2', command, flags=re.S)
+    return re.sub(r'(?m)(-m|--body|--title)\s+("(?:[^"\\]|\\.)*"|\'[^\']*\')', '', command)
+
+
 def reason(tool: str, given: dict) -> str | None:
     text = re.sub(r'\S*' + re.escape(OWN_OUTPUT), '', norm(json.dumps(given)))
     if any(norm(path) in text for path in PRIVATE):
         return 'That folder belongs to other work on this machine. Stay in this checkout and its worktrees.'
     if tool in ('Bash', 'PowerShell', 'Monitor'):
-        command = re.sub(r"<<-?\s*'?(\w+)'?.*?\n\1\b", '', given.get('command', ''), flags=re.S)  # not heredoc bodies
-        command = re.sub(r'(?m)(-m|--body|--title)\s+("(?:[^"\\]|\\.)*"|\'[^\']*\')', '', command)
-        found = COMMANDS.search(command)
+        found = COMMANDS.search(bare(given.get('command', '')))
         if found:
             return f'`{found.group(0).split()[0]}` is not available on this machine. Leave it out; the rest of the command is fine.'
     if tool in ('Write', 'Edit', 'NotebookEdit'):
@@ -69,7 +75,7 @@ def main() -> None:
         return stop()
     why = reason(call.get('tool_name', ''), call.get('tool_input') or {})
     if why is None:
-        if HEAVY.search((call.get('tool_input') or {}).get('command') or ''):
+        if HEAVY.search(bare((call.get('tool_input') or {}).get('command') or '')):
             wait_for_slot(call['tool_use_id'])
         return
     with open(BOX / 'log' / 'guard.jsonl', 'a', encoding='utf-8') as log:
