@@ -173,7 +173,7 @@ git clone --depth 1 --single-branch file:///mnt/c/path/to/MonkeySSH ~/MonkeySSH
 cd ~/MonkeySSH/remote/monkeymux && go test -race ./...
 ```
 
-**Do not run the suite over `/mnt/c`.** The repository has no `.gitattributes` and Git for Windows checks out CRLF, so `gofmt -l` flags every file. `os.Symlink` also fails on `/mnt/c` without Developer Mode, and `TestAssignCopilotSessionsByWorkingDirectoryNormalizesPaths` has a `t.Skipf` guard, so that coverage is silently lost rather than reported. Cloning into the Linux filesystem gives an LF checkout and working symlinks. A local `file://` clone avoids needing GitHub credentials in the distro; use `--depth 1` because `.git` is several GB.
+**Do not run the suite over `/mnt/c`.** The repository has no `.gitattributes` and Git for Windows checks out CRLF, so `gofmt -l` flags every file. `os.Symlink` also fails on `/mnt/c` without Developer Mode, and the tests that need it skip themselves, so that coverage is silently lost rather than reported. Cloning into the Linux filesystem gives an LF checkout and working symlinks. A local `file://` clone avoids needing GitHub credentials in the distro; use `--depth 1` because `.git` is several GB.
 
 ## Manual testing: tmux navigation
 

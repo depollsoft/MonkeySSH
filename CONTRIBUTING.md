@@ -2,13 +2,6 @@
 
 Thank you for your interest in contributing to MonkeySSH! This document provides guidelines and instructions for contributing.
 
-## ⚠️ Experimental Project Notice
-
-This is an experimental project. Contributions are welcome, but please understand that:
-- The architecture may change significantly
-- Features may be added, removed, or redesigned
-- This is not intended for production use
-
 ## Code of Conduct
 
 Be respectful and constructive in all interactions.
@@ -82,7 +75,7 @@ Be respectful and constructive in all interactions.
    flutter test --no-pub test/path/to/relevant_test.dart
    ```
 
-   `scripts/setup.sh` installs delegating `pre-commit` and `pre-push` hooks backed by a per-worktree Dart analysis daemon (`scripts/dart_analyze_fast.py`). Run the full `flutter test --no-pub` suite locally for broad or high-risk changes. CI runs the full suite for every pull request.
+   `scripts/setup.sh` installs delegating `pre-commit` and `pre-push` hooks backed by a per-worktree Dart analysis daemon (`scripts/dart_analyze_fast.py`). Run the full `flutter test --no-pub` suite locally for broad or high-risk changes. CI runs the full suite once the pull request gets the `ready-for-ci` label.
 
 5. Commit your changes:
    ```bash
@@ -97,54 +90,10 @@ Be respectful and constructive in all interactions.
 
 ### Store Screenshots and Demo Videos
 
-Regenerated store media (screenshots, App Previews, demo videos) is **not
-committed to git**. It is published to a rolling GitHub Release tag
-(`store-assets`) and re-hosted as GitHub Actions artifacts.
-
-Generation still runs locally because the capture flow needs real
-simulators/emulators plus authenticated `copilot` and `claude` CLIs:
-
-```bash
-# Screenshots only, then publish to the store-assets release + CI artifacts
-./scripts/store_assets.sh publish --generate screenshots --platform both
-
-# Screenshots + demo videos/App Previews, then publish and sync listings
-./scripts/store_assets.sh publish --generate all --platform both --sync
-```
-
-Or generate first and publish whatever is already on disk:
-
-```bash
-python3 scripts/generate_store_screenshots.py both
-python3 scripts/generate_store_demo_videos.py both
-python3 scripts/validate_store_screenshots.py both
-python3 scripts/validate_store_demo_videos.py all
-./scripts/store_assets.sh publish --sync
-```
-
-Restore the latest published media into a working tree with:
-
-```bash
-./scripts/store_assets.sh download
-```
-
-Each device is recorded once and composed into:
-
-- **App Store app previews** (full-screen native app at the exact device slot
-  resolution with fading caption overlays and a silent audio track):
-  `ios/fastlane/app-previews/en-US/iphone_67_1.mov` (886x1920) and
-  `ipad_13_1.mov` (1200x1600). App Store Connect validates resolution at upload,
-  so these are native captures, not the branded canvas.
-- **Google Play preview** (16:9 landscape branded promo, uploaded to YouTube and
-  referenced by URL in Play Console):
-  `store/demo-videos/google-play/monkeyssh-google-play-promo.mp4` (1920x1080).
-- **Ads/marketing** (portrait branded canvas):
-  `store/demo-videos/ads/monkeyssh-ios-ads.mp4` and `monkeyssh-android-ads.mp4`.
-
-The validator checks per-slot resolution, 15-30s duration, H.264, an audio track
-on the Apple previews, and that the live app region actually advances through
-scenes. Sync Store Metadata and production releases download the published
-archive automatically before uploading to the stores.
+Screenshots, App Previews and demo videos are not committed. They are generated
+locally with real simulators and agent CLIs and published to the `store-assets`
+release. See [docs/store-assets-prompt.md](docs/store-assets-prompt.md) for the
+commands, checks, sizes and locations.
 
 ### One-shot release prep
 
@@ -204,11 +153,10 @@ test: add unit tests for host repository
 ## Pull Request Process
 
 1. Ensure your PR targets the `main` branch
-2. Fill out the PR template completely
-3. Link any related issues
-4. Ensure CI checks pass
-5. Request review from maintainers
-6. Address review feedback promptly
+2. Link any related issues
+3. Ensure CI checks pass
+4. Request review from maintainers
+5. Address review feedback promptly
 
 ### PR Checklist
 
@@ -238,7 +186,7 @@ Include:
 
 ## Releases & Deployment
 
-- **PR Preview Builds**: Every PR automatically builds a `private` preview and posts a downloadable APK. Comment `/deploy` on the PR to queue the current preview SHA for TestFlight + Play internal deployment, or run `Deploy PR Preview` manually from the Actions tab. The deploy workflow reuses preview artifacts when their build number is still newer than the last deployed private build; otherwise it rebuilds with a fresh build number first.
+- **PR Preview Builds**: Adding the `ready-for-ci` label to a PR builds a `private` preview and posts a downloadable APK. Comment `/deploy` on the PR to queue the current preview SHA for TestFlight + Play internal deployment, or run `Deploy PR Preview` manually from the Actions tab. The deploy workflow reuses preview artifacts when their build number is still newer than the last deployed private build; otherwise it rebuilds with a fresh build number first.
 - **Production Releases**: Create a GitHub Release with a `vX.Y.Z` tag, or use the manual workflow dispatch. This deploys the `production` flavor to the App Store and Play Store.
 - **Flavors**: The app has two build flavors — `private` (for testing) and `production` (for store releases). See [docs/deployment.md](docs/deployment.md).
 

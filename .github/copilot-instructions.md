@@ -9,15 +9,6 @@
 # Install dependencies
 flutter pub get
 
-# Run code generator (Drift, Freezed, Riverpod)
-dart run build_runner build
-
-# Analyze code (treats warnings as errors in CI)
-flutter analyze --fatal-warnings
-
-# Format code
-dart format .
-
 # Run all tests
 flutter test
 
@@ -48,14 +39,9 @@ flutter test test/path/to/relevant_test.dart
 ```
 
 Run the full `flutter test` suite locally when the touched area is broad,
-high-risk, or lacks a narrower targeted test. Otherwise, CI runs the full suite
-once the PR receives the `ready-for-ci` label. Leave `ready-for-ci` off while
-pushing intermediate commits or iterating on review feedback (Copilot review
-still runs on non-draft pushes); add `ready-for-ci` once the PR head is ready to
-merge. `ci.yml` clears `ready-for-ci` automatically as soon as the run starts,
-so re-adding it on a follow-up commit cancels any superseded run. CI will fail
-if there are ANY analyzer issues (including `info` level). Common issues to
-watch for:
+high-risk, or lacks a narrower targeted test. Otherwise, CI runs it once the PR
+receives the `ready-for-ci` label (see `AGENTS.md`). CI will fail if there are
+ANY analyzer issues (including `info` level). Common issues to watch for:
 
 - **`public_member_api_docs`**: Add `///` documentation to all public members
 - **`prefer_const_constructors`**: Use `const` for widget constructors when possible
@@ -88,7 +74,7 @@ This is a cross-platform SSH client using **Clean Architecture** with three laye
 ### State Management
 Uses **Riverpod** throughout:
 - Providers defined at the bottom of service/repository files
-- `StateNotifier` for mutable state (e.g., `ActiveSessionsNotifier`)
+- `Notifier` for mutable state (e.g., `ActiveSessionsNotifier`)
 - Async data uses `AsyncValue` pattern
 
 ### Navigation
@@ -106,8 +92,6 @@ dart run build_runner build
 Strict linting is enforced (see `analysis_options.yaml`):
 - `prefer_single_quotes` - use single quotes for strings
 - `require_trailing_commas` - add trailing commas
-- `prefer_const_constructors` - use const where possible
-- `public_member_api_docs` - document all public APIs with dartdoc
 
 ### Database Testing
 Use in-memory database for tests:
