@@ -738,23 +738,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Each Linux entry runs every fourth test. The first one also does
-          # the formatting and vet checks.
-          - name: linux 1/4
+          # Each Linux entry with a part runs every third test. The formatting
+          # and vet checks have a runner of their own.
+          - name: linux 1/3
             os: ubicloud-standard-4
-            shard: 0
-            checks: true
-          - name: linux 2/4
+            part: 1/3
+          - name: linux 2/3
             os: ubicloud-standard-4
-            shard: 1
-          - name: linux 3/4
+            part: 2/3
+          - name: linux 3/3
             os: ubicloud-standard-4
-            shard: 2
-          - name: linux 4/4
-            os: ubicloud-standard-4
-            shard: 3
+            part: 3/3
+          - name: linux vet
+            os: ubuntu-latest
           - name: windows
             os: windows-2025
+            part: 1/1
     defaults:
       run:
         shell: bash
@@ -769,7 +768,7 @@ jobs:
       - name: Fetch MonkeyMux assets
         uses: $/.github/actions/fetch-monkeymux-assets
         with:
-          source: ${{ runner.os == 'Linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}
+          source: ${{ startsWith(matrix.os, 'ubicloud-') && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}
           fingerprint: ${{ needs.changes.outputs.monkeymux_fingerprint }}
 
       - uses: actions/setup-go@v7.1.0
@@ -786,7 +785,7 @@ jobs:
       # Checked on Linux only: the repository has no .gitattributes, so a
       # Windows runner checks out CRLF and gofmt would flag every file.
       - name: Check formatting
-        if: matrix.checks
+        if: "!matrix.part"
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
@@ -796,7 +795,7 @@ jobs:
           fi
 
       - name: Vet
-        if: matrix.checks || runner.os == 'Windows'
+        if: "!matrix.part || runner.os == 'Windows'"
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             go vet ./...
@@ -808,20 +807,24 @@ jobs:
       # the Linux runner but not on Windows. Windows-2025 images still report
       # CGO_ENABLED=1 when gcc is on PATH, and a blocking ConPTY close under
       # cgo can stall `go test` until the job is cancelled.
+      # Most tests replace package-level state and cannot run in parallel within
+      # one process, so the script spreads them over several. Twice as many as
+      # here made timing-sensitive tests fail on a busy runner.
       - name: Test
+        if: matrix.part
         env:
-          SHARD: ${{ matrix.shard }}
+          PART: ${{ matrix.part }}
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
-            python3 ../../scripts/ci_go_test_shard.py --total-shards 4 --shard-index "$SHARD"
+            python3 ../../scripts/go_test_parallel.py --race --shards 3 --part "$PART"
           else
-            CGO_ENABLED=0 go test -timeout 8m -count=1 ./...
+            CGO_ENABLED=0 python3 ../../scripts/go_test_parallel.py --shards 4 --part "$PART"
           fi
 
       # Vet the platform-gated sources (including their tests) that this
       # runner's own GOOS excludes from the checks above.
       - name: Vet other platforms
-        if: matrix.checks
+        if: "!matrix.part"
         run: |
           pids=()
           for goos in darwin windows; do

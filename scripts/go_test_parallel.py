@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the MonkeyMux Go suite quickly on a development machine.
+"""Run the MonkeyMux Go suite quickly, on a development machine or in CI.
 
 Most of the suite's time is in tests that cannot call ``t.Parallel()`` because
 they replace package-level state. Separate processes do not share that state, so
@@ -9,6 +9,10 @@ processes. Every test that ``go test`` would run still runs, exactly once.
     python3 scripts/go_test_parallel.py             # the whole suite
     python3 scripts/go_test_parallel.py --race      # with the race detector
     python3 scripts/go_test_parallel.py --run Acp   # only matching tests
+    python3 scripts/go_test_parallel.py --part 2/4  # the second of four parts
+
+CI gives each Linux runner one part. Every part lists the same tests from the
+same commit, so each test runs in exactly one of them.
 
 Prints the output of failed tests and the slowest tests.
 """
@@ -54,6 +58,14 @@ def deal(names: list[str], shards: int) -> list[list[str]]:
         shards += 1
 
 
+def select_part(names: list[str], part: str) -> list[str]:
+    """Return part ``i/n`` of the names; the ``n`` parts hold each name once."""
+    index, total = (int(value) for value in part.split('/'))
+    if not 1 <= index <= total:
+        raise ValueError(f'invalid part {part!r}')
+    return names[index - 1::total]
+
+
 def failure_output(output: str) -> str:
     """Return the ``-test.v`` lines of tests that failed or never finished.
 
@@ -93,10 +105,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--race', action='store_true', help='build with the race detector')
     parser.add_argument('--run', default='.', help='only tests matching this Go regexp')
     parser.add_argument('--shards', type=int, default=max(1, min(MAX_SHARDS, cpus // 2)))
+    parser.add_argument('--part', default='1/1', help='run only part I/N of the tests, such as 2/4')
     parser.add_argument('--timeout', default='8m', help='limit for each process (default 8m)')
     args = parser.parse_args(argv)
     if args.shards < 1:
         parser.error('--shards must be at least 1')
+    if '/' in args.run and args.part != '1/1':
+        parser.error('--part cannot split a filter for subtests')
+    try:
+        select_part([], args.part)
+    except ValueError:
+        parser.error('--part must look like 2/4')
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8', errors='replace')
@@ -119,6 +138,12 @@ def main(argv: list[str] | None = None) -> int:
             print(listing.stdout, end='')
             print(f'No tests match {args.run!r}.', file=sys.stderr)
             return listing.returncode or 1
+        listed = len(names)
+        names = select_part(names, args.part)
+        if not names:
+            # An empty part would hide a broken listing.
+            print(f'Part {args.part} of {listed} tests is empty.', file=sys.stderr)
+            return 1
 
         if '/' in args.run:
             names, patterns = [], [args.run]
