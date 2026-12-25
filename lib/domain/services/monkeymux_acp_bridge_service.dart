@@ -2429,6 +2429,13 @@ final class MonkeyMuxAcpTransport
       _wholeSessions.contains(sessionId);
   var _wholeSessions = const <String>{};
 
+  /// Whether the last fresh handshake replayed only the end of [sessionId]'s
+  /// conversation, and the bridge has what came before. [requestHistory]
+  /// brings it.
+  bool leftEarlierMessages(String sessionId) =>
+      _earlierSessions.contains(sessionId);
+  var _earlierSessions = const <String>{};
+
   /// How large the conversation was that the last fresh handshake replayed,
   /// in bytes. Another chat on the bridge may have had a part of it.
   int get replayedBytes => _replayedBytes;
@@ -2527,6 +2534,67 @@ final class MonkeyMuxAcpTransport
     } on Object catch (error) {
       _handleChannelLoss(_generation, error);
       return false;
+    }
+  }
+
+  /// Whether the bridge's last hello advertised `history_pages`, so that
+  /// [requestHistory] brings any part of a conversation.
+  bool get pagesHistory => _bridgePagesHistory;
+  var _bridgePagesHistory = false;
+
+  final _historyRequests = <int, Completer<String>>{};
+  var _lastHistoryRef = 0;
+
+  /// Asks the bridge for the list of a conversation's prompts or for a page of
+  /// it, and completes with the body of the answer: gzipped JSON in base64.
+  ///
+  /// Fails when the channel drops or the bridge does not answer. Asking again
+  /// does no harm.
+  Future<String> requestHistory(Map<String, Object?> request) {
+    if (!_connected || !_bridgePagesHistory || _closed || _terminalFailure) {
+      return Future.error(
+        const AcpTransportClosedException('The ACP bridge is not connected.'),
+      );
+    }
+    final ref = ++_lastHistoryRef;
+    final answer = _historyRequests[ref] = Completer<String>();
+    try {
+      _sendWire({
+        'version': monkeyMuxAcpBridgeProtocolVersion,
+        'type': 'history',
+        'data': {...request, 'ref': ref},
+      });
+    } on Object catch (error) {
+      _handleChannelLoss(_generation, error);
+    }
+    return answer.future
+        .timeout(_historyRequestTimeout)
+        .whenComplete(() => _historyRequests.remove(ref));
+  }
+
+  static const _historyRequestTimeout = Duration(seconds: 30);
+
+  void _handleHistory(Map<String, Object?> message) {
+    final data = message['data'];
+    if (data is! Map) return;
+    final answer = _historyRequests.remove(data['ref']);
+    if (answer == null) return;
+    if (data['body'] case final String body) {
+      answer.complete(body);
+    } else {
+      answer.completeError(
+        const FormatException('The bridge sent an invalid history answer.'),
+      );
+    }
+  }
+
+  void _failHistoryRequests() {
+    final waiting = _historyRequests.values.toList();
+    _historyRequests.clear();
+    for (final answer in waiting) {
+      answer.completeError(
+        const AcpTransportClosedException('The ACP bridge disconnected.'),
+      );
     }
   }
 
@@ -2832,7 +2900,10 @@ final class MonkeyMuxAcpTransport
       _pendingOnlyHandshakeRequested =
           !_freshBaselineEstablished && _lastDeliveredSequence == 0;
       _acceptsPendingFrames = false;
-      if (_pendingOnlyHandshakeRequested) _wholeSessions = const {};
+      if (_pendingOnlyHandshakeRequested) {
+        _wholeSessions = const {};
+        _earlierSessions = const {};
+      }
       _sendWire({
         'version': monkeyMuxAcpBridgeProtocolVersion,
         'type': 'hello',
@@ -2847,6 +2918,7 @@ final class MonkeyMuxAcpTransport
           kAcpBackgroundWorkBridgeCapability,
           monkeyMuxAcpOpenUrlCapability,
           monkeyMuxAcpSessionSetupCapability,
+          monkeyMuxAcpHistoryPagesCapability,
           if (_pendingOnlyHandshakeRequested) 'transcript_tail',
         ],
         'deviceLabel': _deviceLabel,
@@ -3574,6 +3646,8 @@ final class MonkeyMuxAcpTransport
           _handleLease(message);
         case 'open_url':
           _handleOpenUrl(message);
+        case 'history':
+          _handleHistory(message);
         default:
           _failTerminal(
             const MonkeyMuxAcpBridgeException(
@@ -3624,6 +3698,9 @@ final class MonkeyMuxAcpTransport
     _supportsPrivateAuthUrlPolling =
         capabilities is List &&
         capabilities.contains(monkeyMuxAcpOpenUrlCapability);
+    _bridgePagesHistory =
+        capabilities is List &&
+        capabilities.contains(monkeyMuxAcpHistoryPagesCapability);
     _agentSessions = switch (message['openSessions']) {
       final List<Object?> sessions => sessions.whereType<String>().toSet(),
       _ => const {},
@@ -3828,6 +3905,9 @@ final class MonkeyMuxAcpTransport
     }
     if (message['wholeSessions'] case final List<Object?> sessions) {
       _wholeSessions = sessions.whereType<String>().toSet();
+    }
+    if (message['earlierSessions'] case final List<Object?> sessions) {
+      _earlierSessions = sessions.whereType<String>().toSet();
     }
     _markReplayComplete();
     _flushPendingInput();
@@ -4520,6 +4600,7 @@ final class MonkeyMuxAcpTransport
   void _dropChannel() {
     _completePendingOrchestratorHandshake();
     _connected = false;
+    _failHistoryRequests();
     _replayComplete = false;
     _statusRequested = false;
     _stopHeartbeat();
@@ -4634,6 +4715,7 @@ final class MonkeyMuxAcpTransport
 
   Future<void> _doReleaseResources() async {
     _generation += 1;
+    _failHistoryRequests();
     _completePendingOrchestratorHandshake();
     if (_historyLoad case final load?) _finishHistoryLoad(load);
     _stopHeartbeat();

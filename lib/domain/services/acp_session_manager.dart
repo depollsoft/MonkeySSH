@@ -1322,6 +1322,25 @@ class AcpSessionManager {
     return _controllerFor(key)?.loadEarlierMessages() ?? false;
   }
 
+  /// Whether [requestHistory] brings any part of the conversation of [key].
+  ///
+  /// The bridge itself has it and sends it in pages, which goes on beside the
+  /// agent's work. A bridge that an older helper started cannot, until its
+  /// agent restarts; then there is only [loadEarlierMessages].
+  bool pagesHistory(AcpSessionKey key) =>
+      !_disposed && !_appLocked && (_controllerFor(key)?.pagesHistory ?? false);
+
+  /// Asks the host for the list of prompts of [key] or for a page of its
+  /// conversation, and completes with the body of the answer, which
+  /// `acp_history_pages.dart` reads.
+  Future<String> requestHistory(AcpSessionKey key, AcpJsonMap request) {
+    final controller = _controllerFor(key);
+    if (!pagesHistory(key) || controller == null) {
+      return Future.error(const AcpConnectionClosedException());
+    }
+    return controller.requestHistory(request);
+  }
+
   /// Body of [reconnectSession]. A [background] preload is one that does not
   /// select its session.
   Future<AcpSessionLaunchResult> _reconnectSession({
@@ -6844,6 +6863,8 @@ class _BridgeAttachment {
   bool get skippedHistoricalReplay => _session.skippedHistoricalReplay;
   bool deliveredWholeConversation(String sessionId) =>
       _session.deliveredWholeConversation(sessionId);
+  bool leftEarlierMessages(String sessionId) =>
+      _session.leftEarlierMessages(sessionId);
   bool agentHasOpen(String sessionId) => _session.agentHasOpen(sessionId);
   int get replayedBytes => _session.replayedBytes;
   MonkeyMuxAcpBridgeMetadata? get handshakeMetadata =>
@@ -6910,6 +6931,13 @@ class _BridgeAttachment {
   /// Sends the bridge one change to a session's queue, and returns whether
   /// it was written.
   bool sendQueueOp(AcpJsonMap op) => _session.sendQueueOp(op);
+
+  /// Whether [requestHistory] brings any part of a conversation.
+  bool get pagesHistory => _session.pagesHistory;
+
+  /// Asks the bridge for a part of a conversation.
+  Future<String> requestHistory(AcpJsonMap request) =>
+      _session.requestHistory(request);
 
   /// Releases one lease, [holder]'s when given. Returns `true` only when this
   /// call dropped the last lease and closed the transport. Never decrements
@@ -8756,7 +8784,10 @@ class _SessionController {
       _knownInitialization?.agentCapabilities.loadSession ?? false;
 
   void _offerEarlierMessages() {
-    if (!_agentLoadsHistory) return;
+    if (!_agentLoadsHistory &&
+        !attachment.leftEarlierMessages(_key.acpSessionId)) {
+      return;
+    }
     _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.onHost));
   }
 
@@ -8767,7 +8798,9 @@ class _SessionController {
         _freshBridge ||
         !_openedBlank ||
         !identical(_openedAttachment, attachment) ||
-        attachment.replayedBytes < _longConversationBytes ||
+        (attachment.replayedBytes < _longConversationBytes &&
+            // The bridge has the rest, and sends it as the user goes there.
+            !attachment.leftEarlierMessages(_key.acpSessionId)) ||
         // All of it can belong to another chat on this bridge.
         _timelineBuilder.isEmpty) {
       return false;
@@ -11623,10 +11656,10 @@ class _SessionController {
   /// `session/load` has the agent replay the whole conversation, which for a
   /// long one takes seconds, and even `session/resume` costs a round trip. A
   /// chat this device did not have needs neither when the bridge says it sent
-  /// the conversation from its first message. One that only lost its
-  /// connection needs neither when the bridge still had all that it missed and
-  /// says that the agent has the session open. The bridge sends the session's
-  /// current setup along with either.
+  /// the conversation from its first message, or its end and has the rest. One
+  /// that only lost its connection needs neither when the bridge still had all
+  /// that it missed and says that the agent has the session open. The bridge
+  /// sends the session's current setup along with either.
   ///
   /// Only an [attaching] chat skips the agent altogether. One whose turn just
   /// ended still asks for its setup, but no longer for its history.
@@ -11655,14 +11688,19 @@ class _SessionController {
         (attached.skippedHistoricalReplay &&
             !identical(_historyLoadedOn, attached));
     if (needsHistory) {
+      final hasEarlier = attached.leftEarlierMessages(sessionId);
       if (!_openedBlank ||
           _historyGap ||
-          !attached.deliveredWholeConversation(sessionId)) {
+          !(hasEarlier || attached.deliveredWholeConversation(sessionId))) {
         return false;
       }
       _needsInitialHistory = false;
       _historyLoadedOn = attached;
-      _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.none));
+      if (hasEarlier) {
+        _offerEarlierMessages();
+      } else {
+        _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.none));
+      }
       _loadedHistoryCleanly = true;
       _clearHistoryUnavailableWarning();
     } else if (_historyGapFillable ||
@@ -12031,6 +12069,16 @@ class _SessionController {
     if (_state.earlierMessages != AcpEarlierMessages.loading) return;
     _update((s) => s.copyWith(earlierMessages: AcpEarlierMessages.onHost));
   }
+
+  bool get pagesHistory =>
+      !_disposed &&
+      _holdsAttachment &&
+      _state.attached &&
+      _key.acpSessionId.isNotEmpty &&
+      attachment.pagesHistory;
+
+  Future<String> requestHistory(AcpJsonMap request) =>
+      attachment.requestHistory({...request, 'sessionId': _key.acpSessionId});
 
   /// Loads the messages left on the host, once no turn runs.
   bool loadEarlierMessages() {

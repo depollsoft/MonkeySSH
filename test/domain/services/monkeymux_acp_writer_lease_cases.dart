@@ -202,6 +202,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         'background_work',
         'open_url',
         'session_setup',
+        'history_pages',
         'transcript_tail',
       ]);
       expect(hello['deviceLabel'], 'iPad');

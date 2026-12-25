@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
+import 'package:monkeyssh/domain/models/acp_json.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
@@ -833,6 +834,12 @@ class _FakeConnector
   /// Whether the bridge says its replay held the whole conversation.
   bool deliveredWholeConversation = false;
 
+  /// Whether the bridge says it has more than the end that it replayed.
+  bool leftEarlierMessages = false;
+
+  /// What the bridge answers about the conversation it keeps, if it does.
+  Future<String> Function(AcpJsonMap request)? answerHistory;
+
   /// Whether the bridge says the agent has the session open.
   bool agentHasOpen = true;
 
@@ -1009,6 +1016,9 @@ class _FakeConnector
       client: client,
       readStatus: () => bridgeStatus(hostId, bridgeId),
       deliveredWholeConversation: (_) => deliveredWholeConversation,
+      leftEarlierMessages: (_) => leftEarlierMessages,
+      pagesHistory: () => answerHistory != null,
+      requestHistory: (request) => answerHistory!(request),
       agentHasOpen: (_) => agentHasOpen,
       replayedBytes: () => replayedBytes,
       handshakeMetadata: () => handshakeInFlight == null
@@ -3108,6 +3118,50 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(textsOf(stateOf(manager)), ['The end, attach 1']);
           expect(stateOf(manager).status, AcpConnectionStatus.ready);
           expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
+        });
+
+        test('has the bridge send what came before', () async {
+          // Not even an agent that can neither load nor resume is asked.
+          final requests = <AcpJsonMap>[];
+          final connector = bridge(supportsLoad: false, supportsResume: false)
+            ..leftEarlierMessages = true
+            ..answerHistory = (request) async {
+              requests.add(request);
+              return 'answer';
+            };
+          final manager = buildManagerWith(connector);
+          final key = await open(manager);
+          expect(asked(connector), isEmpty);
+          expect(textsOf(stateOf(manager)), ['The end, attach 1']);
+          expect(stateOf(manager).status, AcpConnectionStatus.ready);
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
+          expect(manager.pagesHistory(key), isTrue);
+          expect(
+            await manager.requestHistory(key, {'op': 'page', 'before': 3}),
+            'answer',
+          );
+          expect(requests, [
+            {'op': 'page', 'before': 3, 'sessionId': session},
+          ]);
+
+          await manager.detachSession(key);
+          expect(manager.pagesHistory(key), isFalse);
+          await expectLater(
+            manager.requestHistory(key, {'op': 'index'}),
+            throwsA(isA<AcpConnectionClosedException>()),
+          );
+          expect(requests, hasLength(1));
+        });
+
+        test('opens a long conversation without its agent', () async {
+          final connector = bridge()
+            ..leftEarlierMessages = true
+            ..answerHistory = (_) async => 'answer';
+          final manager = buildManagerWith(connector);
+          await open(manager);
+          expect(asked(connector), isEmpty);
+          expect(stateOf(manager).earlierMessages, AcpEarlierMessages.onHost);
+          expect(stateOf(manager).warning, isNull);
         });
 
         test('offers nothing that its agent cannot load', () async {

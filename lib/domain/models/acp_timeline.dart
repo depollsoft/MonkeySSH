@@ -2073,15 +2073,23 @@ final class _DisplacedRemoteUserEcho {
 /// protocol data never corrupts the timeline.
 class AcpTimelineBuilder {
   /// Creates a timeline builder bounded by [limits].
+  ///
+  /// Its first entry gets [firstOrder]. An earlier part of a conversation
+  /// that is built on its own counts from below the orders of the rest.
   AcpTimelineBuilder({
     AcpTimelineLimits limits = const AcpTimelineLimits(),
     Map<String, AcpToolCallEntry> toolCallDefaults = const {},
     DateTime Function()? clock,
     bool recordTimestamps = true,
+    int firstOrder = 0,
   }) : _limits = limits,
        _toolCallDefaults = Map.of(toolCallDefaults),
        _clock = clock ?? DateTime.now,
-       _recordTimestamps = recordTimestamps;
+       _recordTimestamps = recordTimestamps,
+       _nextOrder = firstOrder,
+       _nextActivityUpdateSequence = firstOrder,
+       _reconciledThroughOrder = firstOrder - 1,
+       _turnStartOrder = firstOrder;
 
   final AcpTimelineLimits _limits;
   final Object _source = Object();
@@ -2091,17 +2099,17 @@ class AcpTimelineBuilder {
   DateTime Function() _clock;
   final bool _recordTimestamps;
   final _queuedPrompts = <String, AcpMessageEntry>{};
-  int _nextOrder = 0;
+  int _nextOrder;
   // Avoid scanning the history for local answers during ordinary replays.
   int _lastResponseOrder = -1;
-  int _nextActivityUpdateSequence = 0;
+  int _nextActivityUpdateSequence;
   int _legacyPlanUpdateSequence = 0;
   final _openMessages = <String?, ({int index, int order, bool plain})>{};
   int? _lastChunkOrder;
   // An echo adopts the replayed row's earlier order. Its later chunks and
   // edits must never consume a second replayed prompt.
-  int _reconciledThroughOrder = -1;
-  int _turnStartOrder = 0;
+  int _reconciledThroughOrder;
+  int _turnStartOrder;
   ({int order, int target})? _ambiguousReplayEcho;
   AcpJsonMap? _openTailMeta;
   AcpJsonMap? _openTailExtensions;
