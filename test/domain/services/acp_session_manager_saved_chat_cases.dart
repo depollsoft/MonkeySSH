@@ -282,7 +282,7 @@ class _Connector extends FakeAcpBridgeConnector {
       deliveredWholeConversation: (_) =>
           attachment.resumedFrom == 0 && bridge.retainedFrom == 1,
       agentHasOpen: (_) => bridge.sessionOpen,
-      replayedBytes: () => replayedBytes,
+      replayedBytes: (_) => replayedBytes,
       waitForReplay: () => attachment._attaching,
       sharesAttach: () => shares,
       isTransportConnected: () => identical(bridge.attached, attachment),

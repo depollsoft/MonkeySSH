@@ -846,6 +846,9 @@ class _FakeConnector
   /// How large the bridge says the conversation it replayed was.
   int replayedBytes = 0;
 
+  /// The same by session, for a bridge of several chats.
+  Map<String, int>? replayedBytesOf;
+
   /// The turns each new connection's hello says are in flight.
   int? handshakeInFlightTurnCount;
   final Map<String, int> lastDeliveredSequences = <String, int>{};
@@ -1020,7 +1023,10 @@ class _FakeConnector
       pagesHistory: () => answerHistory != null,
       requestHistory: (request) => answerHistory!(request),
       agentHasOpen: (_) => agentHasOpen,
-      replayedBytes: () => replayedBytes,
+      replayedBytes: (sessionId) => switch (replayedBytesOf) {
+        final sizes? => sizes[sessionId] ?? 0,
+        null => replayedBytes,
+      },
       handshakeMetadata: () => handshakeInFlight == null
           ? null
           : MonkeyMuxAcpBridgeMetadata(
@@ -3186,6 +3192,11 @@ void registerDomainServicesAcpSessionManagerTests() {
             bridge(supportsResume: false)..agentHasOpen = false,
           ),
           ('it is short', bridge()..replayedBytes = 1024 * 1024),
+          (
+            'only another chat of the bridge is long',
+            bridge()
+              ..replayedBytesOf = {session: 1024, 'fork': 3 * 1024 * 1024},
+          ),
         ]) {
           test('is loaded when $why', () async {
             final manager = buildManagerWith(connector);

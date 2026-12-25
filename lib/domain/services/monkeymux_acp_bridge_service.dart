@@ -2279,7 +2279,6 @@ final class MonkeyMuxAcpTransport
   Map<String, AcpInputDelivery>? _promptDeliveries;
   Map<Object, AcpInputDelivery>? _promptDeliveriesByRequestId;
   final _pendingReplayFrames = Queue<AcpDecodedFrame>();
-  var _pendingReplayBytes = 0;
 
   _AcpBridgeChannel? _channel;
   OrchestratorMcpHandshakeLease? _pendingOrchestratorHandshake;
@@ -2436,10 +2435,10 @@ final class MonkeyMuxAcpTransport
       _earlierSessions.contains(sessionId);
   var _earlierSessions = const <String>{};
 
-  /// How large the conversation was that the last fresh handshake replayed,
-  /// in bytes. Another chat on the bridge may have had a part of it.
-  int get replayedBytes => _replayedBytes;
-  var _replayedBytes = 0;
+  /// How much of [sessionId]'s conversation the last fresh handshake replayed,
+  /// in bytes and with the work of its subagents.
+  int replayedBytes(String sessionId) => _replayedBytes[sessionId] ?? 0;
+  var _replayedBytes = const <String, int>{};
 
   /// Whether the agent had [sessionId] open at the last handshake, as the
   /// bridge itself said. An older bridge does not say.
@@ -3171,7 +3170,6 @@ final class MonkeyMuxAcpTransport
     _wireInputQueuedBytes = 0;
     _wireInputPausedSubscription = null;
     _pendingReplayFrames.clear();
-    _pendingReplayBytes = 0;
     _activeWireInputChunk = null;
     _activeWireInputOffset = 0;
     _wireInputPumpStopwatch = null;
@@ -3898,8 +3896,7 @@ final class MonkeyMuxAcpTransport
       },
     );
     _pendingHandshakeRequestCount = 0;
-    _replayedBytes = _pendingReplayBytes;
-    _pendingReplayBytes = 0;
+    _replayedBytes = _bytesBySession(_pendingReplayFrames);
     while (_pendingReplayFrames.isNotEmpty && !_closed && !_terminalFailure) {
       _deliverOutput(_pendingReplayFrames.removeFirst());
     }
@@ -4092,7 +4089,41 @@ final class MonkeyMuxAcpTransport
     // followed by a channel loss that leaves the client at ACK 0 with nothing
     // left for the helper to replay.
     _pendingReplayFrames.add(output!);
-    _pendingReplayBytes += output.byteLength;
+  }
+
+  /// The size of each session's updates in [frames], with those of the
+  /// subagents below it.
+  static Map<String, int> _bytesBySession(Iterable<AcpDecodedFrame> frames) {
+    final own = <String, int>{};
+    final parents = <String, String>{};
+    for (final frame in frames) {
+      if (frame.message case {
+        'method': 'session/update',
+        'params': {
+          'sessionId': final String session,
+          'update': final Map<Object?, Object?> update,
+        },
+      }) {
+        own[session] = (own[session] ?? 0) + frame.byteLength;
+        if (update
+            case {
+              'sessionUpdate': 'subagent_update',
+              'sessionId': final String child,
+            }
+            when child != session) {
+          parents.putIfAbsent(child, () => session);
+        }
+      }
+    }
+    final bytes = Map.of(own);
+    for (final MapEntry(key: session, value: size) in own.entries) {
+      var parent = parents[session];
+      for (var depth = 0; parent != null && depth < 32; depth++) {
+        bytes[parent] = (bytes[parent] ?? 0) + size;
+        parent = parents[parent];
+      }
+    }
+    return bytes;
   }
 
   void _deliverOutput(AcpDecodedFrame output) => _incoming.add(output);

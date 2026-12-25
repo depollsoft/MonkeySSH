@@ -6959,7 +6959,7 @@ class _BridgeAttachment {
   bool leftEarlierMessages(String sessionId) =>
       _session.leftEarlierMessages(sessionId);
   bool agentHasOpen(String sessionId) => _session.agentHasOpen(sessionId);
-  int get replayedBytes => _session.replayedBytes;
+  int replayedBytes(String sessionId) => _session.replayedBytes(sessionId);
   MonkeyMuxAcpBridgeMetadata? get handshakeMetadata =>
       _session.handshakeMetadata;
   bool get supportsAgentHandoff => _session.supportsAgentHandoff;
@@ -8891,7 +8891,7 @@ class _SessionController {
         _freshBridge ||
         !_openedBlank ||
         !identical(_openedAttachment, attachment) ||
-        (attachment.replayedBytes < _longConversationBytes &&
+        (attachment.replayedBytes(_key.acpSessionId) < _longConversationBytes &&
             // The bridge has the rest, and sends it as the user goes there.
             !attachment.leftEarlierMessages(_key.acpSessionId)) ||
         // All of it can belong to another chat on this bridge.
@@ -8908,7 +8908,7 @@ class _SessionController {
     _diagnostics.info(
       'acp.session',
       'opened_from_tail',
-      fields: {'replayedBytes': attachment.replayedBytes},
+      fields: {'replayedBytes': attachment.replayedBytes(_key.acpSessionId)},
     );
     return true;
   }
@@ -14317,7 +14317,7 @@ class _SessionController {
     AcpMessageUpdate(
       kind: 'user_message',
       :final meta,
-    ) => !acpMetaIsSubagentTurn(meta) && !_timelineBuilder.awaitsPromptEcho,
+    ) => !acpMetaIsSubagentTurn(meta) && !_timelineBuilder.awaitsEcho(update),
     AcpToolCallUpdate(isInitial: true, :final toolCallId) =>
       _timelineBuilder.hasFinishedToolCall(toolCallId),
     _ => false,

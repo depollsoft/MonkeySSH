@@ -1046,6 +1046,17 @@ void main() {
 
     test('a fresh replay ends with its marker, which names the conversations '
         'it held from their start', () async {
+      Map<String, Object?> says(String session, int length) => {
+        'jsonrpc': '2.0',
+        'method': 'session/update',
+        'params': {
+          'sessionId': session,
+          'update': {
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'x' * length},
+          },
+        },
+      };
       Map<String, Object?> child({String? state}) => {
         'jsonrpc': '2.0',
         'method': 'session/update',
@@ -1077,6 +1088,9 @@ void main() {
                   },
                   {'type': 'output', 'data': child(state: 'running')},
                   {'type': 'pending', 'data': child()},
+                  {'type': 'pending', 'data': says('session-1', 1000)},
+                  {'type': 'pending', 'data': says('child-1', 2000)},
+                  {'type': 'pending', 'data': says('session-2', 9000)},
                   {
                     'type': 'replay_end',
                     'replayMode': 'pending',
@@ -1109,7 +1123,7 @@ void main() {
       addTearDown(sub.cancel);
       expect(transport.deliveredWholeConversation('session-1'), isFalse);
       expect(transport.agentHasOpen('session-1'), isFalse);
-      expect(transport.replayedBytes, 0);
+      expect(transport.replayedBytes('session-1'), 0);
 
       // The status request sent with the hello is never answered here.
       await transport
@@ -1117,16 +1131,25 @@ void main() {
           .then((_) => deliveredAtMarker = replayed.length)
           .timeout(const Duration(seconds: 5));
 
-      expect(deliveredAtMarker, 2);
+      expect(deliveredAtMarker, 5);
       expect(transport.deliveredWholeConversation('session-1'), isTrue);
       expect(transport.deliveredWholeConversation('session-2'), isFalse);
       expect(transport.agentHasOpen('session-1'), isTrue);
       expect(transport.agentHasOpen('session-2'), isFalse);
-      expect(transport.replayedBytes, greaterThan(0));
+      // Each chat's own, with what its subagents did.
+      expect(
+        transport.replayedBytes('session-1'),
+        inInclusiveRange(3000, 4500),
+      );
+      expect(
+        transport.replayedBytes('session-2'),
+        inInclusiveRange(9000, 9500),
+      );
+      expect(transport.replayedBytes('session-3'), 0);
       expect(transport.handshakeMetadata?.nextSequence, 5);
       // What the subagent does now is not history, and keeps its place in the
       // order the bridge sent.
-      expect(replayed, [false, true]);
+      expect(replayed, [false, true, true, true, true]);
     });
 
     group('a conversation kept by the bridge', () {
