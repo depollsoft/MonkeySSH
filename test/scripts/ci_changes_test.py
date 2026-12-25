@@ -979,6 +979,7 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(steps['Vet']['if'], "matrix.checks || runner.os == 'Windows'")
         self.assertIn(f'ci_go_test_shard.py --total-shards {len(linux)} ', steps['Test']['run'])
         self.assertNotIn('if', steps['Test'])
+        self.assertTrue(changes.classify(['scripts/ci_go_test_shard.py'])['go'])
 
         listing = 'TestA\nTestB\nExampleC\nFuzzD\nTestE\nok  \texample.com/pkg\t0.1s\n?   \texample.com/x\t[no test files]\n'
         names = sharder.parse_names(listing)
