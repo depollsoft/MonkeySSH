@@ -114,10 +114,19 @@ def run(box: Box, prompt: str, *, model: str, effort: str, timeout: int, budget:
 
 
 def finished_calls(line: str) -> list[str]:
-    """The tool calls whose result is in this line of the output."""
+    """The tool calls that this line of the output says have ended."""
+    if '"task_notification"' in line:
+        event = json.loads(line)
+        if event.get('subtype') == 'task_notification':
+            return [event['tool_use_id']] if event.get('tool_use_id') else []
     if '"tool_result"' not in line:
         return []
-    content = (json.loads(line).get('message') or {}).get('content')
+    event = json.loads(line)
+    details = event.get('tool_use_result')
+    # A command in the background has a result at once, and a notification when it ends.
+    if isinstance(details, dict) and details.get('backgroundTaskId'):
+        return []
+    content = (event.get('message') or {}).get('content')
     return [item['tool_use_id'] for item in content if isinstance(item, dict) and item.get('type') == 'tool_result'] \
         if isinstance(content, list) else []
 

@@ -169,7 +169,7 @@ class SandboxTest(unittest.TestCase):
             [sys.executable, str(EVALS / 'shims' / 'guard.py')],
             input=json.dumps({'tool_name': tool, 'tool_input': given, 'tool_use_id': call}),
             env={**self.box.env, 'AGENT_EVAL_PRIVATE': os.pathsep.join(
-                ['C:\\Users\\me\\Code\\App', '/home/me/.ssh', '/home/me/.claude'])},
+                ['/c/Users/me/Code/App', '/home/me/.ssh', '/home/me/.claude'])},
             capture_output=True, text=True, check=True, timeout=60).stdout
 
     def test_a_run_can_read_its_own_saved_output_but_no_other_history(self):
@@ -299,13 +299,19 @@ class TranscriptTest(unittest.TestCase):
         self.assertEqual(len(session.commands(r'go test')), 1)
         self.assertTrue(session.saw(r'go\.mod')[0].error)
 
-
     def test_finds_finished_calls_whatever_the_order_of_the_fields(self):
         for item in ('{"tool_use_id":"t1","type":"tool_result","content":"ok"}',
                      '{"type":"tool_result","content":"Exit code 1","is_error":true,"tool_use_id":"t1"}'):
             line = '{"type":"user","message":{"role":"user","content":[' + item + ']}}'
             self.assertEqual(sessions.finished_calls(line), ['t1'])
         self.assertEqual(sessions.finished_calls('{"type":"assistant","message":{"content":[{"type":"text","text":"x"}]}}'), [])
+
+    def test_a_command_in_the_background_ends_with_its_notification(self):
+        started = {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 't1', 'content': 'Running.'}]},
+                   'tool_use_result': {'backgroundTaskId': 'b1'}}
+        self.assertEqual(sessions.finished_calls(json.dumps(started)), [])
+        ended = {'type': 'system', 'subtype': 'task_notification', 'task_id': 'b1', 'tool_use_id': 't1', 'status': 'completed'}
+        self.assertEqual(sessions.finished_calls(json.dumps(ended)), ['t1'])
 
 
 class GuardTest(unittest.TestCase):
