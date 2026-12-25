@@ -1172,6 +1172,7 @@ class MonkeyMuxInstallerService {
     required SshExecPriority priority,
   }) async {
     var received = '';
+    var finished = true;
     String output;
     try {
       output = await _runRemoteCommand(
@@ -1185,7 +1186,9 @@ class MonkeyMuxInstallerService {
         rethrow;
       }
       // A helper check that hangs or ends the shell must not hide a platform
-      // that was already reported. The separate check then decides.
+      // that was already reported. The separate check then decides, whatever
+      // this one printed.
+      finished = false;
       output = received.substring(0, received.lastIndexOf('\n') + 1);
       final platform = _parsePosixPlatform(output);
       if (platform == null || manifest.entryForPlatform(platform) == null) {
@@ -1204,6 +1207,7 @@ class MonkeyMuxInstallerService {
       // Trust the check only if it looked where the app will look: the shell
       // used $HOME as it is, while the app normalizes it.
       final checked =
+          finished &&
           marker != null &&
           marker[1] == platform &&
           home != null &&

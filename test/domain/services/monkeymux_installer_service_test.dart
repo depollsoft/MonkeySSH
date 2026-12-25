@@ -1782,16 +1782,23 @@ void main() {
       expect(host.harness.commands, hasLength(1));
     });
 
-    test('a shell that ends during the check gets a separate check', () async {
-      final host = await _ShellHost.create(system: _linuxSystem);
-      await host.installHelper();
-      host.answer = (command) => command.contains('uname -s')
-          ? Future.value('Linux\naarch64\n${host.home}\n')
-          : null;
-      expect((await host.connect()).executablePath, host.helper);
-      expect(host.checks, hasLength(2));
-      verifyNever(host.harness.client.sftp);
-    });
+    for (final reported in [false, true]) {
+      test('a shell that ends during the check gets a separate check '
+          '(result printed=$reported)', () async {
+        final host = await _ShellHost.create(system: _linuxSystem);
+        await host.installHelper();
+        final result = reported
+            ? '__monkeymux_helper_check__:linux-arm64:0\n'
+                  '${host.harness.digest}\n'
+            : '';
+        host.answer = (command) => command.contains('uname -s')
+            ? Future.value('Linux\naarch64\n${host.home}\n$result')
+            : null;
+        expect((await host.connect()).executablePath, host.helper);
+        expect(host.checks, hasLength(2));
+        verifyNever(host.harness.client.sftp);
+      });
+    }
 
     for (final output in [
       '',
