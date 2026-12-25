@@ -388,13 +388,9 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 				for seen := beforeSeq; !reported && b.waitOptionsUpdate(ctx, seen); {
 					b.mu.Lock()
 					seen = b.optionsSeq
-					update := b.lastConfigUpdate
+					report := b.boolOptionReports[acpSessionOptionID{sessionID, opt.id}]
 					b.mu.Unlock()
-					if update.sessionID != sessionID || update.seq <= beforeSeq {
-						continue
-					}
-					_, value, isBool, ok := findHandoffConfigOptionCurrent(update.options, opt.id)
-					kept, reported = value, ok && isBool
+					kept, reported = report.value, report.seq > beforeSeq
 				}
 				if reported && kept != boolVal {
 					return fmt.Errorf("%s did not set config option %q to %t (kept %t)",

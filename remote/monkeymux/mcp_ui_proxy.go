@@ -924,14 +924,19 @@ type mcpUiServerEntry struct {
 	// entry's session has brought its own servers or the session has ended.
 	stale bool
 
+	// settingUp is set, under the same lock, until the agent has answered the
+	// setup that brought the entry. Another setup of the session that ends
+	// first does not make the entry stale.
+	settingUp bool
+
 	mu        sync.Mutex
 	sessionID string
 	stdioConn *mcpUiStdioBridgeConn
 	httpProxy *mcpUiHTTPProxy
 }
 
-// usage reports whether the agent holds the server's proxy or a request to it
-// open, and when it last sent a request to an HTTP one.
+// usage reports whether the agent holds the server's proxy open, or anyone a
+// request to an HTTP server, and when the last request to an HTTP one began.
 func (e *mcpUiServerEntry) usage() (connected bool, lastRequest int64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1201,7 +1206,7 @@ func (state *mcpUiBridgeState) markSessionStaleLocked(sessionID string) {
 		return
 	}
 	for _, entry := range state.byID {
-		if entry.getSessionID() == sessionID {
+		if !entry.settingUp && entry.getSessionID() == sessionID {
 			entry.stale = true
 		}
 	}
@@ -1248,6 +1253,9 @@ func (b *acpBridge) completeMcpUiSessionSetupLocked(
 			entry.setSessionID(sessionID)
 			entry.stale = false
 		}
+	}
+	for _, entry := range pending.entries {
+		entry.settingUp = false
 	}
 	return nil
 }
@@ -1328,6 +1336,10 @@ func (b *acpBridge) rewriteSessionMcpServers(
 		outServers[i] = rewritten
 		if entry != nil {
 			if initialSessionID != "" {
+				state := b.ensureMcpUiState()
+				state.mu.Lock()
+				entry.settingUp = requestID != ""
+				state.mu.Unlock()
 				entry.setSessionID(initialSessionID)
 			}
 			created = append(created, entry)
@@ -2123,9 +2135,7 @@ func (p *mcpUiHTTPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	p.openRequests.Add(1)
-	defer p.openRequests.Add(-1)
-	p.lastRequest.Store(time.Now().UnixNano())
+	defer p.beginRequest()()
 	p.recordSessionHeaders(r.Header, nil)
 
 	switch r.Method {
@@ -2368,12 +2378,21 @@ func (p *mcpUiHTTPProxy) relaySSEStream(w http.ResponseWriter, body io.Reader) {
 	}
 }
 
+// beginRequest counts a request from the agent or an app view as open until the
+// returned function is called.
+func (p *mcpUiHTTPProxy) beginRequest() (end func()) {
+	p.openRequests.Add(1)
+	p.lastRequest.Store(time.Now().UnixNano())
+	return func() { p.openRequests.Add(-1) }
+}
+
 func (p *mcpUiHTTPProxy) callRPC(
 	ctx context.Context,
 	method string,
 	params json.RawMessage,
 	maxBytes int,
 ) (json.RawMessage, json.RawMessage, error) {
+	defer p.beginRequest()()
 	reqID := mcpUiBridgeRPCPrefix + strconv.FormatUint(p.rpcSeq.Add(1), 10)
 	reqIDJSON, err := json.Marshal(reqID)
 	if err != nil {

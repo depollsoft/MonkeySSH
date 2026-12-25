@@ -760,7 +760,7 @@ func (b *acpBridge) observeSessionOptionsUpdateLocked(sessionID, kind string, pa
 	case "config_option_update":
 		if len(notification.Update.ConfigOptions) > 0 {
 			opts.mergeConfigOptions(notification.Update.ConfigOptions)
-			b.lastConfigUpdate = acpConfigOptionUpdate{sessionID, b.optionsSeq + 1, notification.Update.ConfigOptions}
+			b.noteBoolOptionReportsLocked(sessionID, notification.Update.ConfigOptions)
 			changed = true
 		}
 	}
@@ -770,12 +770,29 @@ func (b *acpBridge) observeSessionOptionsUpdateLocked(sessionID, kind string, pa
 	}
 }
 
-// acpConfigOptionUpdate is what an agent reported about its options without
-// being asked. seq is the bridge's optionsSeq from that update on.
-type acpConfigOptionUpdate struct {
+type acpSessionOptionID struct {
 	sessionID string
-	seq       uint64
-	options   []json.RawMessage
+	optionID  string
+}
+
+// acpBoolOptionReport is the value an agent last reported for a boolean option
+// without being asked. seq is the bridge's optionsSeq from that report on.
+type acpBoolOptionReport struct {
+	value bool
+	seq   uint64
+}
+
+func (b *acpBridge) noteBoolOptionReportsLocked(sessionID string, options []json.RawMessage) {
+	for _, raw := range options {
+		optionID, _, value, isBool, ok := handoffConfigOptionCurrent(raw)
+		if !ok || !isBool {
+			continue
+		}
+		if b.boolOptionReports == nil {
+			b.boolOptionReports = map[acpSessionOptionID]acpBoolOptionReport{}
+		}
+		b.boolOptionReports[acpSessionOptionID{sessionID, optionID}] = acpBoolOptionReport{value, b.optionsSeq + 1}
+	}
 }
 
 func (b *acpBridge) bumpOptionsUpdateLocked() {

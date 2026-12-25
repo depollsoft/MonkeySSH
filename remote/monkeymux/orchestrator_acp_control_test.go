@@ -9,7 +9,9 @@ import (
 
 func TestOrchestratorSaysWhenAnAgentKeepsAnOptionsOldValue(t *testing.T) {
 	const kept = `"configOptions":[{"id":"fast","name":"Fast","type":"boolean","currentValue":false}]`
-	const modeChange = `{"sessionUpdate":"current_mode_update","currentModeId":"plan"}`
+	const refusal = `"sessionId":"chat","update":{"sessionUpdate":"config_option_update",` + kept + `}`
+	const modeChange = `"sessionId":"chat","update":{"sessionUpdate":"current_mode_update","currentModeId":"plan"}`
+	const otherChat = `"sessionId":"other","update":{"sessionUpdate":"config_option_update",` + kept + `}`
 	for _, test := range []struct {
 		name    string
 		updates []string
@@ -17,8 +19,9 @@ func TestOrchestratorSaysWhenAnAgentKeepsAnOptionsOldValue(t *testing.T) {
 		refused bool
 	}{
 		{name: "in its answer", result: `{` + kept + `}`, refused: true},
-		{name: "in an update", updates: []string{modeChange, `{"sessionUpdate":"config_option_update",` + kept + `}`}, result: `{}`, refused: true},
-		{name: "not at all", updates: []string{modeChange}, result: `{}`},
+		{name: "in an update", updates: []string{modeChange, refusal}, result: `{}`, refused: true},
+		{name: "in an earlier update", updates: []string{refusal, modeChange, otherChat}, result: `{}`, refused: true},
+		{name: "not at all", updates: []string{modeChange, otherChat}, result: `{}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			bridge := newTestAcpBridge()
@@ -27,7 +30,7 @@ func TestOrchestratorSaysWhenAnAgentKeepsAnOptionsOldValue(t *testing.T) {
 			bridge.stdin = auditAcpWriteCloser{write: func(data []byte) (int, error) {
 				if request := parseAcpEnvelope(data); len(request.ID) > 0 {
 					for _, update := range test.updates {
-						bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chat","update":`+update+`}}`), "", nil)
+						bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{`+update+`}}`), "", nil)
 					}
 					bridge.publish("output", json.RawMessage(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, request.ID, test.result)), "", nil)
 				}
