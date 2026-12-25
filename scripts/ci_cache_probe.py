@@ -111,7 +111,7 @@ def required_cache_prefixes(root: Path, flutter_version: str) -> dict[str, list[
         ],
         'warm_test_kernel': [
             f'test-kernel-v1-{flutter_version}-{github_hash_files(root, ["pubspec.lock"])}-'
-            + time.strftime('%G%V', time.gmtime()),
+            + time.strftime('%Y%m%d', time.gmtime()),
         ],
         'warm_windows_pub': [
             f'windows-pub-v1-{flutter_version}-{pub_fp}',

@@ -23,6 +23,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+# Compiling from a kernel this outdated is no faster than compiling everything.
+MINIMUM_UNCHANGED = 0.8
 CACHE = Path('build/test_cache/build')
 ENTRY = Path('test/ci_test_kernel_entry_test.dart')
 HASHES = 'sources.json'
@@ -80,11 +82,15 @@ def use(root, directory):
     current = hashes(root)
     before = kernels[0].stat().st_mtime - 60
     unchanged = [name for name, value in current.items() if recorded.get(name) == value]
+    summary = f'{len(unchanged)} of {len(current)} Dart files are unchanged.'
+    if len(unchanged) < len(current) * MINIMUM_UNCHANGED:
+        print(f'The compiled app is too old ({summary[:-1]}); compiling everything.')
+        return
     for name in unchanged:
         os.utime(root / name, (before, before))
     (root / CACHE).mkdir(parents=True, exist_ok=True)
     shutil.move(kernels[0], root / CACHE / kernels[0].name)
-    print(f'Starting from a compiled app: {len(unchanged)} of {len(current)} Dart files unchanged.')
+    print(f'Starting from a compiled app. {summary}')
 
 
 if __name__ == '__main__':

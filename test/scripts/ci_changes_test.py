@@ -1323,11 +1323,11 @@ class WorkflowContractsTest(unittest.TestCase):
                            if s.get('uses', '').startswith('actions/cache/save@'))
         kernel_restore = next(s for s in jobs['test']['steps'] if s.get('id') == 'test-kernel')
         kernel_prefix = kernel_restore['with']['restore-keys']
-        self.assertEqual(kernel_save['with']['key'], kernel_prefix + '${{ steps.kernel.outputs.week }}')
+        self.assertEqual(kernel_save['with']['key'], kernel_prefix + '${{ steps.kernel.outputs.day }}')
         self.assertEqual(kernel_save['with']['path'], kernel_restore['with']['path'])
         self.assertRegex(prefixes['warm_test_kernel'][0],
                          re.escape(expand_template(
-                             kernel_prefix, {'env.FLUTTER_VERSION': flutter_version})) + r'\d{6}$')
+                             kernel_prefix, {'env.FLUTTER_VERSION': flutter_version})) + r'\d{8}$')
         # The merge queue is the gate and compiles everything itself.
         kernel_use = next(s for s in jobs['test']['steps'] if 'ci_test_kernel.py use' in s.get('run', ''))
         self.assertEqual(kernel_use['if'], "github.event_name == 'pull_request'")

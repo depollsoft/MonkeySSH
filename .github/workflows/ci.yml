@@ -410,9 +410,10 @@ jobs:
           path: assets/monkeymux/
           key: ${{ steps.monkeymux-github-cache.outputs.cache-primary-key }}
 
-  # Compile the app once a week, and after a dependency or Flutter update, so
-  # the test shards of pull requests need not. It may be old: a shard compiles
-  # every file that changed since.
+  # Compile the app once a day, and after a dependency or Flutter update, so
+  # the test shards of pull requests need not. A shard still compiles every file
+  # that changed since, so an old copy saves little: a day old took a third off
+  # the test step, eight days old saved nothing.
   warm-test-kernel:
     name: Warm Test Kernel
     needs: [changes, cache-probe]
@@ -439,12 +440,12 @@ jobs:
         id: kernel
         run: |
           python3 scripts/ci_test_kernel.py build build/ci-test-kernel
-          echo "week=$(date -u +%G%V)" >> "$GITHUB_OUTPUT"
+          echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache/save@v6.1.0
         with:
           path: build/ci-test-kernel
-          key: test-kernel-v1-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.lock') }}-${{ steps.kernel.outputs.week }}
+          key: test-kernel-v1-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.lock') }}-${{ steps.kernel.outputs.day }}
 
   # Formatting and analyzer checks for Flutter-relevant changes. Tests run in a
   # separate sharded matrix so the largest per-commit step can fan out.

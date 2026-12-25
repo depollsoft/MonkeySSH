@@ -23,6 +23,8 @@ class CiTestKernelTest(unittest.TestCase):
         self.write('lib/same.dart', 'const a = 1;\n')
         self.write('lib/edited.dart', "part 'piece.dart';\n")
         self.write('lib/piece.dart', "part of 'edited.dart';\n")
+        for number in range(20):
+            self.write(f'lib/more{number}.dart', 'const n = 0;\n')
         subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
         self.track()
 
@@ -71,6 +73,13 @@ class CiTestKernelTest(unittest.TestCase):
             self.assertIn(f"import 'package:app/{name}.dart'", self.entry)
         self.assertNotIn('piece.dart', self.entry)
         self.assertFalse((self.root / kernel.ENTRY).exists())
+
+    def test_an_outdated_kernel_is_not_used(self):
+        self.build()
+        for number in range(10):
+            self.write(f'lib/more{number}.dart', 'const n = 1;\n')
+        kernel.use(self.root, self.saved)
+        self.assertFalse((self.root / kernel.CACHE / 'abc.dill').exists())
 
     def test_without_a_kernel_nothing_is_touched(self):
         os.utime(self.root / 'lib/same.dart', (5, 5))
