@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,12 +27,17 @@ class KeepLargestKernelsTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.cache = self.root / 'build' / 'test_cache' / 'build' / 'k.dill'
-        write(self.root / '.dart_tool' / 'package_config.json', '{}', 10)
+        self.kept = self.root / 'build' / 'test_cache' / 'largest' / 'k.dill'
+        self.packages = self.root / '.dart_tool' / 'package_config.json'
+        self.flutter = self.root / 'flutter'
+        self.tool_stamp = self.flutter / 'bin' / 'cache' / 'flutter_tools.stamp'
+        write(self.packages, '{}', 10)
+        write(self.tool_stamp, 'x', 10)
 
     def run_leaves(self, size: int, mtime: int) -> tuple[int, int]:
         """Simulate a test run that leaves a kernel; return what is there after."""
         write(self.cache, b'x' * size, mtime)
-        fast.keep_largest_kernels(self.root)
+        fast.keep_largest_kernels(self.root, self.flutter)
         stat = self.cache.stat()
         return stat.st_size, int(stat.st_mtime)
 
@@ -46,11 +52,27 @@ class KeepLargestKernelsTest(unittest.TestCase):
         self.assertEqual(self.run_leaves(950, 200), (950, 200))
         self.assertEqual(self.run_leaves(500, 300), (950, 200))
 
-    def test_drops_a_kernel_older_than_the_package_configuration(self):
-        self.run_leaves(1000, 100)
-        write(self.root / '.dart_tool' / 'package_config.json', '{}', 150)
-        self.assertEqual(self.run_leaves(500, 200), (500, 200))
-        self.assertEqual(self.run_leaves(480, 300), (480, 300))
+    def test_drops_a_kernel_older_than_the_packages_or_flutter(self):
+        for version in (self.packages, self.tool_stamp):
+            with self.subTest(version.name):
+                self.kept.unlink(missing_ok=True)
+                self.assertEqual(self.run_leaves(1000, 100), (1000, 100))
+                write(version, 'x', 150)
+                self.assertEqual(self.run_leaves(500, 200), (500, 200))
+                self.assertEqual(self.run_leaves(480, 300), (480, 300))
+                write(version, 'x', 10)
+
+    def test_never_gives_old_contents_the_time_of_an_overlapping_run(self):
+        copy = shutil.copyfile
+
+        def copy_then_replace(source, target):
+            copy(source, target)
+            write(self.cache, b'n' * 1000, 200)  # Another run finishes now.
+
+        with mock.patch.object(fast.shutil, 'copyfile', copy_then_replace):
+            self.assertEqual(self.run_leaves(1000, 100), (1000, 200))
+        self.assertFalse(self.kept.exists())
+        self.assertEqual([p.name for p in self.kept.parent.iterdir()], [])
 
 
 class DirectToolCommandTest(unittest.TestCase):

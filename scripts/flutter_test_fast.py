@@ -88,26 +88,42 @@ def direct_tool_command(flutter: Path) -> list[str] | None:
 
 
 def copy_atomically(source: Path, target: Path) -> None:
-    """Copy contents and modification time; never expose a partial file."""
+    """Copy contents and modification time; never expose a partial file.
+
+    Raises OSError if the source changed meanwhile. Old contents with a newer
+    time would hide edits from the compiler.
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f'{target.name}.{os.getpid()}.tmp')
     try:
-        shutil.copy2(source, tmp)
+        before = source.stat()
+        shutil.copyfile(source, tmp)
+        after = source.stat()
+        version = (before.st_ino, before.st_size, before.st_mtime_ns)
+        if (
+            version != (after.st_ino, after.st_size, after.st_mtime_ns)
+            or tmp.stat().st_size != before.st_size
+        ):
+            raise OSError(f'another test run changed {source.name}')
+        os.utime(tmp, ns=(before.st_atime_ns, before.st_mtime_ns))
         os.replace(tmp, target)
     finally:
         tmp.unlink(missing_ok=True)
 
 
-def keep_largest_kernels(root: Path) -> None:
+def keep_largest_kernels(root: Path, flutter_root: Path) -> None:
     """Put back each kernel that a smaller test replaced; remember larger ones."""
     cache = root / 'build' / 'test_cache' / 'build'
     kept_dir = root / 'build' / 'test_cache' / 'largest'
-    packages = root / '.dart_tool' / 'package_config.json'
+    # Files of another package or Flutter version can be older than the kernel.
+    versions = (
+        root / '.dart_tool' / 'package_config.json',
+        flutter_root / 'bin' / 'cache' / 'flutter_tools.stamp',
+    )
     for current in cache.glob('*.dill'):
         kept = kept_dir / current.name
         try:
-            if kept.is_file() and packages.is_file() and is_newer(packages, kept):
-                # Files of another package version can be older than the kernel.
+            if kept.is_file() and any(v.is_file() and is_newer(v, kept) for v in versions):
                 kept.unlink()
             if kept.is_file() and current.stat().st_size < kept.stat().st_size * REPLACE_RATIO:
                 copy_atomically(kept, current)
@@ -124,14 +140,15 @@ def main(argv: list[str]) -> int:
         print('Could not locate `flutter` on PATH', file=sys.stderr)
         return 127
     root = find_repo_root(Path.cwd())
+    flutter_root = Path(flutter).resolve().parents[1]
     command = direct_tool_command(Path(flutter)) or [flutter]
     command.append('test')
-    env = {**os.environ, 'FLUTTER_ROOT': str(Path(flutter).resolve().parents[1])}
+    env = {**os.environ, 'FLUTTER_ROOT': str(flutter_root)}
     sys.stdout.flush()
     try:
         return subprocess.run([*command, *argv], env=env).returncode
     finally:
-        keep_largest_kernels(root)
+        keep_largest_kernels(root, flutter_root)
 
 
 if __name__ == '__main__':
