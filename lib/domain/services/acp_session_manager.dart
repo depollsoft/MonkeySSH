@@ -9303,10 +9303,20 @@ class _SessionController {
         ? _state.copyWith(restoringSession: true)
         : _state;
     if (_catchUp case final catchUp?) {
-      if (catchUp.elapsed < _manager._catchUpStep) {
-        next = next.copyWith(timeline: publishedState.timeline);
-      } else {
+      final left = _manager._catchUpStep - catchUp.elapsed;
+      if (left <= Duration.zero) {
+        _catchUpTimer?.cancel();
+        _catchUpTimer = null;
         catchUp.reset();
+      } else if (!identical(next.timeline, publishedState.timeline)) {
+        next = next.copyWith(timeline: publishedState.timeline);
+        // Nothing else may come to show them.
+        _catchUpTimer ??= Timer(left, () {
+          _catchUpTimer = null;
+          if (_catchUp != null && !_disposed) {
+            _manager._onControllerChanged(this);
+          }
+        });
       }
     }
     _publishedState = next;
@@ -9315,6 +9325,20 @@ class _SessionController {
   /// Runs while the bridge sends what this chat missed, from when messages
   /// were last shown.
   Stopwatch? _catchUp;
+
+  /// Shows the messages held back once they have waited long enough.
+  Timer? _catchUpTimer;
+
+  bool get _holdsMissed => switch (_catchUp) {
+    final catchUp? => catchUp.elapsed < _manager._catchUpStep,
+    null => false,
+  };
+
+  void _endCatchUp() {
+    _catchUp = null;
+    _catchUpTimer?.cancel();
+    _catchUpTimer = null;
+  }
 
   /// Completes once what the chat missed is shown.
   Future<void>? _caughtUp;
@@ -9325,6 +9349,7 @@ class _SessionController {
   /// messages run past the reader in a second.
   Future<void> _showMissedAtOnce() async {
     if (_historyReplayPublicationHeld || _timelineBuilder.isEmpty) return;
+    _endCatchUp();
     final catchUp = _catchUp = Stopwatch()..start();
     try {
       await attachment.waitForReplay();
@@ -9333,7 +9358,7 @@ class _SessionController {
       // What has come is shown. The next connection brings the rest.
     }
     if (!identical(_catchUp, catchUp)) return;
-    _catchUp = null;
+    _endCatchUp();
     if (!_disposed && !_historyReplayPublicationHeld) {
       _manager._onControllerChanged(this);
     }
@@ -14019,7 +14044,7 @@ class _SessionController {
         if (_sessionUpdatesApplied < targetAppliedCount) {
           if (!_historyReplayPublicationHeld &&
               !_disposed &&
-              _catchUp == null &&
+              !_holdsMissed &&
               turnHadToolUpdate) {
             _state = _state.copyWith(timeline: _timelineBuilder.snapshot());
             _managerNotificationPending = false;
@@ -15006,7 +15031,7 @@ class _SessionController {
     }
 
     // A prompt shows at once, with what has come before it.
-    _catchUp = null;
+    _endCatchUp();
     final localMessageId = _timelineBuilder.appendLocalUserPrompt(
       snapshot,
       queued: true,
@@ -18503,7 +18528,7 @@ class _SessionController {
     final reconnected = connected && !_queueTransportConnected;
     _queueTransportConnected = connected;
     if (!connected && _historyLoadDone != null) _loadLostConnection = true;
-    if (!connected) _catchUp = null;
+    if (!connected) _endCatchUp();
     if (reconnected) {
       _caughtUp = _showMissedAtOnce();
       // An agent that refused to load the history may do so by now. On the
@@ -18794,6 +18819,7 @@ class _SessionController {
     _recentPersistTimer?.cancel();
     _recentPersistTimer = null;
     _saveTimer?.cancel();
+    _endCatchUp();
     _backgroundWork.dispose();
     _stopDetachedTurnMonitor();
     _failPendingV2Turn(const AcpConnectionClosedException());

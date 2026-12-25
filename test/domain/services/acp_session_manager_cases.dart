@@ -9583,6 +9583,22 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(counts.length, greaterThan(2));
         });
 
+        test('shows what has come when the rest does not', () async {
+          final (manager, connector, key) = await start(
+            catchUpStep: const Duration(milliseconds: 200),
+          );
+          final counts = shownCounts(manager, key);
+          final never = Completer<void>();
+          connector.waitForReplay = (server) async {
+            await replay(server, key);
+            await never.future;
+          };
+          transport(connector, key, MonkeyMuxAcpTransportStatus.reconnecting);
+          transport(connector, key, MonkeyMuxAcpTransportStatus.connected);
+          await _waitUntil(() => counts.last == missed + 1);
+          expect(counts, [1, missed + 1]);
+        });
+
         test('does not hold back a prompt sent meanwhile', () async {
           final (manager, connector, key) = await start();
           connector.servers[key.bridgeId]!.holdPrompts = true;
