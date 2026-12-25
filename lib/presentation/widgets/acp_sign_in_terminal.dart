@@ -25,6 +25,8 @@ import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/monkeymux_acp_bridge_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/terminal_hyperlink_tracker.dart';
+import '../controllers/acp_inline_terminal_controller.dart'
+    show TerminalStringSink;
 import '../screens/terminal/terminal_screen_policy.dart';
 import 'acp_launch_routes.dart';
 import 'cursor_block.dart';
@@ -699,7 +701,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     _browserSession = widget.createBrowserSession?.call();
     _process = process;
     _decodeSink = const Utf8Decoder(allowMalformed: true)
-        .startChunkedConversion(_TerminalWriterSink(_onDecodedOutput));
+        .startChunkedConversion(TerminalStringSink(_onDecodedOutput));
     _outputSubscription = process.output.listen(
       (bytes) => _decodeSink?.addSlice(bytes, 0, bytes.length, false),
       onDone: _flushOutputBuffers,
@@ -1684,21 +1686,6 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       ),
     );
   }
-}
-
-/// Adapts a chunked UTF-8 decoder to the terminal writer.
-final class _TerminalWriterSink implements Sink<String> {
-  _TerminalWriterSink(this._write);
-
-  final void Function(String text) _write;
-
-  @override
-  void add(String data) {
-    if (data.isNotEmpty) _write(data);
-  }
-
-  @override
-  void close() {}
 }
 
 /// Status strip in the chat banner's voice: icon plus lowercase mono label.

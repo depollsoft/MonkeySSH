@@ -438,7 +438,11 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
                   ),
                   if (exit != null) ...[
                     const SizedBox(width: FluttyTheme.spacingSm),
-                    _ExitPill(exit: exit, color: exitColor, scheme: scheme),
+                    AcpTerminalExitPill(
+                      exit: exit,
+                      color: exitColor,
+                      scheme: scheme,
+                    ),
                   ],
                   if (canCopy)
                     _CopyIconButton(copied: _copied, onTap: _copyText),
@@ -606,15 +610,23 @@ class _TerminalTextBlock extends StatelessWidget {
   }
 }
 
-class _ExitPill extends StatelessWidget {
-  const _ExitPill({
+/// Exit status of a finished command in a terminal header.
+class AcpTerminalExitPill extends StatelessWidget {
+  /// Creates an exit status pill.
+  const AcpTerminalExitPill({
     required this.exit,
     required this.color,
     required this.scheme,
+    super.key,
   });
 
+  /// The status to show.
   final AcpTerminalExitBadge exit;
+
+  /// Color of the icon and label.
   final Color color;
+
+  /// Scheme the fill comes from.
   final ColorScheme scheme;
 
   @override

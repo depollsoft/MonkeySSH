@@ -17,7 +17,8 @@ import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
 import 'acp_composer.dart';
 import 'acp_diff.dart' show legibleDiffColor;
-import 'acp_live_terminal_pane.dart' show AcpTerminalExitBadge;
+import 'acp_live_terminal_pane.dart'
+    show AcpTerminalExitBadge, AcpTerminalExitPill;
 import 'acp_tool_chrome.dart' show AcpToolSurfaces;
 import 'cursor_block.dart';
 import 'keyboard_toolbar.dart' show KeyboardToolbarController;
@@ -593,7 +594,7 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
                                           accent: scheme.tertiary,
                                         )
                                       else if (exitBadge != null)
-                                        _InlineExitPill(
+                                        AcpTerminalExitPill(
                                           exit: exitBadge,
                                           color: exitColor,
                                           scheme: scheme,
@@ -864,50 +865,6 @@ class _FocusedBadge extends StatelessWidget {
             fontWeight: FontWeight.w600,
             color: fg,
           ),
-        ),
-      ),
-    );
-  }
-}
-
-class _InlineExitPill extends StatelessWidget {
-  const _InlineExitPill({
-    required this.exit,
-    required this.color,
-    required this.scheme,
-  });
-
-  final AcpTerminalExitBadge exit;
-  final Color color;
-  final ColorScheme scheme;
-
-  @override
-  Widget build(BuildContext context) {
-    final surfaces = AcpToolSurfaces.of(context);
-    final mono = AcpChatTypography.monoStyleOf(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: exit.failed
-            ? scheme.error.withValues(alpha: 0.14)
-            : surfaces.pillBackground,
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(exit.icon, size: 12, color: color),
-            const SizedBox(width: 3),
-            Text(
-              exit.label,
-              style: mono.copyWith(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w600,
-                color: color,
-              ),
-            ),
-          ],
         ),
       ),
     );
