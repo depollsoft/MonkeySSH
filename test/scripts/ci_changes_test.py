@@ -435,11 +435,13 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(keyed['swiftpm']['with']['restore-keys'], 'spm-${{ runner.os }}-')
         self.assertEqual(save[-1]['with']['key'], spm_key)
         self.assertEqual(restore[1]['run'], 'rm -rf ~/Library/Caches/org.swift.swiftpm/manifests')
-        for step_id in ['toolchain', 'workspace', 'compilation']:
-            self.assertEqual(
-                keyed[step_id]['if'],
-                "inputs.phase == 'build' && inputs.restore-build == 'true'",
-            )
+        build_phase = "inputs.phase == 'build' && inputs.restore-build == 'true'"
+        for step_id in ['toolchain', 'workspace']:
+            self.assertEqual(keyed[step_id]['if'], build_phase)
+        self.assertEqual(
+            keyed['compilation']['if'],
+            build_phase + " && inputs.restore-compilation == 'true'",
+        )
         for kind in ['compilation', 'workspace']:
             step = next(step for step in save if step.get('with', {}).get('key') == '${{ inputs.' + kind + '-key }}')
             self.assertEqual(step['if'], "steps.sizes.outputs." + kind + " == 'true' && inputs." + kind + "-hit != 'true'")
@@ -494,6 +496,20 @@ class WorkflowContractsTest(unittest.TestCase):
                 self.assertEqual(ruby_step['if'], "inputs.deploy-ios-to != 'none'")
                 self.assertFalse(any(step.get('with', {}).get('phase') == 'swiftpm' and
                                      step.get('uses') == '$/.github/actions/apple-cache-save' for step in steps))
+        # A macOS deploy starts from the resolved packages that main saved, and
+        # saves nothing back.
+        macos_deploy = self.workflows['build-deploy.yml']['jobs']['build-macos']['steps']
+        restore_step, save_step = [
+            step for step in macos_deploy if step.get('with', {}).get('phase') == 'build']
+        self.assertNotIn('restore-build', restore_step['with'])
+        self.assertEqual(
+            restore_step['with']['restore-compilation'],
+            "${{ inputs.deploy-macos-to == 'none' }}",
+        )
+        self.assertEqual(
+            save_step['if'],
+            "inputs.deploy-macos-to == 'none' && steps.apple-cache.outcome == 'success'",
+        )
         # CI Build macOS is single-arch arm64 only.
         macos_steps = self.workflows['ci.yml']['jobs']['build-macos']['steps']
         macos_setup = next(s for s in macos_steps if s.get('uses') == '$/.github/actions/flutter-setup')

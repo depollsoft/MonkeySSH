@@ -1502,7 +1502,8 @@ jobs:
           configuration: release-arm64
           flutter-version: ${{ env.FLUTTER_VERSION }}
           dependency-fingerprint: ${{ hashFiles('pubspec.lock', 'macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
-          restore-build: ${{ inputs.deploy-macos-to == 'none' }}
+          # Fastlane archives deploys without the compilation cache.
+          restore-compilation: ${{ inputs.deploy-macos-to == 'none' }}
 
       - uses: $/.github/actions/flutter-setup
         with:
