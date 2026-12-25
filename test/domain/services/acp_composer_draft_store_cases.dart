@@ -730,68 +730,6 @@ void registerDomainServicesAcpComposerDraftStoreTests() {
         },
       );
 
-      test('a draft from the first preview format keeps its text and pastes, '
-          'and is rewritten in the current one', () async {
-        await settings.setString(
-          _draftKey,
-          jsonEncode({
-            'savedAt': now.millisecondsSinceEpoch,
-            'v': 1,
-            'text': 'from preview',
-            'caret': 4,
-            'attachments': [
-              {
-                'kind': 'pastedText',
-                'name': 'Pasted text',
-                'text': 'old paste',
-              },
-              {
-                'kind': 'localFile',
-                'name': 'photo.jpg',
-                'path': _photoPath,
-                'size': 42,
-                'mime': 'image/jpeg',
-                'fallback': 'reject',
-              },
-              {
-                'kind': 'remoteFile',
-                'name': 'notes.md',
-                'remotePath': '/home/dev/notes.md',
-                'size': 7,
-                'fallback': 'reject',
-              },
-            ],
-          }),
-        );
-
-        final relaunched = store();
-        final opened = await relaunched.open(_identity);
-        expect(opened.draft.text, 'from preview');
-        expect(opened.draft.caret, 4);
-        expect(
-          [
-            for (final attachment in opened.draft.attachments)
-              attachment.candidate.sourceKind,
-          ],
-          [AcpAttachmentSourceKind.memory, AcpAttachmentSourceKind.remoteFile],
-        );
-        final paste =
-            opened.draft.attachments.first.candidate
-                as AcpMemoryAttachmentCandidate;
-        expect(utf8.decode(paste.bytes), 'old paste');
-        // The local file has no modification time to check against.
-        expect(opened.notice?.unavailableAttachmentCount, 1);
-
-        await relaunched.pruneExpired(); // drains the rewrite
-        final row = jsonDecode(
-          (await settings.getString(_draftKey))!,
-        ) as Map<String, dynamic>;
-        expect(row['v'], kAcpSavedComposerDraftVersion);
-        final next = await store().open(_identity);
-        expect(next.draft.attachments, hasLength(2));
-        expect(next.notice, const AcpRestoredDraftNotice());
-      });
-
       test('text from a composer that closed during the read reaches every '
           'composer waiting on it', () async {
         await store().save(_identity, AcpComposerDraftSnapshot(text: 'saved'));

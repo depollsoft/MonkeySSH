@@ -446,9 +446,9 @@ class AcpComposerDraftStore {
       caret: saved.caret,
       attachments: attachments,
     );
-    if (unavailable > 0 || saved.isLegacy) {
-      // Rewrite without what was lost, in the current format, so the next
-      // launch does not report the same loss again. Keep the save time.
+    if (unavailable > 0) {
+      // Rewrite without what was lost, so the next launch does not report the
+      // same loss again. Keep the save time.
       _queueCleanup(identity, generation, draft, savedAt: saved.savedAt);
     } else {
       _savedChips[key] = restoredChips;
