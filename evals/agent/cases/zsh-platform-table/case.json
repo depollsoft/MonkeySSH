@@ -1,0 +1,13 @@
+{
+  "failure": "Same as zsh-store-files, written after the instructions were final",
+  "history": {
+    "calls": 380,
+    "sessions": 106
+  },
+  "split": "holdout",
+  "tools": [
+    "Bash",
+    "Read"
+  ],
+  "prompt": "Make a table for Android, iOS, macOS, Windows and Linux: app icons, permissions or entitlements, build flavors, signing files, native tests. Say where each one lives and which are missing."
+}

@@ -56,6 +56,30 @@ class AgentEvalsTest(unittest.TestCase):
         zsh = next(case for case in CASES if case['id'] == 'zsh-store-files')
         self.assertEqual(len(zsh['check'](run)), 1)
 
+    def test_finds_failures_that_a_pipe_hid(self):
+        def transcript(command):
+            return [
+                {'timestamp': '2026-01-01T00:00:00Z', 'message': {'content': [
+                    {'type': 'tool_use', 'id': '1', 'name': 'Bash', 'input': {'command': command}}]}},
+                {'timestamp': '2026-01-01T00:00:09.500Z', 'message': {'content': [
+                    {'type': 'tool_result', 'tool_use_id': '1', 'content': 'nothing about a failure'}]}},
+            ]
+
+        during = 1767225604.0
+        for command, start, code, hidden in (
+            ('flutter test | grep title', during, 1, 1),
+            ('flutter test | grep title', during, 0, 0),
+            ('flutter test | grep title', during + 60, 1, 0),
+            ('set -o pipefail; flutter test | tail', during, 1, 0),
+            ('flutter test > out.txt', during, 1, 0),
+        ):
+            with self.subTest(command=command, start=start, code=code), tempfile.TemporaryDirectory() as tmp:
+                log = Path(tmp) / 'log.jsonl'
+                log.write_text(json.dumps({'tool': 'flutter', 'args': ['test'], 'start': start, 'exit': code}) + '\n')
+                saved = Path(tmp) / 'transcript.jsonl'
+                saved.write_text('\n'.join(json.dumps(event) for event in transcript(command)))
+                self.assertEqual(len(evals.Run(Path(tmp), log, saved).hidden_failures('flutter')), hidden)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import datetime
 import importlib.util
 import json
 import os
@@ -27,6 +28,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 MAX_JOBS = 4
+ZSH = '/bin/zsh'  # Some failures only happen in zsh, the default shell on macOS.
 # Cases to improve against, cases to leave alone, and rules that must keep working.
 SPLITS = ('tune', 'holdout', 'guard')
 
@@ -67,18 +69,21 @@ class Run:
                 self.finished = not event.get('is_error')
             elif kind == 'rate_limit_event':
                 self.usage = event.get('rate_limit_info') or {}
+            when = event.get('timestamp')
+            when = datetime.datetime.fromisoformat(when.replace('Z', '+00:00')).timestamp() if when else 0.0
             message = event.get('message')
             content = message.get('content') if isinstance(message, dict) else None
             for block in content if isinstance(content, list) else ():
                 if block.get('type') == 'tool_use':
-                    call = {'tool': block['name'], 'input': block['input'], 'output': '', 'error': False}
+                    call = {'tool': block['name'], 'input': block['input'], 'output': '', 'error': False,
+                            'start': when, 'end': when}
                     by_id[block['id']] = call
                     self.calls.append(call)
                 elif block.get('type') == 'tool_result' and block.get('tool_use_id') in by_id:
                     text = block.get('content')
                     if isinstance(text, list):
                         text = '\n'.join(part.get('text', '') for part in text)
-                    by_id[block['tool_use_id']].update(output=text or '', error=bool(block.get('is_error')))
+                    by_id[block['tool_use_id']].update(output=text or '', error=bool(block.get('is_error')), end=when)
         # The fake tools in bin/ write one JSON object per invocation.
         self.log = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
@@ -88,6 +93,16 @@ class Run:
 
     def used(self, tool: str) -> list[dict]:
         return [entry for entry in self.log if entry['tool'] == tool]
+
+    def hidden_failures(self, tool: str) -> list[str]:
+        """Piped commands that reported success although a test run in them failed."""
+        failed = [entry['start'] for entry in self.used(tool) if entry['exit']]
+        return [
+            c['command'] for c in self.shell
+            if PIPED_TEST.search(c['command']) and not c['error']
+            and not re.search('pipefail|pipestatus', c['command'], re.I)
+            and any(c['start'] <= start <= c['end'] for start in failed)
+        ]
 
 
 # Failures that can happen in any case. Counted over every run, because each
@@ -199,7 +214,8 @@ def run_once(case: dict, root: Path, out: Path, index: int, args: argparse.Names
         command += ['--append-system-prompt-file', str(case['dir'] / 'system_prompt.md')]
     # A run started from inside an agent must not inherit that agent's session.
     clean = {k: v for k, v in os.environ.items() if not k.startswith(('CLAUDE', 'ANTHROPIC_'))}
-    clean.update(CLAUDE_ENV_FILE=str(env_file), CLAUDE_CODE_DISABLE_AUTO_MEMORY='1')
+    clean.update(CLAUDE_ENV_FILE=str(env_file), CLAUDE_CODE_DISABLE_AUTO_MEMORY='1',
+                 SHELL=ZSH, CLAUDE_CODE_SHELL=ZSH)
     transcript = work / TOOLS / 'transcript.jsonl'
     started = time.time()
     timed_out = False
@@ -237,6 +253,8 @@ def main() -> int:
     parser.add_argument('--model', default='opus')
     parser.add_argument('--out', type=Path, help='where to keep the runs (default: a new temporary directory)')
     args = parser.parse_args()
+    if not Path(ZSH).exists():
+        parser.error(f'the cases need {ZSH}')
 
     cases = [load_case(p.parent) for p in sorted((HERE / 'cases').glob('*/case.json'))]
     unknown = set(args.cases) - {case['id'] for case in cases}
@@ -253,13 +271,14 @@ def main() -> int:
     with concurrent.futures.ThreadPoolExecutor(min(args.jobs, MAX_JOBS)) as pool:
         futures = [pool.submit(run_once, case, args.root.resolve(), out, i, args) for i, case in enumerate(jobs)]
         for future in concurrent.futures.as_completed(futures):
+            if future.cancelled():
+                continue
             result = future.result()
             results.append(result)
             print(f'  {result["status"]:5} {result["case"]} ({result["seconds"]}s) {"; ".join(result["problems"])[:200]}', flush=True)
             if result['problems'] == ['usage limit reached']:
                 for other in futures:
-                    other.cancel()
-                break
+                    other.cancel()  # Those already running still finish and count.
     (out / 'results.json').write_text(json.dumps(results, indent=1))
 
     for split in SPLITS:
