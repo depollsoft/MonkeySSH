@@ -8,9 +8,10 @@ const int _kMaxAnsiColumn = 4096;
 
 final _ansiToken = RegExp(
   // CSI with its parameters and final byte, other escapes (OSC ... BEL/ST,
-  // two-byte), line breaks, carriage return, backspace, then plain text.
+  // then charset and two-byte ones), line breaks, carriage return, backspace,
+  // then plain text.
   '\x1B\\[([0-?]*)[ -/]*([@-~])'
-  '|\x1B\\][^\x07\x1B]*(?:\x07|\x1B\\\\)|\x1B[@-Z\\\\-_]|\x1B'
+  '|\x1B\\][^\x07\x1B]*(?:\x07|\x1B\\\\)|\x1B[ -/]*[0-Z\\\\-~]|\x1B'
   '|(\r\n|\n)|(\r)|(\x08)'
   '|([^\x1B\r\n\x08]+)',
 );

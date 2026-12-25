@@ -817,6 +817,12 @@ void registerAcpToolPresentationMapperTests() {
       );
       expect(ansiDuplicate.primaryOutput, '\x1B[32mAll tests passed!\x1B[0m\n');
 
+      const charsetDuplicate = p.AcpCommandToolPresentation(
+        streamedOutput: '\x1B[1mdone\x1B(B\x1B[m now\n',
+        stdout: 'done now',
+      );
+      expect(charsetDuplicate.primaryOutput, '\x1B[1mdone\x1B(B\x1B[m now\n');
+
       const supersetPlain = p.AcpCommandToolPresentation(
         streamedOutput: 'step 1\n',
         stdout: 'step 1\nstep 2\n',

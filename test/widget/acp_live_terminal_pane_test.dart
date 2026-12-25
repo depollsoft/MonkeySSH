@@ -94,6 +94,19 @@ void main() {
       expect(spans.first.style?.color, isNot(equals(base.color)));
     });
 
+    test('hides charset and two-byte escapes', () {
+      final palette = AcpAnsiPalette.of(
+        FluttyTheme.dark.colorScheme,
+        brightness: Brightness.dark,
+      );
+      final spans = acpStyledTerminalSpans(
+        '\x1B7\x1B[1mhi\x1B(B\x1B[m x\x1B8',
+        baseStyle: const TextStyle(fontSize: 12),
+        palette: palette,
+      );
+      expect(spans.map((s) => s.text), ['hi', ' x']);
+    });
+
     test('caps CSI G and C cursor jumps so malformed escapes stay bounded', () {
       final scheme = FluttyTheme.dark.colorScheme;
       final palette = AcpAnsiPalette.of(scheme, brightness: Brightness.dark);
