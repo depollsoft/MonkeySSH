@@ -632,6 +632,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     rawInput: rawInput,
     rawOutput: rawOutput,
     canCancel: canCancel,
+    hasCapabilities: canCancel,
     parentToolCallId: parentToolCallId,
     isSubagent: isSubagent,
     meta: meta,
@@ -663,6 +664,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     this.rawInput,
     this.rawOutput,
     this.canCancel = false,
+    this.hasCapabilities = false,
     this.parentToolCallId,
     this.isSubagent = false,
     AcpJsonMap meta = const <String, Object?>{},
@@ -731,6 +733,10 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// Whether the agent allows cancelling this tool call via `tool_call/cancel`
   /// (ACP v2 `capabilities.cancel`).
   final bool canCancel;
+
+  /// Whether any update said what [canCancel] is. Without one an earlier copy
+  /// of the tool call can know.
+  final bool hasCapabilities;
 
   /// Launching tool call for a nested subagent update, when present.
   final String? parentToolCallId;
@@ -912,6 +918,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       rawInput: nextRawInput,
       rawOutput: nextRawOutput,
       canCancel: update.hasCapabilities ? update.canCancel : canCancel,
+      hasCapabilities: hasCapabilities || update.hasCapabilities,
       parentToolCallId: child == null
           ? (acpMetaParentToolCallId(update.meta) ?? parentToolCallId)
           : acpChildGroup(child),
@@ -955,6 +962,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     rawInput: rawInput,
     rawOutput: rawOutput,
     canCancel: canCancel,
+    hasCapabilities: hasCapabilities,
     parentToolCallId: parentToolCallId,
     isSubagent: isSubagent,
     meta: meta,
@@ -999,7 +1007,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
         locations: later.locations.isEmpty ? null : later.locations,
         rawInput: later.rawInput,
         rawOutput: later.rawOutput,
-        hasCapabilities: later.canCancel,
+        hasCapabilities: later.hasCapabilities,
         canCancel: later.canCancel,
         meta: later.meta,
       ),
@@ -1036,6 +1044,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       rawInput: merged.rawInput,
       rawOutput: merged.rawOutput,
       canCancel: merged.canCancel,
+      hasCapabilities: merged.hasCapabilities,
       parentToolCallId: later.parentToolCallId ?? merged.parentToolCallId,
       isSubagent: merged.isSubagent || later.isSubagent,
       meta: merged.meta,
@@ -1079,6 +1088,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
         rawInput: rawInput,
         rawOutput: rawOutput,
         canCancel: canCancel,
+        hasCapabilities: hasCapabilities,
         parentToolCallId: parentToolCallId,
         isSubagent: isSubagent,
         meta: meta,
@@ -1121,6 +1131,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     rawInput: rawInput ?? this.rawInput,
     rawOutput: rawOutput ?? this.rawOutput,
     canCancel: canCancel,
+    hasCapabilities: hasCapabilities,
     parentToolCallId: parentToolCallId,
     isSubagent: isSubagent,
     meta: meta,
@@ -1150,6 +1161,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
           status == other.status &&
           imageResults == other.imageResults &&
           canCancel == other.canCancel &&
+          hasCapabilities == other.hasCapabilities &&
           const DeepCollectionEquality().equals(rawInput, other.rawInput) &&
           const DeepCollectionEquality().equals(rawOutput, other.rawOutput) &&
           parentToolCallId == other.parentToolCallId &&
@@ -1199,6 +1211,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     Object.hash(
       reason,
       canCancel,
+      hasCapabilities,
       streamedTerminalId,
       streamedTerminalCwd,
       streamedTerminalExitCode,
@@ -4122,6 +4135,7 @@ class AcpTimelineBuilder {
       rawInput: defaults?.rawInput,
       rawOutput: defaults?.rawOutput,
       canCancel: defaults?.canCancel ?? false,
+      hasCapabilities: defaults?.hasCapabilities ?? false,
       parentToolCallId: defaults?.parentToolCallId,
       isSubagent: defaults?.isSubagent ?? false,
       meta: defaults?.meta ?? const <String, Object?>{},
@@ -5538,6 +5552,7 @@ class AcpTimelineBuilder {
       rawInput: rawInput,
       rawOutput: rawOutput,
       canCancel: entry.canCancel,
+      hasCapabilities: entry.hasCapabilities,
       parentToolCallId: entry.parentToolCallId,
       isSubagent: entry.isSubagent,
       meta: boundedMeta,

@@ -78,6 +78,7 @@ final _steps = <(String?, void Function(AcpTimelineBuilder, String?))>[
       _update('tool_call_update', {
         'toolCallId': 't1',
         'status': 'completed',
+        'capabilities': null,
         'content': [
           {'type': 'diff', 'path': '/a.dart', 'oldText': 'a', 'newText': 'b'},
           {
@@ -242,6 +243,7 @@ List<Object?> _shown(AcpToolCallEntry tool) => [
   tool.rawInput,
   tool.rawOutput,
   tool.canCancel,
+  tool.hasCapabilities,
   tool.parentToolCallId,
   tool.isSubagent,
   tool.meta,

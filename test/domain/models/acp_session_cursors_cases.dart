@@ -750,6 +750,12 @@ void registerDomainModelsAcpSessionCursorsTests() {
 
         test('but not with one that can no longer be stopped', () {
           _wire(builder, {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'tool',
+            'status': 'completed',
+            'capabilities': null,
+          });
+          _wire(builder, {
             'sessionUpdate': 'terminal_update',
             'terminalId': 'term',
             'exitStatus': {'exitCode': 0},
@@ -761,7 +767,25 @@ void registerDomainModelsAcpSessionCursorsTests() {
                 as Map<String, Object?>,
           );
           final order = builder.awaitRewound();
-          builder.takeRewound(rest(order, [(terminal('term'), null)]));
+          builder.takeRewound(
+            rest(order, [
+              (
+                {
+                  ..._tool('tool'),
+                  'capabilities': {'cancel': <String, Object?>{}},
+                },
+                null,
+              ),
+              (terminal('term'), null),
+            ]),
+          );
+          final tool = builder
+              .snapshot()
+              .entries
+              .whereType<AcpToolCallEntry>()
+              .single;
+          expect(tool.title, 'tool');
+          expect(tool.canCancel, isFalse);
           final here = builder.snapshot().terminals['term']!;
           expect(here.canCancel, isFalse);
           expect(here.exitStatus?.exitCode, 0);
