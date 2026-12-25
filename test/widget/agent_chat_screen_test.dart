@@ -96,6 +96,7 @@ import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handl
 import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 
 import '../helpers/acp_test_fakes.dart' show FakeAcpTransport;
+import '../helpers/app_lifecycle.dart';
 import '../helpers/keyboard_visibility_channel.dart';
 import '../helpers/mocks.dart';
 import '../helpers/prompt_rail.dart';
@@ -842,22 +843,10 @@ void registerAgentChatScreenTests({required int slice}) {
     tester,
   ) async {
     final chat = await pumpResetChat(tester);
-    for (final state in [
-      AppLifecycleState.inactive,
-      AppLifecycleState.hidden,
-      AppLifecycleState.paused,
-    ]) {
-      tester.binding.handleAppLifecycleStateChanged(state);
-    }
+    sendToBackground(tester);
     chat.emit(chat.failed);
     await tester.pump();
-    for (final state in [
-      AppLifecycleState.hidden,
-      AppLifecycleState.inactive,
-      AppLifecycleState.resumed,
-    ]) {
-      tester.binding.handleAppLifecycleStateChanged(state);
-    }
+    returnToForeground(tester);
     await tester.pumpAndSettle();
     expect(chat.reader.reads, 0);
     expect(find.text('Review'), findsNothing);

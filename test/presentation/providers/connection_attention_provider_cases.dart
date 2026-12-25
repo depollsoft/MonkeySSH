@@ -23,6 +23,7 @@ import 'package:monkeyssh/presentation/models/acp_request_focus.dart';
 import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 
+import '../../helpers/app_lifecycle.dart';
 import '../../support/fake_acp_session_manager.dart';
 
 class _MockSshClient extends Mock implements SSHClient {}
@@ -2109,16 +2110,8 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         );
         final subscription = container.listen(waitingOnYouProvider, (_, _) {});
         await tester.pump();
-        for (final state in [
-          AppLifecycleState.inactive,
-          AppLifecycleState.hidden,
-          AppLifecycleState.paused,
-          AppLifecycleState.hidden,
-          AppLifecycleState.inactive,
-          AppLifecycleState.resumed,
-        ]) {
-          tester.binding.handleAppLifecycleStateChanged(state);
-        }
+        sendToBackground(tester);
+        returnToForeground(tester);
         await tester.pump();
         expect(calls, 1);
         old.complete([_bridge(id: 'old', pending: 1)]);
@@ -2160,12 +2153,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
       await tester.pump(connectionAttentionPollInterval);
       expect(calls, 2);
 
-      for (final state in [
-        AppLifecycleState.hidden,
-        AppLifecycleState.paused,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
+      sendToBackground(tester);
       await tester.pump();
       expect(
         _read(container).hosts,
@@ -2175,13 +2163,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
       await tester.pump(connectionAttentionPollInterval * 3);
       expect(calls, 2);
 
-      for (final state in [
-        AppLifecycleState.hidden,
-        AppLifecycleState.inactive,
-        AppLifecycleState.resumed,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
+      returnToForeground(tester);
       await tester.pump();
       expect(
         calls,
@@ -2193,16 +2175,8 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
       // With nothing watching, returning does not run an unwatched poll.
       subscription.close();
       await tester.pump(const Duration(seconds: 2));
-      for (final state in [
-        AppLifecycleState.inactive,
-        AppLifecycleState.hidden,
-        AppLifecycleState.paused,
-        AppLifecycleState.hidden,
-        AppLifecycleState.inactive,
-        AppLifecycleState.resumed,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
+      sendToBackground(tester);
+      returnToForeground(tester);
       await tester.pump();
       expect(calls, 3);
 

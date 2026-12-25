@@ -22,6 +22,8 @@ import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_rings_menu_item.dart';
 import 'package:monkeyssh/presentation/widgets/premium_badge.dart';
 
+import '../helpers/app_lifecycle.dart';
+
 MonetizationState access(bool pro) => MonetizationState(
   billingAvailability: MonetizationBillingAvailability.unavailable,
   entitlements: pro
@@ -665,24 +667,12 @@ void registerWidgetAgentUsageRingsTests() {
         await tester.pump(const Duration(minutes: 10));
         await tester.pumpAndSettle();
         expect(reader.calls, 2);
-        for (final state in [
-          AppLifecycleState.inactive,
-          AppLifecycleState.hidden,
-          AppLifecycleState.paused,
-        ]) {
-          tester.binding.handleAppLifecycleStateChanged(state);
-        }
+        sendToBackground(tester);
         await tester.pumpAndSettle();
         // Paused Flutter apps do not render frames; polling must stop without a rebuild.
         await tester.pump(const Duration(minutes: 10));
         expect(reader.calls, 2);
-        for (final state in [
-          AppLifecycleState.hidden,
-          AppLifecycleState.inactive,
-          AppLifecycleState.resumed,
-        ]) {
-          tester.binding.handleAppLifecycleStateChanged(state);
-        }
+        returnToForeground(tester);
         await tester.pumpAndSettle();
         expect(reader.calls, 3);
         await preference.setEnabled(enabled: false);

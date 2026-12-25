@@ -88,7 +88,6 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/shell_completion_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/user_engagement.dart';
@@ -125,10 +124,20 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 import 'package:xterm/xterm.dart';
 
+import '../../helpers/app_lifecycle.dart';
+import '../../helpers/device_debug_fakes.dart';
 import '../../helpers/fake_wakelock_plus_platform.dart';
-import '../../helpers/mocks.dart' show MockSSHSession;
+import '../../helpers/mocks.dart'
+    show
+        MockAgentSessionDiscoveryService,
+        MockHostRepository,
+        MockPortForwardRepository,
+        MockRemoteFileService,
+        MockSSHSession;
+import '../../helpers/notification_fakes.dart';
 import '../../helpers/prompt_rail.dart';
 import '../../helpers/terminal_screen_mux_fixture.dart';
+import '../../helpers/test_fixtures.dart';
 import '../../helpers/test_slice.dart';
 import '../../helpers/tooltip_finder.dart';
 import '../../support/fake_acp_session_manager.dart';
@@ -185,15 +194,6 @@ void _stubTrueColorLoginShell(
     return shell;
   });
 }
-
-class _MockHostRepository extends Mock implements HostRepository {}
-
-class _MockSshClient extends Mock implements SSHClient {
-  @override
-  Future<void> close() async {}
-}
-
-class _MockShellChannel extends Mock implements SSHSession {}
 
 /// Records the periodic timers a zone creates so a test can see which are
 /// still armed.
@@ -551,80 +551,10 @@ class _MockAgentManagementService extends Mock
 
 Future<void> _completeSftpClose(Invocation _) async {}
 
-class _MockRemoteFileService extends Mock implements RemoteFileService {}
-
 class _MockSftpClient extends Mock implements SftpClient {
   _MockSftpClient() {
     when(close).thenAnswer(_completeSftpClose);
   }
-}
-
-class _FakeAndroidDeviceDebugPlatform implements AndroidDeviceDebugPlatform {
-  @override
-  bool get supported => true;
-
-  @override
-  Stream<String> get submittedPairingCodes => const Stream<String>.empty();
-
-  @override
-  Future<bool> showPairingCodePrompt({
-    required String status,
-    bool busy = false,
-  }) async => true;
-
-  @override
-  Future<void> hidePairingCodePrompt() async {}
-
-  @override
-  Future<bool> returnToApp({required String status}) async => true;
-
-  @override
-  Future<void> hideReturnPrompt() async {}
-
-  @override
-  Future<bool> isWirelessDebuggingSupported() async => true;
-
-  @override
-  Future<AndroidAdbEndpoint?> discoverEndpoint(
-    AndroidAdbServiceKind kind, {
-    Duration timeout = const Duration(seconds: 6),
-  }) async => null;
-
-  @override
-  Future<bool> openDeveloperOptions() async => true;
-}
-
-class _FakeRemoteAdbCommandRunner implements RemoteAdbCommandRunner {
-  @override
-  Future<RemoteAdbCommandResult> connect(
-    SshSession session, {
-    required String address,
-  }) async => const RemoteAdbCommandResult(exitCode: 1, output: '');
-
-  @override
-  Future<RemoteAdbCommandResult> disconnect(
-    SshSession session, {
-    required String address,
-  }) async => const RemoteAdbCommandResult(exitCode: 0, output: '');
-
-  @override
-  Future<bool> isAvailable(SshSession session) async => true;
-
-  @override
-  Future<RemoteListenerScope> listenerScope(
-    SshSession session,
-    int port,
-  ) async => RemoteListenerScope.loopback;
-
-  @override
-  Future<bool> supportsPairing(SshSession session) async => true;
-
-  @override
-  Future<RemoteAdbCommandResult> pair(
-    SshSession session, {
-    required String address,
-    required String pairingCode,
-  }) async => const RemoteAdbCommandResult(exitCode: 1, output: '');
 }
 
 class _FakeSshSession extends Fake implements SshSession {}
@@ -687,9 +617,6 @@ class _MockTmuxService extends Mock implements TmuxService {
     String? extraFlags,
   }) async => detectedVersionValue;
 }
-
-class _MockPortForwardRepository extends Mock
-    implements PortForwardRepository {}
 
 class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
   _MockMonkeyMuxService() {
@@ -947,9 +874,6 @@ class _PromptingMonkeyMuxInstallerService implements MonkeyMuxInstallerService {
   }) async => request.platform;
 }
 
-class _MockAgentSessionDiscoveryService extends Mock
-    implements AgentSessionDiscoveryService {}
-
 class _ActiveTunnelsSshSession extends SshSession {
   _ActiveTunnelsSshSession({
     required super.connectionId,
@@ -1018,73 +942,6 @@ class _PushGateway extends Mock implements PushMessagingGateway {}
 class _UnlockedAuth extends AuthStateNotifier {
   @override
   AuthState build() => AuthState.notConfigured;
-}
-
-class _PushController extends PushNotificationController {
-  _PushController(this.target);
-  PushNavigationTarget target;
-
-  @override
-  PushNotificationState build() =>
-      const PushNotificationState(available: true, loaded: true);
-
-  @override
-  Future<PushNavigationTarget?> resolve(PushRemoteMessage message) async =>
-      target;
-
-  @override
-  void reportVisibility({
-    required bool foreground,
-    int? viewedHostId,
-    int? viewedConnectionId,
-    PushNativeChat? viewedChat,
-  }) {}
-}
-
-class _RecordingLocalNotificationService extends LocalNotificationService {
-  final shownNotificationIds = <int>[];
-  final clearedNotificationIds = <int>[];
-  final shownTmuxAlerts =
-      <
-        ({
-          int id,
-          String title,
-          String? subtitle,
-          String body,
-          TmuxAlertNotificationPayload payload,
-        })
-      >[];
-
-  @override
-  Future<void> showTmuxAlert({
-    required int notificationId,
-    required String title,
-    required String body,
-    required TmuxAlertNotificationPayload payload,
-    String? subtitle,
-    TerminalNotificationUrgency? urgency,
-    TerminalNotificationSound? sound,
-    Duration? timeout,
-  }) async {
-    shownNotificationIds.add(notificationId);
-    shownTmuxAlerts.add((
-      id: notificationId,
-      title: title,
-      subtitle: subtitle,
-      body: body,
-      payload: payload,
-    ));
-  }
-
-  @override
-  Future<void> clearTerminalNotification(int notificationId) async {
-    clearedNotificationIds.add(notificationId);
-  }
-
-  @override
-  Future<void> clearWindowNotification(int notificationId) async {
-    clearedNotificationIds.add(notificationId);
-  }
 }
 
 class _TestShellCompletionService extends ShellCompletionService {
@@ -1416,22 +1273,6 @@ Host _buildHost({
   pushWhenClosed: true,
   agentHandoff: agentHandoff,
   agentOrchestrator: agentOrchestrator,
-);
-
-const _proMonetizationState = MonetizationState(
-  billingAvailability: MonetizationBillingAvailability.available,
-  entitlements: MonetizationEntitlements.pro(),
-  offers: [],
-  debugUnlockAvailable: false,
-  debugUnlocked: false,
-);
-
-const _freeMonetizationState = MonetizationState(
-  billingAvailability: MonetizationBillingAvailability.available,
-  entitlements: MonetizationEntitlements.free(),
-  offers: [],
-  debugUnlockAvailable: false,
-  debugUnlocked: false,
 );
 
 TextEditingValue _editingValue(String text, {required int selectionOffset}) =>
@@ -2121,9 +1962,9 @@ void registerTerminalScreenTests({
 
   group('TerminalScreen mobile IME wiring', () {
     late AppDatabase db;
-    late _MockHostRepository hostRepository;
-    late _MockSshClient sshClient;
-    late _MockShellChannel shellChannel;
+    late MockHostRepository hostRepository;
+    late ClosableMockSshClient sshClient;
+    late MockSSHSession shellChannel;
     late _MockMonetizationService monetizationService;
     late SshSession session;
     late Host host;
@@ -2154,9 +1995,9 @@ void registerTerminalScreenTests({
       // A command that an earlier test left unanswered would hold up this one.
       resetQueuedSshExecsForTesting();
       db = AppDatabase.forTesting(NativeDatabase.memory());
-      hostRepository = _MockHostRepository();
-      sshClient = _MockSshClient();
-      shellChannel = _MockShellChannel();
+      hostRepository = MockHostRepository();
+      sshClient = ClosableMockSshClient();
+      shellChannel = MockSSHSession();
       monetizationService = _MockMonetizationService();
       host = _buildHost(id: 1);
       shellDoneCompleter = Completer<void>();
@@ -2167,9 +2008,9 @@ void registerTerminalScreenTests({
       wakelockPlusPlatformInstance = wakelockPlatform;
 
       when(() => monetizationService.currentState)
-          .thenReturn(_proMonetizationState);
+          .thenReturn(proMonetizationState);
       when(() => monetizationService.states)
-          .thenAnswer((_) => Stream.value(_proMonetizationState));
+          .thenAnswer((_) => Stream.value(proMonetizationState));
       when(() => monetizationService.initialize()).thenAnswer((_) async {});
       when(() => monetizationService.canUseFeature(any()))
           .thenAnswer((_) async => true);
@@ -2221,7 +2062,7 @@ void registerTerminalScreenTests({
       database: db,
       hostRepository: hostRepository,
       monetizationService: monetizationService,
-      monetizationState: _proMonetizationState,
+      monetizationState: proMonetizationState,
       activeSessions: () => _TestActiveSessionsNotifier(session),
       host: host,
       session: session,
@@ -2238,7 +2079,7 @@ void registerTerminalScreenTests({
       bool initialTmuxWindowRequiresVisibleSession = false,
       ActiveSessionsNotifier? activeSessions,
       Future<bool> Function()? loadSharedClipboard,
-      MonetizationState monetizationState = _proMonetizationState,
+      MonetizationState monetizationState = proMonetizationState,
       List<Override> overrides = const [],
       bool appShortcuts = false,
       SystemVerticalBar? verticalBar,
@@ -2337,7 +2178,7 @@ void registerTerminalScreenTests({
       RemoteAdbCommandRunner? remoteAdbCommandRunner,
       AgentManagementService? agentManagementService,
       RemoteFileService? remoteFileService,
-      MonetizationState monetizationState = _proMonetizationState,
+      MonetizationState monetizationState = proMonetizationState,
       bool sharedClipboard = false,
       bool sharedClipboardLocalRead = false,
       bool openedFromNotification = false,
@@ -2378,7 +2219,7 @@ void registerTerminalScreenTests({
                 agentManagementService,
               ),
             androidDeviceDebugPlatformProvider.overrideWithValue(
-              deviceDebugPlatform ?? _FakeAndroidDeviceDebugPlatform(),
+              deviceDebugPlatform ?? FakeAndroidDeviceDebugPlatform(),
             ),
             if (remoteAdbCommandRunner != null)
               remoteAdbCommandRunnerProvider.overrideWithValue(
@@ -2498,7 +2339,7 @@ void registerTerminalScreenTests({
               final writes = <String>[];
               final activeSessions = _TestActiveSessionsNotifier(session);
               SSHSession readResult(String text) {
-                final channel = _MockShellChannel();
+                final channel = MockSSHSession();
                 when(() => channel.stdout).thenAnswer(
                   (_) => Stream.value(
                     Uint8List.fromList(
@@ -2546,21 +2387,9 @@ void registerTerminalScreenTests({
               switch (stop) {
                 case 'background':
                   addTearDown(() {
-                    for (final state in [
-                      AppLifecycleState.hidden,
-                      AppLifecycleState.inactive,
-                      AppLifecycleState.resumed,
-                    ]) {
-                      tester.binding.handleAppLifecycleStateChanged(state);
-                    }
+                    returnToForeground(tester);
                   });
-                  for (final state in [
-                    AppLifecycleState.inactive,
-                    AppLifecycleState.hidden,
-                    AppLifecycleState.paused,
-                  ]) {
-                    tester.binding.handleAppLifecycleStateChanged(state);
-                  }
+                  sendToBackground(tester);
                 case 'disable':
                   session.clipboardSharingEnabled = false;
                 case 'replace':
@@ -2602,7 +2431,7 @@ void registerTerminalScreenTests({
                 .thenAnswer((_) async {
                   reads++;
                   await hold?.future;
-                  final channel = _MockShellChannel();
+                  final channel = MockSSHSession();
                   when(() => channel.stdout).thenAnswer(
                     (_) => Stream.value(
                       utf8.encode(base64Encode(utf8.encode(hostClipboard))),
@@ -2632,18 +2461,12 @@ void registerTerminalScreenTests({
                 (call) async => call.method == 'files' ? <String>[] : null,
               );
             final level = UserEngagementMonitor.instance.level;
-            void enter(List<AppLifecycleState> states) =>
-                states.forEach(tester.binding.handleAppLifecycleStateChanged);
             addTearDown(() {
               messenger
                 ..setMockMethodCallHandler(SystemChannels.platform, null)
                 ..setMockMethodCallHandler(pasteboard, null);
               level.value = UserEngagement.interacting;
-              enter([
-                AppLifecycleState.hidden,
-                AppLifecycleState.inactive,
-                AppLifecycleState.resumed,
-              ]);
+              returnToForeground(tester);
             });
             await pumpScreen(tester, sharedClipboard: true);
             await _settle(tester);
@@ -2678,17 +2501,9 @@ void registerTerminalScreenTests({
               await tester.pump(const Duration(milliseconds: 100));
               expect(shellWrites, isEmpty);
             } else {
-              enter([
-                AppLifecycleState.inactive,
-                AppLifecycleState.hidden,
-                AppLifecycleState.paused,
-              ]);
+              sendToBackground(tester);
               if (next == 'leave and return') {
-                enter([
-                  AppLifecycleState.hidden,
-                  AppLifecycleState.inactive,
-                  AppLifecycleState.resumed,
-                ]);
+                returnToForeground(tester);
               }
               // Longer than a paste would wait.
               await tester.pump(const Duration(seconds: 3));
@@ -2749,7 +2564,7 @@ void registerTerminalScreenTests({
                 final command = invocation.positionalArguments.single as String;
                 final isRead = command.contains('pbpaste');
                 if (isRead) remoteReads++;
-                final channel = _MockShellChannel();
+                final channel = MockSSHSession();
                 when(() => channel.stdout).thenAnswer(
                   (_) => Stream.value(
                     Uint8List.fromList(
@@ -2836,7 +2651,7 @@ void registerTerminalScreenTests({
                 : isRead
                 ? base64Encode(utf8.encode('remote text'))
                 : '';
-            final channel = _MockShellChannel();
+            final channel = MockSSHSession();
             when(() => channel.stdout).thenAnswer(
               (_) => Stream.value(Uint8List.fromList(utf8.encode(output))),
             );
@@ -4030,8 +3845,8 @@ void registerTerminalScreenTests({
       testWidgets(
         'offers reconnect when the active session disappears unexpectedly',
         (tester) async {
-          final reconnectClient = _MockSshClient();
-          final reconnectShell = _MockShellChannel();
+          final reconnectClient = ClosableMockSshClient();
+          final reconnectShell = MockSSHSession();
           final reconnectDoneCompleter = Completer<void>();
           final reconnectStdoutController =
               StreamController<Uint8List>.broadcast();
@@ -4108,8 +3923,8 @@ void registerTerminalScreenTests({
       testWidgets('offers reconnect when the session lookup is stale', (
         tester,
       ) async {
-        final reconnectClient = _MockSshClient();
-        final reconnectShell = _MockShellChannel();
+        final reconnectClient = ClosableMockSshClient();
+        final reconnectShell = MockSSHSession();
         final reconnectDoneCompleter = Completer<void>();
         final reconnectStdoutController =
             StreamController<Uint8List>.broadcast();
@@ -4984,7 +4799,7 @@ void registerTerminalScreenTests({
       testWidgets(
         'free users get an Agent Management paywall and no update checks',
         (tester) async {
-          final free = _proMonetizationState.copyWith(
+          final free = proMonetizationState.copyWith(
             entitlements: const MonetizationEntitlements.free(),
           );
           when(() => monetizationService.currentState).thenReturn(free);
@@ -5372,8 +5187,8 @@ void registerTerminalScreenTests({
       ) async {
         await pumpScreen(
           tester,
-          deviceDebugPlatform: _FakeAndroidDeviceDebugPlatform(),
-          remoteAdbCommandRunner: _FakeRemoteAdbCommandRunner(),
+          deviceDebugPlatform: FakeAndroidDeviceDebugPlatform(),
+          remoteAdbCommandRunner: FakeRemoteAdbCommandRunner(),
         );
 
         await openTerminalOverflowMenu(tester);
@@ -6707,7 +6522,7 @@ void registerTerminalScreenTests({
         testWidgets('clipboard content URI upload handles $interruption', (
           tester,
         ) async {
-          final files = _MockRemoteFileService();
+          final files = MockRemoteFileService();
           final sftp = _MockSftpClient();
           final uploaded = <List<int>>[];
           final upload = Completer<void>();
@@ -7068,7 +6883,7 @@ void registerTerminalScreenTests({
         final tmuxService = _MockTmuxService();
         final monkeyMuxService = _MockMonkeyMuxService();
         final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
-        final loginShell = _MockShellChannel();
+        final loginShell = MockSSHSession();
         final loginStdout = StreamController<Uint8List>.broadcast();
         final loginDone = Completer<void>();
         final loginOpen = Completer<SSHSession>();
@@ -12911,7 +12726,7 @@ void registerTerminalScreenTests({
                 waiting.acpSessionId,
               )!.sessionRef,
             );
-            final controller = _PushController(target);
+            final controller = ResolvingPushController(target);
             final router = GoRouter(
               routes: [
                 GoRoute(path: '/', builder: (_, _) => const Text('Home')),
@@ -13712,7 +13527,7 @@ void registerTerminalScreenTests({
         (tester) async {
           final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          final notifications = _RecordingLocalNotificationService();
+          final notifications = RecordingLocalNotificationService();
           final windowEvents = StreamController<TmuxWindowChangeEvent>();
           addTearDown(windowEvents.close);
           host = _buildHost(
@@ -13768,8 +13583,8 @@ void registerTerminalScreenTests({
           );
           await _settle(tester);
 
-          expect(notifications.shownTmuxAlerts, hasLength(1));
-          final shown = notifications.shownTmuxAlerts.single;
+          expect(notifications.shown, hasLength(1));
+          final shown = notifications.shown.single;
           expect(shown.title, 'Deploy done');
           expect(shown.subtitle, '${host.label} · work · agent');
           expect(shown.body, 'All green');
@@ -13782,7 +13597,7 @@ void registerTerminalScreenTests({
           // Re-reporting the same sequence never notifies twice.
           windowEvents.add(TmuxWindowListEvent(windows));
           await _settle(tester);
-          expect(notifications.shownTmuxAlerts, hasLength(1));
+          expect(notifications.shown, hasLength(1));
 
           // Viewing the window clears the shown notification.
           windows = const <TmuxWindow>[
@@ -13791,8 +13606,8 @@ void registerTerminalScreenTests({
           ];
           windowEvents.add(TmuxWindowListEvent(windows));
           await _settle(tester);
-          expect(notifications.shownTmuxAlerts, hasLength(1));
-          expect(notifications.clearedNotificationIds, [shown.id]);
+          expect(notifications.shown, hasLength(1));
+          expect(notifications.cleared, [shown.id]);
 
           // Newer multipart sequences assemble into one notification.
           windows = const <TmuxWindow>[
@@ -13816,10 +13631,10 @@ void registerTerminalScreenTests({
           ];
           windowEvents.add(TmuxWindowListEvent(windows));
           await _settle(tester);
-          expect(notifications.shownTmuxAlerts, hasLength(2));
-          expect(notifications.shownTmuxAlerts[1].title, 'Wave title');
-          expect(notifications.shownTmuxAlerts[1].body, 'Wave body');
-          expect(notifications.shownTmuxAlerts[1].payload.windowId, '@3');
+          expect(notifications.shown, hasLength(2));
+          expect(notifications.shown[1].title, 'Wave title');
+          expect(notifications.shown[1].body, 'Wave body');
+          expect(notifications.shown[1].payload.windowId, '@3');
         },
         variant: TargetPlatformVariant.only(TargetPlatform.macOS),
       );
@@ -14361,8 +14176,8 @@ void registerTerminalScreenTests({
             ..reconnectSessionResult = AcpSessionLaunchStarted(key);
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = _MockSshClient();
-          final reconnectShell = _MockShellChannel();
+          final reconnectClient = ClosableMockSshClient();
+          final reconnectShell = MockSSHSession();
           final reconnectDone = Completer<void>();
           final reconnectStdout = StreamController<Uint8List>.broadcast();
           addTearDown(reconnectStdout.close);
@@ -14580,8 +14395,8 @@ void registerTerminalScreenTests({
             ..reconnectSessionResult = AcpSessionLaunchStarted(key);
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = _MockSshClient();
-          final reconnectShell = _MockShellChannel();
+          final reconnectClient = ClosableMockSshClient();
+          final reconnectShell = MockSSHSession();
           final reconnectDone = Completer<void>();
           final reconnectStdout = StreamController<Uint8List>.broadcast();
           addTearDown(reconnectStdout.close);
@@ -14748,8 +14563,8 @@ void registerTerminalScreenTests({
             ..reconnectSessionResult = AcpSessionLaunchStarted(key);
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = _MockSshClient();
-          final reconnectShell = _MockShellChannel();
+          final reconnectClient = ClosableMockSshClient();
+          final reconnectShell = MockSSHSession();
           final reconnectDone = Completer<void>();
           final reconnectStdout = StreamController<Uint8List>.broadcast();
           addTearDown(reconnectStdout.close);
@@ -14898,8 +14713,8 @@ void registerTerminalScreenTests({
             ..reconnectSessionResult = AcpSessionLaunchStarted(key);
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = _MockSshClient();
-          final reconnectShell = _MockShellChannel();
+          final reconnectClient = ClosableMockSshClient();
+          final reconnectShell = MockSSHSession();
           final reconnectDone = Completer<void>();
           final reconnectStdout = StreamController<Uint8List>.broadcast();
           addTearDown(reconnectStdout.close);
@@ -16088,8 +15903,8 @@ void registerTerminalScreenTests({
             ..reconnectSessionResult = AcpSessionLaunchStarted(key);
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = _MockSshClient();
-          final reconnectShell = _MockShellChannel();
+          final reconnectClient = ClosableMockSshClient();
+          final reconnectShell = MockSSHSession();
           final reconnectDone = Completer<void>();
           final reconnectStdout = StreamController<Uint8List>.broadcast();
           addTearDown(reconnectStdout.close);
@@ -16279,8 +16094,8 @@ void registerTerminalScreenTests({
           );
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = _MockSshClient();
-          final reconnectShell = _MockShellChannel();
+          final reconnectClient = ClosableMockSshClient();
+          final reconnectShell = MockSSHSession();
           final reconnectDone = Completer<void>();
           final reconnectStdout = StreamController<Uint8List>.broadcast();
           addTearDown(reconnectStdout.close);
@@ -16458,8 +16273,8 @@ void registerTerminalScreenTests({
           );
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = _MockSshClient();
-          final reconnectShell = _MockShellChannel();
+          final reconnectClient = ClosableMockSshClient();
+          final reconnectShell = MockSSHSession();
           final reconnectDone = Completer<void>();
           final reconnectStdout = StreamController<Uint8List>.broadcast();
           addTearDown(reconnectStdout.close);
@@ -16618,7 +16433,7 @@ void registerTerminalScreenTests({
         final tmuxService = _MockTmuxService();
         final monkeyMuxService = _MockMonkeyMuxService();
         final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
-        final portForwards = _MockPortForwardRepository();
+        final portForwards = MockPortForwardRepository();
         const bridgeId = 'aaaa9999bbbb8888cccc7777dddd6666';
         final key = fakeAcpKey(
           hostId: host.id,
@@ -16641,8 +16456,8 @@ void registerTerminalScreenTests({
             .thenAnswer((_) {});
         when(shellChannel.close).thenAnswer((_) {});
 
-        final reconnectClient = _MockSshClient();
-        final reconnectShell = _MockShellChannel();
+        final reconnectClient = ClosableMockSshClient();
+        final reconnectShell = MockSSHSession();
         final reconnectDone = Completer<void>();
         final reconnectStdout = StreamController<Uint8List>.broadcast();
         addTearDown(reconnectStdout.close);
@@ -16819,8 +16634,8 @@ void registerTerminalScreenTests({
             ..reconnectSessionResult = AcpSessionLaunchStarted(key);
           addTearDown(acpManager.dispose);
 
-          final reconnectClient = _MockSshClient();
-          final reconnectShell = _MockShellChannel();
+          final reconnectClient = ClosableMockSshClient();
+          final reconnectShell = MockSSHSession();
           final reconnectDone = Completer<void>();
           final reconnectStdout = StreamController<Uint8List>.broadcast();
           addTearDown(reconnectStdout.close);
@@ -17552,7 +17367,7 @@ void registerTerminalScreenTests({
           tmuxService: tmux,
           monkeyMuxService: mux,
           acpSessionManager: manager,
-          monetizationState: _freeMonetizationState,
+          monetizationState: freeMonetizationState,
           // Nothing is remembered while the app could be locked.
           overrides: [authStateProvider.overrideWith(_UnlockedAuth.new)],
         );
@@ -18486,8 +18301,8 @@ void registerTerminalScreenTests({
           final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
           final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
-          final freshClient = _MockSshClient();
-          final freshShell = _MockShellChannel();
+          final freshClient = ClosableMockSshClient();
+          final freshShell = MockSSHSession();
           final freshStdout = StreamController<Uint8List>.broadcast();
           final freshStderr = StreamController<Uint8List>.broadcast();
           addTearDown(() async {
@@ -20875,8 +20690,8 @@ void registerTerminalScreenTests({
               monkeyMuxService: monkeyMuxService,
               acpSessionManager: acpManager,
               monetizationState: pro
-                  ? _proMonetizationState
-                  : _freeMonetizationState,
+                  ? proMonetizationState
+                  : freeMonetizationState,
             );
             for (
               var attempt = 0;
@@ -21551,7 +21366,7 @@ void registerTerminalScreenTests({
             tmuxService: tmuxService,
             monkeyMuxService: monkeyMuxService,
             acpSessionManager: acpManager,
-            monetizationState: _freeMonetizationState,
+            monetizationState: freeMonetizationState,
           );
           await tester.pump(const Duration(milliseconds: 100));
           expect(
@@ -22299,7 +22114,7 @@ void registerTerminalScreenTests({
               extraFlags: any(named: 'extraFlags'),
             ),
           ).thenAnswer((_) async => null);
-          final discovery = _MockAgentSessionDiscoveryService();
+          final discovery = MockAgentSessionDiscoveryService();
           when(
             () => discovery.discoverSessionsStream(
               session,
@@ -22351,8 +22166,8 @@ void registerTerminalScreenTests({
             // lookup belongs to a chat the test opened. They have no list of
             // saved chats.
             monetizationState: savedChats
-                ? _proMonetizationState
-                : _freeMonetizationState,
+                ? proMonetizationState
+                : freeMonetizationState,
           );
           await settle(tester);
         }
@@ -24973,7 +24788,7 @@ void registerTerminalScreenTests({
             tmuxService: tmuxService,
             monkeyMuxService: monkeyMuxService,
             acpSessionManager: acpManager,
-            monetizationState: _freeMonetizationState,
+            monetizationState: freeMonetizationState,
             verticalBar: verticalBar,
           );
           await _settle(tester);
@@ -25587,8 +25402,8 @@ void registerTerminalScreenTests({
             port: 22,
             username: 'root',
           );
-          final secondClient = _MockSshClient();
-          final secondShell = _MockShellChannel();
+          final secondClient = ClosableMockSshClient();
+          final secondShell = MockSSHSession();
           final secondStdout = StreamController<Uint8List>.broadcast();
           final secondDone = Completer<void>();
           addTearDown(secondStdout.close);
@@ -25654,7 +25469,7 @@ void registerTerminalScreenTests({
                 tmuxServiceProvider.overrideWithValue(tmuxService),
                 monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
                 androidDeviceDebugPlatformProvider.overrideWithValue(
-                  _FakeAndroidDeviceDebugPlatform(),
+                  FakeAndroidDeviceDebugPlatform(),
                 ),
               ],
               child: MaterialApp(
@@ -25985,7 +25800,7 @@ void registerTerminalScreenTests({
         'tmux bar passes host yolo mode when resuming an AI session',
         (tester) async {
           final tmuxService = _MockTmuxService();
-          final discoveryService = _MockAgentSessionDiscoveryService();
+          final discoveryService = MockAgentSessionDiscoveryService();
           final settingsService = SettingsService(db);
           final cliLaunchPreferencesService = HostCliLaunchPreferencesService(
             settingsService,
@@ -27392,8 +27207,8 @@ void registerTerminalScreenTests({
               capabilities: <String>{},
             );
           final tmuxService = _MockTmuxService();
-          final reconnectClient = _MockSshClient();
-          final reconnectShell = _MockShellChannel();
+          final reconnectClient = ClosableMockSshClient();
+          final reconnectShell = MockSSHSession();
           final reconnectDone = Completer<void>();
           final reconnectStdout = StreamController<Uint8List>.broadcast();
           final reconnectCommands = <String>[];
@@ -27605,8 +27420,8 @@ void registerTerminalScreenTests({
           final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
           final monkeyMuxService = _MockMonkeyMuxService();
           final tmuxService = _MockTmuxService();
-          final reconnectClient = _MockSshClient();
-          final reconnectShell = _MockShellChannel();
+          final reconnectClient = ClosableMockSshClient();
+          final reconnectShell = MockSSHSession();
           final reconnectDone = Completer<void>();
           final reconnectStdout = StreamController<Uint8List>.broadcast();
           final reconnectCommands = <String>[];
@@ -27823,8 +27638,8 @@ void registerTerminalScreenTests({
         final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
         final monkeyMuxService = _MockMonkeyMuxService();
         final tmuxService = _MockTmuxService();
-        final reconnectClient = _MockSshClient();
-        final reconnectShell = _MockShellChannel();
+        final reconnectClient = ClosableMockSshClient();
+        final reconnectShell = MockSSHSession();
         final reconnectDone = Completer<void>();
         final reconnectStdout = StreamController<Uint8List>.broadcast();
         addTearDown(() async {
@@ -28002,22 +27817,12 @@ void registerTerminalScreenTests({
             ],
           ),
         );
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.inactive,
-        );
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        sendToBackground(tester);
         await tester.pump();
         await activeSessions.disconnect(session.connectionId);
         await tester.pump();
 
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.inactive,
-        );
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
+        returnToForeground(tester);
         await tester.pump();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 250));
@@ -28361,7 +28166,7 @@ void registerTerminalScreenTests({
       testWidgets('auto-start port forwards wait for a tap after a link', (
         tester,
       ) async {
-        final portForwards = _MockPortForwardRepository();
+        final portForwards = MockPortForwardRepository();
         when(() => portForwards.getByHostId(host.id)).thenAnswer(
           (_) async => [
             PortForward(
@@ -28462,23 +28267,11 @@ void registerTerminalScreenTests({
           await tester.pump(const Duration(milliseconds: 300));
           expect(active.connectForceNewValues, isEmpty);
           current = false;
-          for (final state in [
-            AppLifecycleState.inactive,
-            AppLifecycleState.hidden,
-            AppLifecycleState.paused,
-          ]) {
-            tester.binding.handleAppLifecycleStateChanged(state);
-          }
+          sendToBackground(tester);
           await tester.pump();
           await active.disconnect(session.connectionId);
           await tester.pump();
-          for (final state in [
-            AppLifecycleState.hidden,
-            AppLifecycleState.inactive,
-            AppLifecycleState.resumed,
-          ]) {
-            tester.binding.handleAppLifecycleStateChanged(state);
-          }
+          returnToForeground(tester);
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 300));
           expect(active.connectForceNewValues, isEmpty);
@@ -33138,8 +32931,8 @@ void registerTerminalScreenTests({
             ..installedVersion = '2.1.50';
           addTearDown(management.dispose);
 
-          final reconnectClient = _MockSshClient();
-          final reconnectShell = _MockShellChannel();
+          final reconnectClient = ClosableMockSshClient();
+          final reconnectShell = MockSSHSession();
           final reconnectDone = Completer<void>();
           final reconnectStdout = StreamController<Uint8List>.broadcast();
           addTearDown(reconnectStdout.close);

@@ -38,6 +38,7 @@ import 'package:monkeyssh/presentation/providers/host_setup_checklist_providers.
 import 'package:monkeyssh/presentation/widgets/connection_agent_onboarding.dart';
 import 'package:monkeyssh/presentation/widgets/connection_window_status.dart';
 
+import '../helpers/app_lifecycle.dart';
 import '../helpers/mocks.dart';
 import '../helpers/permission_channel_test_helper.dart';
 import '../helpers/test_fixtures.dart';
@@ -767,16 +768,8 @@ void main() {
   );
 
   Future<void> resumeApp(WidgetTester tester) async {
-    for (final state in [
-      AppLifecycleState.inactive,
-      AppLifecycleState.hidden,
-      AppLifecycleState.paused,
-      AppLifecycleState.hidden,
-      AppLifecycleState.inactive,
-      AppLifecycleState.resumed,
-    ]) {
-      tester.binding.handleAppLifecycleStateChanged(state);
-    }
+    sendToBackground(tester);
+    returnToForeground(tester);
     await tester.pumpAndSettle();
   }
 

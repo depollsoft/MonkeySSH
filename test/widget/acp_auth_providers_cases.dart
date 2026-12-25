@@ -33,6 +33,7 @@ import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_model_providers_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_sign_in_terminal.dart';
 
+import '../helpers/app_lifecycle.dart';
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
@@ -403,18 +404,8 @@ void registerWidgetAcpAuthProvidersTests() {
         };
         await _pumpChat(tester, manager);
 
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.inactive,
-        );
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.inactive,
-        );
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
+        sendToBackground(tester);
+        returnToForeground(tester);
         await tester.pumpAndSettle();
 
         expect(manager.refreshedAuthKeys, [key.value]);

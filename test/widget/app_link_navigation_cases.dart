@@ -36,6 +36,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../helpers/fake_push_messaging_gateway.dart';
 import '../helpers/mocks.dart';
+import '../helpers/notification_fakes.dart';
 import '../helpers/recording_diagnostics_logger.dart';
 
 class _TestAuth extends AuthStateNotifier {
@@ -73,29 +74,6 @@ class _InstantSessions extends ActiveSessionsNotifier {
     connects.add((hostId: hostId, forceNew: forceNew));
     return const SshConnectionResult(success: true, connectionId: 42);
   }
-}
-
-/// Resolves every tap to [target].
-class _PushController extends PushNotificationController {
-  _PushController(this.target);
-
-  final PushNavigationTarget target;
-
-  @override
-  PushNotificationState build() =>
-      const PushNotificationState(available: true, loaded: true);
-
-  @override
-  Future<PushNavigationTarget?> resolve(PushRemoteMessage message) async =>
-      target;
-
-  @override
-  void reportVisibility({
-    required bool foreground,
-    int? viewedHostId,
-    int? viewedConnectionId,
-    PushNativeChat? viewedChat,
-  }) {}
 }
 
 class _NoLaunchNotifications extends LocalNotificationService {
@@ -323,7 +301,7 @@ void registerWidgetAppLinkNavigationTests() {
               pushNotificationsAvailableProvider.overrideWithValue(true),
               pushMessagingGatewayProvider.overrideWithValue(push),
               pushNotificationControllerProvider.overrideWith(
-                () => _PushController(
+                () => ResolvingPushController(
                   const PushNavigationTarget(
                     hostId: 4,
                     kind: PushEventKind.permission,

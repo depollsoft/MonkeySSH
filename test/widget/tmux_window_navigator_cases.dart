@@ -42,7 +42,6 @@ import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
 import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart';
@@ -68,6 +67,7 @@ import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_status_badge.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/notification_fakes.dart';
 import '../helpers/powershell_test_helpers.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
@@ -2587,7 +2587,7 @@ void registerTmuxWindowNavigatorTests() {
               databaseProvider.overrideWithValue(database),
               tmuxServiceProvider.overrideWithValue(tmuxService),
               localNotificationServiceProvider.overrideWithValue(
-                _RecordingNotifications(),
+                RecordingLocalNotificationService(),
               ),
               hostNotificationPrefsProvider.overrideWith(
                 (ref, hostId) => Stream.value(const HostNotificationPrefs()),
@@ -2676,7 +2676,7 @@ void registerTmuxWindowNavigatorTests() {
               databaseProvider.overrideWithValue(database),
               tmuxServiceProvider.overrideWithValue(tmuxService),
               localNotificationServiceProvider.overrideWithValue(
-                _RecordingNotifications(),
+                RecordingLocalNotificationService(),
               ),
               hostNotificationPrefsProvider.overrideWith(
                 (ref, hostId) => Stream.value(const HostNotificationPrefs()),
@@ -2968,7 +2968,7 @@ void registerTmuxWindowNavigatorTests() {
                   presetService,
                 ),
                 localNotificationServiceProvider.overrideWithValue(
-                  _RecordingNotifications(),
+                  RecordingLocalNotificationService(),
                 ),
                 hostNotificationPrefsProvider.overrideWith(
                   (ref, hostId) => Stream.value(const HostNotificationPrefs()),
@@ -3030,7 +3030,7 @@ void registerTmuxWindowNavigatorTests() {
       );
 
       group('bar forwarded notifications', () {
-        late _RecordingNotifications notifications;
+        late RecordingLocalNotificationService notifications;
         late StreamController<TmuxWindowChangeEvent> events;
         const shell = TmuxWindow(
           index: 0,
@@ -3068,7 +3068,7 @@ void registerTmuxWindowNavigatorTests() {
           bool initiallyExpanded = true,
         }) async {
           addTearDown(windowNotificationSlots.clear);
-          notifications = _RecordingNotifications();
+          notifications = RecordingLocalNotificationService();
           events = StreamController<TmuxWindowChangeEvent>();
           addTearDown(events.close);
           when(() => tmuxService.listWindows(session, 'main'))
@@ -4002,7 +4002,7 @@ void registerTmuxWindowNavigatorTests() {
             await show(tester, fresh);
             await show(tester, fresh);
             expect(
-              notifications.shown.map((n) => n.windowId),
+              notifications.shown.map((n) => n.payload.windowId),
               unorderedEquals(['@2', '@3']),
             );
           },
@@ -4052,7 +4052,7 @@ void registerTmuxWindowNavigatorTests() {
             expect(notifications.shown, isEmpty);
             await shared(2);
             await shared(2);
-            expect(notifications.shown.single.windowId, '@1');
+            expect(notifications.shown.single.payload.windowId, '@1');
           },
         );
 
@@ -4085,7 +4085,7 @@ void registerTmuxWindowNavigatorTests() {
           await show(tester, fresh);
           await show(tester, fresh);
           expect(
-            notifications.shown.map((n) => n.windowId),
+            notifications.shown.map((n) => n.payload.windowId),
             unorderedEquals(['@2', '@3']),
           );
           expect(
@@ -4118,7 +4118,7 @@ void registerTmuxWindowNavigatorTests() {
           final shown = notifications.shown.single;
           expect(shown.body, 'Body B');
           expect(shown.title, isNot('Title A'));
-          expect(shown.windowId, '@3');
+          expect(shown.payload.windowId, '@3');
         });
 
         testWidgets('closing an older identifier keeps the newer one', (
@@ -5998,33 +5998,3 @@ List<AcpPlanEntry> _halfFinishedPlan(AcpPlanPriority nextPriority) => [
     status: AcpPlanStatus.inProgress,
   ),
 ];
-
-class _RecordingNotifications extends LocalNotificationService {
-  final shown = <({int id, String title, String body, String? windowId})>[];
-  final cleared = <int>[];
-
-  @override
-  Future<void> showTmuxAlert({
-    required int notificationId,
-    required String title,
-    required String body,
-    required TmuxAlertNotificationPayload payload,
-    String? subtitle,
-    TerminalNotificationUrgency? urgency,
-    TerminalNotificationSound? sound,
-    Duration? timeout,
-  }) async => shown.add((
-    id: notificationId,
-    title: title,
-    body: body,
-    windowId: payload.windowId,
-  ));
-
-  @override
-  Future<void> clearTerminalNotification(int notificationId) async =>
-      cleared.add(notificationId);
-
-  @override
-  Future<void> clearWindowNotification(int notificationId) async =>
-      cleared.add(notificationId);
-}
