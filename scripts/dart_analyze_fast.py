@@ -863,9 +863,13 @@ def _wait_for_socket_release(sock_path: Path, timeout: float = 3.0) -> None:
 
 def _unlink_own_socket(sock_path: Path, inode: int | None) -> None:
     """Remove the daemon's address unless another daemon has replaced it."""
+    def remove_if_own() -> None:
+        # Check on every attempt: a new daemon may take over in between.
+        if os.lstat(sock_path).st_ino == inode:
+            sock_path.unlink()
+
     try:
-        if inode is not None and os.lstat(sock_path).st_ino == inode:
-            retry_while_open(sock_path.unlink)
+        retry_while_open(remove_if_own)
     except OSError:
         pass  # Clients treat an address that nobody answers as no daemon.
 
@@ -1012,8 +1016,10 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
                     stop_requested = True
                 elif action == 'evict':
                     # A check may have come in since the other daemon looked.
-                    stop_requested = slot.idle_seconds() >= RECENTLY_USED
-                    _reply(conn, {'ok': stop_requested})
+                    idle = slot.idle_seconds() >= RECENTLY_USED
+                    _reply(conn, {'ok': idle})
+                    if idle:
+                        stop_requested = True
                 elif action == 'analyze':
                     if req.get('fingerprint') != fingerprint:
                         _reply(conn, {'ok': False, 'stale': True})

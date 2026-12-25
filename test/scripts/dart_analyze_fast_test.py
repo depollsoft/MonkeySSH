@@ -228,6 +228,28 @@ class DartAnalyzeFastUnitTest(unittest.TestCase):
         sock = dart_analyze_fast.socket_path_for(deep)
         self.assertLess(len(str(sock)), 96)
 
+    def test_a_late_retry_spares_the_address_of_a_new_daemon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            address = Path(tmp) / 'daemon.sock'
+            address.write_text('old', encoding='utf-8')
+            unlink = Path.unlink
+            attempts = []
+
+            def refuse_once(path):
+                attempts.append(path)
+                if len(attempts) > 1:
+                    return unlink(path)
+                # Meanwhile the client lets go and a new daemon takes over.
+                replacement = Path(tmp) / 'new.sock'
+                replacement.write_text('new', encoding='utf-8')
+                replacement.replace(address)
+                raise PermissionError('open in another process')
+
+            with mock.patch.object(Path, 'unlink', refuse_once):
+                dart_analyze_fast._unlink_own_socket(address, os.lstat(address).st_ino)
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(address.read_text(encoding='utf-8'), 'new')
+
     def test_startup_lock_excludes_other_processes_until_released(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'lock'
