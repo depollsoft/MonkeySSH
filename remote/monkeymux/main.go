@@ -2102,7 +2102,9 @@ func newSessionCommand(args []string) {
 		return
 	}
 
-	attachArgs := make([]string, 0, 3)
+	// Whether to update the helper was settled above; attaching must not ask
+	// again.
+	attachArgs := []string{"--update-policy", serverUpdatePolicyNever}
 	if *noPrefix {
 		attachArgs = append(attachArgs, "--no-prefix")
 	}
