@@ -262,6 +262,31 @@ void registerAcpToolPresentationMapperTests() {
       },
     );
 
+    test('drops the time stamps of plain diff output from its paths', () {
+      String path(String oldFile, String newFile) => _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'plain-diff',
+          order: 0,
+          toolKind: AcpToolKind.edit,
+          status: AcpToolStatus.completed,
+          content: [
+            AcpToolContentBlock(
+              content: AcpTextContent(
+                '--- $oldFile\t2026-01-01 12:00:00.000000000 +0000\n'
+                '+++ $newFile\t2026-01-02 12:00:00.000000000 +0000\n'
+                '@@ -1 +1 @@\n'
+                '-one\n'
+                '+two',
+              ),
+            ),
+          ],
+        ),
+      ).diffs.single.path;
+
+      expect(path('old.txt', 'new file.txt'), 'new file.txt');
+      expect(path('old.txt', '/dev/null'), 'old.txt');
+    });
+
     test(
       'parses multi-file diff --git output and Codex apply_patch format',
       () {
