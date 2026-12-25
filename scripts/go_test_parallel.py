@@ -76,10 +76,10 @@ def failure_output(output: str) -> str:
     return ''.join(kept)
 
 
-def run_shard(binary: Path, names: list[str], workers: int, timeout: str) -> tuple[int, str]:
+def run_shard(binary: Path, pattern: str, workers: int, timeout: str) -> tuple[int, str]:
     proc = subprocess.run(
         [str(binary), '-test.v', f'-test.parallel={workers}', f'-test.timeout={timeout}',
-         '-test.run', f"^({'|'.join(names)})$"],
+         '-test.run', pattern],
         cwd=PACKAGE_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding='utf-8', errors='replace',
     )
@@ -108,7 +108,9 @@ def main(argv: list[str] | None = None) -> int:
             return code
         built = time.monotonic()
         listing = subprocess.run(
-            [str(binary), '-test.list', args.run], cwd=PACKAGE_DIR,
+            # -test.list knows only top-level tests, so a filter with a subtest
+            # part goes unchanged to a single process below.
+            [str(binary), '-test.list', '.' if '/' in args.run else args.run], cwd=PACKAGE_DIR,
             stdout=subprocess.PIPE, text=True, encoding='utf-8',
         )
         names = parse_names(listing.stdout)
@@ -117,11 +119,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f'No tests match {args.run!r}.', file=sys.stderr)
             return listing.returncode or 1
 
-        shards = deal(names, args.shards)
-        workers = max(1, cpus // len(shards))
-        with ThreadPoolExecutor(len(shards)) as pool:
+        if '/' in args.run:
+            names, patterns = [], [args.run]
+        else:
+            patterns = [f"^({'|'.join(part)})$" for part in deal(names, args.shards)]
+        workers = max(1, cpus // len(patterns))
+        with ThreadPoolExecutor(len(patterns)) as pool:
             results = list(pool.map(
-                lambda part: run_shard(binary, part, workers, args.timeout), shards))
+                lambda pattern: run_shard(binary, pattern, workers, args.timeout), patterns))
 
     finished: list[tuple[float, str, str]] = []
     failed = False
@@ -130,6 +135,9 @@ def main(argv: list[str] | None = None) -> int:
         if code:
             failed = True
             print(failure_output(output), end='')
+    if not finished and not failed:
+        print(f'No tests match {args.run!r}.', file=sys.stderr)
+        return 1
     # A test binary that stops early must not look like a pass.
     missing = sorted(set(names) - {name for _, name, _ in finished})
     if missing:
@@ -140,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     slowest = ', '.join(f'{name} {secs:.1f}s' for secs, name, _ in sorted(finished, reverse=True)[:3])
     print(f"{'FAIL' if failed else 'ok'}: {count['PASS']} passed, {count['FAIL']} failed, "
           f"{count['SKIP']} skipped in {time.monotonic() - start:.0f}s "
-          f'(build {built - start:.0f}s, {len(shards)} processes)')
+          f'(build {built - start:.0f}s, {len(patterns)} processes)')
     print(f'Slowest: {slowest}')
     return 1 if failed else 0
 
