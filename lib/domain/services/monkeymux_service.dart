@@ -919,8 +919,13 @@ class MonkeyMuxService
   ) async {
     final state = _stateFor(key);
     final runtimeToken = state.runtimeToken ??= Object();
+    final observer = state.observer;
     final response = await _runControlCommand(session, sessionName, {
       'type': 'list_windows',
+      // Without this the helper first runs `ps` and `lsof` for every window,
+      // which a paste would wait for. The observer's channel stays open, so it
+      // receives what the helper's refresh finds after the reply.
+      if (observer != null && !observer.isDisposed) 'cached': true,
     });
     if (!identical(_states[key]?.runtimeToken, runtimeToken)) {
       return response.windows;

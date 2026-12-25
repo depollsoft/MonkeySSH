@@ -731,3 +731,45 @@ func TestListWindowsAdvancesStateRevisionWhenMetadataChanges(t *testing.T) {
 		t.Fatalf("list_windows windows = %+v, want updated title", second.Windows)
 	}
 }
+
+func TestCachedListWindowsAnswersBeforeRefreshingMetadata(t *testing.T) {
+	t.Parallel()
+	server := newWindowLayoutTestServer(t, 2)
+	peer, hello, initialList := connectLayoutControlPeer(t, server)
+
+	sessionPath := filepath.Join(t.TempDir(), "session.jsonl")
+	appendPiTitleTestRecords(t, sessionPath,
+		piTitleTestHeader,
+		`{"type":"message","message":{"role":"user","content":"Fresh session title"}}`+"\n",
+	)
+	server.mu.Lock()
+	window := server.windows[0]
+	window.agentTool = "pi"
+	window.agentToolConfirmed = true
+	window.agentSessionID = "01a0f9cd-03d9-75cd-9ffa-8b89ede923c4"
+	window.agentSessionPath = sessionPath
+	window.privateModes = map[string]bool{"2004": true}
+	window.lastProcessMetadataRefresh = time.Time{}
+	server.mu.Unlock()
+
+	peer.send(controlMessage{ID: "list-cached", Type: "list_windows", Cached: true})
+
+	list := peer.readNext()
+	if list.Type != "window_list" || list.ID != "list-cached" || list.ServerID != hello.ServerID ||
+		list.StateRevision != initialList.StateRevision || len(list.Windows) != 2 {
+		t.Fatalf("expected the known window list first, got %+v", list)
+	}
+	if list.Windows[0].AgentSessionTitle != "" {
+		t.Fatalf("title = %q, want the reply before the refresh", list.Windows[0].AgentSessionTitle)
+	}
+	// A paste reads this mode from the reply, so it must be the live one.
+	if !list.Windows[0].TerminalBracketedPaste {
+		t.Fatal("cached list missed the window's bracketed paste mode")
+	}
+	updated := peer.readNext()
+	if updated.Type != "window_updated" || updated.Window == nil ||
+		updated.Window.AgentSessionTitle != "Fresh session title" ||
+		updated.StateRevision <= list.StateRevision {
+		t.Fatalf("expected the refresh to follow as window_updated, got %+v", updated)
+	}
+}
