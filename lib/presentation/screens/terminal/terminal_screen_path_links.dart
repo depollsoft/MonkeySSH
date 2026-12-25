@@ -409,17 +409,6 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     _pendingTerminalTargetTapDownTimestamp = null;
   }
 
-  void _clearPendingTerminalDoubleTap() {
-    _pendingTerminalDoubleTapPointer = null;
-    _pendingTerminalDoubleTapDownPosition = null;
-    _pendingTerminalDoubleTapDownTimestamp = null;
-  }
-
-  void _clearLastTerminalTap() {
-    _lastTerminalTapPosition = null;
-    _lastTerminalTapTimestamp = null;
-  }
-
   void _pauseTerminalOutputFollowForTouch(PointerDownEvent event) {
     if (!_isMobilePlatform || event.kind != PointerDeviceKind.touch) {
       return;
@@ -467,16 +456,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   void _handleTerminalPointerDown(PointerDownEvent event) {
     _pauseTerminalOutputFollowForTouch(event);
     _handleTerminalTargetPointerDown(event);
-    _handleTerminalDoubleTapPointerDown(
-      event,
-      allowDoubleTap: _pendingTerminalTargetTap == null,
-    );
-    _handleTerminalMouseTapPointerDown(
-      event,
-      allowTap:
-          _pendingTerminalTargetTap == null &&
-          _terminalDoubleTapConsumedPointer != event.pointer,
-    );
+    _tapTracker.pointerDown(event, onLink: _pendingTerminalTargetTap != null);
   }
 
   // Pointer routing keeps the hit-test path from pointer down, so move, up and
@@ -484,18 +464,15 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   void _handleTerminalPointerMove(PointerMoveEvent event) {
     if (!mounted) return;
     _handleTerminalTargetPointerMove(event);
-    _handleTerminalDoubleTapPointerMove(event);
-    _handleTerminalMouseTapPointerMove(event);
+    _tapTracker.pointerMove(event);
   }
 
   void _handleTerminalPointerUp(PointerUpEvent event) {
     if (!mounted) return;
     if (!_handleTerminalTargetPointerUp(event)) {
-      _handleTerminalDoubleTapPointerUp(event);
-      _handleTerminalMouseTapPointerUp(event);
+      _tapTracker.pointerUp(event);
     } else {
-      _clearPendingTerminalMouseTap(event.pointer);
-      _clearLastTerminalTap();
+      _tapTracker.linkOpened(event);
     }
     _resumeTerminalOutputFollowForTouch(event.pointer);
   }
@@ -505,8 +482,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     if (_pendingTerminalTargetTapPointer == event.pointer) {
       _clearPendingTerminalTargetTap();
     }
-    _handleTerminalDoubleTapPointerCancel(event);
-    _clearPendingTerminalMouseTap(event.pointer);
+    _tapTracker.pointerCancel(event);
     _resumeTerminalOutputFollowForTouch(event.pointer);
   }
 
@@ -582,169 +558,6 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     );
     _handleTerminalLinkTap(pendingTarget);
     return true;
-  }
-
-  void _handleTerminalMouseTapPointerDown(
-    PointerDownEvent event, {
-    required bool allowTap,
-  }) {
-    _clearPendingTerminalMouseTap();
-    final terminalViewState = _terminalViewKey.currentState;
-    // A terminal that takes the tap itself (desktop) would see it twice.
-    if (!allowTap ||
-        event.buttons != kPrimaryButton ||
-        terminalViewState == null ||
-        !terminalViewState.leavesTapToParent(event.kind) ||
-        !((event.kind == PointerDeviceKind.touch &&
-                terminalViewState.shouldSendTerminalTapPointerInput) ||
-            terminalViewState.canMoveTerminalPromptCursor)) {
-      return;
-    }
-
-    _pendingTerminalMouseTapPointer = event.pointer;
-    _pendingTerminalMouseTapDownPosition = event.position;
-    _pendingTerminalMouseTapDownTimestamp = event.timeStamp;
-    _pendingTerminalMouseTapHadSelection =
-        _isNativeSelectionMode || _hasActiveSystemSelection;
-  }
-
-  void _handleTerminalMouseTapPointerMove(PointerMoveEvent event) {
-    if (_pendingTerminalMouseTapPointer != event.pointer) {
-      return;
-    }
-    final downPosition = _pendingTerminalMouseTapDownPosition;
-    if (downPosition != null &&
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalMouseTap(event.pointer);
-    }
-  }
-
-  void _handleTerminalMouseTapPointerUp(PointerUpEvent event) {
-    if (_terminalDoubleTapConsumedPointer == event.pointer) {
-      _clearPendingTerminalMouseTap(event.pointer);
-      return;
-    }
-
-    final downPosition = _pendingTerminalMouseTapDownPosition;
-    final downTimestamp = _pendingTerminalMouseTapDownTimestamp;
-    if (_pendingTerminalMouseTapPointer != event.pointer ||
-        downPosition == null ||
-        downTimestamp == null ||
-        event.timeStamp - downTimestamp > kLongPressTimeout ||
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalMouseTap(event.pointer);
-      return;
-    }
-
-    final hadSelection = _pendingTerminalMouseTapHadSelection;
-    _clearPendingTerminalMouseTap(event.pointer);
-    final terminalViewState = _terminalViewKey.currentState;
-    if (terminalViewState == null) {
-      return;
-    }
-    // The system selection owns mouse clicks, so only a touch tap is a click
-    // for mouse tracking.
-    if (event.kind == PointerDeviceKind.touch &&
-        terminalViewState.sendTerminalPrimaryTap(event.position)) {
-      // A clicked TUI such as Claude Code moves its own cursor, so the IME's
-      // copy of the text before the cursor no longer applies; later edits and
-      // suggestions would otherwise replace the wrong characters.
-      _terminalTextInputController.resetImeForExternalCursorMove();
-    } else if (!hadSelection) {
-      // Without mouse tracking, a tap on a shell prompt's input moves the
-      // shell's cursor there when the prompt asked for it (OSC 133). The view
-      // resets the IME for it, as for a click.
-      terminalViewState.moveTerminalPromptCursor(event.position);
-    }
-  }
-
-  void _clearPendingTerminalMouseTap([int? pointer]) {
-    if (pointer != null && _pendingTerminalMouseTapPointer != pointer) {
-      return;
-    }
-    _pendingTerminalMouseTapPointer = null;
-    _pendingTerminalMouseTapDownPosition = null;
-    _pendingTerminalMouseTapDownTimestamp = null;
-    _pendingTerminalMouseTapHadSelection = false;
-  }
-
-  void _handleTerminalDoubleTapPointerDown(
-    PointerDownEvent event, {
-    required bool allowDoubleTap,
-  }) {
-    if (event.kind != PointerDeviceKind.touch || !allowDoubleTap) {
-      _clearPendingTerminalDoubleTap();
-      return;
-    }
-
-    final lastTapPosition = _lastTerminalTapPosition;
-    final lastTapTimestamp = _lastTerminalTapTimestamp;
-    final isDoubleTap =
-        lastTapPosition != null &&
-        lastTapTimestamp != null &&
-        event.timeStamp - lastTapTimestamp <= kDoubleTapTimeout &&
-        (event.position - lastTapPosition).distance <= kDoubleTapSlop;
-
-    if (isDoubleTap) {
-      // Let SelectionArea handle text selection without also forwarding the
-      // second tap as terminal mouse input.
-      _terminalDoubleTapConsumedPointer = event.pointer;
-      _clearPendingTerminalDoubleTap();
-      _clearLastTerminalTap();
-      return;
-    }
-
-    _pendingTerminalDoubleTapPointer = event.pointer;
-    _pendingTerminalDoubleTapDownPosition = event.position;
-    _pendingTerminalDoubleTapDownTimestamp = event.timeStamp;
-  }
-
-  void _handleTerminalDoubleTapPointerMove(PointerMoveEvent event) {
-    if (_pendingTerminalDoubleTapPointer != event.pointer) {
-      return;
-    }
-    final downPosition = _pendingTerminalDoubleTapDownPosition;
-    if (downPosition != null &&
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalDoubleTap();
-      _clearLastTerminalTap();
-    }
-  }
-
-  void _handleTerminalDoubleTapPointerUp(PointerUpEvent event) {
-    if (event.kind != PointerDeviceKind.touch) {
-      return;
-    }
-    if (_terminalDoubleTapConsumedPointer == event.pointer) {
-      _terminalDoubleTapConsumedPointer = null;
-      _clearPendingTerminalDoubleTap();
-      return;
-    }
-
-    final downPosition = _pendingTerminalDoubleTapDownPosition;
-    final downTimestamp = _pendingTerminalDoubleTapDownTimestamp;
-    if (_pendingTerminalDoubleTapPointer != event.pointer ||
-        downPosition == null ||
-        downTimestamp == null ||
-        event.timeStamp - downTimestamp > kLongPressTimeout ||
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalDoubleTap();
-      _clearLastTerminalTap();
-      return;
-    }
-
-    _lastTerminalTapPosition = event.position;
-    _lastTerminalTapTimestamp = event.timeStamp;
-    _clearPendingTerminalDoubleTap();
-  }
-
-  void _handleTerminalDoubleTapPointerCancel(PointerCancelEvent event) {
-    if (_pendingTerminalDoubleTapPointer == event.pointer) {
-      _clearPendingTerminalDoubleTap();
-    }
-    if (_terminalDoubleTapConsumedPointer == event.pointer) {
-      _terminalDoubleTapConsumedPointer = null;
-    }
   }
 
   String? _resolveTerminalPointerPath(
@@ -1502,27 +1315,15 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         return;
       }
 
-      final shouldRestoreKeyboard = _temporarilyDismissTerminalKeyboard();
-      String? result;
-      try {
-        result = await context.pushNamed<String>(
-          Routes.sftp,
-          pathParameters: {'hostId': widget.hostId.toString()},
-          queryParameters: _buildSftpBrowserQueryParameters(
-            connectionId: connectionId,
-            initialPath: verifiedPath,
-            workingDirectory: cwd,
-            tmuxPaneDirectory: tmuxPaneDirectory,
-          ),
-        );
-      } finally {
-        _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
-        _resetTerminalScrollAfterSftpBrowserClosed(
-          forceFullRepaint: true,
-          focusAlreadyRestored: shouldRestoreKeyboard,
-        );
-      }
-
+      final result = await _pushSftpBrowser(
+        _buildSftpBrowserQueryParameters(
+          connectionId: connectionId,
+          initialPath: verifiedPath,
+          workingDirectory: cwd,
+          tmuxPaneDirectory: tmuxPaneDirectory,
+        ),
+        forceFullRepaint: true,
+      );
       if (mounted && result != null) {
         _showTerminalLinkMessage(result);
       }
@@ -1546,13 +1347,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
                 ?.cwd;
       String? tmuxPaneDirectory;
       if (_isTmuxActive) {
-        try {
-          tmuxPaneDirectory = await _resolveCurrentTmuxPaneDirectory();
-        } on Object catch (error) {
-          if (error is! Exception && !isExpectedSshOperationError(error)) {
-            rethrow;
-          }
-        }
+        tmuxPaneDirectory = await _resolveCurrentTmuxPaneDirectory();
         if (!mounted) {
           return;
         }
@@ -1589,35 +1384,45 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         return;
       }
 
-      final shouldRestoreKeyboard = _temporarilyDismissTerminalKeyboard();
-      String? result;
-      try {
-        _pathVerifier.disposeTerminalPathVerificationSftp();
-        result = await context.pushNamed<String>(
-          Routes.sftp,
-          pathParameters: {'hostId': widget.hostId.toString()},
-          queryParameters: _buildSftpBrowserQueryParameters(
-            connectionId: connectionId,
-            initialPath: targetPath,
-            workingDirectory: projectDirectory ?? _workingDirectoryPath,
-            tmuxPaneDirectory: tmuxPaneDirectory,
-            openInEditor: true,
-            createIfMissing: true,
-          ),
-        );
-      } finally {
-        _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
-        _resetTerminalScrollAfterSftpBrowserClosed(
-          forceFullRepaint: true,
-          focusAlreadyRestored: shouldRestoreKeyboard,
-        );
-      }
-
+      _pathVerifier.disposeTerminalPathVerificationSftp();
+      final result = await _pushSftpBrowser(
+        _buildSftpBrowserQueryParameters(
+          connectionId: connectionId,
+          initialPath: targetPath,
+          workingDirectory: projectDirectory ?? _workingDirectoryPath,
+          tmuxPaneDirectory: tmuxPaneDirectory,
+          openInEditor: true,
+          createIfMissing: true,
+        ),
+        forceFullRepaint: true,
+      );
       if (mounted && result != null) {
         _showTerminalLinkMessage(result);
       }
     },
   );
+
+  /// Opens the SFTP browser over the terminal and returns the message it
+  /// closed with.
+  Future<String?> _pushSftpBrowser(
+    Map<String, String> queryParameters, {
+    bool forceFullRepaint = false,
+  }) async {
+    final shouldRestoreKeyboard = _temporarilyDismissTerminalKeyboard();
+    try {
+      return await context.pushNamed<String>(
+        Routes.sftp,
+        pathParameters: {'hostId': widget.hostId.toString()},
+        queryParameters: queryParameters,
+      );
+    } finally {
+      _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
+      _resetTerminalScrollAfterSftpBrowserClosed(
+        forceFullRepaint: forceFullRepaint,
+        focusAlreadyRestored: shouldRestoreKeyboard,
+      );
+    }
+  }
 
   void _resetTerminalScrollAfterSftpBrowserClosed({
     bool forceFullRepaint = false,

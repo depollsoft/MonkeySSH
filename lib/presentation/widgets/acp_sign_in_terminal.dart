@@ -35,6 +35,7 @@ import 'monkey_terminal_view.dart';
 import 'snippet_key_sender.dart';
 import 'system_vertical_bar.dart';
 import 'terminal_pinch_zoom_gesture_handler.dart';
+import 'terminal_tap_tracker.dart';
 import 'terminal_text_input_handler.dart';
 import 'terminal_text_style.dart';
 
@@ -467,16 +468,11 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
   Offset? _pendingTerminalLinkTapDownPosition;
   Duration? _pendingTerminalLinkTapDownTimestamp;
   bool _terminalLinkTapOpenedByPointer = false;
-  int? _pendingTerminalMouseTapPointer;
-  Offset? _pendingTerminalMouseTapDownPosition;
-  Duration? _pendingTerminalMouseTapDownTimestamp;
-  bool _pendingTerminalMouseTapHadSelection = false;
-  int? _pendingTerminalDoubleTapPointer;
-  Offset? _pendingTerminalDoubleTapDownPosition;
-  Duration? _pendingTerminalDoubleTapDownTimestamp;
-  Offset? _lastTerminalTapPosition;
-  Duration? _lastTerminalTapTimestamp;
-  int? _terminalDoubleTapConsumedPointer;
+  late final _tapTracker = TerminalTapTracker(
+    viewKey: _terminalViewKey,
+    textInputController: _terminalTextInputController,
+    hasSelection: () => _hasActiveSystemSelection,
+  );
   late AcpSignInBrowserOscFilter _browserOscFilter;
   final Set<String> _autoOpenedUrls = <String>{};
 
@@ -942,33 +938,21 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
 
   void _handleTerminalPointerDown(PointerDownEvent event) {
     _handleTerminalLinkPointerDown(event);
-    _handleTerminalDoubleTapPointerDown(
-      event,
-      allowDoubleTap: _pendingTerminalLinkTap == null,
-    );
-    _handleTerminalMouseTapPointerDown(
-      event,
-      allowTap:
-          _pendingTerminalLinkTap == null &&
-          _terminalDoubleTapConsumedPointer != event.pointer,
-    );
+    _tapTracker.pointerDown(event, onLink: _pendingTerminalLinkTap != null);
   }
 
   void _handleTerminalPointerMove(PointerMoveEvent event) {
     if (!mounted) return;
     _handleTerminalLinkPointerMove(event);
-    _handleTerminalDoubleTapPointerMove(event);
-    _handleTerminalMouseTapPointerMove(event);
+    _tapTracker.pointerMove(event);
   }
 
   void _handleTerminalPointerUp(PointerUpEvent event) {
     if (!mounted) return;
     if (!_handleTerminalLinkPointerUp(event)) {
-      _handleTerminalDoubleTapPointerUp(event);
-      _handleTerminalMouseTapPointerUp(event);
+      _tapTracker.pointerUp(event);
     } else {
-      _clearPendingTerminalMouseTap(event.pointer);
-      _clearLastTerminalTap();
+      _tapTracker.linkOpened(event);
     }
   }
 
@@ -977,8 +961,7 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     if (_pendingTerminalLinkTapPointer == event.pointer) {
       _clearPendingTerminalLinkTap();
     }
-    _handleTerminalDoubleTapPointerCancel(event);
-    _clearPendingTerminalMouseTap(event.pointer);
+    _tapTracker.pointerCancel(event);
   }
 
   void _handleTerminalLinkPointerDown(PointerDownEvent event) {
@@ -1039,150 +1022,6 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
     _pendingTerminalLinkTapPointer = null;
     _pendingTerminalLinkTapDownPosition = null;
     _pendingTerminalLinkTapDownTimestamp = null;
-  }
-
-  void _handleTerminalMouseTapPointerDown(
-    PointerDownEvent event, {
-    required bool allowTap,
-  }) {
-    _clearPendingTerminalMouseTap();
-    final terminalViewState = _terminalViewKey.currentState;
-    if (!allowTap ||
-        event.buttons != kPrimaryButton ||
-        terminalViewState == null ||
-        !terminalViewState.leavesTapToParent(event.kind) ||
-        !((event.kind == PointerDeviceKind.touch &&
-                terminalViewState.shouldSendTerminalTapPointerInput) ||
-            terminalViewState.canMoveTerminalPromptCursor)) {
-      return;
-    }
-    _pendingTerminalMouseTapPointer = event.pointer;
-    _pendingTerminalMouseTapDownPosition = event.position;
-    _pendingTerminalMouseTapDownTimestamp = event.timeStamp;
-    _pendingTerminalMouseTapHadSelection = _hasActiveSystemSelection;
-  }
-
-  void _handleTerminalMouseTapPointerMove(PointerMoveEvent event) {
-    if (_pendingTerminalMouseTapPointer != event.pointer) return;
-    final downPosition = _pendingTerminalMouseTapDownPosition;
-    if (downPosition != null &&
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalMouseTap(event.pointer);
-    }
-  }
-
-  void _handleTerminalMouseTapPointerUp(PointerUpEvent event) {
-    if (_terminalDoubleTapConsumedPointer == event.pointer) {
-      _clearPendingTerminalMouseTap(event.pointer);
-      return;
-    }
-    final downPosition = _pendingTerminalMouseTapDownPosition;
-    final downTimestamp = _pendingTerminalMouseTapDownTimestamp;
-    if (_pendingTerminalMouseTapPointer != event.pointer ||
-        downPosition == null ||
-        downTimestamp == null ||
-        event.timeStamp - downTimestamp > kLongPressTimeout ||
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalMouseTap(event.pointer);
-      return;
-    }
-    final hadSelection = _pendingTerminalMouseTapHadSelection;
-    _clearPendingTerminalMouseTap(event.pointer);
-    final terminalViewState = _terminalViewKey.currentState;
-    if (terminalViewState == null) return;
-    if (event.kind == PointerDeviceKind.touch &&
-        terminalViewState.sendTerminalPrimaryTap(event.position)) {
-      _terminalTextInputController.resetImeForExternalCursorMove();
-    } else if (!hadSelection) {
-      terminalViewState.moveTerminalPromptCursor(event.position);
-    }
-  }
-
-  void _clearPendingTerminalMouseTap([int? pointer]) {
-    if (pointer != null && _pendingTerminalMouseTapPointer != pointer) return;
-    _pendingTerminalMouseTapPointer = null;
-    _pendingTerminalMouseTapDownPosition = null;
-    _pendingTerminalMouseTapDownTimestamp = null;
-    _pendingTerminalMouseTapHadSelection = false;
-  }
-
-  void _handleTerminalDoubleTapPointerDown(
-    PointerDownEvent event, {
-    required bool allowDoubleTap,
-  }) {
-    if (event.kind != PointerDeviceKind.touch || !allowDoubleTap) {
-      _clearPendingTerminalDoubleTap();
-      return;
-    }
-    final lastTapPosition = _lastTerminalTapPosition;
-    final lastTapTimestamp = _lastTerminalTapTimestamp;
-    final isDoubleTap =
-        lastTapPosition != null &&
-        lastTapTimestamp != null &&
-        event.timeStamp - lastTapTimestamp <= kDoubleTapTimeout &&
-        (event.position - lastTapPosition).distance <= kDoubleTapSlop;
-    if (isDoubleTap) {
-      _terminalDoubleTapConsumedPointer = event.pointer;
-      _clearPendingTerminalDoubleTap();
-      _clearLastTerminalTap();
-      return;
-    }
-    _pendingTerminalDoubleTapPointer = event.pointer;
-    _pendingTerminalDoubleTapDownPosition = event.position;
-    _pendingTerminalDoubleTapDownTimestamp = event.timeStamp;
-  }
-
-  void _handleTerminalDoubleTapPointerMove(PointerMoveEvent event) {
-    if (_pendingTerminalDoubleTapPointer != event.pointer) return;
-    final downPosition = _pendingTerminalDoubleTapDownPosition;
-    if (downPosition != null &&
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalDoubleTap();
-      _clearLastTerminalTap();
-    }
-  }
-
-  void _handleTerminalDoubleTapPointerUp(PointerUpEvent event) {
-    if (event.kind != PointerDeviceKind.touch) return;
-    if (_terminalDoubleTapConsumedPointer == event.pointer) {
-      _terminalDoubleTapConsumedPointer = null;
-      _clearPendingTerminalDoubleTap();
-      return;
-    }
-    final downPosition = _pendingTerminalDoubleTapDownPosition;
-    final downTimestamp = _pendingTerminalDoubleTapDownTimestamp;
-    if (_pendingTerminalDoubleTapPointer != event.pointer ||
-        downPosition == null ||
-        downTimestamp == null ||
-        event.timeStamp - downTimestamp > kLongPressTimeout ||
-        (event.position - downPosition).distance > kTouchSlop) {
-      _clearPendingTerminalDoubleTap();
-      _clearLastTerminalTap();
-      return;
-    }
-    _lastTerminalTapPosition = event.position;
-    _lastTerminalTapTimestamp = event.timeStamp;
-    _clearPendingTerminalDoubleTap();
-  }
-
-  void _handleTerminalDoubleTapPointerCancel(PointerCancelEvent event) {
-    if (_pendingTerminalDoubleTapPointer == event.pointer) {
-      _clearPendingTerminalDoubleTap();
-    }
-    if (_terminalDoubleTapConsumedPointer == event.pointer) {
-      _terminalDoubleTapConsumedPointer = null;
-    }
-  }
-
-  void _clearPendingTerminalDoubleTap() {
-    _pendingTerminalDoubleTapPointer = null;
-    _pendingTerminalDoubleTapDownPosition = null;
-    _pendingTerminalDoubleTapDownTimestamp = null;
-  }
-
-  void _clearLastTerminalTap() {
-    _lastTerminalTapPosition = null;
-    _lastTerminalTapTimestamp = null;
   }
 
   ({

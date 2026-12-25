@@ -176,6 +176,7 @@ import '../widgets/terminal_prompt_tail.dart' show scanPromptTail;
 import '../widgets/terminal_scrollback_export.dart';
 import '../widgets/terminal_scrollback_search.dart';
 import '../widgets/terminal_scrollback_search_bar.dart';
+import '../widgets/terminal_tap_tracker.dart';
 import '../widgets/terminal_text_input_handler.dart';
 import '../widgets/terminal_text_style.dart';
 import '../widgets/terminal_theme_picker.dart';
@@ -1221,18 +1222,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _terminalTargetTapOpenedByPointer = false;
   final Set<_TerminalExclusiveAction> _exclusiveTerminalActions =
       <_TerminalExclusiveAction>{};
-  int? _pendingTerminalDoubleTapPointer;
-  Offset? _pendingTerminalDoubleTapDownPosition;
-  Duration? _pendingTerminalDoubleTapDownTimestamp;
-  int? _terminalDoubleTapConsumedPointer;
-  Offset? _lastTerminalTapPosition;
-  Duration? _lastTerminalTapTimestamp;
-  int? _pendingTerminalMouseTapPointer;
-  Offset? _pendingTerminalMouseTapDownPosition;
-  Duration? _pendingTerminalMouseTapDownTimestamp;
-  // A selection the tap found, which the tap dismisses rather than moving the
-  // shell's cursor in its prompt.
-  bool _pendingTerminalMouseTapHadSelection = false;
+  late final _tapTracker = TerminalTapTracker(
+    viewKey: _terminalViewKey,
+    textInputController: _terminalTextInputController,
+    hasSelection: () => _isNativeSelectionMode || _hasActiveSystemSelection,
+  );
   final Set<int> _terminalOutputPauseTouchPointers = <int>{};
   TerminalTextUnderline? _hoveredTerminalPathUnderline;
   List<({String path, TerminalTextUnderline underline, Rect touchRect})>
@@ -17981,25 +17975,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         sftpBrowserLastPathsProvider,
       )[(hostId: widget.hostId, connectionId: connectionId)];
       final initialPath = rememberedPath ?? cwd;
-      final shouldRestoreKeyboard = _temporarilyDismissTerminalKeyboard();
-      try {
-        _pathVerifier.disposeTerminalPathVerificationSftp();
-        await context.pushNamed<String>(
-          Routes.sftp,
-          pathParameters: {'hostId': widget.hostId.toString()},
-          queryParameters: _buildSftpBrowserQueryParameters(
-            connectionId: connectionId,
-            initialPath: initialPath,
-            workingDirectory: cwd,
-            tmuxPaneDirectory: tmuxPaneDirectory,
-          ),
-        );
-      } finally {
-        _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
-        _resetTerminalScrollAfterSftpBrowserClosed(
-          focusAlreadyRestored: shouldRestoreKeyboard,
-        );
-      }
+      _pathVerifier.disposeTerminalPathVerificationSftp();
+      await _pushSftpBrowser(
+        _buildSftpBrowserQueryParameters(
+          connectionId: connectionId,
+          initialPath: initialPath,
+          workingDirectory: cwd,
+          tmuxPaneDirectory: tmuxPaneDirectory,
+        ),
+      );
     },
   );
 
