@@ -3,9 +3,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../domain/models/terminal_theme.dart';
 
 /// A visual preview card showing a terminal theme.
-///
-/// Displays the theme name, category badge, and a mini terminal mockup
-/// with the theme's colors.
 class ThemePreviewCard extends StatelessWidget {
   /// Creates a new [ThemePreviewCard].
   const ThemePreviewCard({
@@ -32,13 +29,8 @@ class ThemePreviewCard extends StatelessWidget {
   /// Called when the card is long-pressed (for custom themes).
   final VoidCallback? onLongPress;
 
-  TextStyle _getPreviewFontStyle({double fontSize = 8, Color? color}) {
-    final baseStyle = TextStyle(
-      fontFamily: 'JetBrains Mono',
-      fontSize: fontSize,
-    );
-    return color != null ? baseStyle.copyWith(color: color) : baseStyle;
-  }
+  TextStyle _getPreviewFontStyle({required Color color}) =>
+      TextStyle(fontFamily: 'JetBrains Mono', fontSize: 8, color: color);
 
   @override
   Widget build(BuildContext context) {
@@ -70,7 +62,6 @@ class ThemePreviewCard extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // Mini terminal preview
               Expanded(
                 child: Container(
                   color: theme.background,
@@ -78,18 +69,18 @@ class ThemePreviewCard extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      // Prompt line
                       _buildPromptLine(),
                       const SizedBox(height: 2),
-                      // Sample output
-                      _buildSampleLine('ls -la', theme.foreground),
+                      Text(
+                        'ls -la',
+                        style: _getPreviewFontStyle(color: theme.foreground),
+                      ),
                       const SizedBox(height: 2),
                       _buildColorSwatches(),
                     ],
                   ),
                 ),
               ),
-              // Theme name footer
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                 decoration: BoxDecoration(
@@ -136,9 +127,6 @@ class ThemePreviewCard extends StatelessWidget {
       Text(r'$', style: _getPreviewFontStyle(color: theme.foreground)),
     ],
   );
-
-  Widget _buildSampleLine(String text, Color color) =>
-      Text(text, style: _getPreviewFontStyle(color: color));
 
   Widget _buildColorSwatches() => Row(
     children: [

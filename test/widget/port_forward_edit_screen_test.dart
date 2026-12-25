@@ -321,7 +321,7 @@ void main() {
             body: PortForwardEditorForm(
               hosts: [_host()],
               defaultAutoStart: true,
-              onSaved: (result) => savedMessage = result.message,
+              onSaved: (message) => savedMessage = message,
             ),
           ),
         ),

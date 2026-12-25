@@ -3742,7 +3742,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                             bottomInset: widget.bottomOverlayInset,
                             sliver: ScrollAnchoringSliverList(
                               key: _earlierSliverKey,
-                              deferOffscreenReverseLayout: true,
                               deferLayout: _awaitingInitialTailJump,
                               delegate: _LazyEarlierSliverChildDelegate(
                                 _buildEarlierListChild,

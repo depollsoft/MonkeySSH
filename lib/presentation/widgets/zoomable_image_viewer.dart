@@ -10,7 +10,7 @@ import 'package:flutter/widgets.dart';
 
 /// A full-screen image viewer that behaves like a platform photo viewer.
 ///
-/// - Pinch zooms around the fingers, from fit-to-screen up to [maxScale].
+/// - Pinch zooms around the fingers, from fit-to-screen up to 8x.
 /// - Double-tap zooms in on the tapped point, and double-tap again returns
 ///   to fit.
 /// - Dragging past an edge, or pinching past the scale limits, resists like a
@@ -29,20 +29,11 @@ class ZoomableImageViewer extends StatefulWidget {
   const ZoomableImageViewer({
     required this.child,
     super.key,
-    this.maxScale = 8,
-    this.doubleTapScale = 2.5,
     this.semanticLabel,
-  }) : assert(maxScale >= 1, 'maxScale must be at least 1'),
-       assert(doubleTapScale > 1, 'doubleTapScale must be above 1');
+  });
 
   /// The content to show, usually an image.
   final Widget child;
-
-  /// The largest zoom, relative to the fitted size.
-  final double maxScale;
-
-  /// The zoom a double-tap goes to from the fitted size.
-  final double doubleTapScale;
 
   /// Describes the image to screen readers, which can toggle the zoom with
   /// their activate gesture.
@@ -55,6 +46,12 @@ class ZoomableImageViewer extends StatefulWidget {
 /// State of a [ZoomableImageViewer]; public so tests can read the transform.
 class ZoomableImageViewerState extends State<ZoomableImageViewer>
     with TickerProviderStateMixin {
+  /// The largest zoom, relative to the fitted size.
+  static const double _maxScale = 8;
+
+  /// The zoom a double-tap goes to from the fitted size.
+  static const double _doubleTapScale = 2.5;
+
   /// iOS's rubber-band constant: how strongly overscroll resists.
   static const double _rubberBandCoefficient = 0.55;
 
@@ -194,9 +191,8 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
     if (raw < 1) {
       return 1 - (1 - raw) * 0.5;
     }
-    final max = widget.maxScale;
-    if (raw > max) {
-      return max * math.pow(raw / max, 0.25);
+    if (raw > _maxScale) {
+      return _maxScale * math.pow(raw / _maxScale, 0.25);
     }
     return raw;
   }
@@ -205,9 +201,8 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
     if (scale < 1) {
       return math.max(0.01, 1 - (1 - scale) / 0.5);
     }
-    final max = widget.maxScale;
-    if (scale > max) {
-      return max * math.pow(scale / max, 4);
+    if (scale > _maxScale) {
+      return _maxScale * math.pow(scale / _maxScale, 4);
     }
     return scale;
   }
@@ -326,7 +321,7 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
   }
 
   void _onScaleEnd(ScaleEndDetails details) {
-    final targetScale = _scale.clamp(1.0, widget.maxScale);
+    final targetScale = _scale.clamp(1.0, _maxScale);
     if (targetScale != _scale) {
       // Pinched past a limit: spring back around the fingers' last position.
       _animateTo(
@@ -376,8 +371,8 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
       );
     }
     return math
-        .max(widget.doubleTapScale, math.min<double>(fill, 4))
-        .clamp(1.0, widget.maxScale);
+        .max(_doubleTapScale, math.min<double>(fill, 4))
+        .clamp(1.0, _maxScale);
   }
 
   bool get _isZoomed => _scale > 1.01;
@@ -422,10 +417,7 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
         return;
       }
       _stopAnimations();
-      final scale = (_scale * math.exp(-delta / 200)).clamp(
-        1.0,
-        widget.maxScale,
-      );
+      final scale = (_scale * math.exp(-delta / 200)).clamp(1.0, _maxScale);
       setState(() {
         _offset = _clampOffset(
           _offsetZoomingAround(scroll.localPosition, scale),
@@ -458,7 +450,7 @@ class ZoomableImageViewerState extends State<ZoomableImageViewer>
         if (!firstLayout) {
           // Rotation or a window resize: keep the content on screen.
           _stopAnimations();
-          _scale = _scale.clamp(1.0, widget.maxScale);
+          _scale = _scale.clamp(1.0, _maxScale);
           _offset = _clampOffset(_offset, _scale);
         }
       }

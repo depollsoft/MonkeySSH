@@ -11,23 +11,15 @@ import '../../domain/services/ssh_service.dart';
 import 'port_forward_fields.dart';
 import 'unsaved_changes_guard.dart';
 
-/// Result returned after saving a host-scoped port forward.
-class HostPortForwardEditorResult {
-  /// Creates a result with the user-facing save [message].
-  const HostPortForwardEditorResult({required this.message});
-
-  /// Message describing the persistence and live-activation outcome.
-  final String message;
-}
-
-/// Opens the host-scoped port-forward editor used by Host Editor.
-Future<HostPortForwardEditorResult?> showHostPortForwardEditorSheet({
+/// Opens the host-scoped port-forward editor used by Host Editor. Returns the
+/// message to show after a save, or null when it was cancelled.
+Future<String?> showHostPortForwardEditorSheet({
   required BuildContext context,
   required int hostId,
   PortForward? existing,
   int? preferredConnectionId,
   bool? requestFocus,
-}) => showModalBottomSheet<HostPortForwardEditorResult>(
+}) => showModalBottomSheet<String>(
   context: context,
   isScrollControlled: true,
   useSafeArea: true,
@@ -45,7 +37,7 @@ Future<HostPortForwardEditorResult?> showHostPortForwardEditorSheet({
         preferredConnectionId: preferredConnectionId,
         defaultRemoteHost: 'localhost',
         defaultAutoStart: true,
-        onSaved: (result) => Navigator.pop(context, result),
+        onSaved: (message) => Navigator.pop(context, message),
       ),
     ),
   ),
@@ -94,8 +86,9 @@ class PortForwardEditorForm extends ConsumerStatefulWidget {
   /// Whether a new rule starts automatically.
   final bool defaultAutoStart;
 
-  /// Called after persistence and any live activation attempt complete.
-  final ValueChanged<HostPortForwardEditorResult> onSaved;
+  /// Called after persistence and any live activation attempt complete, with
+  /// the message to show.
+  final ValueChanged<String> onSaved;
 
   @override
   ConsumerState<PortForwardEditorForm> createState() =>
@@ -462,15 +455,13 @@ class _PortForwardEditorFormState extends ConsumerState<PortForwardEditorForm> {
       }
 
       if (mounted) {
-        final result = HostPortForwardEditorResult(
-          message: _saveResultMessage(activationResult),
-        );
+        final message = _saveResultMessage(activationResult);
         setState(() {
           _initialDraft = _currentDraft();
           _isSaving = false;
         });
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) widget.onSaved(result);
+          if (mounted) widget.onSaved(message);
         });
       }
     } on Exception catch (error, stackTrace) {

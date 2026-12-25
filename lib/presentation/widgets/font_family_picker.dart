@@ -47,7 +47,6 @@ Future<String?> showFontPickerDialog({
         height: MediaQuery.sizeOf(context).height * 0.6,
         child: Column(
           children: [
-            // Current selection preview
             if (currentFontFamily != null)
               Container(
                 padding: const EdgeInsets.all(12),
@@ -94,7 +93,6 @@ Future<String?> showFontPickerDialog({
                   ],
                 ),
               ),
-            // Font list
             Expanded(
               child: ListView.builder(
                 itemCount: options.length,

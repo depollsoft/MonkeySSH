@@ -2505,12 +2505,12 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   }
 
   Future<void> _showAddEditPortForwardDialog(PortForward? existing) async {
-    final result = await showHostPortForwardEditorSheet(
+    final message = await showHostPortForwardEditorSheet(
       context: context,
       hostId: widget.hostId!,
       existing: existing,
     );
-    if (result == null || !mounted) {
+    if (message == null || !mounted) {
       return;
     }
 
@@ -2520,7 +2520,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     if (mounted) {
       setState(() => _portForwards = updated);
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(result.message)));
+          .showSnackBar(SnackBar(content: Text(message)));
     }
   }
 

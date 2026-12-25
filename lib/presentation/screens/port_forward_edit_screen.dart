@@ -94,10 +94,10 @@ class _PortForwardEditScreenState extends ConsumerState<PortForwardEditScreen> {
           : PortForwardEditorForm(
               hosts: _hosts,
               existing: _existing,
-              onSaved: (result) {
+              onSaved: (message) {
                 final messenger = ScaffoldMessenger.of(context);
                 context.pop();
-                messenger.showSnackBar(SnackBar(content: Text(result.message)));
+                messenger.showSnackBar(SnackBar(content: Text(message)));
               },
             ),
     ),

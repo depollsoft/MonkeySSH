@@ -28,20 +28,13 @@ import 'package:flutter/widgets.dart';
 class ScrollAnchoringSliverList extends SliverList {
   /// Creates a sliver list that anchors the scroll offset.
   ///
-  /// When [deferOffscreenReverseLayout] is true on a reverse-growing list,
-  /// building its initial child is skipped until the list enters the viewport's
-  /// cache extent (or [deferLayout] becomes false), returning an estimated
-  /// extent instead.
+  /// A reverse-growing list skips building its initial child while completely
+  /// outside the viewport and its cache extent, and estimates its extent.
   const ScrollAnchoringSliverList({
     required super.delegate,
-    this.deferOffscreenReverseLayout = false,
     this.deferLayout = false,
     super.key,
   });
-
-  /// Whether a reverse-growing list skips building its initial child while
-  /// completely outside the viewport and cache extent.
-  final bool deferOffscreenReverseLayout;
 
   /// Whether a reverse-growing list defers building its initial child until
   /// the surrounding scroll position finishes its initial jump.
@@ -51,7 +44,6 @@ class ScrollAnchoringSliverList extends SliverList {
   RenderSliverList createRenderObject(BuildContext context) =>
       _RenderScrollAnchoringSliverList(
         childManager: context as SliverMultiBoxAdaptorElement,
-        deferOffscreenReverseLayout: deferOffscreenReverseLayout,
         deferLayout: deferLayout,
       );
 
@@ -61,7 +53,6 @@ class ScrollAnchoringSliverList extends SliverList {
     covariant RenderSliverList renderObject,
   ) {
     (renderObject as _RenderScrollAnchoringSliverList)
-      ..deferOffscreenReverseLayout = deferOffscreenReverseLayout
       ..deferLayout = deferLayout
       ..noteChildCount(delegate.estimatedChildCount);
   }
@@ -142,20 +133,10 @@ final class _Anchor {
 class _RenderScrollAnchoringSliverList extends RenderSliverList {
   _RenderScrollAnchoringSliverList({
     required super.childManager,
-    bool deferOffscreenReverseLayout = false,
     bool deferLayout = false,
-  }) : _deferOffscreenReverseLayout = deferOffscreenReverseLayout,
-       _deferLayout = deferLayout;
+  }) : _deferLayout = deferLayout;
 
   static const double _defaultOffscreenChildExtent = 80;
-
-  bool _deferOffscreenReverseLayout;
-  bool get deferOffscreenReverseLayout => _deferOffscreenReverseLayout;
-  set deferOffscreenReverseLayout(bool value) {
-    if (_deferOffscreenReverseLayout == value) return;
-    _deferOffscreenReverseLayout = value;
-    markNeedsLayout();
-  }
 
   bool _deferLayout;
   bool get deferLayout => _deferLayout;
@@ -260,9 +241,7 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
 
   bool get _anchors =>
       constraints.scrollOffset > precisionErrorTolerance &&
-      constraints.axisDirection == AxisDirection.down &&
-      (constraints.growthDirection == GrowthDirection.forward ||
-          constraints.growthDirection == GrowthDirection.reverse);
+      constraints.axisDirection == AxisDirection.down;
 
   @override
   void performLayout() {
@@ -270,9 +249,7 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
         firstChild == null &&
         constraints.remainingPaintExtent <= 0.0 &&
         constraints.scrollOffset <= 0.0 &&
-        (_deferLayout ||
-            (_deferOffscreenReverseLayout &&
-                constraints.remainingCacheExtent <= 0.0))) {
+        (_deferLayout || constraints.remainingCacheExtent <= 0.0)) {
       childManager
         ..didStartLayout()
         ..setDidUnderflow(false);
