@@ -6,6 +6,13 @@
 - On macOS, set `JAVA_HOME="$(/usr/libexec/java_home -v 17)"` before running `flutter build ...` or `./gradlew ...` for Android.
 - Run targeted tests with `python3 scripts/flutter_test_fast.py` instead of `flutter test`. It takes the same arguments and runs the same tests, but keeps the compiled app between small and large tests.
 
+## Shell commands
+
+- zsh aborts a command when one of its globs matches nothing, even with `2>/dev/null`. Quote globs meant for a program (`--include='*.dart'`), and use `find` instead of `ls dir/*` for paths that may not exist.
+- Never pipe a test or analyzer run into `tail`, `grep` or `head`: that hides the exit status and cuts off the failure. Redirect to a file and read that.
+- Delete by exact path: `rm` the files, then `rmdir` the directory. No `rm -r`, `rm -f` or globs.
+- `gh pr view --json` has no merge queue field. Ask GraphQL for `isInMergeQueue`.
+
 ## Material and Cupertino imports
 
 The app uses `package:material_ui/material_ui.dart` and `package:cupertino_ui/cupertino_ui.dart`. Flutter 3.50 deprecates `package:flutter/material.dart` and `package:flutter/cupertino.dart`, and CI rejects them. The two are separate implementations with different classes, so a package that still imports the SDK libraries cannot see the app's `Theme`; `flutter_markdown_plus` is vendored under `third_party/` for that reason.
