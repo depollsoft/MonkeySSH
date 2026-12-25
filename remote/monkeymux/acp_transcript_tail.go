@@ -1004,7 +1004,7 @@ func (b *acpBridge) forgetTranscriptRequestLocked(id string) {
 // file, which a view that pages asks for by itself.
 func (b *acpBridge) appendTranscriptTailLocked(
 	frames []acpWireMessage,
-	takes func(*acpTranscriptEntry) bool,
+	takes func(*acpTranscriptEntry) acpTranscriptTake,
 ) []acpWireMessage {
 	add := func(data json.RawMessage) {
 		frames = append(frames, acpWireMessage{
@@ -1032,14 +1032,24 @@ func (b *acpBridge) appendTranscriptTailLocked(
 		return cmp.Compare(x.announcedAt, y.announcedAt)
 	})
 	for _, entry := range b.transcript.entries {
-		if b.stagedLoadLocked(entry) != nil || entry.spilled.file != nil || !takes(entry) {
+		if b.stagedLoadLocked(entry) != nil {
+			continue
+		}
+		var data json.RawMessage
+		switch take := takes(entry); {
+		case take == acpTakeNote:
+			data = acpHistoryStandIn(b.entryDataLocked(entry))
+		case take == acpTakeEntry && entry.spilled.file == nil:
+			data = entry.encoded()
+		}
+		if data == nil {
 			continue
 		}
 		for len(children) > 0 && children[0].announcedAt <= entry.serial {
 			announce(children[0])
 			children = children[1:]
 		}
-		add(entry.encoded())
+		add(data)
 	}
 	for _, child := range children {
 		announce(child)

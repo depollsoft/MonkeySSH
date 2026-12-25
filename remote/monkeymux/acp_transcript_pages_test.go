@@ -454,11 +454,140 @@ func TestAcpHistoryPageHasTheNewestOfALargeToolCall(t *testing.T) {
 		t.Errorf("the page holds %d bytes", size)
 	}
 	first, last := page.Frames[1], page.Frames[14]
-	if !bytes.Contains(first, []byte(acpHistoryLeftOutNote)) || bytes.Contains(first, []byte("rawOutput")) {
+	if !bytes.Contains(first, []byte(acpHistoryLeftOutNote)) || !bytes.Contains(first, []byte(`"rawOutput":"x"`)) {
 		t.Errorf("the first update is %.300s", first)
 	}
 	if !bytes.Contains(last, []byte("step 13 ")) {
 		t.Errorf("the last output is %.300s", last)
+	}
+}
+
+// What a stand-in leaves out it has a note for, in the same field. In another
+// it could hide what a later update says.
+func TestAcpHistoryStandInNamesWhatItLeavesOut(t *testing.T) {
+	large := strings.Repeat("x", 100*1024)
+	note := fmt.Sprintf("%q", acpHistoryLeftOutNote)
+	for name, test := range map[string]struct {
+		fields string
+		has    []string
+		lacks  []string
+	}{
+		"output": {
+			`"toolCallId":"t","title":"Build","rawInput":{"command":"make"},"rawOutput":{"text":"` + large + `"}`,
+			[]string{`"rawOutput":` + note, `"rawInput":{"command":"make"}`, `"title":"Build"`}, []string{`"content"`},
+		},
+		"input": {
+			`"toolCallId":"t","rawInput":"` + large + `"`,
+			[]string{`"rawInput":` + note}, []string{`"content"`, `"rawOutput"`},
+		},
+		"content": {
+			`"toolCallId":"t","content":[{"type":"content","content":{"type":"text","text":"` + large + `"}}]`,
+			[]string{`"content":[{"content":{"text":"\n\n` + acpHistoryLeftOutNote}, []string{`"rawOutput"`},
+		},
+		"metadata": {
+			`"toolCallId":"t","status":"completed","_meta":{"trace":"` + large + `"}`,
+			[]string{`"status":"completed"`}, []string{`"_meta"`},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			left := string(acpHistoryStandIn(json.RawMessage(historyTestUpdate("root", "tool_call_update", test.fields))))
+			if len(left) > acpHistoryStandInMaxBytes {
+				t.Fatalf("%d bytes", len(left))
+			}
+			for _, part := range append(test.has, `"toolCallId":"t"`) {
+				if !strings.Contains(left, part) {
+					t.Errorf("%s is missing from %s", part, left)
+				}
+			}
+			for _, part := range test.lacks {
+				if strings.Contains(left, part) {
+					t.Errorf("%s is in %s", part, left)
+				}
+			}
+		})
+	}
+}
+
+// The newest message can be larger than what stays in memory. A view gets the
+// end of it as it attaches, and pages go on before its beginning.
+func TestAcpHistoryTailHasTheEndOfAnUnfinishedLargeMessage(t *testing.T) {
+	picture := strings.Repeat("x", 900*1024)
+	for name, update := range map[string]func(step int) string{
+		"message": func(step int) string {
+			return historyTestUpdate("root", "agent_message_chunk", fmt.Sprintf(
+				`"messageId":"large","content":{"type":"image","mimeType":"image/png","step":%d,"data":%q}`, step, picture))
+		},
+		"tool call": func(step int) string {
+			if step == 0 {
+				return historyTestUpdate("root", "tool_call", fmt.Sprintf(
+					`"toolCallId":"large","title":"Build","rawOutput":{"step":0,"data":%q}`, picture))
+			}
+			return historyTestUpdate("root", "tool_call_update", fmt.Sprintf(
+				`"toolCallId":"large","rawOutput":{"step":%d,"data":%q}`, step, picture))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bridge := newHistoryTestBridge(t)
+			want := publishHistoryTurns(t, bridge, 0, 3, 10)
+			for step := range 14 {
+				publishTranscriptTest(t, bridge, update(step))
+			}
+			attach := attachHistoryTest(t, bridge)
+			if !slices.Equal(attach.earlier, []string{"root"}) || len(attach.whole) != 0 {
+				t.Fatalf("whole = %v, earlier = %v", attach.whole, attach.earlier)
+			}
+			if len(attach.frames) == 0 || !bytes.Contains(attach.frames[0], []byte(acpHistoryLeftOutNote)) {
+				t.Fatalf("the attach has %d frames and no note", len(attach.frames))
+			}
+			for _, frame := range attach.frames {
+				if !bytes.Contains(frame, []byte(`"large"`)) {
+					t.Errorf("the attach has %.200s", frame)
+				}
+			}
+			if last := attach.frames[len(attach.frames)-1]; !bytes.Contains(last, []byte(`"step":13`)) {
+				t.Errorf("the attach ends with %.200s", last)
+			}
+			anchor := acpHistoryAnchor{Entity: "agent_message", ID: "large"}
+			if name == "tool call" {
+				anchor.Entity = "tool_call"
+			}
+			index := attach.anchorAt(t, anchor)
+			page := attach.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &index.AnchorStart})
+			if !page.First {
+				t.Errorf("the page starts at %d", page.From)
+			}
+			assertHistorySaid(t, historyTestSaid(t, page.Frames), want)
+		})
+	}
+}
+
+// A tool call can go on after messages that are in a file by now. Pages that
+// ended where it began would leave them out.
+func TestAcpHistoryDoesNotJoinPagesToTheEndOfALargeToolCall(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call", `"toolCallId":"large","title":"Build"`))
+	want := publishHistoryTurns(t, bridge, 0, 3, 10)
+	for step := range 14 {
+		publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call_update", fmt.Sprintf(
+			`"toolCallId":"large","rawOutput":{"step":%d,"data":%q}`, step, strings.Repeat("x", 900*1024))))
+	}
+	attach := attachHistoryTest(t, bridge)
+	if !slices.Equal(attach.earlier, []string{"root"}) || len(attach.frames) == 0 ||
+		!bytes.Contains(attach.frames[0], []byte(`"title":"Build"`)) {
+		t.Fatalf("earlier = %v, %d frames", attach.earlier, len(attach.frames))
+	}
+	large := acpHistoryAnchor{Entity: "tool_call", ID: "large"}
+	if index := attach.request(acpHistoryRequest{Op: "index", Anchors: []acpHistoryAnchor{large}}); index.Anchor != nil {
+		t.Errorf("the tool call was found at %d", index.AnchorStart)
+	}
+	// What comes next has a place.
+	publishHistoryTurns(t, bridge, 3, 1, 10)
+	attach = attachHistoryTest(t, bridge)
+	index := attach.anchorAt(t, large, acpHistoryAnchor{Prompt: "prompt 3"})
+	page := attach.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &index.AnchorStart})
+	assertHistorySaid(t, historyTestSaid(t, page.Frames), want)
+	if page = attach.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &page.From}); !page.First {
+		t.Errorf("%d comes before the tool call", page.From)
 	}
 }
 

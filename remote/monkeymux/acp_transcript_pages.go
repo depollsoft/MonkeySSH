@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -177,13 +178,22 @@ func (b *acpBridge) hasSpilledLocked(root string) bool {
 // tailStartsLocked returns where the part of each root session's conversation
 // starts that a view which pages gets as it attaches. A session that is sent
 // whole, or that a load is replaying, is not named.
-func (b *acpBridge) tailStartsLocked(units acpHistoryUnits, rootOf func(string) string) map[string]uint64 {
+//
+// The newest message or tool call can be so large that it began before that, in
+// what is in a file by now. The view gets its end all the same, and its first
+// entry is returned as well.
+func (b *acpBridge) tailStartsLocked(
+	units acpHistoryUnits,
+	rootOf func(string) string,
+) (map[string]uint64, map[string]*acpTranscriptEntry) {
 	type tail struct {
 		bytes int
 		// starts is where the earliest unit begins that has a part in the
 		// tail, and at where the tail does.
 		starts uint64
 		at     uint64
+		// newest is an entry of the unit that was last heard of.
+		newest *acpTranscriptEntry
 		done   bool
 	}
 	tails := map[string]*tail{}
@@ -210,6 +220,9 @@ func (b *acpBridge) tailStartsLocked(units acpHistoryUnits, rootOf func(string) 
 			continue
 		}
 		start := units.start(entry)
+		if tail.newest == nil && acpConversationKind(entry.kind) {
+			tail.newest = entry
+		}
 		if entry.spilled.file != nil {
 			tail.done = true
 			continue
@@ -225,19 +238,29 @@ func (b *acpBridge) tailStartsLocked(units acpHistoryUnits, rootOf func(string) 
 			(opensTurn && !b.childSessionLocked(entry.sessionID))
 	}
 	starts := map[string]uint64{}
+	cut := map[string]*acpTranscriptEntry{}
 	for root, tail := range tails {
 		if !tail.done || b.loadInTreeLocked(root) {
 			continue
 		}
-		// Nothing is left out if this is where the conversation starts.
-		if slices.ContainsFunc(b.transcript.entries, func(entry *acpTranscriptEntry) bool {
-			return units.start(entry) < tail.at && !acpSessionStateKind(entry.kind) &&
-				b.stagedLoadLocked(entry) == nil && rootOf(entry.sessionID) == root
-		}) {
+		for _, entry := range b.transcript.entries {
+			start := units.start(entry)
+			if start >= tail.at || acpSessionStateKind(entry.kind) ||
+				b.stagedLoadLocked(entry) != nil || rootOf(entry.sessionID) != root {
+				continue
+			}
+			// Otherwise nothing is left out: the conversation starts there.
 			starts[root] = tail.at
+			if tail.newest == nil || units.start(tail.newest) >= tail.at {
+				break
+			}
+			if start == units.start(tail.newest) {
+				cut[root] = entry
+				break
+			}
 		}
 	}
-	return starts
+	return starts, cut
 }
 
 // sessionRootsLocked returns a lookup of the root session above each session.
@@ -260,12 +283,22 @@ func (b *acpBridge) sessionRootsLocked() func(sessionID string) string {
 	}
 }
 
-// pagedTailLocked returns which entries a view that pages gets as it attaches,
-// and the root sessions whose conversation starts before them.
-func (b *acpBridge) pagedTailLocked() (func(*acpTranscriptEntry) bool, []string) {
+// acpTranscriptTake is what a view gets of a transcript entry as it attaches.
+type acpTranscriptTake int
+
+const (
+	acpTakeNothing acpTranscriptTake = iota
+	acpTakeEntry
+	// acpTakeNote has a note stand in for the content of the entry.
+	acpTakeNote
+)
+
+// pagedTailLocked returns what a view that pages gets as it attaches, and the
+// root sessions whose conversation starts before that.
+func (b *acpBridge) pagedTailLocked() (func(*acpTranscriptEntry) acpTranscriptTake, []string) {
 	units := b.placeConversationsLocked(func(string) bool { return true })
 	rootOf := b.sessionRootsLocked()
-	starts := b.tailStartsLocked(units, rootOf)
+	starts, cut := b.tailStartsLocked(units, rootOf)
 	if len(starts) == 0 {
 		return acpWholeTail, nil
 	}
@@ -281,16 +314,23 @@ func (b *acpBridge) pagedTailLocked() (func(*acpTranscriptEntry) bool, []string)
 		earlier = append(earlier, root)
 	}
 	slices.Sort(earlier)
-	return func(entry *acpTranscriptEntry) bool {
+	return func(entry *acpTranscriptEntry) acpTranscriptTake {
 		// The current plan and session state hold however old they are.
 		if newest[latest{entry.kind, entry.sessionID}] == entry {
-			return true
+			return acpTakeEntry
 		}
-		return units.start(entry) >= starts[rootOf(entry.sessionID)]
+		root, start := rootOf(entry.sessionID), units.start(entry)
+		switch first := cut[root]; {
+		case first == entry:
+			return acpTakeNote
+		case start >= starts[root], first != nil && start == units.start(first):
+			return acpTakeEntry
+		}
+		return acpTakeNothing
 	}, earlier
 }
 
-func acpWholeTail(*acpTranscriptEntry) bool { return true }
+func acpWholeTail(*acpTranscriptEntry) acpTranscriptTake { return acpTakeEntry }
 
 // historyOp answers a view's request for the list of prompts or for a page.
 func (b *acpBridge) historyOp(client *acpBridgeClient, data json.RawMessage) {
@@ -377,6 +417,27 @@ func (b *acpBridge) historyPromptsLocked(sessionID string, units acpHistoryUnits
 	return prompts
 }
 
+// viewMayLackLocked reports whether a view that has the unit of sessionID which
+// begins at start can lack something said after that. It does if it got only the
+// end of the unit as it attached, see tailStartsLocked, and pages that end where
+// the unit begins would leave that out.
+func (b *acpBridge) viewMayLackLocked(sessionID string, start uint64, units acpHistoryUnits) bool {
+	others := false
+	for _, entry := range b.transcript.entries {
+		if entry.serial < start || !acpConversationKind(entry.kind) || b.stagedLoadLocked(entry) != nil {
+			continue
+		}
+		if entry.sessionID == sessionID && units.start(entry) == start {
+			if entry.spilled.file == nil {
+				return others
+			}
+		} else if !others {
+			others = b.sessionInTreeLocked(entry.sessionID, sessionID)
+		}
+	}
+	return false
+}
+
 func (b *acpBridge) historyIndexLocked(request acpHistoryRequest) acpHistoryReply {
 	units := b.placeConversationsLocked(func(sessionID string) bool {
 		return sessionID == request.SessionID
@@ -389,7 +450,8 @@ func (b *acpBridge) historyIndexLocked(request acpHistoryRequest) acpHistoryRepl
 		if anchor.ID != "" {
 			unit, known := units.units[request.SessionID][acpTranscriptUnitKey{anchor.Entity, anchor.ID}]
 			// One that goes on in another place is not in one place.
-			start, found = unit.first, known && unit.first == unit.last
+			start, found = unit.first, known && unit.first == unit.last &&
+				!b.viewMayLackLocked(request.SessionID, unit.first, units)
 		} else if text := acpHistoryPromptText(anchor.Prompt); text != "" {
 			for _, prompt := range prompts {
 				if prompt.Text != text {
@@ -578,8 +640,9 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 const (
 	acpHistoryLeftOutNote = "[Part of this is too large to show here.]"
 	// acpHistoryStandInMaxBytes bounds what is left of an update without its
-	// content.
-	acpHistoryStandInMaxBytes = 16 * 1024
+	// content, and acpHistoryStandInFieldMaxBytes each field that stays.
+	acpHistoryStandInMaxBytes      = 16 * 1024
+	acpHistoryStandInFieldMaxBytes = 4 * 1024
 )
 
 // acpHistoryStandIn returns the update in data with a note in place of its
@@ -606,10 +669,15 @@ func acpHistoryStandIn(data json.RawMessage) json.RawMessage {
 	output := base64.StdEncoding.EncodeToString([]byte("\r\n" + acpHistoryLeftOutNote + "\r\n"))
 	switch kind {
 	case "tool_call", "tool_call_update":
-		delete(update, "rawInput")
-		delete(update, "rawOutput")
-		if _, has := update["content"]; has {
+		// Each has a note of its own, which a later update replaces with the
+		// field.
+		if len(update["content"]) > acpHistoryStandInFieldMaxBytes {
 			update["content"] = encode([]any{map[string]any{"type": "content", "content": text}})
+		}
+		for _, name := range []string{"rawInput", "rawOutput"} {
+			if len(update[name]) > acpHistoryStandInFieldMaxBytes {
+				update[name] = encode(acpHistoryLeftOutNote)
+			}
 		}
 	case "tool_call_content_chunk":
 		update["content"] = encode(map[string]any{"type": "content", "content": text})
@@ -626,6 +694,9 @@ func acpHistoryStandIn(data json.RawMessage) json.RawMessage {
 			update["content"] = encode([]any{text})
 		}
 	}
+	maps.DeleteFunc(update, func(_ string, value json.RawMessage) bool {
+		return len(value) > acpHistoryStandInFieldMaxBytes
+	})
 	params["update"] = encode(update)
 	notification["params"] = encode(params)
 	if encoded := encode(notification); len(encoded) <= acpHistoryStandInMaxBytes {
