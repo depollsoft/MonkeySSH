@@ -28066,7 +28066,7 @@ void registerTerminalScreenTests({
         await tester.pump(const Duration(milliseconds: 100));
 
         expect(find.byType(AgentChatScreen), findsOneWidget);
-        expect(find.byType(TerminalView), findsNothing);
+        expect(find.byType(MonkeyTerminalView), findsNothing);
 
         // Simulate the SSH connection dropping while backgrounded (which also
         // detaches the live ACP session) and auto-reconnecting on resume.
@@ -28118,7 +28118,7 @@ void registerTerminalScreenTests({
           )),
         );
         expect(find.byType(AgentChatScreen), findsOneWidget);
-        expect(find.byType(TerminalView), findsNothing);
+        expect(find.byType(MonkeyTerminalView), findsNothing);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();

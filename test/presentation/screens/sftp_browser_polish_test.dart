@@ -1222,7 +1222,7 @@ void main() {
     final previous = FilePickerPlatform.instance;
     FilePickerPlatform.instance = picker;
     addTearDown(() => FilePickerPlatform.instance = previous);
-    final sftp = _HostSftp(files: {'$_home/first.txt': 0});
+    final sftp = _HostSftp();
     final transfers = _TransferService()..uploadGate = Completer<void>();
     await _pumpBrowser(
       tester,
@@ -1236,7 +1236,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(sftp.removed, isEmpty);
-    expect(transfers.uploads, ['$_home/first.txt']);
+    expect(transfers.completedUploads, ['$_home/first.txt']);
     expect(find.text('Upload cancelled. Uploaded 1 of 2 files.'), findsOne);
     await tester.pumpWidget(const SizedBox.shrink());
   });
