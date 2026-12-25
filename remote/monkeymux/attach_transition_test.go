@@ -81,11 +81,7 @@ func TestAttachWaitsForForwardingBeforePublishingRequestedViewport(
 	window.terminalOutputForwarding = false
 	server.mu.Unlock()
 
-	select {
-	case <-attached:
-	case <-time.After(time.Second):
-		t.Fatal("attach did not finish after forwarding settled")
-	}
+	awaitSignal(t, attached, time.Second, "attach did not finish after forwarding settled")
 
 	got := conn.String()
 	resize := string(terminalViewportResizeSequence(69, 55, false))
@@ -154,11 +150,7 @@ func TestAttachBarrierLetsIncompleteOutputReachGroundBeforeReplay(t *testing.T) 
 	time.Sleep(20 * time.Millisecond)
 	server.handleWindowOutput(window.id, []byte("0m"))
 
-	select {
-	case <-attached:
-	case <-time.After(time.Second):
-		t.Fatal("attach barrier did not release after parser reached ground")
-	}
+	awaitSignal(t, attached, time.Second, "attach barrier did not release after parser reached ground")
 	got := conn.String()
 	resize := string(terminalViewportResizeSequence(69, 55, false))
 	if !strings.HasPrefix(got, resize) {
@@ -195,20 +187,12 @@ func TestAttachBarrierDoesNotHoldResizeLockWhileWaiting(t *testing.T) {
 		server.resizeMu.Unlock()
 		close(resizeLockAcquired)
 	}()
-	select {
-	case <-resizeLockAcquired:
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("waiting attach held resizeMu")
-	}
+	awaitSignal(t, resizeLockAcquired, 100*time.Millisecond, "waiting attach held resizeMu")
 
 	server.mu.Lock()
 	window.terminalOutputForwarding = false
 	server.mu.Unlock()
-	select {
-	case <-attached:
-	case <-time.After(time.Second):
-		t.Fatal("attach did not finish after forwarding settled")
-	}
+	awaitSignal(t, attached, time.Second, "attach did not finish after forwarding settled")
 }
 
 func TestResizeRepublishesGridForUnchangedRequest(t *testing.T) {
@@ -277,11 +261,7 @@ func TestAttachBarrierAbortsWhenServerCloses(t *testing.T) {
 	server.mu.Lock()
 	server.closed = true
 	server.mu.Unlock()
-	select {
-	case <-attached:
-	case <-time.After(time.Second):
-		t.Fatal("attach did not abort after server closed")
-	}
+	awaitSignal(t, attached, time.Second, "attach did not abort after server closed")
 	server.mu.Lock()
 	defer server.mu.Unlock()
 	if server.attachViewportTransitionWindowID != "" ||
@@ -338,11 +318,7 @@ func TestAttachTransitionLockReleasesWhileClientRemainsConnected(t *testing.T) {
 		)
 		close(secondAttached)
 	}()
-	select {
-	case <-secondAttached:
-	case <-time.After(time.Second):
-		t.Fatal("second attach blocked behind connected first client")
-	}
+	awaitSignal(t, secondAttached, time.Second, "second attach blocked behind connected first client")
 }
 
 // TestRedrawFallbackRejectsFrameWithoutVisibleContent pins the fallback against
@@ -433,11 +409,7 @@ func TestAttachBarrierDeadlineReleasesDisconnectedAndQueuedAttaches(t *testing.T
 		close(secondDone)
 	}()
 	for _, done := range []chan struct{}{firstDone, secondDone} {
-		select {
-		case <-done:
-		case <-time.After(time.Until(started.Add(transitionTimeout + time.Second))):
-			t.Fatal("incomplete OSC retained an attach beyond its absolute deadline")
-		}
+		awaitSignal(t, done, time.Until(started.Add(transitionTimeout+time.Second)), "incomplete OSC retained an attach beyond its absolute deadline")
 	}
 	server.mu.Lock()
 	defer server.mu.Unlock()

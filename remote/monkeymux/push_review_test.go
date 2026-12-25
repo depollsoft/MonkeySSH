@@ -349,11 +349,7 @@ func TestPushAlertQueueNeverBlocksTheReader(t *testing.T) {
 		}
 		close(done)
 	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("a full alert queue blocked the PTY reader")
-	}
+	awaitSignal(t, done, 2*time.Second, "a full alert queue blocked the PTY reader")
 	if got := len(h.notifier.alerts); got != pushEventQueueSize {
 		t.Fatalf("queued %d alerts, want a full queue", got)
 	}

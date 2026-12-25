@@ -273,11 +273,7 @@ func TestAcpAuditIncompleteHandshakeExpires(t *testing.T) {
 			if err := server.Conn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
 				t.Fatal(err)
 			}
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				t.Fatal("incomplete handshake retained its connection")
-			}
+			awaitSignal(t, done, time.Second, "incomplete handshake retained its connection")
 		})
 	}
 }

@@ -210,11 +210,7 @@ func TestCloseWaitsForInFlightSocketRepublisher(t *testing.T) {
 		defer server.socketRepublishers.Done()
 		server.republishSocketIfMissing()
 	}()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("republisher did not bind a replacement listener")
-	}
+	awaitSignal(t, entered, 2*time.Second, "republisher did not bind a replacement listener")
 
 	closed := make(chan struct{})
 	go func() {
@@ -228,11 +224,7 @@ func TestCloseWaitsForInFlightSocketRepublisher(t *testing.T) {
 	}
 
 	unblockRepublisher()
-	select {
-	case <-closed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("close did not finish after republisher cleanup")
-	}
+	awaitSignal(t, closed, 2*time.Second, "close did not finish after republisher cleanup")
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("republisher left socket path after close: %v", err)
 	}
@@ -753,11 +745,7 @@ func TestSessionUnlockWaitsOutAConcurrentReadOfTheLock(t *testing.T) {
 	if err := reader.Close(); err != nil {
 		t.Fatalf("close reader: %v", err)
 	}
-	select {
-	case <-unlocked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("unlock did not return")
-	}
+	awaitSignal(t, unlocked, 5*time.Second, "unlock did not return")
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unlock left the lock installed: stat err = %v", err)
 	}

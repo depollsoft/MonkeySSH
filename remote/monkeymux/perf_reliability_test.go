@@ -111,11 +111,7 @@ func TestInjectInputBlockedPtyDoesNotStallControlLoop(t *testing.T) {
 	if err := enc.Encode(controlMessage{ID: "inj-2", Type: "inject_input", WindowID: "@1", Data: "second"}); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-pty.entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first inject_input did not reach PTY Write")
-	}
+	awaitSignal(t, pty.entered, 2*time.Second, "first inject_input did not reach PTY Write")
 
 	// Control loop must remain responsive while PTY Write is blocked.
 	if err := enc.Encode(controlMessage{ID: "ping-1", Type: "ping"}); err != nil {
@@ -157,11 +153,7 @@ func TestInjectInputQueueOverflowReturnsError(t *testing.T) {
 	if err := server.enqueueWindowInjectedInputWithSubmit("@1", []byte("123456"), false, false, 0, false, nil); err != nil {
 		t.Fatalf("first enqueue failed: %v", err)
 	}
-	select {
-	case <-pty.entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first write did not start")
-	}
+	awaitSignal(t, pty.entered, 2*time.Second, "first write did not start")
 	// Now queue is empty while first write is in flight; fill the queue to limit.
 	if err := server.enqueueWindowInjectedInputWithSubmit("@1", []byte("123456"), false, false, 0, false, nil); err != nil {
 		t.Fatalf("second enqueue failed: %v", err)
@@ -224,11 +216,7 @@ func TestFocusAndThemeChangedPreserveFIFOOrderOffControlLoop(t *testing.T) {
 	if err := enc.Encode(controlMessage{ID: "theme-2", Type: "theme_changed", Data: darkHint}); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-pty.entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first theme hint write did not reach PTY Write")
-	}
+	awaitSignal(t, pty.entered, 2*time.Second, "first theme hint write did not reach PTY Write")
 
 	// Control loop must stay responsive while the first theme write is blocked.
 	if err := enc.Encode(controlMessage{ID: "ping-1", Type: "ping"}); err != nil {
@@ -387,11 +375,7 @@ func TestAcpBridgeStalledReplayTimesOutAndReleasesReplayReaders(t *testing.T) {
 		bridge.writeClient(client)
 	}()
 
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("stalled writeClientReplay did not time out")
-	}
+	awaitSignal(t, done, 2*time.Second, "stalled writeClientReplay did not time out")
 
 	bridge.mu.Lock()
 	readers := bridge.replayReaders
@@ -473,11 +457,7 @@ func TestAcpBridgeLiveStreamingBufferedDelivery(t *testing.T) {
 	}
 
 	bridge.detachClient(client.id)
-	select {
-	case <-writerDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("writeClient did not exit after detach")
-	}
+	awaitSignal(t, writerDone, 2*time.Second, "writeClient did not exit after detach")
 }
 
 func TestAcpWireFrameDisablesHTMLEscaping(t *testing.T) {

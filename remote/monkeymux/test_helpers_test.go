@@ -141,6 +141,22 @@ func waitUntil(
 	}
 }
 
+// awaitSignal waits for ch to deliver or close and fails with message when that
+// takes longer than limit.
+func awaitSignal[T any](
+	t testing.TB,
+	ch <-chan T,
+	limit time.Duration,
+	message string,
+) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(limit):
+		t.Fatal(message)
+	}
+}
+
 func waitForRecordedOutput(t *testing.T, conn *recordingConn, want string) {
 	t.Helper()
 	waitUntil(t, time.Second, time.Millisecond, func() bool {

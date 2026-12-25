@@ -56,11 +56,7 @@ func checkHangupIgnoringWindow(t *testing.T, individual bool) {
 			server.windowWatchers.Wait()
 			close(done)
 		}()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("window watchers survived individual close")
-		}
+		awaitSignal(t, done, 2*time.Second, "window watchers survived individual close")
 	} else {
 		server.close()
 	}

@@ -484,11 +484,7 @@ func TestHandoffStopCancelsBlockedModelSwitch(t *testing.T) {
 	if isError {
 		t.Fatalf("delegate_task = %q", text)
 	}
-	select {
-	case <-child.modelCalls:
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected blocked session/set_config_option request")
-	}
+	awaitSignal(t, child.modelCalls, 2*time.Second, "expected blocked session/set_config_option request")
 
 	cancelText, cancelErr := rig.call("task_cancel", `{"task_id":"t1"}`)
 	if cancelErr {
@@ -1242,11 +1238,7 @@ func TestHandoffTurnTimeoutSeconds(t *testing.T) {
 			`{"task_id":"t1","message":"Turn 2","model":"gpt-5.4-mini"}`); isErr {
 			t.Fatalf("task_send = %q", text)
 		}
-		select {
-		case <-startedSwitch:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for option switch to start")
-		}
+		awaitSignal(t, startedSwitch, 2*time.Second, "timed out waiting for option switch to start")
 		if text, isErr := rig.call("task_cancel", `{"task_id":"t1"}`); isErr {
 			t.Fatalf("task_cancel = %q", text)
 		}

@@ -1113,11 +1113,7 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	// Stop bridge -> proxy shuts down cleanly.
 	bridge.stop()
 	_ = agentInWriter.Close()
-	select {
-	case <-proxyErrCh:
-	case <-time.After(3 * time.Second):
-		t.Fatal("stdio proxy did not exit after bridge stop")
-	}
+	awaitSignal(t, proxyErrCh, 3*time.Second, "stdio proxy did not exit after bridge stop")
 }
 
 // wrapMcpUiHelperServer wraps TestMcpUiHelperProcess in the given mode as a

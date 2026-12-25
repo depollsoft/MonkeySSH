@@ -163,11 +163,7 @@ func TestAcpHistoryLoadGoesOnWithoutAStalledClient(t *testing.T) {
 				defer close(read)
 				bridge.readProviderOutput(stdout)
 			}()
-			select {
-			case <-read:
-			case <-time.After(20 * time.Second):
-				t.Fatal("the stalled client held the provider's output")
-			}
+			awaitSignal(t, read, 20*time.Second, "the stalled client held the provider's output")
 			select {
 			case <-client.done:
 			default:

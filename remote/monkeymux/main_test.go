@@ -774,11 +774,7 @@ func TestRequestedImagesWaitForAttachWriteCompletion(t *testing.T) {
 			[]string{"7"},
 		)
 	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("image replay write did not start")
-	}
+	awaitSignal(t, started, time.Second, "image replay write did not start")
 	select {
 	case ids := <-served:
 		t.Fatalf("image replay acknowledged before write completed: %#v", ids)
@@ -1233,11 +1229,7 @@ func TestLiveQueryWaitDoesNotHoldAttachLock(t *testing.T) {
 		)
 		close(written)
 	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("primary query write did not start")
-	}
+	awaitSignal(t, started, time.Second, "primary query write did not start")
 	lockAcquired := make(chan struct{})
 	go func() {
 		server.attachMu.Lock()
@@ -1250,11 +1242,7 @@ func TestLiveQueryWaitDoesNotHoldAttachLock(t *testing.T) {
 		t.Fatal("live query write wait held the server-wide attach lock")
 	}
 	close(gate)
-	select {
-	case <-written:
-	case <-time.After(time.Second):
-		t.Fatal("live query forwarding did not finish")
-	}
+	awaitSignal(t, written, time.Second, "live query forwarding did not finish")
 	waitForRecordedOutput(
 		t,
 		primaryConn.recordingConn,
@@ -1462,11 +1450,7 @@ func TestPausedRedrawQueryWaitDoesNotHoldAttachLock(t *testing.T) {
 		server.resumePausedAttachForwarding("@1", 1)
 		close(resumed)
 	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("primary query write did not start")
-	}
+	awaitSignal(t, started, time.Second, "primary query write did not start")
 	lockAcquired := make(chan struct{})
 	go func() {
 		server.attachMu.Lock()
@@ -1479,11 +1463,7 @@ func TestPausedRedrawQueryWaitDoesNotHoldAttachLock(t *testing.T) {
 		t.Fatal("query write wait held the server-wide attach lock")
 	}
 	close(gate)
-	select {
-	case <-resumed:
-	case <-time.After(time.Second):
-		t.Fatal("paused redraw did not finish after primary write resumed")
-	}
+	awaitSignal(t, resumed, time.Second, "paused redraw did not finish after primary write resumed")
 }
 
 func TestPausedRedrawUsesFailoverBufferForReboundPrimary(t *testing.T) {
@@ -6843,11 +6823,7 @@ func TestBlockedInputWriteDoesNotBlockTerminalResponseRegistration(t *testing.T)
 		client.expectTerminalResponses("@1", 1)
 		close(registered)
 	}()
-	select {
-	case <-registered:
-	case <-time.After(250 * time.Millisecond):
-		t.Fatal("terminal response registration blocked behind pty input")
-	}
+	awaitSignal(t, registered, 250*time.Millisecond, "terminal response registration blocked behind pty input")
 
 	_ = window.pty.Close()
 	client.close()
@@ -12907,11 +12883,7 @@ func TestControlStartAcpBridgeHostsProviderInServer(t *testing.T) {
 	}
 
 	_ = clientConn.Close()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first control handler did not stop")
-	}
+	awaitSignal(t, done, 2*time.Second, "first control handler did not stop")
 	if _, err := acpBridgeStatus(frame.BridgeID); err != nil {
 		t.Fatalf("bridge stopped after client disconnect: %v", err)
 	}
@@ -12940,11 +12912,7 @@ func TestControlStartAcpBridgeHostsProviderInServer(t *testing.T) {
 
 	server.close()
 	_ = clientConn2.Close()
-	select {
-	case <-done2:
-	case <-time.After(2 * time.Second):
-		t.Fatal("second control handler did not stop")
-	}
+	awaitSignal(t, done2, 2*time.Second, "second control handler did not stop")
 	if _, err := acpBridgeStatus(frame.BridgeID); err == nil {
 		t.Fatal("bridge survived owning workspace shutdown")
 	}
@@ -12982,20 +12950,12 @@ func TestStalledControlClientDoesNotBlockWindowOutput(t *testing.T) {
 	assertTestDeadline(t, conn.writeDeadlines, false)
 	// The window update is now blocked on the stalled subscriber; output
 	// keeps flowing without waiting for that write to time out.
-	select {
-	case <-outputDone:
-	case <-time.After(time.Second):
-		t.Fatal("stalled control writer blocked window output")
-	}
+	awaitSignal(t, outputDone, time.Second, "stalled control writer blocked window output")
 	if err := conn.Conn.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	for _, done := range []chan struct{}{outputDone, handlerDone} {
-		select {
-		case <-done:
-		case <-time.After(time.Second):
-			t.Fatal("expired control writer blocked output or cleanup")
-		}
+		awaitSignal(t, done, time.Second, "expired control writer blocked output or cleanup")
 	}
 	server.mu.Lock()
 	defer server.mu.Unlock()
@@ -13026,11 +12986,7 @@ func TestControlClientQueueCoalescesUpdatesWhileSubscriberStalls(t *testing.T) {
 		client.send(update("second"))
 		client.send(controlResponse{ID: "7", Type: "pong"})
 	}()
-	select {
-	case <-sent:
-	case <-time.After(time.Second):
-		t.Fatal("a stalled subscriber blocked the sender")
-	}
+	awaitSignal(t, sent, time.Second, "a stalled subscriber blocked the sender")
 	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
 	decoder := json.NewDecoder(peer)
 	var got []string
@@ -13060,11 +13016,7 @@ func TestControlClientOverBudgetIsDisconnected(t *testing.T) {
 	half := controlFrame{data: make([]byte, controlOutgoingLimitBytes/2+1)}
 	client.enqueue(half)
 	client.enqueue(half)
-	select {
-	case <-client.finished:
-	case <-time.After(time.Second):
-		t.Fatal("subscriber over its queue budget was not disconnected")
-	}
+	awaitSignal(t, client.finished, time.Second, "subscriber over its queue budget was not disconnected")
 	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := io.ReadAll(peer); err != nil {
 		t.Fatalf("read after disconnect = %v, want EOF", err)
@@ -13554,21 +13506,13 @@ func TestMetadataDiscoveryReleasesServerLockAndRejectsChangedProcess(t *testing.
 		return time.Now()
 	}
 	server.scheduleProcessMetadataRefresh(window)
-	select {
-	case <-entered:
-	case <-time.After(time.Second):
-		t.Fatal("metadata discovery did not start")
-	}
+	awaitSignal(t, entered, time.Second, "metadata discovery did not start")
 	outputDone := make(chan struct{})
 	go func() {
 		server.handleWindowOutput(window.id, []byte("output"))
 		close(outputDone)
 	}()
-	select {
-	case <-outputDone:
-	case <-time.After(time.Second):
-		t.Fatal("window output waited for metadata discovery")
-	}
+	awaitSignal(t, outputDone, time.Second, "window output waited for metadata discovery")
 	changed := make(chan struct{})
 	go func() {
 		server.mu.Lock()
@@ -13576,11 +13520,7 @@ func TestMetadataDiscoveryReleasesServerLockAndRejectsChangedProcess(t *testing.
 		server.mu.Unlock()
 		close(changed)
 	}()
-	select {
-	case <-changed:
-	case <-time.After(time.Second):
-		t.Fatal("metadata discovery held server mutex")
-	}
+	awaitSignal(t, changed, time.Second, "metadata discovery held server mutex")
 	release <- struct{}{}
 	for deadline := time.Now().Add(time.Second); ; {
 		server.mu.Lock()
@@ -13623,11 +13563,7 @@ func TestUnansweredTerminalQueriesCloseDesynchronizedAttach(t *testing.T) {
 			}
 			completion, _ := client.enqueueWrite(query, true, "@2", 1, nil)
 			client.waitForWrite(completion)
-			select {
-			case <-client.done:
-			case <-time.After(time.Second):
-				t.Fatal("unanswered queries did not close the attach")
-			}
+			awaitSignal(t, client.done, time.Second, "unanswered queries did not close the attach")
 			client.activityMu.Lock()
 			outstanding := len(client.terminalResponseWindows)
 			if client.terminalResponseActiveWindow != "" {

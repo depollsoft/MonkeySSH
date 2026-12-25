@@ -573,11 +573,7 @@ func TestHandoffTaskOfARewoundCallIsForgotten(t *testing.T) {
 	_ = rig.frame(func(data string) bool { return strings.Contains(data, shown) })
 
 	publish(`{"sessionUpdate":"session_rewound","cursorId":"c1"}`)
-	select {
-	case <-child.cancels:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the task was not stopped")
-	}
+	awaitSignal(t, child.cancels, 5*time.Second, "the task was not stopped")
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		rig.parent.mu.Lock()

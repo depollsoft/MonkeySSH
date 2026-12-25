@@ -204,11 +204,7 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 		t.Fatalf("unexpected concurrent tool response: %v", concurrentResp)
 	}
 	send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":6}}`)
-	select {
-	case <-blockCancelled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("blocked tool call was not cancelled")
-	}
+	awaitSignal(t, blockCancelled, 2*time.Second, "blocked tool call was not cancelled")
 
 	_ = inWriter.Close()
 	if err := <-done; err != nil {

@@ -52,11 +52,7 @@ func TestReapReplacementPaneGroupsKillsWrapperBeforeFallback(t *testing.T) {
 		t.Fatalf("captured groups = %v, want wrapper %d then foreground %d", groups, proc.Pid(), panePID)
 	}
 	reapReplacementPaneGroups(groups)
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("wrapper survived group reaping")
-	}
+	awaitSignal(t, done, 3*time.Second, "wrapper survived group reaping")
 	status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)
 	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
 		t.Fatalf("wrapper exit = %v, want SIGKILL", cmd.ProcessState)

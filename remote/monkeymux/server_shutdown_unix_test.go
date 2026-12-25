@@ -58,11 +58,7 @@ func TestServerShutdownSurvivesPendingWindowList(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = clientConn.Close()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("shutdown control connection did not finish")
-	}
+	awaitSignal(t, done, 3*time.Second, "shutdown control connection did not finish")
 	// handleControlRequest schedules close asynchronously. An unprocessed
 	// shutdown leaves this false forever even though the control client exited.
 	deadline := time.Now().Add(time.Second)

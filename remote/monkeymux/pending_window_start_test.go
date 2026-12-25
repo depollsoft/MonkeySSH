@@ -37,11 +37,7 @@ func awaitWindowStart(t *testing.T, description string, done <-chan struct{}) {
 	t.Helper()
 	// Only a hang should fail this: before its gate, a window start resolves
 	// the shell, which can take seconds on a loaded Windows machine.
-	select {
-	case <-done:
-	case <-time.After(15 * time.Second):
-		t.Fatalf("timed out waiting for %s", description)
-	}
+	awaitSignal(t, done, 15*time.Second, "timed out waiting for "+description)
 }
 
 func assertWindowStartPending(t *testing.T, description string, callers ...<-chan struct{}) {

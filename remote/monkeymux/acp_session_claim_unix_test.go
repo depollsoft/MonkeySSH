@@ -174,11 +174,7 @@ func TestStartAcpBridgeForASessionThatIsRunningReturnsItsBridge(t *testing.T) {
 		stopNativeAcpBridgeForWindow = originalStop
 	})
 	send("restart", "session-1", first.BridgeID)
-	select {
-	case <-stopping:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the restart never stopped the old agent")
-	}
+	awaitSignal(t, stopping, 10*time.Second, "the restart never stopped the old agent")
 
 	// The other device sees its agent stop and starts one for the session.
 	// It is made to wait for the restart.
@@ -283,11 +279,7 @@ func assertClaimWaitsForProvider(t *testing.T, bridge *acpBridge, socket, sessio
 
 	// The lifetime file can still be visible between unlock and unlink.
 	// servedDone closes after both operations.
-	select {
-	case <-bridge.servedDone:
-	case <-time.After(time.Second):
-		t.Fatal("bridge did not finish cleanup after provider shutdown")
-	}
+	awaitSignal(t, bridge.servedDone, time.Second, "bridge did not finish cleanup after provider shutdown")
 	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
 		t.Fatalf("retiring bridge lifetime after cleanup = %v, want absent", got)
 	}
@@ -359,11 +351,7 @@ func TestCloseNativeWindowReturnsBeforeSlowProviderExits(t *testing.T) {
 	}
 
 	// Attached clients are cancelled immediately instead of waiting for SIGKILL.
-	select {
-	case <-clientDisconnected:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("attached client stayed open during provider shutdown")
-	}
+	awaitSignal(t, clientDisconnected, 500*time.Millisecond, "attached client stayed open during provider shutdown")
 
 	// The bridge is already marked stopped and preserves both resumeSessionID
 	// and client-reported open sessions while its provider exits.
@@ -540,11 +528,7 @@ func TestMarkWindowClosedMarksBridgeStoppedBeforeBroadcastingRemoval(t *testing.
 		server.markWindowClosed("@1")
 	}()
 
-	select {
-	case <-removed:
-	case <-time.After(750 * time.Millisecond):
-		t.Fatal("window_removed was not broadcast before the 2s provider SIGTERM grace")
-	}
+	awaitSignal(t, removed, 750*time.Millisecond, "window_removed was not broadcast before the 2s provider SIGTERM grace")
 	if elapsed := time.Since(started); elapsed >= 750*time.Millisecond {
 		t.Fatalf("window_removed took %v, expected immediate broadcast after begin-stop", elapsed)
 	}
@@ -730,16 +714,8 @@ func TestServerCloseWaitsForMarkWindowClosedBridgeTeardown(t *testing.T) {
 		server.markWindowClosed("@1")
 	}()
 
-	select {
-	case <-removed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("window_removed was not broadcast")
-	}
-	select {
-	case <-stopEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("stopNativeAcpBridgeForWindow was not called")
-	}
+	awaitSignal(t, removed, 2*time.Second, "window_removed was not broadcast")
+	awaitSignal(t, stopEntered, 2*time.Second, "stopNativeAcpBridgeForWindow was not called")
 
 	closeDone := make(chan struct{})
 	go func() {
@@ -765,10 +741,6 @@ func TestServerCloseWaitsForMarkWindowClosedBridgeTeardown(t *testing.T) {
 
 	close(servedDone)
 
-	select {
-	case <-closeDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("server.close() did not finish after bridge teardown completed")
-	}
+	awaitSignal(t, closeDone, 2*time.Second, "server.close() did not finish after bridge teardown completed")
 	<-markDone
 }

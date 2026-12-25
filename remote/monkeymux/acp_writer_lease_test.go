@@ -370,11 +370,7 @@ func TestAcpWriterLeaseClosesDisplacedWriterThatStoppedReading(t *testing.T) {
 	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","method":"unread"}`)
 	attachLeaseClient(t, bridge, "iPhone", testTokenIPhone, true)
 
-	select {
-	case <-ipad.done:
-	case <-time.After(time.Second):
-		t.Fatal("displaced writer that stopped reading was never closed")
-	}
+	awaitSignal(t, ipad.done, time.Second, "displaced writer that stopped reading was never closed")
 }
 
 func TestAcpWriterLeaseNoticePreemptsQueuedOutput(t *testing.T) {

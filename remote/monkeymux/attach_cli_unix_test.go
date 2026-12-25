@@ -302,11 +302,7 @@ func TestAttachDeliveryReporterFailsWhenTheServerHangsUp(t *testing.T) {
 		t.Fatal("no reporter for a server that takes reports")
 	}
 	defer reporter.close()
-	select {
-	case <-reporter.failed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("reporter did not fail after the server hung up")
-	}
+	awaitSignal(t, reporter.failed, 2*time.Second, "reporter did not fail after the server hung up")
 }
 
 // When the reporter's connection ends, the attach hangs up its input only. An

@@ -366,11 +366,7 @@ func TestStopAcpBridgeIfUnattachedSparesABridgeWithAClient(t *testing.T) {
 	if err != nil || !stopping {
 		t.Fatalf("stop once the client left = %v, %v, want the bridge stopped", stopping, err)
 	}
-	select {
-	case <-bridge.done:
-	case <-time.After(time.Second):
-		t.Fatal("the bridge did not stop")
-	}
+	awaitSignal(t, bridge.done, time.Second, "the bridge did not stop")
 	// With no client, the bridge counts as stopped from the moment it is
 	// asked: a client that attaches before the stop has run does not find
 	// an agent that is about to be taken from it.
@@ -1534,11 +1530,7 @@ func TestAcpAttachPrimesMaximumPinnedReplay(t *testing.T) {
 	}
 	peer, primed, release, attachDone := startPrimedTestAttach(t, bridge)
 	defer finishPrimedTestAttach(t, peer, release, attachDone)
-	select {
-	case <-primed:
-	case <-time.After(time.Second):
-		t.Fatal("attach blocked while priming pinned replay")
-	}
+	awaitSignal(t, primed, time.Second, "attach blocked while priming pinned replay")
 
 	published := make(chan struct{})
 	go func() {
@@ -1675,11 +1667,7 @@ func TestAcpProviderExitWaitsForFinalOutputDrain(t *testing.T) {
 		bridge.waitForProvider()
 		close(waitDone)
 	}()
-	select {
-	case <-bridge.providerDone:
-	case <-time.After(time.Second):
-		t.Fatal("provider process did not exit")
-	}
+	awaitSignal(t, bridge.providerDone, time.Second, "provider process did not exit")
 
 	bridge.mu.Lock()
 	replayBeforeDrain := len(bridge.replay)
@@ -1695,11 +1683,7 @@ func TestAcpProviderExitWaitsForFinalOutputDrain(t *testing.T) {
 		nil,
 	)
 	close(bridge.providerOutputDone)
-	select {
-	case <-waitDone:
-	case <-time.After(time.Second):
-		t.Fatal("provider exit was not published after stdout drained")
-	}
+	awaitSignal(t, waitDone, time.Second, "provider exit was not published after stdout drained")
 
 	bridge.mu.Lock()
 	defer bridge.mu.Unlock()
@@ -1765,16 +1749,8 @@ func TestAcpProviderExitDrainsRealPipeBeforePublishingExit(t *testing.T) {
 	}
 	bridge.mu.Unlock()
 
-	select {
-	case <-bridge.providerDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("provider process did not exit")
-	}
-	select {
-	case <-bridge.providerOutputDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("provider output did not finish draining")
-	}
+	awaitSignal(t, bridge.providerDone, 2*time.Second, "provider process did not exit")
+	awaitSignal(t, bridge.providerOutputDone, 2*time.Second, "provider output did not finish draining")
 
 	deadline := time.Now().Add(time.Second)
 	for {
@@ -1995,11 +1971,7 @@ func TestAcpDetachedIdleClientStopsWriter(t *testing.T) {
 
 	bridge.detachClient(client.id)
 
-	select {
-	case <-writerDone:
-	case <-time.After(time.Second):
-		t.Fatal("idle detached client left its writer goroutine running")
-	}
+	awaitSignal(t, writerDone, time.Second, "idle detached client left its writer goroutine running")
 }
 
 func TestAcpProviderReapGateBlocksWaitUntilGroupCleanup(t *testing.T) {
@@ -2023,11 +1995,7 @@ func TestAcpProviderReapGateBlocksWaitUntilGroupCleanup(t *testing.T) {
 	}
 
 	bridge.stopProviderProcess()
-	select {
-	case <-bridge.providerDone:
-	case <-time.After(time.Second):
-		t.Fatal("provider was not reaped after group cleanup opened the gate")
-	}
+	awaitSignal(t, bridge.providerDone, time.Second, "provider was not reaped after group cleanup opened the gate")
 }
 
 func TestAcpProviderExitCancelsDelayedForceStop(t *testing.T) {
@@ -2150,21 +2118,13 @@ func TestAcpProviderForceWaitsForProcessGroupExit(t *testing.T) {
 		})
 		close(stopDone)
 	}()
-	select {
-	case <-forced:
-	case <-time.After(time.Second):
-		t.Fatal("force-stop was not requested")
-	}
+	awaitSignal(t, forced, time.Second, "force-stop was not requested")
 	select {
 	case <-stopDone:
 		t.Fatal("provider stop returned before the process group exited")
 	case <-time.After(50 * time.Millisecond):
 	}
-	select {
-	case <-stopDone:
-	case <-time.After(time.Second):
-		t.Fatal("provider stop did not finish after the process group exited")
-	}
+	awaitSignal(t, stopDone, time.Second, "provider stop did not finish after the process group exited")
 	_ = cmd.Wait()
 	reaped = true
 }
@@ -2247,11 +2207,7 @@ func TestAcpBridgeStartConnectListStatusAndStop(t *testing.T) {
 	if err := requestAcpBridgeStopAndWait(bridge.id); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-bridge.done:
-	case <-time.After(time.Second):
-		t.Fatal("bridge did not stop")
-	}
+	awaitSignal(t, bridge.done, time.Second, "bridge did not stop")
 }
 
 func TestAcpReconnectReplaysAfterAck(t *testing.T) {

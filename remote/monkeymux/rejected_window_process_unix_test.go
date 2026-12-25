@@ -117,11 +117,7 @@ exit 0`,
 			// process now and may release its PID at any time.
 			reapReleased = true
 			close(reap)
-			select {
-			case <-done:
-			case <-time.After(3 * time.Second):
-				t.Fatal("cleanup did not reap the child and return")
-			}
+			awaitSignal(t, done, 3*time.Second, "cleanup did not reap the child and return")
 			if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
 				t.Error("child process was not reaped")
 			}
