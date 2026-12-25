@@ -2408,7 +2408,7 @@ String _requiredSessionId(AcpJsonMap params) =>
     _requiredString(params, 'sessionId');
 
 int? _optionalPositiveInteger(AcpJsonMap params, String name) {
-  if (!params.containsKey(name)) return null;
+  if (params[name] == null) return null;
   final value = AcpJson.integer(params, name);
   if (value == null || value < 1) {
     throw const AcpClientCapabilityException('Invalid request parameters');

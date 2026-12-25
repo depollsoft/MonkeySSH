@@ -694,6 +694,23 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         expect(transport.responseFor('read-1')['result'], {'content': 'two\n'});
       });
 
+      test('reads the whole file when line and limit are null', () async {
+        files.files['/workspace/a.txt'] = Uint8List.fromList(
+          utf8.encode('one\ntwo\n'),
+        );
+        transport.sendRequest('read-1', 'fs/read_text_file', {
+          'sessionId': 'session-1',
+          'path': '/workspace/a.txt',
+          'line': null,
+          'limit': null,
+        });
+        await _settle();
+
+        expect(transport.responseFor('read-1')['result'], {
+          'content': 'one\ntwo\n',
+        });
+      });
+
       test(
         'rechecks a cached child policy after awaiting the root policy',
         () async {
