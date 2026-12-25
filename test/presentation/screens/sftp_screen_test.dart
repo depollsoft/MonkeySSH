@@ -2263,20 +2263,62 @@ void main() {
         expect(find.text('Renamed to "new.txt"'), findsOneWidget);
       });
 
+      // Renames in [names], refusing a name that is [taken].
+      void stubRenames(
+        SftpClient sftp,
+        Set<String> names, {
+        required bool Function(String name) taken,
+      }) {
+        when(() => sftp.renameNoReplace(any(), any())).thenAnswer((call) async {
+          final [from, to] = [
+            for (final path in call.positionalArguments)
+              (path as String).split('/').last,
+          ];
+          if (taken(to)) {
+            await Future<void>.error(
+              SftpStatusError(SftpStatusCode.failure, 'exists'),
+            );
+          }
+          expect(names.remove(from), isTrue);
+          names.add(to);
+        });
+      }
+
       testWidgets('changes only the case on a host that ignores case', (
         tester,
       ) async {
         final sftp = await _pumpCrashlyticsBrowser(tester);
-        when(() => sftp.renameNoReplace(any(), any()))
-            .thenThrow(SftpStatusError(SftpStatusCode.failure, 'exists'));
-        when(() => sftp.rename(any(), any())).thenAnswer((_) async {});
+        final names = {'notes.txt'};
+        stubRenames(
+          sftp,
+          names,
+          taken: (name) =>
+              names.any((n) => n.toLowerCase() == name.toLowerCase()),
+        );
 
         await rename(tester, 'notes.txt', 'Notes.txt');
 
-        verify(
-          () => sftp.rename('/home/demo/notes.txt', '/home/demo/Notes.txt'),
-        ).called(1);
+        expect(names, {'Notes.txt'});
         expect(find.text('Renamed to "Notes.txt"'), findsOneWidget);
+        verifyNever(() => sftp.rename(any(), any()));
+      });
+
+      testWidgets('puts the item back when the other case gets taken', (
+        tester,
+      ) async {
+        final sftp = await _pumpCrashlyticsBrowser(tester);
+        final names = {'notes.txt'};
+        // The folder listing misses it, because it comes and goes.
+        stubRenames(sftp, names, taken: (name) => name == 'Notes.txt');
+
+        await rename(tester, 'notes.txt', 'Notes.txt');
+
+        expect(names, {'notes.txt'});
+        expect(
+          find.text('Could not rename item. Check permissions and try again.'),
+          findsOneWidget,
+        );
+        verifyNever(() => sftp.rename(any(), any()));
       });
 
       testWidgets('keeps a file that has the other case of the name', (
@@ -2303,6 +2345,17 @@ void main() {
 
         expect(find.text('Name cannot contain /'), findsOneWidget);
         verifyNever(() => sftp.renameNoReplace(any(), any()));
+      });
+
+      test('rejects a backslash only where it separates folders', () {
+        const name = r'..\notes.txt';
+        expect(
+          validateSftpRename(name, directory: '/C:/Users/demo/subdir'),
+          r'Name cannot contain \',
+        );
+        expect(validateSftpRename(name, directory: '/home/demo'), isNull);
+        expect(validateSftpRename('new.txt', directory: '/'), isNull);
+        expect(validateSftpRename('new.txt', directory: '/C:/'), isNull);
       });
     });
 

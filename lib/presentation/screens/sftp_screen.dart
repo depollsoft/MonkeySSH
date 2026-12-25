@@ -2612,7 +2612,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         labelText: 'New name',
         confirmLabel: 'Rename',
         initialValue: file.filename,
-        validator: validateSftpRename,
+        validator: (name) => validateSftpRename(name, directory: _currentPath),
       ),
     );
 
@@ -2661,7 +2661,16 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     // itself. Its listing shows whether another item has that name.
     final entries = await sftp.listdir(directory);
     if (entries.any((entry) => entry.filename == to)) return false;
-    await sftp.rename(source, target);
+    // Moved aside, the item no longer takes its own new name.
+    final suffix = math.Random().nextInt(1 << 32).toRadixString(16);
+    final aside = '$source.renaming-$suffix';
+    await sftp.renameNoReplace(source, aside);
+    try {
+      await sftp.renameNoReplace(aside, target);
+    } on Object {
+      await sftp.renameNoReplace(aside, source);
+      rethrow;
+    }
     return true;
   }
 

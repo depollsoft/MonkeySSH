@@ -395,8 +395,16 @@ String resolveUnsafeSftpUploadNameMessage(List<PlatformFile> files) =>
 String? validateSftpDirectoryName(String name) =>
     _validateSftpEntryName(name, 'Folder name');
 
-/// Returns a validation error for the new name of an item, or null if valid.
-String? validateSftpRename(String name) => _validateSftpEntryName(name, 'Name');
+/// Returns a validation error for the new name of an item of [directory], or
+/// null if valid.
+String? validateSftpRename(String name, {required String directory}) {
+  final error = _validateSftpEntryName(name, 'Name');
+  if (error != null) return error;
+  // Windows paths take `\` as a separator, elsewhere it is part of the name.
+  return joinRemotePath(directory, name).endsWith('/$name')
+      ? null
+      : r'Name cannot contain \';
+}
 
 String? _validateSftpEntryName(String name, String label) {
   final trimmedName = name.trim();
