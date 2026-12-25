@@ -27,7 +27,6 @@ import '../presentation/screens/port_forwards_screen.dart';
 import '../presentation/screens/settings_screen.dart';
 import '../presentation/screens/sftp_screen.dart';
 import '../presentation/screens/snippet_edit_screen.dart';
-import '../presentation/screens/snippets_screen.dart';
 import '../presentation/screens/ssh_config_import_screen.dart';
 import '../presentation/screens/terminal_screen.dart';
 import '../presentation/screens/upgrade_screen.dart';
@@ -173,11 +172,6 @@ final routerProvider = Provider<GoRouter>((ref) {
             ),
           );
         },
-      ),
-      GoRoute(
-        path: '/snippets',
-        name: Routes.snippets,
-        builder: (context, state) => const SnippetsScreen(),
       ),
       GoRoute(
         path: acpAgentChatRoutePath,

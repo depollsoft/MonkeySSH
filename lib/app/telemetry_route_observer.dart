@@ -44,7 +44,6 @@ String? _featureForRouteName(String? routeName) => switch (routeName) {
   Routes.keyAdd => 'key_editor',
   Routes.terminal => 'terminal',
   Routes.sftp => 'sftp',
-  Routes.snippets => 'snippets',
   Routes.snippetAdd || Routes.snippetEdit => 'snippet_editor',
   Routes.portForwards => 'port_forwards',
   Routes.portForwardAdd || Routes.portForwardEdit => 'port_forward_editor',

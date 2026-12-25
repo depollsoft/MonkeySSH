@@ -157,7 +157,6 @@ void registerRouterTests() {
         '/hosts/edit/3',
         '/keys',
         '/keys/add',
-        '/snippets',
         '/snippets/add',
         '/snippets/edit/7',
         '/port-forwards',
