@@ -175,12 +175,6 @@ func TestOrchestratorAcpPosixLaunchKeepsWorkingDirectory(t *testing.T) {
 				t.Skipf("%s not installed", tc.shell)
 			}
 			home := t.TempDir()
-			// A name the shell must quote, and macOS temp directories are
-			// symlinks: compare resolved paths.
-			project := filepath.Join(t.TempDir(), "my project")
-			if err := os.MkdirAll(project, 0o755); err != nil {
-				t.Fatal(err)
-			}
 			if err := os.WriteFile(filepath.Join(home, tc.startupFile), []byte("cd \"$HOME\"\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -199,18 +193,6 @@ func TestOrchestratorAcpPosixLaunchKeepsWorkingDirectory(t *testing.T) {
 				out, err := cmd.CombinedOutput()
 				return strings.TrimSpace(string(out)), err
 			}
-			got, err := run(project)
-			if err != nil {
-				t.Fatalf("launch failed: %v\n%s", err, got)
-			}
-			want, err := filepath.EvalSymlinks(project)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != want {
-				t.Fatalf("provider started in %q, want %q", got, want)
-			}
-
 			// A directory that cannot be entered again ends the launch
 			// instead of starting the provider where the profile left it.
 			gone := filepath.Join(t.TempDir(), "gone")

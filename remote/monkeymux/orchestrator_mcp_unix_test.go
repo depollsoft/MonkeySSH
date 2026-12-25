@@ -1387,16 +1387,6 @@ func TestOrchestratorWaitForWindowsSessionExitReturnsClosed(t *testing.T) {
 		t.Fatalf("createWindow: %v", err)
 	}
 
-	// Simulate a home session that stays alive while watching ephemeral-worker.
-	homeServer, homeSocket := startOrchestratorTestServer(t, "home-orch")
-	homeWin, err := homeServer.createWindow(createWindowOptions{
-		name: "controller",
-		args: []string{"/bin/sh", "-c", "sleep 30"},
-	})
-	if err != nil {
-		t.Fatalf("create home window: %v", err)
-	}
-
 	// Close the watched server's socket once its only window closes (mimicking
 	// real MonkeyMux idle shutdown on last-window exit).
 	go func() {
@@ -1423,8 +1413,6 @@ func TestOrchestratorWaitForWindowsSessionExitReturnsClosed(t *testing.T) {
 	if len(res.Windows) != 1 || !res.Windows[0].Matched || res.Windows[0].Reason != "closed" {
 		t.Fatalf("unexpected wait result on session exit: %+v", res)
 	}
-	_ = homeSocket
-	_ = homeWin
 }
 
 func TestOrchestratorWaitForWindowsRespectsTimeoutBudget(t *testing.T) {

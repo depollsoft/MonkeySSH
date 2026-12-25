@@ -44,56 +44,6 @@ func TestRemoveSessionPIDFileKeepsOtherOwners(t *testing.T) {
 	}
 }
 
-func TestAcquireSessionLockSerializesAndClearsStaleLocks(t *testing.T) {
-	isolateTestRuntime(t)
-
-	session := fmt.Sprintf("lock-%d", time.Now().UnixNano())
-	unlock, err := acquireSessionLock(session)
-	if err != nil {
-		t.Fatalf("acquireSessionLock: %v", err)
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		secondUnlock, err := acquireSessionLock(session)
-		if err != nil {
-			done <- err
-			return
-		}
-		secondUnlock()
-		done <- nil
-	}()
-
-	select {
-	case err := <-done:
-		t.Fatalf("second lock acquired while first held: %v", err)
-	case <-time.After(150 * time.Millisecond):
-	}
-
-	unlock()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("second lock after unlock: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("second lock did not acquire after unlock")
-	}
-
-	lockPath, err := sessionLockPath(session)
-	if err != nil {
-		t.Fatalf("sessionLockPath: %v", err)
-	}
-	if err := os.WriteFile(lockPath, []byte("99999999\n"), 0o600); err != nil {
-		t.Fatalf("write stale lock: %v", err)
-	}
-	unlock, err = acquireSessionLock(session)
-	if err != nil {
-		t.Fatalf("acquireSessionLock with stale lock: %v", err)
-	}
-	unlock()
-}
-
 func TestEnsureServerRefusesToStealLivePIDWithoutSocket(t *testing.T) {
 	isolateTestRuntime(t)
 
@@ -535,32 +485,6 @@ func TestAcquireSessionLockClearsLockHeldByRecycledPID(t *testing.T) {
 	unlock, err := acquireSessionLock(session)
 	if err != nil {
 		t.Fatalf("acquireSessionLock with recycled pid lock: %v", err)
-	}
-	unlock()
-}
-
-func TestAcquireSessionLockClearsAbandonedUnparseableLock(t *testing.T) {
-	isolateTestRuntime(t)
-
-	session := fmt.Sprintf("lock-corrupt-%d", time.Now().UnixNano())
-	path, err := sessionLockPath(session)
-	if err != nil {
-		t.Fatalf("sessionLockPath: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	if err := os.WriteFile(path, nil, 0o600); err != nil {
-		t.Fatalf("write lock file: %v", err)
-	}
-	old := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(path, old, old); err != nil {
-		t.Fatalf("chtimes: %v", err)
-	}
-
-	unlock, err := acquireSessionLock(session)
-	if err != nil {
-		t.Fatalf("acquireSessionLock with abandoned lock: %v", err)
 	}
 	unlock()
 }

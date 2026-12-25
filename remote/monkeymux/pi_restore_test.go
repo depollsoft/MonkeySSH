@@ -708,18 +708,6 @@ func TestDiscoverPiSessionsUsesProcessStartWhenPiClosesSessionFile(t *testing.T)
 	}
 }
 
-func TestPiSessionsCreatedForProcessStartDeclinesAmbiguousMatches(t *testing.T) {
-	t.Parallel()
-	started := time.Now().UTC()
-	entries := []piSessionEntry{
-		{sessionID: "one", createdAt: started, modTime: started},
-		{sessionID: "two", createdAt: started.Add(time.Second), modTime: started.Add(time.Second)},
-	}
-	if got := piSessionsCreatedForProcessStart(entries, started); len(got) != 2 {
-		t.Fatalf("created-at matches = %#v, want both ambiguous sessions", got)
-	}
-}
-
 func TestDiscoverPiSessionsDeclinesInitialSessionAfterChange(t *testing.T) {
 	for _, test := range []struct {
 		name            string

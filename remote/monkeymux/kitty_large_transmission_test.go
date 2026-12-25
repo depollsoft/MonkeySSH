@@ -7,68 +7,6 @@ import (
 	"testing"
 )
 
-func TestKittyRetentionAcceptsMultipartImageLargerThanLegacyPendingCap(
-	t *testing.T,
-) {
-	const (
-		imageID          = "11532700"
-		payloadBytes     = 3 * 1024 * 1024
-		kittyPayloadSize = 4096
-	)
-	window := &muxWindow{}
-	payload := bytes.Repeat([]byte{'A'}, payloadBytes)
-
-	for offset := 0; offset < len(payload); offset += kittyPayloadSize {
-		end := offset + kittyPayloadSize
-		if end > len(payload) {
-			end = len(payload)
-		}
-		more := 1
-		control := "m=1"
-		if end == len(payload) {
-			more = 0
-			control = "m=0"
-		}
-		if offset == 0 {
-			control = fmt.Sprintf(
-				"a=t,U=1,i=%s,c=22,r=24,f=100,q=2,m=%d",
-				imageID,
-				more,
-			)
-		}
-		chunk := append([]byte("\x1b_G"+control+";"), payload[offset:end]...)
-		chunk = append(chunk, '\x1b', '\\')
-		window.observeKittyGraphicsLocked(chunk)
-	}
-
-	retained := window.kittyImages[imageID]
-	if len(retained) <= payloadBytes {
-		t.Fatalf(
-			"retained transmission = %d bytes, want more than %d payload bytes",
-			len(retained),
-			payloadBytes,
-		)
-	}
-	if len(window.kittyGraphicsPending) != 0 {
-		t.Fatalf(
-			"completed transmission left %d pending bytes",
-			len(window.kittyGraphicsPending),
-		)
-	}
-
-	replayed, served := window.kittyImageTransmissionsForLocked([]string{imageID})
-	if len(replayed) != len(retained) {
-		t.Fatalf(
-			"requested replay = %d bytes, want retained %d",
-			len(replayed),
-			len(retained),
-		)
-	}
-	if !reflect.DeepEqual(served, []string{imageID}) {
-		t.Fatalf("served ids = %#v, want [%s]", served, imageID)
-	}
-}
-
 func TestKittyPendingMultipartSurvivesArbitraryPTYReadBoundaries(t *testing.T) {
 	t.Parallel()
 	const (
@@ -123,6 +61,11 @@ func TestKittyPendingMultipartSurvivesArbitraryPTYReadBoundaries(t *testing.T) {
 			window.kittyGraphicsPendingScan,
 			window.kittyGraphicsPendingTerm,
 		)
+	}
+
+	replayed, served := window.kittyImageTransmissionsForLocked([]string{imageID})
+	if len(replayed) != len(stream) || !reflect.DeepEqual(served, []string{imageID}) {
+		t.Fatalf("requested replay = %d bytes for %v, want %d for [%s]", len(replayed), served, len(stream), imageID)
 	}
 }
 

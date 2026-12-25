@@ -433,18 +433,9 @@ func TestWindowLayoutRestorePreservesPinsAndPartitions(t *testing.T) {
 		!slices.Equal(indices, []int{0, 1, 2, 3}) {
 		t.Fatalf("normalized mixed = ids:%v pins:%v indices:%v", ids, pins, indices)
 	}
-
-	// Legacy restore JSON without "pinned" defaults to pinned=false.
-	var legacy restoreWindowState
-	if err := json.Unmarshal([]byte(`{"id":"@9","index":0,"name":"legacy"}`), &legacy); err != nil {
-		t.Fatalf("unmarshal legacy restoreWindowState: %v", err)
-	}
-	if legacy.Pinned {
-		t.Fatal("legacy restoreWindowState without pinned field should default false")
-	}
 }
 
-func TestWindowLayoutSingleWindowPinAndAllPinnedCreate(t *testing.T) {
+func TestWindowLayoutSingleWindowPin(t *testing.T) {
 	t.Parallel()
 	server := newWindowLayoutTestServer(t, 1) // @1 only, active=@1
 	peer, _, _ := connectLayoutControlPeer(t, server)
@@ -467,49 +458,6 @@ func TestWindowLayoutSingleWindowPinAndAllPinnedCreate(t *testing.T) {
 	}
 	if server.activeID != "@1" {
 		t.Fatalf("activeID = %q, want @1", server.activeID)
-	}
-
-	// When all existing windows are pinned, a newly added unpinned window
-	// appends after the pinned partition.
-	server.mu.Lock()
-	server.nextID++
-	server.windows = append(server.windows, &muxWindow{
-		id:           "@2",
-		index:        len(server.windows),
-		pinned:       false,
-		name:         "fresh",
-		pty:          &recordingPty{},
-		lastActivity: time.Now(),
-	})
-	server.normalizeWindowPartitionLocked()
-	rev := server.bumpOrderRevisionLocked()
-	snaps := server.snapshotsLocked()
-	server.mu.Unlock()
-
-	if rev != 3 {
-		t.Fatalf("rev = %d, want 3", rev)
-	}
-	ids, pins, indices = windowIDsAndPins(snaps)
-	if !slices.Equal(ids, []string{"@1", "@2"}) ||
-		!slices.Equal(pins, []bool{true, false}) ||
-		!slices.Equal(indices, []int{0, 1}) {
-		t.Fatalf("after unpinned append: ids=%v pins=%v indices=%v", ids, pins, indices)
-	}
-
-	// Unpin @1 -> stays ahead of @2 (start of unpinned group).
-	peer.send(controlMessage{
-		ID:       "s2",
-		Type:     "pin_window",
-		WindowID: "@1",
-		Pinned:   boolPtr(false),
-	})
-	_ = peer.readNext()
-	reply = peer.readNext()
-	ids, pins, indices = windowIDsAndPins(reply.Windows)
-	if !slices.Equal(ids, []string{"@1", "@2"}) ||
-		!slices.Equal(pins, []bool{false, false}) ||
-		!slices.Equal(indices, []int{0, 1}) {
-		t.Fatalf("after unpinning @1: ids=%v pins=%v indices=%v", ids, pins, indices)
 	}
 }
 

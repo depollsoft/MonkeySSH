@@ -218,7 +218,7 @@ func TestOnlyConnectionClientsRepointTheAgent(t *testing.T) {
 			t.Fatalf("%s should repoint the agent link", command)
 		}
 	}
-	for _, command := range []string{"attach-session", "new-session", "serve", "agent-launch", "agent-identity-hook", "pi-agent", "version", "gc"} {
+	for _, command := range []string{"attach-session", "new-session", "serve", "agent-launch", "agent-identity-hook", "pi-agent", "version", "gc", handoffSubcommand, "mcp-proxy"} {
 		if commandRepointsForwardedAgent(command) {
 			t.Fatalf("%s must not repoint the agent link", command)
 		}

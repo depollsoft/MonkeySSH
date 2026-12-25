@@ -226,7 +226,7 @@ func TestAcpProviderCancelMatchesEquivalentStringSpelling(t *testing.T) {
 		bridge,
 		`{"jsonrpc":"2.0","id":"abc","method":"session/request_permission"}`,
 	)
-	publishTestProviderFrame(t, bridge, cancelFrame(`"abc"`))
+	publishTestProviderFrame(t, bridge, cancelFrame(`"\u0061bc"`))
 	assertCancelResponse(t, nextProviderLine(t, lines), `"abc"`)
 }
 

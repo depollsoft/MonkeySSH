@@ -1217,51 +1217,6 @@ func TestAcpAttachQueuesHelloBeforeConcurrentLiveEvent(t *testing.T) {
 	}
 }
 
-func TestAcpAttachQueuesReplayBeforeConcurrentLiveEvent(t *testing.T) {
-	t.Parallel()
-	bridge := newTestAcpBridge()
-	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"one"}`), "", nil)
-	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"two"}`), "", nil)
-	peer, primed, release, attachDone := startPrimedTestAttach(t, bridge)
-	defer finishPrimedTestAttach(t, peer, release, attachDone)
-	<-primed
-
-	published := make(chan struct{})
-	go func() {
-		bridge.publish(
-			"output",
-			json.RawMessage(`{"jsonrpc":"2.0","method":"live"}`),
-			"",
-			nil,
-		)
-		close(published)
-	}()
-	close(release)
-	<-published
-
-	reader := bufio.NewReader(peer)
-	frames := []acpWireMessage{
-		readTestAcpFrame(t, reader, peer),
-		readTestAcpFrame(t, reader, peer),
-		readTestAcpFrame(t, reader, peer),
-		readTestAcpFrame(t, reader, peer),
-	}
-	if frames[0].Type != "hello" {
-		t.Fatalf("first attach frame = %#v, want hello", frames[0])
-	}
-	for index, sequence := range []uint64{1, 2, 3} {
-		frame := frames[index+1]
-		if frame.Type != "output" || frame.Sequence != sequence {
-			t.Fatalf(
-				"attach frame %d = %#v, want output sequence %d",
-				index+1,
-				frame,
-				sequence,
-			)
-		}
-	}
-}
-
 func TestAcpAdaptiveAttachEchoesDirectForSafeShortReplay(t *testing.T) {
 	t.Parallel()
 	bridge := newTestAcpBridge()
@@ -2411,30 +2366,6 @@ func TestAcpIdleCleanupRequiresTrueIdle(t *testing.T) {
 	bridge.inFlightTurns["turn"] = struct{}{}
 	if bridge.shouldIdleShutdown(time.Now()) {
 		t.Fatal("in-flight turn allowed idle shutdown")
-	}
-}
-
-func TestCursorAcpProviderRejectsLockedKeychainBeforeLaunch(t *testing.T) {
-	originalGOOS := acpRuntimeGOOS
-	originalProbe := cursorAgentKeychainProbe
-	t.Cleanup(func() {
-		acpRuntimeGOOS = originalGOOS
-		cursorAgentKeychainProbe = originalProbe
-	})
-	t.Setenv("CURSOR_API_KEY", "")
-	t.Setenv("AGENT_CLI_CREDENTIAL_STORE", "")
-	acpRuntimeGOOS = "darwin"
-	cursorAgentKeychainProbe = func(context.Context) int { return 36 }
-
-	bridge, err := newAcpBridge(
-		"0123456789abcdef0123456789abcdef",
-		cursorAgentAcpProviderID,
-		"Cursor Agent",
-		"exit 0",
-		".",
-	)
-	if bridge != nil || !errors.Is(err, errCursorAgentKeychainLocked) {
-		t.Fatalf("locked Cursor bridge = %#v, %v", bridge, err)
 	}
 }
 

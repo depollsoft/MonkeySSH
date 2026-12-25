@@ -541,7 +541,6 @@ func TestConsoleInputModeReaderIsPersistentAndTracksChanges(t *testing.T) {
 		t.Fatalf("initial VT mode = %v, %v", vt, err)
 	}
 	reader := pty.inputModeReader
-	start := time.Now()
 	for i := 0; i < 50; i++ {
 		if _, err := pty.virtualTerminalInputEnabled(); err != nil {
 			t.Fatal(err)
@@ -550,7 +549,6 @@ func TestConsoleInputModeReaderIsPersistentAndTracksChanges(t *testing.T) {
 			t.Fatal("query restarted the mode reader")
 		}
 	}
-	t.Logf("50 warm mode queries: %s", time.Since(start))
 	for _, want := range []bool{true, false} {
 		if _, err := fixture.input.Write([]byte{'^'}); err != nil {
 			t.Fatal(err)

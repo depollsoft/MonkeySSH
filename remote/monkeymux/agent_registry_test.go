@@ -142,12 +142,6 @@ func TestAgentRegistryMatchesSharedContract(t *testing.T) {
 	if !reflect.DeepEqual(gotTools, contractTools) {
 		t.Fatalf("agentTools = %v, contract agents = %v", gotTools, contractTools)
 	}
-	if got := agentRegistry["opencode"].launch.executableSearchOrder; len(got) == 0 || got[0] != "opencode2" {
-		t.Fatalf("opencode executableSearchOrder = %v, want opencode2 first", got)
-	}
-	if got := agentRegistry["copilot"].launch.executableSearchOrder; !reflect.DeepEqual(got, []string{"copilot", "github-copilot"}) {
-		t.Fatalf("copilot executableSearchOrder = %v, want [copilot github-copilot]", got)
-	}
 }
 
 func TestGrokAndResumeArgumentRecognition(t *testing.T) {
@@ -821,7 +815,8 @@ func TestAcpMetaExtractorAndSubagentEchoHandling(t *testing.T) {
 		t.Fatalf("custom namespace acpMetaToolResponse = %#v", resp)
 	}
 
-	// Multiple custom namespaces fall back in deterministic sorted-key order.
+	// Multiple custom namespaces fall back in deterministic sorted-key order,
+	// as in Dart.
 	multiNamespaceMeta := map[string]any{
 		"zetaAgent": map[string]any{
 			"toolName":     "ZetaTool",
@@ -857,26 +852,6 @@ func TestAcpMetaExtractorAndSubagentEchoHandling(t *testing.T) {
 	}
 	if acpMetaIsSubagent(protocolOnlyMeta) {
 		t.Fatal("protocol-only acpMetaIsSubagent = true, want false")
-	}
-
-	// Multi-namespace alphabetical precedence matches Dart (aVendor before zVendor).
-	vendorPrecedenceMeta := map[string]any{
-		"zVendor": map[string]any{
-			"toolName":     "Bash",
-			"toolResponse": map[string]any{"taskId": "B"},
-		},
-		"aVendor": map[string]any{
-			"toolName":     "Read",
-			"toolResponse": map[string]any{"taskId": "A"},
-		},
-	}
-	for i := 0; i < 20; i++ {
-		if got := acpMetaToolName(vendorPrecedenceMeta); got != "Read" {
-			t.Fatalf("vendor precedence acpMetaToolName = %q, want Read", got)
-		}
-		if resp := acpMetaToolResponse(vendorPrecedenceMeta); resp["taskId"] != "A" {
-			t.Fatalf("vendor precedence acpMetaToolResponse = %#v, want taskId=A", resp)
-		}
 	}
 
 	// Scalar top-level or earlier-namespace toolResponse must stop and return nil

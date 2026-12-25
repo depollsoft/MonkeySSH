@@ -542,7 +542,6 @@ func TestQuietTitleRefreshDoesNotRevertNativeAcpSessionID(t *testing.T) {
 
 	// 3. Transient lookup error after advancing to session-3 must not revert
 	// to session-2, and must leave the cache unprimed for the next tick.
-	resetControl()
 	statusErr = errors.New("temporary bridge timeout")
 	server.updateNativeAcpSessionID(window.id, bridgeID, "session-3")
 	resetControl()

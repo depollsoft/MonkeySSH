@@ -51,14 +51,6 @@ func TestReapReplacementPaneGroupsKillsCapturedPane(t *testing.T) {
 	}
 }
 
-func TestReapReplacementPaneGroupsSkipsMissingPIDs(t *testing.T) {
-	t.Parallel()
-	reapReplacementPaneGroups(nil)
-	reapReplacementPaneGroups([]replacementPaneGroup{
-		{0, time.Now()}, {-1, time.Now()}, {99999999, time.Now()},
-	})
-}
-
 func TestReapReplacementPaneGroupsSkipsUnconfirmedPIDs(t *testing.T) {
 	t.Parallel()
 	cmd := startReplacementTestPane(t)

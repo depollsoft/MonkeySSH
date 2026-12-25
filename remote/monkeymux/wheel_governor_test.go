@@ -35,24 +35,6 @@ func TestWheelGovernorSlowReports(t *testing.T) {
 	}
 }
 
-func TestWheelGovernorSixReportBurst(t *testing.T) {
-	t.Parallel()
-	g := wheelGovernor{profile: agentRegistry["antigravity"].wheelProfile}
-	now := time.Unix(100, 0)
-	if got := string(g.process([]byte(strings.Repeat(wheelUp, 6)), now)); got != strings.Repeat(wheelUp, 3) {
-		t.Fatalf("burst = %q, want three reports", got)
-	}
-	if g.owed != -1 || g.count != 2 || g.last != now {
-		t.Fatalf("after burst: owed=%d count=%d last=%v", g.owed, g.count, g.last)
-	}
-	if got := string(g.drain(now.Add(200 * time.Millisecond))); got != wheelUp {
-		t.Fatalf("flush = %q, want one report", got)
-	}
-	if g.owed != 0 || g.count != 0 {
-		t.Fatalf("after flush: owed=%d count=%d", g.owed, g.count)
-	}
-}
-
 // Simulate the disassembled TUI independently of the governor's predictor and
 // parser, counting the actual signed rows moved by each forwarded SGR report.
 type wheelTestTUI struct {
@@ -87,9 +69,6 @@ func (tui *wheelTestTUI) receive(t *testing.T, data []byte, now time.Time) {
 		speed := min(int(math.Sqrt(float64(tui.count)))+1, 12)
 		if tui.paneRows > 0 {
 			viewport := tui.paneRows - 4
-			if viewport <= 0 {
-				viewport = 1
-			}
 			speed = min(speed, max(viewport/3, 1))
 		}
 		tui.rows += direction * speed

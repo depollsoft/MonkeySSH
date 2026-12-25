@@ -7,9 +7,15 @@ import (
 	"time"
 )
 
-// Same scenario as TestCloseKillsForegroundGroupThatIgnoresHangup, but through
-// the real server: a window created with the production starter and closed
-// through muxServer.close, which is what a helper replacement runs.
+// A pane's interactive shell runs its jobs under job control, so the agent
+// sits in its own process group as the terminal's foreground group. An agent
+// that ignores SIGHUP (cursor-agent does) then survives both the terminal
+// hangup and a kill of the shell's group, its watcher never finishes, close
+// runs out its whole bound, and the replacement helper's exit wait times out:
+// no helper update can ever replace the server (seen live during a forced
+// reload). Shutdown must kill the foreground group too. The window is created
+// with the production starter and closed through muxServer.close, which is
+// what a helper replacement runs.
 func TestServerCloseKillsForegroundGroupThatIgnoresHangup(t *testing.T) {
 	t.Parallel()
 	checkHangupIgnoringWindow(t, false)

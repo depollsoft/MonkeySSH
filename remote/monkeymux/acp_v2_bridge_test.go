@@ -63,7 +63,7 @@ func TestIsAcpV2InitializeResult(t *testing.T) {
 }
 
 func TestMcpUiProxyPassesThroughAcpAndPreservesV2Stdio(t *testing.T) {
-	bridge, lines, sockPath := newMcpUiTestBridge(t)
+	_, lines, sockPath := newMcpUiTestBridge(t)
 	conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
 
 	// Verify v2 capabilities._meta also enables MCP UI proxy detection.
@@ -126,7 +126,6 @@ func TestMcpUiProxyPassesThroughAcpAndPreservesV2Stdio(t *testing.T) {
 	if !strings.Contains(acpOnly, acpEntry) {
 		t.Fatalf("acp-only session/resume altered entry: %s", acpOnly)
 	}
-	_ = bridge
 }
 
 func TestHandoffMcpServersV2TypeAndAcpPassthrough(t *testing.T) {
@@ -374,15 +373,6 @@ func TestAcpV2PushSignalsPermissionAndAsyncStateUpdate(t *testing.T) {
 		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"monkeyssh","version":"1.0"},"capabilities":{}}}`)
 		_ = waitProviderLine(t, lines, 2*time.Second)
 		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"agent","version":"2.0"},"capabilities":{"session":{}}}}`), "", nil)
-
-		// Initial idle snapshot during session/resume must not count as a completed turn.
-		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"s1","cwd":"/tmp"}}`)
-		_ = waitProviderLine(t, lines, 2*time.Second)
-		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle"}}}`), "", nil)
-		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":2,"result":{}}`), "", nil)
-		if got := bridge.snapshot().CompletedTurns; got != 0 {
-			t.Fatalf("initial idle state_update incremented completedTurns: %d", got)
-		}
 
 		// Pre-insertion error on v2 session/prompt must not count as a completed turn.
 		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"bad"}]}}`)

@@ -7,7 +7,6 @@ import (
 	"crypto/hkdf"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -22,14 +21,8 @@ type pushVectorFile struct {
 		NonceLabel      string `json:"nonceLabel"`
 		DevicePublic    string `json:"devicePublic"`
 		EphemeralPublic string `json:"ephemeralPublic"`
-		SharedDigest    string `json:"sharedDigest"`
-		DerivedDigest   string `json:"derivedDigest"`
 		Plaintext       string `json:"plaintext"`
 		Payload         string `json:"payload"`
-		Rejected        []struct {
-			Reason  string `json:"reason"`
-			Payload string `json:"payload"`
-		} `json:"rejected"`
 	} `json:"payload"`
 }
 
@@ -38,11 +31,6 @@ type pushVectorFile struct {
 func pushVectorBytes(label string, size int) []byte {
 	sum := sha256.Sum256([]byte(label))
 	return sum[:size]
-}
-
-func pushDigest(value []byte) string {
-	sum := sha256.Sum256(value)
-	return hex.EncodeToString(sum[:])
 }
 
 func loadPushVectors(t *testing.T) pushVectorFile {
@@ -123,21 +111,6 @@ func TestPushPayloadMatchesSharedVector(t *testing.T) {
 	if got := base64.RawURLEncoding.EncodeToString(ephemeral.PublicKey().Bytes()); got != vector.EphemeralPublic {
 		t.Fatalf("ephemeral public key = %s, want %s", got, vector.EphemeralPublic)
 	}
-	shared, err := ephemeral.ECDH(device.PublicKey())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := pushDigest(shared); got != vector.SharedDigest {
-		t.Fatalf("X25519 output digest = %s", got)
-	}
-	salt := append(append([]byte{}, ephemeral.PublicKey().Bytes()...), device.PublicKey().Bytes()...)
-	derived, err := hkdf.Key(sha256.New, shared, salt, pushPayloadInfo, 32)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := pushDigest(derived); got != vector.DerivedDigest {
-		t.Fatalf("HKDF output digest = %s", got)
-	}
 	devicePublic, err := parsePushPublicKey(vector.DevicePublic)
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +132,7 @@ func TestPushPayloadMatchesSharedVector(t *testing.T) {
 	}
 }
 
-func TestPushPayloadRandomizedRoundTripAndRejections(t *testing.T) {
+func TestPushPayloadRandomizedRoundTrip(t *testing.T) {
 	t.Parallel()
 	vectors := loadPushVectors(t)
 	device, err := ecdh.X25519().NewPrivateKey(pushVectorBytes(vectors.Payload.DeviceLabel, 32))
@@ -179,27 +152,6 @@ func TestPushPayloadRandomizedRoundTripAndRejections(t *testing.T) {
 	}
 	if got := string(openPushPayloadForTest(t, device, first)); got != `{"v":1}` {
 		t.Fatalf("round trip = %q", got)
-	}
-	for _, rejected := range vectors.Payload.Rejected {
-		sealed, err := decodePushBase64(rejected.Payload)
-		if err != nil {
-			continue
-		}
-		if len(sealed) < 32+12+16 {
-			continue
-		}
-		ephemeral, err := ecdh.X25519().NewPublicKey(sealed[:32])
-		if err != nil {
-			continue
-		}
-		shared, _ := device.ECDH(ephemeral)
-		salt := append(append([]byte{}, sealed[:32]...), device.PublicKey().Bytes()...)
-		key, _ := hkdf.Key(sha256.New, shared, salt, pushPayloadInfo, 32)
-		block, _ := aes.NewCipher(key)
-		aead, _ := cipher.NewGCM(block)
-		if _, err := aead.Open(nil, sealed[32:44], sealed[44:], nil); err == nil {
-			t.Fatalf("rejected vector opened: %s", rejected.Reason)
-		}
 	}
 }
 

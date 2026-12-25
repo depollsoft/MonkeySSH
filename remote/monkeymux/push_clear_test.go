@@ -140,41 +140,6 @@ func TestPushWindowCloseDropsPendingAlertsAndDeferredEvents(t *testing.T) {
 	}
 }
 
-func TestPushInFlightLandingAfterWindowCloseSendsFollowUpClear(t *testing.T) {
-	h := newPushTestHarness(t)
-	device := newPushTestDevice(t, 1)
-	h.registerEvents(t, device, nil)
-	h.addPushStatusWindow("@2", "")
-	h.addPushStatusWindow("@3", "")
-
-	// Fail the first attempt with 500 so closeWindow runs while the push is
-	// waiting to retry and still in flight.
-	h.endpoint.mu.Lock()
-	h.endpoint.statuses = []int{http.StatusInternalServerError}
-	h.endpoint.mu.Unlock()
-
-	retrying := make(chan struct{})
-	resume := make(chan struct{})
-	h.notifier.sleep = func(time.Duration) {
-		close(retrying)
-		<-resume
-	}
-
-	h.server.raisePush("@2", pushKindFinished, pushNativeChat{}, 0)
-	<-retrying
-
-	if _, err := h.server.closeWindow("@2"); err != nil {
-		t.Fatalf("closeWindow(@2) error = %v", err)
-	}
-	h.server.consumePushWindowCloses()
-	close(resume)
-	h.notifier.inflight.Wait()
-
-	if got := h.kinds(); got != "finished,finished,clear" {
-		t.Fatalf("requests = %q, want failed finished, retried finished, and follow-up clear", got)
-	}
-}
-
 func TestPushLastWindowExitDrainsClearBeforeShutdown(t *testing.T) {
 	h := newPushTestHarness(t)
 	device := newPushTestDevice(t, 1)

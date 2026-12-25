@@ -29,7 +29,6 @@ func auditMuxConnection(t *testing.T, server *muxServer) (net.Conn, *deadlineRec
 			t.Error("connection handler did not exit")
 		}
 	})
-	_ = peer.SetDeadline(time.Now().Add(3 * time.Second))
 	return peer, conn
 }
 

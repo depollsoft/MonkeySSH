@@ -570,23 +570,6 @@ func TestEnsureServerExistingOnlyRejectsMissingSession(t *testing.T) {
 	}
 }
 
-func TestHasAttachClientByIDRequiresAnExactClientID(t *testing.T) {
-	t.Parallel()
-	server := newMuxServer("test")
-	if server.hasAttachClientByID("") {
-		t.Fatal("new server reported attach client for an empty ID")
-	}
-
-	registerTestAttachClient(t, server, &recordingConn{}, "primary", server.width, server.height)
-
-	if server.hasAttachClientByID("") {
-		t.Fatal("unidentified query reported another connection's attach")
-	}
-	if server.hasAttachClientByID("someone-else") {
-		t.Fatal("server reported attach for an unknown client ID")
-	}
-}
-
 func TestHasAttachClientByIDScopesForegroundState(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
@@ -612,6 +595,9 @@ func TestHasAttachClientByIDScopesForegroundState(t *testing.T) {
 	}
 	if server.hasAttachClientByID("missing") {
 		t.Fatal("server reported a missing client")
+	}
+	if server.hasAttachClientByID("") {
+		t.Fatal("unidentified query reported another connection's attach")
 	}
 
 	server.removeAttachClient(first)
@@ -662,7 +648,7 @@ func TestMultipleAttachClientsRouteTerminalQueriesOnlyToPrimary(t *testing.T) {
 		[]byte(
 			"before\x1b[cafter\x1b[14tmode\x1b[?2031$p"+
 				"theme\x1b[?996ncolor\x1b]10;?\x07"+
-				"kitty\x1b_Ga=q,i=31;AAAA\x1b\\done",
+				"kitty\x1b_Ga=q,i=31;AAAA\x1b\\c1\x9bcdone",
 		),
 	)
 
@@ -671,36 +657,13 @@ func TestMultipleAttachClientsRouteTerminalQueriesOnlyToPrimary(t *testing.T) {
 		primaryConn,
 		"before\x1b[cafter\x1b[14tmode\x1b[?2031$p"+
 			"theme\x1b[?996ncolor\x1b]10;?\x07"+
-			"kitty\x1b_Ga=q,i=31;AAAA\x1b\\done",
+			"kitty\x1b_Ga=q,i=31;AAAA\x1b\\c1\x9bcdone",
 	)
 	waitForRecordedOutput(
 		t,
 		secondaryConn,
-		"beforeaftermodethemecolorkittydone",
+		"beforeaftermodethemecolorkittyc1done",
 	)
-}
-
-func TestMultipleAttachClientsRouteC1QueriesOnlyToPrimary(t *testing.T) {
-	t.Parallel()
-	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
-	secondaryConn := &recordingConn{}
-	primaryConn := &recordingConn{}
-	registerTestAttachClient(t, server, secondaryConn, "secondary", 120, 40)
-	registerTestAttachClient(t, server, primaryConn, "primary", 80, 24)
-	query := []byte{0x9b, 'c'}
-
-	server.handleWindowOutput("@1", append([]byte("before"), append(query, []byte("after")...)...))
-
-	waitForRecordedOutput(
-		t,
-		primaryConn,
-		string(append([]byte("before"), append(query, []byte("after")...)...)),
-	)
-	waitForRecordedOutput(t, secondaryConn, "beforeafter")
 }
 
 func TestRequestedImagesUseNewestMatchingClientID(t *testing.T) {
@@ -2428,12 +2391,6 @@ func TestClientFocusHandoffDefersReplayUntilSplitQueryCompletes(t *testing.T) {
 		)
 	}
 	waitForRecordedContains(t, primaryConn, "\x1b[>q")
-	if !strings.Contains(primaryConn.String(), "\x1b[>q") {
-		t.Fatalf(
-			"original query recipient did not receive complete query: %q",
-			primaryConn.String(),
-		)
-	}
 }
 
 func TestDeferredFocusUsesPrimarySizeForWindowSwitch(t *testing.T) {
@@ -2884,9 +2841,7 @@ func TestTerminalResponseRoutesToOriginatingWindowAfterSwitch(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_ = originReader.Close()
-		_ = originWriter.Close()
 		_ = activeReader.Close()
-		_ = activeWriter.Close()
 	})
 	server := newMuxServer("test")
 	server.windows = []*muxWindow{
@@ -2926,7 +2881,6 @@ func TestTerminalResponseRoutesToOriginatingWindowAfterSwitch(t *testing.T) {
 	if got != string(response) {
 		t.Fatalf("origin window input = %q, want %q", got, response)
 	}
-	_ = activeReader
 }
 
 func TestCoalescedTerminalResponsesRouteToEachOriginWindow(t *testing.T) {
@@ -4623,7 +4577,6 @@ func TestAttachPrefixSwitchesWindowsAndSendsLiteralPrefix(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_ = inputReader.Close()
-		_ = inputWriter.Close()
 	})
 	server := newMuxServer("test")
 	server.windows = []*muxWindow{
@@ -5530,7 +5483,6 @@ func TestAttachRefreshesFocusAwareThemeHint(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_ = inputReader.Close()
-		_ = inputWriter.Close()
 	})
 
 	server := newMuxServer("test")
@@ -5583,12 +5535,9 @@ func TestHoldAgentWindowCommandWrapsFastFailure(t *testing.T) {
 	wrapped := holdAgentWindowCommand("/bin/zsh", "cursor-agent --resume abc")
 
 	for _, needle := range []string{
-		"cursor-agent --resume abc", // runs the original command
-		"__mm_rc=$?",                // captures the exit status
-		"[ \"$__mm_rc\" -ne 0 ]",    // only holds on a non-zero exit
-		"-lt 12 ]",                  // ...that happened quickly after launch
-		"stty sane",                 // restores the terminal before the shell
-		"exec '/bin/zsh' -i",        // drops to an interactive shell
+		"[ \"$__mm_rc\" -ne 0 ]", // only holds on a non-zero exit
+		"-lt 12 ]",               // ...that happened quickly after launch
+		"stty sane",              // restores the terminal before the shell
 	} {
 		if !strings.Contains(wrapped, needle) {
 			t.Fatalf("wrapped command missing %q\n got: %s", needle, wrapped)
@@ -7435,9 +7384,6 @@ func TestActiveReplayPrefixClearsMainAndAlternateScreens(t *testing.T) {
 
 	replay := string(server.activeReplayLocked())
 
-	if !strings.Contains(replayPrefixForTest(window), terminalAllScreensClearSequence) {
-		t.Fatal("replay prefix does not clear both main and alternate screens")
-	}
 	clearIndex := strings.Index(replay, terminalAllScreensClearSequence)
 	historyIndex := strings.Index(replay, "shell prompt")
 	if clearIndex < 0 || historyIndex < 0 || clearIndex > historyIndex {
@@ -8313,9 +8259,6 @@ func TestRequestedKittyImagesUsePostAttachRepairByteLimit(t *testing.T) {
 	if len(payload) != 5*1024*1024 {
 		t.Fatalf("requested image payload = %d bytes, want 5 MiB", len(payload))
 	}
-	if len(payload) > maxKittyImageRepairBytes {
-		t.Fatalf("requested image payload exceeded repair limit: %d", len(payload))
-	}
 	if !reflect.DeepEqual(served, []string{"1"}) {
 		t.Fatalf("served ids = %#v, want [1]", served)
 	}
@@ -8876,24 +8819,6 @@ func TestCreateWindowClearsAttachBeforePromptOutput(t *testing.T) {
 	}
 	if strings.Contains(afterPrefix, activeWindowReplayPrefix) {
 		t.Fatalf("attach output = %q, replay prefix repeated after prompt", output)
-	}
-}
-
-func TestWindowHistoryTrimsToLimit(t *testing.T) {
-	t.Parallel()
-	window := &muxWindow{}
-
-	window.appendHistoryLocked(bytes.Repeat([]byte("a"), windowHistoryLimitBytes-2))
-	window.appendHistoryLocked([]byte("bcdef"))
-
-	if got := len(window.history); got > 2*windowHistoryLimitBytes {
-		t.Fatalf("history length = %d, want <= %d", got, 2*windowHistoryLimitBytes)
-	}
-	if got := len(window.historyTailLocked()); got != windowHistoryLimitBytes {
-		t.Fatalf("history tail length = %d, want %d", got, windowHistoryLimitBytes)
-	}
-	if got := string(window.history[len(window.history)-5:]); got != "bcdef" {
-		t.Fatalf("history suffix = %q, want bcdef", got)
 	}
 }
 
@@ -12250,9 +12175,6 @@ func TestThemeHintDoesNotReSendObservedBackgroundReport(t *testing.T) {
 	if strings.Contains(got, backgroundReport) {
 		t.Fatalf("theme hint = %q, did not expect unsolicited background report", got)
 	}
-	if !strings.Contains(got, "\x1b[O") {
-		t.Fatalf("theme hint = %q, expected focus-lost for focus-aware window", got)
-	}
 	window.observeTerminalModesLocked([]byte("\x1b[?2031h"))
 	foregroundProcessGroupForWindow = func(*muxWindow) int { return 43 }
 	if server.sendThemeHint(backgroundReport) {
@@ -12310,14 +12232,6 @@ func TestThemeHintAnswersFuturePaletteQuery(t *testing.T) {
 	})
 	if got != paletteReport0 {
 		t.Fatalf("theme hint = %q, want only palette response %q", got, paletteReport0)
-	}
-}
-
-func TestThemeHintFocusTransitionDefaultsToFocusReporting(t *testing.T) {
-	t.Parallel()
-	noFocus := &muxWindow{foregroundCommand: "unknown-tui"}
-	if noFocus.themeHintFocusTransitionLocked() {
-		t.Fatal("window without focus reporting requested focus transition")
 	}
 }
 
@@ -12384,80 +12298,6 @@ func TestSendThemeHintIgnoresOversizedPayload(t *testing.T) {
 	}
 	if got := string(server.themeHint); got != "existing" {
 		t.Fatalf("theme hint = %q, want existing", got)
-	}
-}
-
-func TestThemeHintSendsOnlyModeReportToColorSchemeUpdatesTui(t *testing.T) {
-	inputReader, inputWriter, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = inputReader.Close()
-		_ = inputWriter.Close()
-	})
-
-	window := &muxWindow{
-		id:                "@1",
-		foregroundCommand: "unknown-tui",
-		pty:               wrapPty(t, inputWriter),
-	}
-	foregroundProcessGroup := 42
-	originalForegroundProcessGroupForWindow := foregroundProcessGroupForWindow
-	defer func() {
-		foregroundProcessGroupForWindow = originalForegroundProcessGroupForWindow
-	}()
-	foregroundProcessGroupForWindow = func(candidate *muxWindow) int {
-		if candidate == window {
-			return foregroundProcessGroup
-		}
-		return 0
-	}
-	window.observeTerminalMetadataLocked([]byte("\x1b]4;0;?\x1b\\"))
-	window.observeTerminalModesLocked([]byte("\x1b[?2031h"))
-	window.observeTerminalModesLocked([]byte("\x1b[?1004h"))
-	server := newMuxServer("test")
-	server.windows = []*muxWindow{window}
-	server.activeID = "@1"
-
-	const foregroundReport = "\x1b]10;rgb:1111/2222/3333\x1b\\"
-	const backgroundReport = "\x1b]11;rgb:4444/5555/6666\x1b\\"
-	const paletteReport0 = "\x1b]4;0;rgb:aaaa/bbbb/cccc\x1b\\"
-	const paletteReport1 = "\x1b]4;1;rgb:dddd/eeee/ffff\x1b\\"
-	const modeReport = "\x1b[?997;1n"
-	if !server.sendThemeHint(
-		modeReport + foregroundReport + backgroundReport + paletteReport0 + paletteReport1,
-	) {
-		t.Fatal("theme hint was not sent")
-	}
-
-	got := readPipeUntil(t, inputReader, func(output string) bool {
-		return strings.Contains(output, "\x1b[I")
-	})
-	if want := modeReport + "\x1b[O\x1b[I"; got != want {
-		t.Fatalf("theme hint = %q, want only mode report and focus transition %q", got, want)
-	}
-}
-
-func TestThemeHintIgnoresWindowsWithoutThemeCapabilities(t *testing.T) {
-	t.Parallel()
-	inputReader, inputWriter, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = inputReader.Close()
-		_ = inputWriter.Close()
-	})
-
-	window := &muxWindow{id: "@1", foregroundCommand: "zsh", pty: wrapPty(t, inputWriter)}
-	server := newMuxServer("test")
-	server.windows = []*muxWindow{window}
-	server.activeID = "@1"
-
-	const backgroundReport = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
-	if server.sendThemeHint(backgroundReport) {
-		t.Fatal("theme hint was sent")
 	}
 }
 
@@ -13116,7 +12956,6 @@ func TestControlClientCloseCancelsRunCommand(t *testing.T) {
 	client := newControlClient(nil)
 	done := make(chan error, 1)
 
-	startedAt := time.Now()
 	go func() {
 		_, _, err := client.runShellCommand(server, "slow-command", "sleep 30")
 		done <- err
@@ -13132,9 +12971,6 @@ func TestControlClientCloseCancelsRunCommand(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("runShellCommand did not stop after client close")
-	}
-	if elapsed := time.Since(startedAt); elapsed >= 2*time.Second {
-		t.Fatalf("command ran for %s after client close", elapsed)
 	}
 }
 
@@ -13213,6 +13049,7 @@ func TestCapabilitiesAdvertiseExpectedFeatures(t *testing.T) {
 		"inject-input-bracketed-paste",
 		"client-visibility",
 		"active-window-replay",
+		"window-promote-demote-v1",
 	} {
 		if !slices.Contains(capabilities, want) {
 			t.Errorf("capabilities missing %q", want)

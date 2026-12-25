@@ -191,9 +191,7 @@ func TestAcpBridgeUpdatesAndBroadcastsSessionSetupOnOptionChanges(t *testing.T) 
 	_ = readTestAcpFrame(t, reader, conn) // rpc response itself
 	broadcast := readTestAcpFrame(t, reader, conn)
 	if broadcast.Type != "output" || broadcast.Sequence != 0 ||
-		!strings.Contains(string(broadcast.Data), `"currentModelId":"model-b"`) ||
-		!strings.Contains(string(broadcast.Data), `"id":"model","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}],"type":"select"`) &&
-			!strings.Contains(string(broadcast.Data), `"currentValue":"model-b"`) {
+		!strings.Contains(string(broadcast.Data), `"currentModelId":"model-b"`) {
 		t.Fatalf("broadcast setup after set_model = %#v (%s)", broadcast, broadcast.Data)
 	}
 	if !strings.Contains(string(broadcast.Data), `"currentValue":"model-b"`) {
@@ -346,7 +344,6 @@ func TestOrchestratorInitSessionSendsUnattendedCapabilitiesAndFallsBackToV1(t *t
 	}()
 
 	var initParams []map[string]any
-	providerErrCh := make(chan error, 1)
 	go func() {
 		scanner := bufio.NewScanner(providerInR)
 		for scanner.Scan() {
@@ -356,7 +353,6 @@ func TestOrchestratorInitSessionSendsUnattendedCapabilitiesAndFallsBackToV1(t *t
 				Params map[string]any  `json:"params"`
 			}
 			if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
-				providerErrCh <- err
 				return
 			}
 			switch msg.Method {
@@ -400,7 +396,6 @@ func TestOrchestratorInitSessionSendsUnattendedCapabilitiesAndFallsBackToV1(t *t
 				bridge.publish("output", resp, "", nil)
 			}
 		}
-		providerErrCh <- scanner.Err()
 	}()
 
 	clientConn, serverConn := net.Pipe()

@@ -4,17 +4,10 @@ import (
 	"bufio"
 	"encoding/json"
 	"net"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 )
-
-func TestWindowPromoteDemoteCapabilityAdvertised(t *testing.T) {
-	if !slices.Contains(capabilities, windowPromoteDemoteCapability) {
-		t.Fatalf("capabilities missing %q: %v", windowPromoteDemoteCapability, capabilities)
-	}
-}
 
 func TestPromoteTargetAcpSessionID(t *testing.T) {
 	const uuid = "11111111-1111-4111-8111-111111111111"

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -291,19 +290,5 @@ func TestAcpAuditHandshakeDeadlineClearedAfterHello(t *testing.T) {
 	assertTestDeadline(t, conn.readDeadlines, true)
 	if status := auditAcpStatus(t, peer, reader); status.State != "running" {
 		t.Fatalf("attached bridge state = %q", status.State)
-	}
-}
-
-func TestAcpAuditProviderCommandMatchesPlatform(t *testing.T) {
-	for _, shell := range []string{"cmd.exe", "powershell.exe", "pwsh.exe"} {
-		t.Run(shell, func(t *testing.T) {
-			t.Setenv("ComSpec", shell)
-			got := newAcpProviderCommand("echo hello")
-			want := newRunCommand("echo hello")
-			if got.Path != want.Path || !reflect.DeepEqual(got.Args, want.Args) ||
-				!reflect.DeepEqual(got.SysProcAttr, want.SysProcAttr) {
-				t.Fatalf("ACP command = %+v, want %+v", got, want)
-			}
-		})
 	}
 }

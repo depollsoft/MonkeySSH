@@ -207,7 +207,7 @@ func TestAcpWriterLeaseProbeReportsLiveWriterWithoutAttaching(t *testing.T) {
 	}
 	clock.Advance(10 * time.Second)
 
-	iphone, iphoneReader, probe := attachLeaseClient(t, bridge, "iPhone", testTokenIPhone, false)
+	iphone, _, probe := attachLeaseClient(t, bridge, "iPhone", testTokenIPhone, false)
 	if probe.CanSend || probe.Writer == nil || probe.Writer.Label != "iPad" ||
 		probe.Writer.IdleSeconds != 190 || probe.Bridge == nil {
 		t.Fatalf("probe hello = %#v (writer %#v)", probe, probe.Writer)
@@ -219,7 +219,6 @@ func TestAcpWriterLeaseProbeReportsLiveWriterWithoutAttaching(t *testing.T) {
 	// The probe gets nothing else, and the writer keeps its lease.
 	sendTestClientInput(t, iphone, testPromptInput)
 	_ = iphone.Close()
-	_ = iphoneReader
 	expectNoProviderLine(t, lines)
 	sendTestClientInput(t, ipad, testPromptInput)
 	if line := nextProviderLine(t, lines); line != testPromptInput {

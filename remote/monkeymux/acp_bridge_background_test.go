@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -168,9 +167,6 @@ func TestAcpBackgroundWorkIgnoresSessionLoadReplay(t *testing.T) {
 	if len(cmds) != 0 || len(watches) != 0 {
 		t.Fatalf("historical session/load must not populate live background work: cmds=%+v watches=%+v", cmds, watches)
 	}
-
-	// Keep net imported cleanly in case test helpers are split.
-	var _ net.Conn
 }
 
 func TestAcpBackgroundWorkTitleOnlyOneShotObjectOutputRetractAndSessionScope(t *testing.T) {

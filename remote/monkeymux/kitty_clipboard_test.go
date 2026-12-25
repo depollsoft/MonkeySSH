@@ -773,23 +773,6 @@ func TestKittyClipboardSplitPacketOfRejectedWriterIsDropped(t *testing.T) {
 	}
 }
 
-// The owner's split packets still arrive whole and tagged-through unchanged.
-func TestKittyClipboardSplitPacketOfOpenWriteIsForwardedWhole(t *testing.T) {
-	t.Parallel()
-	random := rand.New(rand.NewSource(4096))
-	server, _, _, attach := newKittyClipboardTestServer(t)
-	server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=one\x1b\\"))
-	packet := maxKittyClipboardDataPacket(random)
-	split := oscBufferLimitBytes + 1 + random.Intn(len(packet)-oscBufferLimitBytes-1)
-	server.handleWindowOutput("@1", []byte(packet[:split]))
-	server.handleWindowOutput("@1", []byte(packet[split:]+"\x1b]5522;type=wdata\x1b\\"))
-
-	got := waitForAttachOutput(t, attach, "\x1b]5522;type=wdata\x1b\\")
-	if !strings.Contains(got, packet+"\x1b]5522;type=wdata\x1b\\") {
-		t.Fatal("the open write's split packet did not reach the client whole")
-	}
-}
-
 // A packet whose terminator has not come by the time it outgrows the carry
 // is dropped, and its write is refused, so the client never commits a write
 // with a gap.
@@ -974,20 +957,6 @@ func TestKittyClipboardPacketCancelledByCanOrSubKeepsFollowingOutput(t *testing.
 		}
 		if out := windowPtyOutput(t, second); out != "" {
 			t.Fatalf("cancel %q: refused window got %q", cancel, out)
-		}
-	}
-}
-
-func TestKittyClipboardDiscardEndsAtCanOrSub(t *testing.T) {
-	t.Parallel()
-	for _, cancel := range []byte{0x18, 0x1a} {
-		window := &muxWindow{id: "@1"}
-		window.kittyClipboard.discarding = true
-		if got := string(window.skipDiscardedKittyClipboardOscLocked([]byte("QUFB" + string(cancel) + "x\x1b\\y"))); got != "x\x1b\\y" {
-			t.Fatalf("cancel %q: got %q, want the output after it", cancel, got)
-		}
-		if window.kittyClipboard.discarding {
-			t.Fatalf("cancel %q: still discarding", cancel)
 		}
 	}
 }

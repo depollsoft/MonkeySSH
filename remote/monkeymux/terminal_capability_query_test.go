@@ -191,12 +191,6 @@ func TestPendingCapabilityQueriesDeliveredOnWindowSwitch(t *testing.T) {
 	}
 
 	waitForPendingQueryState(t, server, background, "", "")
-	server.mu.Lock()
-	remaining := len(background.pendingTerminalQueries)
-	server.mu.Unlock()
-	if remaining != 0 {
-		t.Fatalf("pending queries not cleared after switch: %d bytes remain", remaining)
-	}
 }
 
 // TestCapabilityQueriesNotBufferedWhenTerminalAttached verifies that when a

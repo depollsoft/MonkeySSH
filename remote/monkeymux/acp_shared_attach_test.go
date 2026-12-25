@@ -1203,8 +1203,6 @@ func TestAcpSharedAttachForgetsAPromptTheProviderDidNotGet(t *testing.T) {
 
 const testCommandRequest = `{"jsonrpc":"2.0","id":"term-1","method":"terminal/create","params":{"sessionId":"s","command":"make"}}`
 
-const testSessionCancel = `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}`
-
 const (
 	testForkPrompt = `{"jsonrpc":"2.0","id":"prompt-fork","method":"session/prompt","params":{"sessionId":"fork","prompt":[{"type":"text","text":"in the fork"}]}}`
 	testWriteInS   = `{"jsonrpc":"2.0","id":"write-s","method":"fs/write_text_file","params":{"sessionId":"s","path":"/notes","content":"new"}}`

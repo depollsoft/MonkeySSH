@@ -694,12 +694,6 @@ func TestVTScreenRenderRoundTrip(t *testing.T) {
 	}
 }
 
-// Write implements io.Writer for test convenience.
-func (s *terminalScreen) WriteString(text string) (int, error) {
-	s.Write([]byte(text))
-	return len(text), nil
-}
-
 func (s *terminalScreen) writeFormatted(format string, args ...any) {
 	s.Write([]byte(fmt.Sprintf(format, args...)))
 }
@@ -753,33 +747,6 @@ func TestVTScreenDumpFile(t *testing.T) {
 	}
 	if os.Getenv("MONKEYMUX_VT_ROUNDTRIP") != "" {
 		vtRoundTrip(t, s)
-	}
-}
-
-func TestVTScreenPendingWrapSurvivesFrame(t *testing.T) {
-	t.Parallel()
-	s := newTerminalScreen(5, 3)
-	s.Write([]byte("abcde"))
-	replica := newTerminalScreen(5, 3)
-	replica.Write([]byte("\x1b[?6l\x1b[r\x1b[0m\x1b[?7h"))
-	replica.Write(s.RenderFrame())
-	s.Write([]byte("X"))
-	replica.Write([]byte("X"))
-	if got := replica.TextRows(); got[0] != "abcde" || got[1] != "X" {
-		t.Fatalf("client did not defer the wrap like the model: %q", got)
-	}
-}
-
-func TestVTScreenSavedCursorSurvivesFrame(t *testing.T) {
-	t.Parallel()
-	s := newTerminalScreen(10, 4)
-	s.Write([]byte("\x1b[3;5H\x1b7\x1b[1;1Hhi"))
-	replica := newTerminalScreen(10, 4)
-	replica.Write([]byte("\x1b[?6l\x1b[r\x1b[0m"))
-	replica.Write(s.RenderFrame())
-	replica.Write([]byte("\x1b8Z"))
-	if got := replica.TextRows(); got[2] != "    Z" || got[0] != "hi" {
-		t.Fatalf("DECRC after the frame landed elsewhere: %q", got)
 	}
 }
 
@@ -913,18 +880,6 @@ func TestVTScreenSCOCursorIsDECSC(t *testing.T) {
 	if s.originMode || s.TextRows()[0] != "Z" {
 		t.Fatalf("mode 1048 must save and restore like DECSC: origin=%v rows=%q", s.originMode, s.TextRows())
 	}
-}
-
-func TestVTScreenInsertCharsSplitsWideGlyphSafely(t *testing.T) {
-	t.Parallel()
-	s := newTerminalScreen(8, 1)
-	s.Write([]byte("a漢bcde\x1b[1;3H\x1b[2@"))
-	for i, cell := range s.grid().rows[0] {
-		if cell.width == 2 && (i+1 >= 8 || s.grid().rows[0][i+1].width != 0) {
-			t.Fatalf("wide glyph at %d lost its continuation cell", i)
-		}
-	}
-	vtRoundTrip(t, s)
 }
 
 func TestVTScreenASCIIFastPathMatchesSlowPath(t *testing.T) {

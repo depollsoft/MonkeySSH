@@ -49,15 +49,6 @@ func TestRestoreShellOverrideRequiresActiveWindowsConsoleProcess(t *testing.T) {
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	const codexID = "12345678-1234-4123-8123-123456789abc"
-	rolloutDir := filepath.Join(home, ".codex", "sessions", "2026", "12", "05")
-	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	rolloutPath := filepath.Join(rolloutDir, "rollout-2026-12-05T00-00-00-"+codexID+".jsonl")
-	if err := os.WriteFile(rolloutPath, []byte(`{"type":"session_meta","payload":{"id":"`+codexID+`","cwd":"`+cwd+`"}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 
 	started := time.Now().Add(-2 * time.Second)
 	previousTable := processTableForMetadata
@@ -73,9 +64,6 @@ func TestRestoreShellOverrideRequiresActiveWindowsConsoleProcess(t *testing.T) {
 	processStartedAtForMetadata = func(int) time.Time { return started }
 	processWorkingDirectoryForMetadata = func(int) string { return cwd }
 	processOpenFilePathsForMetadata = func(pid int) []string {
-		if pid == 101 {
-			return []string{rolloutPath}
-		}
 		return nil
 	}
 

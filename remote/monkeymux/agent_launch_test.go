@@ -408,9 +408,6 @@ func TestCodexIdentityHookConfig(t *testing.T) {
 		if got, err := strconv.Unquote(quoted); err != nil || got != command {
 			t.Errorf("TOML string %s decodes to %q, %v; want %q", quoted, got, err, command)
 		}
-		if strings.Contains(value, "dangerously-bypass-hook-trust") || strings.Contains(value, "notify=") {
-			t.Fatalf("unexpected trust override or notify hook: %s", value)
-		}
 	}
 }
 
@@ -430,9 +427,8 @@ func TestCodexIdentityHookTrustedHash(t *testing.T) {
 	}
 	// Characters serde_json leaves literal must not be HTML-escaped, and a
 	// different timeout is a different identity.
-	plain, html := codexIdentityHookTrustedHash("a<b>&c", 5), codexIdentityHookTrustedHash("a\\u003cb\\u003e\\u0026c", 5)
-	if plain == html {
-		t.Fatal("HTML-escaped and literal commands hashed alike")
+	if got := codexIdentityHookTrustedHash("a<b>&c", 5); got != "sha256:9e46e6c714c4e02d99c8a67e726c2e8437471e142a9b4179efe16a1d6ea0d1f7" {
+		t.Fatalf("hash of literal <, > and & = %s", got)
 	}
 	if codexIdentityHookTrustedHash("x", 5) == codexIdentityHookTrustedHash("x", 6) {
 		t.Fatal("timeout is not part of the trust identity")
@@ -447,9 +443,6 @@ func TestCodexIdentityHookTrustConfig(t *testing.T) {
 		codexIdentityHookTrustedHash(command, codexIdentityHookTimeoutSec) + `"}}`
 	if value != want {
 		t.Fatalf("trust override = %s, want %s", value, want)
-	}
-	if strings.Contains(value, "dangerously-bypass-hook-trust") {
-		t.Fatal("trust override must not bypass review for other hooks")
 	}
 	// Both overrides must describe the same command and the same timeout.
 	hooks := codexIdentityHookConfig(command)

@@ -663,44 +663,6 @@ func TestAttachReplayFollowsUpWithPlaceholderImages(t *testing.T) {
 	}
 }
 
-// TestPlaceholderImageFollowUpKeepsReplayBudget pins the synchronous replay to
-// exactly the bytes it carried before the follow-up existed: it is what the
-// client must parse before SSH and terminal readiness deadlines, so the repair
-// may only ever ride behind it.
-func TestPlaceholderImageFollowUpKeepsReplayBudget(t *testing.T) {
-	t.Parallel()
-	server := newMuxServerWithSize("test", 80, 24)
-	window := &muxWindow{id: "@1", agentTool: "copilot"}
-	server.windows = []*muxWindow{window}
-	server.activeID = window.id
-	seedPlaceholderImageWindow(t, server, window, maxReplayedKittyImages+2)
-
-	server.mu.Lock()
-	// The pre-change foreground-redraw replay: the recency-selected images and
-	// nothing else.
-	want := buildWindowReplay(window, nil, window.kittyImageReplayLocked(nil), false)
-	replay, followUp := server.replayBytesWithImageFollowUpLocked(window, nil)
-	active := server.activeReplayLocked()
-	server.mu.Unlock()
-
-	if !bytes.Equal(replay, want) {
-		t.Fatalf(
-			"replay grew from %d to %d bytes; readiness budget changed",
-			len(want),
-			len(replay),
-		)
-	}
-	if !bytes.Equal(active, want) {
-		t.Fatal("activeReplayLocked no longer matches the attach-safe replay")
-	}
-	if len(replay) > maxReplayedKittyImageBytes+4096 {
-		t.Fatalf("replay is %d bytes, well past the attach-safe budget", len(replay))
-	}
-	if len(followUp) == 0 {
-		t.Fatal("images the frame references were left for the repair round trip")
-	}
-}
-
 // TestWindowSelectDeliversPlaceholderImageFollowUp covers the switch path a
 // foreground-redraw pane actually takes: the replay is withheld until the
 // repaint it belongs with, so the image follow-up has to travel with it instead

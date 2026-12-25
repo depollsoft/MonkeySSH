@@ -373,9 +373,6 @@ func TestPushAttendanceSkipsTheWatchingDeviceOnly(t *testing.T) {
 	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
 	// A desktop attach without presence never suppresses anyone.
 	registerTestAttachClient(t, h.server, &recordingConn{}, "desktop-client", 80, 24)
-	h.server.mu.Lock()
-	h.server.activeID = "@1"
-	h.server.mu.Unlock()
 	h.presence(t, phone, "phone-client", true)
 
 	h.raise("@1", pushKindPermission)
@@ -473,9 +470,6 @@ func TestPushAttendanceGraceAndPresenceExpiry(t *testing.T) {
 	phone := newPushTestDevice(t, 1)
 	h.register(t, phone)
 	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
-	h.server.mu.Lock()
-	h.server.activeID = "@1"
-	h.server.mu.Unlock()
 	h.presence(t, phone, "phone-client", true)
 
 	// Leaving the app keeps the window suppressed for 30 seconds.
@@ -520,9 +514,6 @@ func TestPushAlertIsSkippedWhenAnyDeviceWatches(t *testing.T) {
 	h.register(t, phone)
 	h.register(t, tablet)
 	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
-	h.server.mu.Lock()
-	h.server.activeID = "@1"
-	h.server.mu.Unlock()
 	h.presence(t, phone, "phone-client", true)
 
 	h.raise("@1", pushKindAlert)
@@ -573,9 +564,6 @@ func TestPushUnregisteredAndBadTicketsDropTheRegistration(t *testing.T) {
 			tablet := newPushTestDevice(t, 2)
 			h.register(t, phone)
 			h.register(t, tablet)
-			h.endpoint.mu.Lock()
-			h.endpoint.statuses = []int{status, http.StatusAccepted}
-			h.endpoint.mu.Unlock()
 			// Only the phone's request fails; send to it alone first.
 			h.notifier.deliver(pushJob{deviceID: phone.id, hostRef: phone.record.HostRef, session: "work", alerts: pushAlertAny, ticket: phone.record.Ticket, kind: "alert", collapse: "c", payload: "p"})
 			ids := h.registeredIDs(t)
@@ -1097,9 +1085,6 @@ func TestPushSharedBridgeKeepsTheOriginatingSession(t *testing.T) {
 	phone := newPushTestDevice(t, 1)
 	h.register(t, phone)
 	registerTestAttachClient(t, h.server, &recordingConn{}, "phone", 80, 24)
-	h.server.mu.Lock()
-	h.server.activeID = "@1"
-	h.server.mu.Unlock()
 	paramsA := json.RawMessage(`{"sessionId":"chat-a"}`)
 	paramsB := json.RawMessage(`{"sessionId":"chat-b"}`)
 	chatA := pushNativeChat{bridgeID, acpPushSessionRef(paramsA)}

@@ -25,7 +25,6 @@ func bindingTestStore(t *testing.T, tool string) (string, func(string, string, t
 	t.Cleanup(func() { processTableForMetadata = originalTable })
 	home := t.TempDir()
 	setTestHomeDir(t, home)
-	t.Setenv("USERPROFILE", home)
 	cwd := filepath.Join(home, "project")
 	if err := os.MkdirAll(cwd, 0700); err != nil {
 		t.Fatal(err)
@@ -123,9 +122,7 @@ func TestAgentSessionBindingSequentialWindowsAndResume(t *testing.T) {
 			}
 			snapshot := s.restoreSnapshot()
 			// No live processes are needed to retain an exact binding at enrichment.
-			original := processTableForMetadata
 			processTableForMetadata = func() map[int]processInfo { return nil }
-			t.Cleanup(func() { processTableForMetadata = original })
 			enrichRestoreWithAgentSessionIDs(snapshot)
 			prefixes := map[string]string{"codex": "codex resume", "claude": "claude --resume", "opencode": "opencode --session", "cursor-agent": "cursor-agent --resume", "antigravity": "agy --conversation"}
 			for i, state := range snapshot.Windows {
@@ -844,11 +841,10 @@ func TestAgentSessionBindingWatchLivesUntilProcessExit(t *testing.T) {
 			if !w.agentSessionWatch.exited || !w.agentSessionWatch.done {
 				t.Fatal("exited process kept watching")
 			}
-			cached := s.agentSessionBindings.stores[tool].at
 			bindingTestNextPoll(s, w)
 			expected := s.agentSessionBindings.stores[tool].at
 			s.refreshAgentSessionBinding(w.id)
-			if s.agentSessionBindings.stores[tool].at != expected || cached.IsZero() {
+			if s.agentSessionBindings.stores[tool].at != expected {
 				t.Fatal("exited watch read the store")
 			}
 		})

@@ -1169,12 +1169,6 @@ func TestHandoffRefusesUnknownScope(t *testing.T) {
 	}
 }
 
-func TestCommandRepointsForwardedAgentExcludesHandoffServer(t *testing.T) {
-	if commandRepointsForwardedAgent(handoffSubcommand) {
-		t.Fatal("mcp-handoff must not repoint the forwarded SSH agent")
-	}
-}
-
 func TestHandoffAutoApproveIsSessionScopedAndDowngradesChildren(t *testing.T) {
 	child := newHandoffTestAgent(t, "Done.")
 	rig := newHandoffTestRig(t, "")
