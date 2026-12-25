@@ -493,7 +493,8 @@ List<AcpDiff> extractAcpDiffsFromText(String output) {
   if (gitDiffStarts.length > 1) {
     final diffs = <AcpDiff>[];
     for (var i = 0; i < gitDiffStarts.length; i++) {
-      final start = gitDiffStarts[i];
+      // The first diff keeps the text before it, as a single diff does.
+      final start = diffs.isEmpty ? 0 : gitDiffStarts[i];
       final end = i + 1 < gitDiffStarts.length
           ? gitDiffStarts[i + 1]
           : output.length;
@@ -513,7 +514,7 @@ List<AcpDiff> extractAcpDiffsFromText(String output) {
   if (fileHeaderStarts.length > 1) {
     final diffs = <AcpDiff>[];
     for (var i = 0; i < fileHeaderStarts.length; i++) {
-      final start = fileHeaderStarts[i];
+      final start = diffs.isEmpty ? 0 : fileHeaderStarts[i];
       final end = i + 1 < fileHeaderStarts.length
           ? fileHeaderStarts[i + 1]
           : output.length;

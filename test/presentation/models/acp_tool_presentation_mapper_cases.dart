@@ -262,6 +262,35 @@ void registerAcpToolPresentationMapperTests() {
       },
     );
 
+    for (final (name, header) in [
+      ('git diffs', (String file) => 'diff --git a/$file b/$file\n'),
+      ('plain diffs', (String file) => ''),
+    ]) {
+      test('keeps the text before several $name', () {
+        String diff(String file) =>
+            '${header(file)}--- a/$file\n+++ b/$file\n@@ -1 +1 @@\n-one\n+two\n';
+        final call = _mapOne(
+          AcpToolCallEntry(
+            toolCallId: 'status-and-diff',
+            order: 0,
+            toolKind: AcpToolKind.execute,
+            status: AcpToolStatus.completed,
+            content: [
+              AcpToolContentBlock(
+                content: AcpTextContent(
+                  'On branch main\n${diff('a.txt')}${diff('b.txt')}',
+                ),
+              ),
+            ],
+          ),
+        );
+
+        expect(call.diffs.map((d) => d.path), ['a.txt', 'b.txt']);
+        expect(call.diffs.first.unifiedDiff, startsWith('On branch main\n'));
+        expect(call.diffs.last.unifiedDiff, isNot(contains('On branch main')));
+      });
+    }
+
     test(
       'parses multi-file diff --git output and Codex apply_patch format',
       () {
