@@ -21,12 +21,8 @@ import 'package:monkeyssh/presentation/widgets/adaptive_button_row.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
 import '../../helpers/permission_channel_test_helper.dart';
+import '../../helpers/test_fixtures.dart' show TestAuthStateNotifier;
 import '../../support/settings_import_test_helpers.dart' show FakeAuthService;
-
-class _TestAuth extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unlocked;
-}
 
 class _FakeController extends PushNotificationController {
   _FakeController(this.initial);
@@ -127,7 +123,7 @@ Future<_FakeController> _pump(
           databaseProvider.overrideWithValue(db),
           authServiceProvider.overrideWithValue(FakeAuthService()),
         ],
-        authStateProvider.overrideWith(_TestAuth.new),
+        authStateProvider.overrideWith(TestAuthStateNotifier.new),
         pushNotificationsAvailableProvider.overrideWithValue(available),
         pushNotificationControllerProvider.overrideWith(() => controller),
         allHostsProvider.overrideWith(

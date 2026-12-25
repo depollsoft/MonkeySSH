@@ -40,6 +40,7 @@ import 'package:webview_flutter_platform_interface/webview_flutter_platform_inte
 
 import '../../helpers/mocks.dart';
 import '../../helpers/preview_webview.dart';
+import '../../helpers/test_directory.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/tooltip_finder.dart';
 import '../../support/fake_acp_session_manager.dart';
@@ -63,11 +64,6 @@ class _LinkLauncher extends UrlLauncherPlatform {
     opened.add(url);
     return true;
   }
-}
-
-class _UnlockedForShare extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unlocked;
 }
 
 class _MockSftpClient extends Mock implements SftpClient {
@@ -527,7 +523,7 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
       overrides: [
         databaseProvider.overrideWithValue(db),
         if (shareManager != null) ...[
-          authStateProvider.overrideWith(_UnlockedForShare.new),
+          authStateProvider.overrideWith(TestAuthStateNotifier.new),
           acpSessionManagerProvider.overrideWithValue(shareManager),
           allHostsProvider.overrideWith(
             (_) => Stream.value([
@@ -1684,7 +1680,9 @@ void main() {
             session: session,
             active: active,
             remoteFileService: files,
-            overrides: [authStateProvider.overrideWith(_UnlockedForShare.new)],
+            overrides: [
+              authStateProvider.overrideWith(TestAuthStateNotifier.new),
+            ],
             child: IncomingShareScope(
               item: item,
               destination: const ShareDestination.host(1, upload: true),
@@ -1781,7 +1779,9 @@ void main() {
         _buildSftpTestApp(
           session: session,
           remoteFileService: files,
-          overrides: [authStateProvider.overrideWith(_UnlockedForShare.new)],
+          overrides: [
+            authStateProvider.overrideWith(TestAuthStateNotifier.new),
+          ],
           child: IncomingShareScope(
             item: item,
             destination: const ShareDestination.host(1, upload: true),
@@ -2565,10 +2565,7 @@ void main() {
       testWidgets('video export preserves bytes and cleans up: $destination', (
         tester,
       ) async {
-        final cacheDirectory = Directory.systemTemp.createTempSync(
-          'sftp-export-test-',
-        );
-        addTearDown(() => cacheDirectory.deleteSync(recursive: true));
+        final cacheDirectory = createTestDirectory('sftp-export-test-');
         final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
           ..writeAsBytesSync([1, 2, 3]);
         final large =
@@ -2689,10 +2686,9 @@ void main() {
       testWidgets(
         'android streamed save writes to Files instead of share sheet: $scenario',
         (tester) async {
-          final cacheDirectory = Directory.systemTemp.createTempSync(
+          final cacheDirectory = createTestDirectory(
             'sftp-stream-export-test-',
           );
-          addTearDown(() => cacheDirectory.deleteSync(recursive: true));
           final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
             ..writeAsBytesSync([1, 2, 3]);
           final large = scenario == 'large';
@@ -2778,10 +2774,7 @@ void main() {
     testWidgets(
       'android Open/Share button still opens share sheet when stream save is supported',
       (tester) async {
-        final cacheDirectory = Directory.systemTemp.createTempSync(
-          'sftp-explicit-share-test-',
-        );
-        addTearDown(() => cacheDirectory.deleteSync(recursive: true));
+        final cacheDirectory = createTestDirectory('sftp-explicit-share-test-');
         final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
           ..writeAsBytesSync([1, 2, 3]);
         final picker = _SftpFilePicker()
@@ -2842,10 +2835,7 @@ void main() {
     testWidgets(
       'video preview defers cache cleanup until in-flight streamed save finishes',
       (tester) async {
-        final cacheDirectory = Directory.systemTemp.createTempSync(
-          'sftp-dispose-export-test-',
-        );
-        addTearDown(() => cacheDirectory.deleteSync(recursive: true));
+        final cacheDirectory = createTestDirectory('sftp-dispose-export-test-');
         final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
           ..writeAsBytesSync([9, 8, 7, 6]);
         final streamGate = Completer<void>();

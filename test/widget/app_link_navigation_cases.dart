@@ -38,19 +38,7 @@ import '../helpers/fake_push_messaging_gateway.dart';
 import '../helpers/mocks.dart';
 import '../helpers/notification_fakes.dart';
 import '../helpers/recording_diagnostics_logger.dart';
-
-class _TestAuth extends AuthStateNotifier {
-  _TestAuth(this._initial);
-
-  final AuthState _initial;
-
-  @override
-  AuthState build() => _initial;
-
-  AuthState get current => state;
-
-  set current(AuthState next) => state = next;
-}
+import '../helpers/test_fixtures.dart' show TestAuthStateNotifier;
 
 /// Connects instantly, as a stand-in for the SSH session layer.
 class _InstantSessions extends ActiveSessionsNotifier {
@@ -264,12 +252,12 @@ void registerWidgetAppLinkNavigationTests() {
       links.dispose();
     });
 
-    Future<_TestAuth> pumpBridge(
+    Future<TestAuthStateNotifier> pumpBridge(
       WidgetTester tester, {
       AuthState authState = AuthState.notConfigured,
       FakePushMessagingGateway? push,
     }) async {
-      final auth = _TestAuth(authState);
+      final auth = TestAuthStateNotifier(authState);
       Widget app = AppLinkNavigationBridge(
         child: MaterialApp.router(
           theme: FluttyTheme.dark,

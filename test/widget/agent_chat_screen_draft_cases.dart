@@ -34,13 +34,6 @@ import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
 
-class _ShareAuth extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.locked;
-
-  void unlock() => state = AuthState.unlocked;
-}
-
 class _NoBridges extends ConnectionBridgeMetadataNotifier {
   @override
   HostBridgeMetadata build() => HostBridgeMetadata.empty;
@@ -70,7 +63,7 @@ class _PromptRecordingManager extends FakeAcpSessionManager {
 ProviderContainer _container(
   SettingsService settings,
   AcpSessionManager manager, {
-  _ShareAuth? auth,
+  TestAuthStateNotifier? auth,
   DateTime Function()? now,
 }) {
   final ssh = _MockSshService();
@@ -140,7 +133,7 @@ void registerWidgetAgentChatScreenDraftTests() {
       testWidgets('a $prefix command draft keeps the incoming share pending', (
         tester,
       ) async {
-        final auth = _ShareAuth();
+        final auth = TestAuthStateNotifier(AuthState.locked);
         final manager = _PromptRecordingManager(
           sessions: [fakeAcpSession(title: 'Target chat')],
         );
@@ -168,7 +161,7 @@ void registerWidgetAgentChatScreenDraftTests() {
         await tester.pumpAndSettle();
         final pending = '${prefix}pending';
         await tester.enterText(find.byType(TextField), pending);
-        auth.unlock();
+        auth.current = AuthState.unlocked;
         await tester.pumpAndSettle();
         await tester.tap(find.text('Target chat').last);
         await tester.pumpAndSettle();
@@ -214,7 +207,7 @@ void registerWidgetAgentChatScreenDraftTests() {
     testWidgets(
       'cold and warm shares wait for unlock, append once and never auto-send',
       (tester) async {
-        final auth = _ShareAuth();
+        final auth = TestAuthStateNotifier(AuthState.locked);
         final manager = _PromptRecordingManager(
           sessions: [
             fakeAcpSession(
@@ -259,7 +252,7 @@ void registerWidgetAgentChatScreenDraftTests() {
         final composer =
             tester.widget<AcpComposer>(find.byType(AcpComposer)).controller
               ..setText('Keep me  ');
-        auth.unlock();
+        auth.current = AuthState.unlocked;
         await tester.pumpAndSettle();
         expect(find.text('shot.png'), findsOneWidget);
         await tester.tap(find.text('Target agent').last);
@@ -332,7 +325,7 @@ void registerWidgetAgentChatScreenDraftTests() {
     testWidgets(
       'locking removes only the share picker and unlock starts a fresh choice',
       (tester) async {
-        final auth = _ShareAuth();
+        final auth = TestAuthStateNotifier(AuthState.locked);
         final manager = _PromptRecordingManager();
         addTearDown(manager.dispose);
         tester.binding.handleAppLifecycleStateChanged(
@@ -363,7 +356,7 @@ void registerWidgetAgentChatScreenDraftTests() {
               home: Scaffold(
                 body: Center(
                   child: FilledButton(
-                    onPressed: auth.unlock,
+                    onPressed: () => auth.current = AuthState.unlocked,
                     child: const Text('Unlock'),
                   ),
                 ),
@@ -414,7 +407,7 @@ void registerWidgetAgentChatScreenDraftTests() {
         appNavigatorKey.currentState!.pop(ShareDestination.agent(fakeAcpKey()));
         auth
           ..lockForAutoLock()
-          ..unlock();
+          ..current = AuthState.unlocked;
         await tester.pumpAndSettle();
         expect(pulls, 1);
         expect(find.text('pending link'), findsOneWidget);
@@ -437,7 +430,7 @@ void registerWidgetAgentChatScreenDraftTests() {
     testWidgets(
       'share review is revoked on lock and on expiry across suspension',
       (tester) async {
-        final auth = _ShareAuth();
+        final auth = TestAuthStateNotifier(AuthState.locked);
         final manager = _PromptRecordingManager(
           sessions: [fakeAcpSession(title: 'Review target')],
         );
@@ -469,7 +462,7 @@ void registerWidgetAgentChatScreenDraftTests() {
           ),
         );
         for (final label in ['Review shared text', 'Upload shared file?']) {
-          auth.unlock();
+          auth.current = AuthState.unlocked;
           await tester.pumpAndSettle();
           await tester.tap(find.text('Review target').last);
           await tester.pumpAndSettle();
@@ -513,7 +506,7 @@ void registerWidgetAgentChatScreenDraftTests() {
     testWidgets(
       'replacing the owning page releases the next share without a pop',
       (tester) async {
-        final auth = _ShareAuth();
+        final auth = TestAuthStateNotifier(AuthState.locked);
         final manager = _PromptRecordingManager(
           sessions: [fakeAcpSession(title: 'Active agent')],
         );
@@ -537,7 +530,7 @@ void registerWidgetAgentChatScreenDraftTests() {
             shares: true,
           ),
         );
-        auth.unlock();
+        auth.current = AuthState.unlocked;
         await tester.pumpAndSettle();
         await tester.tap(find.text('Active agent').last);
         await tester.pumpAndSettle();
@@ -558,7 +551,7 @@ void registerWidgetAgentChatScreenDraftTests() {
     testWidgets(
       'leaving an embedded destination reoffers the same share without a route pop',
       (tester) async {
-        final auth = _ShareAuth();
+        final auth = TestAuthStateNotifier(AuthState.locked);
         final manager = _PromptRecordingManager(
           sessions: [fakeAcpSession(title: 'Embedded agent')],
         );
@@ -610,7 +603,7 @@ void registerWidgetAgentChatScreenDraftTests() {
             ),
           ),
         );
-        auth.unlock();
+        auth.current = AuthState.unlocked;
         await tester.pumpAndSettle();
         await tester.tap(find.text('Embedded agent').last);
         await tester.pumpAndSettle();
@@ -633,7 +626,7 @@ void registerWidgetAgentChatScreenDraftTests() {
     testWidgets(
       'Back in an already open chat discards the share and releases the next one',
       (tester) async {
-        final auth = _ShareAuth();
+        final auth = TestAuthStateNotifier(AuthState.locked);
         final manager = _PromptRecordingManager(
           sessions: [fakeAcpSession(title: 'Current agent')],
         );
@@ -675,7 +668,7 @@ void registerWidgetAgentChatScreenDraftTests() {
           ),
         );
         await tester.pumpAndSettle();
-        auth.unlock();
+        auth.current = AuthState.unlocked;
         await tester.pumpAndSettle();
         expect(find.text('discard this'), findsOneWidget);
         await tester.tap(find.text('Current agent').last);

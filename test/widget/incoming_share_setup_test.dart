@@ -47,13 +47,6 @@ import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
 
-class _Auth extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unlocked;
-
-  void unlock() => state = AuthState.unlocked;
-}
-
 class _Hosts extends FakeHostRepository {
   _Hosts(HostEditFixture fixture, this.hosts)
     : super(
@@ -125,7 +118,7 @@ class _Flow {
   final List<AcpRecentSessionRef> recents;
   late final FakeAcpSessionManager manager;
   final bool withHost;
-  final auth = _Auth();
+  final auth = TestAuthStateNotifier();
   final items = <FutureOr<Map<String, Object>>>[];
   int pulls = 0;
   late final _Hosts hosts;
@@ -294,7 +287,7 @@ void main() {
       flow.auth.lockForAutoLock();
       await _transition(tester);
       expect(find.byType(IncomingSharePicker), findsNothing);
-      flow.auth.unlock();
+      flow.auth.current = AuthState.unlocked;
       await _transition(tester);
       await tester.tap(find.text('Add Host'));
       await _transition(tester);
@@ -304,7 +297,7 @@ void main() {
       );
       flow.auth.lockForAutoLock();
       await _transition(tester);
-      flow.auth.unlock();
+      flow.auth.current = AuthState.unlocked;
       await _transition(tester);
       expect(find.byType(HostEditScreen), findsOneWidget);
       expect(find.byType(IncomingSharePicker), findsNothing);
@@ -527,7 +520,7 @@ void main() {
         expect(flow.manager.reconnects, hasLength(1));
         expect(flow.manager.sentPrompts, isEmpty);
         if (lock) {
-          flow.auth.unlock();
+          flow.auth.current = AuthState.unlocked;
           await _transition(tester);
           expect(find.byType(IncomingSharePicker), findsOneWidget);
           await tester.tap(find.text('Discard'));
@@ -782,7 +775,7 @@ void main() {
             AppLifecycleState.resumed,
           );
         } else {
-          flow.auth.unlock();
+          flow.auth.current = AuthState.unlocked;
         }
         await _transition(tester);
         expect(picker, findsOneWidget);
@@ -1017,7 +1010,7 @@ void main() {
         expect(flow.pulls, 1);
         expect(writes, 1);
         if (locked) {
-          flow.auth.unlock();
+          flow.auth.current = AuthState.unlocked;
         } else {
           tester.binding.handleAppLifecycleStateChanged(
             AppLifecycleState.resumed,

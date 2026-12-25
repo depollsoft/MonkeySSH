@@ -145,6 +145,8 @@ import '../../helpers/view_size.dart';
 import '../../support/fake_acp_session_manager.dart';
 import '../../support/fake_agent_worktree.dart';
 import '../../support/fake_git_working_tree_service.dart';
+import '../../support/settings_import_test_helpers.dart'
+    show MockAuthStateNotifier;
 
 const _deleteDetectionMarker = '\u200B\u200B';
 const _fastSettleStep = Duration(milliseconds: 200);
@@ -1006,11 +1008,6 @@ class _RecordingPortForwardBrowserPageState
 }
 
 class _PushGateway extends Mock implements PushMessagingGateway {}
-
-class _UnlockedAuth extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.notConfigured;
-}
 
 // Completes 'git ch' to 'git checkout '.
 const _checkoutSuggestion = ShellCompletionSuggestion(
@@ -11383,7 +11380,7 @@ void registerTerminalScreenTests({
                   monkeyMuxServiceProvider.overrideWithValue(mux),
                   acpSessionManagerProvider.overrideWithValue(manager),
                   routerProvider.overrideWithValue(router),
-                  authStateProvider.overrideWith(_UnlockedAuth.new),
+                  authStateProvider.overrideWith(MockAuthStateNotifier.new),
                   pushNotificationsAvailableProvider.overrideWithValue(true),
                   pushMessagingGatewayProvider.overrideWithValue(gateway),
                   pushNotificationControllerProvider.overrideWith(
@@ -14955,7 +14952,9 @@ void registerTerminalScreenTests({
           acpSessionManager: manager,
           monetizationState: freeMonetizationState,
           // Nothing is remembered while the app could be locked.
-          overrides: [authStateProvider.overrideWith(_UnlockedAuth.new)],
+          overrides: [
+            authStateProvider.overrideWith(MockAuthStateNotifier.new),
+          ],
         );
 
         void publish(TmuxWindow window) {

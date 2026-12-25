@@ -15,6 +15,7 @@ import 'package:monkeyssh/presentation/widgets/file_picker_helpers.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart' show TestAuthStateNotifier;
 
 class _MockXFile extends Mock implements XFile {}
 
@@ -59,11 +60,6 @@ class _TransferFilePicker extends FilePickerPlatform {
   }) => save!(bytes);
 }
 
-class _UnlockedAuthStateNotifier extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unlocked;
-}
-
 /// Registers tests from transfer_screen_test.dart.
 void registerPresentationScreensTransferScreenTests() {
   group('transfer_screen', () {
@@ -74,9 +70,7 @@ void registerPresentationScreensTransferScreenTests() {
     setUp(() {
       authService = MockAuthService();
       container = ProviderContainer(
-        overrides: [
-          authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
-        ],
+        overrides: [authStateProvider.overrideWith(TestAuthStateNotifier.new)],
       );
     });
 

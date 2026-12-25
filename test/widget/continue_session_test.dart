@@ -70,14 +70,6 @@ class _DelayedTheme extends TerminalThemeService {
   }
 }
 
-class _Auth extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unlocked;
-
-  AuthState get current => state;
-  set current(AuthState value) => state = value;
-}
-
 class _Sessions extends TestActiveSessionsNotifier {
   _Sessions(List<SshSession> sessions) : super(sessions: sessions);
 
@@ -260,7 +252,7 @@ void main() {
   late _Terminal first;
   late _Terminal second;
   late FakeAcpSessionManager manager;
-  late _Auth auth;
+  late TestAuthStateNotifier auth;
   late _Sessions sessions;
   late ProviderContainer container;
   late StreamController<MonkeyMuxSessionWindowState> changes;
@@ -275,7 +267,7 @@ void main() {
     AcpSessionManager? chatManager,
   }) {
     sessions = _Sessions(initialSessions ?? (cold ? [] : [first, second]));
-    auth = _Auth();
+    auth = TestAuthStateNotifier();
     return ProviderContainer.test(
       overrides: [
         databaseProvider.overrideWithValue(db),

@@ -28,6 +28,8 @@ import 'package:monkeyssh/presentation/widgets/system_bottom_inset.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../helpers/mocks.dart';
+import '../support/settings_import_test_helpers.dart'
+    show MockAuthStateNotifier;
 
 class _Notifications extends Mock implements LocalNotificationService {}
 
@@ -41,11 +43,6 @@ class _Monetization extends Mock implements MonetizationService {}
 class _AuthLifecycle extends Mock implements AuthLifecycleController {}
 
 class _AcpLifecycle extends Mock implements AcpLifecycleService {}
-
-class _AuthState extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.notConfigured;
-}
 
 class _Sessions extends ActiveSessionsNotifier {
   _Sessions(this.calls);
@@ -145,7 +142,7 @@ void registerAppTests() {
                 ),
                 hostRepositoryProvider.overrideWithValue(hosts),
                 monetizationServiceProvider.overrideWithValue(monetization),
-                authStateProvider.overrideWith(_AuthState.new),
+                authStateProvider.overrideWith(MockAuthStateNotifier.new),
                 authLifecycleControllerProvider.overrideWithValue(auth),
                 acpLifecycleServiceProvider.overrideWithValue(acp),
                 activeSessionsProvider.overrideWith(() => _Sessions(calls)),

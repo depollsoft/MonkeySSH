@@ -21,24 +21,14 @@ import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
+import '../helpers/test_fixtures.dart' show TestAuthStateNotifier;
+
 typedef _Harness = ({
   ProviderContainer container,
   _FakeActiveSessionsNotifier sessions,
-  _TestAuthStateNotifier auth,
+  TestAuthStateNotifier auth,
   OpenHostsRestoreController controller,
 });
-
-class _TestAuthStateNotifier extends AuthStateNotifier {
-  _TestAuthStateNotifier(this._initial);
-
-  final AuthState _initial;
-
-  @override
-  AuthState build() => _initial;
-
-  AuthState get authState => state;
-  set authState(AuthState next) => state = next;
-}
 
 class _MockMonetizationService extends Mock implements MonetizationService {}
 
@@ -325,7 +315,7 @@ void registerOpenHostsRestoreControllerTests() {
       onConnect,
     }) {
       late _FakeActiveSessionsNotifier sessions;
-      late _TestAuthStateNotifier auth;
+      late TestAuthStateNotifier auth;
       final container = ProviderContainer(
         overrides: [
           databaseProvider.overrideWithValue(db),
@@ -335,7 +325,7 @@ void registerOpenHostsRestoreControllerTests() {
           ),
           monetizationServiceProvider.overrideWithValue(monetization),
           authStateProvider.overrideWith(
-            () => auth = _TestAuthStateNotifier(initialAuth),
+            () => auth = TestAuthStateNotifier(initialAuth),
           ),
           activeSessionsProvider.overrideWith(
             () => sessions = _FakeActiveSessionsNotifier(onConnect: onConnect),
@@ -553,19 +543,19 @@ void registerOpenHostsRestoreControllerTests() {
         await run.controller.flushForTesting();
         expect(run.sessions.connectCalls, isEmpty);
 
-        run.auth.authState = AuthState.locked;
+        run.auth.current = AuthState.locked;
         await run.controller.flushForTesting();
         expect(run.sessions.connectCalls, isEmpty);
 
-        run.auth.authState = AuthState.unlocked;
+        run.auth.current = AuthState.unlocked;
         await run.controller.flushForTesting();
         expect(run.sessions.connectCalls.map((call) => call.hostId), [
           hostA.id,
         ]);
 
         // Re-locking and unlocking later in the same run must not re-trigger.
-        run.auth.authState = AuthState.locked;
-        run.auth.authState = AuthState.unlocked;
+        run.auth.current = AuthState.locked;
+        run.auth.current = AuthState.unlocked;
         await run.controller.flushForTesting();
         expect(run.sessions.connectCalls, hasLength(1));
       },

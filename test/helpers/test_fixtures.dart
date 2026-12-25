@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
+import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/home_screen_shortcut_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/transfer_intent_service.dart';
@@ -44,6 +45,20 @@ MockMonetizationService createMockMonetizationService({
 class ClosableMockSshClient extends MockSshClient {
   @override
   Future<void> close() async {}
+}
+
+/// An [AuthStateNotifier] that starts at [initial] and changes only when a test
+/// sets [current].
+class TestAuthStateNotifier extends AuthStateNotifier {
+  TestAuthStateNotifier([this.initial = AuthState.unlocked]);
+
+  final AuthState initial;
+
+  @override
+  AuthState build() => initial;
+
+  AuthState get current => state;
+  set current(AuthState value) => state = value;
 }
 
 /// Configurable [ActiveSessionsNotifier] for widget tests that need zero, one,

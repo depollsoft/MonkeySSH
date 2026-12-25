@@ -11,6 +11,8 @@ import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/keys_screen.dart';
 import 'package:monkeyssh/presentation/widgets/key_details_sheet.dart';
 
+import '../helpers/test_fixtures.dart' show TestAuthStateNotifier;
+
 final _testKey = SshKey(
   id: 1,
   name: 'My Ed25519 Key',
@@ -40,15 +42,6 @@ class _FakeKeyRevealAuthService extends AuthService {
   Future<bool> verifyPin(String pin) async => pin == '123456';
 }
 
-class _FixedAuthStateNotifier extends AuthStateNotifier {
-  _FixedAuthStateNotifier(this._state);
-
-  final AuthState _state;
-
-  @override
-  AuthState build() => _state;
-}
-
 ProviderScope _buildKeyScreen({
   AuthService? authService,
   AuthState authState = AuthState.notConfigured,
@@ -59,7 +52,7 @@ ProviderScope _buildKeyScreen({
     authServiceProvider.overrideWithValue(
       authService ?? _FakeKeyRevealAuthService(),
     ),
-    authStateProvider.overrideWith(() => _FixedAuthStateNotifier(authState)),
+    authStateProvider.overrideWith(() => TestAuthStateNotifier(authState)),
   ],
   child: MaterialApp(
     theme: FluttyTheme.light,
