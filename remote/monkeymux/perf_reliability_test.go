@@ -154,7 +154,7 @@ func TestInjectInputQueueOverflowReturnsError(t *testing.T) {
 	server.windows = []*muxWindow{window}
 	server.activeID = window.id
 
-	if err := server.enqueueWindowInjectedInput("@1", []byte("123456"), false, nil); err != nil {
+	if err := server.enqueueWindowInjectedInputWithSubmit("@1", []byte("123456"), false, false, 0, false, nil); err != nil {
 		t.Fatalf("first enqueue failed: %v", err)
 	}
 	select {
@@ -163,10 +163,10 @@ func TestInjectInputQueueOverflowReturnsError(t *testing.T) {
 		t.Fatal("first write did not start")
 	}
 	// Now queue is empty while first write is in flight; fill the queue to limit.
-	if err := server.enqueueWindowInjectedInput("@1", []byte("123456"), false, nil); err != nil {
+	if err := server.enqueueWindowInjectedInputWithSubmit("@1", []byte("123456"), false, false, 0, false, nil); err != nil {
 		t.Fatalf("second enqueue failed: %v", err)
 	}
-	if err := server.enqueueWindowInjectedInput("@1", []byte("123456"), false, nil); err != errWindowInputQueueFull {
+	if err := server.enqueueWindowInjectedInputWithSubmit("@1", []byte("123456"), false, false, 0, false, nil); err != errWindowInputQueueFull {
 		t.Fatalf("overflow enqueue err = %v, want %v", err, errWindowInputQueueFull)
 	}
 }

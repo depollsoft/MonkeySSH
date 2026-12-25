@@ -54,7 +54,7 @@ func TestServerShutdownSurvivesPendingWindowList(t *testing.T) {
 		defer close(done)
 		server.handleConnection(serverConn)
 	}()
-	if err := sendServerShutdown(clientConn, "upgrade"); err != nil {
+	if err := sendServerShutdownWithTimeout(clientConn, "upgrade", socketTimeout, false); err != nil {
 		t.Fatal(err)
 	}
 	_ = clientConn.Close()

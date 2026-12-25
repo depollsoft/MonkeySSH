@@ -102,7 +102,7 @@ const (
 )
 
 // kittyClipboardRoute is where a window's clipboard requests can go while
-// handleWindowOutput applies one of its reads.
+// handleWindowOutputForWindow applies one of its reads.
 type kittyClipboardRoute struct {
 	onScreen bool
 	primary  net.Conn
@@ -256,8 +256,8 @@ func (c *attachClient) answersKittyClipboard() bool {
 // the window is on screen and that client speaks the protocol. That is the
 // primary client, unless a query split across reads is still open: the read
 // then goes to the client that received the query's start, as
-// handleWindowOutput sends it, so every packet goes where the rest of the
-// read goes. Requires s.mu.
+// handleWindowOutputForWindow sends it, so every packet goes where the rest of
+// the read goes. Requires s.mu.
 func (s *muxServer) kittyClipboardRouteLocked(window *muxWindow) kittyClipboardRoute {
 	if window == nil || !window.terminalOutputForwarding {
 		return kittyClipboardRoute{}

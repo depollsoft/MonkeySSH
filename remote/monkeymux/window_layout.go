@@ -7,28 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
-	"sync/atomic"
-	"time"
 )
 
 const windowLayoutCapability = "window-layout-v1"
 
-var fallbackServerIDCounter atomic.Uint64
-
 func newServerInstanceID() string {
 	var buf [16]byte
-	if _, err := rand.Read(buf[:]); err == nil {
-		return hex.EncodeToString(buf[:])
-	}
-	return fmt.Sprintf(
-		"%d-%d-%d",
-		os.Getpid(),
-		time.Now().UnixNano(),
-		fallbackServerIDCounter.Add(1),
-	)
+	_, _ = rand.Read(buf[:])
+	return hex.EncodeToString(buf[:])
 }
 
 // parseWindowIDNumber parses a canonical MonkeyMux window ID (`@1`, `@2`, ...)
@@ -118,38 +106,23 @@ func (n nullableWindowID) MarshalJSON() ([]byte, error) {
 }
 
 func (s *muxServer) serverIDLocked() string {
-	if s.serverID == "" {
-		s.serverID = newServerInstanceID()
-	}
 	return s.serverID
 }
 
 func (s *muxServer) orderRevisionLocked() uint64 {
-	if s.orderRevision == 0 {
-		s.orderRevision = 1
-	}
 	return s.orderRevision
 }
 
 func (s *muxServer) stateRevisionLocked() uint64 {
-	if s.stateRevision == 0 {
-		s.stateRevision = 1
-	}
 	return s.stateRevision
 }
 
 func (s *muxServer) bumpStateRevisionLocked() uint64 {
-	if s.stateRevision == 0 {
-		s.stateRevision = 1
-	}
 	s.stateRevision++
 	return s.stateRevision
 }
 
 func (s *muxServer) bumpOrderRevisionLocked() uint64 {
-	if s.orderRevision == 0 {
-		s.orderRevision = 1
-	}
 	s.orderRevision++
 	s.bumpStateRevisionLocked()
 	return s.orderRevision

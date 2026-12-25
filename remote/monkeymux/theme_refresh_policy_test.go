@@ -30,11 +30,11 @@ func TestThemeRefreshUsesCapabilitiesNotAgentIdentity(t *testing.T) {
 						if got := string(window.themeHintRefreshDataLocked([]byte(mode + background))); got != want {
 							t.Fatalf("theme notification = %q, want %q", got, want)
 						}
-						if got := window.themeHintFocusTransitionLocked(); got != focus {
+						if got := window.focusModeActiveLocked(); got != focus {
 							t.Fatalf("focus transition = %t, want %t", got, focus)
 						}
 						window.observeTerminalModesLocked([]byte("\x1b[?1004l\x1b[?2031l"))
-						if len(window.themeHintRefreshDataLocked([]byte(mode+background))) != 0 || window.themeHintFocusTransitionLocked() {
+						if len(window.themeHintRefreshDataLocked([]byte(mode+background))) != 0 || window.focusModeActiveLocked() {
 							t.Fatal("refresh ignored disabled capabilities")
 						}
 					})

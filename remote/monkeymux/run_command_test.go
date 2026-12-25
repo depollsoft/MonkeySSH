@@ -21,8 +21,8 @@ func TestRunCommandReturnsTheOutputOfACommandThatLeftABackgroundProcess(t *testi
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	output, exitCode, err := server.runShellCommandContext(ctx, command)
+	output, exitCode, _, err := server.runShellCommandContextWithOptions(ctx, command, runCommandOptions{})
 	if err != nil || exitCode != 0 || !strings.Contains(output, "started") {
-		t.Fatalf("runShellCommandContext() = %q, %d, %v; want the output and a zero exit", output, exitCode, err)
+		t.Fatalf("runShellCommandContextWithOptions() = %q, %d, %v; want the output and a zero exit", output, exitCode, err)
 	}
 }

@@ -19,6 +19,17 @@ import (
 // up: a product timeout such as socketTimeout would end the hold within it.
 const testHangGuard = 5 * time.Second
 
+func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
+	s.handleWindowOutputForWindow(nil, windowID, chunk)
+}
+
+func (s *muxServer) snapshots() []windowSnapshot {
+	s.refreshAllProcessMetadata()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotsLocked()
+}
+
 type recordingConn struct {
 	mu  sync.Mutex
 	buf bytes.Buffer

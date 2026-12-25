@@ -137,13 +137,10 @@ func programResumeEnabled() bool {
 }
 
 // newProgramResumeToken returns a window's token: 32 characters of
-// [A-Za-z0-9_-] from the system's random source, or "" when that fails, which
-// leaves the window without the protocol.
+// [A-Za-z0-9_-] from the system's random source.
 func newProgramResumeToken() string {
 	raw := make([]byte, 24)
-	if _, err := rand.Read(raw); err != nil {
-		return ""
-	}
+	_, _ = rand.Read(raw)
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
@@ -200,9 +197,6 @@ func parseProgramResumeBody(
 		return 0, programResumeRecord{}, programResumeIgnored
 	}
 	signed, mac := body[:macStart], body[macStart+len(":mac="):]
-	if len(mac) != programResumeMacHexSize || !isLowerHex(mac) {
-		return 0, programResumeRecord{}, programResumeIgnored
-	}
 	if subtle.ConstantTimeCompare([]byte(programResumeMac(signed, token)), []byte(mac)) != 1 {
 		return 0, programResumeRecord{}, programResumeIgnored
 	}
@@ -341,16 +335,6 @@ func isProgramResumeValue(value string) bool {
 		case char >= 'a' && char <= 'z', char >= 'A' && char <= 'Z', char >= '0' && char <= '9':
 		case strings.IndexByte("_.,+/=-", char) >= 0:
 		default:
-			return false
-		}
-	}
-	return true
-}
-
-func isLowerHex(value string) bool {
-	for index := 0; index < len(value); index++ {
-		char := value[index]
-		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
 			return false
 		}
 	}
@@ -762,9 +746,7 @@ func writeProgramResumeLaunch(launch programResumeLaunch) (string, error) {
 		return "", err
 	}
 	name := make([]byte, 12)
-	if _, err := rand.Read(name); err != nil {
-		return "", err
-	}
+	_, _ = rand.Read(name)
 	sweepProgramResumeLaunches(directory, time.Now())
 	path := filepath.Join(directory, programResumeLaunchPrefix+hex.EncodeToString(name)+".json")
 	if err := os.WriteFile(path, data, 0o600); err != nil {
@@ -884,8 +866,5 @@ func programResumeReport(pid int, now time.Time, launch programResumeLaunch, tok
 		body += ":cwd=" + base64.RawStdEncoding.EncodeToString([]byte(launch.Cwd))
 	}
 	body += ":mac=" + programResumeMac(body, token)
-	if len(body) > programResumeMaxBodyBytes {
-		return ""
-	}
 	return "\x1b]" + programResumeOscCode + ";" + body + "\x1b\\"
 }

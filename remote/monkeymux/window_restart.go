@@ -27,9 +27,6 @@ func (w *muxWindow) liveAgentToolForRestartLocked() string {
 }
 
 func (w *muxWindow) agentResumableLocked() bool {
-	if w == nil || w.closed || w.nativeAcpBridgeID != "" {
-		return false
-	}
 	tool := w.liveAgentToolForRestartLocked()
 	if tool == "" {
 		return false
@@ -69,11 +66,7 @@ func (s *muxServer) ensureWindowOrdersLocked() {
 
 func (s *muxServer) windowOrderLocked(target *muxWindow) uint64 {
 	s.ensureWindowOrdersLocked()
-	if target != nil && target.order != 0 {
-		return target.order
-	}
-	s.nextWindowOrder++
-	return s.nextWindowOrder
+	return target.order
 }
 
 func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowState {
