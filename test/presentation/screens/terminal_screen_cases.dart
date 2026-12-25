@@ -941,6 +941,10 @@ class _PromptingMonkeyMuxInstallerService implements MonkeyMuxInstallerService {
   void clearCache(int connectionId) {}
 
   @override
+  Future<Uint8List> loadAssetBytes(MonkeyMuxManifestEntry entry) =>
+      throw UnimplementedError();
+
+  @override
   Future<String> probePlatform(
     SshSession session, {
     SshExecPriority priority = SshExecPriority.low,
