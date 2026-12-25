@@ -535,9 +535,13 @@ String acpCwdSummary(String? cwd) {
   if (trimmed.isEmpty || trimmed == '~' || trimmed == '~/') {
     return '~';
   }
-  final normalized = trimmed.endsWith('/') && trimmed.length > 1
-      ? trimmed.substring(0, trimmed.length - 1)
-      : trimmed;
+  // Backslashes are legal filename characters in absolute POSIX paths.
+  final separated = trimmed.startsWith('/')
+      ? trimmed
+      : trimmed.replaceAll(r'\', '/');
+  final normalized = separated.endsWith('/') && separated.length > 1
+      ? separated.substring(0, separated.length - 1)
+      : separated;
   final segments = normalized.split('/').where((s) => s.isNotEmpty).toList();
   if (segments.isEmpty) {
     return normalized;
