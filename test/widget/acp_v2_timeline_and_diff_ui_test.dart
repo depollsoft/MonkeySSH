@@ -250,6 +250,52 @@ void main() {
       },
     );
 
+    test('a patch for one file keeps changes that name other files', () {
+      for (final (paths, expectedPath) in [
+        (['/repo/new.dart'], '/repo/new.dart'),
+        (['/repo/new.dart', '/repo/other.dart'], '/repo/a.dart'),
+      ]) {
+        final builder = d.AcpTimelineBuilder(recordTimestamps: false)
+          ..apply(
+            d.AcpSessionUpdate.fromJson({
+              'sessionUpdate': 'tool_call_update',
+              'toolCallId': 'call-unmatched',
+              'title': 'Update code',
+              'kind': 'edit',
+              'status': 'completed',
+              'content': [
+                {
+                  'type': 'diff',
+                  'changes': [
+                    for (final path in paths)
+                      {'operation': 'modify', 'path': path, 'fileType': 'text'},
+                  ],
+                  'patch': {
+                    'format': 'git_patch',
+                    'text':
+                        '--- /repo/a.dart\n'
+                        '+++ /repo/a.dart\n'
+                        '@@ -1 +1 @@\n'
+                        '-old\n'
+                        '+new',
+                  },
+                },
+              ],
+            }),
+          );
+
+        final diff =
+            (mapAcpSessionTimeline(_sessionState(builder.snapshot())).single
+                    as AcpToolCallEntry)
+                .toolCall
+                .diffs
+                .single;
+        expect(diff.path, expectedPath);
+        expect(diff.changes.map((change) => change.path), paths);
+        expect(diff.isPatchless, isFalse);
+      }
+    });
+
     testWidgets(
       'renders patchless single move, binary delete, and multi-change summaries',
       (tester) async {

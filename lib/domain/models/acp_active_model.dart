@@ -61,6 +61,48 @@ String? normalizeAcpProviderModelLabel(
   return resolved;
 }
 
+AcpSelectConfigOption? _acpModelOption(
+  List<AcpSessionConfigOption> configOptions,
+) {
+  final options = configOptions.whereType<AcpSelectConfigOption>();
+  bool isModel(String? value) => value?.trim().toLowerCase() == 'model';
+  return options.where((option) => isModel(option.category)).firstOrNull ??
+      options.where((option) => isModel(option.id)).firstOrNull;
+}
+
+/// Display names of the models in [configOptions], then of those only in
+/// legacy [modelState], by identifier and by lower-case identifier.
+({Map<String, String> byId, Map<String, String> byLowerId})
+acpSessionModelNames(
+  List<AcpSessionConfigOption> configOptions,
+  AcpModelState? modelState,
+) {
+  final byId = <String, String>{};
+  final byLowerId = <String, String>{};
+  void record(String id, String name) {
+    final trimmedId = id.trim();
+    if (trimmedId.isEmpty) return;
+    final display = name.trim().isEmpty ? trimmedId : name.trim();
+    byId.putIfAbsent(trimmedId, () => display);
+    byLowerId.putIfAbsent(trimmedId.toLowerCase(), () => display);
+  }
+
+  if (_acpModelOption(configOptions) case final option?) {
+    for (final item in option.options) {
+      record(item.value, item.name);
+    }
+    for (final group in option.groups) {
+      for (final item in group.options) {
+        record(item.value, item.name);
+      }
+    }
+  }
+  for (final model in modelState?.availableModels ?? const <AcpModelInfo>[]) {
+    record(model.id, model.name);
+  }
+  return (byId: byId, byLowerId: byLowerId);
+}
+
 /// Resolves the model represented by [configOptions] and legacy [modelState]
 /// for a session owned by [providerId].
 ///
@@ -75,70 +117,27 @@ AcpActiveModel? resolveAcpSessionModel({
   String? overrideModelId,
   Map<String, String> overrideOptionValues = const <String, String>{},
 }) {
-  final byId = <String, String>{};
-  final byLowerId = <String, String>{};
-  void recordModel(String id, String name) {
-    final trimmedId = id.trim();
-    if (trimmedId.isEmpty) return;
-    final display = name.trim().isEmpty ? trimmedId : name.trim();
-    byId.putIfAbsent(trimmedId, () => display);
-    byLowerId.putIfAbsent(trimmedId.toLowerCase(), () => display);
+  AcpActiveModel? resolve(String rawId, AcpModelState? legacyModels) {
+    final id = rawId.trim();
+    if (id.isEmpty) return null;
+    final names = acpSessionModelNames(configOptions, legacyModels);
+    final label = normalizeAcpProviderModelLabel(
+      providerId,
+      id,
+      names.byId[id] ?? names.byLowerId[id.toLowerCase()] ?? id,
+    );
+    return label == null ? null : AcpActiveModel(id: id, label: label);
   }
 
-  AcpSelectConfigOption? modelOption;
-  for (final option in configOptions) {
-    if (option is! AcpSelectConfigOption) continue;
-    final category = (option.category ?? '').trim().toLowerCase();
-    if (category == 'model') {
-      modelOption = option;
-      break;
-    }
-    if (modelOption == null && option.id.trim().toLowerCase() == 'model') {
-      modelOption = option;
-    }
-  }
-  if (modelOption != null) {
-    for (final item in modelOption.options) {
-      recordModel(item.value, item.name);
-    }
-    for (final group in modelOption.groups) {
-      for (final item in group.options) {
-        recordModel(item.value, item.name);
-      }
-    }
-    final current =
-        (overrideModelId ??
-                overrideOptionValues[modelOption.id] ??
-                modelOption.currentValue)
-            .trim();
-    if (current.isNotEmpty) {
-      final label = normalizeAcpProviderModelLabel(
-        providerId,
-        current,
-        byId[current] ?? byLowerId[current.toLowerCase()] ?? current,
-      );
-      if (label != null && label.isNotEmpty) {
-        return AcpActiveModel(id: current, label: label);
-      }
-    }
-  }
-
-  if (modelState != null) {
-    for (final model in modelState.availableModels) {
-      recordModel(model.id, model.name);
-    }
-    final current = (overrideModelId ?? modelState.currentModelId).trim();
-    if (current.isNotEmpty) {
-      final label = normalizeAcpProviderModelLabel(
-        providerId,
-        current,
-        byId[current] ?? byLowerId[current.toLowerCase()] ?? current,
-      );
-      if (label != null && label.isNotEmpty) {
-        return AcpActiveModel(id: current, label: label);
-      }
-    }
-  }
-
-  return null;
+  final option = _acpModelOption(configOptions);
+  final selected = option == null
+      ? null
+      : resolve(
+          overrideModelId ??
+              overrideOptionValues[option.id] ??
+              option.currentValue,
+          null,
+        );
+  if (selected != null || modelState == null) return selected;
+  return resolve(overrideModelId ?? modelState.currentModelId, modelState);
 }

@@ -983,26 +983,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           AcpSessionLaunchFailed(),
           final AcpSessionKey key,
         )) {
-          notifyNativeAcpSetupFailed(
-            openChats: _openChats,
+          _notifySetupFailed(
+            key,
             manager: manager,
-            key: key,
-            show: () {
-              if (openEmbedded != null && mounted) {
-                openEmbedded(key);
-                return;
-              }
-              unawaited(
-                router?.push<void>(
-                  buildAgentChatLocation(
-                    hostId: key.hostId,
-                    providerId: key.providerId,
-                    bridgeId: key.bridgeId,
-                    acpSessionId: key.acpSessionId,
-                  ),
-                ),
-              );
-            },
+            openEmbedded: openEmbedded,
+            router: router,
           );
         }
         if (mounted) {
@@ -1030,6 +1015,35 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       );
     }
   }
+
+  /// Says that the session under [key] could not be set up, unless its chat is
+  /// on screen. Its **Show** action works after the user left this chat too.
+  void _notifySetupFailed(
+    AcpSessionKey key, {
+    required AcpSessionManager manager,
+    required ValueChanged<AcpSessionKey>? openEmbedded,
+    required GoRouter? router,
+  }) => notifyNativeAcpSetupFailed(
+    openChats: _openChats,
+    manager: manager,
+    key: key,
+    show: () {
+      if (openEmbedded != null && mounted) {
+        openEmbedded(key);
+        return;
+      }
+      unawaited(
+        router?.push<void>(
+          buildAgentChatLocation(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+          ),
+        ),
+      );
+    },
+  );
 
   /// Runs the sign-in the failed setup asked for, then starts it again.
   Future<void> _signInAndRetry(AcpTerminalAuthLaunch launch) async {
@@ -6037,26 +6051,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         AcpSessionLaunchFailed(),
         final AcpSessionKey nextKey,
       )) {
-        notifyNativeAcpSetupFailed(
-          openChats: _openChats,
+        _notifySetupFailed(
+          nextKey,
           manager: manager,
-          key: nextKey,
-          show: () {
-            if (openEmbedded != null && mounted) {
-              openEmbedded(nextKey);
-              return;
-            }
-            unawaited(
-              router?.push<void>(
-                buildAgentChatLocation(
-                  hostId: nextKey.hostId,
-                  providerId: nextKey.providerId,
-                  bridgeId: nextKey.bridgeId,
-                  acpSessionId: nextKey.acpSessionId,
-                ),
-              ),
-            );
-          },
+          openEmbedded: openEmbedded,
+          router: router,
         );
       }
     }
