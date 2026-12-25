@@ -7,7 +7,7 @@ import '../../domain/models/agent_changelog.dart';
 import '../../domain/models/agent_runtime_info.dart';
 import 'acp_markdown.dart';
 
-/// Loads the release notes that matter for one installed runtime.
+/// Loads the release notes that matter for one runtime.
 typedef AgentChangelogLoader = Future<AgentChangelog> Function(
   AgentRuntimeInfo runtime,
 );
@@ -29,7 +29,7 @@ class AgentChangelogSection extends StatefulWidget {
   /// The runtime whose changes are shown.
   final AgentRuntimeInfo runtime;
 
-  /// Reads the changes when the section opens.
+  /// Reads the changes each time the section opens.
   final AgentChangelogLoader load;
 
   /// Whether the release notes are unfolded.
@@ -38,10 +38,12 @@ class AgentChangelogSection extends StatefulWidget {
   /// Folds or unfolds the release notes.
   final VoidCallback onToggle;
 
-  /// Whether [runtime] has release notes to offer.
+  /// Whether [runtime] has release notes to offer. Until a first check ends,
+  /// it is not known which ones matter.
   static bool isAvailable(AgentRuntimeInfo runtime) =>
       runtime.definition.changelog != null &&
-      (runtime.installedVersion ?? runtime.latestVersion) != null;
+      (runtime.status != AgentRuntimeStatus.checking ||
+          runtime.installedVersion != null);
 
   @override
   State<AgentChangelogSection> createState() => _AgentChangelogSectionState();
@@ -80,7 +82,10 @@ class _AgentChangelogSectionState extends State<AgentChangelogSection> {
       _visibleReleases = _releaseStep;
       _fullReleases.clear();
     }
-    if (widget.open && (changed || (!oldWidget.open && _changelog == null))) {
+    // Notes can be published while the section is closed. The loader answers
+    // from its cache when it was asked recently.
+    if (widget.open && (changed || !oldWidget.open)) {
+      _failed = false;
       unawaited(_load());
     }
   }
@@ -95,8 +100,9 @@ class _AgentChangelogSectionState extends State<AgentChangelogSection> {
     }
     if (!mounted || generation != _generation) return;
     setState(() {
-      _changelog = changelog;
-      _failed = changelog == null;
+      // Notes that are already on screen outlive a failed second read.
+      _changelog = changelog ?? _changelog;
+      _failed = _changelog == null;
     });
   }
 

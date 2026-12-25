@@ -247,9 +247,62 @@ void main() {
 
       await tapOn(tester, find.byKey(claude));
       expect(find.text('v1.1.0'), findsNothing);
-      await tapOn(tester, find.byKey(claude));
-      expect(find.text('v1.1.0'), findsOneWidget);
       expect(changelogs.requests, hasLength(1));
+    });
+
+    testWidgets('asks for the notes again each time it is opened', (
+      tester,
+    ) async {
+      changelogs.changelog = AgentChangelog(
+        unpublishedVersion: '1.1.0',
+        releases: [release('1.0.0')],
+      );
+      await pumpScreen(tester);
+      await tapOn(tester, find.byKey(claude));
+      expect(find.text('v1.1.0 has no release notes yet'), findsOneWidget);
+      await tapOn(tester, find.byKey(claude));
+
+      changelogs.changelog = AgentChangelog(
+        since: '1.0.0',
+        releases: [release('1.1.0')],
+      );
+      await tapOn(tester, find.byKey(claude));
+      expect(changelogs.requests, hasLength(2));
+      expect(find.text('v1.1.0 has no release notes yet'), findsNothing);
+      expect(find.text('Change 1 of 1.1.0'), findsOneWidget);
+      await tapOn(tester, find.byKey(claude));
+
+      // The notes it already has are better than an error.
+      changelogs.failure = const AgentChangelogException('offline');
+      await tapOn(tester, find.byKey(claude));
+      expect(changelogs.requests, hasLength(3));
+      expect(find.text('Could not load the changelog.'), findsNothing);
+      expect(find.text('Change 1 of 1.1.0'), findsOneWidget);
+    });
+
+    testWidgets('offers the latest changes of an agent that is not installed', (
+      tester,
+    ) async {
+      final definition = runtimes[1].definition;
+      final details = find.byKey(ValueKey('agent-details-${definition.id}'));
+      final toggle = find.byKey(ValueKey('agent-changelog-${definition.id}'));
+      replaceRuntime(
+        AgentRuntimeInfo(
+          definition: definition,
+          status: AgentRuntimeStatus.notInstalled,
+        ),
+      );
+      changelogs.changelog = AgentChangelog(releases: [release('3.0.0')]);
+      await pumpScreen(tester);
+      await tapOn(
+        tester,
+        find.byKey(const ValueKey('agent-absent-toggle-cli')),
+      );
+      expect(toggle, findsNothing);
+      await tapOn(tester, details);
+      expect(inRow(definition.id, find.text('Latest changes')), findsOneWidget);
+      await tapOn(tester, toggle);
+      expect(find.text('Change 1 of 3.0.0'), findsOneWidget);
     });
 
     testWidgets('offers the latest changes in the details without an update', (
