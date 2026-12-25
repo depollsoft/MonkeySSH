@@ -23,13 +23,20 @@ jobs at 5, and `preview-ios.yml` holds one of them for the same commit.
   `preview.yml` and `preview-ios.yml` trigger only on `pull_request` `labeled`
   events for the `ready-for-ci` label, not on `opened` or `synchronize` pushes.
   Copilot Code Review still runs on every push to non-draft PRs, so agents must:
+  - Ask `python3 scripts/pr_next.py <number>` what a PR needs next. `--wait`
+    returns once there is something for you to do, so run it in the background
+    instead of writing a polling loop. A PR is merged when it says so, not when it
+    was queued: the queue can drop it.
   - Open PRs without `ready-for-ci` while iterating or working through review
-    rounds. Run local checks (`flutter analyze`, `dart format .`, targeted
-    tests) and push intermediate fixes without burning CI, Android/iOS preview
-    builds, Firebase Distribution, or Play Internal App Sharing.
+    rounds. Run `scripts/dev_check.sh` and push intermediate fixes without
+    burning CI, Android/iOS preview builds, Firebase Distribution, or Play
+    Internal App Sharing.
   - Add `ready-for-ci` (`gh pr edit <n> --add-label ready-for-ci`, or
     `gh pr create --label ready-for-ci` for a finished single-commit PR) only
-    when the PR head is an actual merge candidate.
+    when the PR head is an actual merge candidate: Copilot has reviewed that
+    commit and no review thread is open.
+  - The label also builds the Android and iOS previews. Add it as well when the
+    user wants to try a change on a device, and leave the merge to them.
   - `ci.yml` consumes and clears `ready-for-ci` automatically as soon as the
     run starts, so cancelling a build or pushing more fixes while CI is still
     running does not leave the label stuck. Re-adding `ready-for-ci` on a new
