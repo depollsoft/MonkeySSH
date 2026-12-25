@@ -11,7 +11,10 @@ import (
 	"time"
 )
 
-const foreignTestBridgeID = "0123456789abcdef0123456789abcdef"
+const (
+	foreignTestBridgeID = "0123456789abcdef0123456789abcdef"
+	acpTestLateBridgeID = "00112233445566778899aabbccddeeff"
+)
 
 func supersededTestServer(t *testing.T, bridgeIDs ...string) *muxServer {
 	t.Helper()
@@ -28,6 +31,14 @@ func supersededTestServer(t *testing.T, bridgeIDs ...string) *muxServer {
 		}
 	}
 	return s
+}
+
+func hostedTestBridges(ids ...string) func() map[string]bool {
+	hosted := map[string]bool{}
+	for _, id := range ids {
+		hosted[id] = true
+	}
+	return func() map[string]bool { return hosted }
 }
 
 func openTestWindowBridges(s *muxServer) []string {
@@ -52,7 +63,7 @@ func TestSupersededServerExitsWithoutStoppingForeignChat(t *testing.T) {
 	}
 	s := supersededTestServer(t, bridge.id)
 	// The bridge stands in for one in an older process: nothing is hosted here.
-	s.releaseForeignNativeWindows(map[string]bool{})
+	s.releaseForeignNativeWindows(hostedTestBridges())
 	waitUntil(t, 5*time.Second, 10*time.Millisecond, s.isClosed, func() { t.Fatal("server kept running") })
 	s.close()
 	if info, err := acpBridgeStatus(bridge.id); err != nil || info.State != "running" {
@@ -69,7 +80,7 @@ func TestSupersededServerKeepsWindowsOfHostedChats(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 	bridge, _ := startSlowClaimBridge(t, nil)
 	s := supersededTestServer(t, foreignTestBridgeID, bridge.id)
-	s.releaseForeignNativeWindows(hostedAcpBridgeIDs())
+	s.releaseForeignNativeWindows(hostedAcpBridgeIDs)
 	if got := openTestWindowBridges(s); len(got) != 1 || got[0] != bridge.id {
 		t.Fatalf("windows = %v, want only the hosted chat %s", got, bridge.id)
 	}
@@ -85,83 +96,186 @@ func TestSupersededServerWaitsForConnectionsAndHostedChats(t *testing.T) {
 	s.mu.Lock()
 	s.controls[client] = struct{}{}
 	s.mu.Unlock()
-	s.releaseForeignNativeWindows(map[string]bool{})
+	s.releaseForeignNativeWindows(hostedTestBridges())
 	s.mu.Lock()
 	delete(s.controls, client)
 	s.mu.Unlock()
 	// A hosted chat without a window here, such as a delegated task.
-	s.releaseForeignNativeWindows(map[string]bool{"fedcba9876543210fedcba9876543210": true})
+	s.releaseForeignNativeWindows(hostedTestBridges("fedcba9876543210fedcba9876543210"))
 	if got := openTestWindowBridges(s); len(got) != 1 || got[0] != foreignTestBridgeID {
 		t.Fatalf("windows = %v, want the placeholder untouched", got)
 	}
 }
 
-// Closing a window tells phones to withdraw its notifications. The chat behind
-// a released placeholder is still there, and so must its notifications be,
-// whether they arrived before, during or after the release.
-func TestSupersededServerKeepsPhoneNotifications(t *testing.T) {
-	const hosted = "fedcba9876543210fedcba9876543210"
-	setup := func(t *testing.T) *pushTestHarness {
-		h := newPushTestHarness(t)
-		h.registerEvents(t, newPushTestDevice(t, 1), nil)
-		h.addPushStatusWindow("@2", "")
-		h.addPushStatusWindow("@3", "")
-		h.server.mu.Lock()
-		h.server.windowByIDLocked("@2").nativeAcpBridgeID = foreignTestBridgeID
-		h.server.windowByIDLocked("@3").nativeAcpBridgeID = hosted
-		h.server.mu.Unlock()
-		return h
+// A client or a chat can arrive while a placeholder is being closed. The rest
+// must then stay, and the server with it, until a later check.
+func TestSupersededServerStopsReleasingWhenSomeoneArrives(t *testing.T) {
+	const second = "fedcba9876543210fedcba9876543210"
+	for name, bridges := range map[string][]string{
+		"with a placeholder left": {foreignTestBridgeID, second},
+		"during the last close":   {foreignTestBridgeID},
+	} {
+		for _, arrival := range []string{"client", "hosted chat"} {
+			t.Run(arrival+" "+name, func(t *testing.T) {
+				t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+				s := supersededTestServer(t, bridges...)
+				client := &controlClient{}
+				looks, arrived := 0, map[string]bool{}
+				// Asked with s.mu held, just before each window is chosen.
+				s.releaseForeignNativeWindows(func() map[string]bool {
+					looks++
+					if arrival == "client" {
+						s.controls[client] = struct{}{}
+					} else if looks == 2 {
+						arrived[acpTestLateBridgeID] = true
+					}
+					return arrived
+				})
+				if got := openTestWindowBridges(s); len(got) != len(bridges)-1 || s.isClosed() {
+					t.Fatalf("windows = %v, closed %t; want %d and a running server", got, s.isClosed(), len(bridges)-1)
+				}
+				s.mu.Lock()
+				delete(s.controls, client)
+				s.mu.Unlock()
+				s.releaseForeignNativeWindows(hostedTestBridges())
+				if !s.isClosed() {
+					t.Fatal("server kept running after everyone left")
+				}
+			})
+		}
 	}
-	release := func(t *testing.T, h *pushTestHarness) {
-		h.server.releaseForeignNativeWindows(map[string]bool{hosted: true})
-		if got := openTestWindowBridges(h.server); slices.Contains(got, foreignTestBridgeID) {
-			t.Fatalf("windows = %v, want the placeholder closed", got)
-		}
-		h.server.consumePushWindowCloses()
-	}
-	t.Run("delivered before", func(t *testing.T) {
-		h := setup(t)
-		h.server.raisePush("@2", pushKindFinished, pushNativeChat{}, 0)
-		h.notifier.inflight.Wait()
-		release(t, h)
-		h.notifier.inflight.Wait()
-		if got := h.kinds(); got != "finished" {
-			t.Fatalf("requests = %q, want no clear", got)
-		}
-	})
-	t.Run("delivered between release and close", func(t *testing.T) {
-		h := setup(t)
-		h.server.keepPushedWindow("@2")
-		h.server.raisePush("@2", pushKindFinished, pushNativeChat{}, 0)
-		h.notifier.inflight.Wait()
-		release(t, h)
-		h.notifier.inflight.Wait()
-		if got := h.kinds(); got != "finished" {
-			t.Fatalf("requests = %q, want no clear", got)
-		}
-	})
-	t.Run("retry lands after", func(t *testing.T) {
-		h := setup(t)
-		h.endpoint.mu.Lock()
-		h.endpoint.statuses = []int{http.StatusInternalServerError}
-		h.endpoint.mu.Unlock()
-		retrying, resume := make(chan struct{}), make(chan struct{})
-		h.notifier.sleep = func(time.Duration) {
-			close(retrying)
-			<-resume
-		}
-		h.server.raisePush("@2", pushKindFinished, pushNativeChat{}, 0)
-		<-retrying
-		release(t, h)
-		close(resume)
-		h.notifier.inflight.Wait()
-		if got := h.kinds(); got != "finished,finished" {
-			t.Fatalf("requests = %q, want the retry and no clear", got)
-		}
-	})
 }
 
-func TestSupersededByLiveServerNeedsAnotherLiveServer(t *testing.T) {
+func TestSupersededCheckNeedsTheSameNewerServer(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	s := supersededTestServer(t, foreignTestBridgeID)
+	ticks, answers, done := make(chan time.Time), make(chan int), make(chan struct{})
+	go func() {
+		defer close(done)
+		s.runSupersededChecks(ticks, func() int { return <-answers })
+	}()
+	ticks <- time.Time{}
+	for _, step := range []struct {
+		pid        int
+		superseded bool
+		closed     bool
+	}{
+		{100, false, false},
+		{0, false, false},
+		{100, false, false},
+		{200, false, false}, // The first newer server failed and was replaced.
+		{200, true, false},
+		{0, false, false}, // It went away again, so this server takes over.
+		{200, false, false},
+		{200, true, false},
+		{200, true, true},
+	} {
+		answers <- step.pid
+		// The loop takes the next tick only once it has acted on the answer.
+		ticks <- time.Time{}
+		if s.superseded.Load() != step.superseded || s.isClosed() != step.closed {
+			t.Fatalf("after %+v: superseded %t, closed %t", step, s.superseded.Load(), s.isClosed())
+		}
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("checks went on after the server closed")
+	}
+}
+
+// Closing a window tells phones to withdraw its notifications. The chat behind
+// a released placeholder is still there, and so must its notifications be. An
+// exit also cuts off a push that is being retried, so the release waits for it.
+func TestSupersededServerKeepsPhoneNotifications(t *testing.T) {
+	const hosted = "fedcba9876543210fedcba9876543210"
+	h := newPushTestHarness(t)
+	h.registerEvents(t, newPushTestDevice(t, 1), nil)
+	h.addPushStatusWindow("@2", "")
+	h.addPushStatusWindow("@3", "")
+	h.server.mu.Lock()
+	h.server.windowByIDLocked("@2").nativeAcpBridgeID = foreignTestBridgeID
+	h.server.windowByIDLocked("@3").nativeAcpBridgeID = hosted
+	h.server.mu.Unlock()
+	h.endpoint.mu.Lock()
+	h.endpoint.statuses = []int{http.StatusInternalServerError}
+	h.endpoint.mu.Unlock()
+	retrying, resume := make(chan struct{}), make(chan struct{})
+	h.notifier.sleep = func(time.Duration) {
+		close(retrying)
+		<-resume
+	}
+	h.server.raisePush("@2", pushKindFinished, pushNativeChat{}, 0)
+	<-retrying
+	h.server.releaseForeignNativeWindows(hostedTestBridges(hosted))
+	open := openTestWindowBridges(h.server)
+	close(resume)
+	h.notifier.inflight.Wait()
+	if !slices.Contains(open, foreignTestBridgeID) {
+		t.Fatalf("windows = %v, want the placeholder kept while its push is retried", open)
+	}
+	waitUntil(t, 5*time.Second, time.Millisecond, func() bool {
+		h.server.releaseForeignNativeWindows(hostedTestBridges(hosted))
+		return !slices.Contains(openTestWindowBridges(h.server), foreignTestBridgeID)
+	}, func() { t.Fatal("the placeholder was never released") })
+	h.server.consumePushWindowCloses()
+	h.notifier.inflight.Wait()
+	if got := h.kinds(); got != "finished,finished" {
+		t.Fatalf("requests = %q, want the retry and no clear", got)
+	}
+}
+
+// The newer server watches the same chats and knows whether the user looks at
+// one. An older server that notifies as well does so behind the user's back.
+func TestSupersededServerLeavesChatNotificationsToTheNewerOne(t *testing.T) {
+	h := newPushTestHarness(t)
+	h.register(t, newPushTestDevice(t, 1))
+	h.server.mu.Lock()
+	h.server.windows = append(h.server.windows, &muxWindow{id: "@7", nativeAcpBridgeID: foreignTestBridgeID})
+	h.server.mu.Unlock()
+	status := acpBridgeInfo{ID: foreignTestBridgeID, StartedAt: 100}
+	previous := pushBridgeStatus
+	pushBridgeStatus = func(string) (acpBridgeInfo, error) { return status, nil }
+	t.Cleanup(func() { pushBridgeStatus = previous })
+	finishTurn := func() string {
+		status.CompletedTurns++
+		h.server.pollPushBridges()
+		h.notifier.inflight.Wait()
+		return h.kinds()
+	}
+	h.server.pollPushBridges()
+	h.server.superseded.Store(true)
+	if got := finishTurn(); got != "" {
+		t.Fatalf("requests while superseded = %q, want none", got)
+	}
+	// The newer server failed. What it already reported stays unreported here.
+	h.server.superseded.Store(false)
+	if got := finishTurn(); got != "" {
+		t.Fatalf("requests on the first poll after taking over = %q, want none", got)
+	}
+	if got := finishTurn(); got != "finished" {
+		t.Fatalf("requests after taking over = %q, want finished", got)
+	}
+}
+
+// The server that sent an approval may be gone when its chat closes, so every
+// server that saw it pending can withdraw it.
+func TestClosingWithdrawsApprovalSentByAnotherServer(t *testing.T) {
+	h := newPushTestHarness(t)
+	phone := newPushTestDevice(t, 1)
+	h.register(t, phone)
+	h.addPushStatusWindow("@2", "")
+	info := acpBridgeInfo{PushDelivered: map[string]uint64{acpPushDeliveredKey(phone.id, pushKindPermission): 1}}
+	h.server.raisePushAttention("@2", pushNativeChat{BridgeID: foreignTestBridgeID}, pushKindPermission, 1, info)
+	h.server.notePushWindowClosed("@2", foreignTestBridgeID)
+	h.server.consumePushWindowCloses()
+	h.notifier.inflight.Wait()
+	if got := h.kinds(); got != "clear" {
+		t.Fatalf("requests = %q, want one clear", got)
+	}
+}
+
+func TestNewerServerMustBeAnotherLiveServer(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 	s := newMuxServer("work")
 	path, err := sessionPIDPath(s.session)
@@ -177,14 +291,14 @@ func TestSupersededByLiveServerNeedsAnotherLiveServer(t *testing.T) {
 		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if s.supersededByLiveServer() {
-			t.Errorf("%s: superseded, want not", name)
+		if pid := s.newerServerPID(); pid != 0 {
+			t.Errorf("%s: newer server %d, want none", name, pid)
 		}
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if s.supersededByLiveServer() {
-		t.Error("missing record: superseded, want not")
+	if pid := s.newerServerPID(); pid != 0 {
+		t.Errorf("missing record: newer server %d, want none", pid)
 	}
 }

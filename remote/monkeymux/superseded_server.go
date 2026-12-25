@@ -7,8 +7,9 @@ import (
 )
 
 // supersededCheckInterval is how often a server looks for a newer owner of its
-// workspace. Two checks in a row must agree, so an update has at least this
-// long to finish restoring the workspace, or to fail and hand it back.
+// workspace. Nothing happens before two checks in a row agree, so an update has
+// at least this long to finish restoring the workspace, or to fail and hand it
+// back.
 const supersededCheckInterval = 30 * time.Second
 
 // hostedAcpBridges counts the native chats served from this process by bridge
@@ -51,81 +52,109 @@ func (s *muxServer) startSupersededCheck() {
 	go func() {
 		ticker := time.NewTicker(supersededCheckInterval)
 		defer ticker.Stop()
-		seen := 0
-		for range ticker.C {
-			if s.isClosed() {
-				return
-			}
-			if !s.supersededByLiveServer() {
-				seen = 0
-				continue
-			}
-			if seen++; seen >= 2 {
-				s.releaseForeignNativeWindows(hostedAcpBridgeIDs())
-			}
-		}
+		s.runSupersededChecks(ticker.C, s.newerServerPID)
 	}()
 }
 
-// supersededByLiveServer reports whether another running server owns this
-// workspace now. Unknown ownership is never enough.
-func (s *muxServer) supersededByLiveServer() bool {
+// runSupersededChecks acts once the same newer server is seen on checks in a
+// row: the second stops this server's chat notifications, which the newer one
+// sends too, and later ones release the placeholders. A different newer server
+// starts over, because the one before it may have failed.
+func (s *muxServer) runSupersededChecks(ticks <-chan time.Time, newerServer func() int) {
+	last := 0
+	for range ticks {
+		if s.isClosed() {
+			return
+		}
+		pid := newerServer()
+		if pid == 0 || pid != last {
+			last = pid
+			s.superseded.Store(false)
+			continue
+		}
+		if s.superseded.Swap(true) {
+			s.releaseForeignNativeWindows(hostedAcpBridgeIDs)
+		}
+	}
+}
+
+// newerServerPID returns the process ID of another running server that owns
+// this workspace now, or 0. Unknown ownership is never enough.
+func (s *muxServer) newerServerPID() int {
 	path, err := sessionPIDPath(s.session)
 	if err != nil {
-		return false
+		return 0
 	}
 	record, err := readPIDRecord(path)
-	if err != nil || record.pid <= 0 || record.pid == os.Getpid() {
-		return false
+	if err != nil || record.pid <= 0 || record.pid == os.Getpid() ||
+		pidRecordOwnership(record, s.session) != pidOwnershipLive {
+		return 0
 	}
-	return pidRecordOwnership(record, s.session) == pidOwnershipLive
+	return record.pid
 }
 
 // releaseForeignNativeWindows closes the placeholders of chats that run in
 // another process, without stopping those chats. A server that then has no
 // window left exits. While this process hosts any chat it keeps at least that
-// chat's window, and a server someone is still connected to is left alone.
-func (s *muxServer) releaseForeignNativeWindows(hosted map[string]bool) {
-	s.mu.Lock()
-	if s.closed || s.pendingWindowStartCount > 0 || s.attachCountLocked() > 0 || len(s.controls) > 0 {
-		s.mu.Unlock()
-		return
-	}
-	var foreign []*muxWindow
-	kept := 0
-	for _, window := range s.windows {
-		switch {
-		case window.closed:
-		case window.nativeAcpBridgeID == "" || window.closing || window.restarting || hosted[window.nativeAcpBridgeID]:
-			kept++
-		default:
-			foreign = append(foreign, window)
+// chat's window. Every step looks again for connections and hosted chats, so
+// one that arrives halfway stops the rest until a later check. So does a
+// notification still being sent, which an exit would cut off.
+func (s *muxServer) releaseForeignNativeWindows(hosted func() map[string]bool) {
+	for {
+		id, teardown := s.nextForeignNativeWindow(hosted)
+		if teardown != nil {
+			teardown()
 		}
-	}
-	if kept == 0 && len(hosted) > 0 {
-		s.mu.Unlock()
-		return
-	}
-	for _, window := range foreign {
-		// Closing a native window stops its chat. Without the bridge ID this
-		// is an ordinary window whose process happens to be `acp wait`.
-		window.nativeAcpBridgeID = ""
-	}
-	s.mu.Unlock()
-	for _, window := range foreign {
-		s.keepPushedWindow(window.id)
-		if shouldShutdown, err := s.closeWindowWithHandoff(window.id, true); err == nil && shouldShutdown {
-			s.closeIfIdle()
+		if id == "" {
+			return
+		}
+		if _, err := s.closeWindowWithHandoff(id, true); err != nil {
+			return
 		}
 	}
 }
 
-// keepPushedWindow keeps closing windowID from withdrawing notifications the
-// user's devices show for it, or get from a push still on its way: the chat
-// goes on in the newer server.
-func (s *muxServer) keepPushedWindow(windowID string) {
+// nextForeignNativeWindow detaches the next placeholder from its chat and
+// returns its window ID. With no window left it commits the exit instead.
+func (s *muxServer) nextForeignNativeWindow(hosted func() map[string]bool) (string, func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.pendingWindowStartCount > 0 || s.attachCountLocked() > 0 || len(s.controls) > 0 {
+		return "", nil
+	}
 	notifier := s.pushNotifier()
 	notifier.mu.Lock()
 	defer notifier.mu.Unlock()
-	notifier.releasedWindows[windowID] = true
+	if notifier.sending > 0 {
+		return "", nil
+	}
+	hostedIDs := hosted()
+	var foreign *muxWindow
+	kept := 0
+	for _, window := range s.windows {
+		switch {
+		case window.closed:
+		case window.nativeAcpBridgeID == "" || window.closing || window.restarting || hostedIDs[window.nativeAcpBridgeID]:
+			kept++
+		case foreign == nil:
+			foreign = window
+		}
+	}
+	if kept == 0 && len(hostedIDs) > 0 {
+		return "", nil
+	}
+	if foreign == nil {
+		return "", s.beginIdleShutdownLocked()
+	}
+	// Closing a native window stops its chat. Without the bridge ID this is an
+	// ordinary window whose process happens to be `acp wait`.
+	foreign.nativeAcpBridgeID = ""
+	// Closing a window also withdraws its notifications from the user's
+	// devices. The chat goes on, so they stay.
+	for key := range notifier.pushedWindows {
+		if key.windowID == foreign.id {
+			delete(notifier.pushedWindows, key)
+		}
+	}
+	return foreign.id, nil
 }

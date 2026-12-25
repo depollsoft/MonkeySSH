@@ -78,7 +78,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.351"
+	monkeyMuxVersion                  = "0.1.354"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1080,6 +1080,9 @@ type muxServer struct {
 	// idleShutdownDeferred records that the last window closed while a start
 	// was pending; that start failing re-runs the idle shutdown decision.
 	idleShutdownDeferred bool
+	// superseded is set while a newer server owns this workspace. See
+	// startSupersededCheck.
+	superseded atomic.Bool
 	// nextWindowOrder assigns strictly increasing stable ordering tokens to
 	// windows so overlapping in-place restarts always restore each replacement
 	// to its original relative slot regardless of completion order.
