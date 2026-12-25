@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -107,6 +108,10 @@ def required_cache_prefixes(root: Path, flutter_version: str) -> dict[str, list[
         'warm_linux_flutter': [
             f'flutter-linux-stable-{flutter_version}-x64-',
             f'flutter-pub-linux-stable-{flutter_version}-x64-',
+        ],
+        'warm_test_kernel': [
+            f'test-kernel-v1-{flutter_version}-{github_hash_files(root, ["pubspec.lock"])}-'
+            + time.strftime('%G%V', time.gmtime()),
         ],
         'warm_windows_pub': [
             f'windows-pub-v1-{flutter_version}-{pub_fp}',
@@ -232,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         'warm_ios': False,
         'warm_macos': False,
         'warm_linux_flutter': False,
+        'warm_test_kernel': False,
         'warm_windows_pub': False,
         'warm_windows_go': False,
         'warm_windows_ccache': False,

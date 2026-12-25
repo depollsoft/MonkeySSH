@@ -674,7 +674,7 @@ class WorkflowContractsTest(unittest.TestCase):
         jobs = ci['jobs']
         warm = {
             'changes', 'cache-probe', 'monkeymux-assets', 'warm-linux-flutter',
-            'ci', 'build-ios', 'build-macos', 'warm-windows-pub',
+            'warm-test-kernel', 'ci', 'build-ios', 'build-macos', 'warm-windows-pub',
             'warm-windows-go', 'build-windows',
         }
         for name, job in jobs.items():
@@ -688,7 +688,8 @@ class WorkflowContractsTest(unittest.TestCase):
                     job['if'],
                 )
         # Push-only cache-warming jobs must never run on PRs or merge_group.
-        for name in ['cache-probe', 'warm-linux-flutter', 'warm-windows-pub', 'warm-windows-go']:
+        for name in ['cache-probe', 'warm-linux-flutter', 'warm-test-kernel', 'warm-windows-pub',
+                     'warm-windows-go']:
             self.assertIn("github.event_name == 'push'", jobs[name]['if'])
             self.assertIn("github.ref == 'refs/heads/main'", jobs[name]['if'])
         # The payload cache is written from main, so that job stays enabled on push.
@@ -1009,7 +1010,7 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(action['inputs']['pub-cache']['default'], 'true')
         self.assertEqual(action['inputs']['run-pub-get']['default'], 'true')
         for workflow, expected in [
-                ('ci.yml', {'warm-linux-flutter', 'check', 'test', 'build-android', 'build-ios',
+                ('ci.yml', {'warm-linux-flutter', 'warm-test-kernel', 'check', 'test', 'build-android', 'build-ios',
                             'build-macos', 'warm-windows-pub', 'build-windows', 'build-linux'}),
                 ('build-deploy.yml', {'build-android', 'build-ios', 'build-macos'})]:
             jobs = self.workflows[workflow]['jobs']
@@ -1317,6 +1318,19 @@ class WorkflowContractsTest(unittest.TestCase):
                 f'flutter-pub-linux-stable-{flutter_version}-x64-',
             ],
         )
+        # The compiled app for the test shards.
+        kernel_save = next(s for s in jobs['warm-test-kernel']['steps']
+                           if s.get('uses', '').startswith('actions/cache/save@'))
+        kernel_restore = next(s for s in jobs['test']['steps'] if s.get('id') == 'test-kernel')
+        kernel_prefix = kernel_restore['with']['restore-keys']
+        self.assertEqual(kernel_save['with']['key'], kernel_prefix + '${{ steps.kernel.outputs.week }}')
+        self.assertEqual(kernel_save['with']['path'], kernel_restore['with']['path'])
+        self.assertRegex(prefixes['warm_test_kernel'][0],
+                         re.escape(expand_template(
+                             kernel_prefix, {'env.FLUTTER_VERSION': flutter_version})) + r'\d{6}$')
+        # The merge queue is the gate and compiles everything itself.
+        kernel_use = next(s for s in jobs['test']['steps'] if 'ci_test_kernel.py use' in s.get('run', ''))
+        self.assertEqual(kernel_use['if'], "github.event_name == 'pull_request'")
         linux_locks = cache_probe.all_pubspec_lock_paths(ROOT)
         self.assertIn('pubspec.lock', linux_locks)
         self.assertIn('third_party/xterm/pubspec.lock', linux_locks)
@@ -1427,6 +1441,7 @@ class WorkflowContractsTest(unittest.TestCase):
             'CACHE_PROBE_RESULT': 'skipped',
             'MONKEYMUX_ASSETS_RESULT': 'skipped',
             'WARM_LINUX_FLUTTER_RESULT': 'skipped',
+            'WARM_TEST_KERNEL_RESULT': 'skipped',
             'CHECK_RESULT': 'skipped',
             'TOOLING_RESULT': 'skipped',
             'TEST_RESULT': 'skipped',
@@ -1963,7 +1978,7 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
         self.assertEqual(
             set(prefixes.keys()),
             {
-                'warm_ios', 'warm_macos', 'warm_linux_flutter',
+                'warm_ios', 'warm_macos', 'warm_linux_flutter', 'warm_test_kernel',
                 'warm_windows_pub', 'warm_windows_go', 'warm_windows_ccache',
             },
         )
@@ -2045,6 +2060,7 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
                 'warm_ios': False,
                 'warm_macos': True,
                 'warm_linux_flutter': False,
+                'warm_test_kernel': True,
                 'warm_windows_pub': True,
                 'warm_windows_go': True,
                 'warm_windows_ccache': True,
@@ -2065,6 +2081,7 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
             self.assertEqual(
                 out.read_text(),
                 'warm_ios=false\nwarm_macos=false\nwarm_linux_flutter=false\n'
+                'warm_test_kernel=false\n'
                 'warm_windows_pub=false\nwarm_windows_go=false\nwarm_windows_ccache=false\n',
             )
             key_out = Path(temp) / 'key_output'

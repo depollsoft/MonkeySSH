@@ -222,6 +222,7 @@ jobs:
       warm_ios: ${{ steps.probe.outputs.warm_ios }}
       warm_macos: ${{ steps.probe.outputs.warm_macos }}
       warm_linux_flutter: ${{ steps.probe.outputs.warm_linux_flutter }}
+      warm_test_kernel: ${{ steps.probe.outputs.warm_test_kernel }}
       warm_windows_pub: ${{ steps.probe.outputs.warm_windows_pub }}
       warm_windows_go: ${{ steps.probe.outputs.warm_windows_go }}
       warm_windows_ccache: ${{ steps.probe.outputs.warm_windows_ccache }}
@@ -408,6 +409,42 @@ jobs:
         with:
           path: assets/monkeymux/
           key: ${{ steps.monkeymux-github-cache.outputs.cache-primary-key }}
+
+  # Compile the app once a week, and after a dependency or Flutter update, so
+  # the test shards of pull requests need not. It may be old: a shard compiles
+  # every file that changed since.
+  warm-test-kernel:
+    name: Warm Test Kernel
+    needs: [changes, cache-probe]
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      needs.cache-probe.result == 'success' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.cache-probe.outputs.warm_test_kernel == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/flutter-setup
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          sqlite-targets: linux-x64
+
+      - name: Compile the app for tests
+        id: kernel
+        run: |
+          python3 scripts/ci_test_kernel.py build build/ci-test-kernel
+          echo "week=$(date -u +%G%V)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/save@v6.1.0
+        with:
+          path: build/ci-test-kernel
+          key: test-kernel-v1-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.lock') }}-${{ steps.kernel.outputs.week }}
 
   # Formatting and analyzer checks for Flutter-relevant changes. Tests run in a
   # separate sharded matrix so the largest per-commit step can fan out.
@@ -597,13 +634,28 @@ jobs:
           source: ${{ needs.monkeymux-assets.result == 'skipped' && 'cache' || 'artifact' }}
           fingerprint: ${{ needs.changes.outputs.monkeymux_fingerprint }}
 
+      - name: Restore the compiled app
+        id: test-kernel
+        background: true
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: build/ci-test-kernel
+          key: test-kernel-v1-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.lock') }}-newest
+          restore-keys: test-kernel-v1-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.lock') }}-
+
       - uses: $/.github/actions/flutter-setup
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           sqlite-targets: linux-x64
 
-      - name: Wait for zsh
-        wait: install-zsh
+      - name: Wait for zsh and the compiled app
+        wait: [install-zsh, test-kernel]
+
+      # The merge queue compiles everything itself, so the gating run never
+      # depends on this.
+      - name: Start from the compiled app
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/ci_test_kernel.py use build/ci-test-kernel
 
       - name: Run tests
         # package:test defaults to numberOfProcessors ~/ 2; use all 4 vCPUs.
@@ -1594,7 +1646,7 @@ jobs:
   ci:
     name: CI
     if: ${{ always() && !cancelled() }}
-    needs: [changes, cache-probe, monkeymux-assets, warm-linux-flutter, check, tooling, test, terminal-test, esctest, go-test, functions-test, build-android, build-ios, build-macos, warm-windows-pub, warm-windows-go, build-windows, build-linux]
+    needs: [changes, cache-probe, monkeymux-assets, warm-linux-flutter, warm-test-kernel, check, tooling, test, terminal-test, esctest, go-test, functions-test, build-android, build-ios, build-macos, warm-windows-pub, warm-windows-go, build-windows, build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -1613,6 +1665,7 @@ jobs:
           CACHE_PROBE_RESULT: ${{ needs.cache-probe.result }}
           MONKEYMUX_ASSETS_RESULT: ${{ needs.monkeymux-assets.result }}
           WARM_LINUX_FLUTTER_RESULT: ${{ needs.warm-linux-flutter.result }}
+          WARM_TEST_KERNEL_RESULT: ${{ needs.warm-test-kernel.result }}
           CHECK_RESULT: ${{ needs.check.result }}
           TOOLING_RESULT: ${{ needs.tooling.result }}
           TEST_RESULT: ${{ needs.test.result }}
@@ -1717,6 +1770,7 @@ jobs:
             "cache-probe:$CACHE_PROBE_RESULT" \
             "monkeymux-assets:$MONKEYMUX_ASSETS_RESULT" \
             "warm-linux-flutter:$WARM_LINUX_FLUTTER_RESULT" \
+            "warm-test-kernel:$WARM_TEST_KERNEL_RESULT" \
             "check:$CHECK_RESULT" \
             "tooling:$TOOLING_RESULT" \
             "test:$TEST_RESULT" \
