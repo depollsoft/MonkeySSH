@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,8 @@ const (
 // agentSessionStoreClock times store reads; tests replace it.
 var agentSessionStoreClock = time.Now
 
+var processCommandLineForBinding = processCommandLine
+
 // All binding state is owned by muxServer.mu. Store reads and process probes
 // happen outside that lock; their results are checked against the live watch.
 type agentSessionWatch struct {
@@ -30,6 +33,34 @@ type agentSessionWatch struct {
 	firstSeen             map[string]time.Time
 	processPIDs, toolPIDs map[int]bool
 	done, exited          bool
+	settled               settledAgent
+}
+
+// settledAgent identifies the process that scans find for a window whose
+// session is known. While it runs on unchanged, a refresh skips the scan. Its
+// pid is not watch.pid, which a window bound by a hook leaves at 0 and which
+// decides when a scan retires the watch.
+type settledAgent struct {
+	pid     int
+	started time.Time
+	// The process can exec a program that starts another agent.
+	command []string
+}
+
+// inspectSettledAgent returns only the pid when it cannot identify the process.
+// That is always so on Windows, where refreshes keep scanning: there is no
+// foreground process group, and a scan starts no process.
+func inspectSettledAgent(pid int) settledAgent {
+	command := processCommandLineForBinding(pid)
+	if len(command) == 0 {
+		return settledAgent{pid: pid}
+	}
+	return settledAgent{pid: pid, started: processStartedAtForMetadata(pid), command: command}
+}
+
+func (a settledAgent) sameProcess(other settledAgent) bool {
+	return a.pid == other.pid && !a.started.IsZero() && a.started.Equal(other.started) &&
+		slices.Equal(a.command, other.command)
 }
 
 func (w *agentSessionWatch) pollInterval() time.Duration {
@@ -572,6 +603,35 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 		// A hook can arrive before discovery knows the agent PID. Discover it
 		// once so later refreshes can follow the registry without scanning.
 	}
+	var inspected settledAgent
+	// A scan picks the topmost agent process in a pane. Nothing is above the
+	// pane's own process. Any other agent has to lead the foreground process
+	// group, because it can stay suspended while a new one starts above it.
+	if exact && !followChanges && watch != nil && !watch.exited && watch.tool == tool && watch.settled.pid > 0 &&
+		(watch.settled.pid == panePID || watch.settled.pid == w.foregroundPid) {
+		settled := watch.settled
+		// A scan also releases the sessions of agents that ended in other
+		// windows, so all of those must still be running too.
+		var others []int
+		for _, other := range s.windows {
+			if prior := other.agentSessionWatch; prior != nil && prior != watch && prior.pid > 0 && !prior.exited {
+				others = append(others, prior.pid)
+			}
+		}
+		s.mu.Unlock()
+		inspected = inspectSettledAgent(settled.pid)
+		if inspected.sameProcess(settled) && !slices.ContainsFunc(others, func(pid int) bool {
+			return processStartedAtForMetadata(pid).IsZero()
+		}) {
+			return
+		}
+		s.mu.Lock()
+		if s.windowByIDLocked(windowID) != w || w.closed || w.agentSessionWatch != watch {
+			s.mu.Unlock()
+			return
+		}
+		watch.settled = settledAgent{}
+	}
 	panePIDs := map[int]struct{}{}
 	for _, window := range s.windows {
 		if !window.closed && window.processID() > 0 {
@@ -606,6 +666,12 @@ func (s *muxServer) refreshAgentSessionBinding(windowID string) {
 	}
 	needsBaseline := watch == nil || watch.tool != tool || (watch.pid != 0 && watch.pid != process.pid) || watch.exited
 	if !needsBaseline && w.agentSessionIdentityExact && !followChanges {
+		// Settle on what was inspected before the scan. Inspected after it, the
+		// pid could already belong to another program.
+		if inspected.pid != process.pid {
+			inspected = settledAgent{pid: process.pid}
+		}
+		watch.settled = inspected
 		s.mu.Unlock()
 		return
 	}
