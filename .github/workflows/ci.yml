@@ -342,7 +342,7 @@ jobs:
           retention-days: 1
 
   # Warm GitHub's Actions cache on push to main for ubuntu-latest Flutter jobs
-  # (check + 10 test shards): seeds flutter-linux, flutter-pub-linux, and
+  # (check + 16 test shards): seeds flutter-linux, flutter-pub-linux, and
   # monkeymux-assets-v1-Linux-* when missing so PR and merge_group shards hit
   # 100% on refs/heads/main without cold SDK downloads or serial asset builds.
   warm-linux-flutter:
@@ -543,7 +543,7 @@ jobs:
         run: for test in test/scripts/*_test.rb; do ruby "$test"; done
 
   test:
-    name: Test (Shard ${{ matrix.shard-index }}/10)
+    name: Test (Shard ${{ matrix.shard-index }}/16)
     needs: [changes, monkeymux-assets]
     if: >-
       !cancelled() &&
@@ -555,10 +555,10 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      # All ten 4-vCPU runners use the same checked-in timing snapshot.
+      # All sixteen 4-vCPU runners use the same checked-in timing snapshot.
       # New suites fall back to the structural estimate in ci_test_shard.py.
       matrix:
-        shard-index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard-index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -572,7 +572,7 @@ jobs:
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           contains(github.event.pull_request.body, '[benchmark-writeback]') &&
-          contains(fromJSON('[1,3,5,7,9]'), matrix.shard-index)
+          contains(fromJSON('[1,3,5,7,9,11,13,15]'), matrix.shard-index)
         run: |
           sudo sysctl -w vm.dirty_background_ratio=50 vm.dirty_ratio=80 \
             vm.dirty_expire_centisecs=60000 vm.dirty_writeback_centisecs=60000
@@ -609,7 +609,7 @@ jobs:
         # package:test defaults to numberOfProcessors ~/ 2; use all 4 vCPUs.
         run: |
           set -o pipefail
-          python3 scripts/ci_test_shard.py --total-shards 10 --shard-index ${{ matrix.shard-index }} --run -- \
+          python3 scripts/ci_test_shard.py --total-shards 16 --shard-index ${{ matrix.shard-index }} --run -- \
             flutter test --no-pub -j 4 2>&1 | tee "$RUNNER_TEMP/flutter-test.log"
 
       - name: Upload failed test diagnostics
@@ -738,8 +738,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: linux
-            os: ubicloud-standard-8
+          # Each Linux entry runs every fourth test. The first one also does
+          # the formatting and vet checks.
+          - name: linux 1/4
+            os: ubicloud-standard-4
+            shard: 0
+            checks: true
+          - name: linux 2/4
+            os: ubicloud-standard-4
+            shard: 1
+          - name: linux 3/4
+            os: ubicloud-standard-4
+            shard: 2
+          - name: linux 4/4
+            os: ubicloud-standard-4
+            shard: 3
           - name: windows
             os: windows-2025
     defaults:
@@ -756,7 +769,7 @@ jobs:
       - name: Fetch MonkeyMux assets
         uses: $/.github/actions/fetch-monkeymux-assets
         with:
-          source: ${{ matrix.name == 'linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}
+          source: ${{ runner.os == 'Linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}
           fingerprint: ${{ needs.changes.outputs.monkeymux_fingerprint }}
 
       - uses: actions/setup-go@v7.1.0
@@ -767,13 +780,13 @@ jobs:
       # Prevent cmd/go's 5-day GOCACHE trim from deleting -race / cross-GOOS
       # entries when go vet runs first on a cache archive older than 5 days.
       - name: Refresh restored Go build cache timestamps
-        if: matrix.name == 'linux'
+        if: runner.os == 'Linux'
         run: find "$(go env GOCACHE)" -type f -exec touch -c {} + 2>/dev/null || true
 
       # Checked on Linux only: the repository has no .gitattributes, so a
       # Windows runner checks out CRLF and gofmt would flag every file.
       - name: Check formatting
-        if: matrix.name == 'linux'
+        if: matrix.checks
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
@@ -783,8 +796,9 @@ jobs:
           fi
 
       - name: Vet
+        if: matrix.checks || runner.os == 'Windows'
         run: |
-          if [ "${{ matrix.name }}" = "linux" ]; then
+          if [ "$RUNNER_OS" = "Linux" ]; then
             go vet ./...
           else
             CGO_ENABLED=0 go vet ./...
@@ -795,9 +809,11 @@ jobs:
       # CGO_ENABLED=1 when gcc is on PATH, and a blocking ConPTY close under
       # cgo can stall `go test` until the job is cancelled.
       - name: Test
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
-          if [ "${{ matrix.name }}" = "linux" ]; then
-            go test -race ./...
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            python3 ../../scripts/ci_go_test_shard.py --total-shards 4 --shard-index "$SHARD"
           else
             CGO_ENABLED=0 go test -timeout 8m -count=1 ./...
           fi
@@ -805,7 +821,7 @@ jobs:
       # Vet the platform-gated sources (including their tests) that this
       # runner's own GOOS excludes from the checks above.
       - name: Vet other platforms
-        if: matrix.name == 'linux'
+        if: matrix.checks
         run: |
           pids=()
           for goos in darwin windows; do
@@ -1481,6 +1497,7 @@ jobs:
           test/domain/services/domain_services_bundle_6_test.dart
           test/domain/services/monkeymux_installer_service_test.dart
           test/domain/services/monkeymux_windows_cleanup_test.dart
+          test/domain/services/windows_port_watcher_command_test.dart
 
       - name: Build Windows
         shell: pwsh

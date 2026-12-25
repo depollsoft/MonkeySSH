@@ -806,7 +806,7 @@ class WorkflowContractsTest(unittest.TestCase):
         )
         self.assertEqual(
             go_fetch['with']['source'],
-            "${{ matrix.name == 'linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}",
+            "${{ runner.os == 'Linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}",
         )
         # Build Android caches the Android NDK in background alongside CMake.
         android_steps = jobs['build-android']['steps']
@@ -834,7 +834,7 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertIn("github.event_name == 'pull_request'", tuning['if'])
         self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', tuning['if'])
         self.assertIn("contains(github.event.pull_request.body, '[benchmark-writeback]')", tuning['if'])
-        self.assertIn("contains(fromJSON('[1,3,5,7,9]'), matrix.shard-index)", tuning['if'])
+        self.assertIn("contains(fromJSON('[1,3,5,7,9,11,13,15]'), matrix.shard-index)", tuning['if'])
         setup = next(s for s in steps if s.get('uses') == '$/.github/actions/flutter-setup')
         self.assertLess(steps.index(tuning), steps.index(setup))
 
@@ -910,10 +910,10 @@ class WorkflowContractsTest(unittest.TestCase):
     def test_shards_use_the_whole_runner_and_no_build_artifacts_are_uploaded(self):
         jobs = self.workflows['ci.yml']['jobs']
         self.assertEqual(jobs['test']['runs-on'], 'ubuntu-latest')
-        self.assertEqual(jobs['test']['strategy']['matrix']['shard-index'], list(range(10)))
-        self.assertIn('Shard ${{ matrix.shard-index }}/10', jobs['test']['name'])
+        self.assertEqual(jobs['test']['strategy']['matrix']['shard-index'], list(range(16)))
+        self.assertIn('Shard ${{ matrix.shard-index }}/16', jobs['test']['name'])
         shard = next(s for s in jobs['test']['steps'] if s.get('name') == 'Run tests')
-        self.assertIn('scripts/ci_test_shard.py --total-shards 10', shard['run'])
+        self.assertIn('scripts/ci_test_shard.py --total-shards 16', shard['run'])
         self.assertIn('flutter test --no-pub -j 4', shard['run'])
         # Lightweight gates and Flutter analyze/test run on free ubuntu-latest;
         # heavy Android/Linux builds stay on Ubicloud for 8-core compute + free
@@ -960,6 +960,32 @@ class WorkflowContractsTest(unittest.TestCase):
             'flutter-test-failures-${{ matrix.shard-index }}',
             'monkeymux-assets', 'terminal-test-failures',
         ])
+
+    def test_go_suite_runs_every_test_in_exactly_one_linux_shard(self):
+        import ci_go_test_shard as sharder
+        job = self.workflows['ci.yml']['jobs']['go-test']
+        entries = job['strategy']['matrix']['include']
+        linux = [entry for entry in entries if 'shard' in entry]
+        self.assertEqual([entry['shard'] for entry in linux], list(range(len(linux))))
+        self.assertTrue(all(entry['os'].startswith('ubicloud-') for entry in linux))
+        # A missing matrix value equals 0 in an `if:`, so the Linux-only checks
+        # hang on a flag that Windows lacks, not on the shard number.
+        self.assertEqual([entry.get('checks') for entry in linux], [True] + [None] * (len(linux) - 1))
+        self.assertEqual([entry for entry in entries if 'shard' not in entry],
+                         [{'name': 'windows', 'os': 'windows-2025'}])
+        steps = {step.get('name'): step for step in job['steps']}
+        self.assertEqual(steps['Check formatting']['if'], 'matrix.checks')
+        self.assertEqual(steps['Vet other platforms']['if'], 'matrix.checks')
+        self.assertEqual(steps['Vet']['if'], "matrix.checks || runner.os == 'Windows'")
+        self.assertIn(f'ci_go_test_shard.py --total-shards {len(linux)} ', steps['Test']['run'])
+        self.assertNotIn('if', steps['Test'])
+        self.assertTrue(changes.classify(['scripts/ci_go_test_shard.py'])['go'])
+
+        listing = 'TestA\nTestB\nExampleC\nFuzzD\nTestE\nok  \texample.com/pkg\t0.1s\n?   \texample.com/x\t[no test files]\n'
+        names = sharder.parse_names(listing)
+        self.assertEqual(names, ['TestA', 'TestB', 'ExampleC', 'FuzzD', 'TestE'])
+        shards = [sharder.select_shard(names, 4, index) for index in range(4)]
+        self.assertEqual(sorted(name for shard in shards for name in shard), sorted(names))
 
     def test_flutter_setup_is_shared_and_pins_the_action(self):
         action = json.loads(subprocess.check_output(
@@ -1741,8 +1767,8 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
 
         timings = json.loads((ROOT / 'scripts/ci_test_timings.json').read_text())
         self.assertTrue(timings)
-        shards_a = sharder.partition_shards(discovered, 10, test_root, ROOT, timings=timings)
-        shards_b = sharder.partition_shards(discovered[::-1], 10, test_root, ROOT, timings=timings)
+        shards_a = sharder.partition_shards(discovered, 16, test_root, ROOT, timings=timings)
+        shards_b = sharder.partition_shards(discovered[::-1], 16, test_root, ROOT, timings=timings)
         self.assertEqual(shards_a, shards_b)
 
         seen = []
@@ -1756,6 +1782,30 @@ class TestShardAndHelperScriptsTest(unittest.TestCase):
         self.assertEqual(sorted(seen), expected)
         # LPT packing keeps shard weights tightly balanced.
         self.assertLessEqual(max(weights) - min(weights), max(weights) * 0.15)
+
+    def test_sliced_suites_have_an_entry_point_for_every_slice(self):
+        # A missing entry point would drop its slice of the tests in silence.
+        screens = ROOT / 'test/presentation/screens'
+        parts = {}
+        for path in screens.glob('terminal_screen*_test.dart'):
+            call = re.search(
+                r'registerTerminalScreenTests\(\s*partIndex: (\d+)(?:,\s*slice: (\d+))?(?:,\s*slices: (\d+))?,?\s*\)',
+                path.read_text(encoding='utf-8'))
+            if call:
+                part, index, count = (int(value or default) for value, default in zip(call.groups(), (0, 0, 1)))
+                parts.setdefault(part, []).append((index, count))
+        cases = (screens / 'terminal_screen_cases.dart').read_text(encoding='utf-8')
+        self.assertEqual(set(parts), {int(n) for n in re.findall(r'partIndex == (\d+)', cases)})
+        for part, slices in parts.items():
+            self.assertEqual(sorted(slices), [(i, len(slices)) for i in range(len(slices))], part)
+
+        chat = (ROOT / 'test/widget/agent_chat_screen_test.dart').read_text(encoding='utf-8')
+        count = int(re.search(r'TestSlice\(slice, count: (\d+)\)', chat)[1])
+        indexes = [
+            int(call[1]) for path in (ROOT / 'test/widget').glob('agent_chat_screen*_test.dart')
+            if (call := re.search(r'=> registerAgentChatScreenTests\(slice: (\d+)\)', path.read_text(encoding='utf-8')))
+        ]
+        self.assertEqual(sorted(indexes), list(range(count)))
 
     def test_ci_test_shard_uses_history_and_runs_slowest_first(self):
         # With identical source and misleading filenames, the longest
