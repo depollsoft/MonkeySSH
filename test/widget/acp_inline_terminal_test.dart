@@ -12,14 +12,10 @@ import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
-import 'package:monkeyssh/domain/models/acp_protocol.dart';
-import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart' as domain;
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
-import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
-import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -40,90 +36,68 @@ import '../support/fake_acp_session_manager.dart';
 import '../support/fake_inline_process.dart';
 import '../support/memory_settings_service.dart';
 
-class _FakeConnector extends Fake implements AcpBridgeConnector {}
-
-class _FakeRecent extends Fake implements AcpRecentSessionsService {}
-
-class _RecordingManager extends AcpSessionManager {
-  _RecordingManager()
-    : super(
-        connector: _FakeConnector(),
-        recentSessions: _FakeRecent(),
-        isProUnlocked: () => true,
-      );
-
-  int promptCount = 0;
-
-  @override
-  Future<AcpPromptResult> prompt(
-    AcpSessionKey key,
-    List<AcpContentBlock> content, {
-    void Function(String localMessageId)? onQueued,
-  }) async {
-    promptCount++;
-    return const AcpPromptResult(stopReason: AcpStopReason.endTurn);
-  }
-}
-
 const _onePixelPngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
-AcpSessionKey _key() => AcpSessionKey.of(
-  hostId: 1,
-  providerId: 'copilot',
-  bridgeId: 'bridge',
-  acpSessionId: 'session',
-);
-
-AcpSessionState _session({
-  AcpPromptStatus promptStatus = AcpPromptStatus.idle,
-}) {
-  final now = DateTime(2026);
-  return AcpSessionState(
-    key: _key(),
-    providerLabel: 'Copilot',
-    cwd: '/repo',
-    status: AcpConnectionStatus.ready,
-    createdAt: now,
-    lastActivityAt: now,
-    promptStatus: promptStatus,
-  );
-}
-
 void main() {
   group('composer leading ! shell mode', () {
+    Future<
+      ({
+        RecordingAcpSessionManager manager,
+        AcpComposerController controller,
+        List<String> ranCommands,
+      })
+    >
+    pumpShellComposer(
+      WidgetTester tester, {
+      AcpPromptStatus promptStatus = AcpPromptStatus.idle,
+      Widget? controls,
+      AcpComposerFocusController? focusController,
+    }) async {
+      final manager = RecordingAcpSessionManager();
+      final ranCommands = <String>[];
+      final controller = AcpComposerController(
+        manager: manager,
+        sessionKey: fakeAcpKey(),
+        initialSession: fakeAcpSession(promptStatus: promptStatus),
+        onShellCommand: (command, {required sendToAgent}) {
+          ranCommands.add(command);
+          return true;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.dark,
+          home: Scaffold(
+            body: Column(
+              children: [
+                const Expanded(child: SizedBox.expand()),
+                AcpComposer(
+                  controller: controller,
+                  focusController: focusController,
+                  collapsesWhenUnfocused: false,
+                  controls: controls,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      return (
+        manager: manager,
+        controller: controller,
+        ranCommands: ranCommands,
+      );
+    }
+
     testWidgets(
       'subtly shifts composer UI while leading ! is present and runs directly',
       (tester) async {
-        final manager = _RecordingManager();
-        final ranCommands = <String>[];
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(),
-          onShellCommand: (command, {required sendToAgent}) {
-            ranCommands.add(command);
-            return true;
-          },
-        );
-        addTearDown(controller.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.dark,
-            home: Scaffold(
-              body: Column(
-                children: [
-                  const Expanded(child: SizedBox.expand()),
-                  AcpComposer(
-                    controller: controller,
-                    collapsesWhenUnfocused: false,
-                    controls: const Text('Model picker'),
-                  ),
-                ],
-              ),
-            ),
-          ),
+        final (:manager, :controller, :ranCommands) = await pumpShellComposer(
+          tester,
+          controls: const Text('Model picker'),
         );
 
         final surfaceFinder = find.byKey(
@@ -199,34 +173,9 @@ void main() {
     testWidgets(
       'can run ! command while agent turn is streaming without cancelling turn',
       (tester) async {
-        final manager = _RecordingManager();
-        final ranCommands = <String>[];
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(promptStatus: AcpPromptStatus.streaming),
-          onShellCommand: (command, {required sendToAgent}) {
-            ranCommands.add(command);
-            return true;
-          },
-        );
-        addTearDown(controller.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.dark,
-            home: Scaffold(
-              body: Column(
-                children: [
-                  const Expanded(child: SizedBox.expand()),
-                  AcpComposer(
-                    controller: controller,
-                    collapsesWhenUnfocused: false,
-                  ),
-                ],
-              ),
-            ),
-          ),
+        final (:manager, controller: _, :ranCommands) = await pumpShellComposer(
+          tester,
+          promptStatus: AcpPromptStatus.streaming,
         );
 
         await tester.enterText(find.byType(TextField), '!ls');
@@ -246,37 +195,9 @@ void main() {
     testWidgets(
       'keeps large pasted ! scripts and suffixes inline instead of collapsing to attachments',
       (tester) async {
-        final manager = _RecordingManager();
-        final ranCommands = <String>[];
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(),
-          onShellCommand: (command, {required sendToAgent}) {
-            ranCommands.add(command);
-            return true;
-          },
-        );
         final focusController = AcpComposerFocusController();
-        addTearDown(controller.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.dark,
-            home: Scaffold(
-              body: Column(
-                children: [
-                  const Expanded(child: SizedBox.expand()),
-                  AcpComposer(
-                    controller: controller,
-                    focusController: focusController,
-                    collapsesWhenUnfocused: false,
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
+        final (manager: _, :controller, ranCommands: _) =
+            await pumpShellComposer(tester, focusController: focusController);
 
         final longScript =
             '!${List<String>.generate(25, (i) => 'echo line $i').join('\n')}';
