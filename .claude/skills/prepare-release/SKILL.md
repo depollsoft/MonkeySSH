@@ -5,4 +5,4 @@ user-invocable: true
 argument-hint: "[vX.Y.Z] [--channel production|internal] [--skip-media] [--skip-copy] [--media-only] [--copy-only] [--ship] [--no-ship] [--platform both|ios|android] [--sync]"
 ---
 
-Read `.agents/skills/prepare-release/SKILL.md` in the repository root and follow it. Paths in it are relative to `.agents/skills/prepare-release/`.
+Read `.agents/skills/prepare-release/SKILL.md` in the repository root and follow it. Files that belong to the skill are in `.agents/skills/prepare-release/`; other paths start at the repository root.

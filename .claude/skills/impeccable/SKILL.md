@@ -5,4 +5,4 @@ metadata:
   version: 4.6.0
 ---
 
-Read `.agents/skills/impeccable/SKILL.md` in the repository root and follow it. Paths in it are relative to `.agents/skills/impeccable/`.
+Read `.agents/skills/impeccable/SKILL.md` in the repository root and follow it. Files that belong to the skill are in `.agents/skills/impeccable/`; other paths start at the repository root.

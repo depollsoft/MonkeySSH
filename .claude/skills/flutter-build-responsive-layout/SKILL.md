@@ -6,4 +6,4 @@ metadata:
   last_modified: Tue, 21 Apr 2026 20:17:40 GMT
 ---
 
-Read `.agents/skills/flutter-build-responsive-layout/SKILL.md` in the repository root and follow it. Paths in it are relative to `.agents/skills/flutter-build-responsive-layout/`.
+Read `.agents/skills/flutter-build-responsive-layout/SKILL.md` in the repository root and follow it. Files that belong to the skill are in `.agents/skills/flutter-build-responsive-layout/`; other paths start at the repository root.

@@ -20,7 +20,7 @@ def pointer(name: str, source: str) -> str:
     """The skill's own front matter, which is all Claude Code lists, and where to find the rest."""
     front = source.replace('\r\n', '\n').split('---\n', 2)[1]
     return (f'---\n{front}---\n\nRead `.agents/skills/{name}/SKILL.md` in the repository root and follow it. '
-            f'Paths in it are relative to `.agents/skills/{name}/`.\n')
+            f'Files that belong to the skill are in `.agents/skills/{name}/`; other paths start at the repository root.\n')
 
 
 def expected(root: Path) -> dict[str, str]:
@@ -51,7 +51,8 @@ def main() -> int:
     for name in names:
         if name in wanted:
             (target / name).mkdir(parents=True, exist_ok=True)
-            (target / name / 'SKILL.md').write_text(wanted[name], encoding='utf-8', newline='\n')
+            with (target / name / 'SKILL.md').open('w', encoding='utf-8', newline='\n') as file:
+                file.write(wanted[name])
         else:
             shutil.rmtree(target / name)
     print(f'Updated: {", ".join(names) or "nothing"}')

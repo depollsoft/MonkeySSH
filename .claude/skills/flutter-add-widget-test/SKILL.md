@@ -6,4 +6,4 @@ metadata:
   last_modified: Tue, 21 Apr 2026 21:15:41 GMT
 ---
 
-Read `.agents/skills/flutter-add-widget-test/SKILL.md` in the repository root and follow it. Paths in it are relative to `.agents/skills/flutter-add-widget-test/`.
+Read `.agents/skills/flutter-add-widget-test/SKILL.md` in the repository root and follow it. Files that belong to the skill are in `.agents/skills/flutter-add-widget-test/`; other paths start at the repository root.

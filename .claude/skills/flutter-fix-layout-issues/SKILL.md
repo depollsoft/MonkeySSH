@@ -6,4 +6,4 @@ metadata:
   last_modified: Tue, 21 Apr 2026 19:45:59 GMT
 ---
 
-Read `.agents/skills/flutter-fix-layout-issues/SKILL.md` in the repository root and follow it. Paths in it are relative to `.agents/skills/flutter-fix-layout-issues/`.
+Read `.agents/skills/flutter-fix-layout-issues/SKILL.md` in the repository root and follow it. Files that belong to the skill are in `.agents/skills/flutter-fix-layout-issues/`; other paths start at the repository root.

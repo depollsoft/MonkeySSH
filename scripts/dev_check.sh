@@ -200,6 +200,14 @@ if [[ "$mode" == "changed" ]]; then
     scripts/* | test/scripts/*) changed_scripts+=("$f") ;;
     esac
   done < <(collect_changed_files)
+  while IFS= read -r f; do
+    case "$f" in
+    "") continue ;;
+    *_test.go | *.md) ;;
+    *) changed_helper=true ;;
+    esac
+    changed_go=true
+  done < <(git diff --name-only --diff-filter=D "$(git merge-base "$(resolve_base_ref)" HEAD)" -- remote/monkeymux)
 fi
 
 run_format() {
@@ -316,9 +324,11 @@ PY
 
 # A running MonkeyMux server is only replaced by a helper with another version.
 check_helper_version() {
-  local merge_base
-  merge_base="$(git merge-base "$(resolve_base_ref)" HEAD)"
-  if ! git diff "$merge_base" -- remote/monkeymux/main.go | grep -E '^\+[[:space:]]*monkeyMuxVersion[[:space:]]+=' >/dev/null; then
+  local pattern='s/^[[:space:]]*monkeyMuxVersion[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p'
+  local before after
+  before="$(git show "$(git merge-base "$(resolve_base_ref)" HEAD):remote/monkeymux/main.go" | sed -nE "$pattern")"
+  after="$(sed -nE "$pattern" remote/monkeymux/main.go)"
+  if [[ "$before" == "$after" ]]; then
     echo "error: remote/monkeymux changed, but monkeyMuxVersion in main.go did not." >&2
     echo "Raise it, or servers that are already running keep the old helper." >&2
     return 1

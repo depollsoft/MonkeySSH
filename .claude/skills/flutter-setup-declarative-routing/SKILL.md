@@ -6,4 +6,4 @@ metadata:
   last_modified: Tue, 21 Apr 2026 21:08:03 GMT
 ---
 
-Read `.agents/skills/flutter-setup-declarative-routing/SKILL.md` in the repository root and follow it. Paths in it are relative to `.agents/skills/flutter-setup-declarative-routing/`.
+Read `.agents/skills/flutter-setup-declarative-routing/SKILL.md` in the repository root and follow it. Files that belong to the skill are in `.agents/skills/flutter-setup-declarative-routing/`; other paths start at the repository root.
