@@ -849,12 +849,6 @@ func requestAcpBridgeStop(id string) error {
 	})
 }
 
-type acpBridgeCommandError struct {
-	message string
-}
-
-func (e *acpBridgeCommandError) Error() string { return e.message }
-
 func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
 	conn, err := dialAcpBridge(id)
 	if err != nil {
@@ -881,67 +875,24 @@ func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
 		return nil
 	case "error":
 		msg := strings.TrimSpace(reply.Error)
-		if msg == "" {
+		switch msg {
+		case "":
 			msg = "ACP bridge refused idle stop"
+		case "unknown ACP bridge command":
+			// Never fall back to a racy status-then-stop sequence on an
+			// older bridge that lacks atomic stop-if-idle support.
+			msg = "this native chat is running on an older MonkeyMux bridge; restart it with the updated helper before dropping to a terminal"
 		}
-		return &acpBridgeCommandError{message: msg}
+		return &acpStopProtocolError{err: errors.New(msg)}
 	default:
 		return fmt.Errorf("unexpected ACP bridge reply %q", reply.Type)
 	}
 }
 
-func requestAcpBridgeStopIfIdleIfRunning(id string, sessionID string) (string, bool, error) {
-	socket, err := acpSocketPath(id)
-	if err != nil {
-		return "", false, err
-	}
-	deadline := time.Now().Add(acpStopRetryWindow)
-	for {
-		err = requestAcpBridgeStopIfIdle(id, sessionID)
-		if err == nil {
-			return socket, true, nil
-		}
-		var cmdErr *acpBridgeCommandError
-		if errors.As(err, &cmdErr) {
-			if cmdErr.message == "unknown ACP bridge command" {
-				// Never fall back to a racy status-then-stop sequence on an
-				// older bridge that lacks atomic stop-if-idle support.
-				return socket, false, errors.New("this native chat is running on an older MonkeyMux bridge; restart it with the updated helper before dropping to a terminal")
-			}
-			return socket, false, err
-		}
-		refused := isStaleUnixSocketError(err)
-		if refused || acpBridgeSocketGone(socket, err) {
-			switch probeAcpBridgeLifetime(socket) {
-			case acpBridgeLifetimeFree:
-				removeAcpBridgeResidue(socket)
-				return socket, false, nil
-			case acpBridgeLifetimeAbsent:
-				if !refused {
-					return socket, false, nil
-				}
-			case acpBridgeLifetimeHeld:
-				err = errAcpBridgeUnreachable
-			default:
-				err = errAcpBridgeLivenessUnknown
-			}
-		} else if !isTransientAcpStatusError(err) {
-			return socket, false, err
-		}
-		if !time.Now().Before(deadline) {
-			break
-		}
-		time.Sleep(acpStopRetryInterval)
-	}
-	if isStaleUnixSocketError(err) {
-		_ = os.Remove(socket)
-		return socket, false, nil
-	}
-	return socket, false, err
-}
-
 func requestAcpBridgeStopIfIdleAndWait(id string, sessionID string) error {
-	socket, running, err := requestAcpBridgeStopIfIdleIfRunning(id, sessionID)
+	socket, running, err := requestAcpBridgeStopIfRunningWith(id, func(id string) error {
+		return requestAcpBridgeStopIfIdle(id, sessionID)
+	})
 	if err != nil || !running {
 		return err
 	}

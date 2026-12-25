@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -225,6 +226,57 @@ func TestAcpBridgeStopIfIdleRejectsBusyAndBlocksRaces(t *testing.T) {
 	}
 	if err := b.queueProviderInput(json.RawMessage(`{"jsonrpc":"2.0"}`), make(chan error, 1)); err != errAcpProviderInputClosed {
 		t.Fatalf("queueProviderInput after stop-if-idle = %v, want errAcpProviderInputClosed", err)
+	}
+}
+
+// A refusal ends the stop at once, and a bridge that lacks the command is left
+// running. One that hangs up because it is just stopping counts as stopped.
+func TestStopAcpBridgeIfIdleHandlesTheBridgesAnswer(t *testing.T) {
+	setupAcpStartTest(t)
+	for _, tc := range []struct{ answer, want string }{
+		{answer: "native ACP chat is responding", want: "native ACP chat is responding"},
+		{answer: "unknown ACP bridge command", want: "older MonkeyMux bridge"},
+		{answer: "", want: ""},
+	} {
+		id, err := newAcpBridgeID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		socket, err := acpSocketPath(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		asked := make(chan int)
+		go func() {
+			count := 0
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					asked <- count
+					return
+				}
+				count++
+				_, _ = readAcpWireFrame(bufio.NewReader(conn))
+				if tc.answer == "" {
+					_ = listener.Close()
+				} else {
+					_ = writeAcpWireFrame(conn, acpWireMessage{Version: acpBridgeProtocolVersion, Type: "error", Error: tc.answer})
+				}
+				_ = conn.Close()
+			}
+		}()
+		err = requestAcpBridgeStopIfIdleAndWait(id, "session-parent")
+		_ = listener.Close()
+		if count := <-asked; count != 1 {
+			t.Errorf("answer %q: asked %d times, want once", tc.answer, count)
+		}
+		if got := fmt.Sprint(err); (err == nil) != (tc.want == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("answer %q: stop = %v, want %q", tc.answer, err, tc.want)
+		}
 	}
 }
 
