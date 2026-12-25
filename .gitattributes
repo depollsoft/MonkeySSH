@@ -1,0 +1,10 @@
+# Git for Windows checks text out with CRLF by default. These files break with it, or are written with LF by the tool
+# that owns them and would then show up as modified.
+*.sh text eol=lf
+*.py text eol=lf
+*.go text eol=lf
+scripts/pre-commit text eol=lf
+scripts/pre-push text eol=lf
+**/generated_plugin_registrant.* text eol=lf
+**/generated_plugins.cmake text eol=lf
+**/GeneratedPluginRegistrant.swift text eol=lf
