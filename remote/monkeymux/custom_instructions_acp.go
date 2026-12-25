@@ -928,62 +928,12 @@ func (f *acpCustomInstructionsOutputFilter) filterForResponseSession(
 		return flushed, nil, false
 	}
 
-	if rawContent[0] == '{' {
-		var block map[string]json.RawMessage
-		if json.Unmarshal(rawContent, &block) != nil || block == nil {
-			return flushed, nil, false
-		}
-		var blockType string
-		if json.Unmarshal(block["type"], &blockType) != nil || blockType != "text" {
-			if stream.state == ciStreamPendingHeader {
-				flushed = append(flushed, stream.bufferedFrames...)
-				stream.bufferedFrames = nil
-				stream.headerBuf = ""
-			}
-			stream.state = ciStreamPassthrough
-			return flushed, nil, false
-		}
-		var text string
-		if json.Unmarshal(block["text"], &text) != nil {
-			return flushed, nil, false
-		}
-		outText, emit, stillPending, mismatch := stream.consumeText(text)
-		if stillPending {
-			stream.bufferedFrames = append(stream.bufferedFrames, slices.Clone(data))
-			return flushed, nil, true
-		}
-		if mismatch {
-			flushed = append(flushed, stream.bufferedFrames...)
-			stream.bufferedFrames = nil
-			stream.headerBuf = ""
-			return flushed, nil, false
-		}
-		if !emit {
-			return flushed, nil, true
-		}
-		if outText == text {
-			return flushed, nil, false
-		}
-		encodedText, err := json.Marshal(outText)
-		if err != nil {
-			return flushed, nil, false
-		}
-		block["text"] = encodedText
-		encodedBlock, err := json.Marshal(block)
-		if err != nil {
-			return flushed, nil, false
-		}
-		update["content"] = encodedBlock
-		encoded, ok := marshalUpdatedSessionUpdate(msg, params, update)
-		if !ok {
-			return flushed, nil, false
-		}
-		return flushed, encoded, false
-	}
-
-	if rawContent[0] == '[' {
+	single := rawContent[0] == '{'
+	if single || rawContent[0] == '[' {
 		var blocks []json.RawMessage
-		if json.Unmarshal(rawContent, &blocks) != nil {
+		if single {
+			blocks = []json.RawMessage{rawContent}
+		} else if json.Unmarshal(rawContent, &blocks) != nil {
 			return flushed, nil, false
 		}
 		changed := false
@@ -1018,6 +968,9 @@ func (f *acpCustomInstructionsOutputFilter) filterForResponseSession(
 			}
 			var text string
 			if json.Unmarshal(block["text"], &text) != nil {
+				if single {
+					return flushed, nil, false
+				}
 				if stream.state == ciStreamPendingHeader {
 					mismatchedFromPending = true
 					stream.state = ciStreamPassthrough
@@ -1074,11 +1027,15 @@ func (f *acpCustomInstructionsOutputFilter) filterForResponseSession(
 		if len(kept) == 0 {
 			return flushed, nil, true
 		}
-		encodedBlocks, err := json.Marshal(kept)
-		if err != nil {
-			return flushed, nil, false
+		if single {
+			update["content"] = kept[0]
+		} else {
+			encodedBlocks, err := json.Marshal(kept)
+			if err != nil {
+				return flushed, nil, false
+			}
+			update["content"] = encodedBlocks
 		}
-		update["content"] = encodedBlocks
 		encoded, ok := marshalUpdatedSessionUpdate(msg, params, update)
 		if !ok {
 			return flushed, nil, false

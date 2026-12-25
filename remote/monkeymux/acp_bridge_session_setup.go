@@ -317,6 +317,32 @@ func patchAcpSelectConfigOptionByCategoryOrID(
 	if json.Unmarshal(rawOptions, &items) != nil {
 		return rawOptions, false
 	}
+	matchIndex := acpMatchingSelectConfigOption(items, category, fallbackID, value, false)
+	if matchIndex < 0 {
+		return rawOptions, false
+	}
+	if bytes.Equal(bytes.TrimSpace(items[matchIndex]["currentValue"]), encoded) {
+		return rawOptions, false
+	}
+	items[matchIndex]["currentValue"] = encoded
+	marshaled, err := json.Marshal(items)
+	if err != nil {
+		return rawOptions, false
+	}
+	return marshaled, true
+}
+
+// acpMatchingSelectConfigOption returns the index in items of the select that
+// a change to value belongs to, or -1: one that offers value, or else one
+// without a list of values, and a match by category before one by ID. With
+// requireID, items without an ID do not count.
+func acpMatchingSelectConfigOption(
+	items []map[string]json.RawMessage,
+	category string,
+	fallbackID string,
+	value string,
+	requireID bool,
+) int {
 	isSelect := func(item map[string]json.RawMessage) bool {
 		var kind string
 		if rawType, ok := item["type"]; ok && acpHasNonEmptyJSON(rawType) {
@@ -339,16 +365,18 @@ func patchAcpSelectConfigOptionByCategoryOrID(
 			_ = json.Unmarshal(rawCat, &itemCat)
 		}
 		itemID := acpConfigOptionItemID(item)
+		if requireID && itemID == "" {
+			continue
+		}
 		catMatch := category != "" && strings.EqualFold(strings.TrimSpace(itemCat), category)
-		idMatch := fallbackID != "" && strings.EqualFold(strings.TrimSpace(itemID), fallbackID)
+		idMatch := fallbackID != "" && strings.EqualFold(itemID, fallbackID)
 		if !catMatch && !idMatch {
 			continue
 		}
 		if acpHasNonEmptyArrayJSON(item["options"]) {
 			if acpConfigOptionHasValue(item["options"], value) {
 				if catMatch {
-					matchIndex = i
-					break
+					return i
 				}
 				if matchIndex < 0 {
 					matchIndex = i
@@ -365,25 +393,13 @@ func patchAcpSelectConfigOptionByCategoryOrID(
 			firstOpenIDMatch = i
 		}
 	}
-	if matchIndex < 0 {
-		if firstOpenCategoryMatch >= 0 {
-			matchIndex = firstOpenCategoryMatch
-		} else {
-			matchIndex = firstOpenIDMatch
-		}
+	if matchIndex >= 0 {
+		return matchIndex
 	}
-	if matchIndex < 0 {
-		return rawOptions, false
+	if firstOpenCategoryMatch >= 0 {
+		return firstOpenCategoryMatch
 	}
-	if bytes.Equal(bytes.TrimSpace(items[matchIndex]["currentValue"]), encoded) {
-		return rawOptions, false
-	}
-	items[matchIndex]["currentValue"] = encoded
-	marshaled, err := json.Marshal(items)
-	if err != nil {
-		return rawOptions, false
-	}
-	return marshaled, true
+	return firstOpenIDMatch
 }
 
 type acpSelectConfigCandidate struct {
@@ -607,70 +623,15 @@ func acpMatchingSelectConfigOptionID(
 	fallbackID string,
 	value string,
 ) string {
-	if !acpHasNonEmptyArrayJSON(rawOptions) || value == "" {
-		return ""
-	}
 	var items []map[string]json.RawMessage
-	if json.Unmarshal(rawOptions, &items) != nil {
+	if value == "" || !acpHasNonEmptyArrayJSON(rawOptions) || json.Unmarshal(rawOptions, &items) != nil {
 		return ""
 	}
-	isSelect := func(item map[string]json.RawMessage) bool {
-		var kind string
-		if rawType, ok := item["type"]; ok && acpHasNonEmptyJSON(rawType) {
-			if json.Unmarshal(rawType, &kind) != nil {
-				return false
-			}
-			kind = strings.TrimSpace(kind)
-		}
-		return kind == "" || strings.EqualFold(kind, "select")
+	index := acpMatchingSelectConfigOption(items, category, fallbackID, value, true)
+	if index < 0 {
+		return ""
 	}
-	matchID := ""
-	firstOpenCategoryID := ""
-	firstOpenFallbackID := ""
-	for _, item := range items {
-		if !isSelect(item) {
-			continue
-		}
-		var itemCat string
-		if rawCat, ok := item["category"]; ok {
-			_ = json.Unmarshal(rawCat, &itemCat)
-		}
-		itemID := acpConfigOptionItemID(item)
-		if itemID == "" {
-			continue
-		}
-		catMatch := category != "" && strings.EqualFold(strings.TrimSpace(itemCat), category)
-		idMatch := fallbackID != "" && strings.EqualFold(itemID, fallbackID)
-		if !catMatch && !idMatch {
-			continue
-		}
-		if acpHasNonEmptyArrayJSON(item["options"]) {
-			if acpConfigOptionHasValue(item["options"], value) {
-				if catMatch {
-					return itemID
-				}
-				if matchID == "" {
-					matchID = itemID
-				}
-			}
-			continue
-		}
-		if category == "mode" && acpIsPermissionLikeModeID(itemID) {
-			continue
-		}
-		if catMatch && firstOpenCategoryID == "" {
-			firstOpenCategoryID = itemID
-		} else if idMatch && firstOpenFallbackID == "" {
-			firstOpenFallbackID = itemID
-		}
-	}
-	if matchID != "" {
-		return matchID
-	}
-	if firstOpenCategoryID != "" {
-		return firstOpenCategoryID
-	}
-	return firstOpenFallbackID
+	return acpConfigOptionItemID(items[index])
 }
 
 func (b *acpBridge) patchSessionSetupModelLocked(sessionID, modelID string) (acpWireMessage, bool) {

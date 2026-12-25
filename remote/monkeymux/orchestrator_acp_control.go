@@ -161,6 +161,16 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 	isV2 := b.isAcpV2Locked()
 	b.mu.Unlock()
 
+	updateOptions := func(update func(options *handoffSessionOptions)) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.sessionOptions == nil {
+			b.sessionOptions = map[string]handoffSessionOptions{}
+		}
+		options := b.sessionOptions[sessionID]
+		update(&options)
+		b.sessionOptions[sessionID] = options
+	}
 	applySelectConfig := func(kindSingular string, spec handoffSelectSpec, targetID string, beforeSeq uint64) error {
 		params := map[string]any{
 			"sessionId": sessionID,
@@ -179,14 +189,7 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 			ConfigOptions []json.RawMessage `json:"configOptions"`
 		}
 		if json.Unmarshal(raw, &answer) == nil && len(answer.ConfigOptions) > 0 {
-			b.mu.Lock()
-			if b.sessionOptions == nil {
-				b.sessionOptions = map[string]handoffSessionOptions{}
-			}
-			cur := b.sessionOptions[sessionID]
-			cur.mergeConfigOptions(answer.ConfigOptions)
-			b.sessionOptions[sessionID] = cur
-			b.mu.Unlock()
+			updateOptions(func(options *handoffSessionOptions) { options.mergeConfigOptions(answer.ConfigOptions) })
 			if strVal, _, isBool, ok := findHandoffConfigOptionCurrent(answer.ConfigOptions, spec.optionID); ok && !isBool {
 				reported = strings.TrimSpace(strVal)
 			}
@@ -203,62 +206,68 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 		if problem := verifyHandoffSelectApplied(label, kindSingular, targetID, reported, spec); problem != "" {
 			return errors.New(problem)
 		}
-		b.mu.Lock()
-		if b.sessionOptions == nil {
-			b.sessionOptions = map[string]handoffSessionOptions{}
+		updateOptions(func(options *handoffSessionOptions) {
+			options.setSelectCurrent(spec.optionID, cmp.Or(reported, targetID))
+		})
+		return nil
+	}
+	applyModelOrMode := func(kind, wanted string) error {
+		isMode := kind == "mode"
+		method, idKey, parseResult := "session/set_model", "modelId", parseHandoffSetModelResult
+		if isMode {
+			method, idKey, parseResult = "session/set_mode", "modeId", parseHandoffSetModeResult
 		}
-		cur := b.sessionOptions[sessionID]
-		cur.setSelectCurrent(spec.optionID, cmp.Or(reported, targetID))
-		b.sessionOptions[sessionID] = cur
-		b.mu.Unlock()
+		currentSpec := func() (handoffSelectSpec, uint64) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if isMode {
+				return b.sessionOptions[sessionID].modeSpec(), b.optionsSeq
+			}
+			return b.sessionOptions[sessionID].modelSpec(), b.optionsSeq
+		}
+		spec, beforeSeq := currentSpec()
+		targetID, problem := resolveHandoffSelectOption(label, kind, kind+"s", spec.options, wanted)
+		if problem != "" {
+			return errors.New(problem)
+		}
+		if targetID == spec.current {
+			return nil
+		}
+		if spec.optionID != "" {
+			return applySelectConfig(kind, spec, targetID, beforeSeq)
+		}
+		if isV2 && !spec.hasLegacy {
+			return fmt.Errorf("%s does not support selecting a %s", label, kind)
+		}
+		raw, err := b.hostRequest(ctx, method, map[string]string{
+			"sessionId": sessionID,
+			idKey:       targetID,
+		})
+		if err != nil {
+			return errors.New(handoffOptionSwitchProblem(label, kind, targetID, err))
+		}
+		reported := parseResult(raw)
+		if reported == "" {
+			b.waitOptionsUpdate(ctx, beforeSeq)
+			updated, _ := currentSpec()
+			reported = updated.current
+		}
+		if problem := verifyHandoffSelectApplied(label, kind, targetID, reported, spec); problem != "" {
+			return errors.New(problem)
+		}
+		updateOptions(func(options *handoffSessionOptions) {
+			if isMode {
+				options.hasLegacyModes, options.legacyMode = true, cmp.Or(reported, targetID)
+			} else {
+				options.hasLegacyModels, options.legacyModel = true, cmp.Or(reported, targetID)
+			}
+		})
 		return nil
 	}
 
 	if opts.model != "" {
-		b.mu.Lock()
-		spec := b.sessionOptions[sessionID].modelSpec()
-		beforeSeq := b.optionsSeq
-		b.mu.Unlock()
-		targetID, problem := resolveHandoffSelectOption(label, "model", "models", spec.options, opts.model)
-		if problem != "" {
-			return errors.New(problem)
-		}
-		if targetID != spec.current {
-			if spec.optionID != "" {
-				if err := applySelectConfig("model", spec, targetID, beforeSeq); err != nil {
-					return err
-				}
-			} else {
-				if isV2 && !spec.hasLegacy {
-					return fmt.Errorf("%s does not support selecting a model", label)
-				}
-				raw, err := b.hostRequest(ctx, "session/set_model", map[string]string{
-					"sessionId": sessionID,
-					"modelId":   targetID,
-				})
-				if err != nil {
-					return errors.New(handoffOptionSwitchProblem(label, "model", targetID, err))
-				}
-				reported := parseHandoffSetModelResult(raw)
-				if reported == "" {
-					b.waitOptionsUpdate(ctx, beforeSeq)
-					b.mu.Lock()
-					reported = b.sessionOptions[sessionID].modelSpec().current
-					b.mu.Unlock()
-				}
-				if problem := verifyHandoffSelectApplied(label, "model", targetID, reported, spec); problem != "" {
-					return errors.New(problem)
-				}
-				b.mu.Lock()
-				if b.sessionOptions == nil {
-					b.sessionOptions = map[string]handoffSessionOptions{}
-				}
-				cur := b.sessionOptions[sessionID]
-				cur.hasLegacyModels = true
-				cur.legacyModel = cmp.Or(reported, targetID)
-				b.sessionOptions[sessionID] = cur
-				b.mu.Unlock()
-			}
+		if err := applyModelOrMode("model", opts.model); err != nil {
+			return err
 		}
 	}
 
@@ -282,50 +291,8 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 	}
 
 	if opts.mode != "" {
-		b.mu.Lock()
-		spec := b.sessionOptions[sessionID].modeSpec()
-		beforeSeq := b.optionsSeq
-		b.mu.Unlock()
-		targetID, problem := resolveHandoffSelectOption(label, "mode", "modes", spec.options, opts.mode)
-		if problem != "" {
-			return errors.New(problem)
-		}
-		if targetID != spec.current {
-			if spec.optionID != "" {
-				if err := applySelectConfig("mode", spec, targetID, beforeSeq); err != nil {
-					return err
-				}
-			} else {
-				if isV2 && !spec.hasLegacy {
-					return fmt.Errorf("%s does not support selecting a mode", label)
-				}
-				raw, err := b.hostRequest(ctx, "session/set_mode", map[string]string{
-					"sessionId": sessionID,
-					"modeId":    targetID,
-				})
-				if err != nil {
-					return errors.New(handoffOptionSwitchProblem(label, "mode", targetID, err))
-				}
-				reported := parseHandoffSetModeResult(raw)
-				if reported == "" {
-					b.waitOptionsUpdate(ctx, beforeSeq)
-					b.mu.Lock()
-					reported = b.sessionOptions[sessionID].modeSpec().current
-					b.mu.Unlock()
-				}
-				if problem := verifyHandoffSelectApplied(label, "mode", targetID, reported, spec); problem != "" {
-					return errors.New(problem)
-				}
-				b.mu.Lock()
-				if b.sessionOptions == nil {
-					b.sessionOptions = map[string]handoffSessionOptions{}
-				}
-				cur := b.sessionOptions[sessionID]
-				cur.hasLegacyModes = true
-				cur.legacyMode = cmp.Or(reported, targetID)
-				b.sessionOptions[sessionID] = cur
-				b.mu.Unlock()
-			}
+		if err := applyModelOrMode("mode", opts.mode); err != nil {
+			return err
 		}
 	}
 
@@ -375,11 +342,7 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 				}
 				kept, reported := false, false
 				if json.Unmarshal(raw, &answer) == nil && len(answer.ConfigOptions) > 0 {
-					b.mu.Lock()
-					cur := b.sessionOptions[sessionID]
-					cur.mergeConfigOptions(answer.ConfigOptions)
-					b.sessionOptions[sessionID] = cur
-					b.mu.Unlock()
+					updateOptions(func(options *handoffSessionOptions) { options.mergeConfigOptions(answer.ConfigOptions) })
 					if _, value, isBool, ok := findHandoffConfigOptionCurrent(answer.ConfigOptions, opt.id); ok && isBool {
 						kept, reported = value, true
 					}
@@ -395,11 +358,7 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 					return fmt.Errorf("%s did not set config option %q to %t (kept %t)",
 						label, handoffClip(opt.id, handoffMaxModelLabelClip), boolVal, kept)
 				}
-				b.mu.Lock()
-				cur := b.sessionOptions[sessionID]
-				cur.setBoolCurrent(opt.id, boolVal)
-				b.sessionOptions[sessionID] = cur
-				b.mu.Unlock()
+				updateOptions(func(options *handoffSessionOptions) { options.setBoolCurrent(opt.id, boolVal) })
 			default:
 				strVal, ok := val.(string)
 				if !ok {

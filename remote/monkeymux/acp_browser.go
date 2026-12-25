@@ -158,7 +158,7 @@ func prepareAcpBrowserShims(
 		return cleanupOnError(err)
 	}
 
-	pathValue := envLookup(existingEnv, "PATH")
+	pathValue, _ := envLookupValueForOS(existingEnv, "PATH", runtime.GOOS)
 	var openerNames []string
 	if runtime.GOOS == "darwin" {
 		openerNames = []string{"open"}
@@ -260,23 +260,6 @@ func resolveRealOpenerPath(name, pathValue, excludeDir string) string {
 	return ""
 }
 
-func envLookup(env []string, key string) string {
-	for i := len(env) - 1; i >= 0; i-- {
-		k, v, ok := strings.Cut(env[i], "=")
-		if !ok {
-			continue
-		}
-		if runtime.GOOS == "windows" {
-			if strings.EqualFold(k, key) {
-				return v
-			}
-		} else if k == key {
-			return v
-		}
-	}
-	return ""
-}
-
 func setEnvValue(env []string, key, value string) []string {
 	for i := range env {
 		k, _, ok := strings.Cut(env[i], "=")
@@ -298,7 +281,7 @@ func withAcpBrowserEnvironment(env []string, shimDir, browserBin string) []strin
 	env = setEnvValue(env, "BROWSER", browserBin)
 	env = setEnvValue(env, acpBrowserDirEnv, shimDir)
 	env = setEnvValue(env, acpBrowserBinEnv, browserBin)
-	existingPath := envLookup(env, "PATH")
+	existingPath, _ := envLookupValueForOS(env, "PATH", runtime.GOOS)
 	var nextPath string
 	if existingPath == "" {
 		nextPath = shimDir

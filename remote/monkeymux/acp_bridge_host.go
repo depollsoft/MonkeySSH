@@ -114,16 +114,7 @@ func (t *acpHostTurn) recordToolStart(toolCallID string) bool {
 	if _, seen := t.seenTools[toolCallID]; seen {
 		return false
 	}
-	if t.seenTools == nil {
-		t.seenTools = make(map[string]struct{})
-	}
-	t.seenTools[toolCallID] = struct{}{}
-	t.seenToolOrder = append(t.seenToolOrder, toolCallID)
-	for len(t.seenToolOrder) > acpHostMaxTrackedToolCalls {
-		oldest := t.seenToolOrder[0]
-		t.seenToolOrder = t.seenToolOrder[1:]
-		delete(t.seenTools, oldest)
-	}
+	putNewest(&t.seenTools, &t.seenToolOrder, toolCallID, struct{}{}, acpHostMaxTrackedToolCalls)
 	return true
 }
 
@@ -180,17 +171,8 @@ func (t *acpHostTurn) trim() {
 		}
 		if oldest.messageID != "" {
 			delete(t.byID, oldest.messageID)
-			if t.evictedIDs == nil {
-				t.evictedIDs = make(map[string]struct{})
-			}
 			if _, exists := t.evictedIDs[oldest.messageID]; !exists {
-				t.evictedIDs[oldest.messageID] = struct{}{}
-				t.evictedIDOrder = append(t.evictedIDOrder, oldest.messageID)
-				for len(t.evictedIDOrder) > acpHostMaxEvictedMessageIDs {
-					dropped := t.evictedIDOrder[0]
-					t.evictedIDOrder = t.evictedIDOrder[1:]
-					delete(t.evictedIDs, dropped)
-				}
+				putNewest(&t.evictedIDs, &t.evictedIDOrder, oldest.messageID, struct{}{}, acpHostMaxEvictedMessageIDs)
 			}
 		}
 	}

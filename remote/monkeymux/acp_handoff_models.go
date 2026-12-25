@@ -931,7 +931,7 @@ func (s *handoffBridgeState) applyHandoffTurnOptions(
 		if isStopped() {
 			return "It was stopped before it started."
 		}
-		if problem := s.applyHandoffModelOption(ctx, task, child, label, session, isV2, opts.model); problem != "" {
+		if problem := s.applyHandoffModelOrModeOption(ctx, task, child, label, session, isV2, "model", opts.model); problem != "" {
 			return problem
 		}
 	}
@@ -949,7 +949,7 @@ func (s *handoffBridgeState) applyHandoffTurnOptions(
 		if isStopped() {
 			return "It was stopped before it started."
 		}
-		if problem := s.applyHandoffModeOption(ctx, task, child, label, session, isV2, opts.mode); problem != "" {
+		if problem := s.applyHandoffModelOrModeOption(ctx, task, child, label, session, isV2, "mode", opts.mode); problem != "" {
 			return problem
 		}
 	}
@@ -963,22 +963,35 @@ func (s *handoffBridgeState) applyHandoffTurnOptions(
 	return ""
 }
 
-func (s *handoffBridgeState) applyHandoffModelOption(
+// applyHandoffModelOrModeOption switches the child's model or mode, as kind
+// says, to the one that wanted names.
+func (s *handoffBridgeState) applyHandoffModelOrModeOption(
 	ctx context.Context,
 	task *handoffTask,
 	child *acpBridge,
 	label string,
 	session string,
 	isV2 bool,
+	kind string,
 	wanted string,
 ) string {
+	isMode := kind == "mode"
+	method, idKey, parseResult := "session/set_model", "modelId", parseHandoffSetModelResult
+	observedSeq, observed := &task.observedModelSeq, &task.observedModel
+	if isMode {
+		method, idKey, parseResult = "session/set_mode", "modeId", parseHandoffSetModeResult
+		observedSeq, observed = &task.observedModeSeq, &task.observedMode
+	}
 	s.mu.Lock()
 	spec := task.sessionOpts.modelSpec()
+	if isMode {
+		spec = task.sessionOpts.modeSpec()
+	}
 	beforeConfigSeq := task.observedConfigSeq
-	beforeModelSeq := task.observedModelSeq
+	beforeSeq := *observedSeq
 	s.mu.Unlock()
 
-	targetID, problem := resolveHandoffSelectOption(label, "model", "models", spec.options, wanted)
+	targetID, problem := resolveHandoffSelectOption(label, kind, kind+"s", spec.options, wanted)
 	if problem != "" {
 		return problem
 	}
@@ -987,38 +1000,40 @@ func (s *handoffBridgeState) applyHandoffModelOption(
 	}
 	if spec.optionID != "" {
 		return s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
-			"model", spec, targetID, beforeConfigSeq, beforeModelSeq)
+			kind, spec, targetID, beforeConfigSeq, beforeSeq)
 	}
 	if isV2 && !spec.hasLegacy {
-		return fmt.Sprintf("%s does not support selecting a model.", label)
+		return fmt.Sprintf("%s does not support selecting a %s.", label, kind)
 	}
-	raw, err := child.hostRequest(ctx, "session/set_model", map[string]string{
+	raw, err := child.hostRequest(ctx, method, map[string]string{
 		"sessionId": session,
-		"modelId":   targetID,
+		idKey:       targetID,
 	})
 	if err != nil {
-		return handoffOptionSwitchProblem(label, "model", targetID, err)
+		return handoffOptionSwitchProblem(label, kind, targetID, err)
 	}
-	reported := parseHandoffSetModelResult(raw)
+	reported := parseResult(raw)
 	if reported == "" {
 		val, ok, waitErr := s.waitObservedUpdate(ctx, task, func() (bool, any) {
-			if task.observedModelSeq > beforeModelSeq {
-				return true, task.observedModel
+			if *observedSeq > beforeSeq {
+				return true, *observed
 			}
 			return false, nil
 		})
 		if waitErr != nil {
-			return handoffOptionSwitchProblem(label, "model", targetID, waitErr)
+			return handoffOptionSwitchProblem(label, kind, targetID, waitErr)
 		}
 		if ok {
 			reported = val.(string)
 		}
 	}
-	if problem := verifyHandoffSelectApplied(label, "model", targetID, reported, spec); problem != "" {
+	if problem := verifyHandoffSelectApplied(label, kind, targetID, reported, spec); problem != "" {
 		return problem
 	}
 	s.mu.Lock()
-	if task.sessionOpts.hasLegacyModels {
+	if isMode && task.sessionOpts.hasLegacyModes {
+		task.sessionOpts.legacyMode = cmp.Or(reported, targetID)
+	} else if !isMode && task.sessionOpts.hasLegacyModels {
 		task.sessionOpts.legacyModel = cmp.Or(reported, targetID)
 	}
 	s.mu.Unlock()
@@ -1051,68 +1066,6 @@ func (s *handoffBridgeState) applyHandoffThoughtLevelOption(
 	}
 	return s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
 		"thought_level", spec, targetID, beforeConfigSeq, 0)
-}
-
-func (s *handoffBridgeState) applyHandoffModeOption(
-	ctx context.Context,
-	task *handoffTask,
-	child *acpBridge,
-	label string,
-	session string,
-	isV2 bool,
-	wanted string,
-) string {
-	s.mu.Lock()
-	spec := task.sessionOpts.modeSpec()
-	beforeConfigSeq := task.observedConfigSeq
-	beforeModeSeq := task.observedModeSeq
-	s.mu.Unlock()
-
-	targetID, problem := resolveHandoffSelectOption(label, "mode", "modes", spec.options, wanted)
-	if problem != "" {
-		return problem
-	}
-	if targetID == spec.current {
-		return ""
-	}
-	if spec.optionID != "" {
-		return s.applyHandoffSelectConfigOption(ctx, task, child, label, session, isV2,
-			"mode", spec, targetID, beforeConfigSeq, beforeModeSeq)
-	}
-	if isV2 && !spec.hasLegacy {
-		return fmt.Sprintf("%s does not support selecting a mode.", label)
-	}
-	raw, err := child.hostRequest(ctx, "session/set_mode", map[string]string{
-		"sessionId": session,
-		"modeId":    targetID,
-	})
-	if err != nil {
-		return handoffOptionSwitchProblem(label, "mode", targetID, err)
-	}
-	reported := parseHandoffSetModeResult(raw)
-	if reported == "" {
-		val, ok, waitErr := s.waitObservedUpdate(ctx, task, func() (bool, any) {
-			if task.observedModeSeq > beforeModeSeq {
-				return true, task.observedMode
-			}
-			return false, nil
-		})
-		if waitErr != nil {
-			return handoffOptionSwitchProblem(label, "mode", targetID, waitErr)
-		}
-		if ok {
-			reported = val.(string)
-		}
-	}
-	if problem := verifyHandoffSelectApplied(label, "mode", targetID, reported, spec); problem != "" {
-		return problem
-	}
-	s.mu.Lock()
-	if task.sessionOpts.hasLegacyModes {
-		task.sessionOpts.legacyMode = cmp.Or(reported, targetID)
-	}
-	s.mu.Unlock()
-	return ""
 }
 
 func (s *handoffBridgeState) applyHandoffSelectConfigOption(
