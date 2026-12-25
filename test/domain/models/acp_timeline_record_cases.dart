@@ -172,6 +172,8 @@ final _steps = <(String?, void Function(AcpTimelineBuilder, String?))>[
         'capabilities': {'fork': <String, Object?>{}, 'rewind': true},
       }),
     ),
+    // It does not say what the cursor grants.
+    (null, _update('cursor_update', {'cursorId': 'unsaid'})),
   ])
     (child, (builder, child) => builder.apply(update, childSessionId: child)),
   (

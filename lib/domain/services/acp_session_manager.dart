@@ -11483,12 +11483,13 @@ class _SessionController {
     }
   }
 
-  /// The cursor [cursorId] of this session: as the agent last announced it
-  /// here, or else as the host has it, [paged], with an earlier part of the
-  /// conversation.
-  AcpSessionCursor? sessionCursor(String cursorId, [AcpSessionCursor? paged]) =>
-      _timelineBuilder.snapshot().cursors[cursorId] ??
-      (paged?.cursorId == cursorId ? paged : null);
+  /// The cursor [cursorId] of this session: as the host has it, [paged], with an
+  /// earlier part of the conversation, and as the agent announced it here since.
+  AcpSessionCursor? sessionCursor(String cursorId, [AcpSessionCursor? paged]) {
+    final here = _timelineBuilder.snapshot().cursors[cursorId];
+    if (paged?.cursorId != cursorId) return here;
+    return here == null ? paged : paged?.continuedBy(here);
+  }
 
   /// Stops offering [cursor] for what the agent refused it for.
   void _withdrawCursor(AcpSessionCursor cursor, {bool canFork = false}) {
@@ -14712,6 +14713,7 @@ class _SessionController {
     final builder = _timelineBuilder;
     final placed = builder.canPlaceCursor(cursorId);
     final childrenHere = builder.childrenBefore(cursorId);
+    final known = _childParents.keys.toSet();
     final firstOrder = builder.awaitRewound();
     final done = Completer<void>();
     final waiting = _rewoundRest = done.future;
@@ -14743,6 +14745,9 @@ class _SessionController {
           rest,
           placed: placed,
           children: rest?.children ?? childrenHere,
+          // Without an answer, one whose start is no longer here counts as
+          // left: it began before all that is.
+          known: rest == null ? const {} : known,
         );
       }
       if (identical(waiting, _rewoundRest)) _rewoundRest = null;
@@ -14752,11 +14757,15 @@ class _SessionController {
 
   /// Shows [rest], what a rewind left, in place of what it removed. Without it
   /// the removed messages go if the place of the rewind was [placed] here, as
-  /// then they are all there is. The subagents [children] are not removed.
+  /// then they are all there is.
+  ///
+  /// The subagents [children] are left. Of the others, those here or in [known]
+  /// were removed, unless they started since.
   void _takeRewoundRest(
     AcpHistoryPage? rest, {
     required bool placed,
     required Set<String> children,
+    required Set<String> known,
   }) {
     if (rest == null && !placed) {
       // The next attach opens the chat anew, or a load does.
@@ -14769,7 +14778,7 @@ class _SessionController {
       );
       return;
     }
-    final before = _childrenInTimeline(_timelineBuilder);
+    final before = _childrenInTimeline(_timelineBuilder).union(known);
     _timelineBuilder.takeRewound(
       rest?.timeline ?? const AcpTimeline.empty(),
       children: children,

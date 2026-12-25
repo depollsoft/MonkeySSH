@@ -1212,6 +1212,27 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           expect(messages(), ['older', 'older reply', 'edited', 'reply 3']);
         });
 
+        test('edits one whose cursor only got a new place since', () async {
+          const paged = AcpSessionCursor(
+            cursorId: 'before:u0',
+            canFork: true,
+            canRewind: true,
+          );
+          // It says nothing of what the cursor grants.
+          agent.push(
+            key.acpSessionId,
+            {...before('u0')}..remove('capabilities'),
+          );
+          await _pump();
+          expect(timeline().cursors.canRewind('before:u0'), isFalse);
+          answer([() async => page(earlier())]);
+          expect(
+            await v2.rewindSession(key, 'before:u0', paged: paged),
+            _rewound,
+          );
+          expect(messages(), ['older', 'older reply']);
+        });
+
         test('stops offering a paged cursor the agent rejects', () async {
           const paged = AcpSessionCursor(
             cursorId: 'before:u0',
@@ -1260,6 +1281,49 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           await _pump();
           expect(messages(), ['older', 'older reply', 'on', 'and on']);
           expect(v2.state.byKeyValue(key.value)!.childStates.keys, ['early']);
+        });
+
+        test('forgets one it removes that started long before', () async {
+          launch('gone');
+          launch('left');
+          await _pump();
+          // More than the timeline holds.
+          for (var i = 0; i < 2000; i++) {
+            agent.push(key.acpSessionId, says('m$i', 'message $i'));
+          }
+          await _pump();
+          Iterable<String> running() =>
+              v2.state.byKeyValue(key.value)!.childStates.keys;
+          expect(running(), ['gone', 'left']);
+          expect(timeline().entries.whereType<AcpActivityRecord>(), isEmpty);
+          final gate = Completer<String>();
+          answer([() => gate.future]);
+          rewoundElsewhere('before:u0');
+          launch('since');
+          await _pump();
+          gate.complete(page(earlier(), children: ['left']));
+          await _pump();
+          expect(messages(), ['older', 'older reply']);
+          expect(running(), ['left', 'since']);
+        });
+
+        test('keeps one that started before all that is here', () async {
+          launch('left');
+          agent
+            ..push(key.acpSessionId, says('u3', 'third', user: true))
+            ..push(key.acpSessionId, before('u3'));
+          // With these the timeline holds no more.
+          for (var i = 0; i < 1999; i++) {
+            agent.push(key.acpSessionId, says('m$i', 'message $i'));
+          }
+          await _pump();
+          expect(messages().first, 'third');
+          answer([() async => throw const SocketException('gone')]);
+          rewoundElsewhere('before:u3');
+          await _pump();
+          expect(requests, hasLength(1));
+          expect(messages(), isEmpty);
+          expect(v2.state.byKeyValue(key.value)!.childStates.keys, ['left']);
         });
 
         test('hears a subagent again that the host says is left', () async {

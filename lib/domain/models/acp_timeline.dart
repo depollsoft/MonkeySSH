@@ -3936,18 +3936,54 @@ class AcpTimelineBuilder {
     earlier.childRuntimes.forEach(
       (child, runtime) => _childRuntimes.putIfAbsent(child, () => runtime),
     );
-    earlier.terminals.forEach(
-      (key, terminal) => _terminals.putIfAbsent(
-        key,
-        () => _MutableDisplayTerminal.of(terminal),
-      ),
-    );
+    _takeRewoundTerminals(earlier.terminals, rewoundOrder: rewoundOrder);
     _cursors.replaceWith(
       joinAcpSessionCursors([earlier.cursors, _cursors.snapshot()]),
     );
     _overflowed = earlier.overflowed;
     _rewinds++;
     _enforceLimits();
+  }
+
+  /// Puts the terminals of what a rewind left, [earlier], between those from
+  /// before the rewind and those from [rewoundOrder] on. One that is here too
+  /// can have started here with what came since.
+  void _takeRewoundTerminals(
+    Map<String, AcpDisplayTerminal> earlier, {
+    required int rewoundOrder,
+  }) {
+    if (earlier.isEmpty) return;
+    final here = Map.of(_terminals);
+    _terminals.clear();
+    void keep({required bool since}) => here.forEach((key, terminal) {
+      if (!earlier.containsKey(key) &&
+          (terminal.order >= rewoundOrder) == since) {
+        _terminals[key] = terminal;
+      }
+    });
+    keep(since: false);
+    earlier.forEach((key, terminal) {
+      final later = here[key];
+      _terminals[key] = later == null
+          ? _MutableDisplayTerminal.of(terminal)
+          : _MutableDisplayTerminal.of(
+              terminal.continuedBy(later.snapshot()),
+              canCancel: later.canCancel ?? terminal.canCancel,
+              pendingBytes: later.decoder.pendingBytes,
+            );
+    });
+    keep(since: true);
+    while (_terminals.length > _kMaxRetainedTerminals) {
+      _terminals.remove(_terminals.keys.first);
+    }
+    for (final (index, entry) in _entries.indexed.toList()) {
+      if (entry is! AcpToolCallEntry) continue;
+      final synced = _syncToolCallTerminals(
+        entry,
+        child: acpChildSessionId(entry.parentToolCallId),
+      );
+      if (!identical(synced, entry)) _replaceEntry(index, synced);
+    }
   }
 
   /// Keeps replies sent during a load whose replay we did not adopt.
@@ -4968,7 +5004,7 @@ class AcpTimelineBuilder {
     if (_terminals.length >= _kMaxRetainedTerminals) {
       _terminals.remove(_terminals.keys.first);
     }
-    final created = _MutableDisplayTerminal(terminalId);
+    final created = _MutableDisplayTerminal(terminalId, order: _nextOrder);
     _terminals[key] = created;
     return created;
   }
@@ -5814,27 +5850,40 @@ class AcpTimelineBuilder {
 }
 
 final class _MutableDisplayTerminal {
-  _MutableDisplayTerminal(this.terminalId);
+  _MutableDisplayTerminal(this.terminalId, {this.order = 0});
 
-  /// Goes on from [terminal].
-  factory _MutableDisplayTerminal.of(AcpDisplayTerminal terminal) =>
-      _MutableDisplayTerminal(terminal.terminalId)
-        ..command = terminal.command
-        ..cwd = terminal.cwd
-        ..size = terminal.size
-        ..exitStatus = terminal.exitStatus
-        ..hasWholeOutput = terminal.hasWholeOutput
-        ..canCancel = terminal.canCancel
-        ..decoder.restore(terminal.output, truncated: terminal.outputTruncated);
+  /// Goes on from [terminal], whose output ended with [pendingBytes] of a
+  /// character.
+  factory _MutableDisplayTerminal.of(
+    AcpDisplayTerminal terminal, {
+    bool? canCancel,
+    List<int> pendingBytes = const [],
+  }) => _MutableDisplayTerminal(terminal.terminalId)
+    ..command = terminal.command
+    ..cwd = terminal.cwd
+    ..size = terminal.size
+    ..exitStatus = terminal.exitStatus
+    ..hasWholeOutput = terminal.hasWholeOutput
+    ..canCancel = canCancel ?? terminal.canCancel
+    ..decoder.restore(
+      terminal.output,
+      truncated: terminal.outputTruncated,
+      pendingBytes: pendingBytes,
+    );
 
   final String terminalId;
+
+  /// The order that the next entry had when this came.
+  final int order;
   final AcpV2TerminalDecoder decoder = AcpV2TerminalDecoder();
   String? command;
   String? cwd;
   AcpTerminalSize? size;
   AcpDisplayTerminalExitStatus? exitStatus;
   bool hasWholeOutput = false;
-  bool canCancel = false;
+
+  /// `null` until an update says.
+  bool? canCancel;
 
   AcpDisplayTerminal snapshot() => AcpDisplayTerminal(
     terminalId: terminalId,
@@ -5845,7 +5894,7 @@ final class _MutableDisplayTerminal {
     hasWholeOutput: hasWholeOutput,
     outputTruncated: decoder.truncated,
     exitStatus: exitStatus,
-    canCancel: canCancel,
+    canCancel: canCancel ?? false,
   );
 }
 

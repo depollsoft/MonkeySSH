@@ -1,5 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_session_cursors.dart';
@@ -206,6 +208,31 @@ void registerDomainModelsAcpSessionCursorsTests() {
         expect(cursor.anchor?.entityId, id);
         expect((cursor.canFork, cursor.canRewind), (false, true));
       }
+    });
+
+    test('keeps what a cursor grants until an update says so', () {
+      for (final (said, grants) in [
+        (_update('c1'), true),
+        (placed('c1', capabilities: const _Omitted()), true),
+        (_update('c1', capabilities: null), false),
+        (_update('c1', capabilities: const <String, Object?>{}), false),
+      ]) {
+        final joined = joinAcpSessionCursors([
+          cursors([placed('c1')]),
+          cursors([said]),
+          cursors([placed('c2')]),
+        ]);
+        expect(joined.canFork('c1'), grants);
+        expect(joined['c1']!.hasCapabilities, isTrue);
+      }
+      // An update can know nothing, and one before it either.
+      final unsaid = joinAcpSessionCursors([
+        cursors([_update('c1')]),
+        cursors([placed('c1', capabilities: const _Omitted())]),
+      ])['c1']!;
+      expect(unsaid.hasCapabilities, isFalse);
+      expect(unsaid.canFork, isFalse);
+      expect(unsaid.anchor?.entityId, 'c1');
     });
 
     test('replace those of a tracker, up to its bound', () {
@@ -671,6 +698,94 @@ void registerDomainModelsAcpSessionCursorsTests() {
           'stays on',
           'stays late',
         ]);
+      });
+
+      group('goes on with the terminals of the rest,', () {
+        Map<String, Object?> output(String id, List<int> bytes) => {
+          'sessionUpdate': 'terminal_output_chunk',
+          'terminalId': id,
+          'data': base64Encode(bytes),
+        };
+        Map<String, Object?> terminal(String id) => {
+          'sessionUpdate': 'terminal_update',
+          'terminalId': id,
+          'command': 'run $id',
+          'size': {'cols': 100, 'rows': 30},
+          'capabilities': {'cancel': <String, Object?>{}},
+        };
+        Map<String, Object?> tool(String terminal) => {
+          ..._tool('tool-$terminal'),
+          'content': [
+            {'type': 'terminal', 'terminalId': terminal},
+          ],
+        };
+        final emoji = utf8.encode('\u{1F600}');
+
+        test('also when their output came first', () {
+          final order = builder.awaitRewound();
+          _wire(builder, output('term', utf8.encode(' late')));
+          // Half of a character.
+          _wire(builder, output('term', emoji.sublist(0, 2)));
+          builder.takeRewound(
+            rest(order, [
+              (tool('term'), null),
+              (terminal('term'), null),
+              (output('term', utf8.encode('early')), null),
+            ]),
+          );
+          var here = builder.snapshot().terminals['term']!;
+          expect(here.output, 'early late');
+          expect(here.command, 'run term');
+          expect(here.size?.cols, 100);
+          expect(here.canCancel, isTrue);
+          AcpToolCallEntry shown() =>
+              builder.snapshot().entries.whereType<AcpToolCallEntry>().single;
+          expect(shown().streamedTerminalOutput, 'early late');
+
+          _wire(builder, output('term', emoji.sublist(2)));
+          here = builder.snapshot().terminals['term']!;
+          expect(here.output, 'early late\u{1F600}');
+          expect(shown().streamedTerminalOutput, here.output);
+        });
+
+        test('but not with one that can no longer be stopped', () {
+          final order = builder.awaitRewound();
+          _wire(builder, {
+            'sessionUpdate': 'terminal_update',
+            'terminalId': 'term',
+            'exitStatus': {'exitCode': 0},
+            'capabilities': null,
+          });
+          builder.takeRewound(rest(order, [(terminal('term'), null)]));
+          final here = builder.snapshot().terminals['term']!;
+          expect(here.canCancel, isFalse);
+          expect(here.exitStatus?.exitCode, 0);
+          expect(here.command, 'run term');
+        });
+
+        test('and drops the oldest past the bound', () {
+          for (var i = 0; i < 256; i++) {
+            _wire(builder, terminal('old-$i'));
+          }
+          for (var time = 0; time < 2; time++) {
+            final order = builder.awaitRewound();
+            _wire(builder, terminal('since-$time'));
+            builder.takeRewound(
+              rest(order, [
+                for (var i = 0; i < 100; i++) (terminal('$time-$i'), null),
+              ]),
+            );
+          }
+          final left = builder.snapshot().terminals.keys.toList();
+          expect(left, hasLength(256));
+          expect(left, [
+            for (var i = 202; i < 256; i++) 'old-$i',
+            for (var i = 0; i < 100; i++) '0-$i',
+            'since-0',
+            for (var i = 0; i < 100; i++) '1-$i',
+            'since-1',
+          ]);
+        });
       });
 
       test('has a new message that uses the ID of a removed one', () {

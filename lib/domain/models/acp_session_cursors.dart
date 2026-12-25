@@ -18,6 +18,7 @@ final class AcpSessionCursor {
     this.anchor,
     this.canFork = false,
     this.canRewind = false,
+    this.hasCapabilities = true,
   });
 
   /// Agent-owned opaque id. Never parsed or built by this client.
@@ -32,6 +33,23 @@ final class AcpSessionCursor {
   /// Whether `session/rewind` currently accepts this cursor.
   final bool canRewind;
 
+  /// Whether any update said what [canFork] and [canRewind] are. Without one an
+  /// earlier copy of the cursor can know.
+  final bool hasCapabilities;
+
+  /// This cursor as [later] has it, a copy of it with what came since. The
+  /// anchor never moves.
+  AcpSessionCursor continuedBy(AcpSessionCursor later) {
+    final granting = later.hasCapabilities ? later : this;
+    return AcpSessionCursor(
+      cursorId: cursorId,
+      anchor: anchor ?? later.anchor,
+      canFork: granting.canFork,
+      canRewind: granting.canRewind,
+      hasCapabilities: granting.hasCapabilities,
+    );
+  }
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -39,6 +57,7 @@ final class AcpSessionCursor {
           cursorId == other.cursorId &&
           canFork == other.canFork &&
           canRewind == other.canRewind &&
+          hasCapabilities == other.hasCapabilities &&
           anchor?.type == other.anchor?.type &&
           anchor?.entityId == other.anchor?.entityId &&
           anchor?.position == other.anchor?.position;
@@ -48,6 +67,7 @@ final class AcpSessionCursor {
     cursorId,
     canFork,
     canRewind,
+    hasCapabilities,
     anchor?.type,
     anchor?.entityId,
     anchor?.position,
@@ -97,23 +117,16 @@ final class AcpSessionCursors {
 
 /// Joins the cursors of [parts], which come in the order of the conversation.
 ///
-/// Where several have the same one, the last says what it grants. Its anchor is
-/// the first that is known, as it never moves.
+/// Where several have the same one, the last that knows says what it grants. Its
+/// anchor is the first that is known, as it never moves.
 AcpSessionCursors joinAcpSessionCursors(Iterable<AcpSessionCursors> parts) {
   final known = parts.where((part) => !part.isEmpty).toList();
   if (known.isEmpty) return const AcpSessionCursors.empty();
   if (known.length == 1) return known.single;
   final joined = <String, AcpSessionCursor>{};
   for (final cursor in known.expand((part) => part.values)) {
-    final before = joined[cursor.cursorId];
-    joined[cursor.cursorId] = before?.anchor == null
-        ? cursor
-        : AcpSessionCursor(
-            cursorId: cursor.cursorId,
-            anchor: before!.anchor,
-            canFork: cursor.canFork,
-            canRewind: cursor.canRewind,
-          );
+    joined[cursor.cursorId] =
+        joined[cursor.cursorId]?.continuedBy(cursor) ?? cursor;
   }
   return AcpSessionCursors._(Map.unmodifiable(joined));
 }
@@ -155,6 +168,8 @@ final class AcpSessionCursorTracker {
       canRewind: update.hasCapabilities
           ? update.canRewind
           : previous?.canRewind ?? false,
+      hasCapabilities:
+          update.hasCapabilities || (previous?.hasCapabilities ?? false),
     );
     if (previous == next) return false;
     if (previous == null && _cursors.length >= maxCursors) {

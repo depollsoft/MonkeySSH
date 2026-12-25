@@ -119,6 +119,7 @@ final class AcpTimelineRecord {
               'anchor': [anchor.type, anchor.entityId, anchor.position],
             if (cursor.canFork) 'fork': true,
             if (cursor.canRewind) 'rewind': true,
+            if (!cursor.hasCapabilities) 'unsaid': true,
           },
       ],
     if (childLabels.isNotEmpty)
@@ -266,7 +267,7 @@ AcpTimelineBuilder acpTimelineBuilderFromRecord(
                   entityId: anchor[1] as String,
                   position: anchor[2] as String,
                 ),
-          hasCapabilities: true,
+          hasCapabilities: cursor['unsaid'] != true,
           canFork: cursor['fork'] == true,
           canRewind: cursor['rewind'] == true,
         ),
@@ -303,7 +304,7 @@ AcpTimelineBuilder acpTimelineBuilderFromRecord(
             ? null
             : AcpDisplayTerminalExitStatus.fromJson(exit)
         ..hasWholeOutput = fields['whole'] == true
-        ..canCancel = fields['canCancel'] == true
+        ..canCancel = fields['canCancel'] == true ? true : null
         ..decoder.restore(
           fields['output'] as String? ?? '',
           truncated: fields['truncated'] == true,
