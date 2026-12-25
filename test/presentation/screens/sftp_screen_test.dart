@@ -612,6 +612,55 @@ Future<_MockSftpClient> _pumpCrashlyticsBrowser(
   return sftp;
 }
 
+/// Opens Files at [path] from another screen and returns what it closed with.
+Future<List<Object?>> _openFilesAt(
+  WidgetTester tester,
+  _MockSftpClient sftp,
+  ValueNotifier<String> path, {
+  bool openInEditor = false,
+  bool createIfMissing = false,
+}) async {
+  final sshClient = ClosableMockSshClient();
+  final session = _sftpSession(sshClient);
+  addTearDown(session.close);
+  addTearDown(path.dispose);
+  when(sshClient.sftp).thenAnswer((_) async => sftp);
+  final db = AppDatabase.forTesting(NativeDatabase.memory());
+  addTearDown(db.close);
+  final results = <Object?>[];
+  await tester.pumpWidget(
+    _buildSftpTestApp(
+      session: session,
+      overrides: [databaseProvider.overrideWithValue(db)],
+      child: Builder(
+        builder: (context) => TextButton(
+          onPressed: () async => results.add(
+            await Navigator.of(context).push<Object?>(
+              MaterialPageRoute(
+                builder: (_) => ValueListenableBuilder(
+                  valueListenable: path,
+                  builder: (_, path, _) => SftpScreen(
+                    hostId: 1,
+                    connectionId: 7,
+                    initialPath: path,
+                    openInEditor: openInEditor,
+                    createIfMissing: createIfMissing,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          child: const Text('Open Files'),
+        ),
+      ),
+    ),
+  );
+  await tester.tap(find.text('Open Files'));
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 1));
+  return results;
+}
+
 Future<void> _expectVideoCacheDeleted(WidgetTester tester, File file) async {
   // Disposal starts asynchronous filesystem work outside the frame clock.
   await tester.runAsync(() async {
@@ -627,6 +676,211 @@ void main() {
     registerFallbackValue(SftpFileOpenMode.read);
     registerFallbackValue(Uint8List(0));
     registerFallbackValue(SftpFileAttrs());
+  });
+
+  group('opening a requested path', () {
+    late _MockSftpClient sftp;
+    late Completer<String> home;
+
+    setUp(() {
+      sftp = _MockSftpClient();
+      // Created inside the test's fake clock, unlike anything setUp creates.
+      when(() => sftp.absolute('.'))
+          .thenAnswer((_) => (home = Completer<String>()).future);
+      when(() => sftp.listdir(any()))
+          .thenAnswer((_) async => [_fileEntry('inside.txt')]);
+    });
+
+    Future<void> finish(WidgetTester tester) async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 1));
+      expect(tester.takeException(), isNull);
+    }
+
+    for (final (path, normalized) in [
+      ('/repo', '/repo'),
+      ('/repo/./src/../', '/repo'),
+      (r'C:\Users\demo', 'C:/Users/demo'),
+    ]) {
+      testWidgets('looks up $path without waiting for home', (tester) async {
+        when(() => sftp.stat(normalized))
+            .thenAnswer((_) async => _directoryAttrs());
+        await _openFilesAt(tester, sftp, ValueNotifier(path));
+
+        // Home first: a path on a hung mount must not hold up its answer.
+        verifyInOrder([() => sftp.absolute('.'), () => sftp.stat(normalized)]);
+        verifyNever(() => sftp.listdir(any()));
+
+        home.complete('/home/demo');
+        await tester.pumpAndSettle();
+
+        expect(find.text('inside.txt'), findsOneWidget);
+        verifyNever(() => sftp.stat(any()));
+        verify(() => sftp.listdir(normalized)).called(1);
+        await finish(tester);
+      });
+    }
+
+    testWidgets('waits one round trip before it lists', (tester) async {
+      const roundTrip = Duration(milliseconds: 100);
+      when(() => sftp.absolute('.'))
+          .thenAnswer((_) => Future.delayed(roundTrip, () => '/home/demo'));
+      when(() => sftp.stat('/repo'))
+          .thenAnswer((_) => Future.delayed(roundTrip, _directoryAttrs));
+      await _openFilesAt(tester, sftp, ValueNotifier('/repo'));
+
+      await tester.pump(roundTrip);
+
+      verify(() => sftp.listdir('/repo')).called(1);
+      await tester.pumpAndSettle();
+      await finish(tester);
+    });
+
+    testWidgets('waits for home before it looks up a path under ~', (
+      tester,
+    ) async {
+      when(() => sftp.stat('/home/demo/src'))
+          .thenAnswer((_) async => _directoryAttrs());
+      await _openFilesAt(tester, sftp, ValueNotifier('~/src'));
+      verifyNever(() => sftp.stat(any()));
+
+      home.complete('/home/demo');
+      await tester.pumpAndSettle();
+
+      verify(() => sftp.stat('/home/demo/src')).called(1);
+      verify(() => sftp.listdir('/home/demo/src')).called(1);
+      await finish(tester);
+    });
+
+    testWidgets('never looks up /', (tester) async {
+      await _openFilesAt(tester, sftp, ValueNotifier('/'));
+      home.complete('/home/demo');
+      await tester.pumpAndSettle();
+
+      verifyNever(() => sftp.stat(any()));
+      verify(() => sftp.listdir('/')).called(1);
+      await finish(tester);
+    });
+
+    testWidgets('reports only the connection when both lookups fail', (
+      tester,
+    ) async {
+      when(
+        () => sftp.stat('/repo'),
+      ).thenAnswer((_) => Future<SftpFileAttrs>.error(SSHStateError('closed')));
+      final results = await _openFilesAt(tester, sftp, ValueNotifier('/repo'));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      home.completeError(SSHStateError('closed'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text(
+          'SFTP connection failed. Check the connection and try again.',
+        ),
+        findsOneWidget,
+      );
+      expect(results, isEmpty);
+      verifyNever(() => sftp.listdir(any()));
+      await finish(tester);
+    });
+
+    testWidgets('closes when the path is missing', (tester) async {
+      when(() => sftp.stat('/repo')).thenAnswer(
+        (_) => Future<SftpFileAttrs>.error(
+          SftpStatusError(SftpStatusCode.noSuchFile, 'missing'),
+        ),
+      );
+      final results = await _openFilesAt(tester, sftp, ValueNotifier('/repo'));
+      expect(results, isEmpty);
+
+      home.complete('/home/demo');
+      await tester.pumpAndSettle();
+
+      expect(results, ['Could not open "/repo" in SFTP: path does not exist']);
+      await finish(tester);
+    });
+
+    testWidgets('times out the lookup only after home answers', (tester) async {
+      when(() => sftp.stat('/repo'))
+          .thenAnswer((_) => Completer<SftpFileAttrs>().future);
+      final results = await _openFilesAt(tester, sftp, ValueNotifier('/repo'));
+      await tester.pump(const Duration(seconds: 6));
+      expect(results, isEmpty);
+
+      home.complete('/home/demo');
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 4));
+      expect(results, isEmpty);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+
+      expect(results, ['Timed out opening "/repo" in SFTP']);
+      await finish(tester);
+    });
+
+    testWidgets('looks up a path that replaced the first one', (tester) async {
+      when(() => sftp.stat('/old')).thenAnswer(
+        (_) => Future<SftpFileAttrs>.error(
+          SftpStatusError(SftpStatusCode.noSuchFile, 'missing'),
+        ),
+      );
+      when(() => sftp.stat('/new')).thenAnswer((_) async => _directoryAttrs());
+      final path = ValueNotifier('/old');
+      final results = await _openFilesAt(tester, sftp, path);
+      path.value = '/new';
+      await tester.pump();
+
+      home.complete('/home/demo');
+      await tester.pumpAndSettle();
+
+      expect(results, isEmpty);
+      verify(() => sftp.stat('/new')).called(1);
+      verify(() => sftp.listdir('/new')).called(1);
+      verifyNever(() => sftp.listdir('/old'));
+      await finish(tester);
+    });
+
+    testWidgets('leaving before home answers reports nothing', (tester) async {
+      when(
+        () => sftp.stat('/repo'),
+      ).thenAnswer((_) => Future<SftpFileAttrs>.error(SSHStateError('closed')));
+      await _openFilesAt(tester, sftp, ValueNotifier('/repo'));
+      await tester.pumpWidget(const SizedBox.shrink());
+      home.complete('/home/demo');
+      await tester.pump();
+
+      verifyNever(() => sftp.listdir(any()));
+      await finish(tester);
+    });
+
+    testWidgets('the editor creates a missing file after one lookup', (
+      tester,
+    ) async {
+      when(() => sftp.stat('/repo/new.txt')).thenAnswer(
+        (_) => Future<SftpFileAttrs>.error(
+          SftpStatusError(SftpStatusCode.noSuchFile, 'missing'),
+        ),
+      );
+      when(() => sftp.stat('/repo')).thenAnswer((_) async => _directoryAttrs());
+      await _openFilesAt(
+        tester,
+        sftp,
+        ValueNotifier('/repo/new.txt'),
+        openInEditor: true,
+        createIfMissing: true,
+      );
+      verify(() => sftp.stat('/repo/new.txt')).called(1);
+
+      home.complete('/home/demo');
+      await tester.pumpAndSettle();
+
+      expect(find.byType(RemoteTextEditorScreen), findsOneWidget);
+      verify(() => sftp.stat('/repo')).called(1);
+      verifyNever(() => sftp.stat('/repo/new.txt'));
+      await finish(tester);
+    });
   });
 
   group('SFTP path helpers', () {
@@ -893,9 +1147,11 @@ void main() {
               SftpStatusError(SftpStatusCode.permissionDenied, 'denied'),
             );
           } else {
-            when(
-              () => sftp.stat('/repo'),
-            ).thenThrow(SftpStatusError(SftpStatusCode.noSuchFile, 'missing'));
+            when(() => sftp.stat('/repo')).thenAnswer(
+              (_) => Future<SftpFileAttrs>.error(
+                SftpStatusError(SftpStatusCode.noSuchFile, 'missing'),
+              ),
+            );
           }
           when(() => sftp.listdir('/')).thenAnswer(
             (_) async => [
