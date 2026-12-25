@@ -12,7 +12,7 @@ import (
 )
 
 // newBackgroundTestBridge returns a running bridge whose clock stays at now.
-func newBackgroundTestBridge(t *testing.T, id string, now time.Time) *acpBridge {
+func newBackgroundTestBridge(t testing.TB, id string, now time.Time) *acpBridge {
 	t.Helper()
 	bridge := &acpBridge{
 		id:        id,

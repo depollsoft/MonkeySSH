@@ -89,18 +89,7 @@ func TestRequestAcpBridgeStopRetriesRefusalUntilTheBridgeAccepts(t *testing.T) {
 	t.Cleanup(func() { acpStopRetryWindow = previousWindow })
 
 	const bridgeID = "00112233445566778899aabbccddeeff"
-	socket, err := acpSocketPath(bridgeID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	refusing, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	refusing.SetUnlinkOnClose(false)
-	if err := refusing.Close(); err != nil {
-		t.Fatal(err)
-	}
+	socket := abandonAcpTestSocket(t, bridgeID)
 	if conn, err := net.Dial("unix", socket); err == nil || !isStaleUnixSocketError(err) {
 		if conn != nil {
 			conn.Close()
@@ -312,18 +301,8 @@ func TestStopAcpBridgeIfUnattachedSparesABridgeWithAClient(t *testing.T) {
 	t.Cleanup(func() { acpStopUnattachedWait, acpStopUnattachedRetry = previousWait, previousRetry })
 	attach := func() net.Conn {
 		t.Helper()
-		conn, err := dialAcpBridge(bridge.id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := writeAcpWireFrame(conn, acpWireMessage{
-			Version:  acpBridgeProtocolVersion,
-			Type:     "hello",
-			BridgeID: bridge.id,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if hello := readTestAcpFrame(t, bufio.NewReader(conn), conn); hello.Type != "hello" {
+		conn, reader := dialTestAcpBridge(t, bridge, 0)
+		if hello := readTestAcpFrame(t, reader, conn); hello.Type != "hello" {
 			t.Fatalf("attach hello = %#v", hello)
 		}
 		return conn
@@ -471,18 +450,7 @@ func TestAcpStopCommandReportsExitedBridgesStopping(t *testing.T) {
 	const missingID = "0123456789abcdef0123456789abcdef"
 	const abandonedID = "abcdef0123456789abcdef0123456789"
 	t.Setenv("XDG_RUNTIME_DIR", runtimeRoot)
-	abandonedSocket, err := acpSocketPath(abandonedID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: abandonedSocket, Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener.SetUnlinkOnClose(false)
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
+	abandonedSocket := abandonAcpTestSocket(t, abandonedID)
 
 	brokenRuntime := filepath.Join(runtimeRoot, "broken-runtime")
 	if err := os.Symlink(filepath.Join(runtimeRoot, "missing", "runtime"), brokenRuntime); err != nil {
@@ -597,21 +565,7 @@ func TestRequestAcpBridgeStopAndWaitRespectsLifetimeLock(t *testing.T) {
 		}
 		release := holdAcpBridgeLifetime(socket)
 		t.Cleanup(release)
-		listener, err := net.Listen("unix", socket)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = listener.Close() })
-		go func() {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			_, _ = readAcpWireFrame(bufio.NewReader(conn))
-			_ = conn.Close()
-			_ = listener.Close()
-			_ = os.Remove(socket)
-		}()
+		stopFakeAcpBridgeOnRequest(t, socket)
 
 		if err := requestAcpBridgeStopAndWait(bridgeID); !errors.Is(err, errAcpBridgeStopTimeout) {
 			t.Fatalf("requestAcpBridgeStopAndWait = %v, want %v", err, errAcpBridgeStopTimeout)
@@ -641,21 +595,7 @@ func TestRequestAcpBridgeStopAndWaitRespectsLifetimeLock(t *testing.T) {
 			_ = file.Close()
 			t.Skip("current user bypasses file permissions")
 		}
-		listener, err := net.Listen("unix", socket)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = listener.Close() })
-		go func() {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			_, _ = readAcpWireFrame(bufio.NewReader(conn))
-			_ = conn.Close()
-			_ = listener.Close()
-			_ = os.Remove(socket)
-		}()
+		stopFakeAcpBridgeOnRequest(t, socket)
 
 		if err := requestAcpBridgeStopAndWait(bridgeID); !errors.Is(err, errAcpBridgeStopTimeout) {
 			t.Fatalf("requestAcpBridgeStopAndWait = %v, want %v", err, errAcpBridgeStopTimeout)
@@ -718,6 +658,72 @@ func TestAcpStopWaitCommandWaitsForProviderExit(t *testing.T) {
 	}
 }
 
+// stopFakeAcpBridgeOnRequest listens at socket and, on its first request,
+// closes and removes the socket as a bridge that stops does.
+func stopFakeAcpBridgeOnRequest(t testing.TB, socket string) {
+	t.Helper()
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = readAcpWireFrame(bufio.NewReader(conn))
+		_ = conn.Close()
+		_ = listener.Close()
+		_ = os.Remove(socket)
+	}()
+}
+
+// serveFakeAcpBridge answers every command request to the bridge with
+// response, or with silence when response is empty, until the returned
+// listener closes. Window @1 of the returned server belongs to the bridge.
+func serveFakeAcpBridge(
+	t testing.TB,
+	bridgeID string,
+	command string,
+	response string,
+) (*muxServer, net.Listener, <-chan struct{}) {
+	t.Helper()
+	socket, err := acpSocketPath(bridgeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.SetDeadline(time.Now().Add(2 * socketTimeout))
+			message, err := readAcpWireFrame(bufio.NewReader(conn))
+			if err == nil && message.Command == command {
+				if response == "" {
+					_, _ = io.Copy(io.Discard, conn)
+				} else {
+					_, _ = io.WriteString(conn, response)
+				}
+			}
+			_ = conn.Close()
+		}
+	}()
+	server := newMuxServer("test")
+	server.windows = []*muxWindow{{id: "@1", nativeAcpBridgeID: bridgeID}}
+	server.activeID = "@1"
+	return server, listener, done
+}
+
 func TestRequestAcpBridgeStopAndWaitPreservesStatusFailures(t *testing.T) {
 	previousTimeout := acpRequestTimeout
 	acpRequestTimeout = 150 * time.Millisecond
@@ -728,38 +734,7 @@ func TestRequestAcpBridgeStopAndWaitPreservesStatusFailures(t *testing.T) {
 		t.Run(response, func(t *testing.T) {
 			t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 			bridge := newTestAcpBridge()
-			socket, err := acpSocketPath(bridge.id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			listener, err := net.Listen("unix", socket)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer listener.Close()
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				for {
-					conn, err := listener.Accept()
-					if err != nil {
-						return
-					}
-					_ = conn.SetDeadline(time.Now().Add(2 * socketTimeout))
-					message, err := readAcpWireFrame(bufio.NewReader(conn))
-					if err == nil && message.Command == "status" {
-						if response == "" {
-							_, _ = io.Copy(io.Discard, conn)
-						} else {
-							_, _ = io.WriteString(conn, response)
-						}
-					}
-					_ = conn.Close()
-				}
-			}()
-			server := newMuxServer("test")
-			server.windows = []*muxWindow{{id: "@1", nativeAcpBridgeID: bridge.id}}
-			server.activeID = "@1"
+			server, listener, done := serveFakeAcpBridge(t, bridge.id, "status", response)
 			for _, stop := range []func() error{
 				func() error { return requestAcpBridgeStopAndWait(bridge.id) },
 				func() error {
@@ -816,38 +791,7 @@ func TestCloseNativeWindowPreservesRetryableWindowOnStopReplyFailures(t *testing
 		t.Run(response, func(t *testing.T) {
 			t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 			bridge := newTestAcpBridge()
-			socket, err := acpSocketPath(bridge.id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			listener, err := net.Listen("unix", socket)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer listener.Close()
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				for {
-					conn, err := listener.Accept()
-					if err != nil {
-						return
-					}
-					_ = conn.SetDeadline(time.Now().Add(2 * socketTimeout))
-					message, err := readAcpWireFrame(bufio.NewReader(conn))
-					if err == nil && message.Command == "stop" {
-						if response == "" {
-							_, _ = io.Copy(io.Discard, conn)
-						} else {
-							_, _ = io.WriteString(conn, response)
-						}
-					}
-					_ = conn.Close()
-				}
-			}()
-			server := newMuxServer("test")
-			server.windows = []*muxWindow{{id: "@1", nativeAcpBridgeID: bridge.id}}
-			server.activeID = "@1"
+			server, listener, done := serveFakeAcpBridge(t, bridge.id, "stop", response)
 
 			started := time.Now()
 			shutdown, err := server.closeWindow("@1")
@@ -1185,7 +1129,7 @@ func TestAcpCachedInitializeResponseAvoidsDuplicateProviderRequest(t *testing.T)
 func TestAcpAttachQueuesHelloBeforeConcurrentLiveEvent(t *testing.T) {
 	t.Parallel()
 	bridge := newTestAcpBridge()
-	peer, primed, release, attachDone := startPrimedTestAttach(t, bridge)
+	peer, primed, release, attachDone := startPrimedTestAttach(t, bridge, acpWireMessage{})
 	defer finishPrimedTestAttach(t, peer, release, attachDone)
 	<-primed
 
@@ -1218,22 +1162,11 @@ func TestAcpAttachQueuesReplayBeforeConcurrentLiveEvent(t *testing.T) {
 	bridge := newTestAcpBridge()
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"one"}`), "", nil)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"two"}`), "", nil)
-	peer, primed, release, attachDone := startPrimedTestAttach(t, bridge)
+	peer, primed, release, attachDone := startPrimedTestAttach(t, bridge, acpWireMessage{})
 	defer finishPrimedTestAttach(t, peer, release, attachDone)
 	<-primed
 
-	published := make(chan struct{})
-	go func() {
-		bridge.publish(
-			"output",
-			json.RawMessage(`{"jsonrpc":"2.0","method":"live"}`),
-			"",
-			nil,
-		)
-		close(published)
-	}()
-	close(release)
-	<-published
+	publishDuringPrimedAttach(bridge, release)
 
 	reader := bufio.NewReader(peer)
 	frames := []acpWireMessage{
@@ -1371,26 +1304,7 @@ func TestAcpFreshAttachSkipsHistoricalReplayButKeepsPending(t *testing.T) {
 		nil,
 	)
 
-	server, peer := net.Pipe()
-	primed := make(chan struct{})
-	release := make(chan struct{})
-	bridge.beforeClientVisible = func() {
-		close(primed)
-		<-release
-	}
-	attachDone := make(chan struct{})
-	go func() {
-		defer close(attachDone)
-		bridge.handleAttach(
-			server,
-			bufio.NewReader(server),
-			acpWireMessage{
-				Version:    acpBridgeProtocolVersion,
-				Type:       "hello",
-				ReplayMode: "pending",
-			},
-		)
-	}()
+	peer, primed, release, attachDone := startPrimedTestAttach(t, bridge, acpWireMessage{ReplayMode: "pending"})
 	defer finishPrimedTestAttach(t, peer, release, attachDone)
 	<-primed
 	close(release)
@@ -1528,22 +1442,11 @@ func TestAcpAttachPrimesMaximumPinnedReplay(t *testing.T) {
 			t.Fatalf("pending request %d was rejected below the limit", index)
 		}
 	}
-	peer, primed, release, attachDone := startPrimedTestAttach(t, bridge)
+	peer, primed, release, attachDone := startPrimedTestAttach(t, bridge, acpWireMessage{})
 	defer finishPrimedTestAttach(t, peer, release, attachDone)
 	awaitSignal(t, primed, time.Second, "attach blocked while priming pinned replay")
 
-	published := make(chan struct{})
-	go func() {
-		bridge.publish(
-			"output",
-			json.RawMessage(`{"jsonrpc":"2.0","method":"live"}`),
-			"",
-			nil,
-		)
-		close(published)
-	}()
-	close(release)
-	<-published
+	publishDuringPrimedAttach(bridge, release)
 
 	reader := bufio.NewReader(peer)
 	hello := readTestAcpFrame(t, reader, peer)
@@ -1906,9 +1809,12 @@ type testWriteCloser struct {
 
 func (*testWriteCloser) Close() error { return nil }
 
+// startPrimedTestAttach attaches with hello and holds the attach, once primed,
+// until release closes.
 func startPrimedTestAttach(
-	t *testing.T,
+	t testing.TB,
 	bridge *acpBridge,
+	hello acpWireMessage,
 ) (net.Conn, <-chan struct{}, chan struct{}, <-chan struct{}) {
 	t.Helper()
 	server, peer := net.Pipe()
@@ -1921,13 +1827,28 @@ func startPrimedTestAttach(
 	attachDone := make(chan struct{})
 	go func() {
 		defer close(attachDone)
-		bridge.handleAttach(
-			server,
-			bufio.NewReader(server),
-			acpWireMessage{Version: acpBridgeProtocolVersion, Type: "hello"},
-		)
+		hello.Version = acpBridgeProtocolVersion
+		hello.Type = "hello"
+		bridge.handleAttach(server, bufio.NewReader(server), hello)
 	}()
 	return peer, primed, release, attachDone
+}
+
+// publishDuringPrimedAttach publishes a live frame while a primed attach is
+// held, then lets the attach go on.
+func publishDuringPrimedAttach(bridge *acpBridge, release chan struct{}) {
+	published := make(chan struct{})
+	go func() {
+		bridge.publish(
+			"output",
+			json.RawMessage(`{"jsonrpc":"2.0","method":"live"}`),
+			"",
+			nil,
+		)
+		close(published)
+	}()
+	close(release)
+	<-published
 }
 
 func finishPrimedTestAttach(
@@ -2187,19 +2108,8 @@ func TestAcpBridgeStartConnectListStatusAndStop(t *testing.T) {
 		t.Fatalf("status = %#v", status)
 	}
 
-	conn, err := dialAcpBridge(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn, reader := dialTestAcpBridge(t, bridge, 0)
 	defer conn.Close()
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version:  acpBridgeProtocolVersion,
-		Type:     "hello",
-		BridgeID: bridge.id,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	reader := bufio.NewReader(conn)
 	hello := readTestAcpFrame(t, reader, conn)
 	if hello.Type != "hello" || !hello.CanSend || hello.Bridge == nil {
 		t.Fatalf("attach hello = %#v", hello)
@@ -2216,19 +2126,7 @@ func TestAcpReconnectReplaysAfterAck(t *testing.T) {
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"one"}`), "", nil)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"two"}`), "", nil)
 
-	conn, err := dialAcpBridge(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version:  acpBridgeProtocolVersion,
-		Type:     "hello",
-		BridgeID: bridge.id,
-		LastAck:  1,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	reader := bufio.NewReader(conn)
+	conn, reader := dialTestAcpBridge(t, bridge, 1)
 	_ = readTestAcpFrame(t, reader, conn) // hello
 	replayed := readTestAcpFrame(t, reader, conn)
 	if replayed.Type != "output" || replayed.Sequence != 2 {
@@ -2243,20 +2141,8 @@ func TestAcpReconnectReplaysAfterAck(t *testing.T) {
 	}
 	_ = conn.Close()
 
-	conn, err = dialAcpBridge(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn, reader = dialTestAcpBridge(t, bridge, 2)
 	defer conn.Close()
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version:  acpBridgeProtocolVersion,
-		Type:     "hello",
-		BridgeID: bridge.id,
-		LastAck:  2,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	reader = bufio.NewReader(conn)
 	_ = readTestAcpFrame(t, reader, conn)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"three"}`), "", nil)
 	next := readTestAcpFrame(t, reader, conn)
@@ -2290,19 +2176,8 @@ func TestAcpReplayOverflowSignalsRetainedSequence(t *testing.T) {
 		Data:     json.RawMessage(`{"jsonrpc":"2.0","method":"update"}`),
 	}, "", acpEventRoute{})
 	bridge.mu.Unlock()
-	conn, err := dialAcpBridge(bridge.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn, reader := dialTestAcpBridge(t, bridge, 0)
 	defer conn.Close()
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version:  acpBridgeProtocolVersion,
-		Type:     "hello",
-		BridgeID: bridge.id,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	reader := bufio.NewReader(conn)
 	_ = readTestAcpFrame(t, reader, conn)
 	overflow := readTestAcpFrame(t, reader, conn)
 	if overflow.Type != "overflow" || overflow.RetainedFrom != 2 {
@@ -2559,6 +2434,25 @@ func startTestAcpBridge(t *testing.T, command string) (*acpBridge, func()) {
 	bridge.stop()
 	t.Fatal("ACP socket did not start")
 	return nil, nil
+}
+
+// dialTestAcpBridge connects to a served bridge as a client that has seen the
+// events up to lastAck. The bridge's hello is left unread.
+func dialTestAcpBridge(t testing.TB, bridge *acpBridge, lastAck uint64) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, err := dialAcpBridge(bridge.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAcpWireFrame(conn, acpWireMessage{
+		Version:  acpBridgeProtocolVersion,
+		Type:     "hello",
+		BridgeID: bridge.id,
+		LastAck:  lastAck,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return conn, bufio.NewReader(conn)
 }
 
 func TestAcpWaitRejectsInvalidStatusFrame(t *testing.T) {

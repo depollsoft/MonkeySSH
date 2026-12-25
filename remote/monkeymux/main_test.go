@@ -12555,37 +12555,8 @@ func TestControlRunCommandRequestsRunInParallel(t *testing.T) {
 	}
 	t.Cleanup(func() { release(); _ = releasePipe.Close() })
 	server := newMuxServer("test")
-	serverConn, clientConn := net.Pipe()
-	defer func() {
-		_ = clientConn.Close()
-	}()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleControl(serverConn, bufio.NewReader(serverConn))
-	}()
-
-	decoder := json.NewDecoder(clientConn)
-	readResponse := func() controlResponse {
-		t.Helper()
-		if err := clientConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		var response controlResponse
-		if err := decoder.Decode(&response); err != nil {
-			t.Fatal(err)
-		}
-		return response
-	}
-	writeRequest := func(request controlMessage) {
-		t.Helper()
-		if err := clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.NewEncoder(clientConn).Encode(request); err != nil {
-			t.Fatal(err)
-		}
-	}
+	h := connectControlTestHarness(t, server)
+	readResponse, writeRequest := h.read, h.write
 
 	if response := readResponse(); response.Type != "hello" {
 		t.Fatalf("first response type = %q, want hello", response.Type)
@@ -12613,12 +12584,8 @@ func TestControlRunCommandRequestsRunInParallel(t *testing.T) {
 		t.Fatalf("second command response = %#v, want slow command output", response)
 	}
 
-	_ = clientConn.Close()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("control handler did not stop")
-	}
+	_ = h.client.Close()
+	awaitSignal(t, h.done, 2*time.Second, "control handler did not stop")
 }
 
 func TestControlRunCommandOptions(t *testing.T) {
@@ -12638,40 +12605,8 @@ func TestControlRunCommandOptions(t *testing.T) {
 
 	server := newMuxServer("test")
 	t.Cleanup(server.close)
-	serverConn, clientConn := net.Pipe()
-	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleControl(serverConn, bufio.NewReader(serverConn))
-	}()
-
-	reader := bufio.NewReader(clientConn)
-	readResponse := func() controlResponse {
-		t.Helper()
-		if err := clientConn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		line, err := reader.ReadBytes('\n')
-		if err != nil {
-			t.Fatalf("read control response: %v", err)
-		}
-		var response controlResponse
-		if err := json.Unmarshal(line, &response); err != nil {
-			t.Fatalf("unmarshal control response %q: %v", string(line), err)
-		}
-		return response
-	}
-	writeRequest := func(request controlMessage) {
-		t.Helper()
-		if err := clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.NewEncoder(clientConn).Encode(request); err != nil {
-			t.Fatal(err)
-		}
-	}
+	h := connectControlTestHarness(t, server)
+	readResponse, writeRequest := h.read, h.write
 
 	hello := readResponse()
 	if hello.Type != "hello" {
@@ -12801,48 +12736,13 @@ func TestControlRunCommandOptions(t *testing.T) {
 		t.Fatalf("partial streamed output = %q, want before-timeout", partialStreamed.String())
 	}
 
-	_ = clientConn.Close()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("control handler did not stop")
-	}
+	_ = h.client.Close()
+	awaitSignal(t, h.done, 2*time.Second, "control handler did not stop")
 }
 
 func TestControlStartAcpBridgeHostsProviderInServer(t *testing.T) {
-	dir := shortUnixSocketDir(t)
-	t.Setenv("XDG_RUNTIME_DIR", dir)
-	t.Setenv("SHELL", "/bin/sh")
-	originalWindowArguments := nativeAcpWindowArguments
-	nativeAcpWindowArguments = func(string) ([]string, error) { return nil, nil }
-	t.Cleanup(func() { nativeAcpWindowArguments = originalWindowArguments })
-	server := newMuxServer("test")
-	t.Cleanup(server.close)
-	serverConn, clientConn := net.Pipe()
-	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleControl(serverConn, bufio.NewReader(serverConn))
-	}()
-	decoder := json.NewDecoder(clientConn)
-	readResponse := func() controlResponse {
-		t.Helper()
-		if err := clientConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		var response controlResponse
-		if err := decoder.Decode(&response); err != nil {
-			t.Fatal(err)
-		}
-		return response
-	}
-	if response := readResponse(); response.Type != "hello" {
-		t.Fatalf("first response type = %q, want hello", response.Type)
-	}
-	if response := readResponse(); response.Type != "window_list" {
-		t.Fatalf("second response type = %q, want window_list", response.Type)
-	}
+	h, _ := newRealBridgeTestHarness(t)
+	server := h.server
 	request := controlMessage{
 		ID:         "agent-start",
 		Type:       "start_acp_bridge",
@@ -12851,12 +12751,10 @@ func TestControlStartAcpBridgeHostsProviderInServer(t *testing.T) {
 		Command:    "cat",
 		Cwd:        ".",
 	}
-	if err := json.NewEncoder(clientConn).Encode(request); err != nil {
-		t.Fatal(err)
-	}
+	h.write(request)
 	var response controlResponse
 	for response.ID != request.ID {
-		response = readResponse()
+		response = h.read()
 	}
 	if response.Type != "acp_bridge_started" {
 		t.Fatalf("start response = %#v", response)
@@ -12882,27 +12780,14 @@ func TestControlStartAcpBridgeHostsProviderInServer(t *testing.T) {
 		t.Fatalf("bridge status = %#v", info)
 	}
 
-	_ = clientConn.Close()
-	awaitSignal(t, done, 2*time.Second, "first control handler did not stop")
+	_ = h.client.Close()
+	awaitSignal(t, h.done, 2*time.Second, "first control handler did not stop")
 	if _, err := acpBridgeStatus(frame.BridgeID); err != nil {
 		t.Fatalf("bridge stopped after client disconnect: %v", err)
 	}
 
-	serverConn2, clientConn2 := net.Pipe()
-	t.Cleanup(func() { _ = clientConn2.Close(); _ = serverConn2.Close() })
-	done2 := make(chan struct{})
-	go func() {
-		defer close(done2)
-		server.handleControl(serverConn2, bufio.NewReader(serverConn2))
-	}()
-	decoder2 := json.NewDecoder(clientConn2)
-	var hello, windowList controlResponse
-	if err := decoder2.Decode(&hello); err != nil {
-		t.Fatal(err)
-	}
-	if err := decoder2.Decode(&windowList); err != nil {
-		t.Fatal(err)
-	}
+	reconnected := connectControlTestHarness(t, server)
+	hello, windowList := reconnected.read(), reconnected.read()
 	if hello.Type != "hello" || windowList.Type != "window_list" ||
 		len(windowList.Windows) != 1 ||
 		windowList.Windows[0].NativeAcpBridgeID != frame.BridgeID ||
@@ -12911,8 +12796,8 @@ func TestControlStartAcpBridgeHostsProviderInServer(t *testing.T) {
 	}
 
 	server.close()
-	_ = clientConn2.Close()
-	awaitSignal(t, done2, 2*time.Second, "second control handler did not stop")
+	_ = reconnected.client.Close()
+	awaitSignal(t, reconnected.done, 2*time.Second, "second control handler did not stop")
 	if _, err := acpBridgeStatus(frame.BridgeID); err == nil {
 		t.Fatal("bridge survived owning workspace shutdown")
 	}

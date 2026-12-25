@@ -25,6 +25,33 @@ type acpStreamTestHarness struct {
 	bridges chan net.Conn
 }
 
+// connectControlTestHarness serves one control connection to server. The first
+// frames, hello and window_list, are left unread.
+func connectControlTestHarness(t *testing.T, server *muxServer) *acpStreamTestHarness {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	h := &acpStreamTestHarness{
+		t:       t,
+		server:  server,
+		client:  clientConn,
+		decoder: json.NewDecoder(clientConn),
+		done:    make(chan struct{}),
+	}
+	go func() {
+		defer close(h.done)
+		server.handleControl(serverConn, bufio.NewReader(serverConn))
+	}()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		select {
+		case <-h.done:
+		case <-time.After(2 * time.Second):
+			t.Error("control handler did not stop")
+		}
+	})
+	return h
+}
+
 // newAcpStreamTestHarness serves one control connection and replaces bridge
 // dialing with in-memory pipes, delivered to the test through bridges.
 func newAcpStreamTestHarness(t *testing.T) *acpStreamTestHarness {
@@ -42,27 +69,8 @@ func newAcpStreamTestHarness(t *testing.T) *acpStreamTestHarness {
 		return serverSide, nil
 	}
 	t.Cleanup(func() { dialAcpControlStreamBridge = original })
-	serverConn, clientConn := net.Pipe()
-	h := &acpStreamTestHarness{
-		t:       t,
-		server:  server,
-		client:  clientConn,
-		decoder: json.NewDecoder(clientConn),
-		done:    make(chan struct{}),
-		bridges: bridges,
-	}
-	go func() {
-		defer close(h.done)
-		server.handleControl(serverConn, bufio.NewReader(serverConn))
-	}()
-	t.Cleanup(func() {
-		_ = clientConn.Close()
-		select {
-		case <-h.done:
-		case <-time.After(2 * time.Second):
-			t.Error("control handler did not stop")
-		}
-	})
+	h := connectControlTestHarness(t, server)
+	h.bridges = bridges
 	if response := h.read(); response.Type != "hello" ||
 		!containsString(response.Capabilities, acpControlStreamCapability) {
 		t.Fatalf("hello = %#v, want %s capability", response, acpControlStreamCapability)
@@ -84,7 +92,7 @@ func containsString(values []string, want string) bool {
 
 func (h *acpStreamTestHarness) read() controlResponse {
 	h.t.Helper()
-	if err := h.client.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+	if err := h.client.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		h.t.Fatal(err)
 	}
 	var response controlResponse
