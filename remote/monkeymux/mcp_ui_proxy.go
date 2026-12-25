@@ -920,10 +920,25 @@ type mcpUiServerEntry struct {
 
 	tools *mcpUiToolCache
 
+	// stale is set, under the bridge state's lock, once a later setup of the
+	// entry's session has brought its own servers or the session has ended.
+	stale bool
+
 	mu        sync.Mutex
 	sessionID string
 	stdioConn *mcpUiStdioBridgeConn
 	httpProxy *mcpUiHTTPProxy
+}
+
+// usage reports whether the agent holds the server's proxy open, and when it
+// last sent a request to an HTTP one.
+func (e *mcpUiServerEntry) usage() (connected bool, lastRequest int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.httpProxy != nil {
+		lastRequest = e.httpProxy.lastRequest.Load()
+	}
+	return e.stdioConn != nil, lastRequest
 }
 
 func (e *mcpUiServerEntry) setSessionID(sessionID string) {
@@ -1153,6 +1168,45 @@ func (b *acpBridge) closeMcpUiProxies() {
 	}
 }
 
+// makeRoomLocked reports whether the bridge may wrap another MCP server. A
+// full one drops the stale server that has gone unused the longest. It keeps
+// stale servers until then, and connected ones for good, because an agent may
+// go on using those of an earlier setup.
+func (state *mcpUiBridgeState) makeRoomLocked() bool {
+	if len(state.byID) < mcpUiMaxServersPerBridge {
+		return true
+	}
+	var unused *mcpUiServerEntry
+	var unusedSince int64
+	for _, entry := range state.byID {
+		if !entry.stale {
+			continue
+		}
+		connected, lastRequest := entry.usage()
+		if !connected && (unused == nil || lastRequest < unusedSince) {
+			unused, unusedSince = entry, lastRequest
+		}
+	}
+	if unused == nil {
+		return false
+	}
+	delete(state.byID, unused.id)
+	delete(state.byToken, unused.token)
+	unused.close()
+	return true
+}
+
+func (state *mcpUiBridgeState) markSessionStaleLocked(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	for _, entry := range state.byID {
+		if entry.getSessionID() == sessionID {
+			entry.stale = true
+		}
+	}
+}
+
 func (b *acpBridge) completeMcpUiSessionSetupLocked(
 	requestID string,
 	resultSessionID string,
@@ -1189,8 +1243,10 @@ func (b *acpBridge) completeMcpUiSessionSetupLocked(
 		sessionID = requestedSessionID
 	}
 	if validAcpSessionID(sessionID) {
+		state.markSessionStaleLocked(sessionID)
 		for _, entry := range pending.entries {
 			entry.setSessionID(sessionID)
+			entry.stale = false
 		}
 	}
 	return nil
@@ -1423,7 +1479,7 @@ func (b *acpBridge) wrapStdioMcpServer(
 
 	state := b.ensureMcpUiState()
 	state.mu.Lock()
-	if state.closed || len(state.byID) >= mcpUiMaxServersPerBridge {
+	if state.closed || !state.makeRoomLocked() {
 		state.mu.Unlock()
 		return raw, nil, false
 	}
@@ -1497,7 +1553,7 @@ func (b *acpBridge) wrapHTTPMcpServer(
 
 	state := b.ensureMcpUiState()
 	state.mu.Lock()
-	if state.closed || len(state.byID) >= mcpUiMaxServersPerBridge {
+	if state.closed || !state.makeRoomLocked() {
 		state.mu.Unlock()
 		httpProxy.close()
 		return raw, nil, false
@@ -1913,6 +1969,7 @@ type mcpUiHTTPProxy struct {
 	sessionID       string
 	protocolVersion string
 	rpcSeq          atomic.Uint64
+	lastRequest     atomic.Int64
 	closeOnce       sync.Once
 }
 
@@ -2065,6 +2122,7 @@ func (p *mcpUiHTTPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	p.lastRequest.Store(time.Now().UnixNano())
 	p.recordSessionHeaders(r.Header, nil)
 
 	switch r.Method {

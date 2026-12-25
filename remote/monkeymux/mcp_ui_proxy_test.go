@@ -580,6 +580,47 @@ func TestMcpUiSessionWrappingAndZeroSecretsInArgs(t *testing.T) {
 	}
 }
 
+func TestMcpUiServersStayWrappedHoweverOftenASessionIsSetUp(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.socketPath = filepath.Join(t.TempDir(), "acp.sock")
+	state := bridge.ensureMcpUiState()
+	state.enabled = true
+	t.Cleanup(bridge.closeMcpUiProxies)
+	request := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"chat","mcpServers":[
+		{"name":"files","command":"files-mcp","args":[],"env":[]},
+		{"type":"http","name":"web","url":"http://127.0.0.1:1/mcp","headers":[]}]}}`)
+
+	var inUse []*mcpUiServerEntry
+	for i := range mcpUiMaxServersPerBridge {
+		id := fmt.Sprintf("load-%d", i)
+		rewritten, _ := bridge.rewriteSessionMcpServers(request, "session/load", id)
+		if bytes.Contains(rewritten, []byte("files-mcp")) || bytes.Contains(rewritten, []byte("127.0.0.1:1/")) {
+			t.Fatalf("session setup %d reached the agent without the MCP proxies", i)
+		}
+		if i == 0 {
+			// This agent goes on using the servers of the first setup.
+			for _, entry := range state.byID {
+				inUse = append(inUse, entry)
+				if entry.httpProxy != nil {
+					entry.httpProxy.lastRequest.Store(1)
+					continue
+				}
+				conn, peer := net.Pipe()
+				defer peer.Close()
+				entry.stdioConn = newMcpUiStdioBridgeConn(conn)
+			}
+		}
+		bridge.mu.Lock()
+		bridge.completeMcpUiSessionSetupLocked(id, "", "chat", true)
+		bridge.mu.Unlock()
+	}
+	for _, entry := range inUse {
+		if bridge.lookupMcpUiServerByID(entry.id) == nil {
+			t.Errorf("the %s server in use was dropped", entry.transport)
+		}
+	}
+}
+
 func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	bridge, lines, sockPath := newMcpUiTestBridge(t)
 	writerConn, writerReader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
