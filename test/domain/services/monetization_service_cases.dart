@@ -10,7 +10,7 @@ import 'package:in_app_purchase/in_app_purchase.dart';
 import 'package:in_app_purchase_android/billing_client_wrappers.dart';
 import 'package:in_app_purchase_android/in_app_purchase_android.dart';
 import 'package:in_app_purchase_storekit/in_app_purchase_storekit.dart';
-import 'package:in_app_purchase_storekit/store_kit_wrappers.dart';
+import 'package:in_app_purchase_storekit/store_kit_2_wrappers.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
@@ -224,43 +224,25 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('keeps separate App Store monthly and annual products', () {
           final offers = buildMonetizationOffers([
-            AppStoreProductDetails.fromSKProduct(
-              SKProductWrapper(
-                productIdentifier: MonetizationProductIds.iosMonthly,
-                localizedTitle: 'MonkeySSH Pro Monthly',
-                localizedDescription: 'Monthly MonkeySSH Pro subscription',
-                priceLocale: _usdPriceLocale,
-                price: '5.00',
-                subscriptionPeriod: SKProductSubscriptionPeriodWrapper(
-                  numberOfUnits: 1,
-                  unit: SKSubscriptionPeriodUnit.month,
+            _appStoreProduct(
+              id: MonetizationProductIds.iosMonthly,
+              price: 5,
+              period: SK2SubscriptionPeriodUnit.month,
+              introductoryOffer: SK2SubscriptionOffer(
+                price: 0,
+                type: SK2SubscriptionOfferType.introductory,
+                period: const SK2SubscriptionPeriod(
+                  value: 1,
+                  unit: SK2SubscriptionPeriodUnit.week,
                 ),
-                introductoryPrice: SKProductDiscountWrapper(
-                  price: '0.00',
-                  priceLocale: _usdPriceLocale,
-                  numberOfPeriods: 2,
-                  paymentMode: SKProductDiscountPaymentMode.freeTrail,
-                  subscriptionPeriod: SKProductSubscriptionPeriodWrapper(
-                    numberOfUnits: 1,
-                    unit: SKSubscriptionPeriodUnit.week,
-                  ),
-                  identifier: 'intro',
-                  type: SKProductDiscountType.introductory,
-                ),
+                periodCount: 2,
+                paymentMode: SK2SubscriptionOfferPaymentMode.freeTrial,
               ),
             ),
-            AppStoreProductDetails.fromSKProduct(
-              SKProductWrapper(
-                productIdentifier: MonetizationProductIds.iosAnnual,
-                localizedTitle: 'MonkeySSH Pro Annual',
-                localizedDescription: 'Annual MonkeySSH Pro subscription',
-                priceLocale: _usdPriceLocale,
-                price: '50.00',
-                subscriptionPeriod: SKProductSubscriptionPeriodWrapper(
-                  numberOfUnits: 1,
-                  unit: SKSubscriptionPeriodUnit.year,
-                ),
-              ),
+            _appStoreProduct(
+              id: MonetizationProductIds.iosAnnual,
+              price: 50,
+              period: SK2SubscriptionPeriodUnit.year,
             ),
           ]);
 
@@ -309,29 +291,16 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('excludes lifetime products from the paywall offers list', () {
           final offers = buildMonetizationOffers([
-            AppStoreProductDetails.fromSKProduct(
-              SKProductWrapper(
-                productIdentifier: MonetizationProductIds.iosMonthly,
-                localizedTitle: 'MonkeySSH Pro Monthly',
-                localizedDescription: 'Monthly MonkeySSH Pro subscription',
-                priceLocale: _usdPriceLocale,
-                price: '5.00',
-                subscriptionPeriod: SKProductSubscriptionPeriodWrapper(
-                  numberOfUnits: 1,
-                  unit: SKSubscriptionPeriodUnit.month,
-                ),
-              ),
+            _appStoreProduct(
+              id: MonetizationProductIds.iosMonthly,
+              price: 5,
+              period: SK2SubscriptionPeriodUnit.month,
             ),
             // A non-consumable lifetime App Store product has no
-            // subscriptionPeriod. It must never appear in the paywall.
-            AppStoreProductDetails.fromSKProduct(
-              SKProductWrapper(
-                productIdentifier: MonetizationProductIds.iosProLifetimeProd,
-                localizedTitle: 'MonkeySSH Pro Lifetime',
-                localizedDescription: 'Lifetime MonkeySSH Pro purchase',
-                priceLocale: _usdPriceLocale,
-                price: '99.00',
-              ),
+            // subscription period. It must never appear in the paywall.
+            _appStoreProduct(
+              id: MonetizationProductIds.iosProLifetimeProd,
+              price: 99,
             ),
           ]);
 
@@ -1301,18 +1270,10 @@ void registerDomainServicesMonetizationServiceTests() {
           when(() => inAppPurchase.queryProductDetails(any())).thenAnswer(
             (_) async => ProductDetailsResponse(
               productDetails: [
-                AppStoreProductDetails.fromSKProduct(
-                  SKProductWrapper(
-                    productIdentifier: MonetizationProductIds.iosAnnualProd,
-                    localizedTitle: 'MonkeySSH Pro Annual',
-                    localizedDescription: 'Annual MonkeySSH Pro subscription',
-                    priceLocale: _usdPriceLocale,
-                    price: '50.00',
-                    subscriptionPeriod: SKProductSubscriptionPeriodWrapper(
-                      numberOfUnits: 1,
-                      unit: SKSubscriptionPeriodUnit.year,
-                    ),
-                  ),
+                _appStoreProduct(
+                  id: MonetizationProductIds.iosAnnualProd,
+                  price: 50,
+                  period: SK2SubscriptionPeriodUnit.year,
                 ),
               ],
               notFoundIDs: [MonetizationProductIds.iosMonthlyProd],
@@ -2805,10 +2766,31 @@ void registerDomainServicesMonetizationServiceTests() {
   });
 }
 
-final _usdPriceLocale = SKPriceLocaleWrapper(
-  currencySymbol: r'$',
-  currencyCode: 'USD',
-  countryCode: 'US',
+/// A US App Store product, which is a subscription when it has a [period].
+AppStoreProduct2Details _appStoreProduct({
+  required String id,
+  required double price,
+  SK2SubscriptionPeriodUnit? period,
+  SK2SubscriptionOffer? introductoryOffer,
+}) => AppStoreProduct2Details.fromSK2Product(
+  SK2Product(
+    id: id,
+    displayName: 'MonkeySSH Pro',
+    displayPrice: '\$${price.toStringAsFixed(2)}',
+    description: 'MonkeySSH Pro',
+    price: price,
+    type: period == null
+        ? SK2ProductType.nonConsumable
+        : SK2ProductType.autoRenewable,
+    subscription: period == null
+        ? null
+        : SK2SubscriptionInfo(
+            subscriptionGroupID: 'pro',
+            promotionalOffers: [?introductoryOffer],
+            subscriptionPeriod: SK2SubscriptionPeriod(value: 1, unit: period),
+          ),
+    priceLocale: SK2PriceLocale(currencyCode: 'USD', currencySymbol: r'$'),
+  ),
 );
 
 SubscriptionOfferDetailsWrapper _subscriptionOfferDetails({
