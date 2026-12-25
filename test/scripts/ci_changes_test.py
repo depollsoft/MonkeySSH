@@ -523,11 +523,17 @@ class WorkflowContractsTest(unittest.TestCase):
         mm_if = jobs['monkeymux-assets']['if']
         self.assertIn("needs.changes.outputs.run_check == 'true' || needs.changes.outputs.go == 'true'", mm_if)
         self.assertIn("needs.changes.outputs.monkeymux_cached != 'true'", mm_if)
-        self.assertIn("needs.changes.outputs.monkeymux_github_cached != 'true'", mm_if)
+        # Ubicloud runners cannot read GitHub's cache, where the payload lives,
+        # so any change that builds on them needs the artifact.
+        self.assertIn(
+            "((github.event_name == 'merge_group' || github.event_name == 'pull_request') && "
+            "(needs.changes.outputs.android == 'true' || needs.changes.outputs.linux == 'true'))",
+            ' '.join(mm_if.split()),
+        )
         self.assertIn("needs.changes.outputs.go == 'true'", mm_if)
         self.assertIn('monkeymux-assets', jobs['go-test']['needs'])
         self.assertEqual(self.workflows['build-deploy.yml']['jobs']['monkeymux-assets']['runs-on'],
-                         "${{ needs.validate-build-inputs.outputs.signed-preview-key != '' && 'macos-26' || 'ubicloud-standard-4' }}")
+                         "${{ needs.validate-build-inputs.outputs.signed-preview-key != '' && 'macos-26' || 'ubuntu-latest' }}")
 
     def test_tooling_discovers_all_python_suites_and_publication_validates_artifacts(self):
         steps = self.workflows['ci.yml']['jobs']['tooling']['steps']
@@ -724,18 +730,6 @@ class WorkflowContractsTest(unittest.TestCase):
             "needs.cache-probe.outputs.warm_linux_flutter == 'true'",
             jobs['warm-linux-flutter']['if'],
         )
-        warm_linux_steps = jobs['warm-linux-flutter']['steps']
-        warm_linux_lookup = next(
-            s for s in warm_linux_steps if s.get('id') == 'monkeymux-github-cache'
-        )
-        self.assertTrue(warm_linux_lookup['with']['lookup-only'])
-        warm_linux_save = next(
-            s for s in warm_linux_steps if s.get('name') == 'Save MonkeyMux assets to GitHub cache'
-        )
-        self.assertIn(
-            "steps.monkeymux-github-cache.outputs.cache-hit != 'true'",
-            warm_linux_save['if'],
-        )
         self.assertIn('warm-windows-go', jobs['ci']['needs'])
         self.assertIn('"warm-windows-go:$WARM_WINDOWS_GO_RESULT"', jobs['ci']['steps'][0]['run'])
         self.assertIn('warm-linux-flutter', jobs['ci']['needs'])
@@ -776,13 +770,6 @@ class WorkflowContractsTest(unittest.TestCase):
             setup_idx = next(i for i, s in enumerate(steps) if s.get('uses', '').startswith('actions/setup-go@'))
             self.assertIn('go env GOCACHE', steps[setup_idx + 1].get('run', ''), (workflow_name, job_name))
             self.assertIn('touch -c', steps[setup_idx + 1].get('run', ''), (workflow_name, job_name))
-        # monkeymux-assets exports whether the Ubicloud cache verified cleanly so
-        # Ubicloud consumers can restore directly from Ubicloud cache while still
-        # falling back to the freshly rebuilt artifact on cache miss/corruption.
-        self.assertEqual(
-            jobs['monkeymux-assets']['outputs']['cache_valid'],
-            '${{ steps.monkeymux-ready.outputs.ready }}',
-        )
         for name in ['check', 'test']:
             fetch = next(
                 s for s in jobs[name]['steps']
@@ -792,23 +779,16 @@ class WorkflowContractsTest(unittest.TestCase):
                 fetch['with']['source'],
                 "${{ needs.monkeymux-assets.result == 'skipped' && 'cache' || 'artifact' }}",
             )
-        for name in ['build-android', 'build-linux']:
+        for name in ['build-android', 'build-linux', 'go-test']:
             fetch = next(
                 s for s in jobs[name]['steps']
                 if s.get('uses') == '$/.github/actions/fetch-monkeymux-assets'
             )
-            self.assertEqual(
-                fetch['with']['source'],
-                "${{ (needs.monkeymux-assets.result == 'skipped' || (needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true')) && 'cache' || 'artifact' }}",
-            )
-        go_fetch = next(
-            s for s in jobs['go-test']['steps']
-            if s.get('uses') == '$/.github/actions/fetch-monkeymux-assets'
-        )
-        self.assertEqual(
-            go_fetch['with']['source'],
-            "${{ runner.os == 'Linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}",
-        )
+            self.assertEqual(fetch['with']['source'], 'artifact')
+            self.assertIn("needs.monkeymux-assets.result == 'success'", jobs[name]['if'])
+            self.assertNotIn("needs.monkeymux-assets.result == 'skipped'", jobs[name]['if'])
+        for name in ['changes', 'monkeymux-assets', 'tooling']:
+            self.assertEqual(jobs[name]['runs-on'], 'ubuntu-latest')
         # Build Android caches the Android NDK in background alongside CMake.
         android_steps = jobs['build-android']['steps']
         ndk_restore = next(s for s in android_steps if s.get('id') == 'android-ndk-cache')
@@ -997,15 +977,41 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertIn('tar.exe', steps[0]['run'])
         self.assertIn('GITHUB_PATH', steps[0]['run'])
         # The workflow names a release tag; actions.lock pins it to a commit.
-        flutter_action = steps[1]['uses']
+        setup = next(s for s in steps if s.get('uses', '').startswith('subosito/'))
+        flutter_action = setup['uses']
         self.assertRegex(flutter_action, r'^subosito/flutter-action@v\d+\.\d+\.\d+$')
         lock = json.loads(subprocess.check_output(
             ['ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.load_file(ARGV[0]))',
              str(ROOT / '.github/workflows/actions.lock')], text=True))
         self.assertRegex(lock['dependencies'][flutter_action]['commit'], r'^sha1-[0-9a-f]{40}$')
-        self.assertEqual(steps[2]['if'], "inputs.run-pub-get == 'true'")
-        self.assertEqual(steps[2]['run'], 'flutter pub get')
-        self.assertEqual(steps[3]['if'], "inputs.run-pub-get == 'true' && inputs.sqlite-targets != ''")
+        pub_get, sqlite = steps[-2:]
+        self.assertEqual(pub_get['if'], "inputs.run-pub-get == 'true'")
+        self.assertEqual(pub_get['run'], 'flutter pub get')
+        self.assertEqual(sqlite['if'], "inputs.run-pub-get == 'true' && inputs.sqlite-targets != ''")
+        # Apple jobs restore a smaller SDK to the path that flutter-action then
+        # finds in place, and only a trimmed SDK is ever saved under that key.
+        restore, trim, save = (next(s for s in steps if s.get('name') == name) for name in [
+            'Restore Apple-only Flutter SDK',
+            'Remove Android and web files from the Flutter SDK',
+            'Save Apple-only Flutter SDK',
+        ])
+        order = [steps.index(s) for s in [restore, setup, trim, save, pub_get]]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(restore['with']['path'], save['with']['path'])
+        self.assertEqual(restore['if'], "inputs.apple-only-sdk == 'true'")
+        for step in [trim, save]:
+            self.assertIn(restore['if'], step['if'])
+            self.assertIn("steps.apple-sdk.outputs.cache-hit != 'true'", step['if'])
+        self.assertIn("github.event_name != 'merge_group'", save['if'])
+        self.assertEqual(setup['with']['cache'],
+                         "${{ inputs.cache == 'true' && inputs.apple-only-sdk != 'true' }}")
+        self.assertEqual(action['inputs']['apple-only-sdk']['default'], 'false')
+        for name, job in [*self.workflows['ci.yml']['jobs'].items(),
+                          *self.workflows['build-deploy.yml']['jobs'].items()]:
+            for step in job.get('steps', []):
+                if step.get('uses') == '$/.github/actions/flutter-setup':
+                    self.assertEqual(step['with'].get('apple-only-sdk', 'false'),
+                                     str(name in {'build-ios', 'build-macos'}).lower(), name)
         self.assertEqual(action['inputs']['cache']['default'], 'true')
         self.assertEqual(action['inputs']['pub-cache']['default'], 'true')
         self.assertEqual(action['inputs']['run-pub-get']['default'], 'true')
