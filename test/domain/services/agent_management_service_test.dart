@@ -4483,12 +4483,13 @@ EOF
       expect(scripts.first, contains('__monkeyssh_agent_repair__'));
       expect(scripts.first, contains('postinstall'));
       expect(scripts.first, contains('--ignore-scripts'));
+      final root = await Directory.systemTemp.createTemp(
+        'monkeyssh-agent-syntax-test-',
+      );
+      addTearDown(() => root.delete(recursive: true));
       for (var index = 0; index < scripts.length; index += 1) {
-        final file = File(
-          '${Directory.systemTemp.path}/monkeyssh-agent-$index.sh',
-        );
+        final file = File('${root.path}/$index.sh');
         await file.writeAsString(scripts[index]);
-        addTearDown(() => file.delete().ignore());
         final result = await Process.run('bash', ['-n', file.path]);
         expect(result.exitCode, 0, reason: 'script $index: ${result.stderr}');
       }
