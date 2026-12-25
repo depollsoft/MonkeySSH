@@ -2285,6 +2285,18 @@ class MonkeyMuxService
     return name == null || name.isEmpty ? null : name;
   }
 
+  /// Whether native chats on [session] attach over its workspace control
+  /// connection, as far as its server has said yet. Each other chat needs an
+  /// SSH channel of its own.
+  bool relaysAcpStreams(SshSession session) {
+    final workspace = workspaceName(session);
+    if (workspace == null) return false;
+    return _states[_MonkeyMuxWatchKey(session.connectionId, workspace)]
+            ?.serverStatus
+            ?.supportsAcpStreams ??
+        false;
+  }
+
   /// Opens [bridgeId] over [session]'s workspace control connection.
   ///
   /// Returns `null` when [session] has no MonkeyMux workspace or its server
@@ -4676,6 +4688,7 @@ class _MonkeyMuxWindowChangeObserver {
     String? requestId,
     SshExecPriority priority = SshExecPriority.normal,
     void Function(String stream, String data)? onChunk,
+    void Function(SSHSession controlSession)? onSent,
   }) async {
     if (_disposed) {
       throw const MonkeyMuxInstallException(
@@ -4688,7 +4701,7 @@ class _MonkeyMuxWindowChangeObserver {
       requestId: requestId,
       priority: priority,
       onChunk: onChunk,
-    );
+    )..onSent = onSent;
     // Arm a deadline before the channel is negotiated so a wedged install or
     // dropped queue entry cannot leave the caller awaiting forever. While the
     // control session is still opening, let `openSshExec` own the
@@ -4809,6 +4822,11 @@ class _MonkeyMuxWindowChangeObserver {
   }
 
   /// Opens a relayed bridge stream on the current control connection.
+  ///
+  /// Returns once the server has been asked, so that the first input, the
+  /// bridge's hello, does not wait a round trip for the answer: the server
+  /// keeps input for a bridge it is still dialing. A stream that did not open
+  /// ends with an error in its output.
   Future<MonkeyMuxAcpStream> openAcpStream(
     String bridgeId, {
     bool paced = false,
@@ -4818,24 +4836,27 @@ class _MonkeyMuxWindowChangeObserver {
     // the same read.
     final stream = _MonkeyMuxAcpControlStream(this, 'a${++_nextAcpStreamId}');
     _acpStreams[stream.id] = stream;
-    try {
-      await runCommand({
-        'type': 'acp_stream_open',
-        'stream': stream.id,
-        'bridgeId': bridgeId,
-      });
-    } on Object {
-      stream._end();
-      rethrow;
-    }
-    final controlSession = _controlSession;
-    if (stream._ended || controlSession == null) {
-      stream._end();
+    final sent = Completer<void>();
+    final answered = runCommand(
+      {'type': 'acp_stream_open', 'stream': stream.id, 'bridgeId': bridgeId},
+      onSent: (controlSession) {
+        stream._bind(controlSession);
+        sent.complete();
+      },
+    );
+    unawaited(
+      answered.then<void>(
+        (_) => stream._openAnswered(),
+        onError: (Object error) => stream._openAnswered(error: error),
+      ),
+    );
+    // Fails here only when the request never went out.
+    await Future.any([sent.future, answered]);
+    if (stream._ended) {
       throw const MonkeyMuxInstallException(
         'MonkeyMux control channel closed.',
       );
     }
-    stream._bind(controlSession);
     syncAcpStreamPace();
     return stream;
   }
@@ -4942,6 +4963,7 @@ class _MonkeyMuxWindowChangeObserver {
         _handleError(error, stackTrace);
         return;
       }
+      request.onSent?.call(controlSession);
     }
   }
 
@@ -5326,6 +5348,9 @@ class _MonkeyMuxControlRequest {
   final Map<String, Object?> payload;
   final bool Function()? cancelled;
   final void Function(String stream, String data)? onChunk;
+
+  /// Called once this request is on the wire, before anything else is.
+  void Function(SSHSession controlSession)? onSent;
   final _completer = Completer<_MonkeyMuxControlResponse>();
   Timer? _timeoutTimer;
   bool queuedBehindLaunch = false;

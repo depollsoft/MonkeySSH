@@ -129,6 +129,7 @@ import '../../helpers/fake_wakelock_plus_platform.dart';
 import '../../helpers/mocks.dart' show MockSSHSession;
 import '../../helpers/prompt_rail.dart';
 import '../../helpers/terminal_screen_mux_fixture.dart';
+import '../../helpers/test_slice.dart';
 import '../../helpers/tooltip_finder.dart';
 import '../../support/fake_acp_session_manager.dart';
 import '../../support/fake_agent_worktree.dart';
@@ -230,6 +231,22 @@ class _ParsingPauseRecordingSshSession extends SshSession {
     return super.setTerminalParsingPaused(paused: paused);
   }
 }
+
+/// A chat with a conversation, which is not attached to its bridge.
+AcpSessionState _unattachedChat(AcpSessionKey key) => fakeAcpSession(
+  key: key,
+  status: AcpConnectionStatus.detached,
+  timeline: AcpTimeline(
+    entries: [
+      AcpMessageEntry(
+        order: 0,
+        role: AcpMessageRole.agent,
+        messageId: 'kept',
+        content: const [AcpTextContent('Kept reply')],
+      ),
+    ],
+  ),
+).copyWith(attached: false, detachReason: AcpDetachReason.connectionLost);
 
 /// Holds every remote bridge lookup until [remoteBridgesGate] completes.
 class _GatedRemoteBridgesAcpSessionManager extends FakeAcpSessionManager {
@@ -761,6 +778,9 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
   @override
   bool supportsWindowPromoteDemote(SshSession session, String sessionName) =>
       supportsWindowPromoteDemoteValue;
+
+  @override
+  bool relaysAcpStreams(SshSession session) => false;
 
   @override
   Future<MonkeyMuxServerStatus?> runningServerStatus(
@@ -1422,7 +1442,16 @@ TextEditingValue _editingValue(String text, {required int selectionOffset}) =>
       ),
     );
 
-void registerTerminalScreenTests({required int partIndex}) {
+/// Registers one part of the suite, or one of the [slices] of that part.
+void registerTerminalScreenTests({
+  required int partIndex,
+  int slice = 0,
+  int slices = 1,
+}) {
+  final tests = TestSlice(slice, count: slices);
+  final test = tests.test;
+  final testWidgets = tests.testWidgets;
+
   setUpAll(() {
     registerFallbackValue(const SSHPtyConfig());
     registerFallbackValue(const HostsCompanion());
@@ -17963,6 +17992,98 @@ void registerTerminalScreenTests({required int partIndex}) {
             expect(session.activeNativeAcpSessionKey, key);
           });
 
+          testWidgets('a chat this device saved, before the host answers', (
+            tester,
+          ) async {
+            setUpLast(
+              const LastViewedChat(
+                providerId: AcpBuiltinProviderIds.codex,
+                bridgeId: bridgeId,
+                acpSessionId: 'conversation',
+              ),
+              holdLookups: true,
+            );
+            windows = [shell, idleChat()];
+            manager.savedChats.add(_unattachedChat(key));
+            await openPage(tester);
+            expect(manager.remoteBridgeLookups, 1);
+            expect(manager.reconnects, isEmpty);
+            expect(session.activeNativeAcpSessionKey, key);
+            expect(find.textContaining('Kept reply'), findsOneWidget);
+
+            manager.remoteBridgesGate.complete();
+            await _settle(tester);
+            expect(manager.reconnects.single.acpSessionId, 'conversation');
+            expect(session.activeNativeAcpSessionKey, key);
+            expect(find.byType(AgentChatScreen), findsOneWidget);
+          });
+
+          testWidgets('a saved chat while the host cannot say if it runs', (
+            tester,
+          ) async {
+            setUpLast(
+              const LastViewedChat(
+                providerId: AcpBuiltinProviderIds.codex,
+                bridgeId: bridgeId,
+                acpSessionId: 'conversation',
+              ),
+              holdLookups: true,
+            );
+            windows = [shell, idleChat()];
+            manager.savedChats.add(_unattachedChat(key));
+            await openPage(tester);
+            manager.remoteBridgesGate.completeError(StateError('Reset'));
+            await _settle(tester);
+            expect(manager.reconnects, isEmpty);
+            expect(session.activeNativeAcpSessionKey, key);
+            expect(find.textContaining('Kept reply'), findsOneWidget);
+          });
+
+          for (final activeChat in [false, true]) {
+            testWidgets('the active window once a saved chat has stopped, '
+                'chat $activeChat', (tester) async {
+              const last = LastViewedChat(
+                providerId: AcpBuiltinProviderIds.pi,
+                bridgeId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                acpSessionId: 'other',
+              );
+              setUpLast(last, holdLookups: true);
+              final stopped = fakeAcpKey(
+                hostId: host.id,
+                providerId: last.providerId,
+                bridgeId: last.bridgeId,
+                acpSessionId: last.acpSessionId,
+              );
+              windows = [
+                if (activeChat) ...[idleShell, chat()] else shell,
+                otherChat(isActive: false),
+              ];
+              manager.savedChats.add(_unattachedChat(stopped));
+              await openPage(tester);
+              expect(session.activeNativeAcpSessionKey, stopped);
+
+              manager.remoteBridgesGate.complete();
+              await _settle(tester);
+              expect(
+                session.activeNativeAcpSessionKey,
+                activeChat ? key : null,
+              );
+              expect(
+                find.byType(AgentChatScreen),
+                activeChat ? findsOneWidget : findsNothing,
+              );
+              expect(manager.reconnects.map((call) => call.acpSessionId), [
+                if (activeChat) 'conversation',
+              ]);
+              expect(session.hasExplicitTerminalSelection, isFalse);
+
+              // Nobody chose that window, so the chat keeps its place.
+              manager.remoteBridges = [...manager.remoteBridges, otherBridge];
+              await reconnect(tester);
+              expect(manager.reconnects.first.acpSessionId, 'other');
+            });
+          }
+
           testWidgets('a terminal while a chat placeholder is active', (
             tester,
           ) async {
@@ -22114,6 +22235,8 @@ void registerTerminalScreenTests({required int partIndex}) {
           bool appShortcuts = false,
           bool savedChats = false,
           bool agentInLogs = false,
+          bool otherLostConnection = false,
+          bool otherSaved = false,
         }) async {
           await tester.binding.setSurfaceSize(const Size(1100, 800));
           addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -22134,8 +22257,12 @@ void registerTerminalScreenTests({required int partIndex}) {
           );
           manager =
               _HeldLookupAcpSessionManager(
-                  sessions: [fakeAcpSession(key: live, title: 'Live chat')],
+                  sessions: [
+                    fakeAcpSession(key: live, title: 'Live chat'),
+                    if (otherLostConnection) _unattachedChat(other),
+                  ],
                 )
+                ..savedChats.addAll([if (otherSaved) _unattachedChat(other)])
                 ..remoteBridges = [bridge(slow), bridge(other), bridge(live)]
                 ..reconnectOutcomes[slow.bridgeId] = Completer()
                 ..reconnectOutcomes[other.bridgeId] = Completer();
@@ -22401,6 +22528,67 @@ void registerTerminalScreenTests({required int partIndex}) {
           ).called(1);
           expect(starting, findsNothing);
           expect(terminal, findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        for (final saved in [false, true]) {
+          testWidgets(
+            'a chat that ${saved ? 'this device saved' : 'lost its connection'}'
+            ' shows its conversation while it reattaches',
+            (tester) async {
+              await open(
+                tester,
+                otherLostConnection: !saved,
+                otherSaved: saved,
+              );
+              expect(manager.savedChatLoads, [host.id]);
+              await tester.tap(row(3));
+              await settle(tester);
+
+              // The host has not even listed its chats yet.
+              expect(manager.lookups, hasLength(1));
+              expect(manager.reconnects, isEmpty);
+              expect(starting, findsNothing);
+              expect(shownBridge(tester), other.bridgeId);
+              expect(find.textContaining('Kept reply'), findsOneWidget);
+              expect(find.text('reattaching session'), findsOneWidget);
+              expect(find.text('Reconnect'), findsNothing);
+
+              // The screen reattaches it once, not the chat view as well.
+              manager.lookups.single.complete();
+              await settle(tester);
+              expect(manager.reconnects.single.bridgeId, other.bridgeId);
+              expect(shownBridge(tester), other.bridgeId);
+
+              manager.reconnectOutcomes[other.bridgeId]!.complete(
+                const AcpSessionLaunchFailed(
+                  null,
+                  AcpSessionError(
+                    kind: AcpSessionErrorKind.unknown,
+                    message: 'Not this time.',
+                  ),
+                ),
+              );
+              await settle(tester);
+              // Nothing was on screen before it but the terminal.
+              expect(find.text('Not this time.'), findsOneWidget);
+              expect(terminal, findsOneWidget);
+            },
+            variant: TargetPlatformVariant.only(TargetPlatform.android),
+          );
+        }
+
+        testWidgets('a chat that lost its connection offers to reconnect when '
+            'the host cannot be asked', (tester) async {
+          await open(tester, otherLostConnection: true);
+          await tester.tap(row(3));
+          await settle(tester);
+
+          manager.lookups.single.completeError(StateError('no answer'));
+          await settle(tester);
+          expect(manager.reconnects, isEmpty);
+          expect(shownBridge(tester), other.bridgeId);
+          expect(find.textContaining('Kept reply'), findsOneWidget);
+          expect(find.text('Reconnect'), findsOneWidget);
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
         testWidgets('a live chat opens at once', (tester) async {

@@ -123,6 +123,8 @@ func (b *acpBridge) ensureSessionSetupLocked(sessionID string) *acpStoredSession
 		oldest := b.sessionSetupOrder[0]
 		b.sessionSetupOrder = b.sessionSetupOrder[1:]
 		delete(b.sessionSetups, oldest)
+		// A view that attaches has only a load to learn them from.
+		delete(b.transcript.whole, oldest)
 	}
 	entry := &acpStoredSessionSetup{
 		fields: make(map[string]json.RawMessage),

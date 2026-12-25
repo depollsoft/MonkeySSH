@@ -213,6 +213,8 @@ func TestAcpTranscriptTailKeepsTheNewestWithinItsBudget(t *testing.T) {
 	}
 	got := readTranscriptTail(t, bridge)
 	want := acpTranscriptTailMaxBytes / (size + 1024)
+	// Room is made for more than one message at a time.
+	want -= acpSpillStepBytes / size
 	if len(got) != want || got[len(got)-1].text[0] != 'a'+chunks-1 || got[0].text[0] != byte('a'+chunks-want) {
 		t.Fatalf("kept %d chunks, want the newest %d", len(got), want)
 	}
@@ -278,11 +280,12 @@ func transcriptTexts(bridge *acpBridge) []string {
 	bridge.mu.Lock()
 	defer bridge.mu.Unlock()
 	var texts []string
-	for _, frame := range bridge.appendTranscriptTailLocked(nil) {
+	for _, frame := range bridge.appendTranscriptTailLocked(nil, acpWholeTail) {
 		var notification struct {
 			Params struct {
 				SessionID string `json:"sessionId"`
 				Update    struct {
+					Kind    string `json:"sessionUpdate"`
 					Content struct {
 						Text string `json:"text"`
 					} `json:"content"`
@@ -290,6 +293,9 @@ func transcriptTexts(bridge *acpBridge) []string {
 			} `json:"params"`
 		}
 		_ = json.Unmarshal(frame.Data, &notification)
+		if notification.Params.Update.Kind == "subagent_update" {
+			continue
+		}
 		texts = append(texts, notification.Params.SessionID+":"+notification.Params.Update.Content.Text)
 	}
 	return texts
@@ -442,7 +448,7 @@ func TestAcpTranscriptCountsEncodedBytes(t *testing.T) {
 	for _, frame := range func() []acpWireMessage {
 		bridge.mu.Lock()
 		defer bridge.mu.Unlock()
-		return bridge.appendTranscriptTailLocked(nil)
+		return bridge.appendTranscriptTailLocked(nil, acpWholeTail)
 	}() {
 		sent += len(frame.Data) + acpReplayEventOverheadBytes
 	}
@@ -513,7 +519,7 @@ func TestAcpTranscriptKeepsConsecutiveInputsApart(t *testing.T) {
 		))
 	}
 	bridge.mu.Lock()
-	frames := bridge.appendTranscriptTailLocked(nil)
+	frames := bridge.appendTranscriptTailLocked(nil, acpWholeTail)
 	bridge.mu.Unlock()
 	ids := make([]string, 0, len(frames))
 	for _, frame := range frames {

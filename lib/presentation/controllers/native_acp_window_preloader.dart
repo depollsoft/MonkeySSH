@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:collection/collection.dart';
 import 'package:flutter/scheduler.dart';
@@ -26,7 +27,21 @@ Future<void> _endOfFrame() => SchedulerBinding.instance.endOfFrame;
 /// An idle-priority scheduler task is not used: it never runs while an
 /// animation ticks, such as an agent's activity indicator, and the scheduler
 /// polls the event loop until it can.
+///
+/// Not used when several windows attach at once: their histories already load
+/// at a pace that leaves the UI room.
 const Duration nativeAcpPreloadPause = Duration(milliseconds: 250);
+
+/// How many windows attach at once when their chats share the workspace
+/// control connection.
+const int nativeAcpConcurrentAttaches = 4;
+
+/// How long windows that attach at once let a chat the user is opening go
+/// first.
+const Duration nativeAcpForegroundHeadStart = Duration(milliseconds: 500);
+
+/// How long one bridge list serves the attaches of a pass.
+const Duration _bridgeListLifetime = Duration(seconds: 3);
 
 /// Backoff delays before rechecking a live native window whose bridge has not
 /// reported an ACP session id yet (for example while `initialize` and
@@ -53,14 +68,34 @@ class _PreloadTarget {
       (bridgeId, providerId, localKey?.acpSessionId);
 }
 
-/// Attaches a connection's native agent windows one at a time, so a window
-/// shows its conversation as soon as the user selects it.
+/// The host's bridges, as one list request reported them.
+class _BridgeListing {
+  _BridgeListing(this.takenAt, this.judges, this.byId);
+
+  final DateTime takenAt;
+
+  /// The windows this list can tell about: the ones known when it was asked
+  /// for, less those whose bridge has to be looked at again.
+  final Set<(String, String, String?)> judges;
+  final Map<String, MonkeyMuxAcpBridgeMetadata> byId;
+}
+
+/// What came of looking for the next window: whether to look for more, and
+/// the attach to run, which returns the same.
+typedef _NextAttach = ({bool goOn, Future<bool> Function()? attach});
+
+/// Attaches a connection's native agent windows, so a window shows its
+/// conversation as soon as the user selects it.
 ///
 /// Windows attach in order: the current window first, then windows waiting
-/// for the user, then the most recently active. Each attach waits for a
-/// foreground open to finish and for a quiet moment, and loads its history
-/// at a pace that leaves the UI room until the user opens that window (see
+/// for the user, then the most recently active. Each loads its history at a
+/// pace that leaves the UI room until the user opens that window (see
 /// [AcpSessionManager.reconnectSession]).
+///
+/// Several attach at once when the host relays their chats over the
+/// connection the workspace already has. On other hosts every attach needs an
+/// SSH channel of its own, and those are few, so windows attach one at a time,
+/// each after a foreground open has finished and at a quiet moment.
 ///
 /// A window whose input another device holds is left to the user. An attach
 /// takes a lease that has gone quiet without asking, and this device's
@@ -80,14 +115,20 @@ class NativeAcpWindowPreloader {
   ///
   /// [canPreload] is checked with the current connection before every
   /// attach; while it is false, nothing starts. [foregroundOpen] returns the
-  /// native window open in progress, if any, which every attach waits for.
+  /// native window open in progress, if any, and [foregroundBridgeId] the
+  /// bridge it opens: a lone attach waits for it to finish, and attaches that
+  /// run together leave that window to it. [concurrentAttaches] says how many
+  /// may run at once on a connection.
   NativeAcpWindowPreloader({
     required AcpSessionManager manager,
     required bool Function(int connectionId) canPreload,
     required bool Function() autoApprovePermissions,
     required Future<void>? Function() foregroundOpen,
+    String? Function()? foregroundBridgeId,
+    int Function(int connectionId)? concurrentAttaches,
     NativeAcpFrameWait waitForFrame = _endOfFrame,
     Duration pause = nativeAcpPreloadPause,
+    Duration foregroundHeadStart = nativeAcpForegroundHeadStart,
     List<Duration> unidentifiedRetryDelays = nativeAcpUnidentifiedRetryDelays,
     DateTime Function() clock = DateTime.now,
     String Function() deviceLabel = currentAcpDeviceLabel,
@@ -96,8 +137,11 @@ class NativeAcpWindowPreloader {
        _canPreload = canPreload,
        _autoApprovePermissions = autoApprovePermissions,
        _foregroundOpen = foregroundOpen,
+       _foregroundBridgeId = foregroundBridgeId,
+       _concurrentAttaches = concurrentAttaches,
        _waitForFrame = waitForFrame,
        _pause = pause,
+       _foregroundHeadStart = foregroundHeadStart,
        _unidentifiedRetryDelays = List<Duration>.unmodifiable(
          unidentifiedRetryDelays,
        ),
@@ -109,13 +153,17 @@ class NativeAcpWindowPreloader {
   final bool Function(int connectionId) _canPreload;
   final bool Function() _autoApprovePermissions;
   final Future<void>? Function() _foregroundOpen;
+  final String? Function()? _foregroundBridgeId;
+  final int Function(int connectionId)? _concurrentAttaches;
   final NativeAcpFrameWait _waitForFrame;
   final Duration _pause;
+  final Duration _foregroundHeadStart;
   final List<Duration> _unidentifiedRetryDelays;
   final DateTime Function() _clock;
   final String Function() _deviceLabel;
   Timer? _pauseTimer;
   Completer<void>? _pauseDone;
+  Completer<void>? _woken;
   Timer? _retryTimer;
   final DiagnosticsLogger _diagnostics;
 
@@ -201,9 +249,11 @@ class NativeAcpWindowPreloader {
           !presentIdentities.contains((windowKey.$1, windowKey.$2, null)),
     );
     _scheduleRetryTimer();
-    if (_running || _candidates().isEmpty || !_canPreload(connectionId)) {
+    if (_running) {
+      _wake();
       return;
     }
+    if (_candidates().isEmpty || !_canPreload(connectionId)) return;
     _running = true;
     unawaited(_run(_generation));
   }
@@ -222,11 +272,12 @@ class NativeAcpWindowPreloader {
     );
   }
 
-  /// Stops attaching. An attach in flight finishes in the background.
+  /// Stops attaching. Attaches in flight finish in the background.
   void dispose() {
     _disposed = true;
     _generation++;
     _endPause();
+    _wake();
     _cancelRetryTimer();
   }
 
@@ -319,11 +370,12 @@ class NativeAcpWindowPreloader {
       session.remoteWriter == null &&
       session.detachReason == AcpDetachReason.connectionLost;
 
-  /// Native windows not tried yet that need an attach.
-  List<_PreloadTarget> _candidates() {
+  /// Native windows not tried yet that need an attach, less the ones on the
+  /// bridge [besides].
+  List<_PreloadTarget> _candidates({String? besides}) {
     final candidates = <_PreloadTarget>[];
     for (final window in _windows) {
-      if (!window.isNativeAcp) continue;
+      if (!window.isNativeAcp || window.nativeAcpBridgeId == besides) continue;
       final target = _PreloadTarget.window(window);
       if (!_handled.contains(target.identity) &&
           !_isCoolingDown(target.identity) &&
@@ -335,6 +387,7 @@ class NativeAcpWindowPreloader {
       final key = session.key;
       if (key.hostId != _hostId ||
           key.acpSessionId.isEmpty ||
+          key.bridgeId == besides ||
           _listedBridges.contains(key.bridgeId) ||
           !_lostConnection(session)) {
         continue;
@@ -345,32 +398,136 @@ class NativeAcpWindowPreloader {
     return candidates;
   }
 
+  /// Attaches the windows left, as many at once as the connection allows.
   Future<void> _run(int generation) async {
+    final connectionId = _connectionId!;
+    final attaching = <Future<void>>{};
+    final elapsed = Stopwatch()..start();
+    var started = 0;
+    var stopped = false;
+    _BridgeListing? listing;
+    Future<void>? headStartGiven;
+    Future<void>? finishedOpening;
     try {
-      while (_isCurrent(generation) && _candidates().isNotEmpty) {
-        await _settleForeground();
-        await _waitForFrame();
+      while (_isCurrent(generation)) {
+        final limit = math.max(1, _concurrentAttaches?.call(connectionId) ?? 1);
+        // A lone attach waits for the user's own open below. Attaches that run
+        // together leave it the window it opens, and go on with the others.
+        Future<void>? openingNow() {
+          final opening = limit > 1 ? _foregroundOpen() : null;
+          return identical(opening, finishedOpening) ? null : opening;
+        }
+
+        List<_PreloadTarget> candidates() => _candidates(
+          besides: openingNow() == null ? null : _foregroundBridgeId?.call(),
+        );
+        final opening = openingNow();
+        if (stopped || candidates().isEmpty || attaching.length >= limit) {
+          final waitsForForeground =
+              !stopped && opening != null && _candidates().isNotEmpty;
+          if (attaching.isEmpty && !waitsForForeground) return;
+          final woken = (_woken ??= Completer<void>()).future;
+          final wokenUp = await Future.any<bool>([
+            for (final attach in attaching) attach.then((_) => false),
+            if (waitsForForeground)
+              _settled(opening).then((_) {
+                finishedOpening = opening;
+                return false;
+              }),
+            woken.then((_) => true),
+          ]);
+          // The windows, or whether they may attach, changed.
+          if (wokenUp) stopped = false;
+          continue;
+        }
+        if (limit > 1) {
+          if (opening != null && !identical(opening, headStartGiven)) {
+            headStartGiven = opening;
+            await _giveHeadStart(opening);
+            // The window it opened may need no attach any more.
+            continue;
+          }
+          await _waitForFrame();
+        } else {
+          await _settleForeground();
+          await _waitForFrame();
+          if (!_isCurrent(generation)) return;
+          await _pauseFor(_pause);
+          if (!_isCurrent(generation)) return;
+          // A foreground open may have started during the pause.
+          await _settleForeground();
+        }
         if (!_isCurrent(generation)) return;
-        await _pauseBriefly();
-        if (!_isCurrent(generation)) return;
-        // A foreground open may have started during the pause.
-        await _settleForeground();
-        if (!_isCurrent(generation) || !_canPreload(_connectionId!)) return;
-        if (!await _attachNext(generation)) return;
+        if (!_canPreload(connectionId)) {
+          stopped = true;
+          continue;
+        }
+        final wanted = candidates();
+        if (wanted.isEmpty) continue;
+        if (listing == null || !_canJudge(listing, wanted)) {
+          listing = await _listBridges(generation, wanted);
+          if (!_isCurrent(generation)) return;
+          if (listing == null) {
+            stopped = true;
+            continue;
+          }
+        }
+        final next = await _prepareNext(generation, listing, wanted);
+        if (!next.goOn) stopped = true;
+        final attach = next.attach;
+        if (attach == null) continue;
+        started++;
+        late final Future<void> running;
+        running = attach().then((goOn) {
+          attaching.remove(running);
+          if (!goOn) stopped = true;
+        });
+        attaching.add(running);
       }
     } finally {
       if (generation == _generation) {
         _running = false;
+        if (started > 0) {
+          _diagnostics.debug(
+            'acp.window',
+            'preload_finished',
+            fields: {
+              'connectionId': connectionId,
+              'windows': started,
+              'durationMs': elapsed.elapsedMilliseconds,
+            },
+          );
+        }
         if (_isCurrent(generation)) _scheduleRetryTimer();
       }
     }
   }
 
-  Future<void> _pauseBriefly() {
+  /// Lets a pass that waits look at the windows again.
+  void _wake() {
+    final woken = _woken;
+    _woken = null;
+    woken?.complete();
+  }
+
+  Future<void> _pauseFor(Duration duration) {
     _endPause();
     final done = _pauseDone = Completer<void>();
-    _pauseTimer = Timer(_pause, _endPause);
+    _pauseTimer = Timer(duration, _endPause);
     return done.future;
+  }
+
+  /// Waits for [opening], but not for long: opening a chat can take as long as
+  /// its agent takes to load it, or the user to sign in.
+  Future<void> _giveHeadStart(Future<void> opening) {
+    final paused = _pauseFor(_foregroundHeadStart);
+    final done = _pauseDone;
+    unawaited(
+      _settled(opening).then((_) {
+        if (identical(done, _pauseDone)) _endPause();
+      }),
+    );
+    return paused;
   }
 
   void _endPause() {
@@ -385,24 +542,38 @@ class NativeAcpWindowPreloader {
     while (true) {
       final opening = _foregroundOpen();
       if (opening == null) return;
-      try {
-        await opening;
-      } on Object {
-        // The foreground open reports its own failure.
-      }
+      await _settled(opening);
       if (identical(opening, _foregroundOpen())) return;
     }
   }
 
-  /// Attaches the most urgent window left. Returns false to stop for now.
-  Future<bool> _attachNext(int generation) async {
-    final hostId = _hostId!;
-    final candidates = _candidates();
-    if (candidates.isEmpty) return false;
-
-    final List<MonkeyMuxAcpBridgeMetadata> bridges;
+  static Future<void> _settled(Future<void> opening) async {
     try {
-      bridges = await _manager.listRemoteBridges(hostId);
+      await opening;
+    } on Object {
+      // The foreground open reports its own failure.
+    }
+  }
+
+  /// Whether [listing] still tells enough about [candidates].
+  bool _canJudge(_BridgeListing listing, List<_PreloadTarget> candidates) =>
+      _clock().difference(listing.takenAt) < _bridgeListLifetime &&
+      candidates.every((target) => listing.judges.contains(target.identity));
+
+  /// Asks the host for its bridges, or returns `null` when it cannot tell.
+  Future<_BridgeListing?> _listBridges(
+    int generation,
+    List<_PreloadTarget> candidates,
+  ) async {
+    final hostId = _hostId!;
+    final takenAt = _clock();
+    try {
+      final bridges = await _manager.listRemoteBridges(hostId);
+      return _BridgeListing(
+        takenAt,
+        {for (final target in candidates) target.identity},
+        {for (final bridge in bridges) bridge.id: bridge},
+      );
     } on Object catch (error) {
       _diagnostics.debug(
         'acp.window',
@@ -416,16 +587,23 @@ class NativeAcpWindowPreloader {
           }
         }
       }
-      return false;
+      return null;
     }
-    if (!_isCurrent(generation)) return false;
-    final bridgeById = {for (final bridge in bridges) bridge.id: bridge};
+  }
 
+  /// Picks the most urgent of [candidates], and settles the ones [listing]
+  /// shows cannot attach.
+  Future<_NextAttach> _prepareNext(
+    int generation,
+    _BridgeListing listing,
+    List<_PreloadTarget> candidates,
+  ) async {
+    const stop = (goOn: false, attach: null);
+    const goOn = (goOn: true, attach: null);
+    final hostId = _hostId!;
     final targets = <(_PreloadTarget, MonkeyMuxAcpBridgeMetadata)>[];
-    // Only windows that existed when the list was asked for can be judged
-    // by it; one that appeared since is looked at next time.
     for (final target in candidates) {
-      final bridge = bridgeById[target.bridgeId];
+      final bridge = listing.byId[target.bridgeId];
       if (bridge == null || !_canResume(bridge)) {
         // A gone bridge needs the user: reopening it starts a new process.
         _clearRetryState(target.identity);
@@ -439,7 +617,7 @@ class NativeAcpWindowPreloader {
         targets.add((target, bridge));
       }
     }
-    if (targets.isEmpty) return true;
+    if (targets.isEmpty) return goOn;
     targets.sort(_byPriority);
     final (target, bridge) = targets.first;
     final identity = target.identity;
@@ -484,7 +662,7 @@ class NativeAcpWindowPreloader {
           fields: {'hostId': hostId, 'errorType': error.runtimeType},
         );
       }
-      if (!_isCurrent(generation)) return false;
+      if (!_isCurrent(generation)) return stop;
     }
     final latestWindowSessionId = localKey == null
         ? _trimmedOrNull(
@@ -509,13 +687,13 @@ class NativeAcpWindowPreloader {
     final connectionId = _connectionId!;
     if (!_canPreload(connectionId)) {
       _logSkipped(hostId, 'paused');
-      return false;
+      return stop;
     }
     if (!_needsAttach(target)) {
       _clearRetryState(identity);
       _handled.add(identity);
       _logSkipped(hostId, 'attached');
-      return true;
+      return goOn;
     }
     if (acpSessionId == null || acpSessionId.isEmpty) {
       if (localKey == null) {
@@ -524,12 +702,13 @@ class NativeAcpWindowPreloader {
         // instead of skipping it permanently; a subsequent window update with
         // a session id or title wakes it sooner.
         _deferAwaitingSession(identity);
+        listing.judges.remove(identity);
         _scheduleRetryTimer();
       } else {
         _handled.add(identity);
       }
       _logSkipped(hostId, 'no_session');
-      return true;
+      return goOn;
     }
     _clearRetryState(identity);
     _handled.add(identity);
@@ -543,7 +722,7 @@ class NativeAcpWindowPreloader {
     );
     if (_manager.setupFailure(key) != null) {
       _logSkipped(hostId, 'setup_failed');
-      return true;
+      return goOn;
     }
 
     final cwd =
@@ -559,72 +738,77 @@ class NativeAcpWindowPreloader {
           target.window?.currentPath,
         ]) ??
         _fallbackWorkingDirectory;
-    final AcpSessionLaunchResult result;
-    try {
-      result = await _manager.reconnectSession(
-        hostId: hostId,
-        providerId: providerId,
-        bridgeId: bridgeId,
-        acpSessionId: acpSessionId,
-        cwd: cwd,
-        autoApprovePermissions: _autoApprovePermissions(),
-        selectOnSuccess: false,
-        restoredWindow:
-            currentWindow?.nativeAcpSessionId == acpSessionId &&
-            currentWindow!.nativeAcpPreviousBridgeIds.isNotEmpty,
-        knownRemoteBridge: bridge,
-        // Asked again just before attaching: the app can lock or go to the
-        // background, or the window close, while the manager looks the
-        // bridge up.
-        stillWanted: () =>
-            _isCurrent(generation) &&
-            _canPreload(connectionId) &&
-            (localKey != null
-                ? _needsAttach(target)
-                : _windows.any(
-                    (listed) =>
-                        listed.nativeAcpBridgeId == bridgeId &&
-                        listed.nativeAcpProviderId == providerId,
-                  )),
-      );
-    } on Object catch (error) {
-      _diagnostics.debug(
-        'acp.window',
-        'preload_failed',
-        fields: {'hostId': hostId, 'errorType': error.runtimeType},
-      );
-      return true;
-    }
-    switch (result) {
-      case AcpSessionLaunchStarted():
-        _diagnostics.debug(
-          'acp.window',
-          'preload_ready',
-          fields: {'hostId': hostId},
+    Future<bool> attach() async {
+      final AcpSessionLaunchResult result;
+      try {
+        result = await _manager.reconnectSession(
+          hostId: hostId,
+          providerId: providerId,
+          bridgeId: bridgeId,
+          acpSessionId: acpSessionId,
+          cwd: cwd,
+          autoApprovePermissions: _autoApprovePermissions(),
+          selectOnSuccess: false,
+          restoredWindow:
+              currentWindow?.nativeAcpSessionId == acpSessionId &&
+              currentWindow!.nativeAcpPreviousBridgeIds.isNotEmpty,
+          knownRemoteBridge: bridge,
+          // Asked again just before attaching: the app can lock or go to the
+          // background, or the window close, while the manager looks the
+          // bridge up.
+          stillWanted: () =>
+              _isCurrent(generation) &&
+              _canPreload(connectionId) &&
+              (localKey != null
+                  ? _needsAttach(target)
+                  : _windows.any(
+                      (listed) =>
+                          listed.nativeAcpBridgeId == bridgeId &&
+                          listed.nativeAcpProviderId == providerId,
+                    )),
         );
-      case AcpSessionLaunchFailed(error: acpBackgroundReconnectDeferred):
-        // Not wanted when its turn came. Try again when it is; a detach or
-        // an app lock cancels the attach instead, and is not undone.
-        if (_isCurrent(generation)) _handled.remove(identity);
-        _diagnostics.debug(
-          'acp.window',
-          'preload_deferred',
-          fields: {'hostId': hostId},
-        );
-      case AcpSessionLaunchFailed(:final error):
+      } on Object catch (error) {
         _diagnostics.debug(
           'acp.window',
           'preload_failed',
-          fields: {'hostId': hostId, 'errorKind': error.kind.name},
+          fields: {'hostId': hostId, 'errorType': error.runtimeType},
         );
-      case AcpSessionLaunchBlocked():
-        // No room for another live chat. Stop, and try this window again
-        // when the next window list arrives.
-        if (_isCurrent(generation)) _handled.remove(identity);
-        _logSkipped(hostId, 'no_room');
-        return false;
+        return true;
+      }
+      switch (result) {
+        case AcpSessionLaunchStarted():
+          _diagnostics.debug(
+            'acp.window',
+            'preload_ready',
+            fields: {'hostId': hostId},
+          );
+        case AcpSessionLaunchFailed(error: acpBackgroundReconnectDeferred):
+          // Not wanted when its turn came. Try again when it is; a detach or
+          // an app lock cancels the attach instead, and is not undone.
+          if (_isCurrent(generation)) _handled.remove(identity);
+          listing.judges.remove(identity);
+          _diagnostics.debug(
+            'acp.window',
+            'preload_deferred',
+            fields: {'hostId': hostId},
+          );
+        case AcpSessionLaunchFailed(:final error):
+          _diagnostics.debug(
+            'acp.window',
+            'preload_failed',
+            fields: {'hostId': hostId, 'errorKind': error.kind.name},
+          );
+        case AcpSessionLaunchBlocked():
+          // No room for another live chat. Stop, and try this window again
+          // when the next window list arrives.
+          if (_isCurrent(generation)) _handled.remove(identity);
+          _logSkipped(hostId, 'no_room');
+          return false;
+      }
+      return true;
     }
-    return true;
+
+    return (goOn: true, attach: attach);
   }
 
   int _byPriority(

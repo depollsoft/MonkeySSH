@@ -52,6 +52,22 @@ enum AcpConnectionStatus {
   closed,
 }
 
+/// Whether the host has messages from before what a chat shows here.
+///
+/// A long chat opens with the end of its conversation, which the bridge sends
+/// by itself. The agent has the rest, and reading all of it back can take
+/// minutes.
+enum AcpEarlierMessages {
+  /// The chat has all there is, as far as this device knows.
+  none,
+
+  /// The agent may have earlier messages, which are loaded when asked for.
+  onHost,
+
+  /// They were asked for, and are not here yet.
+  loading,
+}
+
 /// Why a session is [AcpConnectionStatus.detached].
 enum AcpDetachReason {
   /// The user detached it.
@@ -188,8 +204,7 @@ final class AcpSessionError {
 /// A permission request awaiting a user decision.
 ///
 /// Holds only the identifiers and choices needed to render and answer the
-/// request. The tool-call content it references stays in the in-memory
-/// timeline and is never persisted.
+/// request. The tool-call content it references stays in the timeline.
 @immutable
 final class AcpPendingPermission {
   /// Creates a pending permission reference.
@@ -393,7 +408,8 @@ final class AcpLiveTool {
 ///
 /// Everything here is either an identifier, a capability/config descriptor, a
 /// coarse status, or in-memory streaming state. Transcript content lives only
-/// inside [timeline], which is never persisted or logged.
+/// inside [timeline], which is never logged, and saved only in the encrypted
+/// copy that `AcpSavedChatStore` keeps on this device.
 @immutable
 final class AcpSessionState {
   /// Creates a session state snapshot.
@@ -456,6 +472,7 @@ final class AcpSessionState {
     this.handoffContextResetAfterOrder,
     this.error,
     this.warning,
+    this.earlierMessages = AcpEarlierMessages.none,
     this.timeline = const AcpTimeline.empty(),
   }) : permissionPolicy =
            permissionPolicy ??
@@ -692,6 +709,9 @@ final class AcpSessionState {
   /// failure. The session remains usable while a warning is present.
   final AcpSessionError? warning;
 
+  /// Whether [timeline] starts later than the conversation does.
+  final AcpEarlierMessages earlierMessages;
+
   /// In-memory normalized conversation timeline.
   final AcpTimeline timeline;
 
@@ -833,6 +853,7 @@ final class AcpSessionState {
     bool clearError = false,
     AcpSessionError? warning,
     bool clearWarning = false,
+    AcpEarlierMessages? earlierMessages,
     AcpTimeline? timeline,
   }) => AcpSessionState(
     key: key ?? this.key,
@@ -912,6 +933,7 @@ final class AcpSessionState {
         : (handoffContextResetAfterOrder ?? this.handoffContextResetAfterOrder),
     error: clearError ? null : (error ?? this.error),
     warning: clearWarning ? null : (warning ?? this.warning),
+    earlierMessages: earlierMessages ?? this.earlierMessages,
     timeline: timeline ?? this.timeline,
   );
 
@@ -972,6 +994,7 @@ final class AcpSessionState {
               other.handoffContextResetAfterOrder &&
           error == other.error &&
           warning == other.warning &&
+          earlierMessages == other.earlierMessages &&
           timeline == other.timeline &&
           const ListEquality<AcpAuthMethod>().equals(
             authMethods,
@@ -1021,7 +1044,7 @@ final class AcpSessionState {
     providerLabel,
     cwd,
     title,
-    Object.hash(status, attached, restoringSession),
+    Object.hash(status, attached, restoringSession, earlierMessages),
     createdAt,
     lastActivityAt,
     initialization,

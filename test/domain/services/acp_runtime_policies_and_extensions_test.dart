@@ -1153,6 +1153,27 @@ void main() {
         'compaction_update',
       );
 
+      // One after a restart is not taken for one the chat already shows.
+      String? compactionId(AcpCopilotEventResult result) =>
+          (result.synthesizedUpdates.single.update as AcpActivityUpdate)
+                  .fields['compactionId']
+              as String?;
+      final first = compactionId(appliedCompaction)!;
+      final restarted =
+          AcpCopilotEventBridge(knownCompactions: [first, 'from-the-agent'])
+              .handleExtensionNotification(
+                const AcpExtensionNotification(
+                  method: kAcpCopilotSessionEventMethod,
+                  params: {
+                    'sessionId': 'root-1',
+                    'type': 'session.compaction_complete',
+                    'data': {'success': true},
+                  },
+                  raw: {},
+                ),
+              );
+      expect(compactionId(restarted), isNot(first));
+
       final turnStart = bridge.handleExtensionNotification(
         const AcpExtensionNotification(
           method: kAcpCopilotSessionEventMethod,
