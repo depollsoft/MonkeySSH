@@ -35,7 +35,6 @@ class AcpMcpAppWebViewConfig {
     required this.attachment,
     required this.payload,
     required this.hostShellHtml,
-    required this.isDarkTheme,
     required this.onGuestMessage,
     required this.onRegisterDeliverer,
     this.onUnregisterDeliverer,
@@ -49,9 +48,6 @@ class AcpMcpAppWebViewConfig {
 
   /// Outer sandboxed host-shell HTML built by [buildMcpUiHostShellHtml].
   final String hostShellHtml;
-
-  /// Whether the active Flutter theme is dark.
-  final bool isDarkTheme;
 
   /// Delivers a raw JSON string from the guest view into `McpUiHostBridge`.
   final AcpMcpAppGuestMessageHandler onGuestMessage;
