@@ -13,6 +13,17 @@ The app uses `package:material_ui/material_ui.dart` and `package:cupertino_ui/cu
 - In widget tests use `findTooltip` (`test/helpers/tooltip_finder.dart`), not `find.byTooltip`, which misses `material_ui` tooltips built with `excludeFromSemantics: true`.
 - Give a `MenuAnchor` `childFocusNode: TerminalMenuStyles.anchorFocusNode`. Without a child focus node it moves focus into the menu on open, which hides the mobile keyboard.
 
+## Everyday work
+
+- **New worktree.** Git ignores the MonkeyMux assets, and without them every test run fails with `Failed to build asset bundle`. `scripts/flutter_test_fast.py` builds them when they are missing. Before any other Flutter command, run `scripts/build_monkeymux_assets.sh` yourself.
+- **Checks.** Before you push, run `scripts/dev_check.sh`. It checks the format, analyzes, and runs the tests that belong to the files you changed, Go helper and scripts included.
+- **Does it fail without my change?** Run it on a clean copy of main: `python3 scripts/on_main.py flutter test test/foo_test.dart`, or with `--dir remote/monkeymux` for Go. Some tests fail on Windows on main too. Never `git stash`: every worktree shares one stash list, and other sessions are working in them.
+- **MonkeyMux helper.** The Go module is in `remote/monkeymux`; run `go` there. Raise `monkeyMuxVersion` in `main.go` with every change to it other than tests and docs, or servers that are already running keep the old helper. Windows skips the tests marked `!windows`, so also run `GOOS=linux go vet ./...`, which compiles them. `go test -race` needs a C compiler.
+- **Bugs.** Make the bug happen before you change code, best in a test that fails, and check that the same test passes afterwards. The cause in a report is a guess. If you could not reproduce it, say so instead of calling it fixed.
+- **Visual changes.** End with before and after pictures in your message, as `![Before](path)`, without being asked. `python3 scripts/widget_shots.py` takes them from both versions of the code; its `--help` has the format.
+- **On Windows.** Pass Python more than one line as a heredoc (`python3 - <<'EOF'`), because `python3 -c` stops at the first line break. Set `PYTHONUTF8=1` if it prints or reads anything but ASCII. Git Bash rewrites arguments like `origin/main:.github/x` into Windows paths; prefix the command with `MSYS_NO_PATHCONV=1`. `.claude/settings.json` sets the last two for Claude Code.
+- **Skills** live in `.agents/skills`. After adding or renaming one or changing its front matter, run `python3 scripts/sync_claude_skills.py`.
+
 ## What CI runs on which event
 
 `ci.yml` fires on `pull_request`, `merge_group` and `push` to `main`, but the three
@@ -176,7 +187,7 @@ git clone --depth 1 --single-branch file:///mnt/c/path/to/MonkeySSH ~/MonkeySSH
 cd ~/MonkeySSH/remote/monkeymux && go test -race ./...
 ```
 
-**Do not run the suite over `/mnt/c`.** The repository has no `.gitattributes` and Git for Windows checks out CRLF, so `gofmt -l` flags every file. `os.Symlink` also fails on `/mnt/c` without Developer Mode, and `TestAssignCopilotSessionsByWorkingDirectoryNormalizesPaths` has a `t.Skipf` guard, so that coverage is silently lost rather than reported. Cloning into the Linux filesystem gives an LF checkout and working symlinks. A local `file://` clone avoids needing GitHub credentials in the distro; use `--depth 1` because `.git` is several GB.
+**Do not run the suite over `/mnt/c`.** `os.Symlink` fails there without Developer Mode, and `TestAssignCopilotSessionsByWorkingDirectoryNormalizesPaths` has a `t.Skipf` guard, so that coverage is silently lost rather than reported. Cloning into the Linux filesystem gives an LF checkout and working symlinks. A local `file://` clone avoids needing GitHub credentials in the distro; use `--depth 1` because `.git` is several GB.
 
 ## Manual testing: tmux navigation
 
