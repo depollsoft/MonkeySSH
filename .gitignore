@@ -35,6 +35,7 @@ migrate_working_dir/
 
 # Local MonkeyMux build output
 /remote/monkeymux/monkeymux
+/remote/monkeymux/monkeymux.exe
 /assets/monkeymux/bin/
 /assets/monkeymux/manifest.json
 /assets/monkeymux/.build-inputs.sha256
@@ -57,9 +58,6 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 
-# Android signing
-**/android/app/key.properties
-
 # Firebase app configuration
 **/android/app/google-services.json
 **/android/app/src/*/google-services.json
@@ -73,14 +71,8 @@ app.*.map.json
 **/fastlane/app-previews
 **/fastlane/test_output
 **/fastlane/README.md
-**/android/app/upload-keystore.jks
 
 # Regenerated store media (published via scripts/store_assets.sh + CI artifacts)
 /store/demo-videos/
 /store-assets-manifest.json
-/build/store-assets/
 android/fastlane/metadata-*/android/*/images/*Screenshots/
-
-# Local Go build of the MonkeyMux server (distributed via assets/monkeymux/bin/*.gz)
-/remote/monkeymux/monkeymux
-/remote/monkeymux/monkeymux.exe
