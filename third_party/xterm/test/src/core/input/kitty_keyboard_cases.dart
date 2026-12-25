@@ -133,6 +133,34 @@ void registerKittyKeyboardTests() {
       expect(output.removeLast(), '\x1b[13;1:3u');
     });
 
+    test('reports modifier and lock keys only when all keys are reported', () {
+      final output = <String>[];
+      final terminal = Terminal(onOutput: output.add);
+      const keys = [
+        TerminalKey.controlLeft,
+        TerminalKey.shiftRight,
+        TerminalKey.altLeft,
+        TerminalKey.metaRight,
+        TerminalKey.capsLock,
+        TerminalKey.numLock,
+        TerminalKey.scrollLock,
+      ];
+
+      terminal.write('\x1b[=7u');
+      for (final key in keys) {
+        for (final type in TerminalKeyEventType.values) {
+          expect(terminal.keyInput(key, type: type), isFalse, reason: '$key');
+        }
+      }
+      expect(output, isEmpty);
+
+      terminal.write('\x1b[=8u');
+      for (final key in keys) {
+        expect(terminal.keyInput(key), isTrue, reason: '$key');
+      }
+      expect(output.first, '\x1b[57442u');
+    });
+
     test('reports text input as associated codepoints when requested', () {
       final output = <String>[];
       final terminal = Terminal(onOutput: output.add);

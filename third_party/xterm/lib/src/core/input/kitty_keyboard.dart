@@ -92,6 +92,9 @@ String? encodeKittyKeyboardEvent(TerminalKeyboardEvent event, int flags) {
 
   final reportAll = flags & KittyKeyboardFlags.reportAllKeysAsEscapeCodes != 0;
   final reportEventTypes = flags & KittyKeyboardFlags.reportEventTypes != 0;
+  if (key.isModifierOrLock && !reportAll) {
+    return null;
+  }
   final disambiguate =
       reportAll || flags & KittyKeyboardFlags.disambiguateEscapeCodes != 0;
   final hasModifiers = event.shift || event.alt || event.ctrl || event.meta;
@@ -386,6 +389,11 @@ class _KittyKey {
   final bool isText;
   final int? shiftedCode;
   final bool omitBareCode;
+
+  /// Whether this is a modifier or lock key, by its number in the Kitty
+  /// functional key table.
+  bool get isModifierOrLock =>
+      (code >= 57358 && code <= 57360) || (code >= 57441 && code <= 57454);
 
   String encode({
     required int modifiers,
