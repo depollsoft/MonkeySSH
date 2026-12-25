@@ -306,9 +306,6 @@ var agentBinaryVersionCache = struct {
 func lookupAgentBinaryVersionCache(key agentBinaryVersionCacheKey) (string, bool) {
 	agentBinaryVersionCache.mu.Lock()
 	defer agentBinaryVersionCache.mu.Unlock()
-	if agentBinaryVersionCache.entries == nil {
-		return "", false
-	}
 	version, ok := agentBinaryVersionCache.entries[key]
 	return version, ok
 }
@@ -398,10 +395,6 @@ func probeRunningExecutableAgentVersion(tool string, pid int, argv0 string) stri
 		storeAgentBinaryVersionCache(cacheKey, version)
 	}
 	return version
-}
-
-func probeBinaryAgentVersion(tool string, executable string, pidStarted time.Time) string {
-	return probeBinaryAgentVersionForProcess(tool, executable, pidStarted, 0, false, nil)
 }
 
 func probeBinaryAgentVersionForProcess(
@@ -606,9 +599,10 @@ func detectRunningAgentVersion(
 		)
 	}
 	// Fallback: resolve the agent command on PATH only when we know its
-	// process start time (so probeBinaryAgentVersion's modTime guard protects
-	// against misattributing a post-launch upgrade) and the foreground command
-	// itself confirms the agent rather than a shell or unidentified runtime.
+	// process start time (so the modTime guard in
+	// probeBinaryAgentVersionForProcess protects against misattributing a
+	// post-launch upgrade) and the foreground command itself confirms the agent
+	// rather than a shell or unidentified runtime.
 	if pidStarted.IsZero() {
 		return ""
 	}
@@ -630,9 +624,6 @@ func detectRunningAgentVersion(
 			if version := probeBinaryAgentVersionForProcess(tool, candidate, pidStarted, pathFallbackPID, false, tried); version != "" {
 				return version
 			}
-		}
-		if spec.launch.executable != "" {
-			return probeBinaryAgentVersionForProcess(tool, spec.launch.executable, pidStarted, pathFallbackPID, false, tried)
 		}
 	}
 	return ""

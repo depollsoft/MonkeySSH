@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,7 +42,7 @@ func claudePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 		// --mcp-config option stops before any trailing positional prompt.
 		prefix = append(prefix, "--mcp-config", mcpPath)
 	}
-	if instArgs := claudeCustomInstructionsArgs(ctx.customInstructions(), ctx.args); len(instArgs) > 0 {
+	if instArgs := claudeCustomInstructionsArgsForOS(ctx.customInstructions(), ctx.args, runtime.GOOS); len(instArgs) > 0 {
 		prefix = append(prefix, instArgs...)
 	}
 	prefix = append(prefix, "--settings", path)
@@ -362,8 +363,7 @@ func (scan *claudeSessionTitleScan) observe(line []byte, truncated bool) {
 	}
 }
 
-// claudeSessionFile finds `<id>.jsonl` in Claude's projects: first in the
-// directory for the session's usual project, then in any project directory.
+// claudeSessionFile finds `<id>.jsonl` in any of Claude's project directories.
 func claudeSessionFile(home, sessionID string) string {
 	if !safePiSessionIDPattern.MatchString(sessionID) {
 		return ""

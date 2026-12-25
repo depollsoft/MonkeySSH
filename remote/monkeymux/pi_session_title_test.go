@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,7 +102,7 @@ func stubPiTitleBridgeStatus(t *testing.T, status func(string) (acpBridgeInfo, e
 	t.Cleanup(func() { acpBridgeStatusForMetadata = original })
 }
 
-func TestNativePiSessionPathFindsTheBridgeSessionFile(t *testing.T) {
+func TestPiSessionFileForSessionFindsTheFileInItsCwdBucket(t *testing.T) {
 	agentDir := t.TempDir()
 	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "")
 	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
@@ -116,39 +115,23 @@ func TestNativePiSessionPathFindsTheBridgeSessionFile(t *testing.T) {
 	want := filepath.Join(bucket, "2026-10-01T23-29-17-785Z_"+sessionID+".jsonl")
 	appendPiTitleTestRecords(t, want, piTitleTestHeader)
 	appendPiTitleTestRecords(t, filepath.Join(bucket, "2026-10-01T22-00-00-000Z_other.jsonl"), piTitleTestHeader)
-	bridgeID := "0123456789abcdef0123456789abcdef"
-	reported := sessionID
-	stubPiTitleBridgeStatus(t, func(id string) (acpBridgeInfo, error) {
-		if id != bridgeID {
-			return acpBridgeInfo{}, errors.New("unknown bridge")
-		}
-		return acpBridgeInfo{ID: id, SessionID: reported, Cwd: cwd}, nil
-	})
 
-	if got := nativePiSessionPath(bridgeID); got != want {
-		t.Fatalf("native session path = %q, want %q", got, want)
+	if got := piSessionFileForSession(cwd, sessionID); got != want {
+		t.Fatalf("session path = %q, want %q", got, want)
 	}
-	if got := nativePiSessionPath("not-a-bridge"); got != "" {
-		t.Fatalf("invalid bridge path = %q, want empty", got)
-	}
-	reported = "../escape"
-	if got := nativePiSessionPath(bridgeID); got != "" {
+	if got := piSessionFileForSession(cwd, "../escape"); got != "" {
 		t.Fatalf("unsafe session id path = %q, want empty", got)
 	}
 }
 
-func TestNativePiSessionPathSearchesAConfiguredSessionDir(t *testing.T) {
+func TestPiSessionFileForSessionSearchesAConfiguredSessionDir(t *testing.T) {
 	sessionDir := t.TempDir()
 	t.Setenv("PI_CODING_AGENT_SESSION_DIR", sessionDir)
 	cwd := filepath.Join(t.TempDir(), "project")
 	sessionID := "01a0f9cd-03d9-75cd-9ffa-8b89ede923c4"
-	bridgeID := "0123456789abcdef0123456789abcdef"
-	stubPiTitleBridgeStatus(t, func(id string) (acpBridgeInfo, error) {
-		return acpBridgeInfo{ID: id, SessionID: sessionID, Cwd: cwd}, nil
-	})
 	direct := filepath.Join(sessionDir, "2026-10-01T23-29-17-785Z_"+sessionID+".jsonl")
 	appendPiTitleTestRecords(t, direct, piTitleTestHeader)
-	if got := nativePiSessionPath(bridgeID); got != direct {
+	if got := piSessionFileForSession(cwd, sessionID); got != direct {
 		t.Fatalf("configured session dir path = %q, want %q", got, direct)
 	}
 
@@ -158,7 +141,7 @@ func TestNativePiSessionPathSearchesAConfiguredSessionDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	appendPiTitleTestRecords(t, filepath.Join(bucket, filepath.Base(direct)), piTitleTestHeader)
-	if got := nativePiSessionPath(bridgeID); got != "" {
+	if got := piSessionFileForSession(cwd, sessionID); got != "" {
 		t.Fatalf("ambiguous session path = %q, want empty", got)
 	}
 }

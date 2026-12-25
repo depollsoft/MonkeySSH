@@ -256,21 +256,14 @@ func applyPiRestoreSessions(restore *serverRestore, sessions map[int]piRestoreSe
 	}
 }
 
-// discoverPiSessions first correlates each pane with its live Pi process. A
-// named Pi session is matched to the exact terminal title Pi publishes. Pi
-// writes JSONL entries with short-lived append calls, so an open-file match is
-// only a best-effort shortcut. When neither is available, a unique session
-// header creation time is matched against the process start. File mtime is used
-// only to reject a match after later unowned activity, never to infer ownership.
-// Plain cwd fallback remains limited to one unambiguous unused primary session.
-func discoverPiSessions(
-	restore *serverRestore,
-	processes map[int]processInfo,
-	panePids map[int]struct{},
-) map[int]piRestoreSession {
-	return discoverPiSessionsWithCache(restore, processes, panePids, &restoreOverrideCache{})
-}
-
+// discoverPiSessionsWithCache first correlates each pane with its live Pi
+// process. A named Pi session is matched to the exact terminal title Pi
+// publishes. Pi writes JSONL entries with short-lived append calls, so an
+// open-file match is only a best-effort shortcut. When neither is available, a
+// unique session header creation time is matched against the process start. File
+// mtime is used only to reject a match after later unowned activity, never to
+// infer ownership. Plain cwd fallback remains limited to one unambiguous unused
+// primary session.
 func discoverPiSessionsWithCache(
 	restore *serverRestore,
 	processes map[int]processInfo,
@@ -645,8 +638,7 @@ func discoverPiSessionsWithCache(
 				!livePiWindows[index] {
 				if candidate, ok := uniqueLatestPiSession(remainingCandidates); ok {
 					activity := time.Unix(restore.Windows[index].LastActivityEpochSeconds, 0)
-					if !activity.IsZero() &&
-						!candidate.modTime.After(activity.Add(piSessionActivityMatchTolerance)) {
+					if !candidate.modTime.After(activity.Add(piSessionActivityMatchTolerance)) {
 						sessions[index] = piRestoreSession{
 							sessionID:   candidate.sessionID,
 							sessionDir:  filepath.Dir(candidate.path),
@@ -692,9 +684,6 @@ func uniqueLatestPiSession(candidates []piSessionEntry) (piSessionEntry, bool) {
 	found := false
 	tied := false
 	for _, candidate := range candidates {
-		if candidate.modTime.IsZero() {
-			continue
-		}
 		if !found || candidate.modTime.After(latest.modTime) {
 			latest = candidate
 			found = true
@@ -936,14 +925,6 @@ func piSessionWasSuperseded(
 		}
 	}
 	return false
-}
-
-func piProcessesByPane(
-	processes map[int]processInfo,
-	panePids map[int]struct{},
-	knownPiPanePids map[int]struct{},
-) map[int]processInfo {
-	return piProcessesByPaneForRestore(processes, panePids, knownPiPanePids, nil, nil)
 }
 
 func piProcessesByPaneForRestore(

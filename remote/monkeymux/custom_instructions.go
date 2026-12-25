@@ -31,7 +31,6 @@ const (
 
 type customInstructionSource struct {
 	Scope       string
-	Path        string
 	DisplayPath string
 	Content     string
 }
@@ -45,13 +44,9 @@ func (b customInstructionsBundle) HasInstructions() bool {
 	return len(b.Sources) > 0 && strings.TrimSpace(b.Combined) != ""
 }
 
-// customInstructionsEnabled reports whether automatic loading of
+// customInstructionsEnabledForOS reports whether automatic loading of
 // `.agents/monkeymux.md` is enabled. Setting MONKEYMUX_CUSTOM_INSTRUCTIONS=0
 // (or false/off/no) disables loading for a run.
-func customInstructionsEnabled(env []string) bool {
-	return customInstructionsEnabledForOS(env, runtime.GOOS)
-}
-
 func customInstructionsEnabledForOS(env []string, goos string) bool {
 	value, ok := envLookupValueForOS(env, customInstructionsEnableEnvVar, goos)
 	if !ok {
@@ -175,7 +170,7 @@ func readCustomInstructionFile(path string, maxBytes int) (content string, trunc
 }
 
 func resolveCustomInstructions(cwd string, env []string) customInstructionsBundle {
-	if !customInstructionsEnabled(env) {
+	if !customInstructionsEnabledForOS(env, runtime.GOOS) {
 		return customInstructionsBundle{}
 	}
 	var seenInfos []os.FileInfo
@@ -226,7 +221,6 @@ func resolveCustomInstructions(cwd string, env []string) customInstructionsBundl
 		remainingBudget -= len(content)
 		sources = append(sources, customInstructionSource{
 			Scope:       scope,
-			Path:        path,
 			DisplayPath: displayPath,
 			Content:     content,
 		})
@@ -248,19 +242,10 @@ func resolveCustomInstructions(cwd string, env []string) customInstructionsBundl
 	}
 
 	projectDirs := customInstructionProjectDirs(effectiveCwd)
-	projectRoot := ""
-	if len(projectDirs) > 0 {
-		projectRoot = projectDirs[0]
-	}
 	for _, dir := range projectDirs {
 		projectPath := filepath.Join(dir, customInstructionsDirName, customInstructionsFileName)
-		displayPath := ".agents/monkeymux.md"
-		if projectRoot != "" && dir != projectRoot {
-			if rel, err := filepath.Rel(projectRoot, projectPath); err == nil && rel != "" && !strings.HasPrefix(rel, "..") {
-				displayPath = filepath.ToSlash(rel)
-			}
-		}
-		addFile("project", projectPath, displayPath)
+		displayPath, _ := filepath.Rel(projectDirs[0], projectPath)
+		addFile("project", projectPath, filepath.ToSlash(displayPath))
 	}
 
 	if len(sources) == 0 {
@@ -509,12 +494,8 @@ func boundCustomInstructionsCLIArg(raw, goos string, encode func(string) string)
 	return best
 }
 
-// claudeCustomInstructionsArgs returns CLI flags appending MonkeyMux custom
-// instructions to Claude Code's default system prompt.
-func claudeCustomInstructionsArgs(bundle customInstructionsBundle, args []string) []string {
-	return claudeCustomInstructionsArgsForOS(bundle, args, runtime.GOOS)
-}
-
+// claudeCustomInstructionsArgsForOS returns CLI flags appending MonkeyMux
+// custom instructions to Claude Code's default system prompt.
 func claudeCustomInstructionsArgsForOS(bundle customInstructionsBundle, args []string, goos string) []string {
 	if !bundle.HasInstructions() || isAgentNonInteractiveSubcommand("claude", args) {
 		return nil
@@ -575,15 +556,11 @@ func canonicalCodexProjectPath(rawPath, homeDir, goos string) string {
 	return cleaned
 }
 
-// readCodexConfigDeveloperInstructions reads an existing top-level
+// readCodexConfigDeveloperInstructionsForOS reads an existing top-level
 // `developer_instructions` string from Codex's config.toml layers so injecting
 // MonkeyMux instructions appends to it rather than overwriting it. Project
 // `.codex/config.toml` layers are only read when `$CODEX_HOME/config.toml`
 // explicitly trusts the directory (or an ancestor inside the same Git repo).
-func readCodexConfigDeveloperInstructions(env []string, cwd string) string {
-	return readCodexConfigDeveloperInstructionsForOS(env, cwd, runtime.GOOS)
-}
-
 func readCodexConfigDeveloperInstructionsForOS(env []string, cwd, goos string) string {
 	homeDir := resolveCustomInstructionsHomeDir(env)
 	codexHome := ""
@@ -693,17 +670,7 @@ func parseCodexConfigTOML(source string) (developerInstructions string, hasDevel
 			continue
 		}
 		if strings.HasPrefix(trimmed, "[") {
-			if strings.HasPrefix(trimmed, "[[") {
-				section = sectionOther
-				currentProject = ""
-				continue
-			}
-			segs, ok := parseTOMLTableHeader(trimmed)
-			if !ok || len(segs) == 0 {
-				section = sectionOther
-				currentProject = ""
-				continue
-			}
+			segs, _ := parseTOMLTableHeader(trimmed)
 			switch {
 			case len(segs) == 1 && segs[0] == "projects":
 				section = sectionProjects
@@ -778,9 +745,6 @@ func parseCodexConfigTOML(source string) (developerInstructions string, hasDevel
 // parseTOMLTableHeader parses a standard `[a."b".c]` TOML table header,
 // ignoring trailing `# comments`.
 func parseTOMLTableHeader(trimmed string) ([]string, bool) {
-	if !strings.HasPrefix(trimmed, "[") {
-		return nil, false
-	}
 	segs, pos, ok := parseTOMLDottedKey(trimmed, 1, ']')
 	if !ok || pos >= len(trimmed) || trimmed[pos] != ']' {
 		return nil, false
@@ -855,9 +819,6 @@ func parseTOMLDottedKey(s string, pos int, stop byte) ([]string, int, bool) {
 }
 
 func parseTOMLInlineTableStringKey(raw, key string) (string, bool) {
-	if !strings.HasPrefix(raw, "{") {
-		return "", false
-	}
 	pos := 1
 	for pos < len(raw) {
 		for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == ',') {
@@ -1101,10 +1062,6 @@ func unescapeTOMLBasicString(raw string) (string, bool) {
 	return sb.String(), true
 }
 
-func codexCustomInstructionsArgs(bundle customInstructionsBundle, args, env []string, cwd string) []string {
-	return codexCustomInstructionsArgsForOS(bundle, args, env, cwd, runtime.GOOS)
-}
-
 func codexCustomInstructionsArgsForOS(bundle customInstructionsBundle, args, env []string, cwd, goos string) []string {
 	if !bundle.HasInstructions() ||
 		isAgentNonInteractiveSubcommand("codex", args) ||
@@ -1158,7 +1115,7 @@ func envLookupValueForOS(env []string, key, goos string) (string, bool) {
 	return envLookupValue(env, key)
 }
 
-func openCodeGlobalInstructions(env []string) ([]string, error) {
+func openCodeGlobalInstructions(env []string) []string {
 	value := func(key string) string {
 		v, _ := envLookupValueForOS(env, key, runtime.GOOS)
 		return strings.TrimSpace(v)
@@ -1169,7 +1126,7 @@ func openCodeGlobalInstructions(env []string) ([]string, error) {
 		if root == "" {
 			home := resolveCustomInstructionsHomeDir(env)
 			if home == "" {
-				return nil, nil
+				return nil
 			}
 			root = filepath.Join(home, ".config")
 		}
@@ -1181,21 +1138,21 @@ func openCodeGlobalInstructions(env []string) ([]string, error) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil
 		}
 		var config map[string]json.RawMessage
 		if err := json.Unmarshal(normalizeOpenCodeJSONC(data), &config); err != nil || config == nil {
-			return nil, nil
+			return nil
 		}
 		if raw, ok := config["instructions"]; ok && len(bytes.TrimSpace(raw)) > 0 {
 			var list []string
 			if json.Unmarshal(raw, &list) == nil {
-				return list, nil
+				return list
 			}
 		}
-		return nil, nil
+		return nil
 	}
-	return nil, nil
+	return nil
 }
 
 // withOpenCodeCustomInstructionsEnv stages the combined, size-capped
@@ -1225,9 +1182,7 @@ func withOpenCodeCustomInstructionsEnv(env []string, runtimeDir string, bundle c
 			return nil, fmt.Errorf("invalid OpenCode instructions config")
 		}
 	} else {
-		if globalInstructions, err := openCodeGlobalInstructions(env); err == nil {
-			instructions = append(instructions, globalInstructions...)
-		}
+		instructions = openCodeGlobalInstructions(env)
 	}
 	if !slices.Contains(instructions, stagedPath) {
 		instructions = append(instructions, stagedPath)

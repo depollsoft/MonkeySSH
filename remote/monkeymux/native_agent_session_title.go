@@ -49,18 +49,11 @@ type nativeAgentTitleState struct {
 	reader       agentSessionTitleReader
 }
 
-// readAgentSessionTitle returns the label of a window's agent session.
-// Native ACP windows consult their bridge first, then fall back to the agent's
-// registered session title reader.
-// Terminal windows consult the store only for agents that opt in via
-// titles.titleInTerminalWindows (Pi and Antigravity).
-func (w *muxWindow) readAgentSessionTitle(tool, sessionID, sessionPath, bridgeID string, now time.Time) string {
-	title, _ := w.readAgentSessionTitleAndNativeSessionID(tool, sessionID, sessionPath, bridgeID, "", now)
-	return title
-}
-
 // readAgentSessionTitleAndNativeSessionID returns the window's agent session
 // label and, for native ACP windows, the bridge's current ACP session ID.
+// Native ACP windows consult their bridge first, then fall back to the agent's
+// registered session title reader. Terminal windows consult the store only for
+// agents that opt in via titles.titleInTerminalWindows (Pi and Antigravity).
 // When knownNativeSessionID is non-empty and differs from the cached bridge
 // session ID, the cache is bypassed so a newly loaded or forked session is not
 // overwritten with stale identity or title data.
@@ -98,16 +91,12 @@ func (lookup *nativeAgentSessionTitle) terminalTitle(tool, sessionID, sessionPat
 	return state.reader.readTitle(home, sessionID, sessionPath, "", now)
 }
 
-// title returns the label of the session hosted by a native window's bridge,
-// or "" when neither the bridge nor the agent's session store has a title yet.
-// Any ACP bridge (built-in or custom) can report the title it saw in
-// session_info_update or session/set_title; built-in agents whose ACP adapter
-// hosts the CLI's own session id also fall back to reading that store.
-func (lookup *nativeAgentSessionTitle) title(tool, bridgeID string, now time.Time) string {
-	title, _ := lookup.titleAndSessionID(tool, bridgeID, "", now)
-	return title
-}
-
+// titleAndSessionID returns the label and ID of the session hosted by a native
+// window's bridge. The label is "" when neither the bridge nor the agent's
+// session store has a title yet. Any ACP bridge (built-in or custom) can report
+// the title it saw in session_info_update or session/set_title; built-in agents
+// whose ACP adapter hosts the CLI's own session id also fall back to reading
+// that store.
 func (lookup *nativeAgentSessionTitle) titleAndSessionID(tool, bridgeID, knownSessionID string, now time.Time) (string, string) {
 	if !validAcpBridgeID(bridgeID) {
 		return "", ""
@@ -161,10 +150,7 @@ func (lookup *nativeAgentSessionTitle) titleAndSessionID(tool, bridgeID, knownSe
 	if state.reader == nil {
 		state.reader = titles.newReader()
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		home = ""
-	}
+	home, _ := os.UserHomeDir()
 	return state.reader.readTitle(home, state.sessionID, "", state.cwd, now), state.rawSessionID
 }
 

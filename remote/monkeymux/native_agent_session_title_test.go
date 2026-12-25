@@ -296,7 +296,7 @@ func TestQuietTitleRefreshTitlesNativeClaudeCodexAndCopilotWindows(t *testing.T)
 
 	// A terminal window of the same agent is left to its own title sources.
 	terminal := &muxWindow{id: "@4", name: "claude", foregroundCommand: "claude", agentTool: "claude", agentToolConfirmed: true}
-	if got := terminal.readAgentSessionTitle("claude", "", "", "", time.Now()); got != "" {
+	if got, _ := terminal.readAgentSessionTitleAndNativeSessionID("claude", "", "", "", "", time.Now()); got != "" {
 		t.Fatalf("terminal window title = %q, want empty", got)
 	}
 }
@@ -321,25 +321,25 @@ func TestNativeAgentSessionTitleFollowsTheBridgeToAnotherSession(t *testing.T) {
 	})
 	var lookup nativeAgentSessionTitle
 	now := time.Now()
-	if got := lookup.title("claude", bridgeID, now); got != "First session" {
+	if got, _ := lookup.titleAndSessionID("claude", bridgeID, "", now); got != "First session" {
 		t.Fatalf("first session title = %q", got)
 	}
 	// The bridge is asked again only after the lookup interval.
 	hosted = second
-	if got := lookup.title("claude", bridgeID, now.Add(time.Second)); got != "First session" {
+	if got, _ := lookup.titleAndSessionID("claude", bridgeID, "", now.Add(time.Second)); got != "First session" {
 		t.Fatalf("title within the lookup interval = %q", got)
 	}
-	if got := lookup.title("claude", bridgeID, now.Add(nativeAgentSessionLookupInterval)); got != "Second session" {
+	if got, _ := lookup.titleAndSessionID("claude", bridgeID, "", now.Add(nativeAgentSessionLookupInterval)); got != "Second session" {
 		t.Fatalf("loaded session title = %q", got)
 	}
 	hosted = "../escape"
-	if got := lookup.title("claude", bridgeID, now.Add(2*nativeAgentSessionLookupInterval)); got != "" {
+	if got, _ := lookup.titleAndSessionID("claude", bridgeID, "", now.Add(2*nativeAgentSessionLookupInterval)); got != "" {
 		t.Fatalf("unsafe session id title = %q", got)
 	}
-	if got := lookup.title("opencode", bridgeID, now); got != "" {
+	if got, _ := lookup.titleAndSessionID("opencode", bridgeID, "", now); got != "" {
 		t.Fatalf("agent without a file-backed title = %q", got)
 	}
-	if got := lookup.title("claude", "not-a-bridge", now); got != "" {
+	if got, _ := lookup.titleAndSessionID("claude", "not-a-bridge", "", now); got != "" {
 		t.Fatalf("invalid bridge title = %q", got)
 	}
 }
@@ -359,7 +359,7 @@ func TestAntigravityConversationTitlePrefersAnnotationOverFirstPrompt(t *testing
 			`{"display":"Fix the flaky   CI job","conversationId":"`+session+`"}`+"\n"+
 			`{"display":"Continue","conversationId":"`+session+`"}`+"\n")
 	var state antigravityConversationTitle
-	if got := state.title(home, session); got != "Fix the flaky CI job" {
+	if got := state.readTitle(home, session, "", "", time.Time{}); got != "Fix the flaky CI job" {
 		t.Fatalf("untitled conversation = %q, want its first prompt", got)
 	}
 
@@ -367,12 +367,12 @@ func TestAntigravityConversationTitlePrefersAnnotationOverFirstPrompt(t *testing
 	if err := os.WriteFile(annotation, []byte(`title:"Stabilize \"CI\""  plan_execute:true`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := state.title(home, session); got != `Stabilize "CI"` {
+	if got := state.readTitle(home, session, "", "", time.Time{}); got != `Stabilize "CI"` {
 		t.Fatalf("annotated conversation = %q", got)
 	}
 	appendPiTitleTestRecords(t, filepath.Join(root, "history.jsonl"),
 		`{"display":"do both","conversationId":"`+session+`"}`+"\n")
-	if got := state.title(home, session); got != `Stabilize "CI"` {
+	if got := state.readTitle(home, session, "", "", time.Time{}); got != `Stabilize "CI"` {
 		t.Fatalf("a later prompt changed the title to %q", got)
 	}
 
@@ -384,10 +384,10 @@ func TestAntigravityConversationTitlePrefersAnnotationOverFirstPrompt(t *testing
 	if err := os.Chtimes(annotation, future, future); err != nil {
 		t.Fatal(err)
 	}
-	if got := state.title(home, session); got != "Renamed" {
+	if got := state.readTitle(home, session, "", "", time.Time{}); got != "Renamed" {
 		t.Fatalf("renamed conversation = %q", got)
 	}
-	if got := state.title(home, "../escape"); got != "" {
+	if got := state.readTitle(home, "../escape", "", "", time.Time{}); got != "" {
 		t.Fatalf("unsafe session id title = %q", got)
 	}
 }
@@ -494,12 +494,12 @@ func TestNativeAgentSessionTitlePrefersBridgeTitleAndFallsBackToFile(t *testing.
 
 	var lookup nativeAgentSessionTitle
 	now := time.Now()
-	if got := lookup.title("claude", bridgeID, now); got != "Bridge-reported title" {
+	if got, _ := lookup.titleAndSessionID("claude", bridgeID, "", now); got != "Bridge-reported title" {
 		t.Fatalf("title with bridge title = %q, want bridge title", got)
 	}
 	// When the bridge clears its title, the file-backed reader still supplies one.
 	bridgeTitle = ""
-	if got := lookup.title("claude", bridgeID, now.Add(nativeAgentSessionLookupInterval)); got != "File-backed Claude title" {
+	if got, _ := lookup.titleAndSessionID("claude", bridgeID, "", now.Add(nativeAgentSessionLookupInterval)); got != "File-backed Claude title" {
 		t.Fatalf("title after clearing bridge title = %q, want file title", got)
 	}
 }
