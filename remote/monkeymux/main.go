@@ -4644,31 +4644,28 @@ var processOpenFilePathsForMetadata = defaultProcessOpenFilePathsForMetadata
 var processWorkingDirectoryForMetadata = defaultProcessWorkingDirectoryForMetadata
 
 func cachedProcessTable(now time.Time) map[int]processInfo {
-	processes, _ := processTableSnapshot(now, false)
-	return processes
+	return processTableSnapshot(now, false)
 }
 
 func refreshCachedProcessTable(now time.Time) map[int]processInfo {
-	processes, _ := processTableSnapshot(now, true)
-	return processes
+	return processTableSnapshot(now, true)
 }
 
-// processTableSnapshot also reports whether this call made the list.
-func processTableSnapshot(now time.Time, force bool) (processes map[int]processInfo, listed bool) {
+func processTableSnapshot(now time.Time, force bool) map[int]processInfo {
 	commandProcessTableCache.mu.Lock()
 	defer commandProcessTableCache.mu.Unlock()
 	if !force && !commandProcessTableCache.loadedAt.IsZero() &&
 		now.Sub(commandProcessTableCache.loadedAt) < processMetadataInterval {
-		return commandProcessTableCache.processes, false
+		return commandProcessTableCache.processes
 	}
 	started := time.Now()
-	processes = processTableForCommandNames()
+	processes := processTableForCommandNames()
 	commandProcessTableCache.processes = processes
 	commandProcessTableCache.loadedAt = now
 	if processes == nil {
 		commandProcessTableCache.loadedAt = now.Add(time.Since(started))
 	}
-	return processes, true
+	return processes
 }
 
 // normalizedWorkingDirectory canonicalizes a working directory so a

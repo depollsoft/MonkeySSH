@@ -1,9 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"os"
-	"time"
+	"strings"
 )
 
 // processTableForCommandNames lists the processes that command names are read
@@ -11,8 +12,7 @@ import (
 var processTableForCommandNames = readProcessTable
 
 // processNameForMetadata returns the name that Linux keeps beside a process's
-// command line, and nothing elsewhere: ps on macOS reads it from the command
-// line. Tests override it.
+// command line, and nothing elsewhere. Tests override it.
 var processNameForMetadata = func(pid int) string {
 	name, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
 	return string(name)
@@ -34,7 +34,8 @@ type foregroundAgent struct {
 func inspectForegroundAgent(pgrp int) foregroundAgent {
 	agent := foregroundAgent{settledAgent: inspectSettledAgent(pgrp)}
 	if !agent.started.IsZero() {
-		agent.name = processNameForMetadata(pgrp)
+		// Without a separate name, ps shows the first argument.
+		agent.name = cmp.Or(processNameForMetadata(pgrp), agent.command[0])
 		agent.image = processImageIdentityForMetadata(pgrp)
 	}
 	return agent
@@ -52,12 +53,11 @@ func recheckAgentCommand(pgrp int, command string, known foregroundAgent) (strin
 	if agent.unchangedSince(known) {
 		return command, agent
 	}
-	processes, listed := processTableSnapshot(time.Now(), false)
-	leader := processes[pgrp]
-	// A list made earlier, for another window, can show the program that ran
-	// before the one just inspected.
-	if !listed || agentToolFromCommandName(commandNameFromProcessFields(leader.comm, leader.args)) == "" {
+	command = commandNameForProcessGroup(pgrp)
+	// The list can show the process before or after it ran what was inspected,
+	// and the name can come from another process in the group.
+	if commandNameFromProcessFields(agent.name, strings.Join(agent.command, " ")) != command {
 		agent = foregroundAgent{}
 	}
-	return commandNameForProcessGroupWithProcesses(pgrp, processes), agent
+	return command, agent
 }

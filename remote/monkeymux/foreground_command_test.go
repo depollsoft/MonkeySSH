@@ -217,9 +217,6 @@ func TestForegroundProgramThatCannotSettleIsAlwaysLookedUp(t *testing.T) {
 		{"no command line, as on Windows", "openclaw", func(*foregroundTest) {
 			processCommandLineForBinding = func(int) []string { return nil }
 		}},
-		{"replaced during each list", "openclaw", func(f *foregroundTest) {
-			f.duringList = func() { f.images[pid] = fmt.Sprintf("/opt/%d/node", f.lists) }
-		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newForegroundTest(t)
@@ -251,11 +248,26 @@ func TestAgentDoesNotSettleOnAnOlderProcessList(t *testing.T) {
 	}
 }
 
-// Windows refreshed together share one list, and never make more than that.
-func TestAgentsThatShareAProcessListAllSettle(t *testing.T) {
+// A process can show another title for just the moment of the list.
+func TestAgentDoesNotSettleUnderAPassingTitle(t *testing.T) {
+	f := newForegroundTest(t)
+	w := f.window(foregroundTestAgent)
+	f.recheck(w)
+	agent := f.processes[foregroundTestAgent]
+	f.duringList = func() {
+		f.processes[foregroundTestAgent] = processInfo{pid: 101, ppid: 100, pgid: 101, comm: "codex", args: "codex"}
+	}
+	f.recheck(w)
+	f.processes[foregroundTestAgent], f.duringList = agent, nil
+	if got := f.recheck(w); got != 1 || w.foregroundCommand != "openclaw" {
+		t.Fatalf("%d process lists, want 1; command %q, want openclaw", got, w.foregroundCommand)
+	}
+}
+
+func TestAgentsThatShareAProcessListSettleTogether(t *testing.T) {
 	f := newForegroundTest(t)
 	first, second := f.window(foregroundTestAgent), f.window(foregroundTestAgent)
-	for round, want := range []int{1, 1, 1, 0, 0} {
+	for round, want := range []int{1, 1, 0, 0} {
 		if got := f.recheck(first) + f.recheckWithCachedList(second); got != want {
 			t.Fatalf("round %d: %d process lists, want %d", round, got, want)
 		}
