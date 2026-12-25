@@ -176,6 +176,7 @@ func (b *acpBridge) rewindTranscriptLocked(sessionID string, data json.RawMessag
 		return
 	}
 	b.sealTranscriptLocked()
+	b.transcript.epoch++
 	placed, units := b.placeTranscriptLocked(sessionID)
 	found := false
 	removed := func(uint64) bool { return true }
@@ -245,15 +246,26 @@ func (b *acpBridge) placeTranscriptLocked(sessionID string) (
 	map[*acpTranscriptEntry]uint64,
 	map[acpTranscriptUnitKey]acpTranscriptUnit,
 ) {
+	placed := b.placeConversationsLocked(func(other string) bool { return other == sessionID })
+	return placed.starts, placed.units[sessionID]
+}
+
+// placeConversationsLocked does the same for each session that include picks.
+func (b *acpBridge) placeConversationsLocked(include func(sessionID string) bool) acpHistoryUnits {
 	placed := make(map[*acpTranscriptEntry]uint64)
-	units := make(map[acpTranscriptUnitKey]acpTranscriptUnit)
-	var lastPrompt uint64
-	prompted := false
+	conversations := make(map[string]map[acpTranscriptUnitKey]acpTranscriptUnit)
+	lastPrompts := make(map[string]uint64)
 	for _, entry := range b.transcript.entries {
-		if entry.sessionID != sessionID || !acpConversationKind(entry.kind) ||
+		if !acpConversationKind(entry.kind) || !include(entry.sessionID) ||
 			b.stagedLoadLocked(entry) != nil {
 			continue
 		}
+		units := conversations[entry.sessionID]
+		if units == nil {
+			units = make(map[acpTranscriptUnitKey]acpTranscriptUnit)
+			conversations[entry.sessionID] = units
+		}
+		lastPrompt, prompted := lastPrompts[entry.sessionID]
 		start := entry.serial
 		if key := acpTranscriptUnitOf(entry); key.id != "" {
 			unit, known := units[key]
@@ -271,10 +283,10 @@ func (b *acpBridge) placeTranscriptLocked(sessionID string) (
 		}
 		placed[entry] = start
 		if entry.prompt || entry.sent {
-			lastPrompt, prompted = start, true
+			lastPrompts[entry.sessionID] = start
 		}
 	}
-	return placed, units
+	return acpHistoryUnits{starts: placed, units: conversations}
 }
 
 func acpTranscriptUnitOf(entry *acpTranscriptEntry) acpTranscriptUnitKey {
@@ -290,12 +302,14 @@ func acpTranscriptUnitOf(entry *acpTranscriptEntry) acpTranscriptUnitKey {
 	if entry.messageID != "" {
 		return acpTranscriptUnitKey{entity, entry.messageID}
 	}
-	// Merging text never changes the IDs, so the unmerged form will do.
-	update, ok := parseAcpTranscriptEntity(entry.data)
-	if !ok {
-		return acpTranscriptUnitKey{}
+	if entry.unit == nil {
+		entry.unit = &acpTranscriptUnitKey{}
+		// Merging text never changes the IDs, so the unmerged form will do.
+		if update, ok := parseAcpTranscriptEntity(entry.data); ok {
+			*entry.unit = acpTranscriptUnitKey{entity, update.of(entity)}
+		}
 	}
-	return acpTranscriptUnitKey{entity, update.of(entity)}
+	return *entry.unit
 }
 
 // forgetChildrenLocked drops the subagents forget picks, and every session

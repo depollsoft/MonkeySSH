@@ -1,0 +1,403 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func historyTestUpdate(sessionID, kind, fields string) string {
+	return fmt.Sprintf(
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":%q,"update":{"sessionUpdate":%q,%s}}}`,
+		sessionID, kind, fields,
+	)
+}
+
+func historyTestText(kind, id, text string) string {
+	return historyTestUpdate("root", kind,
+		fmt.Sprintf(`"messageId":%q,"content":{"type":"text","text":%q}`, id, text))
+}
+
+// newHistoryTestBridge returns a bridge whose agent knows the session from its
+// start.
+func newHistoryTestBridge(t *testing.T) *acpBridge {
+	t.Helper()
+	bridge := newTestAcpBridge()
+	t.Cleanup(bridge.closeSpills)
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":"new","method":"session/new","params":{"cwd":"/"}}`)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"new","result":{"sessionId":"root"}}`)
+	return bridge
+}
+
+// publishHistoryTurns adds turns of a prompt, a tool call and an answer of
+// about size bytes, and returns the messages in order.
+func publishHistoryTurns(t *testing.T, bridge *acpBridge, first, count, size int) []string {
+	t.Helper()
+	var said []string
+	for turn := first; turn < first+count; turn++ {
+		prompt := fmt.Sprintf("prompt %d", turn)
+		answer := fmt.Sprintf("answer %d", turn)
+		publishTranscriptTest(t, bridge, historyTestText("user_message_chunk", fmt.Sprintf("u%d", turn), prompt))
+		publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call",
+			fmt.Sprintf(`"toolCallId":"t%d","title":"tool %d"`, turn, turn)))
+		publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call_update",
+			fmt.Sprintf(`"toolCallId":"t%d","status":"completed"`, turn)))
+		publishTranscriptTest(t, bridge, historyTestText("agent_message_chunk", fmt.Sprintf("a%d", turn),
+			answer+strings.Repeat(" ", size)))
+		said = append(said, prompt, fmt.Sprintf("tool %d", turn), fmt.Sprintf("done t%d", turn), answer)
+	}
+	return said
+}
+
+// historyTestSaid returns what the frames of a page or an attach say.
+func historyTestSaid(t *testing.T, frames []json.RawMessage) []string {
+	t.Helper()
+	var said []string
+	for _, frame := range frames {
+		var notification struct {
+			Params struct {
+				Update struct {
+					Kind    string `json:"sessionUpdate"`
+					Child   string `json:"sessionId"`
+					Tool    string `json:"toolCallId"`
+					Title   string `json:"title"`
+					Content struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"update"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(frame, &notification); err != nil {
+			t.Fatal(err)
+		}
+		switch update := notification.Params.Update; update.Kind {
+		case "tool_call":
+			said = append(said, update.Title)
+		case "tool_call_update":
+			said = append(said, "done "+update.Tool)
+		case "subagent_update":
+			said = append(said, "child "+update.Child)
+		default:
+			said = append(said, strings.TrimRight(update.Content.Text, " "))
+		}
+	}
+	return said
+}
+
+type historyTestAttach struct {
+	frames  []json.RawMessage
+	bytes   int
+	whole   []string
+	earlier []string
+	request func(acpHistoryRequest) acpHistoryReply
+}
+
+func attachHistoryTest(t *testing.T, bridge *acpBridge) historyTestAttach {
+	t.Helper()
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{
+		ReplayMode:   "pending",
+		Capabilities: []string{"transcript_tail", acpHistoryPagesCapability},
+	})
+	if hello := readTestAcpFrame(t, reader, peer); !slices.Contains(hello.Capabilities, acpHistoryPagesCapability) {
+		t.Fatalf("hello capabilities = %v", hello.Capabilities)
+	}
+	attach := historyTestAttach{}
+	for {
+		frame := readTestAcpFrame(t, reader, peer)
+		if frame.Type == "replay_end" {
+			attach.whole, attach.earlier = frame.WholeSessions, frame.EarlierSessions
+			break
+		}
+		attach.frames = append(attach.frames, frame.Data)
+		attach.bytes += len(frame.Data)
+	}
+	ref := uint64(0)
+	attach.request = func(request acpHistoryRequest) acpHistoryReply {
+		t.Helper()
+		ref++
+		request.Ref, request.SessionID = ref, "root"
+		data, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeAcpWireFrame(peer, acpWireMessage{
+			Version: acpBridgeProtocolVersion, Type: "history", Data: data,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		frame := readTestAcpFrame(t, reader, peer)
+		var answer struct {
+			Ref  uint64 `json:"ref"`
+			Body []byte `json:"body"`
+		}
+		if frame.Type != "history" || json.Unmarshal(frame.Data, &answer) != nil || answer.Ref != ref {
+			t.Fatalf("answer = %s %s", frame.Type, frame.Data)
+		}
+		body, err := gzip.NewReader(bytes.NewReader(answer.Body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reply acpHistoryReply
+		if err := json.NewDecoder(body).Decode(&reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	return attach
+}
+
+func (a historyTestAttach) anchorAt(t *testing.T, anchors ...acpHistoryAnchor) acpHistoryReply {
+	t.Helper()
+	index := a.request(acpHistoryRequest{Op: "index", Anchors: anchors})
+	if index.Anchor == nil {
+		t.Fatalf("none of %v was found", anchors)
+	}
+	return index
+}
+
+func assertHistorySaid(t *testing.T, got, want []string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		for index := range max(len(got), len(want)) {
+			if index >= len(got) || index >= len(want) || got[index] != want[index] {
+				t.Fatalf("%d messages, want %d; they differ from %d: %q, want %q", len(got), len(want), index,
+					got[min(index, len(got)):min(index+4, len(got))], want[min(index, len(want)):min(index+4, len(want))])
+			}
+		}
+	}
+}
+
+func TestAcpHistoryPagesBackToTheFirstMessage(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	// More than the bridge keeps in memory.
+	want := publishHistoryTurns(t, bridge, 0, 120, 100*1024)
+	if len(bridge.transcript.spills) == 0 || bridge.transcript.bytes > acpTranscriptTailMaxBytes {
+		t.Fatalf("%d files, %d bytes in memory", len(bridge.transcript.spills), bridge.transcript.bytes)
+	}
+
+	attach := attachHistoryTest(t, bridge)
+	if attach.bytes < acpHistoryTailBytes || attach.bytes > acpHistoryTailBytes+256*1024 {
+		t.Fatalf("the attach sent %d bytes", attach.bytes)
+	}
+	if len(attach.whole) != 0 || !slices.Equal(attach.earlier, []string{"root"}) {
+		t.Fatalf("whole = %v, earlier = %v", attach.whole, attach.earlier)
+	}
+	said := historyTestSaid(t, attach.frames)
+	if !strings.HasPrefix(said[0], "prompt ") {
+		t.Fatalf("the tail starts with %q", said[0])
+	}
+
+	index := attach.anchorAt(t, acpHistoryAnchor{Prompt: said[0]})
+	if !index.Complete || len(index.Prompts) != 120 || index.Prompts[7].Text != "prompt 7" {
+		t.Fatalf("complete = %v, %d prompts", index.Complete, len(index.Prompts))
+	}
+	before := index.AnchorStart
+	for pages := 0; ; pages++ {
+		page := attach.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &before})
+		if page.Stale || page.To != before || len(page.Frames) == 0 || pages > 120 {
+			t.Fatalf("page %d: stale = %v, %d to %d, %d frames", pages, page.Stale, page.From, page.To, len(page.Frames))
+		}
+		got := historyTestSaid(t, page.Frames)
+		if !strings.HasPrefix(got[0], "prompt ") {
+			t.Fatalf("page %d starts with %q", pages, got[0])
+		}
+		said = append(got, said...)
+		before = page.From
+		if page.First {
+			break
+		}
+	}
+	assertHistorySaid(t, said, want)
+}
+
+func TestAcpHistoryPagesForwardFromAnyPrompt(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	want := publishHistoryTurns(t, bridge, 0, 120, 100*1024)
+	attach := attachHistoryTest(t, bridge)
+	tail := historyTestSaid(t, attach.frames)
+	index := attach.anchorAt(t, acpHistoryAnchor{Prompt: tail[0]})
+
+	var said []string
+	for from := index.Prompts[30].Start; from < index.AnchorStart; {
+		page := attach.request(acpHistoryRequest{
+			Op: "page", Epoch: index.Epoch, From: from, Until: &index.AnchorStart,
+		})
+		if page.First || page.From != from || page.To <= from {
+			t.Fatalf("page from %d: %d to %d, first = %v", from, page.From, page.To, page.First)
+		}
+		said = append(said, historyTestSaid(t, page.Frames)...)
+		from = page.To
+	}
+	assertHistorySaid(t, append(said, tail...), want[30*4:])
+}
+
+func TestAcpHistoryIndexFindsWhatTheViewHas(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 3, 10)
+	publishTranscriptTest(t, bridge, historyTestText("user_message_chunk", "again", "prompt 1"))
+	publishTranscriptTest(t, bridge, historyTestUpdate("root", "user_message_chunk",
+		`"messageId":"sub","_meta":{"claudeCode":{"parentToolUseId":"t1"}},"content":{"type":"text","text":"to a subagent"}`))
+	attach := attachHistoryTest(t, bridge)
+	if len(attach.earlier) != 0 || !slices.Equal(attach.whole, []string{"root"}) {
+		t.Fatalf("whole = %v, earlier = %v", attach.whole, attach.earlier)
+	}
+	index := attach.anchorAt(t,
+		// Not known here, and said twice.
+		acpHistoryAnchor{Entity: "tool_call", ID: "gone"},
+		acpHistoryAnchor{Prompt: "prompt 1"},
+		acpHistoryAnchor{Entity: "tool_call", ID: "t2"},
+	)
+	if *index.Anchor != 2 {
+		t.Fatalf("anchor = %d", *index.Anchor)
+	}
+	page := attach.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &index.AnchorStart})
+	if said := historyTestSaid(t, page.Frames); said[len(said)-1] != "prompt 2" || !page.First {
+		t.Fatalf("the page ends with %q, first = %v", said[len(said)-1], page.First)
+	}
+	texts := make([]string, len(index.Prompts))
+	for at, prompt := range index.Prompts {
+		texts[at] = prompt.Text
+	}
+	if !slices.Equal(texts, []string{"prompt 0", "prompt 1", "prompt 2", "prompt 1"}) {
+		t.Fatalf("prompts = %q", texts)
+	}
+}
+
+func TestAcpHistoryKeepsALateUpdateWithItsToolCall(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 1, 10)
+	publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call", `"toolCallId":"slow","title":"slow"`))
+	publishHistoryTurns(t, bridge, 1, 30, 100*1024)
+	publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call_update", `"toolCallId":"slow","status":"completed"`))
+	publishHistoryTurns(t, bridge, 31, 30, 100*1024)
+
+	attach := attachHistoryTest(t, bridge)
+	index := attach.anchorAt(t, acpHistoryAnchor{Prompt: "prompt 1"})
+	page := attach.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &index.AnchorStart})
+	assertHistorySaid(t, historyTestSaid(t, page.Frames),
+		[]string{"prompt 0", "tool 0", "done t0", "answer 0", "slow", "done slow"})
+	page = attach.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, From: index.AnchorStart})
+	if slices.Contains(historyTestSaid(t, page.Frames), "done slow") {
+		t.Fatal("the update came twice")
+	}
+}
+
+func TestAcpHistoryTailReachesTheStartOfARunningToolCall(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 20, 100*1024)
+	publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call", `"toolCallId":"slow","title":"slow"`))
+	publishHistoryTurns(t, bridge, 20, 15, 100*1024)
+	publishTranscriptTest(t, bridge, historyTestUpdate("root", "tool_call_update", `"toolCallId":"slow","status":"in_progress"`))
+	attach := attachHistoryTest(t, bridge)
+	if said := historyTestSaid(t, attach.frames); !slices.Contains(said, "slow") || slices.Contains(said, "prompt 10") {
+		t.Fatalf("the tail starts with %q", said[0])
+	}
+}
+
+func TestAcpHistoryPlacesSubagentsWhereTheyStarted(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 1, 10)
+	publishTranscriptTest(t, bridge, childAnnouncement("root", "child"))
+	publishTranscriptTest(t, bridge, sessionChunk("child", "from the child"))
+	publishHistoryTurns(t, bridge, 1, 30, 100*1024)
+	attach := attachHistoryTest(t, bridge)
+	index := attach.anchorAt(t, acpHistoryAnchor{Prompt: "prompt 1"})
+	page := attach.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &index.AnchorStart})
+	assertHistorySaid(t, historyTestSaid(t, page.Frames),
+		[]string{"prompt 0", "tool 0", "done t0", "answer 0", "child child", "from the child"})
+}
+
+func TestAcpHistoryRefusesPositionsOfAReplacedConversation(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 120, 100*1024)
+	attach := attachHistoryTest(t, bridge)
+	index := attach.anchorAt(t, acpHistoryAnchor{Prompt: "prompt 60"})
+	spilled := bridge.transcript.spills[0]
+
+	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":"load","method":"session/load","params":{"sessionId":"root"}}`)
+	want := publishHistoryTurns(t, bridge, 0, 110, 100*1024)
+	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"load","result":{}}`)
+	if slices.Contains(bridge.transcript.spills, spilled) {
+		t.Fatal("the file of the replaced history was kept")
+	}
+
+	fresh := attachHistoryTest(t, bridge)
+	page := fresh.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &index.AnchorStart})
+	if !page.Stale || len(page.Frames) != 0 {
+		t.Fatalf("stale = %v, %d frames", page.Stale, len(page.Frames))
+	}
+	index = fresh.request(acpHistoryRequest{Op: "index"})
+	if !index.Complete || len(index.Prompts) != 110 {
+		t.Fatalf("complete = %v, %d prompts", index.Complete, len(index.Prompts))
+	}
+	first := fresh.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, From: index.Prompts[0].Start})
+	said := historyTestSaid(t, first.Frames)
+	assertHistorySaid(t, said, want[:len(said)])
+}
+
+func TestAcpHistoryFailedLoadKeepsTheEarlierConversation(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 100, 100*1024)
+	attach := attachHistoryTest(t, bridge)
+	before := attach.request(acpHistoryRequest{Op: "index"})
+
+	fresh := newHistoryTestBridge(t)
+	want := publishHistoryTurns(t, fresh, 0, 100, 100*1024)
+	trackTranscriptTestRequest(t, fresh, `{"jsonrpc":"2.0","id":"load","method":"session/load","params":{"sessionId":"root"}}`)
+	publishHistoryTurns(t, fresh, 0, 200, 100*1024)
+	publishTranscriptTest(t, fresh, `{"jsonrpc":"2.0","id":"load","error":{"code":-32603,"message":"no"}}`)
+	attach = attachHistoryTest(t, fresh)
+	index := attach.request(acpHistoryRequest{Op: "index"})
+	if len(index.Prompts) != len(before.Prompts) {
+		t.Fatalf("%d prompts, want %d", len(index.Prompts), len(before.Prompts))
+	}
+	page := attach.request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, From: index.Prompts[0].Start})
+	said := historyTestSaid(t, page.Frames)
+	assertHistorySaid(t, said, want[:len(said)])
+}
+
+func TestAcpTranscriptOlderViewIsNotToldItHasASpilledConversation(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 120, 100*1024)
+	peer, reader := attachTestClient(t, bridge, acpWireMessage{
+		ReplayMode: "pending", Capabilities: []string{"transcript_tail"},
+	})
+	for {
+		frame := readTestAcpFrame(t, reader, peer)
+		if frame.Type != "replay_end" {
+			continue
+		}
+		if len(frame.WholeSessions) != 0 || len(frame.EarlierSessions) != 0 {
+			t.Fatalf("whole = %v, earlier = %v", frame.WholeSessions, frame.EarlierSessions)
+		}
+		return
+	}
+}
+
+func TestAcpSpillFilesEndWithTheBridge(t *testing.T) {
+	directory := t.TempDir()
+	previous := acpSpillDirectory
+	acpSpillDirectory = func() (string, error) { return directory, nil }
+	defer func() { acpSpillDirectory = previous }()
+
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 120, 100*1024)
+	if len(bridge.transcript.spills) == 0 {
+		t.Fatal("nothing was written")
+	}
+	bridge.closeSpills()
+	left, err := os.ReadDir(directory)
+	if err != nil || len(left) != 0 {
+		t.Fatalf("left %v (%v)", left, err)
+	}
+	// What comes later is trimmed as if no file could be written.
+	publishHistoryTurns(t, bridge, 120, 5, 100*1024)
+	if bridge.transcript.bytes > acpTranscriptTailMaxBytes || len(bridge.transcript.spills) != 0 {
+		t.Fatalf("%d bytes, %d files", bridge.transcript.bytes, len(bridge.transcript.spills))
+	}
+}

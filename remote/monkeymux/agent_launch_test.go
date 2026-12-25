@@ -68,10 +68,17 @@ func TestMain(m *testing.M) {
 	// Probes against real ps, lsof and sqlite3 must not fail a test because
 	// the machine was busy (see processMetadataTimeout).
 	processMetadataTimeout = 30 * time.Second
+	history, err := os.MkdirTemp("", "monkeymux-test-history-")
+	if err != nil {
+		panic(err)
+	}
+	acpSpillDirectory = func() (string, error) { return history, nil }
 	// The resume tests must not depend on whether the suite runs as root.
 	nativeProgramResumeElevated = programResumeElevated
 	programResumeElevated = func() bool { return false }
-	os.Exit(m.Run())
+	code := m.Run()
+	_ = os.RemoveAll(history)
+	os.Exit(code)
 }
 
 func TestAgentLaunchCommandRewriting(t *testing.T) {

@@ -65,6 +65,13 @@ type acpTranscriptState struct {
 	// unplacedLosses holds the sessions that something was lost of before
 	// anything said which conversation they belong to.
 	unplacedLosses map[string]struct{}
+	// spills are the files with the data of older entries, and spillFailed
+	// says that there can be none. See acp_transcript_spill.go.
+	spills      []*acpSpillFile
+	spillFailed bool
+	// epoch counts the times earlier conversation was replaced or removed,
+	// after which positions a view was told no longer hold.
+	epoch uint64
 }
 
 type acpTranscriptPrompt struct {
@@ -98,6 +105,11 @@ type acpTranscriptEntry struct {
 	// load is the in-flight session/load that replayed this entry; it is
 	// discarded if that load fails.
 	load *acpTranscriptLoad
+	// spilled is where data is once it is no longer in memory.
+	spilled acpSpilledData
+	// unit and said are read from data once, when first asked for.
+	unit *acpTranscriptUnitKey
+	said *acpEntryPrompt
 }
 
 type acpTranscriptLoad struct {
@@ -176,6 +188,7 @@ func (b *acpBridge) sealTranscriptLocked() {
 
 func (b *acpBridge) startTranscriptLoadLocked(id, method string, params json.RawMessage) {
 	b.sealTranscriptLocked()
+	b.startSpillFileLocked()
 	if b.transcript.loads == nil {
 		b.transcript.loads = make(map[string]*acpTranscriptLoad)
 	}
@@ -308,6 +321,7 @@ func (b *acpBridge) finishTranscriptRequestLocked(id string, response acpEnvelop
 		}
 		return
 	}
+	b.transcript.epoch++
 	// The load replayed the conversation of its session and descendants, so
 	// their entries from before it are superseded copies. Other sessions on
 	// the bridge, such as forks, keep theirs.
@@ -346,6 +360,7 @@ func (b *acpBridge) removeTranscriptEntriesLocked(remove func(int, *acpTranscrip
 	for index, entry := range entries {
 		if remove(index, entry) {
 			b.transcript.bytes -= entry.bytes
+			b.releaseSpillLocked(entry.spilled.file)
 			continue
 		}
 		kept = append(kept, entry)
@@ -628,7 +643,8 @@ func (b *acpBridge) addTranscriptEntryLocked(entry *acpTranscriptEntry) {
 	b.trimTranscriptLocked()
 }
 
-// trimTranscriptLocked drops the oldest conversation entries over budget.
+// trimTranscriptLocked moves the data of the oldest conversation entries over
+// budget to a file, or drops them where that fails.
 // Session state goes last: it is small and current however old it is, but
 // many sessions' state can still outgrow the budget on its own.
 //
@@ -660,10 +676,23 @@ func (b *acpBridge) trimTranscriptLocked() {
 		}
 	}()
 	evict := func(staged bool) {
-		b.removeTranscriptEntriesLocked(func(index int, entry *acpTranscriptEntry) bool {
+		if b.transcript.bytes <= budget {
+			return
+		}
+		evictable := func(index int, entry *acpTranscriptEntry) bool {
 			inFlight := entry.load != nil && b.transcript.loads[entry.load.id] == entry.load
-			if b.transcript.bytes <= budget || index >= newest ||
-				acpSessionStateKind(entry.kind) || inFlight != staged {
+			return index < newest && !acpSessionStateKind(entry.kind) && inFlight == staged
+		}
+		for index, entry := range b.transcript.entries {
+			if b.transcript.bytes <= budget-acpSpillStepBytes {
+				return
+			}
+			if evictable(index, entry) && !b.spillEntryLocked(entry) {
+				break
+			}
+		}
+		b.removeTranscriptEntriesLocked(func(index int, entry *acpTranscriptEntry) bool {
+			if b.transcript.bytes <= budget || entry.spilled.file != nil || !evictable(index, entry) {
 				return false
 			}
 			lost = append(lost, entry)
@@ -678,7 +707,7 @@ func (b *acpBridge) trimTranscriptLocked() {
 	if b.transcript.bytes > budget {
 		newest = len(b.transcript.entries) - 1
 		b.removeTranscriptEntriesLocked(func(index int, entry *acpTranscriptEntry) bool {
-			if b.transcript.bytes <= budget || index >= newest {
+			if b.transcript.bytes <= budget || entry.spilled.file != nil || index >= newest {
 				return false
 			}
 			lost = append(lost, entry)
@@ -840,6 +869,9 @@ func (b *acpBridge) replaceCommittedEntriesInPlaceLocked(
 		if match(entry) && (entry.prompt || entry.sent) {
 			replacement.sent = true
 		}
+		if match(entry) {
+			b.releaseSpillLocked(entry.spilled.file)
+		}
 		if i == firstIndex {
 			b.transcript.bytes -= entry.bytes
 			b.transcript.bytes += replacement.bytes
@@ -916,6 +948,7 @@ func (b *acpBridge) reconcilePromptMessageIDLocked(requestID, sessionID, message
 			continue
 		}
 		entry.finish()
+		b.unspillEntryLocked(entry)
 		if rewritten, ok := rewriteAcpUpdateMessageID(entry.data, messageID); ok {
 			newBytes := len(rewritten) + acpReplayEventOverheadBytes
 			b.transcript.bytes += newBytes - entry.bytes
@@ -953,7 +986,13 @@ func (b *acpBridge) forgetTranscriptRequestLocked(id string) {
 // What a load still in flight has replayed is left out: until the load
 // succeeds the earlier history is the conversation, and a view sent both
 // could not take back the partial copy if the load failed.
-func (b *acpBridge) appendTranscriptTailLocked(frames []acpWireMessage) []acpWireMessage {
+//
+// Entries that takes leaves out are not sent, nor are older ones that are in a
+// file, which a view that pages asks for by itself.
+func (b *acpBridge) appendTranscriptTailLocked(
+	frames []acpWireMessage,
+	takes func(*acpTranscriptEntry) bool,
+) []acpWireMessage {
 	add := func(data json.RawMessage) {
 		frames = append(frames, acpWireMessage{
 			Version:  acpBridgeProtocolVersion,
@@ -980,7 +1019,7 @@ func (b *acpBridge) appendTranscriptTailLocked(frames []acpWireMessage) []acpWir
 		return cmp.Compare(x.announcedAt, y.announcedAt)
 	})
 	for _, entry := range b.transcript.entries {
-		if b.stagedLoadLocked(entry) != nil {
+		if b.stagedLoadLocked(entry) != nil || entry.spilled.file != nil || !takes(entry) {
 			continue
 		}
 		for len(children) > 0 && children[0].announcedAt <= entry.serial {
