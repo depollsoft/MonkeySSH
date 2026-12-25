@@ -14055,8 +14055,7 @@ class _SessionController {
           if (notification.update is AcpToolCallUpdate) {
             turnHadToolUpdate = true;
           }
-          _applySessionUpdate(notification);
-          _sessionUpdatesApplied += 1;
+          _applyPendingSessionUpdate(notification);
           _drainDueBridgeSessionSetups();
           updateCount += 1;
           unpublishedCount += 1;
@@ -14136,6 +14135,17 @@ class _SessionController {
     }
   }
 
+  /// Applies [notification], which was taken from the queue. It counts as
+  /// applied even when that fails: a setup queued behind it would otherwise
+  /// reschedule the pump forever.
+  void _applyPendingSessionUpdate(AcpSessionNotification notification) {
+    try {
+      _applySessionUpdate(notification);
+    } finally {
+      _sessionUpdatesApplied += 1;
+    }
+  }
+
   /// Applies every already-received update now, so a pump that yielded
   /// mid-burst cannot land the previous turn's tail after a turn boundary.
   void _applyReceivedSessionUpdates() {
@@ -14148,8 +14158,7 @@ class _SessionController {
     try {
       _drainDueBridgeSessionSetups();
       while (_pendingSessionUpdates.isNotEmpty) {
-        _applySessionUpdate(_pendingSessionUpdates.removeFirst());
-        _sessionUpdatesApplied += 1;
+        _applyPendingSessionUpdate(_pendingSessionUpdates.removeFirst());
         _drainDueBridgeSessionSetups();
       }
     } finally {

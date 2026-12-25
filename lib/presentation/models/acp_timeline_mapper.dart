@@ -3051,7 +3051,11 @@ AcpPlan? _mapFilePlan(Map<String, Object?> fields) {
   if (path == null && uri != null) {
     final parsed = Uri.tryParse(uri);
     if (parsed != null && parsed.scheme == 'file' && parsed.path.isNotEmpty) {
-      path = Uri.decodeComponent(parsed.path);
+      try {
+        path = Uri.decodeComponent(parsed.path);
+      } on FormatException {
+        // Not UTF-8, so there is no path to open; the link still shows.
+      }
     }
   }
   if (uri == null && path == null) return null;

@@ -4002,7 +4002,11 @@ class AcpTimelineBuilder {
           if (parsedUri != null &&
               parsedUri.scheme == 'file' &&
               parsedUri.path.isNotEmpty) {
-            fields['path'] = Uri.decodeComponent(parsedUri.path);
+            try {
+              fields['path'] = Uri.decodeComponent(parsedUri.path);
+            } on FormatException {
+              // Not UTF-8, so there is no path to open; the link still shows.
+            }
           }
         }
       }

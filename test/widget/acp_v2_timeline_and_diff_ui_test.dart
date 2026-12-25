@@ -58,6 +58,25 @@ void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
   tearDown(() => FluttyTheme.debugUseSystemFonts = false);
 
+  test('keeps a plan whose file link is not valid UTF-8', () {
+    final builder = d.AcpTimelineBuilder(recordTimestamps: false)
+      ..apply(
+        d.AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'plan_update',
+          'plan': {
+            'type': 'file',
+            'planId': 'plan-1',
+            'uri': 'file:///tmp/caf%E9.md',
+          },
+        }),
+      );
+
+    final entries = mapAcpSessionTimeline(_sessionState(builder.snapshot()));
+    final plan = (entries.single as AcpPlanEntry).plan;
+    expect(plan.uri, 'file:///tmp/caf%E9.md');
+    expect(plan.path, isNull);
+  });
+
   group('ACP v2 diffs', () {
     testWidgets(
       'maps and renders git_patch with absolute paths without a/ b/ assumptions',
