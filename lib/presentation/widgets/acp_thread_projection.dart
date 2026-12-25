@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show immutable, listEquals;
 
+import '../../domain/models/utf16_prefix.dart';
 import '../models/acp_timeline.dart';
 import 'acp_markdown_virtualization.dart';
 
@@ -46,7 +47,7 @@ String _buildAcpUserPromptSummary(AcpUserPromptEntry entry) {
   if (text.isNotEmpty) {
     final value = text.toString();
     return truncated && value.length >= maxLength
-        ? '${value.substring(0, maxLength - 1)}…'
+        ? '${utf16Prefix(value, maxLength - 1)}…'
         : value;
   }
 
@@ -67,7 +68,7 @@ String _buildAcpUserPromptSummary(AcpUserPromptEntry entry) {
   ]..removeWhere((label) => label.isEmpty);
   if (attachments.isEmpty) return 'Your message';
   final summary = attachments.join(' · ');
-  return summary.length <= 240 ? summary : '${summary.substring(0, 239)}…';
+  return summary.length <= 240 ? summary : '${utf16Prefix(summary, 239)}…';
 }
 
 bool _isPromptSummaryWhitespace(int rune) =>
