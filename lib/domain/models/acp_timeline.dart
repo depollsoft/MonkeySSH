@@ -259,10 +259,12 @@ final class AcpMessageEntry extends AcpTimelineEntry {
   ///
   /// A timeline that has dropped a message begins it again with the next
   /// chunk, so [later] can be only a part, which may repeat some of this one.
-  AcpMessageEntry continuedBy(AcpMessageEntry later) {
-    if (later.isWhole) return later;
-    var repeated = _repeatedLength(_textOf(content), _textOf(later.content));
-    if (repeated == null) return later;
+  /// The result has [order], or that of [later].
+  AcpMessageEntry continuedBy(AcpMessageEntry later, {int? order}) {
+    var repeated = later.isWhole
+        ? null
+        : _repeatedLength(_textOf(content), _textOf(later.content));
+    if (repeated == null) return later._at(order ?? later.order);
     final joined = [...content];
     for (final block in later.content) {
       if (block is! AcpTextContent) {
@@ -285,7 +287,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
     }
     return AcpMessageEntry(
       role: later.role,
-      order: later.order,
+      order: order ?? later.order,
       messageId: later.messageId,
       parentToolCallId: later.parentToolCallId,
       queued: later.queued,
@@ -295,6 +297,20 @@ final class AcpMessageEntry extends AcpTimelineEntry {
       content: joined,
     );
   }
+
+  AcpMessageEntry _at(int order) => order == this.order
+      ? this
+      : AcpMessageEntry(
+          role: role,
+          order: order,
+          messageId: messageId,
+          parentToolCallId: parentToolCallId,
+          queued: queued,
+          isWhole: isWhole,
+          droppedSize: droppedSize,
+          startedAt: startedAt,
+          content: content,
+        );
 
   static String _textOf(List<AcpContentBlock> content) =>
       content.whereType<AcpTextContent>().map((block) => block.text).join();
@@ -959,8 +975,9 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// timeline.
   ///
   /// A timeline that has dropped a tool call begins it again with the next
-  /// update, so [later] can lack what only earlier updates said.
-  AcpToolCallEntry continuedBy(AcpToolCallEntry later) {
+  /// update, so [later] can lack what only earlier updates said. The result
+  /// has [order], or that of [later].
+  AcpToolCallEntry continuedBy(AcpToolCallEntry later, {int? order}) {
     final merged = merge(
       AcpToolCallUpdate(
         toolCallId: toolCallId,
@@ -1004,7 +1021,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     }
     return AcpToolCallEntry._(
       toolCallId: toolCallId,
-      order: later.order,
+      order: order ?? later.order,
       title: merged.title,
       name: merged.name,
       reason: merged.reason,
@@ -1238,21 +1255,24 @@ final class AcpActivityRecord extends AcpTimelineEntry {
 
   /// This record as it went on in [later], the same one from another timeline,
   /// which can have begun after the first updates. A plan always comes whole.
-  AcpActivityRecord continuedBy(AcpActivityRecord later) =>
-      kind == 'plan' || kind == 'legacyPlan'
-      ? later
-      : AcpActivityRecord(
-          order: later.order,
-          kind: later.kind,
-          id: later.id,
-          scope: later.scope,
-          fields: Map.unmodifiable({...fields, ...later.fields}),
-          body: body.continuedBy(later.body),
-          contentRevision: later.body.isWhole
-              ? later.contentRevision
-              : contentRevision,
-          updateSequence: later.updateSequence,
-        );
+  /// The result has [order], or that of [later].
+  AcpActivityRecord continuedBy(AcpActivityRecord later, {int? order}) {
+    final isPlan = kind == 'plan' || kind == 'legacyPlan';
+    return AcpActivityRecord(
+      order: order ?? later.order,
+      kind: later.kind,
+      id: later.id,
+      scope: later.scope,
+      fields: isPlan
+          ? later.fields
+          : Map.unmodifiable({...fields, ...later.fields}),
+      body: isPlan ? later.body : body.continuedBy(later.body),
+      contentRevision: isPlan || later.body.isWhole
+          ? later.contentRevision
+          : contentRevision,
+      updateSequence: later.updateSequence,
+    );
+  }
 }
 
 /// An answer sent to the agent during a turn. It has no prompt ID, queue
@@ -1692,6 +1712,49 @@ String? _groupLedBy(AcpTimelineEntry entry) => switch (entry) {
   AcpToolCallEntry(:final toolCallId) => toolCallId,
   AcpActivityRecord(kind: 'child', :final id) => acpChildGroup(id),
   _ => null,
+};
+
+/// What says that an entry of one timeline and one of another are the same
+/// message, tool call or activity.
+///
+/// A message the agent gave no id has none in the main conversation. One of a
+/// subagent goes by its text.
+Object? acpTimelineEntryIdentity(AcpTimelineEntry entry) => switch (entry) {
+  AcpToolCallEntry(:final toolCallId) => ('tool', toolCallId),
+  AcpActivityRecord(kind: 'child', :final id) => ('child', id),
+  AcpActivityRecord(:final kind, :final scope, :final id) => (kind, scope, id),
+  AcpMessageEntry(:final messageId?, :final role, :final parentToolCallId)
+      when !entry.isLocalPrompt && messageId.isNotEmpty =>
+    (role, parentToolCallId, messageId),
+  AcpMessageEntry(:final parentToolCallId?, :final role) => (
+    role,
+    parentToolCallId,
+    acpContentSize(entry.content),
+    AcpMessageEntry._textOf(entry.content),
+  ),
+  _ => null,
+};
+
+/// [entry] as it went on in [later], which has the same
+/// [acpTimelineEntryIdentity]. It has [order], or that of [later].
+AcpTimelineEntry acpTimelineEntryContinued(
+  AcpTimelineEntry entry,
+  AcpTimelineEntry later, {
+  int? order,
+}) => switch ((entry, later)) {
+  (final AcpMessageEntry a, final AcpMessageEntry b) => a.continuedBy(
+    b,
+    order: order,
+  ),
+  (final AcpToolCallEntry a, final AcpToolCallEntry b) => a.continuedBy(
+    b,
+    order: order,
+  ),
+  (final AcpActivityRecord a, final AcpActivityRecord b) => a.continuedBy(
+    b,
+    order: order,
+  ),
+  _ => later,
 };
 
 /// A content block was too large to retain in full; a small marker replaces
@@ -2399,8 +2462,8 @@ class AcpTimelineBuilder {
   int _turnStartOrder;
   var _rewinds = 0;
 
-  /// The first order after the rewind that [takeRewound] waits for.
-  var _rewoundOrder = 0;
+  /// The first order after the rewind while [takeRewound] is awaited.
+  int? _rewoundOrder;
   ({int order, int target})? _ambiguousReplayEcho;
   AcpJsonMap? _openTailMeta;
   AcpJsonMap? _openTailExtensions;
@@ -3715,21 +3778,27 @@ class AcpTimelineBuilder {
 
   /// Whether a rewind to [cursorId] leaves a part of the conversation here: it
   /// has a place, and something comes before that.
-  bool keepsSomeBefore(String cursorId) {
+  bool keepsSomeBefore(String cursorId) => _entriesBefore(cursorId).any(
+    (entry) =>
+        (entry is AcpMessageEntry || entry is AcpToolCallEntry) &&
+        acpTimelineEntryOwner(entry) == null,
+  );
+
+  /// The subagents that are here from before [cursorId], if that has a place. A
+  /// rewind to it leaves them.
+  Set<String> childrenBefore(String cursorId) => {
+    for (final entry in _entriesBefore(cursorId))
+      if (entry is AcpActivityRecord && entry.kind == 'child') entry.id,
+  };
+
+  Iterable<AcpTimelineEntry> _entriesBefore(String cursorId) {
     final anchor = _cursors.snapshot()[cursorId]?.anchor;
-    if (anchor == null) return false;
+    if (anchor == null) return const [];
     final cut = AcpCursorPlacement(
       _entries,
       userMessageAliases: _userMessageAliases(),
     ).cutFor(anchor);
-    return cut != null &&
-        _entries
-            .take(cut)
-            .any(
-              (entry) =>
-                  (entry is AcpMessageEntry || entry is AcpToolCallEntry) &&
-                  acpTimelineEntryOwner(entry) == null,
-            );
+    return _entries.take(cut ?? 0);
   }
 
   /// Makes room for what a rewind left of the conversation, when all that is
@@ -3753,53 +3822,87 @@ class AcpTimelineBuilder {
   /// More than a page of a conversation has.
   static const _maxRewoundEntries = 1 << 20;
 
+  /// Whether [entry] is a message of the main conversation from before the
+  /// rewind that [takeRewound] is awaited for. It gets nothing any more: the
+  /// agent can use the ID of a message that it removed again.
+  bool _wasRewound(AcpTimelineEntry entry) =>
+      entry is AcpMessageEntry &&
+      entry.order < (_rewoundOrder ?? entry.order) &&
+      acpTimelineEntryOwner(entry) == null;
+
   /// Puts [earlier], the end of the conversation as a rewind left it, in place
   /// of what was here at [awaitRewound].
   ///
-  /// The plan stays, which is no part of the conversation. What came since of a
-  /// subagent that the rewind removed goes with it.
-  void takeRewound(AcpTimeline earlier) {
+  /// The plan stays, which is no part of the conversation, and so does what is
+  /// here of the subagents that are left. Those are [children] and the ones
+  /// that [earlier] has something of. What came since of one that the rewind
+  /// removed goes with it.
+  void takeRewound(AcpTimeline earlier, {Set<String> children = const {}}) {
+    final rewoundOrder = _rewoundOrder ?? _nextOrder;
+    _rewoundOrder = null;
+    final entries = [...earlier.entries];
+    final places = {
+      for (final (place, entry) in entries.indexed)
+        ?acpTimelineEntryIdentity(entry): place,
+    };
+    // The tool calls and subagents whose parts stay, and those whose parts go.
+    final left = {
+      for (final child in children) acpChildGroup(child),
+      for (final entry in entries) ...{
+        ?_groupLedBy(entry),
+        ?acpTimelineEntryOwner(entry),
+      },
+    };
+    final gone = <String>{};
+    final before = <AcpTimelineEntry>[];
     final removed = <AcpTimelineEntry>[];
-    final since = <AcpTimelineEntry>[];
-    AcpActivityRecord? plan;
+    bool isPrompt(AcpTimelineEntry entry) =>
+        entry is AcpMessageEntry &&
+        entry.role == AcpMessageRole.user &&
+        acpTimelineEntryOwner(entry) == null;
+    var lastPrompt = entries.lastIndexWhere(isPrompt);
     for (final entry in _entries) {
-      if (entry.order >= _rewoundOrder) {
-        since.add(entry);
-      } else if (entry is AcpActivityRecord &&
-          entry.scope == null &&
-          entry.kind == 'plan') {
-        plan = entry;
-      } else {
+      final owner = acpTimelineEntryOwner(entry);
+      final group = _groupLedBy(entry);
+      final isSince = entry.order >= rewoundOrder;
+      final isOwnMessage = entry is AcpMessageEntry && owner == null;
+      final place = switch (entry) {
+        // One without an ID is new, whatever it says.
+        AcpMessageEntry(:final messageId)
+            when isSince && (messageId ?? '').isEmpty =>
+          null,
+        _ => places[acpTimelineEntryIdentity(entry)],
+      };
+      if (isSince ? gone.contains(owner) : isOwnMessage) {
         removed.add(entry);
-      }
-    }
-    final places = <(String?, String), int>{};
-    final entries = <AcpTimelineEntry>[?plan, ...earlier.entries];
-    for (final (place, entry) in entries.indexed) {
-      if (_keyOf(entry) case final key?) places[key] = place;
-    }
-    final left = entries.map(_groupLedBy).nonNulls.toSet();
-    final gone = removed.map(_groupLedBy).nonNulls.toSet().difference(left);
-    for (final entry in since) {
-      if (gone.contains(acpTimelineEntryOwner(entry))) {
-        gone.addAll([?_groupLedBy(entry)]);
-        removed.add(entry);
+        if (group != null) gone.add(group);
         continue;
       }
-      final place = places[_keyOf(entry)];
-      if (place == null) {
+      if (place != null && (!isOwnMessage || place >= lastPrompt)) {
+        // It began before the rewind, and can have gone on since.
+        entries[place] = acpTimelineEntryContinued(
+          entries[place],
+          entry,
+          order: entries[place].order,
+        );
+      } else if (isSince) {
+        if (isPrompt(entry)) lastPrompt = entries.length;
         entries.add(entry);
+      } else if (left.contains(owner) ||
+          entry is AcpActivityRecord &&
+              (left.contains(group) ||
+                  entry.scope == null && entry.kind == 'plan')) {
+        before.add(entry);
       } else {
-        // It began before the rewind.
-        entries[place] = switch ((entries[place], entry)) {
-          (final AcpToolCallEntry before, final AcpToolCallEntry later) =>
-            before.continuedBy(later),
-          (final AcpActivityRecord before, final AcpActivityRecord later) =>
-            before.continuedBy(later),
-          _ => entry,
-        };
+        // What came between a tool call from before [earlier] and that is not
+        // here, so the tool call cannot be either.
+        removed.add(entry);
+        if (group != null && !left.contains(group)) gone.add(group);
+        continue;
       }
+      if (group != null) left.add(group);
     }
+    entries.insertAll(0, before);
     _entries
       ..clear()
       ..addAll(entries);
@@ -3846,16 +3949,6 @@ class AcpTimelineBuilder {
     _rewinds++;
     _enforceLimits();
   }
-
-  /// What says that two entries are the same tool call or activity.
-  static (String?, String)? _keyOf(AcpTimelineEntry entry) => switch (entry) {
-    AcpToolCallEntry(:final toolCallId) => (null, toolCallId),
-    AcpActivityRecord(:final kind, :final scope, :final id) => (
-      '$kind/${scope ?? ''}',
-      id,
-    ),
-    _ => null,
-  };
 
   /// Keeps replies sent during a load whose replay we did not adopt.
   void retainQuestionResponsesFrom(AcpTimelineBuilder loading) {
@@ -4083,6 +4176,7 @@ class AcpTimelineBuilder {
         if (entry is AcpMessageEntry && entry.isLocalPrompt) {
           crossedLocalPrompt = true;
         }
+        if (_wasRewound(entry)) continue;
         if (entry is AcpMessageEntry &&
             entry.role == role &&
             entry.messageId == messageId &&
@@ -4570,6 +4664,7 @@ class AcpTimelineBuilder {
 
     for (var i = _entries.length - 1; i >= 0; i--) {
       final entry = _entries[i];
+      if (_wasRewound(entry)) continue;
       if (entry is AcpMessageEntry &&
           entry.role == role &&
           entry.messageId == messageId &&

@@ -14711,6 +14711,7 @@ class _SessionController {
   void _askForRewoundRest(String cursorId) {
     final builder = _timelineBuilder;
     final placed = builder.canPlaceCursor(cursorId);
+    final childrenHere = builder.childrenBefore(cursorId);
     final firstOrder = builder.awaitRewound();
     final done = Completer<void>();
     final waiting = _rewoundRest = done.future;
@@ -14737,7 +14738,13 @@ class _SessionController {
           fields: {'errorType': error.runtimeType},
         );
       }
-      if (!superseded()) _takeRewoundRest(rest, placed: placed);
+      if (!superseded()) {
+        _takeRewoundRest(
+          rest,
+          placed: placed,
+          children: rest?.children ?? childrenHere,
+        );
+      }
       if (identical(waiting, _rewoundRest)) _rewoundRest = null;
       done.complete();
     }());
@@ -14745,8 +14752,12 @@ class _SessionController {
 
   /// Shows [rest], what a rewind left, in place of what it removed. Without it
   /// the removed messages go if the place of the rewind was [placed] here, as
-  /// then they are all there is.
-  void _takeRewoundRest(AcpHistoryPage? rest, {required bool placed}) {
+  /// then they are all there is. The subagents [children] are not removed.
+  void _takeRewoundRest(
+    AcpHistoryPage? rest, {
+    required bool placed,
+    required Set<String> children,
+  }) {
     if (rest == null && !placed) {
       // The next attach opens the chat anew, or a load does.
       _noteHistoryGap();
@@ -14759,8 +14770,11 @@ class _SessionController {
       return;
     }
     final before = _childrenInTimeline(_timelineBuilder);
-    _timelineBuilder.takeRewound(rest?.timeline ?? const AcpTimeline.empty());
-    final left = _childrenInTimeline(_timelineBuilder);
+    _timelineBuilder.takeRewound(
+      rest?.timeline ?? const AcpTimeline.empty(),
+      children: children,
+    );
+    final left = _childrenInTimeline(_timelineBuilder).union(children);
     _rewoundChildren.removeAll(left);
     final gone = _withDescendants(before.difference(left));
     if (gone.isNotEmpty) _rememberRewoundChildren(gone);

@@ -276,6 +276,23 @@ void main() {
       expect(empty.stale, isFalse);
     });
 
+    test('names the subagents that a rewind left', () async {
+      final page = await readAcpHistoryPage(
+        _body({
+          'epoch': 2,
+          'to': 1,
+          'children': ['one', '', 3, 'two'],
+        }),
+        sessionId: _session,
+      );
+      expect(page.children, {'one', 'two'});
+      final other = await readAcpHistoryPage(
+        _body({'epoch': 2, 'to': 1}),
+        sessionId: _session,
+      );
+      expect(other.children, isEmpty);
+    });
+
     test('that is large is read on another isolate', () async {
       final body = _body({
         'epoch': 1,

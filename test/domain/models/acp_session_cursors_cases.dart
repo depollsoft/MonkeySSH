@@ -60,7 +60,7 @@ List<String> _left(AcpTimelineBuilder builder) => [
   for (final entry in builder.snapshot().entries)
     switch (entry) {
       AcpMessageEntry(:final content) =>
-        (content.single as AcpTextContent).text,
+        content.map((block) => (block as AcpTextContent).text).join(),
       AcpToolCallEntry(:final title) => title ?? '',
       AcpActivityRecord(:final kind, :final id) => '$kind:$id',
       AcpModelChangeEntry() => 'model',
@@ -549,6 +549,168 @@ void registerDomainModelsAcpSessionCursorsTests() {
           ]);
         },
       );
+
+      test('takes in what went on while the host answered', () {
+        _wire(builder, _tool('t0'));
+        _wire(builder, subagent('early', 'running'));
+        void says(String id, String text) => _wire(
+          builder,
+          _text('agent_message_chunk', id, text),
+          child: 'early',
+        );
+        says('m1', 'one');
+        final order = builder.awaitRewound();
+        _wire(builder, {
+          'sessionUpdate': 'tool_call_update',
+          'toolCallId': 't0',
+          'status': 'completed',
+        });
+        _wire(builder, subagent('early', 'idle'));
+        says('m1', ' and two');
+        // This copy had dropped the start of it.
+        says('m2', ' and four');
+        builder.takeRewound(
+          rest(order, [
+            (_tool('t0'), null),
+            (subagent('early', 'running'), null),
+            (_text('agent_message_chunk', 'm1', 'one'), 'early'),
+            (_text('agent_message_chunk', 'm2', 'three'), 'early'),
+          ]),
+        );
+        expect(_left(builder), [
+          'zeroth',
+          'zero',
+          't0',
+          'child:early',
+          'one and two',
+          'three and four',
+        ]);
+        final entries = builder.snapshot().entries;
+        expect(
+          entries.whereType<AcpToolCallEntry>().single.status,
+          'completed',
+        );
+        expect(entries.whereType<AcpActivityRecord>().single.fields['state'], {
+          'state': 'idle',
+        });
+        final orders = [for (final entry in entries) entry.order];
+        expect(orders, List.of(orders)..sort());
+
+        // They go on where they are.
+        says('m2', ' and five');
+        expect(_left(builder).last, 'three and four and five');
+        expect(_left(builder), hasLength(6));
+      });
+
+      test('keeps the subagents that started before the rest', () {
+        for (final id in ['stays', 'heard', 'goes']) {
+          _wire(builder, subagent(id, 'running'));
+          _wire(builder, subagent('below-$id', 'running'), child: id);
+          _wire(
+            builder,
+            _text('agent_message_chunk', 'early-$id', 'early $id'),
+            child: 'below-$id',
+          );
+        }
+        final order = builder.awaitRewound();
+        _wire(builder, subagent('stays', 'idle'));
+        for (final id in ['stays', 'heard', 'goes']) {
+          _wire(
+            builder,
+            _text('agent_message_chunk', 'late-$id', 'late $id'),
+            child: 'below-$id',
+          );
+        }
+        builder.takeRewound(
+          rest(order, [
+            (_text('agent_message_chunk', 'm', 'from heard'), 'heard'),
+          ]),
+          children: {'stays', 'below-stays'},
+        );
+        expect(_left(builder), [
+          'child:stays',
+          'child:below-stays',
+          'early stays',
+          'child:heard',
+          'child:below-heard',
+          'early heard',
+          'zeroth',
+          'zero',
+          'from heard',
+          'late stays',
+          'late heard',
+        ]);
+        final entries = builder.snapshot().entries;
+        expect((entries.first as AcpActivityRecord).fields['state'], {
+          'state': 'idle',
+        });
+        final orders = [for (final entry in entries) entry.order];
+        expect(orders, List.of(orders)..sort());
+      });
+
+      test('leaves a tool call from before the rest to its page', () {
+        Map<String, Object?> part(String tool, String text) => {
+          ..._text('agent_message_chunk', '$tool-$text', '$tool $text'),
+          '_meta': {
+            'claudeCode': {'parentToolUseId': tool},
+          },
+        };
+        for (final tool in ['stays', 'goes']) {
+          _wire(builder, _tool(tool));
+          _wire(builder, part(tool, 'early'));
+        }
+        final order = builder.awaitRewound();
+        for (final tool in ['stays', 'goes']) {
+          _wire(builder, part(tool, 'late'));
+        }
+        builder.takeRewound(rest(order, [(part('stays', 'on'), null)]));
+        expect(_left(builder), [
+          'stays early',
+          'zeroth',
+          'zero',
+          'stays on',
+          'stays late',
+        ]);
+      });
+
+      test('has a new message that uses the ID of a removed one', () {
+        for (final kind in ['agent_message_chunk', 'agent_message']) {
+          final order = builder.awaitRewound();
+          _wire(builder, _text('user_message_chunk', 'u9', 'edited'));
+          _wire(
+            builder,
+            kind == 'agent_message'
+                ? {
+                    'sessionUpdate': kind,
+                    'messageId': 'a0',
+                    'content': [
+                      {'type': 'text', 'text': 'new'},
+                    ],
+                  }
+                : _text(kind, 'a0', 'new'),
+          );
+          builder.takeRewound(rest(order));
+          expect(_left(builder), ['zeroth', 'zero', 'edited', 'new']);
+        }
+      });
+
+      test('goes on with the message that it went back to', () {
+        final order = builder.awaitRewound();
+        _wire(builder, _text('agent_message_chunk', 'a0', ' and more'));
+        builder.takeRewound(rest(order));
+        expect(_left(builder), ['zeroth', 'zero and more']);
+      });
+
+      test('knows the subagents that started before a cursor', () {
+        _wire(builder, subagent('early', 'running'));
+        _wire(builder, _text('user_message_chunk', 'u3', 'third'));
+        _wire(builder, subagent('late', 'running'));
+        cursor('user_message', 'u3', 'before');
+        cursor('user_message', 'elsewhere', 'before', cursorId: 'unplaced');
+        expect(builder.childrenBefore('c'), {'early'});
+        expect(builder.childrenBefore('unplaced'), isEmpty);
+        expect(builder.childrenBefore('unknown'), isEmpty);
+      });
 
       test('says whether the host had to leave any of it out', () {
         final small = AcpTimelineBuilder(

@@ -200,7 +200,7 @@ class FakeHistoryHost {
       firstOrder: firstOrder,
     );
     requests.removeLast();
-    live.takeRewound(page.timeline);
+    live.takeRewound(page.timeline, children: page.children);
   }
 
   void _begin({required int kept, String? cursorId}) {
@@ -361,6 +361,12 @@ class FakeHistoryHost {
     final updates = [for (final position in positions) _updates[position]!];
     return {
       'epoch': epoch,
+      if (request['rewound'] != null)
+        'children': [
+          for (final update in _updates.nonNulls)
+            if (update['sessionUpdate'] == 'subagent_update')
+              update['sessionId'],
+        ],
       if (from > 0) 'from': from,
       if (to > 0) 'to': to,
       if (positions.isEmpty || positions.first == here.firstOrNull)

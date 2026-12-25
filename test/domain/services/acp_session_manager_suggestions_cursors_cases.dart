@@ -1021,6 +1021,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           List<Map<String, Object?>> updates, {
           bool whole = false,
           bool stale = false,
+          List<String> children = const [],
         }) => base64Encode(
           gzip.encode(
             utf8.encode(
@@ -1030,6 +1031,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
                 if (!whole) 'from': 40,
                 'to': 50,
                 if (whole) ...{'first': true, 'complete': true},
+                if (children.isNotEmpty) 'children': children,
                 'frames': [
                   for (final update in updates)
                     {
@@ -1232,15 +1234,55 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           expect(cursor?.anchor?.entityId, 'u0');
         });
 
+        void launch(String child) => agent.push(key.acpSessionId, {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': child,
+          'title': child,
+          'state': {'state': 'running'},
+        });
+        void work(String child, String text) =>
+            agent.push(child, says('m-$child-$text', text));
+
+        test('keeps the subagents from before the part it gets', () async {
+          launch('early');
+          launch('gone');
+          await _pump();
+          final gate = Completer<String>();
+          answer([() => gate.future]);
+          rewoundElsewhere('before:u0');
+          work('early', 'on');
+          work('gone', 'late');
+          await _pump();
+          gate.complete(page(earlier(), children: ['early']));
+          await _pump();
+          work('early', 'and on');
+          work('gone', 'later');
+          await _pump();
+          expect(messages(), ['older', 'older reply', 'on', 'and on']);
+          expect(v2.state.byKeyValue(key.value)!.childStates.keys, ['early']);
+        });
+
+        test('keeps the subagents from before a place it knows', () async {
+          launch('early');
+          answer([
+            () async => page(earlier(), children: ['early']),
+            () async => throw const SocketException('gone'),
+          ]);
+          rewoundElsewhere('before:u0');
+          await _pump();
+          launch('gone');
+          await _pump();
+          rewoundElsewhere('before:u-1');
+          await _pump();
+          expect(requests, hasLength(2));
+          work('early', 'on');
+          work('gone', 'late');
+          await _pump();
+          expect(messages(), ['on']);
+          expect(v2.state.byKeyValue(key.value)!.childStates.keys, ['early']);
+        });
+
         test('forgets the subagents it removes', () async {
-          void launch(String child) => agent.push(key.acpSessionId, {
-            'sessionUpdate': 'subagent_update',
-            'sessionId': child,
-            'title': child,
-            'state': {'state': 'running'},
-          });
-          void work(String child, String text) =>
-              agent.push(child, says('m-$child-$text', text));
           launch('gone');
           launch('left');
           await _pump();

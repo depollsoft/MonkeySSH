@@ -86,6 +86,7 @@ final class AcpHistoryPage {
     required this.size,
     this.complete = false,
     this.stale = false,
+    this.children = const {},
   });
 
   /// The epoch its positions belong to.
@@ -113,6 +114,10 @@ final class AcpHistoryPage {
 
   /// About how much memory the page takes, in bytes.
   final int size;
+
+  /// All subagents of the conversation, also those that started before the
+  /// page. Only a page with what a rewind left has them.
+  final Set<String> children;
 
   /// Whether there was nothing where the page was asked for.
   bool get isEmpty => from == to;
@@ -305,6 +310,11 @@ AcpHistoryPage _readPage(
     complete: answer['complete'] == true,
     timeline: snapshot,
     size: approximateTimelineBytes(snapshot),
+    children: {
+      if (answer['children'] case final List<Object?> children)
+        for (final child in children)
+          if (child is String && child.isNotEmpty) child,
+    },
   );
 }
 
