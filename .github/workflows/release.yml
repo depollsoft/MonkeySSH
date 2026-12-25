@@ -193,9 +193,7 @@ jobs:
 
   deploy:
     name: Build & Deploy Release
-    # Not monkeymux-assets: the builds start beside it, wait for its artifact
-    # before they package it, and fail if it failed.
-    needs: compute-version
+    needs: [compute-version, monkeymux-assets]
     permissions:
       actions: read
       contents: read

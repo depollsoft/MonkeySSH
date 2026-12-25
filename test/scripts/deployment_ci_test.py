@@ -101,11 +101,11 @@ class WaitForArtifactTest(unittest.TestCase):
         def get(path):
             if path.startswith('/artifacts'):
                 self.assertIn('name=assets+%26+more&', path)
-                state['now'] = next(polls, rounds[-1])
-                if isinstance(state['now'], Exception):
-                    raise state['now']
                 return {'artifacts': [{'expired': False}] if state['now'][0] else []}
             self.assertTrue(path.startswith(f'/attempts/{attempt}/jobs'))
+            state['now'] = next(polls, rounds[-1])
+            if isinstance(state['now'], Exception):
+                raise state['now']
             return {'jobs': [dict(zip(('name', 'status', 'conclusion'), job)) for job in state['now'][1]]}
 
         with mock.patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': attempt}), contextlib.redirect_stdout(io.StringIO()):
@@ -114,21 +114,28 @@ class WaitForArtifactTest(unittest.TestCase):
                 lambda seconds: now.__setitem__(0, now[0] + seconds)), now[0]
 
     def test_waits_through_producers_and_read_errors(self):
-        self.assertEqual(self.wait((True, [])), (None, 0))
+        done = (True, [(self.ASSETS, 'completed', 'success')])
+        self.assertEqual(self.wait(done), (None, 0))
         running = (False, [(self.ASSETS, 'in_progress', None),
                            # A call that reuses this artifact lists a skipped producer.
                            ('Build Private iOS / Build MonkeyMux Assets', 'completed', 'skipped'),
                            ('Build Private Android / Build & Deploy Android (private)', 'completed', 'failure')])
-        self.assertEqual(self.wait(running, urllib.error.URLError('reset'), running, (True, [])), (None, 30))
+        self.assertEqual(self.wait(running, urllib.error.URLError('reset'), running, done), (None, 30))
+        refused = urllib.error.HTTPError('', 403, 'rate limit', {}, None)
+        self.assertEqual(self.wait(refused, done), (None, 60))
 
-    def test_a_rerun_needs_the_producer_to_succeed_again(self):
-        kept = (True, [])
+    def test_the_upload_alone_is_not_enough(self):
         running = (True, [(self.ASSETS, 'in_progress', None)])
         done = (True, [(self.ASSETS, 'completed', 'success')])
-        self.assertEqual(self.wait(kept, running, done, attempt='2'), (None, 20))
-        reason, elapsed = self.wait((True, [(self.SIGN, 'completed', 'failure')]), attempt='2')
-        self.assertIn('failure', reason)
-        self.assertEqual(elapsed, 0)
+        for attempt in ['1', '2']:
+            with self.subTest(attempt=attempt):
+                self.assertEqual(self.wait((True, []), running, done, attempt=attempt), (None, 20))
+                # A producer that fails after its upload still stops the build.
+                for job in [self.ASSETS, self.SIGN]:
+                    reason, elapsed = self.wait(
+                        running, (True, [(job, 'completed', 'failure')]), attempt=attempt)
+                    self.assertIn('failure', reason)
+                    self.assertEqual(elapsed, 10)
 
     def test_stops_when_a_producer_can_no_longer_deliver(self):
         for status, conclusion, message in [
@@ -317,11 +324,11 @@ class DeploymentContractsTest(unittest.TestCase):
         )
         shared_artifact = upload['with']['name']
         for platform in ['android', 'ios']:
-            self.assertEqual(jobs[f'build-{platform}']['needs'], 'compute-version')
+            self.assertEqual(jobs[f'build-{platform}']['needs'], ['compute-version', 'monkeymux-assets'])
             self.assertEqual(jobs[f'build-{platform}']['with']['monkeymux-assets-artifact-name'], shared_artifact)
             self.assertTrue(jobs[f'build-{platform}']['with']['monkeymux-assets-reuse-existing'])
         release = self.workflows['release.yml']['jobs']['deploy']
-        self.assertEqual(release['needs'], 'compute-version')
+        self.assertIn('monkeymux-assets', release['needs'])
         self.assertTrue(release['with']['monkeymux-assets-reuse-existing'])
         self.assertEqual(release['with']['monkeymux-assets-artifact-name'], shared_artifact)
         # Android source deploy builds use ubicloud-standard-8, while reuse-only

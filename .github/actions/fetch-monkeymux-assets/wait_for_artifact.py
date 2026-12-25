@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wait until another job of this workflow run has uploaded an artifact.
+"""Wait until another job of this workflow run has made an artifact.
 
 `needs:` starts a job only after its producer ends. A build that needs the
 MonkeyMux helpers only for its last step starts at once instead and joins the
@@ -21,7 +21,7 @@ PRODUCERS = re.compile(
     r'|Verify signed Windows helpers|Build MonkeyMux Assets)$')
 # GITHUB_TOKEN allows 1,000 requests an hour for the whole repository.
 POLL_SECONDS = 10
-POLLS_PER_JOB_CHECK = 3
+REFUSED_SECONDS = 60
 
 
 def fetch(path):
@@ -49,41 +49,41 @@ def blocked_by(jobs):
 
 
 def wait(name, producer, timeout, get=fetch, clock=time.monotonic, sleep=time.sleep):
-    """Return None once `name` exists, or the reason it will not.
+    """Return None once `name` is ready, or the reason it will not be.
 
-    `producer` is the job that uploads it. A re-run still lists the artifacts of
-    earlier attempts, so there that job must have succeeded in this attempt too.
+    `producer` is the job that uploads it. Like `needs:`, this lets the build go
+    on only after that whole job succeeded in this attempt. The artifact alone
+    proves less: the job can still fail after the upload, and a re-run lists the
+    artifacts of earlier attempts.
     """
-    attempt = os.environ['GITHUB_RUN_ATTEMPT']
     query = urllib.parse.urlencode({'name': name, 'per_page': 100})
     deadline = clock() + timeout
-    polls = finished_without_it = 0
+    finished_without_it = 0
     while True:
+        pause = POLL_SECONDS
         try:
-            found = any(not artifact['expired'] for artifact in get(f'/artifacts?{query}')['artifacts'])
-            if found and attempt == '1':
-                return None
-            if found or polls % POLLS_PER_JOB_CHECK == 0:
-                jobs = get(f'/attempts/{attempt}/jobs?per_page=100')['jobs']
-                reason = blocked_by(jobs)
-                if reason:
-                    return reason
-                # Calls that reuse another call's artifact list a skipped job of
-                # this name.
-                if any(job['name'].split(' / ')[-1] == producer
-                       and job['conclusion'] == 'success' for job in jobs):
-                    if found:
-                        return None
-                    # The artifact list can lag behind the job list for a moment.
-                    finished_without_it += 1
-                    if finished_without_it > 2:
-                        return f'"{producer}" succeeded without uploading it.'
+            jobs = get(f'/attempts/{os.environ["GITHUB_RUN_ATTEMPT"]}/jobs?per_page=100')['jobs']
+            reason = blocked_by(jobs)
+            if reason:
+                return reason
+            # Calls that reuse another call's artifact list a skipped job of
+            # this name.
+            if any(job['name'].split(' / ')[-1] == producer
+                   and job['conclusion'] == 'success' for job in jobs):
+                if any(not artifact['expired'] for artifact in get(f'/artifacts?{query}')['artifacts']):
+                    return None
+                # The artifact list can lag behind the job list for a moment.
+                finished_without_it += 1
+                if finished_without_it > 2:
+                    return f'"{producer}" succeeded without uploading it.'
         except (urllib.error.URLError, TimeoutError, ValueError) as error:
             print(f'::warning::Could not read this run: {error}', flush=True)
-        polls += 1
+            # Asking again soon would prolong a rate limit.
+            if getattr(error, 'code', None) in (403, 429):
+                pause = REFUSED_SECONDS
         if clock() >= deadline:
-            return f'It did not appear within {timeout} seconds.'
-        sleep(POLL_SECONDS)
+            return f'It was not ready within {timeout} seconds.'
+        sleep(pause)
 
 
 def main():

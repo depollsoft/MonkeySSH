@@ -390,7 +390,9 @@ jobs:
   # Skip this job when every requested platform reuses a prebuilt package
   # artifact or when the caller builds monkeymux-assets itself in this run.
   # The platform builds do not list this job in `needs`: they start beside it
-  # and wait for the artifact just before the first step that packages it.
+  # and wait for it to succeed just before the first step that packages its
+  # artifact. Releases and private deploys build the helpers in the caller and
+  # list that job in `needs`, so their builds start after it.
   monkeymux-assets:
     name: Build MonkeyMux Assets
     needs: validate-build-inputs
