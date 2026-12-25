@@ -2653,6 +2653,86 @@ void registerKeyboardToolbarTests() {
         });
       });
 
+      for (final (name, mode, modifier, key, legacySequence, expected)
+          in const [
+            (
+              'Up in application cursor mode',
+              '\x1b[?1h',
+              '',
+              TerminalKey.arrowUp,
+              '\x1b[A',
+              '\x1bOA',
+            ),
+            (
+              'Home in application cursor mode',
+              '\x1b[?1h',
+              '',
+              TerminalKey.home,
+              '\x1b[H',
+              '\x1bOH',
+            ),
+            (
+              'Page Up in application cursor mode',
+              '\x1b[?1h',
+              '',
+              TerminalKey.pageUp,
+              '\x1b[5~',
+              '\x1b[5~',
+            ),
+            (
+              'Ctrl+Left in application cursor mode',
+              '\x1b[?1h',
+              'ctrl',
+              TerminalKey.arrowLeft,
+              '\x1b[D',
+              '\x1b[1;5D',
+            ),
+            (
+              'Home in normal cursor mode',
+              '',
+              '',
+              TerminalKey.home,
+              '\x1b[H',
+              '\x1b[H',
+            ),
+            ('Ctrl+Home', '', 'ctrl', TerminalKey.home, '\x1b[H', '\x1b[1;5H'),
+            ('Shift+End', '', 'shift', TerminalKey.end, '\x1b[F', '\x1b[1;2F'),
+            (
+              'Alt+Page Down',
+              '',
+              'alt',
+              TerminalKey.pageDown,
+              '\x1b[6~',
+              '\x1b[6;3~',
+            ),
+          ]) {
+        test('$name sends what a hardware keyboard does', () {
+          final output = <String>[];
+          terminal
+            ..onOutput = output.add
+            ..write(mode);
+          final controller = KeyboardToolbarController();
+          addTearDown(controller.dispose);
+          switch (modifier) {
+            case 'ctrl':
+              controller.toggleCtrl();
+            case 'alt':
+              controller.toggleAlt();
+            case 'shift':
+              controller.toggleShift();
+          }
+
+          TerminalToolbarDispatcher(
+            terminal: terminal,
+            controller: controller,
+            refocusTerminal: () {},
+            lightImpact: () async {},
+          ).sendNavigationKey(key, legacySequence);
+
+          expect(output, [expected]);
+        });
+      }
+
       for (final (name, key, mode, sequence, holdMs, cancel) in const [
         ('arrow keys repeat while held', 'Up', '', '\x1b[A', 160, false),
         (
