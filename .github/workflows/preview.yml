@@ -193,8 +193,8 @@ jobs:
 
   build-android:
     name: Build Android Preview
-    # Does not list sign-windows: the build starts beside it, waits for the
-    # signed helpers before it packages them, and fails if signing failed.
+    # Does not list sign-windows: the job that packages the helpers waits for the
+    # signed ones, and the Android build does not start if signing failed.
     needs: compute-version
     if: ${{ needs.compute-version.result == 'success' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.label.name == 'ready-for-ci' }}
     permissions:

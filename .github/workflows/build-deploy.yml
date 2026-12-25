@@ -389,10 +389,10 @@ jobs:
   # the requested source ref and share the exact bytes between Android and iOS.
   # Skip this job when every requested platform reuses a prebuilt package
   # artifact or when the caller builds monkeymux-assets itself in this run.
-  # The platform builds do not list this job in `needs`: they start beside it
-  # and wait for it to succeed just before the first step that packages its
-  # artifact. Releases and private deploys build the helpers in the caller and
-  # list that job in `needs`, so their builds start after it.
+  # The iOS build does not list this job in `needs`: it queues for a Mac beside
+  # it and waits for it to succeed just before the step that packages the
+  # helpers. The Android build runs on a paid runner and must not idle there
+  # while this job queues for a Mac, so it starts after this job.
   monkeymux-assets:
     name: Build MonkeyMux Assets
     needs: validate-build-inputs
@@ -514,8 +514,12 @@ jobs:
 
   build-android:
     name: Build & Deploy Android (${{ inputs.flavor }})
-    needs: validate-build-inputs
-    if: inputs.build-android
+    needs: [validate-build-inputs, monkeymux-assets]
+    if: >-
+      !cancelled() &&
+      needs.validate-build-inputs.result == 'success' &&
+      (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
+      inputs.build-android
     runs-on: ${{ inputs.android-reuse-aab-artifact-name != '' && 'ubuntu-latest' || inputs.android-runner }}
     timeout-minutes: 30
     concurrency:
@@ -555,6 +559,13 @@ jobs:
 
       - name: Restore workflow tooling
         run: tar -xf "$RUNNER_TEMP/workflow-tooling.tar"
+
+      - name: Download MonkeyMux assets
+        if: inputs.android-reuse-aab-artifact-name == ''
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ inputs.monkeymux-assets-artifact-name }}
+          path: assets/monkeymux/
 
       - uses: actions/setup-java@v6.3.0
         if: inputs.android-reuse-aab-artifact-name == '' || (inputs.deploy-android-to != 'none' && inputs.android-reuse-aab-is-unsigned)
@@ -687,14 +698,6 @@ jobs:
           keyAlias=$ANDROID_KEY_ALIAS
           storeFile=upload-keystore.jks
           EOF_KEY_PROPERTIES
-
-      # The first step that reads the helpers comes next.
-      - name: Fetch MonkeyMux assets
-        uses: $/.github/actions/fetch-monkeymux-assets
-        with:
-          source: ${{ inputs.android-reuse-aab-artifact-name == '' && 'artifact' || 'none' }}
-          artifact-name: ${{ inputs.monkeymux-assets-artifact-name }}
-          wait-seconds: '900'
 
       # Exactly one package build applies. Play deploys sign an AAB through
       # key.properties; Firebase App Distribution serves APKs to testers
@@ -1427,8 +1430,12 @@ jobs:
 
   build-macos:
     name: Build & Deploy macOS (${{ inputs.flavor }})
-    needs: validate-build-inputs
-    if: inputs.build-macos
+    needs: [validate-build-inputs, monkeymux-assets]
+    if: >-
+      !cancelled() &&
+      needs.validate-build-inputs.result == 'success' &&
+      (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
+      inputs.build-macos
     runs-on: macos-26
     timeout-minutes: 30
     concurrency:
@@ -1468,6 +1475,12 @@ jobs:
       - name: Restore workflow tooling
         run: tar -xf "$RUNNER_TEMP/workflow-tooling.tar"
 
+      - name: Fetch MonkeyMux assets
+        uses: $/.github/actions/fetch-monkeymux-assets
+        with:
+          source: artifact
+          artifact-name: ${{ inputs.monkeymux-assets-artifact-name }}
+
       - name: Restore SwiftPM cache
         id: spm-cache
         background: true
@@ -1492,6 +1505,7 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           sqlite-targets: macos-arm64 macos-x64
+          apple-only-sdk: 'true'
 
       - name: Wait for caches
         wait: [spm-cache, apple-cache]
@@ -1501,14 +1515,6 @@ jobs:
         with:
           ruby-version: '3.3'
           bundler-cache: true
-
-      # In the foreground, after the background restores ended, as in build-ios.
-      - name: Fetch MonkeyMux assets
-        uses: $/.github/actions/fetch-monkeymux-assets
-        with:
-          source: artifact
-          artifact-name: ${{ inputs.monkeymux-assets-artifact-name }}
-          wait-seconds: '900'
 
       - name: Build or configure macOS
         id: macos-build

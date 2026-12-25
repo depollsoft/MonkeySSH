@@ -560,8 +560,16 @@ class DeploymentContractsTest(unittest.TestCase):
         self.assertIn("inputs.ios-reuse-ipa-artifact-name == ''", mm_if)
         for platform in ['android', 'ios']:
             job = jobs[f'build-{platform}']
-            self.assertEqual(job['needs'], 'validate-build-inputs')
-            self.assertEqual(job['if'], f'inputs.build-{platform}')
+            if platform == 'ios':
+                self.assertEqual(job['needs'], 'validate-build-inputs')
+                self.assertEqual(job['if'], 'inputs.build-ios')
+            else:
+                self.assertIn('!cancelled()', job['if'])
+                self.assertIn("needs.validate-build-inputs.result == 'success'", job['if'])
+                self.assertIn(
+                    "(needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped')",
+                    job['if'],
+                )
             expected_sha = (
                 f'${{{{ inputs.{platform}-reuse-source-sha || '
                 f'needs.validate-build-inputs.outputs.source-sha }}}}'
@@ -569,20 +577,18 @@ class DeploymentContractsTest(unittest.TestCase):
             self.assertEqual(job['env']['SOURCE_SHA'], expected_sha)
             self.assertEqual(job['outputs']['source-sha'], expected_sha)
 
-    def test_source_builds_wait_for_the_helpers_before_they_package_or_deploy(self):
+    def test_the_ios_build_waits_for_the_helpers_before_it_packages_or_deploys(self):
         jobs = self.workflows['build-deploy.yml']['jobs']
-        for platform, build, deploy in [
-            ('android', 'Build Android package', 'android-deploy'),
-            ('ios', 'Build or configure iOS', 'ios-deploy'),
-            ('macos', 'Build or configure macOS', 'macos-deploy'),
-        ]:
-            with self.subTest(platform=platform):
-                steps = jobs[f'build-{platform}']['steps']
-                fetch, = [i for i, s in enumerate(steps) if s.get('name') == 'Fetch MonkeyMux assets']
-                self.assertNotIn('if', steps[fetch])
-                self.assertGreater(int(steps[fetch]['with']['wait-seconds']), 0)
-                self.assertLess(fetch, next(i for i, s in enumerate(steps) if s.get('name') == build))
-                self.assertLess(fetch, next(i for i, s in enumerate(steps) if s.get('id') == deploy))
+        steps = jobs['build-ios']['steps']
+        fetch, = [i for i, s in enumerate(steps) if s.get('name') == 'Fetch MonkeyMux assets']
+        self.assertNotIn('if', steps[fetch])
+        self.assertGreater(int(steps[fetch]['with']['wait-seconds']), 0)
+        self.assertLess(fetch, next(i for i, s in enumerate(steps) if s.get('name') == 'Build or configure iOS'))
+        self.assertLess(fetch, next(i for i, s in enumerate(steps) if s.get('id') == 'ios-deploy'))
+        # The others start after the helpers. Android must not idle on a paid
+        # runner while the helper job queues for a Mac.
+        for platform in ['android', 'macos']:
+            self.assertIn('monkeymux-assets', jobs[f'build-{platform}']['needs'])
         # Every caller must let the jobs read this run's artifacts and jobs.
         for filename, workflow in self.workflows.items():
             for name, job in workflow['jobs'].items():
