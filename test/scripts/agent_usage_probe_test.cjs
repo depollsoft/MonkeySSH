@@ -948,7 +948,7 @@ test('Hermes accounts come from the home Hermes uses on each platform', () => {
 test('Antigravity uses the quota-summary request schema and falls back on older CLIs', async () => {
   const {antigravity} = require('../../assets/scripts/agent_usage_probe.cjs');
   const methods = [];
-  const result = await antigravity([{port: 12345, csrf: 'CSRF_TOKEN'}], async (url, options) => {
+  const result = await antigravity('', {ports: [{port: 12345, csrf: 'CSRF_TOKEN'}], request: async (url, options) => {
     methods.push(url.split('/').pop());
     assert.equal(options.local, true);
     assert.equal(options.headers['x-codeium-csrf-token'], 'CSRF_TOKEN');
@@ -959,7 +959,7 @@ test('Antigravity uses the quota-summary request schema and falls back on older 
     return {userStatus: {email: 'SECRET', cascadeModelConfigData: {clientModelConfigs: [
       {label: 'Pro', quotaInfo: {remainingFraction: .75, resetTime: '2026-10-01T00:00:00Z'}},
     ]}}};
-  });
+  }});
   assert.deepEqual(methods, ['RetrieveUserQuotaSummary', 'GetUserStatus']);
   assert.equal(result.windows[0].usedPercent, 25);
   assert.ok(!JSON.stringify(result).includes('SECRET'));
@@ -1490,10 +1490,10 @@ describe('isolated subprocess and loopback probes', {concurrency: true}, () => {
 
     // An IPv6-only listener's CSRF token must never be sent to 127.0.0.1 on the same port.
     const seen = [];
-    const res = await antigravity([{host: '::1', port: 54321, csrf: 'IPV6_ONLY_CSRF'}], async (url, options) => {
+    const res = await antigravity('', {ports: [{host: '::1', port: 54321, csrf: 'IPV6_ONLY_CSRF'}], request: async (url, options) => {
       seen.push({url, csrf: options.headers['x-codeium-csrf-token']});
       return {groups: [{displayName: 'Models', buckets: [{displayName: 'Weekly', remainingFraction: 0.5}]}]};
-    });
+    }});
     assert.equal(seen.length, 1);
     assert.match(seen[0].url, /^https:\/\/\[::1\]:54321\//);
     assert.equal(seen[0].csrf, 'IPV6_ONLY_CSRF');
@@ -1501,17 +1501,17 @@ describe('isolated subprocess and loopback probes', {concurrency: true}, () => {
 
     // Dual-stack listeners on one PID are probed as alternatives and reported once,
     // while two distinct PIDs stay separate instances.
-    const dualStack = await antigravity([
+    const dualStack = await antigravity('', {ports: [
       {host: '127.0.0.1', port: 5000, csrf: 'SAME', pid: 123},
       {host: '::1', port: 5000, csrf: 'SAME', pid: 123},
-    ], async () => ({groups: [{displayName: 'Models', buckets: [{displayName: 'Weekly', remainingFraction: 0.5}]}]}));
+    ], request: async () => ({groups: [{displayName: 'Models', buckets: [{displayName: 'Weekly', remainingFraction: 0.5}]}]})});
     assert.deepEqual(dualStack.windows.map(w => w.label), ['Models · Weekly']);
 
-    const multiPid = await antigravity([
+    const multiPid = await antigravity('', {ports: [
       {host: '127.0.0.1', port: 5000, csrf: 'A', pid: 100},
       {host: '::1', port: 5000, csrf: 'A', pid: 100},
       {host: '127.0.0.1', port: 5001, csrf: 'B', pid: 200},
-    ], async url => ({groups: [{displayName: 'Models', buckets: [{displayName: 'Weekly', remainingFraction: url.includes(':5000/') ? 0.5 : 0.25}]}]}));
+    ], request: async url => ({groups: [{displayName: 'Models', buckets: [{displayName: 'Weekly', remainingFraction: url.includes(':5000/') ? 0.5 : 0.25}]}]})});
     assert.deepEqual(multiPid.windows.map(w => [w.label, w.usedPercent]), [
       ['Instance 1 · Models · Weekly', 50],
       ['Instance 2 · Models · Weekly', 75],
