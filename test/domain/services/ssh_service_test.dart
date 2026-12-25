@@ -1633,6 +1633,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('does not automatically forward an active reverse listener', () async {
       final client = MockSshClient();
       final remoteForward = _MockRemoteForward();
+      when(() => client.isClosed).thenReturn(false);
       when(() => remoteForward.host).thenReturn('127.0.0.1');
       when(() => remoteForward.port).thenReturn(41002);
       when(() => remoteForward.connections)
@@ -6737,7 +6738,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               sessions: [older, newer],
               connectionStates: {
                 older.connectionId: SshConnectionState.connected,
-                newer.connectionId: SshConnectionState.reconnecting,
+                newer.connectionId: SshConnectionState.authenticating,
               },
             ),
           ),
@@ -6749,9 +6750,8 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           .read(activeSessionsProvider.notifier)
           .reconfigureAutomaticPortForwardingForHost(42);
 
-      expect(configurationLog, ['newer:false', 'older:true']);
+      expect(configurationLog, ['older:true']);
       expect(older.automaticConfigurations.last.enabled, isTrue);
-      expect(newer.automaticConfigurations.last.enabled, isFalse);
     });
 
     test('disables the old owner before enabling a newer sibling', () async {
@@ -7724,6 +7724,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               );
               final accepted = Completer<Socket>();
               final subscription = targetServer.listen(accepted.complete);
+              when(() => client.isClosed).thenReturn(false);
               when(() => remoteForward.host).thenReturn('127.0.0.1');
               when(() => remoteForward.port).thenReturn(8022);
               when(() => remoteForward.connections)
@@ -7819,6 +7820,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         await targetServer.close();
         await forward.close();
       });
+      when(() => client.isClosed).thenReturn(false);
       when(() => remoteForward.host).thenReturn('127.0.0.1');
       when(() => remoteForward.port).thenReturn(8022);
       when(() => remoteForward.connections)
@@ -8308,49 +8310,52 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(fakeSshService.getSession(deadId), isNull);
     });
 
-    test('waitForResumeLivenessProbe awaits only matching host or connection probes', () async {
-      final notifier = container.read(activeSessionsProvider.notifier);
-      final targetResult = await notifier.connect(51, forceNew: true);
-      final otherResult = await notifier.connect(52, forceNew: true);
-      final targetId = targetResult.connectionId!;
-      final otherId = otherResult.connectionId!;
+    test(
+      'waitForResumeLivenessProbe awaits only matching host probes',
+      () async {
+        final notifier = container.read(activeSessionsProvider.notifier);
+        final targetResult = await notifier.connect(51, forceNew: true);
+        final otherResult = await notifier.connect(52, forceNew: true);
+        final targetId = targetResult.connectionId!;
+        final otherId = otherResult.connectionId!;
 
-      final targetClient =
-          fakeSshService.getSession(targetId)!.client as MockSshClient;
-      final otherClient =
-          fakeSshService.getSession(otherId)!.client as MockSshClient;
-      when(() => targetClient.isClosed).thenReturn(false);
-      when(() => otherClient.isClosed).thenReturn(false);
+        final targetClient =
+            fakeSshService.getSession(targetId)!.client as MockSshClient;
+        final otherClient =
+            fakeSshService.getSession(otherId)!.client as MockSshClient;
+        when(() => targetClient.isClosed).thenReturn(false);
+        when(() => otherClient.isClosed).thenReturn(false);
 
-      final targetPing = Completer<void>();
-      final otherPing = Completer<void>();
-      when(targetClient.ping).thenAnswer((_) => targetPing.future);
-      when(otherClient.ping).thenAnswer((_) => otherPing.future);
+        final targetPing = Completer<void>();
+        final otherPing = Completer<void>();
+        when(targetClient.ping).thenAnswer((_) => targetPing.future);
+        when(otherClient.ping).thenAnswer((_) => otherPing.future);
 
-      final probe = notifier.probeActiveSessionsOnResume();
+        final probe = notifier.probeActiveSessionsOnResume();
 
-      var targetWaitCompleted = false;
-      final targetWait = notifier
-          .waitForResumeLivenessProbe(hostId: 51, connectionId: targetId)
-          .then((_) => targetWaitCompleted = true);
-      var unrelatedWaitCompleted = false;
-      final unrelatedWait = notifier
-          .waitForResumeLivenessProbe(hostId: 99)
-          .then((_) => unrelatedWaitCompleted = true);
+        var targetWaitCompleted = false;
+        final targetWait = notifier
+            .waitForResumeLivenessProbe(hostId: 51)
+            .then((_) => targetWaitCompleted = true);
+        var unrelatedWaitCompleted = false;
+        final unrelatedWait = notifier
+            .waitForResumeLivenessProbe(hostId: 99)
+            .then((_) => unrelatedWaitCompleted = true);
 
-      await Future<void>.delayed(Duration.zero);
-      expect(unrelatedWaitCompleted, isTrue);
-      expect(targetWaitCompleted, isFalse);
+        await Future<void>.delayed(Duration.zero);
+        expect(unrelatedWaitCompleted, isTrue);
+        expect(targetWaitCompleted, isFalse);
 
-      // Completing target host's ping unblocks its waiter even while another
-      // host's probe is still pending.
-      targetPing.complete();
-      await targetWait;
-      expect(targetWaitCompleted, isTrue);
+        // Completing target host's ping unblocks its waiter even while another
+        // host's probe is still pending.
+        targetPing.complete();
+        await targetWait;
+        expect(targetWaitCompleted, isTrue);
 
-      otherPing.complete();
-      await Future.wait([probe, unrelatedWait]);
-    });
+        otherPing.complete();
+        await Future.wait([probe, unrelatedWait]);
+      },
+    );
   });
 
   group('SshService', () {
@@ -12335,24 +12340,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(hops, 8);
     });
 
-    test('Test Connection counts the edited host as the chain start', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final service = buildService(db);
-      final edited = await insertHost(db, 'edited');
-      final jump = await insertHost(db, 'jump', jumpHostId: edited);
-
-      // Saving `edited` with `jump` as its jump host makes a loop, so a real
-      // connection dials `jump` directly; Test Connection must match.
-      final config = await service.buildJumpHostChainConfig(
-        jump,
-        fromHostId: edited,
-      );
-
-      expect(config!.hostname, 'jump.example.com');
-      expect(config.jumpHost, isNull);
-    });
-
     test('Test Connection builds the same multi-hop chain', () async {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
@@ -12360,10 +12347,15 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final outer = await insertHost(db, 'outer');
       final inner = await insertHost(db, 'inner', jumpHostId: outer);
 
-      final config = await service.buildJumpHostChainConfig(inner);
+      final config = await service.buildTestConnectionConfig(
+        hostname: 'target.example.com',
+        port: 22,
+        username: 'target',
+        jumpHostId: inner,
+      );
 
-      expect(config!.hostname, 'inner.example.com');
-      expect(config.jumpHost!.hostname, 'outer.example.com');
+      expect(config.jumpHost!.hostname, 'inner.example.com');
+      expect(config.jumpHost!.jumpHost!.hostname, 'outer.example.com');
     });
 
     test('a hop’s Wi-Fi skip list bypasses only its own jump', () async {

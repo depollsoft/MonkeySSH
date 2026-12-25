@@ -224,14 +224,6 @@ class TerminalCommandMarkTracker {
     return _activeBlocks.length;
   }
 
-  /// Whether the attached terminal is currently displaying its alternate
-  /// screen buffer (for example full-screen TUIs such as vim or Claude Code).
-  bool get isOnAlternateBuffer {
-    final terminal = _terminal;
-    if (terminal == null) return false;
-    return terminal.isUsingAltBuffer;
-  }
-
   /// Whether shell integration indicates the terminal is currently idle at a
   /// shell prompt (not on the alternate buffer and no command is running) with
   /// a recoverable input boundary.
@@ -597,14 +589,6 @@ class TerminalCommandMarkTracker {
     final offset = CellOffset(buffer.cursorX, buffer.absoluteCursorY);
     final previous = _activeBlocks.lastOrNull;
     if (previous != null && previous.outputAnchor.y == offset.y) {
-      // Preserve existing deduplication behavior when C repeats on the same
-      // row (for example after a MonkeyMux semantic replay), while still
-      // refreshing any explicit command or running flag.
-      if (!isExplicitSetMark && _pendingExplicitCommand != null) {
-        previous
-          ..explicitCommand = _pendingExplicitCommand
-          ..isExplicitCommandTruncated = _pendingExplicitCommandTruncated;
-      }
       _clearPending();
       return false;
     }
@@ -767,22 +751,6 @@ class TerminalCommandMarkTracker {
         includeCommand: includeCommand,
         includeOutput: includeOutput,
       );
-    }
-    return null;
-  }
-
-  /// Finds the attached command block covering [absoluteRow], if any.
-  TerminalCommandBlock? blockAtRow(
-    int absoluteRow, {
-    String? fallbackWorkingDirectory,
-  }) {
-    final blocks = commandBlocks(
-      fallbackWorkingDirectory: fallbackWorkingDirectory,
-    );
-    for (final block in blocks.reversed) {
-      if (absoluteRow >= block.startRow && absoluteRow <= block.lastRow) {
-        return block;
-      }
     }
     return null;
   }

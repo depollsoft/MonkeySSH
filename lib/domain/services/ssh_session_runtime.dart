@@ -187,9 +187,8 @@ if(!$__flResolved){$__flResolved='cmd'}
   /// bytes, including replay history from MonkeyMux that can be truncated at
   /// the byte cap mid-character, so a strict decoder would drop the entire
   /// chunk (and any redraw bytes inside it) when the chunk happens to start
-  /// mid-sequence. See https://github.com/depollsoft/MonkeySSH/issues for
-  /// the symptom where window switches lose composer borders until the next
-  /// resize redraw.
+  /// mid-sequence. Window switches would then lose composer borders until the
+  /// next resize redraw.
   static const _shellStreamDecoder = Utf8Decoder(allowMalformed: true);
 
   SSHSession? get shell => _shell;
@@ -962,14 +961,10 @@ if(!$__flResolved){$__flResolved='cmd'}
     );
 
     final previousRuntimeHandler = _runtimeTerminalOutputHandler;
-    void handleTerminalOutput(String data) {
-      writeToShell(data);
-    }
-
-    _runtimeTerminalOutputHandler = handleTerminalOutput;
+    _runtimeTerminalOutputHandler = writeToShell;
     if (terminal.onOutput == null ||
         identical(terminal.onOutput, previousRuntimeHandler)) {
-      terminal.onOutput = handleTerminalOutput;
+      terminal.onOutput = _runtimeTerminalOutputHandler;
     }
   }
 
@@ -1236,14 +1231,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     required String terminalData,
     String? stdoutData,
   }) {
-    if (!identical(_shell, shell)) {
-      return;
-    }
-
     final stdoutChunk = stdoutData ?? '';
-    if (terminalData.isEmpty && stdoutChunk.isEmpty) {
-      return;
-    }
     _pendingShellOutputs.add((
       terminalData: terminalData,
       stdoutData: stdoutChunk,
@@ -1495,8 +1483,6 @@ if(!$__flResolved){$__flResolved='cmd'}
       }
       _terminalOutputDecoder.reset();
       _terminalControlModeUpdatePendingInput = '';
-      _terminalParsePendingChars = 0;
-      _terminalParseOffset = 0;
       _discardSynchronizedOutputHold();
       _syncShellOutputBackpressure();
       return false;
@@ -1506,11 +1492,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     final droppedOutput = _terminalOutputDroppedWhilePaused;
     _terminalOutputDroppedWhilePaused = false;
     _lastTerminalParseNotifyAtMs = null;
-    final terminal = _terminal;
-    if (terminal != null && _terminalParseBacklog.isNotEmpty) {
-      _pumpTerminalParse(terminal);
-    }
-    terminal?.notifyListeners();
+    _terminal?.notifyListeners();
     return droppedOutput;
   }
 
@@ -1532,7 +1514,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     }
     _terminalParseBacklog.add(data);
     _terminalParsePendingChars += data.length;
-    if (!_terminalParsingPaused) _pumpTerminalParse(terminal);
+    _pumpTerminalParse(terminal);
   }
 
   void _pumpTerminalParse(Terminal terminal) {
@@ -1578,10 +1560,6 @@ if(!$__flResolved){$__flResolved='cmd'}
     final remaining = _terminalParsePendingChars;
     if (remaining > 0) {
       _scheduleTerminalParsePump(terminal);
-    } else {
-      _terminalParseBacklog.clear();
-      _terminalParsePendingChars = 0;
-      _terminalParseOffset = 0;
     }
     _syncShellOutputBackpressure();
     _updateSynchronizedOutputWatchdog(terminal);
@@ -1748,18 +1726,13 @@ if(!$__flResolved){$__flResolved='cmd'}
       if (!identical(_terminal, terminal) || _terminalParsingPaused) {
         return;
       }
-      _flushSynchronizedOutputHold(terminal, reason: 'timeout');
+      _flushSynchronizedOutputHold(terminal);
     });
   }
 
   /// Applies withheld synchronized-output bytes without waiting for the end
   /// marker and repaints, so a lost end marker can never freeze the view.
-  void _flushSynchronizedOutputHold(
-    Terminal terminal, {
-    required String reason,
-  }) {
-    _synchronizedOutputWatchdog?.cancel();
-    _synchronizedOutputWatchdog = null;
+  void _flushSynchronizedOutputHold(Terminal terminal) {
     if (_synchronizedOutputHold.isEmpty &&
         !terminal.isMonkeyMuxSynchronizedOutputOpen) {
       return;
@@ -1777,11 +1750,7 @@ if(!$__flResolved){$__flResolved='cmd'}
     DiagnosticsLogService.instance.debug(
       'terminal.parse',
       'sync_hold_flush',
-      fields: {
-        'connectionId': _session.connectionId,
-        'reason': reason,
-        'chars': held.length,
-      },
+      fields: {'connectionId': _session.connectionId, 'chars': held.length},
     );
   }
 
@@ -1974,9 +1943,6 @@ if(!$__flResolved){$__flResolved='cmd'}
     while (_terminalParseBacklog.isNotEmpty) {
       _processTerminalParseSlice(terminal, _takeTerminalParseSlice());
     }
-    _terminalParseBacklog.clear();
-    _terminalParsePendingChars = 0;
-    _terminalParseOffset = 0;
     _synchronizedOutputWatchdog?.cancel();
     _synchronizedOutputWatchdog = null;
     final held = _synchronizedOutputHold.takeAll();

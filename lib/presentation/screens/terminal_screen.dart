@@ -2730,7 +2730,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required bool enabled,
     required bool allowLocalClipboardRead,
     SshSession? session,
-    bool waitForInitialSync = true,
   }) async {
     if (_continuationTarget != null) return;
     await _sessionController.applySharedClipboardSetting(
@@ -2739,7 +2738,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       startSync: _startSharedClipboardSync,
       stopSync: _stopSharedClipboardSync,
       session: session,
-      waitForInitialSync: waitForInitialSync,
     );
   }
 
@@ -4091,10 +4089,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         )
         ? widget.connectionId
         : null;
-    await sessions.waitForResumeLivenessProbe(
-      hostId: widget.hostId,
-      connectionId: validWidgetConnectionId,
-    );
+    await sessions.waitForResumeLivenessProbe(hostId: widget.hostId);
     if (!mounted) return;
     if (widget.continueTarget case final target?) {
       await _continueSession(target, sessions);
@@ -4939,7 +4934,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       enabled: sharedClipboardEnabled,
       allowLocalClipboardRead: sharedClipboardLocalReadEnabled,
       session: session,
-      waitForInitialSync: false,
     );
     if (!stillOwnsSession()) return false;
     final restoring = _restoreSessionThemeOverride(
@@ -14675,7 +14669,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       enabled: sharedClipboardEnabled,
       allowLocalClipboardRead: sharedClipboardLocalReadEnabled,
       session: session,
-      waitForInitialSync: false,
     );
     if (!stillOwnsSession()) {
       return null;
@@ -17389,9 +17382,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return;
     }
     await themeService.saveCustomTheme(theme.copyWith(isCustom: true));
-    ref
-      ..invalidate(allTerminalThemesProvider)
-      ..invalidate(customTerminalThemesProvider);
+    ref.invalidate(allTerminalThemesProvider);
   }
 
   void _previewThemeFromPicker(TerminalThemeData theme) {
@@ -19779,8 +19770,6 @@ class _TerminalConnectionStatusIcon extends StatelessWidget {
       case SshConnectionState.connecting:
       case SshConnectionState.authenticating:
         return Icons.sync;
-      case SshConnectionState.reconnecting:
-        return Icons.sync_problem_outlined;
       case SshConnectionState.error:
         return Icons.error_outline;
       case SshConnectionState.disconnected:
@@ -19800,7 +19789,6 @@ class _TerminalConnectionStatusIcon extends StatelessWidget {
         return colorScheme.onPrimaryContainer;
       case SshConnectionState.connecting:
       case SshConnectionState.authenticating:
-      case SshConnectionState.reconnecting:
         return colorScheme.tertiary;
       case SshConnectionState.error:
       case SshConnectionState.disconnected:

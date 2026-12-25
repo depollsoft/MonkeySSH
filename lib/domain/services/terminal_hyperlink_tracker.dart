@@ -251,12 +251,8 @@ class TerminalHyperlinkTracker {
       lastCellAnchor: lastCellAnchor,
     );
 
-    if (hyperlink.isEmpty) {
-      hyperlink.dispose();
-    } else {
-      _trackedHyperlinks.add(hyperlink);
-      _evictOverCapLinks();
-    }
+    _trackedHyperlinks.add(hyperlink);
+    _evictOverCapLinks();
 
     _pendingHyperlink = null;
   }
@@ -324,14 +320,6 @@ class _TrackedTerminalHyperlink {
   final CellAnchor lastCellAnchor;
 
   bool get attached => startAnchor.attached && lastCellAnchor.attached;
-
-  bool get isEmpty {
-    if (!attached) {
-      return true;
-    }
-
-    return _compareOffsets(startAnchor.offset, lastCellAnchor.offset) > 0;
-  }
 
   bool contains(CellOffset offset) {
     if (!attached) {

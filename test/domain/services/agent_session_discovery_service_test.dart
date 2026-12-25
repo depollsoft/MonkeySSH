@@ -2975,11 +2975,7 @@ branch refs/heads/main
           ..remoteMuxSessionName = 'dev';
 
         when(() => backendService.resolve(session)).thenReturn(backend);
-        when(() => backend.capabilities).thenReturn(
-          const TerminalBackendCapabilities(
-            clientCommandsUseControlChannel: true,
-          ),
-        );
+        when(() => backend.clientCommandsUseControlChannel).thenReturn(true);
         when(
           () =>
               backend.runClientCommand(any(), priority: any(named: 'priority')),
@@ -3037,11 +3033,7 @@ branch refs/heads/main
           '2026-08-21T08-10-51-425Z_REAL.jsonl';
 
       when(() => backendService.resolve(session)).thenReturn(backend);
-      when(() => backend.capabilities).thenReturn(
-        const TerminalBackendCapabilities(
-          clientCommandsUseControlChannel: true,
-        ),
-      );
+      when(() => backend.clientCommandsUseControlChannel).thenReturn(true);
       when(
         () => backend.runClientCommand(any(), priority: any(named: 'priority')),
       ).thenAnswer((invocation) async {
@@ -5812,11 +5804,7 @@ branch refs/heads/main
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'dev';
       when(() => backendService.resolve(session)).thenReturn(backend);
-      when(() => backend.capabilities).thenReturn(
-        const TerminalBackendCapabilities(
-          clientCommandsUseControlChannel: true,
-        ),
-      );
+      when(() => backend.clientCommandsUseControlChannel).thenReturn(true);
       when(
         () => backend.runClientCommand(any(), priority: any(named: 'priority')),
       ).thenAnswer((invocation) async {

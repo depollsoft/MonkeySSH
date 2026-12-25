@@ -59,9 +59,6 @@ void main() {
               allTerminalThemesProvider.overrideWith(
                 (ref) async => [customTheme, ...TerminalThemes.all],
               ),
-              customTerminalThemesProvider.overrideWith(
-                (ref) async => [customTheme],
-              ),
             ],
             child: MaterialApp(
               home: Scaffold(

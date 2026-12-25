@@ -13,7 +13,6 @@ import 'package:dartssh2/src/ssh_channel.dart' show SSHChannel;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show MissingPluginException;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-// ignore: implementation_imports
 import 'package:xterm/xterm.dart';
 
 import '../../data/database/database.dart';
@@ -1015,9 +1014,6 @@ enum SshConnectionState {
 
   /// Connection error occurred.
   error,
-
-  /// Reconnecting after disconnect.
-  reconnecting,
 }
 
 /// Shell integration state reported through terminal metadata sequences.
@@ -1439,8 +1435,6 @@ class SshConnectionCancelledException implements Exception {
 
 enum _ForwardingHold { link, share }
 
-/// Cooperative cancellation signal for a single SSH connection attempt.
-///
 /// Computes an opaque identity digest for [host] so unexpected-close recovery
 /// never reconnects to a different server after a host edit, deletion, or
 /// replacement.
@@ -1460,6 +1454,8 @@ String computeOpenHostRestoreIdentity(Host host) => sha256
     )
     .toString();
 
+/// Cooperative cancellation signal for a single SSH connection attempt.
+///
 /// A token is single-use: once [cancel] is called it stays cancelled. Long
 /// waits inside [SshService.connect] race against [cancelled] so a stalled
 /// attempt can be abandoned immediately instead of waiting for its timeout.
@@ -1670,8 +1666,7 @@ class ConnectionAttemptStatus {
   /// Whether the connection attempt is still actively progressing.
   bool get isInProgress =>
       state == SshConnectionState.connecting ||
-      state == SshConnectionState.authenticating ||
-      state == SshConnectionState.reconnecting;
+      state == SshConnectionState.authenticating;
 }
 
 /// Resolved password / keyboard-interactive handlers for a connection.
@@ -2203,39 +2198,6 @@ class SshService {
       passphrase: key?.passphrase,
       identityKeys: identityKeys,
       jumpHost: jumpHostConfig,
-    );
-  }
-
-  /// Builds the jump host config a connection through [jumpHostId] uses,
-  /// following that host's own jump hosts, for Test Connection on a host
-  /// that isn't saved yet.
-  ///
-  /// Throws [JumpHostChainTooLongException] for a chain longer than a
-  /// connection follows.
-  ///
-  /// Pass the edited host's [fromHostId] when it is already saved, so a loop
-  /// back to it resolves the way a real connection would.
-  Future<SshConnectionConfig?> buildJumpHostChainConfig(
-    int jumpHostId, {
-    int? fromHostId,
-  }) {
-    List<SshKey>? cachedAutoKeys;
-    var didLoadAutoKeys = false;
-    return _resolveJumpHostChain(
-      fromHostId: fromHostId,
-      jumpHostId: jumpHostId,
-      skipJumpHostOnSsids: null,
-      context: _JumpChainContext(
-        originHostId: jumpHostId,
-        loadAutoKeys: () async {
-          if (!didLoadAutoKeys) {
-            didLoadAutoKeys = true;
-            cachedAutoKeys = await _loadAutoKeyIdentities(jumpHostId);
-          }
-          return cachedAutoKeys;
-        },
-        setPhase: (_) {},
-      ),
     );
   }
 
@@ -5925,10 +5887,6 @@ class SshSession {
       previewLines.add(TerminalPreviewLine(text: cleanedLine, cells: cells));
     }
 
-    if (previewLines.isEmpty) {
-      return null;
-    }
-
     return TerminalPreviewSnapshot(
       lines: List.unmodifiable(previewLines),
       plainText: previewLines.map((line) => line.text).join('\n'),
@@ -6936,7 +6894,6 @@ class SshSession {
     throw StateError('Remote listener scan ended before its completion marker');
   }
 
-  /// Start an SFTP session, sharing the same future while an open is pending.
   /// Probes whether the underlying SSH transport responds within [timeout].
   ///
   /// App Review demo sessions are always considered alive. On a real session,
@@ -7035,9 +6992,7 @@ class SshSession {
     }
     _sftpClient = null;
     _sftpClientFuture = null;
-    if (cachedSftp != null) {
-      _closeSftpClientBestEffort(cachedSftp);
-    }
+    _closeSftpClientBestEffort(sftpClient);
   }
 
   void _closeSftpClientBestEffort(SftpClient sftpClient) {
@@ -7701,11 +7656,7 @@ class SshSession {
           // The transport may already be closed during channel teardown.
         }
       }
-      try {
-        socket?.destroy();
-      } on Exception catch (_) {
-        // Ignore cleanup errors.
-      }
+      socket?.destroy();
     }
   }
 
@@ -7760,15 +7711,6 @@ class SshSession {
     isStop: true,
   );
 
-  bool get _isClientClosed {
-    try {
-      return client.isClosed;
-    } on Object {
-      // Unstubbed mock SSHClients in unit tests return null for isClosed.
-      return false;
-    }
-  }
-
   Future<void> _stopForward(int portForwardId) async {
     for (final entry in _automaticPortForwardIdsByRemoteListener.entries.toList(
       growable: false,
@@ -7781,7 +7723,7 @@ class SshSession {
     final activeTunnel = _activeTunnels[portForwardId];
     var remoteForwardCancelled = false;
     if (activeTunnel?.remoteForward case final remote?) {
-      if (!_isClosing && !_isClientClosed) {
+      if (!_isClosing && !client.isClosed) {
         var cancelled = false;
         try {
           cancelled = await remote.cancelBounded(
@@ -7790,7 +7732,7 @@ class SshSession {
                 _reconcileLateCancelledRemoteForward(portForwardId, remote),
           );
         } on TimeoutException {
-          if (_isClosing || _isClientClosed) {
+          if (_isClosing || client.isClosed) {
             cancelled = true;
           } else {
             DiagnosticsLogService.instance.warning(
@@ -7809,7 +7751,7 @@ class SshSession {
             error,
             operation: 'cancel_forward_remote',
           );
-          if (_isClosing || _isClientClosed) {
+          if (_isClosing || client.isClosed) {
             cancelled = true;
           } else {
             DiagnosticsLogService.instance.warning(
@@ -7827,7 +7769,7 @@ class SshSession {
             );
           }
         }
-        if (!cancelled && !_isClosing && !_isClientClosed) {
+        if (!cancelled && !_isClosing && !client.isClosed) {
           DiagnosticsLogService.instance.warning(
             'ssh.forward',
             'remote_cancel_rejected',
@@ -8480,12 +8422,6 @@ class ConnectionPreviewRevisionNotifier extends Notifier<Map<int, int>> {
     final next = Map<int, int>.of(state)..remove(connectionId);
     state = next;
   }
-
-  /// Clears all per-connection preview revisions.
-  void clear() {
-    if (!ref.mounted || state.isEmpty) return;
-    state = const <int, int>{};
-  }
 }
 
 /// Map of per-connection preview revision counters.
@@ -8637,7 +8573,6 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   }
 
   void _emitLifecycleEvent(ActiveSessionLifecycleEvent event) {
-    if (_lifecycleListeners.isEmpty) return;
     for (final listener in _lifecycleListeners.toList(growable: false)) {
       listener(event);
     }
@@ -8737,12 +8672,6 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       _lifecycleListeners.clear();
       _muxAttachmentListeners.clear();
     });
-    _connectionHostIds.clear();
-    _forwardingHolds.clear();
-    _connectionSessionTitles.clear();
-    _connectionAttempts.clear();
-    _progressOwners.clear();
-    _connectionCancellationTokens.clear();
     return {};
   }
 
@@ -9289,24 +9218,14 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     Set<RemoteTcpListenerKey> additionalExcludedListeners = const {},
   }) async {
     final sessions = getConnectionsForHost(host.id)
-        .where((connectionId) {
-          final connectionState = getState(connectionId);
-          return connectionState == SshConnectionState.connected ||
-              connectionState == SshConnectionState.reconnecting;
-        })
+        .where((id) => getState(id) == SshConnectionState.connected)
         .map(getSession)
         .whereType<SshSession>()
         .toList(growable: false);
     final eligible = sessions.where(
       (session) => !_forwardingHolds.containsKey(session.connectionId),
     );
-    final connectedSessions = eligible
-        .where(
-          (session) =>
-              getState(session.connectionId) == SshConnectionState.connected,
-        )
-        .toList(growable: false);
-    final owner = connectedSessions.isEmpty ? null : connectedSessions.last;
+    final owner = eligible.lastOrNull;
     final processRoots = eligible
         .expand((session) => session.automaticPortForwardProcessRoots)
         .toSet();
@@ -10209,8 +10128,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
   void updateConnectionSessionTitle(int connectionId, String? sessionTitle) {
     final normalizedTitle = _normalizeConnectionSessionTitle(sessionTitle);
     final currentTitle = _connectionSessionTitles[connectionId];
-    if (normalizedTitle == currentTitle ||
-        (normalizedTitle == null && currentTitle == null)) {
+    if (normalizedTitle == currentTitle) {
       return;
     }
     if (normalizedTitle == null) {
@@ -10418,20 +10336,13 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     return probe;
   }
 
-  /// Waits for any in-flight resume liveness probe targeting [hostId] (or
-  /// [connectionId] when provided) so callers do not attach to a session that
-  /// is about to be disconnected as unresponsive.
-  Future<void> waitForResumeLivenessProbe({
-    required int hostId,
-    int? connectionId,
-  }) async {
+  /// Waits for any in-flight resume liveness probe targeting [hostId] so
+  /// callers do not attach to a session that is about to be disconnected as
+  /// unresponsive.
+  Future<void> waitForResumeLivenessProbe({required int hostId}) async {
     final matching = <Future<void>>[
       for (final entry in _resumeLivenessProbesByConnection.entries)
-        if ((connectionId != null &&
-                entry.key == connectionId &&
-                entry.value.hostId == hostId) ||
-            entry.value.hostId == hostId)
-          entry.value.future,
+        if (entry.value.hostId == hostId) entry.value.future,
     ];
     if (matching.isEmpty) {
       return;

@@ -6,10 +6,6 @@ import '../../domain/services/ssh_service.dart';
 import '../../domain/services/terminal_wake_lock_service.dart';
 
 /// Coordinates non-visual terminal session state for [TerminalScreen].
-///
-/// This is a compatibility seam: terminal I/O and rendering stay in the screen
-/// while session observation, target-session resolution, clipboard setting
-/// application, and wake-lock ownership move behind a small controller API.
 class TerminalSessionController {
   /// Creates a controller for one terminal screen instance.
   TerminalSessionController({
@@ -22,7 +18,6 @@ class TerminalSessionController {
     required bool Function() hasError,
     required bool Function() isBackgrounded,
     required VoidCallback onSessionMetadataChanged,
-    Duration sessionMetadataDebounce = const Duration(milliseconds: 75),
     Stopwatch? connectedTimeStopwatch,
   }) : _wakeLockService = wakeLockService,
        _wakeLockOwnerId = wakeLockOwnerId,
@@ -33,8 +28,9 @@ class TerminalSessionController {
        _hasError = hasError,
        _isBackgrounded = isBackgrounded,
        _onSessionMetadataChanged = onSessionMetadataChanged,
-       _sessionMetadataDebounce = sessionMetadataDebounce,
        _connectedTime = connectedTimeStopwatch ?? Stopwatch();
+
+  static const _sessionMetadataDebounce = Duration(milliseconds: 75);
 
   final TerminalWakeLockService _wakeLockService;
   final int _wakeLockOwnerId;
@@ -45,7 +41,6 @@ class TerminalSessionController {
   final bool Function() _hasError;
   final bool Function() _isBackgrounded;
   final VoidCallback _onSessionMetadataChanged;
-  final Duration _sessionMetadataDebounce;
   final Stopwatch _connectedTime;
 
   SshSession? _observedSession;
@@ -80,10 +75,6 @@ class TerminalSessionController {
   }
 
   void _handleSessionMetadataChanged() {
-    if (_sessionMetadataDebounce == Duration.zero) {
-      _onSessionMetadataChanged();
-      return;
-    }
     _hasPendingSessionMetadataChange = true;
     if (_sessionMetadataDebounceTimer?.isActive ?? false) {
       return;
@@ -132,7 +123,6 @@ class TerminalSessionController {
     required Future<void> Function(SshSession session) startSync,
     required VoidCallback stopSync,
     SshSession? session,
-    bool waitForInitialSync = true,
   }) async {
     final targetSession = resolveTargetSession(session: session);
     if (targetSession == null) {
@@ -144,11 +134,6 @@ class TerminalSessionController {
       ..localClipboardReadEnabled = enabled && allowLocalClipboardRead;
     if (!enabled || _isBackgrounded()) {
       stopSync();
-      return;
-    }
-
-    if (waitForInitialSync) {
-      await startSync(targetSession);
       return;
     }
 

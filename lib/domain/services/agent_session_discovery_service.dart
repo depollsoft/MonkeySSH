@@ -2067,9 +2067,7 @@ class AgentSessionDiscoveryService {
     final terminalBackendService = _terminalBackendService;
     if (terminalBackendService == null) return null;
     final backend = terminalBackendService.resolve(session);
-    return backend.capabilities.clientCommandsUseControlChannel
-        ? backend
-        : null;
+    return backend.clientCommandsUseControlChannel ? backend : null;
   }
 
   static String _markCommandDone(String command) =>

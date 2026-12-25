@@ -18,12 +18,6 @@ class _AppReviewDemoSshClient implements SSHClient {
   Future<void> get done => _done.future;
 
   @override
-  Future<void> get authenticated => Future<void>.value();
-
-  @override
-  String get username => host.username;
-
-  @override
   Future<SSHSession> shell({
     SSHPtyConfig? pty = const SSHPtyConfig(),
     SSHX11Config? x11,
@@ -66,42 +60,13 @@ class _AppReviewDemoSshClient implements SSHClient {
   }) async => null;
 
   @override
-  Future<Uint8List> run(
-    String command, {
-    bool runInPty = false,
-    bool stdout = true,
-    bool stderr = true,
-    Map<String, String>? environment,
-  }) async => Uint8List.fromList(utf8.encode(_demoExecOutput(command)));
-
-  @override
-  Future<SSHRunResult> runWithResult(
-    String command, {
-    bool runInPty = false,
-    bool stdout = true,
-    bool stderr = true,
-    Map<String, String>? environment,
-  }) async {
-    final output = Uint8List.fromList(utf8.encode(_demoExecOutput(command)));
-    return SSHRunResult(
-      output: output,
-      stdout: stdout ? output : Uint8List(0),
-      stderr: Uint8List(0),
-      exitCode: 0,
-      exitSignal: null,
-    );
-  }
-
-  @override
   Future<void> close() async {
     if (_isClosed) {
       return;
     }
     _isClosed = true;
     await _sftp?.close();
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
+    _done.complete();
   }
 
   static bool _looksLikeLoginShellCommand(String command) =>
@@ -315,12 +280,8 @@ class _AppReviewDemoSshSession implements SSHSession {
     unawaited(_stdinController.close());
     unawaited(_stdoutController.close());
     unawaited(_stderrController.close());
-    if (!_exitCompleter.isCompleted) {
-      _exitCompleter.complete(exitCode);
-    }
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
+    _exitCompleter.complete(exitCode);
+    _done.complete();
   }
 
   @override
@@ -352,10 +313,6 @@ class _AppReviewDemoSftpClient implements SftpClient {
       entry.key: Uint8List.fromList(utf8.encode(entry.value)),
   };
   bool _closed = false;
-
-  @override
-  Future<SftpHandsake> get handshake =>
-      Future<SftpHandsake>.value(SftpHandsake(3, const {}));
 
   @override
   Future<String> absolute(String path) async => _normalizeDemoSftpPath(path);
@@ -496,10 +453,6 @@ class _AppReviewDemoSftpFile implements SftpFile {
     _ensureOpen();
     final size = attrs.size;
     if (size != null) {
-      if (size < 0) {
-        // ignore: only_throw_errors
-        throw SftpError('File size must not be negative');
-      }
       final previous = _readContent();
       _writeContent(
         Uint8List(size)..setRange(0, math.min(size, previous.length), previous),
@@ -531,14 +484,6 @@ class _AppReviewDemoSftpFile implements SftpFile {
     int maxPendingRequests = 64,
   }) async* {
     _ensureOpen();
-    if (offset < 0 || (length != null && length < 0)) {
-      // ignore: only_throw_errors
-      throw SftpError('Read offset and length must not be negative');
-    }
-    if (chunkSize <= 0 || maxPendingRequests <= 0) {
-      // ignore: only_throw_errors
-      throw SftpError('Read chunk size and request count must be positive');
-    }
     final bytes = Uint8List.fromList(_readContent());
     final start = offset.clamp(0, bytes.length);
     final requestedLength = length ?? bytes.length - start;
@@ -569,14 +514,6 @@ class _AppReviewDemoSftpFile implements SftpFile {
     int maxPendingRequests = 64,
   }) {
     _ensureOpen();
-    if (offset < 0) {
-      // ignore: only_throw_errors
-      throw SftpError('Write offset must not be negative');
-    }
-    if (chunkSize <= 0 || maxPendingRequests <= 0) {
-      // ignore: only_throw_errors
-      throw SftpError('Write chunk size and request count must be positive');
-    }
     return _AppReviewDemoSftpFileWriter(this, stream, offset, onProgress);
   }
 
@@ -588,14 +525,6 @@ class _AppReviewDemoSftpFile implements SftpFile {
     int maxPendingRequests = 64,
   }) async {
     _ensureOpen();
-    if (offset < 0) {
-      // ignore: only_throw_errors
-      throw SftpError('Write offset must not be negative');
-    }
-    if (chunkSize <= 0 || maxPendingRequests <= 0) {
-      // ignore: only_throw_errors
-      throw SftpError('Write chunk size and request count must be positive');
-    }
     final previousBytes = _readContent();
     final requiredLength = offset + data.length;
     final bytes = Uint8List(math.max(previousBytes.length, requiredLength))
@@ -643,10 +572,6 @@ class _AppReviewDemoSftpFile implements SftpFile {
   @override
   Future<Uint8List?> readChunk(int length, [int offset = 0]) async {
     _ensureOpen();
-    if (offset < 0 || length < 0) {
-      // ignore: only_throw_errors
-      throw SftpError('Read offset and length must not be negative');
-    }
     final bytes = _readContent();
     if (offset >= bytes.length) {
       return null;
@@ -779,9 +704,7 @@ class _AppReviewDemoForwardChannel implements SSHForwardChannel {
     // Keep accepting request bytes while the response drains to the socket.
     await _streamController.close();
     await _sinkController.close();
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
+    _done.complete();
   }
 
   @override
@@ -867,8 +790,7 @@ String _demoInteractiveCommandOutput(String command) {
   if (normalized == 'ls' || normalized == 'ls -la') {
     return 'README.md  deploy-demo.sh  logs  package.json  screenshots  src\r\n';
   }
-  if (normalized == 'cat readme.md' ||
-      normalized == 'cat README.md'.toLowerCase()) {
+  if (normalized == 'cat readme.md') {
     return '${_demoSftpFiles['/home/reviewer/work/monkeyssh-demo/README.md']}\r\n';
   }
   if (normalized.contains('monkeymux') || normalized.contains('tmux')) {
@@ -901,11 +823,6 @@ String _demoExecOutput(String command) {
   }
   if (normalized.contains('tmux') && normalized.contains('list')) {
     return 'review-workspace: 4 windows\n';
-  }
-  if (normalized.contains('command -v') ||
-      normalized.contains('which ') ||
-      normalized.contains('uname')) {
-    return '';
   }
   return '';
 }

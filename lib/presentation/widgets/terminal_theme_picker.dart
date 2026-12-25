@@ -497,9 +497,7 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
       if (builtInTheme == null) {
         await themeService.saveCustomTheme(theme);
         if (mounted) {
-          ref
-            ..invalidate(allTerminalThemesProvider)
-            ..invalidate(customTerminalThemesProvider);
+          ref.invalidate(allTerminalThemesProvider);
         }
       }
 
@@ -570,9 +568,7 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
       if (!mounted) {
         return;
       }
-      ref
-        ..invalidate(allTerminalThemesProvider)
-        ..invalidate(customTerminalThemesProvider);
+      ref.invalidate(allTerminalThemesProvider);
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('Deleted "${theme.name}"')));
     } on Object catch (error) {

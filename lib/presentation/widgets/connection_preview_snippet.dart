@@ -125,7 +125,6 @@ String fallbackConnectionPreviewStatus(SshConnectionState state) =>
       SshConnectionState.connecting => 'Connecting…',
       SshConnectionState.authenticating => 'Authenticating…',
       SshConnectionState.error => 'Connection failed',
-      SshConnectionState.reconnecting => 'Reconnecting…',
       _ => 'Waiting for terminal output…',
     };
 

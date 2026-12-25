@@ -131,10 +131,7 @@ class _Sessions extends TestActiveSessionsNotifier {
   Completer<void>? probe;
 
   @override
-  Future<void> waitForResumeLivenessProbe({
-    required int hostId,
-    int? connectionId,
-  }) async {
+  Future<void> waitForResumeLivenessProbe({required int hostId}) async {
     await probe?.future;
   }
 

@@ -1153,8 +1153,7 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   /// gets a fresh session, as a real reconnect does.
   SshSession reconnectSession;
   final Completer<void>? connectCompleter;
-  final Future<void> Function({required int hostId, int? connectionId})?
-  onWaitForResumeLivenessProbe;
+  final Future<void> Function()? onWaitForResumeLivenessProbe;
   final bool reuseExistingOnConnect;
   final disconnectedConnectionIds = <int>[];
   final connectForceNewValues = <bool>[];
@@ -1171,14 +1170,8 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   ConnectionAttemptStatus? _connectionAttempt;
 
   @override
-  Future<void> waitForResumeLivenessProbe({
-    required int hostId,
-    int? connectionId,
-  }) async {
-    final handler = onWaitForResumeLivenessProbe;
-    if (handler != null) {
-      await handler(hostId: hostId, connectionId: connectionId);
-    }
+  Future<void> waitForResumeLivenessProbe({required int hostId}) async {
+    await onWaitForResumeLivenessProbe?.call();
   }
 
   @override
@@ -14834,11 +14827,10 @@ void registerTerminalScreenTests({
           activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: reconnectSession,
-            onWaitForResumeLivenessProbe:
-                ({required hostId, connectionId}) async {
-                  await probeGate.future;
-                  await activeSessions.disconnect(session.connectionId);
-                },
+            onWaitForResumeLivenessProbe: () async {
+              await probeGate.future;
+              await activeSessions.disconnect(session.connectionId);
+            },
           )..disconnectedConnectionIds.add(reconnectSession.connectionId);
 
           host = _buildHost(
