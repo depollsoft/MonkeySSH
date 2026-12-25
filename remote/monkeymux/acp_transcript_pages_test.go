@@ -625,6 +625,10 @@ func TestAcpHistoryPageEndsWhereARewindTookPlace(t *testing.T) {
 		t.Errorf("cursors = %q", cursors)
 	}
 
+	if len(page.Children) != 0 {
+		t.Errorf("children = %q", page.Children)
+	}
+
 	// A rewind to the start leaves nothing.
 	publishTranscriptTest(t, bridge, rewindTestRewound("c0"))
 	if page := rewound("c0"); page.Stale || !page.First || len(page.Frames) != 0 {
@@ -636,6 +640,72 @@ func TestAcpHistoryPageEndsWhereARewindTookPlace(t *testing.T) {
 	publishTranscriptTest(t, bridge, `{"jsonrpc":"2.0","id":"load","result":{}}`)
 	if page := rewound("c0"); !page.Stale {
 		t.Error("got a page of a replaced conversation")
+	}
+}
+
+func TestAcpHistoryNamesTheSubagentsARewindLeft(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	launch := func(parent, child string) {
+		t.Helper()
+		publishTranscriptTest(t, bridge, historyTestUpdate(parent, "subagent_update",
+			fmt.Sprintf(`"sessionId":%q,"title":%q,"state":{"state":"running"}`, child, child)))
+	}
+	launch("root", "early")
+	publishHistoryTurns(t, bridge, 0, 40, 100*1024)
+	publishHistoryCursors(t, bridge, 0, 40)
+	launch("early", "nested")
+	launch("root", "removed")
+	launch("removed", "below")
+	launch("other", "elsewhere")
+	publishTranscriptTest(t, bridge, rewindTestRewound("c30"))
+	launch("root", "since")
+
+	page := attachHistoryTest(t, bridge).request(acpHistoryRequest{Op: "page", Rewound: "c30"})
+	if page.First {
+		t.Fatal("the page has the start of the conversation, where the first subagent is")
+	}
+	// The page has none of them.
+	for _, frame := range page.Frames {
+		if strings.Contains(string(frame), "subagent_update") {
+			t.Errorf("the page has %s", frame)
+		}
+	}
+	if want := []string{"early", "nested", "since"}; !slices.Equal(page.Children, want) {
+		t.Errorf("children = %q, want %q", page.Children, want)
+	}
+	index := attachHistoryTest(t, bridge).request(acpHistoryRequest{Op: "index"})
+	other := attachHistoryTest(t, bridge).request(acpHistoryRequest{Op: "page", Epoch: index.Epoch, Before: &page.From})
+	if len(other.Children) != 0 {
+		t.Errorf("another page has children %q", other.Children)
+	}
+}
+
+func TestAcpHistoryDoesNotKnowWhatARewindToAnUnknownPlaceLeft(t *testing.T) {
+	bridge := newHistoryTestBridge(t)
+	publishHistoryTurns(t, bridge, 0, 10, 10)
+	publishHistoryCursors(t, bridge, 0, 10)
+	ask := func(request acpHistoryRequest) acpHistoryReply {
+		return attachHistoryTest(t, bridge).request(request)
+	}
+	epoch := ask(acpHistoryRequest{Op: "index"}).Epoch
+	publishTranscriptTest(t, bridge, rewindTestRewound("c5"))
+	if page := ask(acpHistoryRequest{Op: "page", Rewound: "c5"}); page.Stale {
+		t.Error("no page for a rewind to a place that is known")
+	}
+	publishTranscriptTest(t, bridge, rewindTestCursor("trimmed", `{"type":"user_message","messageId":"gone","position":"before"}`))
+	for _, cursor := range []string{"trimmed", "never announced"} {
+		publishTranscriptTest(t, bridge, rewindTestRewound(cursor))
+		page := ask(acpHistoryRequest{Op: "page", Rewound: cursor})
+		if !page.Stale {
+			t.Errorf("got a page of %d frames for %q", len(page.Frames), cursor)
+		}
+	}
+	// Nor what an earlier one left.
+	if page := ask(acpHistoryRequest{Op: "page", Rewound: "c5"}); !page.Stale {
+		t.Error("got a page for a rewind before that")
+	}
+	if kept := ask(acpHistoryRequest{Op: "index", Since: &epoch}).Kept; kept == nil || *kept != 0 {
+		t.Errorf("kept = %v", kept)
 	}
 }
 

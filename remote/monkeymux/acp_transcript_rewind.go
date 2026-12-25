@@ -207,16 +207,13 @@ func (b *acpBridge) rewindTranscriptLocked(sessionID string, data json.RawMessag
 		start, ok := placed[entry]
 		return ok && removed(start)
 	})
-	if !found {
-		cut = 0
+	epoch := acpTranscriptEpoch{sessionID: sessionID}
+	if found {
+		epoch.cursorID, epoch.kept, epoch.end = cursorID, cut, b.transcript.serial
+	} else {
 		b.noteTranscriptLossLocked(sessionID, nil)
 	}
-	b.beginEpochLocked(acpTranscriptEpoch{
-		sessionID: sessionID,
-		cursorID:  cursorID,
-		kept:      cut,
-		end:       b.transcript.serial,
-	})
+	b.beginEpochLocked(epoch)
 	// The cursors of what is gone go with it.
 	b.transcript.cursors = slices.DeleteFunc(b.transcript.cursors, func(cursor acpTranscriptCursor) bool {
 		unit, ok := units[acpTranscriptUnitKey{cursor.entity, cursor.entityID}]

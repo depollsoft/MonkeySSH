@@ -105,6 +105,9 @@ type acpHistoryReply struct {
 	// Parents has, for each subagent heard from in Frames and those above it,
 	// the session that started it, which can be on another page.
 	Parents map[string]string `json:"parents,omitempty"`
+	// Children are all subagents of the conversation, wherever they started. It
+	// comes with what a rewind left, so that a view knows which it removed.
+	Children []string `json:"children,omitempty"`
 }
 
 // acpTranscriptEpoch is what began an epoch: a load that replaced the
@@ -114,7 +117,8 @@ type acpTranscriptEpoch struct {
 	// kept is where what is gone begins.
 	kept uint64
 	// cursorID is what a rewind went back to, and end where it took place.
-	// What came later has positions from there on.
+	// What came later has positions from there on. A rewind to a place that is
+	// not kept here has no cursorID: what it left is not known, as after a load.
 	cursorID string
 	end      uint64
 }
@@ -660,6 +664,13 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 	first, last := acpHistoryPageSpans(spans, request)
 	_, whole := b.transcript.whole[request.SessionID]
 	reply := acpHistoryReply{Epoch: b.transcript.epoch, First: first == 0, Complete: whole}
+	if request.Rewound != "" {
+		for _, child := range b.childAssociations {
+			if belongs(child.Update.Child) {
+				reply.Children = append(reply.Children, child.Update.Child)
+			}
+		}
+	}
 	if first == last {
 		reply.From, reply.To = request.From, request.From
 		if request.Before != nil {

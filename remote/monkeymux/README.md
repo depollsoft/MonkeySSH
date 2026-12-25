@@ -517,7 +517,9 @@ rewind without starting over:
 - A page request with `rewound`, the cursor that a `session_rewound` named,
   returns the end of the conversation as that rewind left it, whatever came
   since. A client asks for it when the rewind went back to before what it has.
-  It needs no `epoch`.
+  It needs no `epoch`. `children` lists every subagent that is left, also those
+  that started before the page. The answer is `stale` when the bridge does not
+  have the place that the rewind went back to.
 
 The replay buffer is memory-only. Bridge metadata exposed by `list` and
 `status` contains bounded provider/session IDs, working directory, state,
