@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -2194,26 +2195,12 @@ func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.Ra
 		content = &windowContentSnapshot{}
 	}
 	cursor := fmt.Sprintf("term:%d", content.WrittenBytes)
-	if hasSince && content.WrittenBytes == sinceBytes && compiled == nil {
-		return orchestratorJSONOutcome(map[string]any{
-			"workspace":       session,
-			"window":          info,
-			"cursor":          cursor,
-			"writtenBytes":    content.WrittenBytes,
-			"unchanged":       true,
-			"screen":          "",
-			"lineCount":       0,
-			"totalLines":      content.TotalLines,
-			"width":           content.Width,
-			"height":          content.Height,
-			"cursorRow":       content.CursorRow,
-			"cursorCol":       content.CursorCol,
-			"alternateScreen": content.AlternateScreen,
-			"bracketedPaste":  content.BracketedPaste,
-		})
-	}
-
+	// Without a pattern, a caller that is up to date gets no screen again.
+	skipScreen := hasSince && content.WrittenBytes == sinceBytes && compiled == nil
 	outLines := content.Lines
+	if skipScreen {
+		outLines = nil
+	}
 	matchCount := 0
 	if compiled != nil {
 		outLines, matchCount = filterTerminalLinesByPattern(outLines, compiled, contextLines)
@@ -2233,13 +2220,15 @@ func (c *orchestratorClient) toolReadWindow(ctx context.Context, rawArgs json.Ra
 		"unchanged":       hasSince && content.WrittenBytes == sinceBytes,
 		"lineCount":       len(outLines),
 		"totalLines":      content.TotalLines,
-		"truncated":       truncated,
 		"width":           content.Width,
 		"height":          content.Height,
 		"cursorRow":       content.CursorRow,
 		"cursorCol":       content.CursorCol,
 		"alternateScreen": content.AlternateScreen,
 		"bracketedPaste":  content.BracketedPaste,
+	}
+	if !skipScreen {
+		result["truncated"] = truncated
 	}
 	if hasSince && content.WrittenBytes > sinceBytes {
 		result["newBytes"] = content.WrittenBytes - sinceBytes
@@ -2440,6 +2429,38 @@ func orchestratorWatchOutcome(resp acpOrchestratorWatchResponse) orchestratorToo
 	return orchestratorJSONOutcome(resp)
 }
 
+// parseOrchestratorWait checks what a caller asked to wait for and fills in the
+// defaults.
+func parseOrchestratorWait(rawMode, rawCondition, pattern string, maxPatternBytes int, quietSeconds *float64) (
+	mode string, condition string, quietSec float64, err error,
+) {
+	mode = cmp.Or(strings.ToLower(strings.TrimSpace(rawMode)), "any")
+	if mode != "any" && mode != "all" {
+		return "", "", 0, errors.New("`mode` must be \"any\" or \"all\"")
+	}
+	condition = cmp.Or(strings.ToLower(strings.TrimSpace(rawCondition)), "idle_or_blocked")
+	switch condition {
+	case "idle_or_blocked", "idle", "blocked", "changed", "closed":
+	case "pattern":
+		if strings.TrimSpace(pattern) == "" {
+			return "", "", 0, errors.New("`pattern` is required when `condition` is \"pattern\"")
+		}
+		if len(pattern) > maxPatternBytes {
+			return "", "", 0, fmt.Errorf("`pattern` is too long (max %d bytes)", maxPatternBytes)
+		}
+		if _, err := regexp.Compile(pattern); err != nil {
+			return "", "", 0, fmt.Errorf("invalid pattern: %w", err)
+		}
+	default:
+		return "", "", 0, fmt.Errorf("unsupported condition %q", condition)
+	}
+	quietSec = 2
+	if quietSeconds != nil {
+		quietSec = min(max(*quietSeconds, 0.5), 30)
+	}
+	return mode, condition, quietSec, nil
+}
+
 func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
 	if c.bridgeID == "" {
 		return orchestratorErrorOutcome("`watch_windows` async wakeup is supported for native ACP orchestrators; in a terminal window use `wait_for_windows`")
@@ -2487,36 +2508,10 @@ func (c *orchestratorClient) toolWatchWindows(ctx context.Context, rawArgs json.
 		}
 		return orchestratorWatchOutcome(resp)
 	case "start":
-		mode := strings.ToLower(strings.TrimSpace(args.Mode))
-		if mode == "" {
-			mode = "any"
-		}
-		if mode != "any" && mode != "all" {
-			return orchestratorErrorOutcome("`mode` must be \"any\" or \"all\"")
-		}
-		condition := strings.ToLower(strings.TrimSpace(args.Condition))
-		if condition == "" {
-			condition = "idle_or_blocked"
-		}
-		switch condition {
-		case "idle_or_blocked", "idle", "blocked", "pattern", "changed", "closed":
-		default:
-			return orchestratorErrorOutcome("unsupported condition %q", condition)
-		}
-		if condition == "pattern" {
-			if strings.TrimSpace(args.Pattern) == "" {
-				return orchestratorErrorOutcome("`pattern` is required when `condition` is \"pattern\"")
-			}
-			if len(args.Pattern) > orchestratorMaxPatternBytes {
-				return orchestratorErrorOutcome("`pattern` is too long (max %d bytes)", orchestratorMaxPatternBytes)
-			}
-			if _, err := regexp.Compile(args.Pattern); err != nil {
-				return orchestratorErrorOutcome("invalid pattern: %v", err)
-			}
-		}
-		quietSec := 2.0
-		if args.QuietSeconds != nil {
-			quietSec = min(max(*args.QuietSeconds, 0.5), 30)
+		mode, condition, quietSec, err := parseOrchestratorWait(
+			args.Mode, args.Condition, args.Pattern, orchestratorMaxPatternBytes, args.QuietSeconds)
+		if err != nil {
+			return orchestratorErrorOutcome("%v", err)
 		}
 		timeoutSec := orchestratorDefaultWatchTimeout
 		if args.TimeoutSeconds != nil {
@@ -3001,33 +2996,10 @@ func (c *orchestratorClient) toolWaitForWindows(ctx context.Context, rawArgs jso
 	if len(rawArgs) > 0 && json.Unmarshal(rawArgs, &args) != nil {
 		return orchestratorErrorOutcome("invalid arguments")
 	}
-	mode := strings.ToLower(strings.TrimSpace(args.Mode))
-	if mode == "" {
-		mode = "any"
-	}
-	if mode != "any" && mode != "all" {
-		return orchestratorErrorOutcome("`mode` must be \"any\" or \"all\"")
-	}
-	condition := strings.ToLower(strings.TrimSpace(args.Condition))
-	if condition == "" {
-		condition = "idle_or_blocked"
-	}
-	switch condition {
-	case "idle_or_blocked", "idle", "blocked", "pattern", "changed", "closed":
-	default:
-		return orchestratorErrorOutcome("unsupported condition %q", condition)
-	}
-	if condition == "pattern" && strings.TrimSpace(args.Pattern) == "" {
-		return orchestratorErrorOutcome("`pattern` is required when `condition` is \"pattern\"")
-	}
-	if condition == "pattern" {
-		if _, err := regexp.Compile(args.Pattern); err != nil {
-			return orchestratorErrorOutcome("invalid pattern: %v", err)
-		}
-	}
-	quietSec := 2.0
-	if args.QuietSeconds != nil {
-		quietSec = min(max(*args.QuietSeconds, 0.5), 30)
+	mode, condition, quietSec, err := parseOrchestratorWait(
+		args.Mode, args.Condition, args.Pattern, math.MaxInt, args.QuietSeconds)
+	if err != nil {
+		return orchestratorErrorOutcome("%v", err)
 	}
 	timeoutSec := 30.0
 	if args.TimeoutSeconds != nil {
