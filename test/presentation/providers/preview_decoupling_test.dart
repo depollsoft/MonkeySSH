@@ -26,19 +26,11 @@ import '../../helpers/fake_ssh_service.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../support/fake_acp_session_manager.dart';
+import '../../support/settings_import_test_helpers.dart';
 
 class _MockKeyRepository extends Mock implements KeyRepository {}
 
 class _MockKnownHostsRepository extends Mock implements KnownHostsRepository {}
-
-class _StaticTerminalThemeSettingsNotifier
-    extends TerminalThemeSettingsNotifier {
-  @override
-  TerminalThemeSettings build() => const TerminalThemeSettings(
-    lightThemeId: 'default-light',
-    darkThemeId: 'default-dark',
-  );
-}
 
 /// A container over fake services whose hosts all connect at once.
 ProviderContainer _createContainer() {
@@ -74,7 +66,7 @@ ProviderContainer _createContainer() {
         (ref) => Future.value(TerminalThemes.all),
       ),
       terminalThemeSettingsProvider.overrideWith(
-        _StaticTerminalThemeSettingsNotifier.new,
+        StaticTerminalThemeSettingsNotifier.new,
       ),
       monetizationStateProvider.overrideWith((ref) => Stream.value(freeState)),
     ],
@@ -225,7 +217,7 @@ void main() {
             (ref) => Future.value(TerminalThemes.all),
           ),
           terminalThemeSettingsProvider.overrideWith(
-            _StaticTerminalThemeSettingsNotifier.new,
+            StaticTerminalThemeSettingsNotifier.new,
           ),
         ],
       );

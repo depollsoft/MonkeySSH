@@ -24,17 +24,8 @@ import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/test_fixtures.dart';
 
-class _AlwaysEnabledWakeLockNotifier extends BooleanSettingsNotifier {
-  _AlwaysEnabledWakeLockNotifier()
-    : super(SettingKeys.terminalWakeLock, defaultValue: true);
-
-  @override
-  bool build() => true;
-}
-
-class _AlwaysEnabledSharedClipboardNotifier extends BooleanSettingsNotifier {
-  _AlwaysEnabledSharedClipboardNotifier()
-    : super(SettingKeys.sharedClipboard, defaultValue: true);
+class _AlwaysOnNotifier extends BooleanSettingsNotifier {
+  _AlwaysOnNotifier(super.key) : super(defaultValue: true);
 
   @override
   bool build() => true;
@@ -513,11 +504,11 @@ void main() {
               tmuxServiceProvider.overrideWithValue(mockTmuxService),
               terminalWakeLockServiceProvider.overrideWithValue(wakeLock),
               terminalWakeLockNotifierProvider.overrideWith(
-                _AlwaysEnabledWakeLockNotifier.new,
+                () => _AlwaysOnNotifier(SettingKeys.terminalWakeLock),
               ),
               sharedClipboardProvider.overrideWith((ref) => Future.value(true)),
               sharedClipboardNotifierProvider.overrideWith(
-                _AlwaysEnabledSharedClipboardNotifier.new,
+                () => _AlwaysOnNotifier(SettingKeys.sharedClipboard),
               ),
               sharedClipboardLocalReadProvider.overrideWith(
                 (ref) => Future.value(false),
