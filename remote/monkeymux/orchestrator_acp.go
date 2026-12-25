@@ -760,6 +760,7 @@ func (b *acpBridge) observeSessionOptionsUpdateLocked(sessionID, kind string, pa
 	case "config_option_update":
 		if len(notification.Update.ConfigOptions) > 0 {
 			opts.mergeConfigOptions(notification.Update.ConfigOptions)
+			b.lastConfigUpdate = acpConfigOptionUpdate{sessionID, b.optionsSeq + 1, notification.Update.ConfigOptions}
 			changed = true
 		}
 	}
@@ -767,6 +768,14 @@ func (b *acpBridge) observeSessionOptionsUpdateLocked(sessionID, kind string, pa
 		b.sessionOptions[sessionID] = opts
 		b.bumpOptionsUpdateLocked()
 	}
+}
+
+// acpConfigOptionUpdate is what an agent reported about its options without
+// being asked. seq is the bridge's optionsSeq from that update on.
+type acpConfigOptionUpdate struct {
+	sessionID string
+	seq       uint64
+	options   []json.RawMessage
 }
 
 func (b *acpBridge) bumpOptionsUpdateLocked() {

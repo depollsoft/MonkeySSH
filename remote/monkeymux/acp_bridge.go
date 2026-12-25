@@ -527,6 +527,7 @@ type acpBridge struct {
 	sessionSetupOrder           []string
 	sessionOptionRequests       map[string]acpSessionOptionRequest
 	optionsSeq                  uint64
+	lastConfigUpdate            acpConfigOptionUpdate
 	optionsUpdateCh             chan struct{}
 	orchestratorWatches         *orchestratorWatchState
 	customInstructions          *acpCustomInstructionsBridgeState

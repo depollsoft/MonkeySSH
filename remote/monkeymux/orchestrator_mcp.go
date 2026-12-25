@@ -1042,8 +1042,12 @@ func parseSingleOrchestratorKey(key string) ([]byte, error) {
 	}
 	rest, isAlt := cutKeyModifierPrefix(key, "Alt+", "alt+", "ALT+", "Alt-", "alt-", "ALT-")
 	if !isAlt {
-		if rest, isAlt = cutKeyModifierPrefix(key, "M-", "m-"); isAlt && !isSingleOrchestratorKey(rest) {
-			return []byte(key), nil
+		if rest, short := cutKeyModifierPrefix(key, "M-", "m-"); short {
+			inner, err := parseSingleOrchestratorKey(rest)
+			if err != nil || string(inner) == rest && utf8.RuneCountInString(rest) != 1 {
+				return []byte(key), nil
+			}
+			return append([]byte{0x1b}, inner...), nil
 		}
 	}
 	if isAlt {
@@ -1060,14 +1064,6 @@ func parseSingleOrchestratorKey(key string) ([]byte, error) {
 		return append([]byte{0x1b}, inner...), nil
 	}
 	return []byte(key), nil
-}
-
-func isSingleOrchestratorKey(key string) bool {
-	if utf8.RuneCountInString(key) == 1 {
-		return true
-	}
-	parsed, err := parseSingleOrchestratorKey(key)
-	return err == nil && string(parsed) != key
 }
 
 func cutKeyModifierPrefix(value string, prefixes ...string) (string, bool) {

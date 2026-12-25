@@ -374,16 +374,31 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 				var answer struct {
 					ConfigOptions []json.RawMessage `json:"configOptions"`
 				}
+				kept, reported := false, false
 				if json.Unmarshal(raw, &answer) == nil && len(answer.ConfigOptions) > 0 {
 					b.mu.Lock()
 					cur := b.sessionOptions[sessionID]
 					cur.mergeConfigOptions(answer.ConfigOptions)
 					b.sessionOptions[sessionID] = cur
 					b.mu.Unlock()
-					if _, kept, isBool, ok := findHandoffConfigOptionCurrent(answer.ConfigOptions, opt.id); ok && isBool && kept != boolVal {
-						return fmt.Errorf("%s did not set config option %q to %t (kept %t)",
-							label, handoffClip(opt.id, handoffMaxModelLabelClip), boolVal, kept)
+					if _, value, isBool, ok := findHandoffConfigOptionCurrent(answer.ConfigOptions, opt.id); ok && isBool {
+						kept, reported = value, true
 					}
+				}
+				for seen := beforeSeq; !reported && b.waitOptionsUpdate(ctx, seen); {
+					b.mu.Lock()
+					seen = b.optionsSeq
+					update := b.lastConfigUpdate
+					b.mu.Unlock()
+					if update.sessionID != sessionID || update.seq <= beforeSeq {
+						continue
+					}
+					_, value, isBool, ok := findHandoffConfigOptionCurrent(update.options, opt.id)
+					kept, reported = value, ok && isBool
+				}
+				if reported && kept != boolVal {
+					return fmt.Errorf("%s did not set config option %q to %t (kept %t)",
+						label, handoffClip(opt.id, handoffMaxModelLabelClip), boolVal, kept)
 				}
 				b.mu.Lock()
 				cur := b.sessionOptions[sessionID]

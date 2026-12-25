@@ -930,15 +930,15 @@ type mcpUiServerEntry struct {
 	httpProxy *mcpUiHTTPProxy
 }
 
-// usage reports whether the agent holds the server's proxy open, and when it
-// last sent a request to an HTTP one.
+// usage reports whether the agent holds the server's proxy or a request to it
+// open, and when it last sent a request to an HTTP one.
 func (e *mcpUiServerEntry) usage() (connected bool, lastRequest int64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.httpProxy != nil {
-		lastRequest = e.httpProxy.lastRequest.Load()
+		return e.httpProxy.openRequests.Load() > 0, e.httpProxy.lastRequest.Load()
 	}
-	return e.stdioConn != nil, lastRequest
+	return e.stdioConn != nil, 0
 }
 
 func (e *mcpUiServerEntry) setSessionID(sessionID string) {
@@ -1970,6 +1970,7 @@ type mcpUiHTTPProxy struct {
 	protocolVersion string
 	rpcSeq          atomic.Uint64
 	lastRequest     atomic.Int64
+	openRequests    atomic.Int64
 	closeOnce       sync.Once
 }
 
@@ -2122,6 +2123,8 @@ func (p *mcpUiHTTPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	p.openRequests.Add(1)
+	defer p.openRequests.Add(-1)
 	p.lastRequest.Store(time.Now().UnixNano())
 	p.recordSessionHeaders(r.Header, nil)
 
@@ -2662,15 +2665,23 @@ func runMcpStdioProxy(
 	}
 
 	childStdoutDone := make(chan struct{})
+	childOutput := &timedReader{Reader: childStdout}
 	childDone := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
 		close(childDone)
-		// A process the child left behind may hold its stdout open.
-		select {
-		case <-childStdoutDone:
-		case <-time.After(mcpProxyChildStopGrace):
-			_ = childStdout.Close()
+		// A process the child left behind may hold its stdout open. A slow agent
+		// is not a reason to close it, only a read that finds nothing.
+		for {
+			select {
+			case <-childStdoutDone:
+				return
+			case <-time.After(mcpProxyChildStopGrace):
+			}
+			if childOutput.waited() >= mcpProxyChildStopGrace {
+				_ = childStdout.Close()
+				return
+			}
 		}
 	}()
 
@@ -2787,7 +2798,7 @@ func runMcpStdioProxy(
 	go func() {
 		defer close(childStdoutDone)
 		defer shutdown()
-		reader := bufio.NewReader(childStdout)
+		reader := bufio.NewReader(childOutput)
 		for {
 			line, err := readBoundedProtocolLine(reader, mcpUiMaxProxyFrameBytes)
 			if len(line) > 0 {
@@ -2876,6 +2887,26 @@ func runMcpStdioProxy(
 	<-childStdoutDone
 	<-bridgeDone
 	return nil
+}
+
+// timedReader knows how long its current Read has been waiting for data.
+type timedReader struct {
+	io.Reader
+	readSince atomic.Int64
+}
+
+func (r *timedReader) Read(p []byte) (int, error) {
+	r.readSince.Store(time.Now().UnixNano())
+	defer r.readSince.Store(0)
+	return r.Reader.Read(p)
+}
+
+func (r *timedReader) waited() time.Duration {
+	since := r.readSince.Load()
+	if since == 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, since))
 }
 
 func tryRouteBridgeRPCResponse(

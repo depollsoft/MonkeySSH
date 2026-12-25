@@ -590,11 +590,20 @@ func TestMcpUiServersStayWrappedHoweverOftenASessionIsSetUp(t *testing.T) {
 		{"name":"files","command":"files-mcp","args":[],"env":[]},
 		{"type":"http","name":"web","url":"http://127.0.0.1:1/mcp","headers":[]}]}}`)
 
+	requestStarted, endRequest := make(chan struct{}, 1), make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		requestStarted <- struct{}{}
+		<-endRequest
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(func() { close(endRequest) })
+	request = bytes.ReplaceAll(request, []byte("http://127.0.0.1:1"), []byte(upstream.URL))
+
 	var inUse []*mcpUiServerEntry
 	for i := range mcpUiMaxServersPerBridge {
 		id := fmt.Sprintf("load-%d", i)
 		rewritten, _ := bridge.rewriteSessionMcpServers(request, "session/load", id)
-		if bytes.Contains(rewritten, []byte("files-mcp")) || bytes.Contains(rewritten, []byte("127.0.0.1:1/")) {
+		if bytes.Contains(rewritten, []byte("files-mcp")) || bytes.Contains(rewritten, []byte(upstream.URL+"/")) {
 			t.Fatalf("session setup %d reached the agent without the MCP proxies", i)
 		}
 		if i == 0 {
@@ -602,6 +611,12 @@ func TestMcpUiServersStayWrappedHoweverOftenASessionIsSetUp(t *testing.T) {
 			for _, entry := range state.byID {
 				inUse = append(inUse, entry)
 				if entry.httpProxy != nil {
+					go func() {
+						if response, err := http.Get(entry.httpProxy.localURL()); err == nil {
+							_ = response.Body.Close()
+						}
+					}()
+					<-requestStarted
 					entry.httpProxy.lastRequest.Store(1)
 					continue
 				}
@@ -980,7 +995,7 @@ func TestMcpUiStdioProxyDeliversTheLastOutputOfAServerThatExits(t *testing.T) {
 	if err := runMcpStdioProxy(sockPath, entry.token, agentIn, auditAcpWriteCloser{write: func(data []byte) (int, error) {
 		if agentOut.Len() == 0 {
 			// The server exits while the agent takes in its first line.
-			time.Sleep(250 * time.Millisecond)
+			time.Sleep(mcpProxyChildStopGrace + 250*time.Millisecond)
 		}
 		return agentOut.Write(data)
 	}}, io.Discard); err != nil {

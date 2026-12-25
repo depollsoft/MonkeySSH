@@ -257,6 +257,12 @@ func TestParseOrchestratorKeySequence(t *testing.T) {
 	if _, err := parseOrchestratorKeySequence(nil); err == nil {
 		t.Fatal("expected error for empty keys")
 	}
+	// Each prefix used to double the work.
+	prefixes := strings.Repeat("M-", 64)
+	if seq, err := parseOrchestratorKeySequence([]string{prefixes + "x", prefixes + "text"}); err != nil ||
+		string(seq[0]) != strings.Repeat("\x1b", 64)+"x" || string(seq[1]) != prefixes+"text" {
+		t.Fatalf("nested Alt = %q, %v", seq, err)
+	}
 	if _, err := parseOrchestratorKeySequence([]string{"Ctrl+invalid"}); err == nil {
 		t.Fatal("expected error for invalid Ctrl key")
 	}
