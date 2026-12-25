@@ -94,30 +94,49 @@ ProviderContainer _container(
   return container;
 }
 
+Widget _chat({
+  bool embedded = false,
+  VoidCallback? onExitEmbedded,
+  AcpComposerFocusController? focus,
+}) {
+  final key = fakeAcpKey();
+  return AgentChatScreen(
+    hostId: key.hostId,
+    providerId: key.providerId,
+    bridgeId: key.bridgeId,
+    acpSessionId: key.acpSessionId,
+    connectOnMount: false,
+    embedded: embedded,
+    onExitEmbedded: onExitEmbedded,
+    composerFocusController: focus,
+    attachmentActionsBuilder: (_, _) => const AcpComposerAttachmentActions(),
+  );
+}
+
 Widget _app(
   ProviderContainer container, {
   bool showChat = true,
   bool shares = false,
-}) {
-  final key = fakeAcpKey();
-  return UncontrolledProviderScope(
-    container: container,
-    child: MaterialApp(
-      navigatorKey: shares ? appNavigatorKey : null,
-      builder: shares ? (_, child) => IncomingShareBridge(child: child!) : null,
-      home: showChat
-          ? AgentChatScreen(
-              hostId: key.hostId,
-              providerId: key.providerId,
-              bridgeId: key.bridgeId,
-              acpSessionId: key.acpSessionId,
-              connectOnMount: false,
-              attachmentActionsBuilder: (_, _) =>
-                  const AcpComposerAttachmentActions(),
-            )
-          : const SizedBox(),
-    ),
-  );
+}) => UncontrolledProviderScope(
+  container: container,
+  child: MaterialApp(
+    navigatorKey: shares ? appNavigatorKey : null,
+    builder: shares ? (_, child) => IncomingShareBridge(child: child!) : null,
+    home: showChat ? _chat() : const SizedBox(),
+  ),
+);
+
+const _shareChannel = MethodChannel('xyz.depollsoft.monkeyssh/incoming_share');
+
+/// Brings the app to the front and answers its requests for shares.
+void _mockShares(
+  WidgetTester tester,
+  Future<Object?>? Function(MethodCall call) handler,
+) {
+  final messenger = tester.binding.defaultBinaryMessenger
+    ..setMockMethodCallHandler(_shareChannel, handler);
+  addTearDown(() => messenger.setMockMethodCallHandler(_shareChannel, null));
+  tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
 }
 
 Iterable<String> _savedDraftKeys(MemorySettingsService settings) =>
@@ -138,19 +157,11 @@ void registerWidgetAgentChatScreenDraftTests() {
           sessions: [fakeAcpSession(title: 'Target chat')],
         );
         addTearDown(manager.dispose);
-        const channel = MethodChannel(
-          'xyz.depollsoft.monkeyssh/incoming_share',
-        );
-        final messenger = tester.binding.defaultBinaryMessenger;
         final shared = '${prefix}date';
         var pulls = 0;
-        messenger.setMockMethodCallHandler(
-          channel,
+        _mockShares(
+          tester,
           (_) async => ++pulls == 1 ? {'text': shared} : null,
-        );
-        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
         );
         await tester.pumpWidget(
           _app(
@@ -219,10 +230,6 @@ void registerWidgetAgentChatScreenDraftTests() {
           ],
         );
         addTearDown(manager.dispose);
-        const channel = MethodChannel(
-          'xyz.depollsoft.monkeyssh/incoming_share',
-        );
-        final messenger = tester.binding.defaultBinaryMessenger;
         final shares = <Map<String, Object>>[
           {
             'name': 'shot.png',
@@ -231,15 +238,11 @@ void registerWidgetAgentChatScreenDraftTests() {
           },
         ];
         var pulls = 0;
-        messenger.setMockMethodCallHandler(channel, (call) async {
+        _mockShares(tester, (call) async {
           expect(call.method, 'take');
           pulls++;
           return shares.isEmpty ? null : shares.removeAt(0);
         });
-        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
         await tester.pumpWidget(
           _app(
             _container(MemorySettingsService(), manager, auth: auth),
@@ -302,8 +305,8 @@ void registerWidgetAgentChatScreenDraftTests() {
         expect(manager.prompts, isEmpty);
 
         shares.add({'text': 'Another detail'});
-        await messenger.handlePlatformMessage(
-          channel.name,
+        await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+          _shareChannel.name,
           const StandardMethodCodec().encodeMethodCall(
             const MethodCall('available'),
           ),
@@ -328,23 +331,15 @@ void registerWidgetAgentChatScreenDraftTests() {
         final auth = TestAuthStateNotifier(AuthState.locked);
         final manager = _PromptRecordingManager();
         addTearDown(manager.dispose);
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
-        const channel = MethodChannel(
-          'xyz.depollsoft.monkeyssh/incoming_share',
-        );
-        final messenger = tester.binding.defaultBinaryMessenger;
         var pulls = 0;
-        messenger.setMockMethodCallHandler(
-          channel,
+        _mockShares(
+          tester,
           (_) async => switch (++pulls) {
             1 => {'text': 'pending link'},
             2 => {'text': 'next item'},
             _ => null,
           },
         );
-        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
         // Deliberately keep the root navigator alive across auth changes.
         await tester.pumpWidget(
@@ -436,20 +431,12 @@ void registerWidgetAgentChatScreenDraftTests() {
         );
         addTearDown(manager.dispose);
         var now = DateTime(2026);
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
-        const channel = MethodChannel(
-          'xyz.depollsoft.monkeyssh/incoming_share',
-        );
-        final messenger = tester.binding.defaultBinaryMessenger;
         var pulls = 0;
-        messenger.setMockMethodCallHandler(
-          channel,
+        _mockShares(
+          tester,
           (_) async =>
               ++pulls == 1 ? {'text': 'share', 'remainingMs': 60000} : null,
         );
-        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
         await tester.pumpWidget(
           _app(
             _container(
@@ -511,19 +498,11 @@ void registerWidgetAgentChatScreenDraftTests() {
           sessions: [fakeAcpSession(title: 'Active agent')],
         );
         addTearDown(manager.dispose);
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
-        const channel = MethodChannel(
-          'xyz.depollsoft.monkeyssh/incoming_share',
-        );
-        final messenger = tester.binding.defaultBinaryMessenger;
         final shares = ['one', 'two'];
-        messenger.setMockMethodCallHandler(
-          channel,
+        _mockShares(
+          tester,
           (_) async => shares.isEmpty ? null : {'text': shares.removeAt(0)},
         );
-        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
         await tester.pumpWidget(
           _app(
             _container(MemorySettingsService(), manager, auth: auth),
@@ -556,26 +535,17 @@ void registerWidgetAgentChatScreenDraftTests() {
           sessions: [fakeAcpSession(title: 'Embedded agent')],
         );
         addTearDown(manager.dispose);
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
-        const channel = MethodChannel(
-          'xyz.depollsoft.monkeyssh/incoming_share',
-        );
-        final messenger = tester.binding.defaultBinaryMessenger;
         var pulls = 0;
-        messenger.setMockMethodCallHandler(
-          channel,
+        _mockShares(
+          tester,
           (_) async => switch (++pulls) {
             1 => {'text': 'first item'},
             2 => {'text': 'second item'},
             _ => null,
           },
         );
-        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
         final visible = ValueNotifier(true);
         addTearDown(visible.dispose);
-        final key = fakeAcpKey();
         await tester.pumpWidget(
           UncontrolledProviderScope(
             container: _container(MemorySettingsService(), manager, auth: auth),
@@ -586,16 +556,9 @@ void registerWidgetAgentChatScreenDraftTests() {
                 body: ValueListenableBuilder(
                   valueListenable: visible,
                   builder: (_, showing, _) => showing
-                      ? AgentChatScreen(
-                          hostId: key.hostId,
-                          providerId: key.providerId,
-                          bridgeId: key.bridgeId,
-                          acpSessionId: key.acpSessionId,
-                          connectOnMount: false,
+                      ? _chat(
                           embedded: true,
                           onExitEmbedded: () => visible.value = false,
-                          attachmentActionsBuilder: (_, _) =>
-                              const AcpComposerAttachmentActions(),
                         )
                       : const SizedBox.shrink(),
                 ),
@@ -631,19 +594,11 @@ void registerWidgetAgentChatScreenDraftTests() {
           sessions: [fakeAcpSession(title: 'Current agent')],
         );
         addTearDown(manager.dispose);
-        const channel = MethodChannel(
-          'xyz.depollsoft.monkeyssh/incoming_share',
-        );
-        final messenger = tester.binding.defaultBinaryMessenger;
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
         final shares = ['discard this', 'next share'];
-        messenger.setMockMethodCallHandler(
-          channel,
+        _mockShares(
+          tester,
           (_) async => shares.isEmpty ? null : {'text': shares.removeAt(0)},
         );
-        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
         await tester.pumpWidget(
           _app(
             _container(MemorySettingsService(), manager, auth: auth),
@@ -651,20 +606,9 @@ void registerWidgetAgentChatScreenDraftTests() {
             showChat: false,
           ),
         );
-        final key = fakeAcpKey();
         unawaited(
           appNavigatorKey.currentState!.push<void>(
-            MaterialPageRoute(
-              builder: (_) => AgentChatScreen(
-                hostId: key.hostId,
-                providerId: key.providerId,
-                bridgeId: key.bridgeId,
-                acpSessionId: key.acpSessionId,
-                connectOnMount: false,
-                attachmentActionsBuilder: (_, _) =>
-                    const AcpComposerAttachmentActions(),
-              ),
-            ),
+            MaterialPageRoute(builder: (_) => _chat()),
           ),
         );
         await tester.pumpAndSettle();
@@ -738,23 +682,11 @@ void registerWidgetAgentChatScreenDraftTests() {
       final firstRun = _PromptRecordingManager(sessions: [fakeAcpSession()]);
       addTearDown(firstRun.dispose);
       final focus = AcpComposerFocusController();
-      final key = fakeAcpKey();
       final container = _container(settings, firstRun);
       await tester.pumpWidget(
         UncontrolledProviderScope(
           container: container,
-          child: MaterialApp(
-            home: AgentChatScreen(
-              hostId: key.hostId,
-              providerId: key.providerId,
-              bridgeId: key.bridgeId,
-              acpSessionId: key.acpSessionId,
-              connectOnMount: false,
-              composerFocusController: focus,
-              attachmentActionsBuilder: (_, _) =>
-                  const AcpComposerAttachmentActions(),
-            ),
-          ),
+          child: MaterialApp(home: _chat(focus: focus)),
         ),
       );
       await tester.pumpAndSettle();

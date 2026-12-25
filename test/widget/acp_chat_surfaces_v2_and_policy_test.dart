@@ -17,7 +17,6 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
-import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -38,29 +37,13 @@ import '../helpers/platform_channel_recorder.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/acp_elicitation_forms.dart';
 import '../support/fake_acp_session_manager.dart';
+import '../support/handoff_agents.dart';
 import '../support/memory_settings_service.dart';
 
 class _MockSshService extends Mock implements SshService {}
 
 class _MockLaunchPreferences extends Mock
     implements HostCliLaunchPreferencesService {}
-
-class _StubHostRepository extends Fake implements HostRepository {
-  @override
-  Stream<HostAgentFeatures> watchAgentFeatures(int hostId) =>
-      Stream.value(const HostAgentFeatures());
-}
-
-class _FixedHandoffAgents implements AcpHandoffAgents {
-  const _FixedHandoffAgents(this.agents);
-  final List<AcpHandoffAgent> agents;
-
-  @override
-  Future<List<AcpHandoffAgent>> list(
-    int hostId, {
-    required bool startInYoloMode,
-  }) async => agents;
-}
 
 class _HandoffPolicyManager extends FakeAcpSessionManager {
   _HandoffPolicyManager({super.sessions});
@@ -117,7 +100,7 @@ Widget _wrapChat(
       hostCliLaunchPreferencesServiceProvider.overrideWithValue(
         launchPreferences,
       ),
-      hostRepositoryProvider.overrideWithValue(_StubHostRepository()),
+      hostRepositoryProvider.overrideWithValue(StubHostRepository()),
       ...extraOverrides,
     ],
     child: MaterialApp(
@@ -353,7 +336,7 @@ void main() {
               acpHandoffServiceProvider.overrideWithValue(
                 AcpHandoffService(
                   manager: emptyManager,
-                  agents: const _FixedHandoffAgents(handoffAgents),
+                  agents: const FixedHandoffAgents(handoffAgents),
                   isEnabledForHost: (_) => true,
                 ),
               ),
@@ -394,7 +377,7 @@ void main() {
               acpHandoffServiceProvider.overrideWithValue(
                 AcpHandoffService(
                   manager: activeManager,
-                  agents: const _FixedHandoffAgents(handoffAgents),
+                  agents: const FixedHandoffAgents(handoffAgents),
                   isEnabledForHost: (_) => false,
                 ),
               ),
