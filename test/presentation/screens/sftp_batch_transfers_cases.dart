@@ -33,6 +33,9 @@ class _BusyServer extends InMemorySftpClient {
   /// Requests answered before the connection drops.
   int? answersBeforeDrop;
 
+  /// Requests that a lost connection still applies, without an answer.
+  int appliedUnanswered = 0;
+
   int openHandles = 0;
   int peakHandles = 0;
   int refusedOpens = 0;
@@ -57,8 +60,11 @@ class _BusyServer extends InMemorySftpClient {
     }
     await Future<void>.delayed(_roundTrip);
     if (answersBeforeDrop case final left?) {
-      // ignore: only_throw_errors, dartssh2 models closed channels this way.
-      if (left <= 0) throw SftpAbortError('SFTP channel closed');
+      if (left <= 0) {
+        if (appliedUnanswered-- > 0) await apply();
+        // ignore: only_throw_errors, dartssh2 models closed channels this way.
+        throw SftpAbortError('SFTP channel closed');
+      }
       answersBeforeDrop = left - 1;
     }
     return apply();
@@ -300,6 +306,17 @@ Future<Directory> _download(WidgetTester tester) async {
   return saved;
 }
 
+/// Names that the open results list calls done.
+Set<String> _doneIn(Iterable<String> names) => {
+  for (final name in names)
+    if (find.bySemanticsLabel('$name, Done').evaluate().isNotEmpty) name,
+};
+
+Future<void> _openDetails(WidgetTester tester) async {
+  tester.widget<SnackBarAction>(find.byType(SnackBarAction).first).onPressed();
+  await tester.pumpAndSettle();
+}
+
 List<String> _namesIn(Directory directory) =>
     [for (final entry in directory.listSync()) entry.uri.pathSegments.last]
       ..sort();
@@ -511,51 +528,162 @@ void registerPresentationScreensSftpBatchTransfersTests() {
           reason: 'at $at ms',
         );
         expect(server.openHandles, 0);
+        if (uploaded < many.length) {
+          await _openDetails(tester);
+          expect(_doneIn(many), {
+            for (final name in many)
+              if (listEquals(server.files['$_home/$name'], bytesOf(name))) name,
+          }, reason: 'at $at ms');
+        }
         await tester.pumpWidget(const SizedBox.shrink());
       }
     });
 
-    testWidgets('a dropped connection never calls a partial upload done', (
+    for (final (posixRename, unanswered) in [
+      (true, 0),
+      (true, 16),
+      (false, 0),
+      (false, 16),
+    ]) {
+      testWidgets('a dropped connection leaves no partial replacement, '
+          'posix-rename: $posixRename, applied unanswered: $unanswered', (
+        tester,
+      ) async {
+        var everDone = 0;
+        for (var answers = 3; answers < 260; answers += 11) {
+          final server = _BusyServer()..posixRename = posixRename;
+          for (final name in many.skip(20)) {
+            server.writeFile('$_home/$name', [0]);
+          }
+          _usePicker(
+            _Picker(files: [for (final n in many) _localFile(n, bytesOf(n))]),
+          );
+          await _pumpBrowser(tester, server);
+          server
+            ..answersBeforeDrop = answers
+            ..appliedUnanswered = unanswered;
+          await _upload(tester);
+          await _openDetails(tester);
+          final done = _doneIn(many);
+          var missing = 0;
+          for (final (index, name) in many.indexed) {
+            final now = server.files['$_home/$name'];
+            if (done.contains(name)) {
+              expect(now, bytesOf(name), reason: '$name after $answers');
+            } else if (index >= 20) {
+              if (now == null) {
+                missing++;
+                continue;
+              }
+              // Replaced files keep their old or their new content.
+              expect(
+                listEquals(now, [0]) || listEquals(now, bytesOf(name)),
+                isTrue,
+                reason: '$name after $answers: $now',
+              );
+            }
+          }
+          // Without posix-rename the original is moved aside for a moment, and
+          // a connection lost right then leaves it there: never more than one.
+          expect(
+            missing,
+            lessThanOrEqualTo(posixRename ? 0 : 1),
+            reason: 'after $answers',
+          );
+          final aside = server.files.entries.where(
+            (entry) =>
+                entry.key.endsWith('/orig') && listEquals(entry.value, [0]),
+          );
+          expect(
+            aside.length,
+            greaterThanOrEqualTo(missing),
+            reason: 'after $answers',
+          );
+          expect(done.length, lessThan(many.length));
+          everDone += done.length;
+          await tester.pumpWidget(const SizedBox.shrink());
+        }
+        expect(everDone, isPositive);
+      });
+    }
+
+    Future<void> startDelete(WidgetTester tester, _BusyServer server) async {
+      for (final name in [...many, 'keep.txt']) {
+        server.writeFile('$_home/$name', bytesOf(name));
+      }
+      await _pumpBrowser(tester, server);
+      await _selectFiles(tester, many);
+      await tester.tap(find.widgetWithText(TextButton, 'Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+    }
+
+    testWidgets('Cancel names exactly the files that were deleted', (
       tester,
     ) async {
-      var everDone = 0;
-      for (var answers = 3; answers < 150; answers += 7) {
+      final counts = <int>{};
+      for (var at = 0; at < 8; at++) {
         final server = _BusyServer();
-        for (final name in many.skip(20)) {
-          server.writeFile('$_home/$name', [0]);
+        await startDelete(tester, server);
+        await tester.pump();
+        for (var i = 0; i < at; i++) {
+          await tester.pump(const Duration(milliseconds: 1));
         }
-        _usePicker(
-          _Picker(files: [for (final n in many) _localFile(n, bytesOf(n))]),
+        final cancel = find.widgetWithText(OutlinedButton, 'Cancel');
+        if (cancel.evaluate().isNotEmpty) await tester.tap(cancel);
+        await _finishBatch(tester);
+
+        final gone = {
+          for (final name in many)
+            if (!server.files.containsKey('$_home/$name')) name,
+        };
+        counts.add(gone.length);
+        expect(server.files['$_home/keep.txt'], bytesOf('keep.txt'));
+        expect(
+          find.text(
+            gone.length == many.length
+                ? 'Deleted 40 files'
+                : 'Deleted ${gone.length} of 40 files. Cancelled.',
+          ),
+          findsOneWidget,
+          reason: 'at $at ms',
         );
-        await _pumpBrowser(tester, server);
-        server.answersBeforeDrop = answers;
-        await _upload(tester);
-        final details = tester.widget<SnackBarAction>(
-          find.byType(SnackBarAction).first,
-        );
-        details.onPressed();
-        await tester.pumpAndSettle();
-        var done = 0;
-        for (final (index, name) in many.indexed) {
-          final now = server.files['$_home/$name'];
-          if (find.bySemanticsLabel('$name, Done').evaluate().isNotEmpty) {
-            done++;
-            expect(now, bytesOf(name), reason: '$name after $answers');
-          } else if (index >= 20) {
-            // Replaced files keep their old or their new content.
-            expect(
-              listEquals(now, [0]) || listEquals(now, bytesOf(name)),
-              isTrue,
-              reason: '$name after $answers: $now',
-            );
-          }
-        }
-        expect(done, lessThan(many.length));
-        everDone += done;
+        await _openDetails(tester);
+        expect(_doneIn(many), gone, reason: 'at $at ms');
         await tester.pumpWidget(const SizedBox.shrink());
       }
-      expect(everDone, isPositive);
+      // Some of these moments have to fall inside the batch.
+      expect(counts.any((count) => count > 0 && count < many.length), isTrue);
     });
+
+    for (final unanswered in [0, 16]) {
+      testWidgets('a dropped connection calls no file deleted that is there, '
+          'applied unanswered: $unanswered', (tester) async {
+        for (var answers = 0; answers < many.length; answers += 5) {
+          final server = _BusyServer();
+          await startDelete(tester, server);
+          server
+            ..answersBeforeDrop = answers
+            ..appliedUnanswered = unanswered;
+          await tester.pump();
+          await _finishBatch(tester);
+          final gone = {
+            for (final name in many)
+              if (!server.files.containsKey('$_home/$name')) name,
+          };
+          expect(server.files['$_home/keep.txt'], bytesOf('keep.txt'));
+          final done = _doneIn(many);
+          expect(done, hasLength(answers));
+          // Nobody can know the result of a request that got no answer.
+          expect(gone, unanswered == 0 ? done : containsAll(done));
+          expect(
+            find.bySemanticsLabel(RegExp('Failed: Connection lost')),
+            findsNWidgets(many.length - answers),
+          );
+          await tester.pumpWidget(const SizedBox.shrink());
+        }
+      });
+    }
 
     testWidgets('a dropped connection saves no partial download', (
       tester,

@@ -54,6 +54,10 @@ class _HostSftp extends Fake implements SftpClient {
   }
 
   @override
+  Future<SftpHandsake> get handshake async =>
+      SftpHandsake(3, const {'posix-rename@openssh.com': '1'});
+
+  @override
   Future<String> absolute(String path) async => _home;
 
   /// Holds `stat` for a path until completed, to play a slow server.

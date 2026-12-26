@@ -3135,10 +3135,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
 
     final destinationDirectory = _currentPath;
-    final linkNames = [
-      for (final entry in _files)
-        if (entry.attr.isSymbolicLink) entry.filename,
-    ];
+    final entries = List.of(_files);
     final telemetryService = ref.read(telemetryServiceProvider);
     final remoteFileService = ref.read(remoteFileServiceProvider);
     late final List<PlatformFile> result;
@@ -3187,12 +3184,21 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
 
+    final sftp = _sftp;
+    if (!mounted || sftp == null) return;
     final startedAt = DateTime.now();
+    // Without an atomic rename, replacing a file moves the old one aside for a
+    // moment, and a connection lost right then leaves it there. One at a time,
+    // that can only happen to a single file.
+    final replacesAtomically =
+        selectedFiles.length == 1 || await _renameReplacesFiles(sftp);
     final targets = sftpUploadTargetKeys([
       for (final file in selectedFiles) file.name,
-      ...linkNames,
+      // A link can lead to a file that another upload of the batch writes.
+      for (final entry in entries)
+        if (entry.attr.isSymbolicLink || !replacesAtomically) entry.filename,
     ]);
-    final linkTargets = targets.skip(selectedFiles.length).toSet();
+    final aloneTargets = targets.skip(selectedFiles.length).toSet();
     int? sizeBytes = 0;
     final uploads = <({PlatformFile file, int? size, String target})>[];
     for (final (index, file) in selectedFiles.indexed) {
@@ -3204,7 +3210,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (!mounted || _sftp == null) {
       return;
     }
-    final sftp = _sftp!;
     unawaited(
       telemetryService.logSftpTransferStarted(
         direction: 'upload',
@@ -3233,8 +3238,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         maxBytesInFlight: RemoteFileService.maxInFlightUploadBytes,
         sizeOf: (upload) => upload.size,
         targetOf: (upload) => upload.target,
-        // A link can lead to a file that another upload of the batch writes.
-        mustRunAlone: (upload) => linkTargets.contains(upload.target),
+        mustRunAlone: (upload) => aloneTargets.contains(upload.target),
         retryRefused: true,
         run: (upload, index) async {
           final (:file, size: totalBytes, target: _) = upload;
@@ -3243,10 +3247,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           final existed = entry != null;
           if (!firstEntries.containsKey(index)) {
             firstEntries[index] = entry;
-            // The folder showed no link here, so others may be running.
+            // The folder did not show this entry, so others may be running.
             if (entry != null &&
-                entry.isSymbolicLink &&
-                !linkTargets.contains(upload.target)) {
+                (entry.isSymbolicLink || !replacesAtomically) &&
+                !aloneTargets.contains(upload.target)) {
               throw const SftpBatchRunAloneException();
             }
           } else if (!isSameSftpEntry(firstEntries[index], entry)) {

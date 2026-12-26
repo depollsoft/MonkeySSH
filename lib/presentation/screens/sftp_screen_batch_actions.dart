@@ -415,6 +415,10 @@ extension _SftpScreenBatchActions on _SftpScreenState {
   Future<bool> _remoteEntryExists(SftpClient sftp, String remotePath) async =>
       await _remoteEntryAttrs(sftp, remotePath) != null;
 
+  /// Whether a rename on this server replaces an existing file in one step.
+  Future<bool> _renameReplacesFiles(SftpClient sftp) async =>
+      (await sftp.handshake).extensions.containsKey('posix-rename@openssh.com');
+
   /// Attributes of the entry at [remotePath] itself, or null without one.
   Future<SftpFileAttrs?> _remoteEntryAttrs(
     SftpClient sftp,

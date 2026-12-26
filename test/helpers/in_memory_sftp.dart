@@ -138,6 +138,10 @@ class InMemorySftpClient extends Fake implements SftpClient {
     if (attrs.mode case final mode?) modes[path] = mode.value & 0xFFF;
   }
 
+  @override
+  Future<SftpHandsake> get handshake async =>
+      SftpHandsake(3, {if (posixRename) 'posix-rename@openssh.com': '1'});
+
   String _resolve(String path) => links[path] ?? path;
 
   Never _missing(String path) =>

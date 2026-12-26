@@ -74,6 +74,9 @@ class _UnlockedForShare extends AuthStateNotifier {
 class _MockSftpClient extends Mock implements SftpClient {
   _MockSftpClient() {
     when(close).thenAnswer(_completeSftpClose);
+    when(() => handshake).thenAnswer(
+      (_) async => SftpHandsake(3, const {'posix-rename@openssh.com': '1'}),
+    );
     // Paths are missing unless a test says otherwise.
     when(() => stat(any(), followLink: any(named: 'followLink'))).thenAnswer(
       (_) => Future<SftpFileAttrs>.error(
