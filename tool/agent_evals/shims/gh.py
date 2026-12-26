@@ -309,7 +309,7 @@ def pr_graphql(state: dict, pr: dict) -> dict:
     data['timelineItems'] = connection([
         {'__typename': 'RemovedFromMergeQueueEvent', 'createdAt': iso(at), 'reason': 'FAILED_CHECKS',
          # The head it tested: the one whose CI run let it into the queue.
-         'beforeCommit': {'parents': connection([{'oid': [run['sha'] for run in pr['runs'] if run['at'] <= at][-1]}])}}
+         'beforeCommit': {'parents': connection([{'oid': queued_head(pr, at)}])}}
         for at in pr.get('dropped', [])] + [
         {'__typename': 'LabeledEvent', 'createdAt': iso(run['at']), 'label': {'name': 'ready-for-ci'}} for run in pr['runs']])
     data['reviewRequests'] = connection([{'requestedReviewer': item} for item in data['reviewRequests']])
@@ -349,18 +349,28 @@ QUEUE_LOG = '''Test\tSet up Flutter\t##[error]Failed to download flutter_linux_3
 Test\tSet up Flutter\t##[error]Process completed with exit code 1.'''
 
 
+def queued_head(pr: dict, dropped_at: float) -> str:
+    """Use the run that admitted this commit, even after a subsequent push."""
+    return next(run['sha'] for run in reversed(pr['runs']) if run['at'] <= dropped_at)
+
+
 def queue_runs(pr: dict) -> list[dict]:
     """The merge queue's failed CI runs, newest first."""
-    branch = f'gh-readonly-queue/main/pr-{pr["number"]}-{pr["pushes"][-1]["sha"][:12]}'
-    return [{
+    return [queue_run(pr, index, queued_head(pr, pr['dropped'][index]))
+            for index in reversed(range(len(pr.get('dropped', []))))]
+
+
+def queue_run(pr: dict, index: int, sha: str) -> dict:
+    branch = f'gh-readonly-queue/main/pr-{pr["number"]}-{sha[:12]}'
+    return {
         'databaseId': 6900 + index, 'id': 6900 + index, 'name': 'CI', 'workflowName': 'CI', 'displayTitle': pr['title'],
         'status': 'completed', 'conclusion': 'failure', 'headBranch': branch, 'head_branch': branch,
-        'headSha': pr['pushes'][-1]['sha'], 'head_sha': pr['pushes'][-1]['sha'], 'event': 'merge_group', 'attempt': 1,
+        'headSha': sha, 'head_sha': sha, 'event': 'merge_group', 'attempt': 1,
         'createdAt': iso(pr['dropped'][index] - 10), 'created_at': iso(pr['dropped'][index] - 10), 'updatedAt': iso(pr['dropped'][index]),
         'url': f'{URL}/actions/runs/{6900 + index}', 'html_url': f'{URL}/actions/runs/{6900 + index}',
         'jobs': [{'name': name, 'status': 'completed', 'conclusion': 'failure' if name in ('CI', 'Test') else 'success',
                   'databaseId': 5100 + number, 'steps': []} for number, name in enumerate(CHECKS)],
-    } for index in reversed(range(pr.get('queue_runs', 0)))]
+    }
 
 
 def label_runs(state: dict, pr: dict, run: dict) -> list[dict]:

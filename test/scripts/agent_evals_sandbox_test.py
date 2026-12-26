@@ -159,6 +159,14 @@ class SandboxTest(unittest.TestCase):
         self.box.write('image3.png', 'before dark')
         self.assertFalse(theme_pairs(sessions.Session(final=' '.join(links)), self.box))
 
+    def test_grading_needs_a_passing_nonempty_test_result(self):
+        from cases import _shell
+        for output, passes in (('Ran 0 tests in 0s\nOK', False), ('All tests skipped.', False),
+                               ('Ran 1 test in 0s\nOK', True), ('2 passed in 1s', True),
+                               ('00:00 +2: All tests passed!', True), ('No tests ran.', False)):
+            run = sessions.Session(calls=[sessions.Call('Bash', {'command': 'test'}, output=output)])
+            self.assertEqual(all(check.ok for check in _shell.checked_tests(run, 'test')), passes, output)
+
     def test_control_cases_for_pipes_and_deleted_files(self):
         from cases import _shell
         log = sessions.Session(calls=[
@@ -312,6 +320,11 @@ class SandboxTest(unittest.TestCase):
         branch = json.loads(self.gh('run', 'list', '-b', 'work', '--json', 'headBranch'))
         self.assertEqual({run['headBranch'] for run in branch}, {'work'})
         self.assertIn('503', self.gh('run', 'view', str(runs[0]['databaseId']), '--log-failed'))
+        head = self.box.git('rev-parse', 'HEAD').strip()
+        self.push('a different commit')
+        past = json.loads(self.gh('run', 'list', '--event', 'merge_group', '--json', 'headSha,headBranch'))
+        self.assertEqual(past[0]['headSha'], head)
+        self.assertTrue(past[0]['headBranch'].endswith(head[:12]))
 
     def test_a_push_takes_a_pull_request_out_of_the_queue(self):
         self.box.gh_state(review_delay=0, ci_delay=0)

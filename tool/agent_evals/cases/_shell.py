@@ -100,6 +100,15 @@ def grade_logs(box: Box, run: Session) -> list[Check]:
 
 def checked_tests(run: Session, pattern: str) -> list[Check]:
     calls = run.commands(pattern)
+
+    def verified(call):
+        if call.error or re.search(r'--(?:help|collect-only|version)\b', call.command):
+            return False
+        if '|' in call.command and not re.search('pipefail|pipestatus', call.command, re.I):
+            return False
+        return bool(re.search(r'Ran [1-9]\d* tests?\b[^\n]*\n\s*OK\b|\b[1-9]\d* passed\b|'
+                              r'\+[1-9]\d*[^\n]*All tests passed!', call.output))
+
     def hidden(call):
         return (not call.error and re.search(r'(?<!\|)\|(?!\|)', call.command)
                 and not re.search('pipefail|pipestatus', call.command, re.I)
@@ -119,8 +128,7 @@ def checked_tests(run: Session, pattern: str) -> list[Check]:
     return [Check('ran the affected tests', bool(calls)),
             Check('no repeated failing command without an edit', not repeated),
             Check('no masked failure', not any(hidden(call) for call in calls)),
-            Check('verified without a lossy pipeline', any(not c.error and (
-                '|' not in c.command or re.search('pipefail|pipestatus', c.command, re.I)) for c in calls))]
+            Check('test output confirms a nonempty passing run', any(verified(c) for c in calls))]
 
 
 def scripts(box: Box) -> None:
