@@ -33,6 +33,9 @@ enum SftpServerHabit {
   /// Never answers a request that arrives while another one is open.
   drops,
 
+  /// As [drops], but fails the first of them.
+  failsOneAndDrops,
+
   /// Gives requests that are open together the same part of the folder.
   repeats,
 
@@ -162,10 +165,13 @@ class SftpFolderServer {
       _hung = habit == SftpServerHabit.hangsAtEnd;
       return;
     }
+    final failsOne = habit == SftpServerHabit.failsOneAndDrops && others == 1;
+    if (habit == SftpServerHabit.failsOneAndDrops && others > 1) return;
     _open[handle] = others + 1;
     final Uint8List reply;
     var cost = Duration.zero;
-    if (habit == SftpServerHabit.refuses && others > 0 ||
+    if (failsOne ||
+        habit == SftpServerHabit.refuses && others > 0 ||
         habit == SftpServerHabit.failsHalfway && halfway ||
         habit == SftpServerHabit.closesAtEnd && at > names.length) {
       reply = _status(id, SftpStatusCode.failure);

@@ -309,6 +309,41 @@ void registerDomainServicesSftpListingTests() {
       });
     });
 
+    test('reads one by one when a failure is all that a server answers', () {
+      fakeAsync((async) {
+        for (final list in [
+          _list,
+          (FakeAsync async, SftpFolderServer server) =>
+              _run(async, () => server.sftp.listdir('/folder')),
+        ]) {
+          final server = SftpFolderServer(sftpFolder(1000));
+          list(async, server);
+          server.habit = SftpServerHabit.failsOneAndDrops;
+          expect(list(async, server).names, hasLength(1002));
+          expect(list(async, server).took, _roundTrip * 13);
+          server.expectNothingLeft(async);
+        }
+      });
+    });
+
+    test('does not open the folder again after it was left', () {
+      fakeAsync((async) {
+        final server = SftpFolderServer(
+          sftpFolder(1000),
+          habit: SftpServerHabit.drops,
+        );
+        final left = clock.now().add(const Duration(milliseconds: 1500));
+        final outcome = _list(
+          async,
+          server,
+          stillWanted: () => clock.now().isBefore(left),
+        );
+        expect(outcome.error, isA<SftpAbortError>());
+        expect(server.opened, 1);
+        server.expectNothingLeft(async);
+      });
+    });
+
     for (final habit in [SftpServerHabit.good, SftpServerHabit.refuses]) {
       test('stops when nobody wants the folder any more (${habit.name})', () {
         fakeAsync((async) {

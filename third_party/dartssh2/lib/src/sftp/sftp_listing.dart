@@ -52,8 +52,11 @@ extension on SftpClient {
     } finally {
       _closeListed(dir, timeout);
     }
-    names ??=
-        await _listOneByOne(path, timeout: timeout, stillWanted: stillWanted);
+    if (names == null) {
+      _checkWanted(stillWanted);
+      names =
+          await _listOneByOne(path, timeout: timeout, stillWanted: stillWanted);
+    }
     if (ahead.serverAtFault) _server.parallelReaddir = false;
     return names;
   }
@@ -217,9 +220,13 @@ class _ReadAhead {
       // Everything asked is answered, so pages that were overtaken by the end
       // of the folder are in.
       if (_ended && _end! > 1) _client._server.parallelReaddir ??= true;
-      serverAtFault = !_ended;
-      _done.complete(_ended);
+      _settle();
     }
+  }
+
+  void _settle() {
+    serverAtFault = !_ended;
+    _done.complete(_ended);
   }
 
   /// Whether every page before the end of the folder is in. A failure behind
@@ -243,7 +250,8 @@ class _ReadAhead {
       _silence = Timer(timeout - probeAfter, () {
         // A server that has listed folders this way before only lost its link.
         _client._server.parallelReaddir ??= false;
-        if (_ended) return _done.complete(true);
+        // Requests behind the end or behind a failure may never be answered.
+        if (_end != null || _failure != null) return _settle();
         if (_timeout == null) return;
         _fail(
           TimeoutException('SFTP operation timed out', timeout),
