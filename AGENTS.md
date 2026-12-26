@@ -111,6 +111,14 @@ The `tooling` job fails when a workflow is missing from the lockfile. Dependabot
 lockfile entries for workflows that are already onboarded, but it never onboards new ones.
 Never edit the lockfile by hand.
 
+## Repeated local tests
+
+When editing one widget or service repeatedly on macOS or Linux, run
+`python3 scripts/flutter_test_warm.py test/foo_test.dart [--plain-name ...]`.
+The first run uses `flutter_test_fast.py` and starts a compiler. Later runs can reuse it.
+A compiler can use about 2 GB and stops after ten idle minutes. Use `--stop` to end it sooner.
+Windows, CI, unsupported flags and custom engine settings go through `flutter_test_fast.py`.
+
 ## Background steps in ci.yml
 
 Setup steps that touch disjoint paths (Apple cache restores, the Android SDK tool
