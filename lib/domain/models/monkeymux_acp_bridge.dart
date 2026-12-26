@@ -85,6 +85,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     this.sessionId,
     this.openSessionIds = const {},
     this.recoveryPending = false,
+    this.drainingExit = false,
     this.sessionTitle,
     this.cwd,
     this.pendingPermissionCount,
@@ -135,6 +136,9 @@ final class MonkeyMuxAcpBridgeMetadata {
 
   /// SHA-256 hash of the approved provider command.
   final String commandHash;
+
+  /// The provider has exited but its final frames are still being delivered.
+  final bool drainingExit;
 
   /// Current provider process state.
   final MonkeyMuxAcpProviderState state;

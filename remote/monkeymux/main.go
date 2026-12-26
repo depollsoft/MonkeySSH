@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.357"
+	monkeyMuxVersion                  = "0.1.358"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -701,6 +701,11 @@ type controlMessage struct {
 	// holds. Sent with select_window so the replay can skip re-transmitting
 	// images the client can render from its own cache.
 	HaveImageSignatures map[string]uint32 `json:"haveImageSignatures,omitempty"`
+	// Cached lets list_windows answer at once with the process metadata the
+	// server already has (foreground command, agent, session, version). The
+	// refresh runs after the reply and reports what changed as window_updated,
+	// so only a client that stays connected may ask for it.
+	Cached bool `json:"cached,omitempty"`
 	// ImageIDs lists Kitty protocol image ids (as strings) the client is missing
 	// for the active window: it has drawn placeholder cells that reference them
 	// but never received (or has evicted) their bytes. Sent with request_images
@@ -9983,8 +9988,11 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			Session: s.session,
 		})
 	case "list_windows":
+		cached := request.Cached && client != nil && client.conn != nil
 		respond := func() {
-			s.refreshAllProcessMetadataAndBroadcastChanges()
+			if !cached {
+				s.refreshAllProcessMetadataAndBroadcastChanges()
+			}
 			callerID := ""
 			if request.WindowToken != "" {
 				callerID = s.windowIDForToken(request.WindowToken)
@@ -10005,9 +10013,12 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				Windows:        windows,
 				CallerWindowID: callerID,
 			})
+			if cached && !s.closed {
+				s.triggerBackgroundMetadataRefreshLocked()
+			}
 			s.mu.Unlock()
 		}
-		if client != nil && client.conn != nil {
+		if client != nil && client.conn != nil && !cached {
 			go respond()
 		} else {
 			respond()
