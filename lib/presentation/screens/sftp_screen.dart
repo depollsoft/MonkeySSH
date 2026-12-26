@@ -4953,6 +4953,13 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
     if (identical(_stage, opening)) await _start(_source!);
   }
 
+  /// A second tap can come before the button is gone, while the repair runs or
+  /// after it has worked.
+  void _tryAgain([Object? cause]) {
+    final broken = _stage is _Failed || (_stage is _Showing && _lost != null);
+    if (broken) unawaited(_open(cause));
+  }
+
   Future<void> _start(RemoteVideoSource source) async {
     // It may have failed before anyone listened.
     if (_lost case final failure?) {
@@ -5245,7 +5252,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
                 ),
               if (failed.cause is! RemoteFileDownloadLimitException)
                 FilledButton.icon(
-                  onPressed: () => unawaited(_open(failed.cause)),
+                  onPressed: () => _tryAgain(failed.cause),
                   icon: const Icon(Icons.refresh),
                   label: const Text('Try again'),
                 ),
@@ -5276,7 +5283,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
               ),
             ),
             TextButton(
-              onPressed: () => unawaited(_open()),
+              onPressed: _tryAgain,
               style: TextButton.styleFrom(
                 foregroundColor: scheme.onErrorContainer,
               ),
@@ -5413,7 +5420,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
           if (_source case final source?
               when !source.isComplete || _lost != null)
             TextButton.icon(
-              onPressed: () => unawaited(_open()),
+              onPressed: _tryAgain,
               icon: const Icon(Icons.refresh),
               label: const Text('Try again'),
             ),

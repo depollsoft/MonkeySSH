@@ -314,6 +314,8 @@ void main() {
     expect(first.disposed, isTrue);
 
     source.reconnectError = null;
+    // Two taps before the next frame ask for one repair.
+    await tester.tap(find.text('Try again'));
     await tester.tap(find.text('Try again'));
     await tester.pumpAndSettle();
     expect(source.reconnects, hasLength(1));
