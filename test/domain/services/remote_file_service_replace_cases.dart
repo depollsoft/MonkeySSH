@@ -32,6 +32,9 @@ class _HeldSftp extends InMemorySftpClient {
   /// Errors to answer with, by request name.
   final failures = <String, Object>{};
 
+  /// A refusal of the staged rename after a non-atomic move aside.
+  Object? installFailure;
+
   /// Requests that are never answered.
   final hanging = <String>{};
 
@@ -109,8 +112,16 @@ class _HeldSftp extends InMemorySftpClient {
   );
 
   @override
-  Future<void> rename(String oldPath, String newPath) =>
-      request('rename', () => super.rename(oldPath, newPath));
+  Future<void> rename(String oldPath, String newPath) => request(
+    'rename',
+    () async {
+      if (oldPath.endsWith('/new') && !files.containsKey(newPath)) {
+        // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+        if (installFailure case final failure?) throw failure;
+      }
+      await super.rename(oldPath, newPath);
+    },
+  );
 
   @override
   Future<void> remove(String filename) =>
@@ -314,6 +325,48 @@ void registerRemoteFileServiceReplaceTests() {
       );
       await sftp.drive(result);
       await expectLater(result, throwsFormatException);
+      expectUntouched();
+    });
+
+    test('a host edit during a delayed close prevents replacement', () async {
+      // This host answers the guard while it is still closing the staged file.
+      sftp
+        ..reversed = true
+        ..afterClose = (path) {
+          if (path.endsWith('/new')) sftp.writeFile(_path, [7, 8, 9, 10]);
+        };
+      final result = save();
+      final trips = await sftp.drive(result);
+      await expectLater(result, throwsFormatException);
+      expect(trips.expand((trip) => trip), isNot(contains('rename')));
+      expect(sftp.files, {
+        _path: [7, 8, 9, 10],
+      });
+      expect(sftp.directories, {'/', sftp.home});
+    });
+
+    for (final change in ['chown', 'chmod']) {
+      test('a refused $change while open does not force truncation', () async {
+        sftp
+          ..reversed = true
+          ..failures[change] = denied
+          ..afterClose = (_) => sftp.failures.remove(change);
+        final result = save();
+        final trips = await sftp.drive(result);
+        await result;
+        expect(trips.expand((trip) => trip), isNot(contains('truncate')));
+        expect(trips.last, ['rename']);
+        expectSaved();
+      });
+    }
+
+    test('a refused install restores the file moved aside', () async {
+      sftp
+        ..posixRename = false
+        ..installFailure = denied;
+      final result = save();
+      await sftp.drive(result);
+      await expectLater(result, throwsA(same(denied)));
       expectUntouched();
     });
 

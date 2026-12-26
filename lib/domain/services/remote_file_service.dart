@@ -1163,8 +1163,8 @@ class RemoteFileService {
   /// [beforeReplace] runs just before the rename or in-place write, and
   /// again before the original is moved aside on servers without
   /// posix-rename; it may throw to abandon the save with the original
-  /// untouched. It is called while the copy is still being closed, and called
-  /// again if the save then falls back to writing in place.
+  /// untouched. If the check finishes before the copy is ready it runs again,
+  /// as it does before falling back to writing in place.
   Future<void> replaceFileBytes({
     required SftpClient sftp,
     required String remotePath,
@@ -1350,10 +1350,38 @@ class RemoteFileService {
         // change of owner clears setuid and setgid. A server that answers out
         // of order could then drop them, so those files go one at a time.
         final inTurn = (mode?.value ?? 0) & _setIdBits != 0;
+        // A server may answer the check first. In that case another writer
+        // has the whole remaining close or metadata delay to change the file.
+        var pending = 1 + access.length;
+        var recheck = false;
+        var closed = false;
+        Future<void> closeCopy() async {
+          await temporaryFile.close();
+          closed = true;
+          pending--;
+        }
+
+        final closing = closeCopy();
+        Future<void> setAccess(SftpFileAttrs attrs) async {
+          try {
+            await sftp.setStat(temporaryPath, attrs);
+          } on SftpStatusError {
+            // Some servers refuse to change an open file. Give the staged
+            // save one chance after close before falling back to truncation.
+            if (closed) rethrow;
+            await closing;
+            await sftp.setStat(temporaryPath, attrs);
+          }
+          pending--;
+        }
+
         final replies = _sendTogether([
-          temporaryFile.close,
-          for (final attrs in access) () => sftp.setStat(temporaryPath, attrs),
-          () async => beforeReplace?.call(),
+          () => closing,
+          for (final attrs in access) () => setAccess(attrs),
+          () async {
+            await beforeReplace?.call();
+            recheck = pending != 0;
+          },
         ], inTurn: inTurn);
         // A failed close can mean a full disk, where writing in place would
         // destroy the original, so it counts before a refused owner or mode.
@@ -1369,6 +1397,7 @@ class RemoteFileService {
           return await writeInPlace();
         }
         await replies.last;
+        if (recheck) await beforeReplace?.call();
       } else {
         await temporaryFile.close();
         if (newFileMode != null) {
