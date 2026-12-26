@@ -30,6 +30,21 @@ void registerDomainServicesPushPushCryptoTests() {
   group('push_crypto', () {
     final vector = _vectors()['payload']! as Map<String, Object?>;
 
+    test('the app accepts an opaque iOS Live Activity ticket', () {
+      final tickets = _vectors()['ticket']! as Map<String, Object?>;
+      final activity = tickets['activity']! as Map<String, Object?>;
+      final response = jsonEncode({
+        'result': {
+          'deviceId': 'pX7cQe2LrV0sNw4yJk9aTg',
+          'ticket': activity['ticket'],
+        },
+      });
+      expect(
+        parsePushRegistrationResponse(200, response).ticket,
+        activity['ticket'],
+      );
+    });
+
     group('push payload vectors', () {
       test('the device key derives the pinned public key', () async {
         final device = await pushDeviceKeyPairFromSeed(
