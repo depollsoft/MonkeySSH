@@ -125,6 +125,17 @@ class AssessTest(unittest.TestCase):
         failed = [check('Tests', conclusion='FAILURE')]
         self.assert_next(pull(checks=failed, labels=READY, events=[labelled(1)]), True, 'should start in a moment')
 
+    def test_late_gate_of_a_previous_attempt_does_not_answer_a_new_label(self):
+        gate = dict(check('CI', conclusion='FAILURE'), startedAt='2026-01-02T01:31:00Z')
+        jobs = [check('Detect Changes'), check('Tests', conclusion='FAILURE'), gate]
+        pr = pull(checks=jobs, labels=READY, events=[labelled(1)])
+        self.assert_next(pr, True, 'should start in a moment')
+
+    def test_skipped_gate_with_no_start_time_ends_a_cancelled_run(self):
+        jobs = [check('Detect Changes'), check('Tests', conclusion='CANCELLED'),
+                dict(check('CI', conclusion='SKIPPED'), startedAt=None)]
+        self.assert_next(pull(checks=jobs), False, '--add-label ready-for-ci')
+
     def test_says_when_the_label_did_not_start_ci(self):
         self.assert_next(pull(labels=READY, events=[labelled(1)]), True, 'should start in a moment', minute=34)
         self.assert_next(pull(labels=READY, events=[labelled(1)]), False, '--remove-label ready-for-ci', minute=36)
@@ -211,6 +222,13 @@ class FetchTest(unittest.TestCase):
         page['reviewThreads'] = {'nodes': threads, 'pageInfo': after or NO_MORE}
         page['commits']['nodes'][0]['commit']['statusCheckRollup'] = {'contexts': {'nodes': checks, 'pageInfo': NO_MORE}}
         return page
+
+    def test_rerun_can_reuse_detect_changes_from_before_the_label(self):
+        checks = [check('Detect Changes'), check('Tests', hour=3), check('CI', hour=3)]
+        pr = pull(checks=checks, labels=READY, events=[labelled(2)])
+        retry = json.dumps({'run_attempt': 2, 'run_started_at': '2026-01-02T03:00:00Z'})
+        with mock.patch.object(pr_next, 'fetch', return_value=pr), mock.patch.object(pr_next, 'gh', return_value=retry):
+            self.assertEqual(pr_next.look(7).code, 0)
 
     def test_reads_every_page_of_threads(self):
         thread = pull(threads=1)['reviewThreads']['nodes'][0]

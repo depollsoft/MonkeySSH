@@ -150,12 +150,12 @@ def current_run(pr: dict) -> list[dict]:
             continue
         jobs = list(by_name.values())
         if first:
-            jobs = [j for j in jobs if j['status'] != 'COMPLETED' or last_start([j]) >= last_start([first])]
+            jobs = [j for j in jobs if j['status'] != 'COMPLETED' or not j['startedAt'] or j['startedAt'] >= last_start([first])]
         if not any(j['name'] != 'CI' and j['conclusion'] != 'SKIPPED' for j in jobs):
             continue
         gate = by_name.get('CI')
         if gate and gate['status'] == 'COMPLETED' and any(
-            j['status'] != 'COMPLETED' or last_start([j]) > last_start([gate])
+            j['status'] != 'COMPLETED' or (gate['startedAt'] and last_start([j]) > gate['startedAt'])
             for j in jobs if j['conclusion'] != 'SKIPPED'
         ):
             jobs = [j for j in jobs if j is not gate]
@@ -172,9 +172,15 @@ def ci_state(pr: dict, now: datetime) -> tuple[str, list[dict]]:
     """The state of CI on the head, and the names of failed jobs."""
     jobs = current_run(pr)
     asked = max((event['createdAt'] for event in events(pr, 'LabeledEvent') if event['label']['name'] == 'ready-for-ci'), default='')
-    # CI takes the label off as it starts, but it can fail to. Then the run is newer than the label.
+    # A downstream job of the old attempt may start after a new label.
+    # A failed-job rerun can reuse Detect Changes, so look() also checks
+    # the run's own start time when the label and jobs straddle each other.
+    started = min((last_start([job]) for job in jobs), default='')
+    if pr.get('attemptStart'):
+        started = pr['attemptStart']
+        jobs = [job for job in jobs if job['status'] != 'COMPLETED' or last_start([job]) >= started]
     if 'ready-for-ci' in [label['name'] for label in pr['labels']['nodes']] and (
-            not jobs or last_start(jobs) < asked):
+            not jobs or started < asked):
         stuck = asked and now - datetime.fromisoformat(asked.replace('Z', '+00:00')) > LABEL_PATIENCE
         return 'did not start' if stuck else 'about to start', []
     failed = [job for job in jobs if job['conclusion'] in FAILED]
@@ -182,7 +188,9 @@ def ci_state(pr: dict, now: datetime) -> tuple[str, list[dict]]:
         causes = [job for job in failed if job['name'] != 'CI'] or failed
         return 'failed', causes
     gate = next((job for job in jobs if job['name'] == 'CI'), None)
-    if jobs and (gate is None or any(job['status'] != 'COMPLETED' for job in jobs)):
+    if jobs and any(job['status'] != 'COMPLETED' for job in jobs):
+        return 'running', []
+    if jobs and not gate and not any(job['conclusion'] == 'CANCELLED' for job in jobs):
         return 'running', []
     # A cancelled run ends with a skipped gate.
     return ('passed' if gate and gate['conclusion'] == 'SUCCESS' else 'not started'), []
@@ -296,6 +304,16 @@ def dropped(pr: dict) -> dict | None:
 
 def look(number: int) -> Status:
     pr = fetch(number)
+    if pr['state'] == 'OPEN' and not pr['mergeQueueEntry'] and any(
+            label['name'] == 'ready-for-ci' for label in pr['labels']['nodes']):
+        jobs = current_run(pr)
+        asked = max((event['createdAt'] for event in events(pr, 'LabeledEvent')
+                     if event['label']['name'] == 'ready-for-ci'), default='')
+        if jobs and jobs[0]['checkSuite']['workflowRun']['createdAt'] < asked <= last_start(jobs):
+            run_id = jobs[0]['checkSuite']['workflowRun']['databaseId']
+            run = json.loads(gh('api', f'repos/{{owner}}/{{repo}}/actions/runs/{run_id}'))
+            if run.get('run_attempt', 1) > 1:
+                pr['attemptStart'] = run.get('run_started_at')
     removed = dropped(pr) if pr['state'] == 'OPEN' and not pr['mergeQueueEntry'] else None
     if not removed:
         return assess(pr, number)
