@@ -195,16 +195,12 @@ class TmuxWindowLoader {
       );
       final acceptEmpty = isEmpty && (_acceptEmpty?.call() ?? false);
       if (isEmpty && !acceptEmpty) {
+        // A live session always has a window, so an empty reply is transient:
+        // keep the last list for a few of them while the retry runs.
         final currentWindows = _currentWindows();
-        windows = resolveTmuxReloadedWindows(
-          shouldPreserveTmuxWindowSnapshotOnEmptyReload(
-                currentWindows,
-                consecutiveEmptyReloads: _emptyReloads,
-              )
-              ? currentWindows
-              : null,
-          windows!,
-        );
+        windows = _emptyReloads <= 3 && (currentWindows?.isNotEmpty ?? false)
+            ? currentWindows
+            : null;
       }
       final shouldRecover =
           !(_currentWindows()?.isNotEmpty ?? false) && _retryAttempts >= 1;
