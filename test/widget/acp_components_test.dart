@@ -1984,21 +1984,6 @@ void main() {}
         expect(find.text('ctx-0009'), findsOneWidget);
       });
 
-      testWidgets('respects a custom initial line cap', (tester) async {
-        await tester.pumpWidget(
-          wrap(
-            AcpDiffView(
-              diff: AcpDiff(path: 'mid.txt', unifiedDiff: bigDiff(20)),
-              initialLineCap: 5,
-            ),
-          ),
-        );
-        await tester.pump();
-        expect(find.text('ctx-0004'), findsOneWidget);
-        expect(find.text('ctx-0005'), findsNothing);
-        expect(find.text('Showing 5 of 20 lines'), findsOneWidget);
-      });
-
       testWidgets('truncates a huge single-line source before splitting', (
         tester,
       ) async {
@@ -2030,7 +2015,6 @@ void main() {}
             AcpDiffView(
               diff: AcpDiff(path: 'many.txt', unifiedDiff: huge),
               maxSourceChars: 50,
-              initialLineCap: 5,
             ),
           ),
         );
