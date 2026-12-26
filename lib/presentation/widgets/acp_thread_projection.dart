@@ -469,19 +469,19 @@ final class AcpThreadChild {
 
   /// The source offset stays fixed even if the opener moves to a new row
   /// as more of a streaming reply arrives.
-  int? openFenceStart(String code) {
+  int? openFenceStart() {
     final message = entry;
     if (message is! AcpAssistantMessageEntry ||
         (markdownPartIndex ?? 0) != (markdownPartCount ?? 1) - 1) {
       return null;
     }
-    final local = acpOpenFenceStart(
-      markdown ?? normalizeAcpMarkdownDataImages(message.markdown),
-      code,
-    );
-    if (local == null) return null;
-    final starts = _assistantMarkdownSplits[message]?.sourceStarts;
-    return (starts?.last ?? 0) + local;
+    // The renderable segment can have a synthetic closing marker. Inspect
+    // the original tail to tell whether the agent is still writing code.
+    final split = _assistantMarkdownSplits[message];
+    final source = split?.hasDataImage == false
+        ? message.markdown
+        : normalizeAcpMarkdownDataImages(message.markdown);
+    return acpOpenFenceStart(source, split?.sourceStarts.last ?? 0);
   }
 
   bool get isEntryContinuation =>

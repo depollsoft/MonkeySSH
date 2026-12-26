@@ -15,6 +15,7 @@ import 'acp_entry_actions.dart';
 import 'acp_inline_image.dart';
 import 'acp_inline_terminal.dart';
 import 'acp_markdown.dart';
+import 'acp_markdown_body.dart';
 import 'acp_mcp_app_actions.dart';
 import 'acp_mcp_app_card.dart';
 import 'acp_model_change_entry.dart';
@@ -3288,10 +3289,14 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   // prose precedes it. Seed the group from the reader's last horizontal pan.
   void _rememberFenceScroll(AcpThreadChild row, ScrollNotification event) {
     if (event is ScrollStartNotification) {
-      final block = event.context
-          ?.findAncestorWidgetOfExactType<AcpCodeBlock>();
-      if (block == null) return;
-      final start = row.openFenceStart(block.code);
+      final context = event.context;
+      if (context == null ||
+          context.findAncestorWidgetOfExactType<AcpCodeBlock>() == null ||
+          !AcpMarkdownBody.isLastBlock(context)) {
+        _scrollingFence = null;
+        return;
+      }
+      final start = row.openFenceStart();
       _scrollingFence = start == null ? null : (row.entry.id, null, start);
     }
     final key = _scrollingFence;

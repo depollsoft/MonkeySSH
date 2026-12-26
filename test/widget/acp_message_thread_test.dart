@@ -2376,6 +2376,51 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
 
+  for (final panFirst in [false, true]) {
+    testWidgets(
+      'only the open fence inherits its pan after long prose (pan first: $panFirst)',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(800, 1500));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final row = '| ${'column ' * 80}|\n';
+        final intro = '${'More detail. ' * 750}\n\n```text\n${row * 5}```\n';
+        Future<void> show(int count) async {
+          await tester.pumpWidget(
+            wrap(
+              AcpMessageThread(
+                followTail: true,
+                entries: [
+                  AcpAssistantMessageEntry(
+                    id: 'after-prose',
+                    markdown: '$intro```text\n${row * count}',
+                    status: AcpStreamStatus.streaming,
+                  ),
+                ],
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        Iterable<ScrollPosition> positions() => tester
+            .stateList<ScrollableState>(
+              find.descendant(
+                of: find.byType(AcpCodeBlock),
+                matching: find.byType(Scrollable),
+              ),
+            )
+            .map((state) => state.position)
+            .where((position) => position.axis == Axis.horizontal);
+        await show(5);
+        expect(positions(), hasLength(2));
+        (panFirst ? positions().first : positions().last).jumpTo(100);
+        await tester.pumpAndSettle();
+        await show(18);
+        expect(positions().last.pixels, panFirst ? 0 : 100);
+      },
+    );
+  }
+
   testWidgets('a code fence in a long plan has no gap between rows', (
     tester,
   ) async {

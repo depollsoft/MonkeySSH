@@ -260,11 +260,11 @@ String _fenceCode(String fence) {
 }
 
 /// Finds the open fence being scrolled in the last, still unsplit segment.
-/// Only called on scroll start. Ignore other blocks earlier in that segment.
-int? acpOpenFenceStart(String segment, String code) {
+/// Only called on scroll start, with the last segment's source offset.
+int? acpOpenFenceStart(String segment, int offset) {
   String? marker;
-  var opening = 0;
-  var start = 0;
+  var start = offset;
+  var opening = start;
   while (start < segment.length) {
     final end = segment.indexOf('\n', start);
     final line = segment.substring(start, end < 0 ? null : end);
@@ -273,10 +273,7 @@ int? acpOpenFenceStart(String segment, String code) {
     if (end < 0) break;
     start = end + 1;
   }
-  if (marker == null || _fenceCode(segment.substring(opening)) != code) {
-    return null;
-  }
-  return opening;
+  return marker == null ? null : opening;
 }
 
 /// Splits a large Markdown document into independently renderable segments.
