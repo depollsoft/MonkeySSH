@@ -387,6 +387,11 @@ class _AppReviewDemoSftpClient implements SftpClient {
   bool _exists(String path) =>
       _files.containsKey(path) || _directories.contains(path);
 
+  bool _hasDirectoryParent(String path) {
+    final parent = path.substring(0, path.lastIndexOf('/'));
+    return _directories.contains(parent.isEmpty ? '/' : parent);
+  }
+
   // dartssh2 models protocol errors this way.
   // ignore: only_throw_errors
   Never _refuse() => throw SftpStatusError(SftpStatusCode.failure, 'Failure');
@@ -433,7 +438,7 @@ class _AppReviewDemoSftpClient implements SftpClient {
   @override
   Future<void> mkdir(String path, [SftpFileAttrs? attrs]) async {
     final normalized = _normalizeDemoSftpPath(path);
-    if (_exists(normalized)) _refuse();
+    if (_exists(normalized) || !_hasDirectoryParent(normalized)) _refuse();
     _directories.add(normalized);
   }
 
@@ -457,11 +462,10 @@ class _AppReviewDemoSftpClient implements SftpClient {
     final oldNormalized = _normalizeDemoSftpPath(oldPath);
     final newNormalized = _normalizeDemoSftpPath(newPath);
     if (newNormalized == oldNormalized) return;
-    final parent = newNormalized.substring(0, newNormalized.lastIndexOf('/'));
     // As on a real host, a folder cannot move into itself, and only a file
     // replaces a file, and a folder an empty one.
     if (!_exists(oldNormalized) ||
-        !_directories.contains(parent.isEmpty ? '/' : parent) ||
+        !_hasDirectoryParent(newNormalized) ||
         newNormalized.startsWith('$oldNormalized/') ||
         _exists(newNormalized) &&
             (_files.containsKey(oldNormalized) !=

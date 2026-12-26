@@ -269,6 +269,15 @@ void registerAppReviewDemoSshServiceTests() {
         '$notes/old/a.txt',
         mode: SftpFileOpenMode.create,
       )).close();
+      for (final parent in ['/home/reviewer/missing', '$notes/old/a.txt']) {
+        final child = '$parent/child';
+        await expectLater(
+          sftp.mkdir(child),
+          throwsA(isA<SftpStatusError>()),
+          reason: parent,
+        );
+        expect(await RemoteFileService.exists(sftp, child), isFalse);
+      }
       await sftp.mkdir('/home/reviewer/full');
       await sftp.mkdir('/home/reviewer/full/old');
       for (final target in [
