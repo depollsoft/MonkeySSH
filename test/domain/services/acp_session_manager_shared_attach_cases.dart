@@ -1,7 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,7 +15,6 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
-import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
@@ -33,30 +31,6 @@ Future<void> _until(bool Function() condition) async {
   while (!condition() && DateTime.now().isBefore(deadline)) {
     await Future<void>.delayed(const Duration(milliseconds: 5));
   }
-}
-
-final class _GatedRemoteFileSystem implements AcpRemoteFileSystem {
-  final Completer<void> canonicalizeStarted = Completer<void>();
-  final Completer<void> canonicalizeGate = Completer<void>();
-
-  @override
-  Future<String> canonicalizeExistingPath(String path) async => path;
-
-  @override
-  Future<String> canonicalizeWritePath(String path) async {
-    if (!canonicalizeStarted.isCompleted) {
-      canonicalizeStarted.complete();
-    }
-    await canonicalizeGate.future;
-    return path;
-  }
-
-  @override
-  Future<Uint8List> read(String path, {required int maxBytes}) async =>
-      Uint8List(0);
-
-  @override
-  Future<void> write(String path, Uint8List bytes) async {}
 }
 
 /// Registers tests for a chat attached from several devices at once.
@@ -743,7 +717,8 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       () async {
         const bridgeId = 'bridge-mcp-auto-edits';
         const sessionId = 'agy-auto-edits-1';
-        final gatedFs = _GatedRemoteFileSystem();
+        final gate = Completer<void>();
+        final gatedFs = MemoryAcpFileSystem()..writeCanonicalGate = gate.future;
         connector.capabilityBinding = AcpHostCapabilityBinding(
           fileSystem: gatedFs,
           terminalExecutor: NoAcpTerminals(),
@@ -770,10 +745,10 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
           sessionId,
           policy: AcpPermissionPolicy.autoAcceptEdits,
         );
-        await gatedFs.canonicalizeStarted.future;
+        await gatedFs.writeCanonicalStarted.future;
         // initialize (and post-initialize _syncPermissionPolicies) has already
         // finished; now let the in-flight SFTP canonicalization resolve.
-        gatedFs.canonicalizeGate.complete();
+        gate.complete();
         await _pump();
 
         expect(stateOf(key).pendingPermissions, isEmpty);

@@ -30,7 +30,6 @@ import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
-import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
@@ -45,6 +44,7 @@ import 'package:monkeyssh/presentation/controllers/acp_turn_recovery.dart';
 
 import '../../helpers/acp_background_probe.dart';
 import '../../helpers/acp_test_fakes.dart';
+import '../../helpers/wait_until.dart';
 
 /// In-memory ACP agent that responds to a real [AcpClient] over NDJSON bytes
 /// and can push server-initiated notifications and permission requests.
@@ -689,67 +689,6 @@ class _FakeAcpServer implements AcpTransport {
     closed = true;
     promptWriteGate?.complete();
     await _incoming.close();
-  }
-}
-
-/// Minimal in-memory filesystem used to test capability-service wiring.
-class _FakeCapabilityFileSystem implements AcpRemoteFileSystem {
-  Future<void> Function()? beforeRead;
-  final files = <String, Uint8List>{};
-  final writes = <String, String>{};
-
-  @override
-  Future<String> canonicalizeExistingPath(String path) async => path;
-
-  @override
-  Future<String> canonicalizeWritePath(String path) async => path;
-
-  @override
-  Future<Uint8List> read(String path, {required int maxBytes}) async {
-    await beforeRead?.call();
-    final bytes = files[path];
-    if (bytes == null) {
-      throw const AcpClientCapabilityException('Missing file');
-    }
-    return bytes;
-  }
-
-  @override
-  Future<void> write(String path, Uint8List bytes) async {
-    writes[path] = utf8.decode(bytes);
-  }
-}
-
-class _FakeCapabilityTerminalExecutor implements AcpTerminalExecutor {
-  final processes = <_FakeCapabilityTerminalProcess>[];
-
-  @override
-  Future<AcpTerminalProcess> start(String command) async {
-    final process = _FakeCapabilityTerminalProcess();
-    processes.add(process);
-    return process;
-  }
-}
-
-class _FakeCapabilityTerminalProcess implements AcpTerminalProcess {
-  final _exit = Completer<AcpTerminalExitStatus>();
-  bool killed = false;
-
-  @override
-  Stream<List<int>> get stdout => const Stream.empty();
-
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-
-  @override
-  Future<AcpTerminalExitStatus> waitForExit() => _exit.future;
-
-  @override
-  Future<void> kill() async {
-    killed = true;
-    if (!_exit.isCompleted) {
-      _exit.complete(const AcpTerminalExitStatus(signal: 'KILL'));
-    }
   }
 }
 
@@ -4388,14 +4327,14 @@ void registerDomainServicesAcpSessionManagerTests() {
 
     group('capability wiring', () {
       Future<(_FakeConnector, AcpSessionManager, AcpSessionKey)> startCapable(
-        _FakeCapabilityFileSystem fileSystem, {
+        MemoryAcpFileSystem fileSystem, {
         bool sharesAttach = false,
         bool autoApprove = false,
       }) async {
         final connector = _FakeConnector(
           capabilityBinding: AcpHostCapabilityBinding(
             fileSystem: fileSystem,
-            terminalExecutor: _FakeCapabilityTerminalExecutor(),
+            terminalExecutor: FakeAcpTerminals(),
           ),
         )..sharesAttach = sharesAttach;
         final manager = buildManagerWith(connector);
@@ -4405,8 +4344,8 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('routes fs/read_text_file through the resolved binding instead of '
           'leaving it unanswered', () async {
-        final fileSystem = _FakeCapabilityFileSystem()
-          ..files['/repo/a.txt'] = Uint8List.fromList(utf8.encode('hello'));
+        final fileSystem = MemoryAcpFileSystem()
+          ..addText('/repo/a.txt', 'hello');
         final (capableConnector, capableManager, key) = await startCapable(
           fileSystem,
         );
@@ -4441,7 +4380,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('queues a pending write, surfaces it on session state, and '
           'approveWrite completes it', () async {
-        final fileSystem = _FakeCapabilityFileSystem();
+        final fileSystem = MemoryAcpFileSystem();
         final (capableConnector, capableManager, key) = await startCapable(
           fileSystem,
         );
@@ -4463,7 +4402,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         await capableManager.approveWrite(key, pendingWrites.single.requestKey);
         await _pump();
 
-        expect(fileSystem.writes['/repo/new.txt'], 'written content');
+        expect(fileSystem.textOf('/repo/new.txt'), 'written content');
         expect(
           capableManager.state.byKeyValue(key.value)!.pendingWrites,
           isEmpty,
@@ -4475,7 +4414,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('asks about a chat only another device has open, whatever this '
           'device auto-approves', () async {
-        final fileSystem = _FakeCapabilityFileSystem();
+        final fileSystem = MemoryAcpFileSystem();
         final (sharedConnector, sharedManager, key) = await startCapable(
           fileSystem,
           sharesAttach: true,
@@ -4496,7 +4435,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
         expect(server.permissionResponses, isNot(contains(theirPermission)));
         expect(server.permissionResponses, isNot(contains(theirWrite)));
-        expect(fileSystem.writes, isEmpty);
+        expect(fileSystem.writePaths, isEmpty);
         // This device does not have that chat open, so it shows neither.
         final state = sharedManager.state.byKeyValue(key.value)!;
         expect(state.pendingPermissions, isEmpty);
@@ -4513,14 +4452,14 @@ void registerDomainServicesAcpSessionManagerTests() {
 
         expect(server.permissionResponses, contains(ownPermission));
         expect(server.permissionResponses, contains(ownWrite));
-        expect(fileSystem.writes['/repo/mine.txt'], 'mine');
+        expect(fileSystem.textOf('/repo/mine.txt'), 'mine');
       });
 
       test('asks about a chat it detached while a fork keeps the connection, '
           'on a bridge other devices share', () async {
         isPro = true;
         for (final shares in [true, false]) {
-          final fileSystem = _FakeCapabilityFileSystem();
+          final fileSystem = MemoryAcpFileSystem();
           final (custom, target, key) = await startCapable(
             fileSystem,
             sharesAttach: shares,
@@ -4554,7 +4493,7 @@ void registerDomainServicesAcpSessionManagerTests() {
             server.permissionResponses,
             shares ? isNot(contains(write)) : contains(write),
           );
-          expect(fileSystem.writes.containsKey('/repo/detached.txt'), !shares);
+          expect(fileSystem.writePaths.contains('/repo/detached.txt'), !shares);
           if (!shares) continue;
 
           // Both wait for the chat to be opened again, here or elsewhere.
@@ -4612,7 +4551,7 @@ void registerDomainServicesAcpSessionManagerTests() {
       test(
         'rejectWrite declines without writing and clears the pending state',
         () async {
-          final fileSystem = _FakeCapabilityFileSystem();
+          final fileSystem = MemoryAcpFileSystem();
           final (capableConnector, capableManager, key) = await startCapable(
             fileSystem,
           );
@@ -4635,7 +4574,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           await capableManager.rejectWrite(key, requestKey);
           await _pump();
 
-          expect(fileSystem.writes, isEmpty);
+          expect(fileSystem.writePaths, isEmpty);
           expect(
             capableManager.state.byKeyValue(key.value)!.pendingWrites,
             isEmpty,
@@ -4742,7 +4681,7 @@ void registerDomainServicesAcpSessionManagerTests() {
 
       test('detach then reconnect keeps a pending write visible without '
           'requiring the agent to replay it', () async {
-        final fileSystem = _FakeCapabilityFileSystem();
+        final fileSystem = MemoryAcpFileSystem();
         final (capableConnector, capableManager, key) = await startCapable(
           fileSystem,
         );
@@ -10108,16 +10047,11 @@ void registerDomainServicesAcpSessionManagerTests() {
           'a share revoked during an Antigravity id lookup starts no bridge',
           () async {
             final gate = heldGate();
-            final reading = Completer<void>();
-            final fs = _FakeCapabilityFileSystem()
-              ..beforeRead = () {
-                reading.complete();
-                return gate.future;
-              };
+            final fs = MemoryAcpFileSystem()..readGate = gate.future;
             final remote = _FakeConnector(
               capabilityBinding: AcpHostCapabilityBinding(
                 fileSystem: fs,
-                terminalExecutor: _FakeCapabilityTerminalExecutor(),
+                terminalExecutor: FakeAcpTerminals(),
               ),
             );
             final restored = buildManagerWith(remote);
@@ -10130,7 +10064,10 @@ void registerDomainServicesAcpSessionManagerTests() {
               cwd: '/repo',
               stillWanted: () => wanted,
             );
-            await reading.future.timeout(const Duration(seconds: 5));
+            await waitUntil(
+              () => fs.readPaths.isNotEmpty,
+              timeout: const Duration(seconds: 5),
+            );
             wanted = false;
             gate.complete();
             expect(await pending, isDeferred());
@@ -11062,10 +10999,10 @@ void registerDomainServicesAcpSessionManagerTests() {
         'provider exit marks the session exited without stopping others',
         () async {
           isPro = true;
-          final terminals = _FakeCapabilityTerminalExecutor();
+          final terminals = FakeAcpTerminals();
           connector = _FakeConnector(
             capabilityBinding: AcpHostCapabilityBinding(
-              fileSystem: _FakeCapabilityFileSystem(),
+              fileSystem: MemoryAcpFileSystem(),
               terminalExecutor: terminals,
             ),
           );
@@ -11614,7 +11551,7 @@ void registerDomainServicesAcpSessionManagerTests() {
         ('empty-adapter-id', 'session-1'),
       ]) {
         test('Antigravity reopens $savedId with the built-in server', () async {
-          final fs = _FakeCapabilityFileSystem();
+          final fs = MemoryAcpFileSystem();
           fs.files['.agy-acp-state/sessions.json'] = Uint8List.fromList(
             utf8.encode(
               '{"sessions":{"adapter-id":{"conversationId":"conversation-id"},"empty-adapter-id":{"conversationId":null}}}',
@@ -11623,7 +11560,7 @@ void registerDomainServicesAcpSessionManagerTests() {
           final remote = _FakeConnector(
             capabilityBinding: AcpHostCapabilityBinding(
               fileSystem: fs,
-              terminalExecutor: _FakeCapabilityTerminalExecutor(),
+              terminalExecutor: FakeAcpTerminals(),
             ),
           );
           final restored = buildManagerWith(remote);

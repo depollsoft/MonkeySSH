@@ -69,6 +69,70 @@ Future<void> pumpAcpEventLoop() async {
   await Future<void>.delayed(AcpSessionManager.defaultStreamCoalesceInterval);
 }
 
+/// In-memory [AcpTransport] that records what the client writes and answers
+/// nothing by itself.
+class RecordingAcpTransport implements AcpTransport {
+  final _incoming = StreamController<List<int>>();
+
+  /// The messages the client wrote, in order.
+  final messages = <Map<String, Object?>>[];
+
+  /// Called with each message as the agent receives it. A message that it
+  /// returns is sent to the client.
+  FutureOr<Map<String, Object?>?> Function(Map<String, Object?> message)?
+  onWrite;
+
+  /// Whether [close] has been invoked.
+  bool closed = false;
+
+  @override
+  Stream<List<int>> get incoming => _incoming.stream;
+
+  /// Sends [message] to the client.
+  void send(Map<String, Object?> message) {
+    if (!closed) _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
+  }
+
+  /// Sends the client a request with [id].
+  void sendRequest(Object id, String method, [Object? params]) =>
+      send({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': ?params});
+
+  /// Sends the client a cancellation of the request [requestId].
+  void sendCancel(Object? requestId) => send({
+    'jsonrpc': '2.0',
+    'method': acpCancelRequestMethod,
+    'params': {'requestId': requestId},
+  });
+
+  /// The client's responses to the request [id].
+  List<Map<String, Object?>> responsesFor(Object id) => [
+    for (final message in messages)
+      if (message['id'] == id &&
+          message['id'].runtimeType == id.runtimeType &&
+          !message.containsKey('method'))
+        message,
+  ];
+
+  @override
+  Future<void> write(List<int> bytes) async {
+    final message = (jsonDecode(utf8.decode(bytes).trim()) as Map)
+        .cast<String, Object?>();
+    messages.add(message);
+    final answer = onWrite;
+    if (answer == null) return;
+    final reply = await answer(message);
+    if (reply != null) send(reply);
+  }
+
+  @override
+  Future<void> close() {
+    closed = true;
+    // The done event of a stream that nobody listens to never arrives.
+    final done = _incoming.close();
+    return _incoming.hasListener ? done : Future<void>.value();
+  }
+}
+
 /// Configurable in-memory [AcpTransport] for ACP client/manager tests.
 class FakeAcpTransport implements AcpTransport {
   /// Creates an in-memory ACP JSON-RPC transport.
@@ -621,34 +685,162 @@ class RecordingAcpTelemetrySink implements AcpTelemetrySink {
   void failure({required String category}) => events.add('failure:$category');
 }
 
-/// In-memory [AcpRemoteFileSystem] whose writes go nowhere.
+/// In-memory [AcpRemoteFileSystem] whose steps a test can hold back.
 class MemoryAcpFileSystem implements AcpRemoteFileSystem {
   /// File contents by path.
-  final files = <String, String>{};
+  final files = <String, Uint8List>{};
+
+  /// Where a path leads, when not to itself.
+  final canonicalPaths = <String, String>{};
+
+  /// Where a path leads when it is written, when not as in [canonicalPaths].
+  final canonicalWritePaths = <String, String>{};
 
   /// Paths that cannot be resolved.
   final missing = <String>{};
+  final canonicalizedPaths = <String>[];
+  final readPaths = <String>[];
+  final writePaths = <String>[];
+  final pathGates = <String, Future<void>>{};
+  Future<void>? canonicalizeGate;
+  Future<void>? readGate;
+  Future<void>? writeGate;
+  Exception? writeFailure;
+
+  /// Holds back only paths that are to be written.
+  Future<void>? writeCanonicalGate;
+
+  /// Completes when the first path that is to be written is looked up.
+  final writeCanonicalStarted = Completer<void>();
+
+  /// Adds the file [path] holding [text].
+  void addText(String path, String text) => files[path] = utf8.encode(text);
+
+  /// The text written to or added at [path].
+  String? textOf(String path) =>
+      files.containsKey(path) ? utf8.decode(files[path]!) : null;
+
+  void _requireResolvable(String path) {
+    if (missing.contains(path)) {
+      throw const AcpClientCapabilityException('Path could not be resolved');
+    }
+  }
 
   @override
   Future<String> canonicalizeExistingPath(String path) async {
-    if (missing.contains(path)) throw const AcpClientCapabilityException('x');
-    return path;
+    canonicalizedPaths.add(path);
+    _requireResolvable(path);
+    if (pathGates[path] case final gate?) await gate;
+    if (canonicalizeGate case final gate?) await gate;
+    return canonicalPaths[path] ?? path;
   }
 
   @override
-  Future<String> canonicalizeWritePath(String path) async => path;
+  Future<String> canonicalizeWritePath(String path) async {
+    _requireResolvable(path);
+    if (!writeCanonicalStarted.isCompleted) writeCanonicalStarted.complete();
+    if (canonicalizeGate case final gate?) await gate;
+    if (writeCanonicalGate case final gate?) await gate;
+    return canonicalWritePaths[path] ?? canonicalPaths[path] ?? path;
+  }
 
   @override
   Future<Uint8List> read(String path, {required int maxBytes}) async {
-    final content = files[path];
-    if (content == null) {
-      throw const AcpClientCapabilityException('Missing file');
+    readPaths.add(path);
+    if (readGate case final gate?) await gate;
+    final bytes =
+        files[path] ??
+        (throw const AcpClientCapabilityException('Missing file'));
+    if (bytes.length > maxBytes) {
+      throw const AcpLimitExceededException(
+        'File exceeds the configured limit',
+      );
     }
-    return Uint8List.fromList(utf8.encode(content));
+
+    return bytes;
   }
 
   @override
-  Future<void> write(String path, Uint8List bytes) async {}
+  Future<void> write(String path, Uint8List bytes) async {
+    writePaths.add(path);
+    if (writeGate case final gate?) await gate;
+    final failure = writeFailure;
+    if (failure != null) throw failure;
+    files[path] = bytes;
+  }
+}
+
+/// [AcpTerminalExecutor] whose processes run until the test ends them.
+class FakeAcpTerminals implements AcpTerminalExecutor {
+  final processes = <FakeAcpTerminalProcess>[];
+  final commands = <String>[];
+  Future<void>? startGate;
+  Future<void>? stdoutCancelGate;
+
+  @override
+  Future<AcpTerminalProcess> start(String command) async {
+    commands.add(command);
+    if (startGate case final gate?) await gate;
+    final process = FakeAcpTerminalProcess(stdoutCancelGate: stdoutCancelGate);
+    processes.add(process);
+    return process;
+  }
+}
+
+/// A terminal process that writes and exits when the test says so.
+class FakeAcpTerminalProcess implements AcpTerminalProcess {
+  /// Creates a process whose stdout, when cancelled, waits for the gate.
+  FakeAcpTerminalProcess({this.stdoutCancelGate});
+
+  final Future<void>? stdoutCancelGate;
+  final stdoutCancellationStarted = Completer<void>();
+  late final StreamController<List<int>> _stdout = stdoutCancelGate == null
+      ? StreamController<List<int>>.broadcast(sync: true)
+      : StreamController<List<int>>(
+          sync: true,
+          onCancel: () {
+            stdoutCancellationStarted.complete();
+            return stdoutCancelGate!.whenComplete(() {
+              unawaited(_stdout.close());
+            });
+          },
+        );
+  final _stderr = StreamController<List<int>>.broadcast(sync: true);
+  final _exit = Completer<AcpTerminalExitStatus>();
+  bool killed = false;
+
+  @override
+  Stream<List<int>> get stdout => _stdout.stream;
+
+  @override
+  Stream<List<int>> get stderr => _stderr.stream;
+
+  @override
+  Future<void> kill() async {
+    killed = true;
+    exit(const AcpTerminalExitStatus(signal: 'KILL'));
+  }
+
+  void exit(AcpTerminalExitStatus status) {
+    if (_exit.isCompleted) return;
+    _exit.complete(status);
+    // Keep gated stdout open so release() explicitly cancels the subscription,
+    // rather than stream completion triggering an automatic cancellation.
+    if (stdoutCancelGate == null) unawaited(_stdout.close());
+    unawaited(_stderr.close());
+  }
+
+  void addStdout(List<int> bytes) => _stdout.add(bytes);
+
+  void addStderr(List<int> bytes) => _stderr.add(bytes);
+
+  void addOutput(List<int> stdout, List<int> stderr) {
+    addStdout(stdout);
+    addStderr(stderr);
+  }
+
+  @override
+  Future<AcpTerminalExitStatus> waitForExit() => _exit.future;
 }
 
 /// [AcpTerminalExecutor] that records a command and refuses to run it.

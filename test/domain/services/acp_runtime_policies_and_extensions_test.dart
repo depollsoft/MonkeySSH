@@ -2,7 +2,6 @@
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
@@ -38,41 +37,6 @@ import '../../helpers/manual_timer.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
 
 Future<void> _settle() => pumpEventQueue(times: 6);
-
-/// In-memory remote filesystem supporting symlinks and dangling symlinks.
-final class _FakeFileSystem implements AcpRemoteFileSystem {
-  final Map<String, String> canonicalPaths = <String, String>{};
-  final Map<String, String> canonicalWritePaths = <String, String>{};
-  final Set<String> unresolvablePaths = <String>{};
-  final Map<String, Uint8List> files = <String, Uint8List>{};
-
-  @override
-  Future<String> canonicalizeExistingPath(String path) async {
-    if (unresolvablePaths.contains(path)) {
-      throw const AcpClientCapabilityException('Path could not be resolved');
-    }
-    return canonicalPaths[path] ?? path;
-  }
-
-  @override
-  Future<String> canonicalizeWritePath(String path) async {
-    if (unresolvablePaths.contains(path)) {
-      throw const AcpClientCapabilityException('Path could not be resolved');
-    }
-    return canonicalWritePaths[path] ?? canonicalPaths[path] ?? path;
-  }
-
-  @override
-  Future<Uint8List> read(String path, {required int maxBytes}) async =>
-      files[path] ?? Uint8List(0);
-
-  @override
-  Future<void> write(String path, Uint8List bytes) async {
-    files[path] = bytes;
-  }
-}
-
-final class _FakeTerminalExecutor extends Fake implements AcpTerminalExecutor {}
 
 /// Scriptable mock ACP server for end-to-end [AcpSessionManager] tests.
 final class _ScriptedAcpServer {
@@ -207,7 +171,7 @@ MonkeyMuxAcpBridgeMetadata _bridgeMetadata(String bridgeId) =>
 
 final class _FakeConnector implements AcpBridgeConnector {
   _FakeConnector({required this.serverFactory, AcpRemoteFileSystem? fileSystem})
-    : _fileSystem = fileSystem ?? _FakeFileSystem();
+    : _fileSystem = fileSystem ?? MemoryAcpFileSystem();
 
   final _ScriptedAcpServer Function(String bridgeId, String providerId)
   serverFactory;
@@ -292,7 +256,7 @@ final class _FakeConnector implements AcpBridgeConnector {
     int hostId,
   ) async => AcpHostCapabilityBinding(
     fileSystem: _fileSystem,
-    terminalExecutor: _FakeTerminalExecutor(),
+    terminalExecutor: NoAcpTerminals(),
   );
 }
 
@@ -536,9 +500,9 @@ void main() {
       () async {
         final transport = FakeAcpTransport(sync: false);
         final client = AcpClient(AcpJsonRpcConnection(transport: transport));
-        final files = _FakeFileSystem()
+        final files = MemoryAcpFileSystem()
           ..canonicalWritePaths['/workspace/escape-link/f.dart'] = '/etc/passwd'
-          ..unresolvablePaths.add('/workspace/dangling');
+          ..missing.add('/workspace/dangling');
         final registry = AcpPendingRequestRegistry();
         final service = AcpClientCapabilityService(
           fileSystem: files,
@@ -556,7 +520,7 @@ void main() {
         });
         await _settle();
         expect(transport.responses['w-ok']?['result'], isNull);
-        expect(utf8.decode(files.files['/workspace/a.dart']!), 'hello');
+        expect(files.textOf('/workspace/a.dart'), 'hello');
 
         // 2. Prior tool_call provides kind + path, permission omits kind -> allow_once
         transport

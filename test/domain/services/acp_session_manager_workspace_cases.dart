@@ -222,11 +222,9 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       'a child workspace narrows file access and inherits later parent patches',
       () async {
         final fs = MemoryAcpFileSystem()
-          ..files.addAll({
-            '/repo/work/a': 'a',
-            '/repo/b': 'b',
-            '/outside/c': 'c',
-          });
+          ..addText('/repo/work/a', 'a')
+          ..addText('/repo/b', 'b')
+          ..addText('/outside/c', 'c');
         final connector = _Connector(
           capabilityBinding: AcpHostCapabilityBinding(
             fileSystem: fs,
@@ -712,8 +710,8 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
 
     test('fs requests inside an additional directory are allowed', () async {
       final fileSystem = MemoryAcpFileSystem()
-        ..files['/docs/guide.md'] = 'guide'
-        ..files['/etc/passwd'] = 'nope'
+        ..addText('/docs/guide.md', 'guide')
+        ..addText('/etc/passwd', 'nope')
         // A root that vanished must not make the other roots unusable.
         ..missing.add('/missing-root');
       final connector = _Connector(
@@ -745,8 +743,8 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
 
     test('directories an agent was not sent are not opened to it', () async {
       final fileSystem = MemoryAcpFileSystem()
-        ..files['/repo/readme.md'] = 'readme'
-        ..files['/docs/guide.md'] = 'guide';
+        ..addText('/repo/readme.md', 'readme')
+        ..addText('/docs/guide.md', 'guide');
       final connector = _Connector(
         additionalDirectories: false,
         capabilityBinding: AcpHostCapabilityBinding(

@@ -1,56 +1,15 @@
-import 'dart:async';
-import 'dart:convert';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_peer.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
-import 'package:monkeyssh/domain/services/acp_transport.dart';
 
-final class _Transport implements AcpTransport {
-  final _incoming = StreamController<List<int>>();
-  final messages = <Map<String, Object?>>[];
+import '../../helpers/acp_test_fakes.dart';
 
-  @override
-  Stream<List<int>> get incoming => _incoming.stream;
-
-  void send(Map<String, Object?> message) =>
-      _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
-
-  void sendRequest(Object id, String method, [Object? params]) =>
-      send({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': ?params});
-
-  void sendCancel(Object? requestId) => send({
-    'jsonrpc': '2.0',
-    'method': acpCancelRequestMethod,
-    'params': {'requestId': requestId},
-  });
-
-  List<Map<String, Object?>> responsesFor(Object id) => [
-    for (final message in messages)
-      if (message['id'] == id &&
-          message['id'].runtimeType == id.runtimeType &&
-          !message.containsKey('method'))
-        message,
-  ];
-
+extension on RecordingAcpTransport {
   List<Map<String, Object?>> notifications(String method) => [
     for (final message in messages)
       if (message['method'] == method && !message.containsKey('id')) message,
   ];
-
-  @override
-  Future<void> write(List<int> bytes) async {
-    messages.add(
-      (jsonDecode(utf8.decode(bytes).trim()) as Map).cast<String, Object?>(),
-    );
-  }
-
-  @override
-  Future<void> close() {
-    final done = _incoming.close();
-    return _incoming.hasListener ? done : Future<void>.value();
-  }
 }
 
 Future<void> _settle() => Future<void>.delayed(Duration.zero);
@@ -59,13 +18,13 @@ Future<void> _settle() => Future<void>.delayed(Duration.zero);
 void registerDomainServicesAcpJsonRpcCancellationTests() {
   group('acp_json_rpc_cancellation', () {
     group(r'inbound $/cancel_request', () {
-      late _Transport transport;
+      late RecordingAcpTransport transport;
       late AcpJsonRpcConnection connection;
       final requests = <AcpJsonRpcServerRequest>[];
 
       setUp(() {
         requests.clear();
-        transport = _Transport();
+        transport = RecordingAcpTransport();
         connection = AcpJsonRpcConnection(transport: transport)
           ..serverRequests.listen(requests.add);
       });
@@ -156,7 +115,7 @@ void registerDomainServicesAcpJsonRpcCancellationTests() {
       test(
         'never surfaces a queued request the agent already withdrew',
         () async {
-          final transport = _Transport();
+          final transport = RecordingAcpTransport();
           final client = AcpClient(AcpJsonRpcConnection(transport: transport));
           addTearDown(client.close);
           final cancelledIds = <Object>[];
@@ -184,7 +143,7 @@ void registerDomainServicesAcpJsonRpcCancellationTests() {
 
       test('a request another client answered is withdrawn '
           'unanswered', () async {
-        final transport = _Transport();
+        final transport = RecordingAcpTransport();
         final client = AcpClient(AcpJsonRpcConnection(transport: transport));
         addTearDown(client.close);
         final cancelledIds = <Object>[];
@@ -213,7 +172,7 @@ void registerDomainServicesAcpJsonRpcCancellationTests() {
 
       test('forwards elicitation completions by id once the router '
           'listens', () async {
-        final transport = _Transport();
+        final transport = RecordingAcpTransport();
         final client = AcpClient(AcpJsonRpcConnection(transport: transport));
         addTearDown(client.close);
         final completed = <String>[];
@@ -241,7 +200,7 @@ void registerDomainServicesAcpJsonRpcCancellationTests() {
 
     group(r'outbound $/cancel_request', () {
       test('a timed-out request asks the agent to stop', () async {
-        final transport = _Transport();
+        final transport = RecordingAcpTransport();
         final connection = AcpJsonRpcConnection(
           transport: transport,
           requestIdFactory: () => 'slow-1',
@@ -262,7 +221,7 @@ void registerDomainServicesAcpJsonRpcCancellationTests() {
       });
 
       test('cancelRequest fails locally and ignores a late response', () async {
-        final transport = _Transport();
+        final transport = RecordingAcpTransport();
         final connection = AcpJsonRpcConnection(transport: transport);
         addTearDown(connection.close);
         final pending = connection.request('authenticate', id: 9);
@@ -294,7 +253,7 @@ void registerDomainServicesAcpJsonRpcCancellationTests() {
       });
 
       test('a cancellation handle cancels exactly its request', () async {
-        final transport = _Transport();
+        final transport = RecordingAcpTransport();
         final connection = AcpJsonRpcConnection(transport: transport);
         addTearDown(connection.close);
         final cancellation = AcpRequestCancellation();
@@ -332,7 +291,7 @@ void registerDomainServicesAcpJsonRpcCancellationTests() {
       });
 
       test('a request cancelled while queued is dropped unsent', () async {
-        final transport = _Transport();
+        final transport = RecordingAcpTransport();
         final connection = AcpJsonRpcConnection(transport: transport);
         addTearDown(connection.close);
         final pending = connection.request('authenticate', id: 'queued');
@@ -350,7 +309,7 @@ void registerDomainServicesAcpJsonRpcCancellationTests() {
       });
 
       test('a settled request unbinds its cancellation handle', () async {
-        final transport = _Transport();
+        final transport = RecordingAcpTransport();
         final connection = AcpJsonRpcConnection(transport: transport);
         addTearDown(connection.close);
         final cancellation = AcpRequestCancellation();
@@ -369,7 +328,7 @@ void registerDomainServicesAcpJsonRpcCancellationTests() {
       test(
         'a remote -32800 maps to a cancellation, not a protocol error',
         () async {
-          final transport = _Transport();
+          final transport = RecordingAcpTransport();
           final connection = AcpJsonRpcConnection(transport: transport);
           addTearDown(connection.close);
           final pending = connection.request('session/load', id: 'load');

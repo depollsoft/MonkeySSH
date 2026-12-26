@@ -12,6 +12,7 @@ import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 
+import '../../helpers/acp_test_fakes.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
@@ -22,16 +23,16 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
     group('AcpClientCapabilityService', () {
       late _ServerTransport transport;
       late AcpClient client;
-      late _FakeFileSystem files;
-      late _FakeTerminalExecutor terminals;
+      late MemoryAcpFileSystem files;
+      late FakeAcpTerminals terminals;
       late AcpPendingRequestRegistry registry;
       late AcpClientCapabilityService service;
 
       setUp(() {
         transport = _ServerTransport();
         client = AcpClient(AcpJsonRpcConnection(transport: transport));
-        files = _FakeFileSystem();
-        terminals = _FakeTerminalExecutor();
+        files = MemoryAcpFileSystem();
+        terminals = FakeAcpTerminals();
         registry = AcpPendingRequestRegistry();
         service = AcpClientCapabilityService(
           fileSystem: files,
@@ -2019,130 +2020,7 @@ final class _ServerTransport implements AcpTransport {
   }
 }
 
-final class _FakeFileSystem implements AcpRemoteFileSystem {
-  final files = <String, Uint8List>{};
-  final canonicalPaths = <String, String>{};
-  final canonicalWritePaths = <String, String>{};
-  final canonicalizedPaths = <String>[];
-  final pathGates = <String, Future<void>>{};
-  final readPaths = <String>[];
-  Exception? writeFailure;
-  Future<void>? canonicalizeGate;
-  Future<void>? readGate;
-  Future<void>? writeGate;
-  final writePaths = <String>[];
-
-  @override
-  Future<String> canonicalizeExistingPath(String path) async {
-    canonicalizedPaths.add(path);
-    if (pathGates[path] case final gate?) await gate;
-    if (canonicalizeGate case final gate?) await gate;
-    return canonicalPaths[path] ?? path;
-  }
-
-  @override
-  Future<String> canonicalizeWritePath(String path) async {
-    if (canonicalizeGate case final gate?) await gate;
-    return canonicalWritePaths[path] ?? canonicalPaths[path] ?? path;
-  }
-
-  @override
-  Future<Uint8List> read(String path, {required int maxBytes}) async {
-    readPaths.add(path);
-    if (readGate case final gate?) await gate;
-    final bytes =
-        files[path] ??
-        (throw const AcpClientCapabilityException('Missing file'));
-    if (bytes.length > maxBytes) {
-      throw const AcpLimitExceededException(
-        'File exceeds the configured limit',
-      );
-    }
-
-    return bytes;
-  }
-
-  @override
-  Future<void> write(String path, Uint8List bytes) async {
-    writePaths.add(path);
-    if (writeGate case final gate?) await gate;
-    final failure = writeFailure;
-    if (failure != null) throw failure;
-    files[path] = bytes;
-  }
-}
-
-final class _FakeTerminalExecutor implements AcpTerminalExecutor {
-  final processes = <_FakeTerminalProcess>[];
-  final commands = <String>[];
-  Future<void>? startGate;
-  Future<void>? stdoutCancelGate;
-
-  @override
-  Future<AcpTerminalProcess> start(String command) async {
-    commands.add(command);
-    if (startGate case final gate?) await gate;
-    final process = _FakeTerminalProcess(stdoutCancelGate: stdoutCancelGate);
-    processes.add(process);
-    return process;
-  }
-}
-
-final class _FakeTerminalProcess implements AcpTerminalProcess {
-  _FakeTerminalProcess({this.stdoutCancelGate});
-
-  final Future<void>? stdoutCancelGate;
-  final stdoutCancellationStarted = Completer<void>();
-  late final StreamController<List<int>> _stdout = stdoutCancelGate == null
-      ? StreamController<List<int>>.broadcast(sync: true)
-      : StreamController<List<int>>(
-          sync: true,
-          onCancel: () {
-            stdoutCancellationStarted.complete();
-            return stdoutCancelGate!.whenComplete(() {
-              unawaited(_stdout.close());
-            });
-          },
-        );
-  final _stderr = StreamController<List<int>>.broadcast(sync: true);
-  final _exit = Completer<AcpTerminalExitStatus>();
-  bool killed = false;
-
-  @override
-  Stream<List<int>> get stdout => _stdout.stream;
-
-  @override
-  Stream<List<int>> get stderr => _stderr.stream;
-
-  @override
-  Future<void> kill() async {
-    killed = true;
-    exit(const AcpTerminalExitStatus(signal: 'KILL'));
-  }
-
-  void exit(AcpTerminalExitStatus status) {
-    if (_exit.isCompleted) return;
-    _exit.complete(status);
-    // Keep gated stdout open so release() explicitly cancels the subscription,
-    // rather than stream completion triggering an automatic cancellation.
-    if (stdoutCancelGate == null) unawaited(_stdout.close());
-    unawaited(_stderr.close());
-  }
-
-  void addStdout(List<int> bytes) => _stdout.add(bytes);
-
-  void addStderr(List<int> bytes) => _stderr.add(bytes);
-
-  void addOutput(List<int> stdout, List<int> stderr) {
-    addStdout(stdout);
-    addStderr(stderr);
-  }
-
-  @override
-  Future<AcpTerminalExitStatus> waitForExit() => _exit.future;
-}
-
-final class _ThrowingFileSystem extends _FakeFileSystem {
+final class _ThrowingFileSystem extends MemoryAcpFileSystem {
   @override
   Future<Uint8List> read(String path, {required int maxBytes}) =>
       throw StateError('unexpected remote failure');

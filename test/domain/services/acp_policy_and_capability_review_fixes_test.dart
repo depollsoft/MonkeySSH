@@ -1,7 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
@@ -14,37 +13,6 @@ import '../../helpers/acp_test_fakes.dart';
 import '../../helpers/fake_realpath_sftp.dart';
 
 Future<void> _settle([int rounds = 6]) => pumpEventQueue(times: rounds);
-
-final class _ControlledFileSystem implements AcpRemoteFileSystem {
-  final Map<String, String> canonicalPaths = <String, String>{};
-  final Map<String, String> canonicalWritePaths = <String, String>{};
-  Completer<void>? writeCanonicalGate;
-  Completer<void>? writeCanonicalStarted;
-
-  @override
-  Future<String> canonicalizeExistingPath(String path) async =>
-      canonicalPaths[path] ?? path;
-
-  @override
-  Future<String> canonicalizeWritePath(String path) async {
-    final started = writeCanonicalStarted;
-    if (started != null && !started.isCompleted) {
-      started.complete();
-    }
-    final gate = writeCanonicalGate;
-    if (gate != null) {
-      await gate.future;
-    }
-    return canonicalWritePaths[path] ?? canonicalPaths[path] ?? path;
-  }
-
-  @override
-  Future<Uint8List> read(String path, {required int maxBytes}) async =>
-      Uint8List(0);
-
-  @override
-  Future<void> write(String path, Uint8List bytes) async {}
-}
 
 /// A capability service for a fake agent. It accepts edits in [root] without
 /// asking, and is closed when the test ends.
@@ -252,9 +220,7 @@ void main() {
     });
 
     test('tracks incremental tool_call_content_chunk diffs and fails closed on outside or unknown chunks', () async {
-      final (transport, registry, _) = _autoEditService(
-        _ControlledFileSystem(),
-      );
+      final (transport, registry, _) = _autoEditService(MemoryAcpFileSystem());
 
       // 1. Initial tool_call targets /workspace/a.dart, then a
       // tool_call_content_chunk appends a diff targeting /etc/passwd -> PROMPT.
@@ -402,7 +368,7 @@ void main() {
     });
 
     test('fails closed when a POSIX canonical workspace root itself contains a literal backslash', () async {
-      final files = _ControlledFileSystem()
+      final files = MemoryAcpFileSystem()
         ..canonicalPaths['/workspace'] = r'/home/user\workspace'
         ..canonicalWritePaths['/workspace/a.dart'] =
             '/home/user/workspace/a.dart';
@@ -458,14 +424,11 @@ void main() {
   group('Finding 4 — TOCTOU revision check during async SFTP validation', () {
     test('prompts instead of auto-approving when policy changes mid-validation', () async {
       final gate = Completer<void>();
-      final started = Completer<void>();
-      final files = _ControlledFileSystem()
-        ..writeCanonicalGate = gate
-        ..writeCanonicalStarted = started;
+      final files = MemoryAcpFileSystem()..writeCanonicalGate = gate.future;
       final (transport, registry, service) = _autoEditService(files);
 
       transport.requestEdit('p-race-policy', '/workspace/a.dart');
-      await started.future;
+      await files.writeCanonicalStarted.future;
 
       // User switches session to Ask while SFTP canonicalization is in flight.
       service.setSessionPermissionPolicy('s1', AcpPermissionPolicy.ask);
@@ -478,10 +441,7 @@ void main() {
 
     test('prompts instead of auto-approving when its chat is detached mid-validation', () async {
       final gate = Completer<void>();
-      final started = Completer<void>();
-      final files = _ControlledFileSystem()
-        ..writeCanonicalGate = gate
-        ..writeCanonicalStarted = started;
+      final files = MemoryAcpFileSystem()..writeCanonicalGate = gate.future;
       final transport = FakeAcpTransport(sync: false);
       final client = AcpClient(AcpJsonRpcConnection(transport: transport));
       final registry = AcpPendingRequestRegistry();
@@ -507,7 +467,7 @@ void main() {
       });
 
       transport.requestEdit('p-race-detach', '/workspace/a.dart');
-      await started.future;
+      await files.writeCanonicalStarted.future;
 
       // Another device sharing the bridge may have the chat open by now.
       chatOpen = false;
@@ -520,14 +480,11 @@ void main() {
 
     test('prompts instead of auto-approving when workspace roots change mid-validation', () async {
       final gate = Completer<void>();
-      final started = Completer<void>();
-      final files = _ControlledFileSystem()
-        ..writeCanonicalGate = gate
-        ..writeCanonicalStarted = started;
+      final files = MemoryAcpFileSystem()..writeCanonicalGate = gate.future;
       final (transport, registry, service) = _autoEditService(files);
 
       transport.requestEdit('p-race-roots', '/workspace/a.dart');
-      await started.future;
+      await files.writeCanonicalStarted.future;
 
       service.setSessionAllowedRoots('s1', const ['/workspace', '/extra']);
       gate.complete();
@@ -539,10 +496,7 @@ void main() {
 
     test('prompts instead of auto-approving when tracked tool call updates mid-validation', () async {
       final gate = Completer<void>();
-      final started = Completer<void>();
-      final files = _ControlledFileSystem()
-        ..writeCanonicalGate = gate
-        ..writeCanonicalStarted = started;
+      final files = MemoryAcpFileSystem()..writeCanonicalGate = gate.future;
       final (transport, registry, _) = _autoEditService(files);
 
       transport
@@ -564,7 +518,7 @@ void main() {
             {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
           ],
         });
-      await started.future;
+      await files.writeCanonicalStarted.future;
 
       // While SFTP validates /workspace/a.dart, the agent appends an outside
       // file target to the same tool call via tool_call_content_chunk.
