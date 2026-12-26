@@ -94,7 +94,10 @@ void registerWidgetAcpTerminalOutputTests() {
         exitCode: 1,
       );
       await tester.pump();
-      expect(find.text('running\nFAIL one'), findsOneWidget);
+      expect(
+        find.text('running\nFAIL one', findRichText: true),
+        findsOneWidget,
+      );
       expect(find.text('exit 1'), findsOneWidget);
       expect(find.byIcon(Icons.error_outline), findsOneWidget);
       expect(terminalCursor, findsNothing);

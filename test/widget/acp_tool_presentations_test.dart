@@ -62,7 +62,10 @@ void main() {
       await tester.pump();
 
       expect(find.byType(AcpLiveTerminalPane), findsOneWidget);
-      expect(find.textContaining('00:01 +12: passed'), findsOneWidget);
+      expect(
+        find.textContaining('00:01 +12: passed', findRichText: true),
+        findsOneWidget,
+      );
       expect(find.text('/repo/monkeyssh'), findsOneWidget);
       expect(find.byType(CursorBlock), findsOneWidget);
     });
@@ -95,7 +98,10 @@ void main() {
 
       expect(find.text('failed'), findsOneWidget);
       expect(find.text('exit 1'), findsAtLeastNWidgets(1));
-      expect(find.textContaining('error: Undefined name foo'), findsOneWidget);
+      expect(
+        find.textContaining('error: Undefined name foo', findRichText: true),
+        findsOneWidget,
+      );
     });
 
     testWidgets('honors user manual toggle across status updates', (
@@ -118,22 +124,34 @@ void main() {
 
       await tester.pumpWidget(build(AcpToolStatus.running));
       await tester.pump();
-      expect(find.textContaining('compiling...'), findsOneWidget);
+      expect(
+        find.textContaining('compiling...', findRichText: true),
+        findsOneWidget,
+      );
 
       // User manually collapses while running.
       await tester.tap(find.text('Build app'));
       await tester.pump();
-      expect(find.textContaining('compiling...'), findsNothing);
+      expect(
+        find.textContaining('compiling...', findRichText: true),
+        findsNothing,
+      );
 
       // Status updates do not force it open again.
       await tester.pumpWidget(build(AcpToolStatus.completed));
       await tester.pump();
-      expect(find.textContaining('compiling...'), findsNothing);
+      expect(
+        find.textContaining('compiling...', findRichText: true),
+        findsNothing,
+      );
 
       // User manually expands after completion.
       await tester.tap(find.text('Build app'));
       await tester.pump();
-      expect(find.textContaining('compiling...'), findsOneWidget);
+      expect(
+        find.textContaining('compiling...', findRichText: true),
+        findsOneWidget,
+      );
     });
 
     testWidgets('renders edit presentation with diff stats and tappable path', (
