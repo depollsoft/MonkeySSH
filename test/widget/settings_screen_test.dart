@@ -65,18 +65,6 @@ class _ToggleableBiometricAuthService extends FakeAuthService {
   bool biometricEnabled = false;
 
   @override
-  Future<bool> isAuthEnabled() async => true;
-
-  @override
-  Future<bool> isDeviceAuthSupported() async => true;
-
-  @override
-  Future<bool> isBiometricHardwareSupported() async => true;
-
-  @override
-  Future<bool> isBiometricAvailable() async => true;
-
-  @override
   Future<bool> isBiometricEnabled() async => biometricEnabled;
 
   @override

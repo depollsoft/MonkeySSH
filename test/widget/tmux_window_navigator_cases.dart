@@ -2328,7 +2328,6 @@ void registerTmuxWindowNavigatorTests() {
         RemoteMuxBackend remoteMuxBackend = RemoteMuxBackend.tmux,
         bool startClisInYoloMode = false,
         bool isProUser = true,
-        bool? confirmWindowClose,
         ValueChanged<TmuxNavigatorAction?>? onActionSelected,
         FakeAcpSessionManager? acpManager,
         bool fromKeyboardShortcut = false,
@@ -2345,10 +2344,6 @@ void registerTmuxWindowNavigatorTests() {
               hostAgentFeaturesReaderProvider.overrideWithValue(
                 (_) async => const HostAgentFeatures(),
               ),
-              if (confirmWindowClose != null)
-                confirmMuxWindowCloseNotifierProvider.overrideWith(
-                  AlwaysConfirmCloseNotifier.new,
-                ),
               acpSessionManagerProvider.overrideWithValue(resolvedAcpManager),
               acpProvidersProvider.overrideWith(
                 (ref) => Stream.value(<AcpProvider>[
@@ -3949,7 +3944,6 @@ void registerTmuxWindowNavigatorTests() {
           await pumpNavigatorHost(
             tester,
             tmuxSessionName: 'main',
-            confirmWindowClose: true,
             onActionSelected: (action) => selected = action,
           );
           await tester.tap(find.text('Open'));
@@ -4123,7 +4117,6 @@ void registerTmuxWindowNavigatorTests() {
             tester,
             tmuxSessionName: sessionName,
             remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            confirmWindowClose: true,
           );
           await tester.tap(find.text('Open'));
           await tester.pumpAndSettle();
@@ -4240,18 +4233,6 @@ void registerTmuxWindowNavigatorTests() {
 
         when(() => tmuxService.listWindows(session, tmuxSessionName))
             .thenAnswer((_) async => windows);
-        when(
-          () => discoveryService.discoverSessionsStream(
-            session,
-            workingDirectory: any(named: 'workingDirectory'),
-            maxPerTool: any(named: 'maxPerTool'),
-            toolName: any(named: 'toolName'),
-          ),
-        ).thenAnswer(
-          (_) => Stream<DiscoveredSessionsResult>.value(
-            DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
-          ),
-        );
 
         await pumpNavigatorHost(tester, tmuxSessionName: tmuxSessionName);
 
@@ -4547,22 +4528,8 @@ void registerTmuxWindowNavigatorTests() {
           ];
           final refresh = Completer<List<TmuxWindow>>();
 
-          when(() => tmuxService.detectInstalledAgentTools(session))
-              .thenAnswer((_) async => const <AgentLaunchTool>{});
           when(() => tmuxService.listWindows(session, tmuxSessionName))
               .thenAnswer((_) => refresh.future);
-          when(
-            () => discoveryService.discoverSessionsStream(
-              session,
-              workingDirectory: any(named: 'workingDirectory'),
-              maxPerTool: any(named: 'maxPerTool'),
-              toolName: any(named: 'toolName'),
-            ),
-          ).thenAnswer(
-            (_) => Stream<DiscoveredSessionsResult>.value(
-              DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
-            ),
-          );
 
           await pumpNavigatorHost(
             tester,
@@ -4595,8 +4562,6 @@ void registerTmuxWindowNavigatorTests() {
           TmuxWindow(index: 0, name: 'cached-shell', isActive: true),
         ];
         var fail = true;
-        when(() => tmuxService.detectInstalledAgentTools(session))
-            .thenAnswer((_) async => const <AgentLaunchTool>{});
         when(() => tmuxService.listWindows(session, tmuxSessionName))
             .thenAnswer((_) async {
               if (fail) throw Exception('connection lost');
@@ -4604,18 +4569,6 @@ void registerTmuxWindowNavigatorTests() {
                 TmuxWindow(index: 0, name: 'live-shell', isActive: true),
               ];
             });
-        when(
-          () => discoveryService.discoverSessionsStream(
-            session,
-            workingDirectory: any(named: 'workingDirectory'),
-            maxPerTool: any(named: 'maxPerTool'),
-            toolName: any(named: 'toolName'),
-          ),
-        ).thenAnswer(
-          (_) => Stream<DiscoveredSessionsResult>.value(
-            DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
-          ),
-        );
 
         await pumpNavigatorHost(
           tester,
@@ -4653,26 +4606,12 @@ void registerTmuxWindowNavigatorTests() {
           TmuxWindow(index: 0, name: 'cached-shell', isActive: true),
         ];
         var calls = 0;
-        when(() => tmuxService.detectInstalledAgentTools(session))
-            .thenAnswer((_) async => const <AgentLaunchTool>{});
         when(() => tmuxService.listWindows(session, tmuxSessionName))
             .thenAnswer((_) async {
               // An empty reply keeps the snapshot; the retry then fails.
               if (calls++ == 0) return const <TmuxWindow>[];
               throw Exception('connection lost');
             });
-        when(
-          () => discoveryService.discoverSessionsStream(
-            session,
-            workingDirectory: any(named: 'workingDirectory'),
-            maxPerTool: any(named: 'maxPerTool'),
-            toolName: any(named: 'toolName'),
-          ),
-        ).thenAnswer(
-          (_) => Stream<DiscoveredSessionsResult>.value(
-            DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
-          ),
-        );
 
         await pumpNavigatorHost(
           tester,
@@ -4707,23 +4646,8 @@ void registerTmuxWindowNavigatorTests() {
         (tester) async {
           const tmuxSessionName = 'main';
 
-          when(() => tmuxService.detectInstalledAgentTools(session))
-              .thenAnswer((_) async => const <AgentLaunchTool>{});
-
           when(() => tmuxService.listWindows(session, tmuxSessionName))
               .thenAnswer((_) async => const <TmuxWindow>[]);
-          when(
-            () => discoveryService.discoverSessionsStream(
-              session,
-              workingDirectory: any(named: 'workingDirectory'),
-              maxPerTool: any(named: 'maxPerTool'),
-              toolName: any(named: 'toolName'),
-            ),
-          ).thenAnswer(
-            (_) => Stream<DiscoveredSessionsResult>.value(
-              DiscoveredSessionsResult(sessions: const <ToolSessionInfo>[]),
-            ),
-          );
 
           await pumpNavigatorHost(tester, tmuxSessionName: tmuxSessionName);
 

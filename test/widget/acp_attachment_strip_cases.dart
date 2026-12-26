@@ -20,18 +20,6 @@ Uint8List _png() => Uint8List.fromList(<int>[
   ...List<int>.filled(16, 0),
 ]);
 
-AcpComposerAttachment _attachment({
-  required String id,
-  required AcpAttachmentCandidate candidate,
-  AcpComposerAttachmentStatus status = AcpComposerAttachmentStatus.ready,
-  double? progress,
-}) => AcpComposerAttachment(
-  id: id,
-  candidate: candidate,
-  status: status,
-  progress: progress,
-);
-
 Future<void> _pump(
   WidgetTester tester, {
   required List<AcpComposerAttachment> attachments,
@@ -57,7 +45,7 @@ void registerAcpAttachmentStripTests() {
       await _pump(
         tester,
         attachments: [
-          _attachment(
+          AcpComposerAttachment(
             id: 'a',
             candidate: AcpAttachmentCandidate.memory(
               name: 'photo.png',
@@ -65,9 +53,9 @@ void registerAcpAttachmentStripTests() {
               mimeType: 'image/png',
             ),
           ),
-          _attachment(
+          const AcpComposerAttachment(
             id: 'b',
-            candidate: const AcpAttachmentCandidate.remoteFile(
+            candidate: AcpAttachmentCandidate.remoteFile(
               name: 'log.txt',
               remotePath: '/var/log.txt',
             ),
@@ -85,7 +73,7 @@ void registerAcpAttachmentStripTests() {
       await _pump(
         tester,
         attachments: [
-          _attachment(
+          AcpComposerAttachment(
             id: 'a',
             candidate: AcpAttachmentCandidate.memory(
               name: 'big.bin',
@@ -109,7 +97,7 @@ void registerAcpAttachmentStripTests() {
       await _pump(
         tester,
         attachments: [
-          _attachment(
+          AcpComposerAttachment(
             id: 'a',
             candidate: AcpAttachmentCandidate.memory(
               name: 'x.bin',
@@ -134,7 +122,7 @@ void registerAcpAttachmentStripTests() {
       await _pump(
         tester,
         attachments: [
-          _attachment(
+          AcpComposerAttachment(
             id: 'a',
             candidate: AcpAttachmentCandidate.memory(
               name: 'x.bin',
@@ -142,7 +130,7 @@ void registerAcpAttachmentStripTests() {
             ),
             status: AcpComposerAttachmentStatus.failed,
           ),
-          _attachment(
+          AcpComposerAttachment(
             id: 'b',
             candidate: AcpAttachmentCandidate.memory(
               name: 'notes.txt',

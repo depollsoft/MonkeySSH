@@ -29,7 +29,6 @@ Future<void> _pumpThread(
   double textScale = 1,
   ScrollController? controller,
   bool followTail = false,
-  Widget? below,
 }) async {
   FluttyTheme.debugUseSystemFonts = true;
   addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
@@ -45,23 +44,16 @@ Future<void> _pumpThread(
           textScaler: TextScaler.linear(textScale),
         ),
         child: Scaffold(
-          body: Column(
-            children: [
-              Expanded(
-                child: AcpMessageThread(
-                  controller: controller,
-                  followTail: followTail,
-                  entries: entries,
-                  entryActions: AcpEntryActions(
-                    forkPoints: forkPoints,
-                    onFork: (point) => _forks.add(point.cursorId),
-                    onCopy: (text, label) => _copies.add((text, label)),
-                    now: () => _now,
-                  ),
-                ),
-              ),
-              ?below,
-            ],
+          body: AcpMessageThread(
+            controller: controller,
+            followTail: followTail,
+            entries: entries,
+            entryActions: AcpEntryActions(
+              forkPoints: forkPoints,
+              onFork: (point) => _forks.add(point.cursorId),
+              onCopy: (text, label) => _copies.add((text, label)),
+              now: () => _now,
+            ),
           ),
         ),
       ),

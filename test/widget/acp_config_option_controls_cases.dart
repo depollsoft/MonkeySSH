@@ -56,12 +56,10 @@ void registerAcpConfigOptionControlsTests() {
         expect(find.widgetWithText(ListTile, 'Model'), findsOneWidget);
         expect(find.text('Auto-approve'), findsOneWidget);
 
-        // Toggle the boolean.
         await tester.tap(find.byType(Switch));
         await tester.pumpAndSettle();
         expect(calls, contains(('yolo', true)));
 
-        // Change the select via the value picker.
         await tester.tap(find.widgetWithText(ListTile, 'Model'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Smart'));

@@ -534,11 +534,6 @@ void main() {
         final authService = MockAuthService();
         when(authService.getAuthMethod)
             .thenAnswer((_) async => AuthMethod.biometric);
-        when(
-          () => authService.authenticateWithBiometrics(
-            reason: any(named: 'reason'),
-          ),
-        ).thenAnswer((_) async => false);
 
         await _pumpLockScreen(tester, authService);
 

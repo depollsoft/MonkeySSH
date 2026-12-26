@@ -169,7 +169,6 @@ void registerMonkeyTerminalViewSelectionTests() {
 
         var selectionNotifications = 0;
         render.addListener(() => selectionNotifications++);
-        addTearDown(() {});
         final paintCountBefore = render.paintCount;
 
         terminal

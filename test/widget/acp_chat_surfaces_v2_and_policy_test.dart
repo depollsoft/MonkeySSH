@@ -13,13 +13,11 @@ import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
-import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
-import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/acp_elicitation_draft.dart';
@@ -41,41 +39,6 @@ import '../support/memory_settings_service.dart';
 
 class _MockLaunchPreferences extends Mock
     implements HostCliLaunchPreferencesService {}
-
-class _HandoffPolicyManager extends FakeAcpSessionManager {
-  _HandoffPolicyManager({super.sessions});
-
-  final List<AcpPermissionPolicy> resumePermissionPolicies =
-      <AcpPermissionPolicy>[];
-  AcpSessionLaunchResult? nextResumeResult;
-
-  @override
-  Future<AcpSessionLaunchResult> resumeProviderSession({
-    required int hostId,
-    required String providerId,
-    required String acpSessionId,
-    required String cwd,
-    MonkeyMuxInstallConfirmation? confirmInstall,
-    AcpAuthenticationChooser? chooseAuthentication,
-    AcpLaunchCommand? launchCommandOverride,
-    String? providerLabelOverride,
-    bool autoApprovePermissions = false,
-    AcpPermissionPolicy? permissionPolicy,
-    List<AcpSessionKey> replace = const <AcpSessionKey>[],
-    AcpSessionWorkspaceOptions? workspace,
-    bool unarchiveFirst = false,
-    ValueChanged<AcpSessionKey>? onSessionPublished,
-    bool Function()? stillWanted,
-  }) async {
-    resumePermissionPolicies.add(
-      permissionPolicy ??
-          (autoApprovePermissions
-              ? AcpPermissionPolicy.yolo
-              : AcpPermissionPolicy.ask),
-    );
-    return nextResumeResult!;
-  }
-}
 
 Widget _wrapChat(
   FakeAcpSessionManager manager, {
@@ -121,7 +84,7 @@ void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
   tearDown(() => FluttyTheme.debugUseSystemFonts = false);
 
-  group('Item 1: 3-way permission policy UI & Mistral Vibe thinking effort', () {
+  group('3-way permission policy UI & Mistral Vibe thinking effort', () {
     test('buildAcpQuickSelectors exposes 3-way AcpPermissionPolicy choices and routes callback', () async {
       final chosenPolicies = <AcpPermissionPolicy>[];
       final selectors = buildAcpQuickSelectors(
@@ -253,7 +216,6 @@ void main() {
           AcpPermissionPolicy.autoAcceptEdits,
         ]);
 
-        // Emit updated session state in autoAcceptEdits mode.
         manager.emit(
           AcpSessionManagerState(
             sessions: [
@@ -266,7 +228,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Auto-accept edits'), findsOneWidget);
 
-        // Switch to YOLO and verify setPermissionPolicy records yolo.
         await tester.tap(findTooltip('Change permission'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('YOLO').last);
@@ -314,7 +275,7 @@ void main() {
         );
 
         // 1. Empty conversation -> calls startNewSession with autoAcceptEdits.
-        final emptyManager = _HandoffPolicyManager(
+        final emptyManager = FakeAcpSessionManager(
           sessions: [
             fakeAcpSession(
               capabilities: const AcpAgentCapabilities(loadSession: true),
@@ -354,7 +315,7 @@ void main() {
 
         // 2. Non-empty conversation -> calls startNewSession directly with
         // autoAcceptEdits and carried handoff context.
-        final activeManager = _HandoffPolicyManager(
+        final activeManager = FakeAcpSessionManager(
           sessions: [
             fakeAcpSession(
               capabilities: const AcpAgentCapabilities(loadSession: true),
@@ -400,7 +361,7 @@ void main() {
     );
   });
 
-  group('Item 3a: Antigravity permission surface enhancements', () {
+  group('Antigravity permission surface enhancements', () {
     testWidgets(
       'renders interaction_* pending permission as a clean question card without Allow wrapper',
       (tester) async {
@@ -555,19 +516,16 @@ void main() {
           ),
         );
 
-        // v2 description is rendered.
         expect(
           find.text('Executes migration SQL against the configured host.'),
           findsOneWidget,
         );
-        // Primary option warning is shown with a warning icon.
         expect(
           find.text('This command may modify production tables.'),
           findsOneWidget,
         );
         expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
 
-        // Overflow option warning is shown inside the More menu.
         await tester.tap(find.text('More'));
         await tester.pumpAndSettle();
         expect(
@@ -635,156 +593,154 @@ void main() {
     );
   });
 
-  group(
-    'Item 3b: Elicitation companion folding & numeric q1..q10 ordering',
-    () {
-      test('generic optional <id>__other and <id>_other fold into otherOrNote and submit cleanly', () {
+  group('Elicitation companion folding & numeric q1..q10 ordering', () {
+    test('generic optional <id>__other and <id>_other fold into otherOrNote and submit cleanly', () {
+      final form = formElicitation({
+        'framework': {
+          'type': 'string',
+          'title': 'Which UI framework?',
+          ...oneOf(['Flutter', 'React']),
+        },
+        'framework__other': {'type': 'string', 'title': 'Other framework'},
+        'database': {
+          'type': 'string',
+          'title': 'Which database?',
+          ...oneOf(['Postgres', 'SQLite']),
+        },
+        'database_other': {'type': 'string', 'title': 'Other database'},
+      });
+      final draft = AcpElicitationDraft(form);
+      addTearDown(draft.release);
+
+      expect(draft.questionnaire.layout, AcpElicitationLayout.paged);
+      expect(draft.questionnaire.questions, hasLength(2));
+      final [framework, database] = draft.questionnaire.questions;
+      expect(framework.companion?.name, 'framework__other');
+      expect(framework.companionRole, AcpCompanionRole.otherOrNote);
+      expect(database.companion?.name, 'database_other');
+      expect(database.companionRole, AcpCompanionRole.otherOrNote);
+
+      // Exact choice -> content[id]; free text Other -> content[companionId].
+      draft
+        ..choose(framework, 'Flutter')
+        ..setOther(database, chosen: true);
+      draft.controllerFor('database_other').text = 'DuckDB';
+      expect(draft.content(), {
+        'framework': 'Flutter',
+        'database_other': 'DuckDB',
+      });
+    });
+
+    testWidgets(
+      'OpenCode qN_custom folds as Other in form sheet and submits companion key',
+      (tester) async {
         final form = formElicitation({
-          'framework': {
+          'q1': {
             'type': 'string',
-            'title': 'Which UI framework?',
-            ...oneOf(['Flutter', 'React']),
+            'title': 'Preferred package manager?',
+            ...oneOf(['pnpm', 'npm']),
           },
-          'framework__other': {'type': 'string', 'title': 'Other framework'},
-          'database': {
+          'q1_custom': {
             'type': 'string',
-            'title': 'Which database?',
-            ...oneOf(['Postgres', 'SQLite']),
+            'description': 'Type your own answer',
           },
-          'database_other': {'type': 'string', 'title': 'Other database'},
         });
         final draft = AcpElicitationDraft(form);
         addTearDown(draft.release);
 
-        expect(draft.questionnaire.layout, AcpElicitationLayout.paged);
-        expect(draft.questionnaire.questions, hasLength(2));
-        final [framework, database] = draft.questionnaire.questions;
-        expect(framework.companion?.name, 'framework__other');
-        expect(framework.companionRole, AcpCompanionRole.otherOrNote);
-        expect(database.companion?.name, 'database_other');
-        expect(database.companionRole, AcpCompanionRole.otherOrNote);
+        expect(draft.questionnaire.layout, AcpElicitationLayout.single);
+        final question = draft.questionnaire.questions.single;
+        expect(question.companion?.name, 'q1_custom');
+        expect(question.companionRole, AcpCompanionRole.otherOrNote);
 
-        // Exact choice -> content[id]; free text Other -> content[companionId].
-        draft
-          ..choose(framework, 'Flutter')
-          ..setOther(database, chosen: true);
-        draft.controllerFor('database_other').text = 'DuckDB';
-        expect(draft.content(), {
-          'framework': 'Flutter',
-          'database_other': 'DuckDB',
-        });
-      });
-
-      testWidgets(
-        'OpenCode qN_custom folds as Other in form sheet and submits companion key',
-        (tester) async {
-          final form = formElicitation({
-            'q1': {
-              'type': 'string',
-              'title': 'Preferred package manager?',
-              ...oneOf(['pnpm', 'npm']),
-            },
-            'q1_custom': {
-              'type': 'string',
-              'description': 'Type your own answer',
-            },
-          });
-          final draft = AcpElicitationDraft(form);
-          addTearDown(draft.release);
-
-          expect(draft.questionnaire.layout, AcpElicitationLayout.single);
-          final question = draft.questionnaire.questions.single;
-          expect(question.companion?.name, 'q1_custom');
-          expect(question.companionRole, AcpCompanionRole.otherOrNote);
-
-          AcpElicitationFormOutcome? submitted;
-          await tester.pumpWidget(
-            MaterialApp(
-              theme: FluttyTheme.dark,
-              home: Scaffold(
-                body: AcpElicitationFormSheet(
-                  agentLabel: 'OpenCode',
-                  draft: draft,
-                  onSend: (outcome) async {
-                    submitted = outcome;
-                    return null;
-                  },
-                ),
+        AcpElicitationFormOutcome? submitted;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: Scaffold(
+              body: AcpElicitationFormSheet(
+                agentLabel: 'OpenCode',
+                draft: draft,
+                onSend: (outcome) async {
+                  submitted = outcome;
+                  return null;
+                },
               ),
             ),
-          );
-          await tester.pumpAndSettle();
-
-          expect(find.text('Preferred package manager?'), findsOneWidget);
-          expect(find.text('Other'), findsOneWidget);
-
-          await tester.tap(find.text('Other'));
-          await tester.pumpAndSettle();
-          await tester.enterText(find.byType(TextField), 'bun');
-          await tester.pumpAndSettle();
-
-          await tester.tap(find.text('Send answer'));
-          await tester.pumpAndSettle();
-
-          expect(submitted, isA<AcpElicitationFormSubmitted>());
-          expect((submitted! as AcpElicitationFormSubmitted).content, {
-            'q1_custom': 'bun',
-          });
-        },
-      );
-
-      test('Antigravity multi-select qN_other and q1..q10 sort numerically and fold as otherAnswer', () {
-        final properties = <String, Object?>{
-          'q10': {
-            'type': 'string',
-            'title': 'Question 10',
-            ...oneOf(['A', 'B']),
-          },
-          'q10_other': {'type': 'string', 'title': 'Other'},
-          'q2': {
-            'type': 'string',
-            'title': 'Question 2',
-            ...oneOf(['C', 'D']),
-          },
-          'q2_other': {'type': 'string', 'title': 'Other'},
-          'q1': {
-            'type': 'array',
-            'title': 'Target platforms?',
-            'items': {
-              'anyOf': [
-                {'const': 'ios', 'title': 'iOS'},
-                {'const': 'android', 'title': 'Android'},
-              ],
-            },
-          },
-          'q1_other': {'type': 'string', 'title': 'Other'},
-        };
-        final draft = AcpElicitationDraft(formElicitation(properties));
-        addTearDown(draft.release);
-
-        expect(
-          draft.questionnaire.questions.map((q) => q.field.name).toList(),
-          ['q1', 'q2', 'q10'],
+          ),
         );
-        final q1 = draft.questionnaire.questions.first;
-        expect(q1.companion?.name, 'q1_other');
-        expect(q1.companionRole, AcpCompanionRole.otherAnswer);
+        await tester.pumpAndSettle();
 
-        draft
-          ..toggleOption(q1, 'ios')
-          ..setOther(q1, chosen: true);
-        draft.controllerFor('q1_other').text = 'Linux';
+        expect(find.text('Preferred package manager?'), findsOneWidget);
+        expect(find.text('Other'), findsOneWidget);
 
-        expect(draft.content(), {
-          'q1': ['ios'],
-          'q1_other': 'Linux',
+        await tester.tap(find.text('Other'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'bun');
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Send answer'));
+        await tester.pumpAndSettle();
+
+        expect(submitted, isA<AcpElicitationFormSubmitted>());
+        expect((submitted! as AcpElicitationFormSubmitted).content, {
+          'q1_custom': 'bun',
         });
-        expect(draft.summarize(q1).answer, 'iOS, Linux');
-      });
-    },
-  );
+      },
+    );
 
-  group('Item 6d: env_var auth method guidance', () {
+    test('Antigravity multi-select qN_other and q1..q10 sort numerically and fold as otherAnswer', () {
+      final properties = <String, Object?>{
+        'q10': {
+          'type': 'string',
+          'title': 'Question 10',
+          ...oneOf(['A', 'B']),
+        },
+        'q10_other': {'type': 'string', 'title': 'Other'},
+        'q2': {
+          'type': 'string',
+          'title': 'Question 2',
+          ...oneOf(['C', 'D']),
+        },
+        'q2_other': {'type': 'string', 'title': 'Other'},
+        'q1': {
+          'type': 'array',
+          'title': 'Target platforms?',
+          'items': {
+            'anyOf': [
+              {'const': 'ios', 'title': 'iOS'},
+              {'const': 'android', 'title': 'Android'},
+            ],
+          },
+        },
+        'q1_other': {'type': 'string', 'title': 'Other'},
+      };
+      final draft = AcpElicitationDraft(formElicitation(properties));
+      addTearDown(draft.release);
+
+      expect(draft.questionnaire.questions.map((q) => q.field.name).toList(), [
+        'q1',
+        'q2',
+        'q10',
+      ]);
+      final q1 = draft.questionnaire.questions.first;
+      expect(q1.companion?.name, 'q1_other');
+      expect(q1.companionRole, AcpCompanionRole.otherAnswer);
+
+      draft
+        ..toggleOption(q1, 'ios')
+        ..setOther(q1, chosen: true);
+      draft.controllerFor('q1_other').text = 'Linux';
+
+      expect(draft.content(), {
+        'q1': ['ios'],
+        'q1_other': 'Linux',
+      });
+      expect(draft.summarize(q1).answer, 'iOS, Linux');
+    });
+  });
+
+  group('env_var auth method guidance', () {
     testWidgets(
       'displays env_var guidance with copyable vars, Optional badge, validated docs link only, and never calls authenticate',
       (tester) async {
@@ -868,7 +824,6 @@ void main() {
           Uri.parse('https://platform.openai.com/api-keys'),
         ]);
 
-        // Tapping copy copies the exact variable name.
         await tester.tap(findTooltip('Copy OPENAI_API_KEY'));
         await tester.pump();
         expect(clipboard, [

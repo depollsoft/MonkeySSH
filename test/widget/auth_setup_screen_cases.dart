@@ -9,17 +9,6 @@ import 'package:monkeyssh/presentation/screens/auth_setup_screen.dart';
 
 class _BiometricAvailableAuthService extends AuthService {
   @override
-  Future<bool> isDeviceAuthSupported() async => true;
-
-  @override
-  Future<bool> isBiometricHardwareSupported() async => true;
-
-  @override
-  Future<List<BiometricType>> getAvailableBiometrics() async => [
-    BiometricType.fingerprint,
-  ];
-
-  @override
   Future<BiometricAvailability> getBiometricAvailability() async =>
       const BiometricAvailability(
         isDeviceAuthSupported: true,
@@ -45,15 +34,6 @@ class _ThrowingPinService extends _BiometricAvailableAuthService {
 }
 
 class _BiometricSupportedAuthService extends AuthService {
-  @override
-  Future<bool> isDeviceAuthSupported() async => true;
-
-  @override
-  Future<bool> isBiometricHardwareSupported() async => true;
-
-  @override
-  Future<List<BiometricType>> getAvailableBiometrics() async => [];
-
   @override
   Future<BiometricAvailability> getBiometricAvailability() async =>
       const BiometricAvailability(

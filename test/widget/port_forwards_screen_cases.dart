@@ -194,15 +194,12 @@ void registerWidgetPortForwardsScreenTests() {
         await tester.pump(const Duration(milliseconds: 100));
         expect(find.text('no forwards yet'), findsOneWidget);
 
-        final host = _buildHost(id: 1, label: 'Server');
         final pf = testPortForward(
           hostId: 1,
           name: 'SSH Tunnel',
           autoStart: false,
         );
         controller.add([pf]);
-        // Host provider is a broadcast stream; swap in a controller for hosts too
-        when(hostRepository.watchAll).thenAnswer((_) => Stream.value([host]));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
 

@@ -1,6 +1,4 @@
 import 'package:fake_async/fake_async.dart';
-// ignore_for_file: implementation_imports
-
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -381,7 +379,6 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
         async.flushMicrotasks();
 
         expect(output, hasLength(3));
-        // All events should be wheel-up (button 65 in SGR).
         expect(output, everyElement(startsWith('\x1b[<65;')));
 
         async.flushMicrotasks();

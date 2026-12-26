@@ -1839,11 +1839,8 @@ void main() {
     testWidgets(
       'dirty-state notifier: non-text state change (dropdown) marks form dirty',
       (tester) async {
-        // Verify that UnsavedChangesGuard responds to non-text setStates that
-        // call _updateDirtyState() – previously only Form.onChanged did this.
         await _pumpHostCreateScreen(tester);
 
-        // Switch the startup mode dropdown (a pure non-text setState).
         await _selectStartupMode(tester, 'tmux');
 
         // Navigating back must trigger the discard dialog because startup mode
@@ -1921,7 +1918,6 @@ void main() {
         final hostRepository = fixture.hostRepository;
         await fixture.pump(tester);
 
-        // Expand Advanced tile
         final advancedTile = find.byKey(const Key('host-advanced-tile'));
         await tester.scrollUntilVisible(
           advancedTile,
@@ -1932,35 +1928,27 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
 
-        // Scroll to the theme section
         await tester.scrollUntilVisible(
           find.text('terminal theme'),
           200,
           scrollable: find.byType(Scrollable).first,
         );
 
-        // Verify monokai and dracula names are displayed
         expect(find.text('Monokai Pro'), findsOneWidget);
         expect(find.text('Dracula'), findsOneWidget);
 
-        // Find the clear buttons and tap them. Since both tiles show a clear button,
-        // we can find by Icon(Icons.clear). Let's verify we have 2 clear icons.
         final clearButtons = find.byIcon(Icons.clear);
         expect(clearButtons, findsNWidgets(3));
 
-        // Tap the first one (Light theme clear button)
         await tester.tap(clearButtons.first);
         await tester.pump();
 
-        // Verify light theme has been reset to "Use default"
         expect(find.text('Monokai Pro'), findsNothing);
         expect(find.text('Dracula'), findsOneWidget);
 
-        // Tap the remaining clear button
         await tester.tap(find.byIcon(Icons.clear).first);
         await tester.pump();
 
-        // Verify both are cleared
         expect(find.text('Dracula'), findsNothing);
         expect(find.text('Monokai Pro'), findsNothing);
 
@@ -1980,10 +1968,8 @@ void main() {
         await tester.pump();
         expect(find.text('JetBrains Mono'), findsNothing);
 
-        // Tap save
         await _tapBottomSave(tester);
 
-        // Verify database repositories received updated host with null themes
         expect(hostRepository.updatedHost, isNotNull);
         expect(hostRepository.updatedHost!.terminalThemeLightId, isNull);
         expect(hostRepository.updatedHost!.terminalThemeDarkId, isNull);

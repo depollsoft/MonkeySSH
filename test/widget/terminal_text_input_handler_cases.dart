@@ -138,21 +138,13 @@ Widget _replaceableTerminalApp(
   ),
 );
 
-Map<dynamic, dynamic> _textInputConfigurationFromCall(MethodCall call) {
-  final arguments = call.arguments;
-  if (call.method == 'TextInput.setClient') {
-    return (arguments as List<dynamic>)[1]! as Map<dynamic, dynamic>;
-  }
-  return arguments as Map<dynamic, dynamic>;
-}
-
 Map<dynamic, dynamic> _latestTextInputSetClientConfiguration(
   WidgetTester tester,
 ) {
   final call = tester.testTextInput.log.lastWhere(
     (call) => call.method == 'TextInput.setClient',
   );
-  return _textInputConfigurationFromCall(call);
+  return (call.arguments as List<dynamic>)[1]! as Map<dynamic, dynamic>;
 }
 
 void registerWidgetTerminalTextInputHandlerTests() {

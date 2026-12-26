@@ -563,7 +563,7 @@ void main() {
     );
   });
 
-  group('Item 6a — plan_update type: "file"', () {
+  group('plan_update type: "file"', () {
     testWidgets(
       'maps file:// plan_update preserving uri and path and renders Open plan file button',
       (tester) async {
@@ -668,78 +668,75 @@ void main() {
     );
   });
 
-  group(
-    'Item 3c — Mistral Vibe category: "thinking" and unknown categories',
-    () {
-      testWidgets(
-        'orders thinking/thought_level as Thinking before Permissions and formats unknown snake_case/_-prefixed categories',
-        (tester) async {
-          await tester.pumpWidget(
-            wrap(
-              AcpConfigOptionControls(
-                options: const [
-                  AcpBooleanConfigOption(
-                    id: 'perm',
-                    name: 'Auto approve',
-                    category: 'permissions',
-                    currentValue: false,
-                  ),
-                  AcpSelectConfigOption(
-                    id: 'reasoning',
-                    name: 'Reasoning effort',
-                    category: 'thinking',
-                    currentValue: 'medium',
-                    options: [
-                      AcpConfigValue(value: 'low', name: 'Low'),
-                      AcpConfigValue(value: 'medium', name: 'Medium'),
-                      AcpConfigValue(value: 'high', name: 'High'),
-                    ],
-                  ),
-                  AcpSelectConfigOption(
-                    id: 'thought_lvl',
-                    name: 'Thought budget',
-                    category: 'thought_level',
-                    currentValue: 'auto',
-                    options: [AcpConfigValue(value: 'auto', name: 'Auto')],
-                  ),
-                  AcpBooleanConfigOption(
-                    id: 'vibe_compact',
-                    name: 'Auto compact',
-                    category: '_vibe_auto_compact',
-                    currentValue: true,
-                  ),
-                  AcpBooleanConfigOption(
-                    id: 'ctx_win',
-                    name: 'Extended window',
-                    category: 'context_window',
-                    currentValue: false,
-                  ),
-                  AcpBooleanConfigOption(
-                    id: 'blank_cat',
-                    name: 'Fallback option',
-                    category: '___',
-                    currentValue: false,
-                  ),
-                ],
-                onSetConfigOption: (_, _) async {},
-              ),
+  group('Mistral Vibe category: "thinking" and unknown categories', () {
+    testWidgets(
+      'orders thinking/thought_level as Thinking before Permissions and formats unknown snake_case/_-prefixed categories',
+      (tester) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpConfigOptionControls(
+              options: const [
+                AcpBooleanConfigOption(
+                  id: 'perm',
+                  name: 'Auto approve',
+                  category: 'permissions',
+                  currentValue: false,
+                ),
+                AcpSelectConfigOption(
+                  id: 'reasoning',
+                  name: 'Reasoning effort',
+                  category: 'thinking',
+                  currentValue: 'medium',
+                  options: [
+                    AcpConfigValue(value: 'low', name: 'Low'),
+                    AcpConfigValue(value: 'medium', name: 'Medium'),
+                    AcpConfigValue(value: 'high', name: 'High'),
+                  ],
+                ),
+                AcpSelectConfigOption(
+                  id: 'thought_lvl',
+                  name: 'Thought budget',
+                  category: 'thought_level',
+                  currentValue: 'auto',
+                  options: [AcpConfigValue(value: 'auto', name: 'Auto')],
+                ),
+                AcpBooleanConfigOption(
+                  id: 'vibe_compact',
+                  name: 'Auto compact',
+                  category: '_vibe_auto_compact',
+                  currentValue: true,
+                ),
+                AcpBooleanConfigOption(
+                  id: 'ctx_win',
+                  name: 'Extended window',
+                  category: 'context_window',
+                  currentValue: false,
+                ),
+                AcpBooleanConfigOption(
+                  id: 'blank_cat',
+                  name: 'Fallback option',
+                  category: '___',
+                  currentValue: false,
+                ),
+              ],
+              onSetConfigOption: (_, _) async {},
             ),
-          );
-          await tester.pump();
+          ),
+        );
+        await tester.pump();
 
-          // Both 'thinking' and 'thought_level' group under a single 'Thinking' header.
-          expect(find.text('Thinking'), findsOneWidget);
-          expect(find.text('Permissions'), findsOneWidget);
-          expect(find.text('Vibe auto compact'), findsOneWidget);
-          expect(find.text('Context window'), findsOneWidget);
-          expect(find.text('Other'), findsOneWidget);
+        // Both 'thinking' and 'thought_level' group under a single 'Thinking' header.
+        expect(find.text('Thinking'), findsOneWidget);
+        expect(find.text('Permissions'), findsOneWidget);
+        expect(find.text('Vibe auto compact'), findsOneWidget);
+        expect(find.text('Context window'), findsOneWidget);
+        expect(find.text('Other'), findsOneWidget);
 
-          // 'Thinking' appears above 'Permissions'.
-          final thinkingY = tester.getTopLeft(find.text('Thinking')).dy;
-          final permissionsY = tester.getTopLeft(find.text('Permissions')).dy;
-          expect(thinkingY, lessThan(permissionsY));
-        },
-      );
-    },
-  );
+        // 'Thinking' appears above 'Permissions'.
+        final thinkingY = tester.getTopLeft(find.text('Thinking')).dy;
+        final permissionsY = tester.getTopLeft(find.text('Permissions')).dy;
+        expect(thinkingY, lessThan(permissionsY));
+      },
+    );
+  });
 }

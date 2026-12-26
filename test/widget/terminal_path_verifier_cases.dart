@@ -1,8 +1,6 @@
 import 'dart:async';
 
 import 'package:dartssh2/dartssh2.dart';
-// fake_async is supplied by flutter_test; dependency manifests are outside this job.
-// ignore: depend_on_referenced_packages
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';

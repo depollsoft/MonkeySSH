@@ -274,7 +274,6 @@ void main() {
         expect(archiveCalls, ['s-active', 's-active']);
         expect(find.text('Active session'), findsNothing);
 
-        // Switch to All -> shows Archived badge for archived sessions.
         await tester.tap(find.text('All'));
         await tester.pumpAndSettle();
         expect(filtersRequested.last, AcpSessionArchiveFilter.include);
@@ -291,7 +290,6 @@ void main() {
           findsOneWidget,
         );
 
-        // Switch to Archived and unarchive s-archived.
         await tester.tap(
           find.descendant(
             of: find.byKey(
@@ -747,7 +745,6 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Select Replace before loading.
         await tester.tap(find.text('Replace'));
         await tester.pumpAndSettle();
         expect(controller.systemPromptMode, AcpSystemPromptMode.override);
@@ -802,7 +799,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(modeSelector, findsOneWidget);
 
-        // Load saved instructions entry and switch from Append to Replace.
         await tester.tap(findTooltip('Load saved instructions'));
         await tester.pumpAndSettle();
         expect(manager.loadedInstructionPaths, [(1, '/repo')]);

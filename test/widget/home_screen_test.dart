@@ -400,7 +400,6 @@ TerminalPreviewSnapshot _buildStyledPreviewSnapshot() {
 
 void main() {
   setUpAll(() {
-    registerFallbackValue(<int>[]);
     registerFallbackValue(MockSshSession());
     registerFallbackValue(MonetizationFeature.agentLaunchPresets);
   });

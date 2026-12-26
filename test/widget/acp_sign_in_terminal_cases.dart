@@ -29,7 +29,6 @@ final class _FakeSignInProcess implements AcpSignInProcess {
   final outputController = StreamController<List<int>>.broadcast();
   final exit = Completer<int?>();
   final List<List<int>> written = <List<int>>[];
-  final List<(int, int)> resizes = <(int, int)>[];
   bool closed = false;
 
   @override
@@ -42,7 +41,7 @@ final class _FakeSignInProcess implements AcpSignInProcess {
   void write(List<int> bytes) => written.add(bytes);
 
   @override
-  void resize(int columns, int rows) => resizes.add((columns, rows));
+  void resize(int columns, int rows) {}
 
   @override
   void close() {

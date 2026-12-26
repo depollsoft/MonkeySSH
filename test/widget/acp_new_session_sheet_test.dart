@@ -6,7 +6,6 @@ import 'dart:convert';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -93,16 +92,6 @@ class _FailingRecentSessionsManager extends FakeAcpSessionManager {
       throw StateError('Recents unavailable');
 }
 
-Host _host({
-  int id = 1,
-  String? tmuxWorkingDirectory,
-  String? remoteMuxBackend,
-}) => testHost(
-  id: id,
-  tmuxWorkingDirectory: tmuxWorkingDirectory,
-  remoteMuxBackend: remoteMuxBackend,
-);
-
 final _startButton = find.widgetWithText(FilledButton, 'Start session');
 
 Future<void> _pumpFrames(WidgetTester tester, [int count = 10]) async {
@@ -161,7 +150,6 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
   SshSession? activeSession,
   List<AcpProvider>? providers,
   AgentWorktreeLauncher? worktreeLauncher,
-  bool useRouter = false,
   bool fromShare = false,
   bool Function()? isShareCurrent,
 }) async {
@@ -170,64 +158,29 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
   await openNewSessionSheet(
     tester,
     manager,
-    app: useRouter
-        ? MaterialApp.router(
-            routerConfig: GoRouter(
-              routes: [
-                GoRoute(
-                  path: '/',
-                  builder: (context, state) => Scaffold(
-                    body: Builder(
-                      builder: (context) => ElevatedButton(
-                        onPressed: () async {
-                          returned = (await showAcpNewSessionSheet(
-                            context,
-                            initialHostId: initialHostId,
-                            initialProviderId: initialProviderId,
-                            initialWorkingDirectory: initialWorkingDirectory,
-                            lockHost: lockHost,
-                            lockProvider: lockProvider,
-                          ))?.key;
-                          completed = true;
-                        },
-                        child: const Text('open'),
-                      ),
-                    ),
-                  ),
-                ),
-                GoRoute(
-                  path: '/terminal/:hostId',
-                  builder: (context, state) =>
-                      const Scaffold(body: Text('terminal-route')),
-                ),
-              ],
-            ),
-          )
-        : MaterialApp(
-            home: Scaffold(
-              body: Builder(
-                builder: (context) => ElevatedButton(
-                  onPressed: () async {
-                    returned = (await showAcpNewSessionSheet(
-                      context,
-                      initialHostId: initialHostId,
-                      initialProviderId: initialProviderId,
-                      initialWorkingDirectory: initialWorkingDirectory,
-                      lockHost: lockHost,
-                      registerShareRoute: fromShare
-                          ? (_, {onRevoke}) => true
-                          : null,
-                      allowPresetPrompt: !fromShare,
-                      isShareCurrent: isShareCurrent,
-                      lockProvider: lockProvider,
-                    ))?.key;
-                    completed = true;
-                  },
-                  child: const Text('open'),
-                ),
-              ),
-            ),
+    app: MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => ElevatedButton(
+            onPressed: () async {
+              returned = (await showAcpNewSessionSheet(
+                context,
+                initialHostId: initialHostId,
+                initialProviderId: initialProviderId,
+                initialWorkingDirectory: initialWorkingDirectory,
+                lockHost: lockHost,
+                registerShareRoute: fromShare ? (_, {onRevoke}) => true : null,
+                allowPresetPrompt: !fromShare,
+                isShareCurrent: isShareCurrent,
+                lockProvider: lockProvider,
+              ))?.key;
+              completed = true;
+            },
+            child: const Text('open'),
           ),
+        ),
+      ),
+    ),
     host: host,
     providers: providers,
     settings: MemorySettingsService({
@@ -546,8 +499,8 @@ void main() {
   });
 
   test('launch defaults prefer a host saved agent and MonkeyMux setup', () {
-    final plainHost = _host(id: 1);
-    final configuredHost = _host(
+    final plainHost = testHost(id: 1);
+    final configuredHost = testHost(
       id: 2,
       tmuxWorkingDirectory: '/mux-default',
       remoteMuxBackend: RemoteMuxBackend.monkeyMux.storageValue,
@@ -630,7 +583,7 @@ void main() {
       await _pumpAndLaunch(
         tester,
         FakeAcpSessionManager(),
-        host: _host(
+        host: testHost(
           tmuxWorkingDirectory: '/mux-default',
           remoteMuxBackend: RemoteMuxBackend.monkeyMux.storageValue,
         ),
@@ -880,7 +833,6 @@ void main() {
       FakeAcpSessionManager manager, {
       String providerId = AcpBuiltinProviderIds.cursorAgent,
       String probeOutput = _cursorProbe,
-      bool useRouter = true,
     }) async {
       final commands = <String>[];
       final ptys = <SSHPtyConfig?>[];
@@ -897,7 +849,6 @@ void main() {
         initialProviderId: providerId,
         activeSession: session,
         startSession: false,
-        useRouter: useRouter,
       );
       await _startAndHold(tester);
       return (
@@ -1135,7 +1086,6 @@ void main() {
           manager,
           providerId: AcpBuiltinProviderIds.grokBuild,
           probeOutput: 'grok\u001f/usr/local/bin/grok\n',
-          useRouter: false,
         );
 
         expect(find.text('Sign in in terminal'), findsOneWidget);

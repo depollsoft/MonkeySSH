@@ -143,7 +143,6 @@ void main() {
         findsNothing,
       );
 
-      // Search with no results shows empty state + Clear search.
       await tester.enterText(
         find.byKey(const ValueKey('acp-registry-search')),
         'nonexistent-agent-xyz',
@@ -234,7 +233,6 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Switch from npx to Binary distribution.
       await tester.tap(find.text('Binary'));
       await tester.pumpAndSettle();
 
@@ -266,7 +264,6 @@ void main() {
       );
       expect(find.textContaining('instead of a ~/ path'), findsOneWidget);
 
-      // Select windows-x86_64 and verify PowerShell installer is shown.
       await tapVisible(
         tester,
         find.byKey(const ValueKey('acp-registry-platform-windows-x86_64')),
@@ -279,7 +276,6 @@ void main() {
       expect(clipboard.text, contains('Expand-Archive'));
       expect(clipboard.text, contains('Get-FileHash'));
 
-      // Select linux-x86_64 and copy install command.
       await tapVisible(
         tester,
         find.byKey(const ValueKey('acp-registry-platform-linux-x86_64')),

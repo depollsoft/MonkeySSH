@@ -1,5 +1,3 @@
-// fake_async is supplied by flutter_test; dependency manifests are outside this job.
-// ignore: depend_on_referenced_packages
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
@@ -442,7 +440,6 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        // Tap a key
         await tester.tap(find.text('/'));
         await tester.pump();
 
@@ -2211,7 +2208,6 @@ void registerKeyboardToolbarTests() {
           ),
         );
 
-        // Enter button uses an icon, find by tooltip
         final enterButton = findTooltip('Enter');
         expect(enterButton, findsOneWidget);
 

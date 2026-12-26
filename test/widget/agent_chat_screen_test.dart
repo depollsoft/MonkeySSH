@@ -34,7 +34,6 @@ import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
-import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
@@ -48,7 +47,6 @@ import 'package:monkeyssh/domain/services/acp_side_chat.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
-import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -593,7 +591,6 @@ List<Override> _handoffOverrides(
   FakeAcpSessionManager manager,
   List<AcpHandoffAgent> agents, {
   SettingsService? settings,
-  bool handoffEnabled = false,
 }) {
   final resolvedSettings = settings ?? MemorySettingsService();
   final service = AcpHandoffService(
@@ -611,13 +608,10 @@ List<Override> _handoffOverrides(
           .nonNulls
           .toSet();
     },
-    isEnabledForHost: (_) => handoffEnabled,
+    isEnabledForHost: (_) => false,
   );
   return [
     settingsServiceProvider.overrideWithValue(resolvedSettings),
-    hostAgentFeaturesProvider.overrideWith(
-      (_, _) => Stream.value(HostAgentFeatures(agentHandoff: handoffEnabled)),
-    ),
     acpHandoffServiceProvider.overrideWithValue(service),
   ];
 }
@@ -1697,8 +1691,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pageBack();
     await tester.pumpAndSettle();
 
-    // Open Copilot subagent window and verify prompt extracted from rawInput
-    // renders visibly above the subagent reply.
     await tester.tap(find.text('Copilot Scout'));
     await tester.pumpAndSettle();
     final copilotPrompt = find.descendant(
@@ -2248,7 +2240,6 @@ void registerAgentChatScreenTests({required int slice}) {
         await tester.tap(find.text('Retry'));
         await pumpSetup(tester);
 
-        // Choose the provider terminal sign-in option inside the auth sheet.
         final sheetButton = find.descendant(
           of: find.byType(AcpAuthMethodSheet),
           matching: find.text('Sign in in terminal'),
@@ -6024,12 +6015,10 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.tap(find.text('Fork session'));
     await tester.pumpAndSettle();
 
-    // The shared concurrency choice is presented.
     expect(find.text('Stop and continue free'), findsOneWidget);
     await tester.tap(find.text('Stop and continue free'));
     await tester.pumpAndSettle();
 
-    // The blocking session was stopped and the fork was retried.
     expect(manager.stopped, contains(blockingKey.value));
     expect(manager.forkCount, 2);
     expect(find.text('Retry failed.'), findsOneWidget);

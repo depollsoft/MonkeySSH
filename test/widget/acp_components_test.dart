@@ -1254,7 +1254,6 @@ void main() {}
       testWidgets('applies a bounded default decode dimension without hints', (
         tester,
       ) async {
-        // A 512x512 source is bounded by the default budget without upscaling.
         await tester.pumpWidget(
           wrap(
             AcpInlineImage(image: AcpImageContent(bytes: buildPng(2000, 1000))),
@@ -1932,7 +1931,6 @@ void main() {}
         expect(find.textContaining('Show more lines'), findsOneWidget);
         expect(find.text('Show less'), findsNothing);
 
-        // Reveal another page.
         await tester.ensureVisible(find.textContaining('Show more lines'));
         await tester.pump();
         await tester.tap(find.textContaining('Show more lines'));
@@ -1942,7 +1940,6 @@ void main() {}
         expect(find.text('ctx-0400'), findsNothing);
         expect(find.text('Show less'), findsOneWidget);
 
-        // Collapse back to the initial cap.
         await tester.ensureVisible(find.text('Show less'));
         await tester.pump();
         await tester.tap(find.text('Show less'));

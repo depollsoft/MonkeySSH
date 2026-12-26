@@ -315,15 +315,9 @@ void registerWidgetAcpSuggestionsCursorsTests() {
       await tester.pumpAndSettle();
     }
 
-    Future<FakeAcpSessionManager> pump(
-      WidgetTester tester, {
-      AcpPromptStatus promptStatus = AcpPromptStatus.idle,
-    }) => _pumpChat(
+    Future<FakeAcpSessionManager> pump(WidgetTester tester) => _pumpChat(
       tester,
-      fakeAcpSession(
-        timeline: _timelineWithCursor(fork: false, rewind: true),
-        promptStatus: promptStatus,
-      ),
+      fakeAcpSession(timeline: _timelineWithCursor(fork: false, rewind: true)),
     );
 
     testWidgets('confirms, rewinds and fills the composer', (tester) async {

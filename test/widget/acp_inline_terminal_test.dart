@@ -275,12 +275,10 @@ void main() {
       expect(find.text('Tap to type'), findsOneWidget);
       expect(focusController.hasInlineTerminalFocus, isFalse);
 
-      // Emit output from remote PTY.
       processes.first.emit('ready> ');
       await tester.pump();
       expect(session.plainTextSnapshot(), 'ready>');
 
-      // Give the miniature terminal focus by tapping inside it.
       await tester.tap(find.byType(MonkeyTerminalView));
       await tester.pump();
 
@@ -315,7 +313,6 @@ void main() {
       // Header action buttons meet the 44x44 minimum touch target.
       expect(tester.getSize(findTooltip('Stop command')), const Size(44, 44));
 
-      // Expand / compact height toggle works.
       final animatedBefore = tester.widget<AnimatedContainer>(
         find.byType(AnimatedContainer),
       );
@@ -333,7 +330,6 @@ void main() {
         kAcpInlineTerminalExpandedHeight,
       );
 
-      // Stop ends the command and shows stopped badge + Run again.
       await tester.tap(findTooltip('Stop command'));
       await tester.pump();
       expect(processes.first.stopped, isTrue);
@@ -341,13 +337,11 @@ void main() {
       expect(findTooltip('Run again'), findsOneWidget);
       expect(focusController.hasInlineTerminalFocus, isFalse);
 
-      // Run again spawns a new interactive process.
       await tester.tap(findTooltip('Run again'));
       await tester.pump();
       expect(processes, hasLength(2));
       expect(session.isInteractive, isTrue);
 
-      // Exiting with status 0 displays exit 0 badge.
       processes[1].exit.complete(0);
       await processes[1].outputController.close();
       await tester.pump();
@@ -668,7 +662,6 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
 
-        // Type `!read name` in the composer.
         final field = find.byKey(const ValueKey('acp-composer-field'));
         await tester.tap(field);
         await tester.pumpAndSettle();
@@ -680,7 +673,6 @@ void main() {
           findsOneWidget,
         );
 
-        // Run the command directly.
         await tester.tap(find.bySemanticsLabel('Run command'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 150));
@@ -691,7 +683,6 @@ void main() {
         expect(find.byType(AcpInlineTerminalCard), findsOneWidget);
         expect(find.byType(MonkeyTerminalView), findsOneWidget);
 
-        // Stream output, tap to focus, and type interactively.
         processes.first.emit('Name? ');
         await tester.pump();
 

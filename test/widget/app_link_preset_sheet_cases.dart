@@ -29,8 +29,6 @@ AppLinkPresetReview _review({bool yolo = false}) => AppLinkPresetReview(
 Future<List<bool>> _openSheet(
   WidgetTester tester,
   AppLinkPresetReview review, {
-  ThemeData? theme,
-  bool disableAnimations = false,
   Size size = const Size(390, 844),
   double textScale = 1,
 }) async {
@@ -38,11 +36,10 @@ Future<List<bool>> _openSheet(
   useViewSize(tester, size);
   await tester.pumpWidget(
     MaterialApp(
-      theme: theme ?? FluttyTheme.dark,
+      theme: FluttyTheme.dark,
       home: MediaQuery(
         data: MediaQueryData(
           size: size,
-          disableAnimations: disableAnimations,
           textScaler: TextScaler.linear(textScale),
         ),
         child: Builder(

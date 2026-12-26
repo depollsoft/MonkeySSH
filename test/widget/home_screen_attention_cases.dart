@@ -127,7 +127,6 @@ MonkeyMuxAcpBridgeMetadata _bridge({required int pending}) =>
       pendingRequestCount: pending,
     );
 
-/// Registers tests from home_screen_attention_test.dart.
 class _SeeThroughPage extends Page<void> {
   const _SeeThroughPage(this.child);
 
@@ -278,7 +277,6 @@ void registerWidgetHomeScreenAttentionTests() {
           ),
         ).thenAnswer((_) async {});
       }
-      // Tall enough that every connection row is built.
       tester.view
         ..physicalSize = size
         ..devicePixelRatio = 3;
@@ -1177,12 +1175,6 @@ void registerWidgetHomeScreenAttentionTests() {
         final target = sessions.last;
         final changes = StreamController<TmuxWindowChangeEvent>.broadcast();
         addTearDown(changes.close);
-        addTearDown(() {
-          target
-            ..debugHandlePrivateOsc('7501', const ['state=idle'])
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'side';
-        });
         when(() => monkeyMux.watchWindowStatusChanges(target, 'late'))
             .thenAnswer((_) => changes.stream);
         await pumpHome(tester);
@@ -1975,7 +1967,6 @@ void registerWidgetHomeScreenAttentionTests() {
       session
         ..activeNativeAcpSessionKey = fakeAcpKey(hostId: session.hostId)
         ..setTerminalParsingPaused(paused: true);
-      addTearDown(() => session.activeNativeAcpSessionKey = null);
       windows[7] = [_shell, _nativeWindow('bridge-a', 'builtin:copilot-cli')];
       when(() => monkeyMux.selectWindow(session, _workspace, 0))
           .thenAnswer((_) async {
@@ -2063,9 +2054,7 @@ void registerWidgetHomeScreenAttentionTests() {
         manager.emit(AcpSessionManagerState(sessions: [bound]));
         session
           ..activeNativeAcpSessionKey = bound.key
-          ..hasExplicitTerminalSelection = false
           ..setTerminalParsingPaused(paused: true);
-        addTearDown(() => session.activeNativeAcpSessionKey = null);
         windows[7] = const [shell, chatWindow];
         when(
           () => monkeyMux.selectWindow(session, _workspace, 0, windowId: '@0'),
