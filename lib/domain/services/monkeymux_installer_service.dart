@@ -24,6 +24,7 @@ const _monkeyMuxInstallTimeout = Duration(seconds: 20);
 const _macLauncherCurrent = 'launcher-current';
 const _monkeyMuxExecStartMarker = '__monkeymux_exec_start__';
 const _monkeyMuxExecMarker = '__monkeymux_exec_done__';
+const _helperCheckMarker = '__monkeymux_helper_check__';
 
 // Match the release packager. A remote executable with a different checksum
 // may report its version only after its Developer ID identity checks out.
@@ -143,7 +144,25 @@ class MonkeyMuxManifestEntry {
 
   /// Expected binary size in bytes.
   final int size;
+
+  // Only Developer ID builds share the path macOS associates with the user's
+  // grant. A local build or PR preview must never replace it.
+  bool get _isSignedMac =>
+      platform.startsWith('darwin-') &&
+      macosSigningIdentifier == 'xyz.depollsoft.monkeyssh.monkeymux';
+
+  String _installDirectory(String version) =>
+      '.monkeyssh/bin/monkeymux/${_isSignedMac ? 'current' : version}/$platform';
 }
+
+/// What the first command on a host found. [helperCheck] is the result of
+/// [_helperCheckCommand] for [platform], or null when the check has to run
+/// separately, in the directory SFTP reports.
+typedef _HostProbe = ({
+  String platform,
+  String? home,
+  ({int status, String output})? helperCheck,
+});
 
 /// Result of installing or reusing a remote MonkeyMux helper.
 class MonkeyMuxInstallation {
@@ -415,7 +434,6 @@ class MonkeyMuxInstallerService {
     _installCache.remove(connectionId);
     _installRequests.remove(connectionId);
     _passiveInstallFailures.remove(connectionId);
-    _probedPosixHomeDirectories.remove(connectionId);
     _setUploadProgress(connectionId, null);
   }
 
@@ -444,8 +462,9 @@ class MonkeyMuxInstallerService {
     required MonkeyMuxInstallConfirmation? confirmInstall,
     required MonkeyMuxInstallation? Function()? reuseInstallation,
   }) async {
-    final platform = await probePlatform(session, priority: priority);
     final manifest = await _manifestFuture;
+    final probe = await _probeHost(session, manifest, priority: priority);
+    final platform = probe.platform;
     final entry = manifest.entryForPlatform(platform);
     if (entry == null) {
       throw MonkeyMuxInstallException(
@@ -460,11 +479,8 @@ class MonkeyMuxInstallerService {
     try {
       // Reuse the $HOME resolved during the POSIX platform probe so already-
       // installed hosts never pay for a standalone SFTP open+realpath+close.
-      final probedHome = isWindows
-          ? null
-          : _probedPosixHomeDirectories[session.connectionId];
       final homeDirectory =
-          probedHome ??
+          probe.home ??
           await _remoteFileService.resolveInitialDirectory(await ensureSftp());
       // Windows locks running executables. Builds with the same helper version
       // can have different bytes, so version alone is not a safe install key.
@@ -472,15 +488,10 @@ class MonkeyMuxInstallerService {
       final buildSubdirectory = isWindows
           ? '/${entry.sha256.toLowerCase()}'
           : '';
-      // Only Developer ID builds share the path macOS associates with the
-      // user's grant. A local build or PR preview must never replace it.
-      final signedMac =
-          platform.startsWith('darwin-') &&
-          entry.macosSigningIdentifier == 'xyz.depollsoft.monkeyssh.monkeymux';
-      final slot = signedMac ? 'current' : manifest.version;
+      final signedMac = entry._isSignedMac;
       final installDirectory = joinRemotePath(
         homeDirectory,
-        '.monkeyssh/bin/monkeymux/$slot/$platform$buildSubdirectory',
+        '${entry._installDirectory(manifest.version)}$buildSubdirectory',
       );
       final executableName = isWindows ? 'monkeymux.exe' : 'monkeymux';
       final executableSftpPath = joinRemotePath(
@@ -496,27 +507,43 @@ class MonkeyMuxInstallerService {
       // bytes. The host starts daemons via current under a shared lock.
       MonkeyMuxInstallation? selected;
       var launcherCurrent = false;
-      if (signedMac) {
-        final selection = await _selectMacHelper(
+      Future<String> checkHelper() async => switch (probe.helperCheck) {
+        null => await _runRemoteCommand(
           session,
+          _helperCheckCommand(
+            entry,
+            manifest.version,
+            (path) => shellEscapePosixArg(joinRemotePath(homeDirectory, path)),
+          ),
+          priority: priority,
+        ),
+        (status: 0, :final output) => output,
+        (:final status, output: _) => throw _commandFailed(status),
+      };
+      final bool reused;
+      if (signedMac) {
+        final selection = _parseMacSelection(
+          await checkHelper(),
           homeDirectory,
-          executablePath,
           entry,
-          manifest.version,
-          priority,
         );
         selected = selection?.installation;
         launcherCurrent = selection?.launcherCurrent ?? false;
+        reused = selected != null;
+      } else {
+        reused = await _helperShaMatches(
+          entry.sha256,
+          () async => isWindows
+              ? _extractCertutilSha(
+                  await _runCertutilSha(
+                    session,
+                    executablePath,
+                    priority: priority,
+                  ),
+                )
+              : (await checkHelper()).trim(),
+        );
       }
-      final reused = signedMac
-          ? selected != null
-          : await _remoteShaMatches(
-              session,
-              executablePath,
-              entry.sha256,
-              isWindows: isWindows,
-              priority: priority,
-            );
       bool Function()? approved;
       bool revoked() => approved?.call() == false;
       if (reused) {
@@ -686,17 +713,23 @@ class MonkeyMuxInstallerService {
           } else {
             installStage = 'finalize_upload';
             if (signedMac) {
-              final selection = await _selectMacHelper(
+              final temp = shellEscapePosixArg(temporaryExecutablePath);
+              final digest = shellEscapePosixArg(entry.sha256);
+              final output = await _runRemoteCommand(
                 session,
-                homeDirectory,
-                temporaryExecutablePath,
-                entry,
-                manifest.version,
-                priority,
-                install: true,
+                'hash=\$(/usr/bin/shasum -a 256 $temp) && '
+                '[ "\${hash%% *}" = $digest ] && chmod 700 $temp && '
+                '$_verifyMacHelper $temp && $temp mac-install '
+                '${_macSelectionRequest(entry, manifest.version)}',
+                priority: priority,
                 cancelled: approved == null ? null : revoked,
               );
-              selected = selection?.installation;
+              selected = _parseMacSelection(
+                output,
+                homeDirectory,
+                entry,
+                install: true,
+              )?.installation;
             } else {
               final temp = shellEscapePosixArg(temporaryExecutablePath);
               await _runRemoteCommand(
@@ -785,39 +818,41 @@ class MonkeyMuxInstallerService {
     }
   }
 
-  Future<({MonkeyMuxInstallation installation, bool launcherCurrent})?>
-  _selectMacHelper(
-    SshSession session,
-    String home,
-    String executable,
+  // Protocol 1 covers today's CLI, control messages and ACP bridge. The
+  // helper can select a newer release only if it supports this protocol.
+  String _macSelectionRequest(MonkeyMuxManifestEntry entry, String version) =>
+      '${shellEscapePosixArg(version)} ${shellEscapePosixArg(entry.sha256)} 1';
+
+  /// Checks the helper installed for [entry] on a Mac or Linux host.
+  ///
+  /// [homePath] returns the shell word for a path in the home directory.
+  /// A signed Mac helper must pass codesign before it runs.
+  String _helperCheckCommand(
     MonkeyMuxManifestEntry entry,
     String version,
-    SshExecPriority priority, {
+    String Function(String path) homePath,
+  ) {
+    final path = homePath('${entry._installDirectory(version)}/monkeymux');
+    if (!entry._isSignedMac) {
+      return '(sha256sum $path 2>/dev/null || '
+          'shasum -a 256 $path 2>/dev/null) | '
+          r"awk '{print $1}'";
+    }
+    final launcher = homePath('.local/bin/monkeymux');
+    return 'if [ -f $path ] && [ -x $path ] && [ ! -L $path ] && '
+        '$_verifyMacHelper $path 2>/dev/null; then '
+        '$path mac-select ${_macSelectionRequest(entry, version)} && '
+        '{ [ "\$(/usr/bin/readlink $launcher 2>/dev/null)" != $path ] '
+        '|| echo $_macLauncherCurrent; }; else echo missing; fi';
+  }
+
+  ({MonkeyMuxInstallation installation, bool launcherCurrent})?
+  _parseMacSelection(
+    String output,
+    String home,
+    MonkeyMuxManifestEntry entry, {
     bool install = false,
-    bool Function()? cancelled,
-  }) async {
-    final path = shellEscapePosixArg(executable);
-    final digest = shellEscapePosixArg(entry.sha256);
-    final launcher = shellEscapePosixArg(
-      joinRemotePath(home, '.local/bin/monkeymux'),
-    );
-    // Protocol 1 covers today's CLI, control messages and ACP bridge. The
-    // helper can select a newer release only if it supports this protocol.
-    final request = '${shellEscapePosixArg(version)} $digest 1';
-    final output = await _runRemoteCommand(
-      session,
-      install
-          ? 'hash=\$(/usr/bin/shasum -a 256 $path) && '
-                '[ "\${hash%% *}" = $digest ] && chmod 700 $path && '
-                '$_verifyMacHelper $path && $path mac-install $request'
-          : 'if [ -f $path ] && [ -x $path ] && [ ! -L $path ] && '
-                '$_verifyMacHelper $path 2>/dev/null; then '
-                '$path mac-select $request && '
-                '{ [ "\$(/usr/bin/readlink $launcher 2>/dev/null)" != $path ] '
-                '|| echo $_macLauncherCurrent; }; else echo missing; fi',
-      priority: priority,
-      cancelled: cancelled,
-    );
+  }) {
     final lines = const LineSplitter().convert(output.trim());
     final launcherCurrent = !install && lines.lastOrNull == _macLauncherCurrent;
     if (launcherCurrent) lines.removeLast();
@@ -1069,50 +1104,134 @@ class MonkeyMuxInstallerService {
   Future<String> probePlatform(
     SshSession session, {
     SshExecPriority priority = SshExecPriority.low,
+  }) async => (await _probeHost(
+    session,
+    await _manifestFuture,
+    priority: priority,
+  )).platform;
+
+  Future<_HostProbe> _probeHost(
+    SshSession session,
+    MonkeyMuxManifest manifest, {
+    required SshExecPriority priority,
   }) async {
-    final platform = session.remoteIsWindows
-        ? await _probeWindowsPlatform(session, priority: priority)
-        : await _probePosixPlatform(session, priority: priority);
+    final probe = session.remoteIsWindows
+        ? (
+            platform: await _probeWindowsPlatform(session, priority: priority),
+            home: null,
+            helperCheck: null,
+          )
+        : await _probePosixHost(session, manifest, priority: priority);
     DiagnosticsLogService.instance.info(
       'monkeymux.install',
       'platform_probe',
-      fields: {'connectionId': session.connectionId, 'platform': platform},
+      fields: {
+        'connectionId': session.connectionId,
+        'platform': probe.platform,
+        'helperChecked': probe.helperCheck != null,
+      },
     );
-    return platform;
+    return probe;
   }
 
-  static final _probedPosixHomeDirectories = <int, String>{};
+  /// Prints the platform and home directory, then checks the helper for that
+  /// platform, so a host that has it needs no second command.
+  String _posixProbeCommand(MonkeyMuxManifest manifest) {
+    final checks = StringBuffer();
+    for (final entry in manifest.entries) {
+      final system = switch (entry.platform) {
+        'darwin-amd64' => 'Darwin-x86_64',
+        'darwin-arm64' => 'Darwin-arm64',
+        'linux-amd64' => 'Linux-x86_64|Linux-amd64',
+        'linux-arm64' => 'Linux-aarch64|Linux-arm64',
+        _ => null,
+      };
+      if (system == null) continue;
+      final check = _helperCheckCommand(
+        entry,
+        manifest.version,
+        (path) => '"\$HOME"/${shellEscapePosixArg(path)}',
+      );
+      checks.write(
+        // The space keeps dash from reading `$((` as arithmetic.
+        '$system) __monkeymux_check__=\$( $check); '
+        "printf '$_helperCheckMarker:${entry.platform}:%s\\n%s\\n' "
+        r'"$?" "$__monkeymux_check__" ;; ',
+      );
+    }
+    return r'__monkeymux_os__=$(uname -s 2>/dev/null); '
+        r'__monkeymux_arch__=$(uname -m 2>/dev/null); '
+        r'printf "%s\n%s\n%s\n" '
+        r'"$__monkeymux_os__" "$__monkeymux_arch__" "$HOME"; '
+        r'case "$__monkeymux_os__-$__monkeymux_arch__" in '
+        '$checks*) ;; esac';
+  }
 
-  Future<String> _probePosixPlatform(
-    SshSession session, {
+  Future<_HostProbe> _probePosixHost(
+    SshSession session,
+    MonkeyMuxManifest manifest, {
     required SshExecPriority priority,
   }) async {
+    var received = '';
+    var finished = true;
     String output;
     try {
       output = await _runRemoteCommand(
         session,
-        r'printf "%s\n%s\n%s\n" "$(uname -s 2>/dev/null)" "$(uname -m 2>/dev/null)" "$HOME"',
+        _posixProbeCommand(manifest),
         priority: priority,
+        onOutput: (chunk) => received += chunk,
       );
-    } on MonkeyMuxInstallException {
-      output = '';
-    }
-    final platform = _parsePosixPlatform(output);
-    if (platform != null) {
-      final home = _parsePosixHomeDirectory(output);
-      if (home != null) {
-        _probedPosixHomeDirectories[session.connectionId] = home;
-      } else {
-        _probedPosixHomeDirectories.remove(session.connectionId);
+    } on Exception catch (error) {
+      if (error is! MonkeyMuxInstallException && error is! TimeoutException) {
+        rethrow;
       }
-      return platform;
+      // A helper check that hangs or ends the shell must not hide a platform
+      // that was already reported. The separate check then decides, whatever
+      // this one printed.
+      finished = false;
+      output = received.substring(0, received.lastIndexOf('\n') + 1);
+      final platform = _parsePosixPlatform(output);
+      if (platform == null || manifest.entryForPlatform(platform) == null) {
+        if (error is TimeoutException) rethrow;
+        output = '';
+      }
+    }
+    // $HOME can contain a line that looks like the marker; the real one is last.
+    final marker = RegExp(
+      '^$_helperCheckMarker:([a-z0-9-]+):([0-9]+)\$\n?',
+      multiLine: true,
+    ).allMatches(output).lastOrNull;
+    final host = marker == null ? output : output.substring(0, marker.start);
+    final platform = _parsePosixPlatform(host);
+    if (platform != null) {
+      final home = _parsePosixHomeDirectory(host);
+      // Trust the check only if it looked where the app will look: the shell
+      // used $HOME as it is, while the app normalizes it.
+      final checked =
+          finished &&
+          marker != null &&
+          marker[1] == platform &&
+          home != null &&
+          host.endsWith('\n$home\n') &&
+          joinRemotePath(home, 'x') == '$home/x';
+      return (
+        platform: platform,
+        home: home,
+        helperCheck: checked
+            ? (
+                status: int.parse(marker[2]!),
+                output: output.substring(marker.end),
+              )
+            : null,
+      );
     }
     // The POSIX probe produced nothing usable. The host may be a Windows SSH
     // server whose banner did not identify itself, so fall back to a Windows
     // probe that self-validates before being trusted.
     final arch = await _probeWindowsArch(session, priority: priority);
     if (arch != null) {
-      return 'windows-$arch';
+      return (platform: 'windows-$arch', home: null, helperCheck: null);
     }
     throw const MonkeyMuxInstallException(
       'Could not detect remote MonkeyMux platform.',
@@ -1251,31 +1370,13 @@ class MonkeyMuxInstallerService {
     ));
   }
 
-  Future<bool> _remoteShaMatches(
-    SshSession session,
-    String executablePath,
-    String expectedSha, {
-    required bool isWindows,
-    required SshExecPriority priority,
-  }) async {
+  /// Whether [readSha] finds [expectedSha]. A failed check is a mismatch.
+  Future<bool> _helperShaMatches(
+    String expectedSha,
+    Future<String?> Function() readSha,
+  ) async {
     try {
-      if (isWindows) {
-        final output = await _runCertutilSha(
-          session,
-          executablePath,
-          priority: priority,
-        );
-        return _extractCertutilSha(output) == expectedSha.toLowerCase();
-      }
-      final path = shellEscapePosixArg(executablePath);
-      final output = await _runRemoteCommand(
-        session,
-        '(sha256sum $path 2>/dev/null || '
-        'shasum -a 256 $path 2>/dev/null) | '
-        r"awk '{print $1}'",
-        priority: priority,
-      );
-      return output.trim() == expectedSha;
+      return await readSha() == expectedSha.toLowerCase();
     } on Exception {
       return false;
     }
@@ -1407,11 +1508,17 @@ class _MonkeyMuxInstallInFlight {
   }
 }
 
+MonkeyMuxInstallException _commandFailed(int status) =>
+    MonkeyMuxInstallException(
+      'Remote command failed with exit status $status.',
+    );
+
 Future<String> _runRemoteCommand(
   SshSession session,
   String command, {
   SshExecPriority priority = SshExecPriority.normal,
   bool Function()? cancelled,
+  void Function(String chunk)? onOutput,
 }) => session.runQueuedExec(() async {
   final execSession = await openSshExec(
     session.executeWhileAuthorized(_markRemoteCommandDone(command), cancelled),
@@ -1420,7 +1527,7 @@ Future<String> _runRemoteCommand(
   var finished = false;
   try {
     execSession.stderr.drain<void>().ignore();
-    final output = await _readStdoutUntilMarker(execSession);
+    final output = await _readStdoutUntilMarker(execSession, onOutput);
     finished = true;
     return output;
   } finally {
@@ -1502,7 +1609,10 @@ String _markRemoteCommandDone(String command) =>
     'printf ${shellEscapePosixArg('\n$_monkeyMuxExecMarker:%s\n')} '
     r'"$__monkeymux_status__"; }';
 
-Future<String> _readStdoutUntilMarker(SSHSession execSession) async {
+Future<String> _readStdoutUntilMarker(
+  SSHSession execSession,
+  void Function(String chunk)? onOutput,
+) async {
   final chunks = StreamIterator(
     execSession.stdout.cast<List<int>>().transform(utf8.decoder),
   );
@@ -1516,11 +1626,10 @@ Future<String> _readStdoutUntilMarker(SSHSession execSession) async {
     final result = await readCommandOutputUntilMarker(
       output(),
       _monkeyMuxExecMarker,
+      onChunk: onOutput,
     ).timeout(_monkeyMuxInstallTimeout);
     if (result.status != 0) {
-      throw MonkeyMuxInstallException(
-        'Remote command failed with exit status ${result.status}.',
-      );
+      throw _commandFailed(result.status!);
     }
     // The host's login profile can print text before the command runs.
     final text = result.output;
