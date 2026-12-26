@@ -387,6 +387,52 @@ void main() {
       await tester.pumpAndSettle();
     });
 
+    testWidgets('a jump does not go on under a finger that rests', (
+      tester,
+    ) async {
+      await openLong(tester);
+      for (final stop in [30, 90, 0, 120]) {
+        select(tester, stop);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        final finger = await tester.startGesture(const Offset(200, 300));
+        await tester.pump();
+        final held = chatRowsOnScreen(tester);
+        for (var frame = 0; frame < 30; frame++) {
+          await tester.pump(const Duration(milliseconds: 30));
+          expect(chatRowsOnScreen(tester), held, reason: 'to $stop');
+        }
+        await finger.up();
+        await tester.pumpAndSettle();
+        expect(chatRowsOnScreen(tester), held, reason: 'to $stop');
+        expect(chat.currentState!.follow, isFalse);
+      }
+    });
+
+    testWidgets('a tap on a row holds the slide to the latest message', (
+      tester,
+    ) async {
+      await openLong(tester);
+      select(tester, 30);
+      await tester.pumpAndSettle();
+      select(tester, 120);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      // The row takes the tap, so the chat goes on following.
+      final row = find.byType(AcpToolCallGroupView).hitTestable();
+      final finger = await tester.startGesture(tester.getCenter(row.last));
+      await tester.pump();
+      final held = chatRowsOnScreen(tester);
+      for (var frame = 0; frame < 10; frame++) {
+        await tester.pump(const Duration(milliseconds: 30));
+        expect(chatRowsOnScreen(tester), held);
+      }
+      await finger.up();
+      await tester.pumpAndSettle();
+      expect(chat.currentState!.follow, isTrue);
+      expectAtLatest(tester);
+    });
+
     testWidgets('a jump ends where it can when a rewind removes its target', (
       tester,
     ) async {

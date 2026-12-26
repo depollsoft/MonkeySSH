@@ -703,6 +703,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// is not anchored during that, which would cut it short.
   int? _latestSlide;
   bool get _slidingToLatest => _latestSlide == _searchRevealGeneration;
+
+  /// The finger that stopped such a slide, until it lets go. The tail is not
+  /// anchored under it either.
+  int? _slideHeldBy;
   bool _searchRevealSeeking = false;
 
   /// Whether the last layout had room for the sticky prompt summary.
@@ -874,6 +878,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         _searchRevealSeeking = false;
       }
       _userOwnsScrollPosition = false;
+      _slideHeldBy = null;
       _heldPromptStop = null;
       _setTargetAtViewportTop(false);
     } else if (oldWidget.followTail &&
@@ -1878,7 +1883,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   void _scheduleTailAnchor({bool reset = false}) {
-    if (!widget.followTail || _slidingToLatest) return;
+    if (!widget.followTail || _slidingToLatest || _slideHeldBy != null) return;
     if (reset) {
       _tailAnchorAttempts = 0;
       _tailAnchorStableFrames = 0;
@@ -1892,6 +1897,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           !widget.followTail ||
           _userOwnsScrollPosition ||
           _slidingToLatest ||
+          _slideHeldBy != null ||
           !_controller.hasClients) {
         return;
       }
@@ -2404,7 +2410,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _setTargetAtViewportTop(false);
     // The owner shows the newest messages in place of these.
     if (widget.history?.hasLater ?? false) return;
-    final generation = _latestSlide = _searchRevealGeneration;
+    _slideToLatest();
+  }
+
+  void _slideToLatest() {
+    final generation = _latestSlide = ++_searchRevealGeneration;
+    _slideHeldBy = null;
     unawaited(
       _seekEnd(
         latest: true,
@@ -2549,6 +2560,24 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       }
       setState(() => _promptNavigationVisible = false);
     });
+  }
+
+  /// Ends a jump under way when a finger is put on the list, which has stopped
+  /// the list by then. Otherwise the jump would go on under the finger.
+  void _handlePointerDown(PointerDownEvent event) {
+    if (!ScrollConfiguration.of(context).dragDevices.contains(event.kind)) {
+      return;
+    }
+    if (_slidingToLatest) _slideHeldBy = event.pointer;
+    _searchRevealGeneration++;
+    _searchRevealSeeking = false;
+  }
+
+  void _handlePointerEnd(PointerEvent event) {
+    if (event.pointer != _slideHeldBy) return;
+    _slideHeldBy = null;
+    // Still following, as the finger did not scroll away.
+    if (widget.followTail && !_userOwnsScrollPosition) _slideToLatest();
   }
 
   bool _handleThreadScroll(ScrollNotification notification) {
@@ -3715,144 +3744,149 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       child: Stack(
         fit: StackFit.passthrough,
         children: [
-          NotificationListener<ScrollNotification>(
-            onNotification: _handleThreadScroll,
-            child: NotificationListener<ScrollMetricsNotification>(
-              onNotification: (notification) {
-                _scheduleStickyUpdate();
-                return false;
-              },
-              // The gutter follows the thread's width. A box LayoutBuilder
-              // reruns only when that changes; a sliver one would rerun on
-              // every scroll frame and rebuild every visible row with it.
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final gutter = _gutter(constraints.maxWidth);
-                  final resolvedPadding = widget.padding.resolve(direction);
-                  final effectiveBottomPadding =
-                      resolvedPadding.bottom + widget.bottomOverlayInset;
-                  final forwardPadding = hasEarlierSliver
-                      ? EdgeInsets.fromLTRB(
-                          resolvedPadding.left + gutter,
-                          0,
-                          resolvedPadding.right + gutter,
-                          effectiveBottomPadding,
-                        )
-                      : EdgeInsets.fromLTRB(
-                          resolvedPadding.left + gutter,
-                          resolvedPadding.top,
-                          resolvedPadding.right + gutter,
-                          effectiveBottomPadding,
-                        );
-                  return CustomScrollView(
-                    controller: _controller,
-                    shrinkWrap: widget.shrinkWrap,
-                    center: widget.shrinkWrap ? null : _centerKey,
-                    // The keyboard or a panel opening below the thread pushes
-                    // its newest lines up instead of covering them. A
-                    // shrink-wrapped thread's viewport grows with its content,
-                    // so it keeps the plain physics.
-                    physics: widget.shrinkWrap
-                        ? widget.physics
-                        : ViewportEndAnchoredScrollPhysics(
-                            parent: widget.physics,
-                            anchorsEnd: _anchorsViewportEnd,
-                            followsContentEnd: _followsContentEnd,
-                            takeBottomInsetDelta: _takeBottomInsetDelta,
-                            // The keyboard closing pulled the view back to the
-                            // content's end, moving the target down from the
-                            // top: the end is what to keep from then on.
-                            onStartDisplaced: () =>
-                                _setTargetAtViewportTop(false),
-                          ),
-                    semanticChildCount: semanticChildCount,
-                    slivers: [
-                      if (startRow != null)
-                        SliverPadding(
-                          padding: EdgeInsets.fromLTRB(
+          Listener(
+            onPointerDown: _handlePointerDown,
+            onPointerUp: _handlePointerEnd,
+            onPointerCancel: _handlePointerEnd,
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _handleThreadScroll,
+              child: NotificationListener<ScrollMetricsNotification>(
+                onNotification: (notification) {
+                  _scheduleStickyUpdate();
+                  return false;
+                },
+                // The gutter follows the thread's width. A box LayoutBuilder
+                // reruns only when that changes; a sliver one would rerun on
+                // every scroll frame and rebuild every visible row with it.
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final gutter = _gutter(constraints.maxWidth);
+                    final resolvedPadding = widget.padding.resolve(direction);
+                    final effectiveBottomPadding =
+                        resolvedPadding.bottom + widget.bottomOverlayInset;
+                    final forwardPadding = hasEarlierSliver
+                        ? EdgeInsets.fromLTRB(
+                            resolvedPadding.left + gutter,
+                            0,
+                            resolvedPadding.right + gutter,
+                            effectiveBottomPadding,
+                          )
+                        : EdgeInsets.fromLTRB(
                             resolvedPadding.left + gutter,
                             resolvedPadding.top,
                             resolvedPadding.right + gutter,
-                            0,
+                            effectiveBottomPadding,
+                          );
+                    return CustomScrollView(
+                      controller: _controller,
+                      shrinkWrap: widget.shrinkWrap,
+                      center: widget.shrinkWrap ? null : _centerKey,
+                      // The keyboard or a panel opening below the thread pushes
+                      // its newest lines up instead of covering them. A
+                      // shrink-wrapped thread's viewport grows with its content,
+                      // so it keeps the plain physics.
+                      physics: widget.shrinkWrap
+                          ? widget.physics
+                          : ViewportEndAnchoredScrollPhysics(
+                              parent: widget.physics,
+                              anchorsEnd: _anchorsViewportEnd,
+                              followsContentEnd: _followsContentEnd,
+                              takeBottomInsetDelta: _takeBottomInsetDelta,
+                              // The keyboard closing pulled the view back to the
+                              // content's end, moving the target down from the
+                              // top: the end is what to keep from then on.
+                              onStartDisplaced: () =>
+                                  _setTargetAtViewportTop(false),
+                            ),
+                      semanticChildCount: semanticChildCount,
+                      slivers: [
+                        if (startRow != null)
+                          SliverPadding(
+                            padding: EdgeInsets.fromLTRB(
+                              resolvedPadding.left + gutter,
+                              resolvedPadding.top,
+                              resolvedPadding.right + gutter,
+                              0,
+                            ),
+                            sliver: SliverToBoxAdapter(child: startRow),
                           ),
-                          sliver: SliverToBoxAdapter(child: startRow),
-                        ),
-                      if (hasEarlierSliver)
+                        if (hasEarlierSliver)
+                          SliverPadding(
+                            padding: EdgeInsets.fromLTRB(
+                              resolvedPadding.left + gutter,
+                              resolvedPadding.top,
+                              resolvedPadding.right + gutter,
+                              0,
+                            ),
+                            sliver: _SliverRevealAboveBottomOverlay(
+                              bottomInset: widget.bottomOverlayInset,
+                              sliver: ScrollAnchoringSliverList(
+                                key: _earlierSliverKey,
+                                deferOffscreenReverseLayout: true,
+                                deferLayout: _awaitingInitialTailJump,
+                                delegate: _LazyEarlierSliverChildDelegate(
+                                  _buildEarlierListChild,
+                                  estimateChildCount: () =>
+                                      _estimatedEarlierChildCount,
+                                  findChildIndexCallback: (key) =>
+                                      _sliverChildIndex(
+                                        key,
+                                        _earlierChildren,
+                                        _earlierChildIndexByKey,
+                                      ),
+                                  semanticIndexCallback: (_, localIndex) {
+                                    final chronological =
+                                        _estimatedEarlierChildCount -
+                                        1 -
+                                        localIndex;
+                                    return chronological >= 0
+                                        ? chronological
+                                        : null;
+                                  },
+                                ),
+                              ),
+                            ),
+                          ),
                         SliverPadding(
-                          padding: EdgeInsets.fromLTRB(
-                            resolvedPadding.left + gutter,
-                            resolvedPadding.top,
-                            resolvedPadding.right + gutter,
-                            0,
-                          ),
+                          key: widget.shrinkWrap ? null : _centerKey,
+                          padding: forwardPadding,
+                          // An image that loads above the viewport keeps the
+                          // reader's place instead of pushing the lines down.
                           sliver: _SliverRevealAboveBottomOverlay(
                             bottomInset: widget.bottomOverlayInset,
                             sliver: ScrollAnchoringSliverList(
-                              key: _earlierSliverKey,
-                              deferOffscreenReverseLayout: true,
-                              deferLayout: _awaitingInitialTailJump,
-                              delegate: _LazyEarlierSliverChildDelegate(
-                                _buildEarlierListChild,
-                                estimateChildCount: () =>
-                                    _estimatedEarlierChildCount,
-                                findChildIndexCallback: (key) =>
-                                    _sliverChildIndex(
-                                      key,
-                                      _earlierChildren,
-                                      _earlierChildIndexByKey,
-                                    ),
-                                semanticIndexCallback: (_, localIndex) {
-                                  final chronological =
-                                      _estimatedEarlierChildCount -
-                                      1 -
-                                      localIndex;
-                                  return chronological >= 0
-                                      ? chronological
-                                      : null;
+                              key: _forwardSliverKey,
+                              delegate: SliverChildBuilderDelegate(
+                                _buildForwardListChild,
+                                childCount: forwardChildCount,
+                                semanticIndexOffset: earlierSemanticCount,
+                                semanticIndexCallback: (_, localIndex) =>
+                                    localIndex < _forwardChildren.length
+                                    ? localIndex
+                                    : null,
+                                findChildIndexCallback: (key) {
+                                  if (key ==
+                                      const ValueKey<String>(
+                                        'acp-message-thread-footer',
+                                      )) {
+                                    return hasFooterRow
+                                        ? forwardChildCount - 1
+                                        : null;
+                                  }
+                                  return _sliverChildIndex(
+                                    key,
+                                    _forwardChildren,
+                                    _forwardChildIndexByKey,
+                                  );
                                 },
                               ),
                             ),
                           ),
                         ),
-                      SliverPadding(
-                        key: widget.shrinkWrap ? null : _centerKey,
-                        padding: forwardPadding,
-                        // An image that loads above the viewport keeps the
-                        // reader's place instead of pushing the lines down.
-                        sliver: _SliverRevealAboveBottomOverlay(
-                          bottomInset: widget.bottomOverlayInset,
-                          sliver: ScrollAnchoringSliverList(
-                            key: _forwardSliverKey,
-                            delegate: SliverChildBuilderDelegate(
-                              _buildForwardListChild,
-                              childCount: forwardChildCount,
-                              semanticIndexOffset: earlierSemanticCount,
-                              semanticIndexCallback: (_, localIndex) =>
-                                  localIndex < _forwardChildren.length
-                                  ? localIndex
-                                  : null,
-                              findChildIndexCallback: (key) {
-                                if (key ==
-                                    const ValueKey<String>(
-                                      'acp-message-thread-footer',
-                                    )) {
-                                  return hasFooterRow
-                                      ? forwardChildCount - 1
-                                      : null;
-                                }
-                                return _sliverChildIndex(
-                                  key,
-                                  _forwardChildren,
-                                  _forwardChildIndexByKey,
-                                );
-                              },
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  );
-                },
+                      ],
+                    );
+                  },
+                ),
               ),
             ),
           ),
