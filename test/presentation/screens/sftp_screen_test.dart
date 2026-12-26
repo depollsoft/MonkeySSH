@@ -75,6 +75,9 @@ class _UnlockedForShare extends AuthStateNotifier {
 class _MockSftpClient extends Mock implements SftpClient {
   _MockSftpClient() {
     when(close).thenAnswer(_completeSftpClose);
+    when(() => handshake).thenAnswer(
+      (_) async => SftpHandsake(3, const {'posix-rename@openssh.com': '1'}),
+    );
     // Paths are missing unless a test says otherwise.
     when(() => stat(any(), followLink: any(named: 'followLink'))).thenAnswer(
       (_) => Future<SftpFileAttrs>.error(
@@ -2382,9 +2385,10 @@ void main() {
                 bytes: Uint8List.fromList([2]),
               ),
               if (hasEarlierSuccess)
+                // Too large to start while the second file uploads.
                 AppPlatformFile(
                   name: 'third.txt',
-                  bytes: Uint8List.fromList([3]),
+                  bytes: Uint8List(RemoteFileService.maxInFlightUploadBytes),
                 ),
             ];
           final previous = FilePickerPlatform.instance;
@@ -2935,9 +2939,10 @@ void main() {
                 bytes: Uint8List.fromList([2]),
               ),
             if (failRead)
+              // Too large to start while the second file uploads.
               AppPlatformFile(
                 name: 'third.txt',
-                bytes: Uint8List.fromList([3]),
+                bytes: Uint8List(RemoteFileService.maxInFlightUploadBytes),
               ),
           ];
           when(sshClient.sftp).thenAnswer((_) async => sftp);

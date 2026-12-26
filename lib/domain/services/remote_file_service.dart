@@ -615,7 +615,7 @@ class RemoteFileService {
   /// Creates a new [RemoteFileService].
   const RemoteFileService({
     @visibleForTesting
-    int maxInFlightUploadBytes = _defaultMaxInFlightUploadBytes,
+    int maxInFlightUploadBytes = RemoteFileService.maxInFlightUploadBytes,
     @visibleForTesting Duration cancelDrainTimeout = _defaultCancelDrainTimeout,
   }) : _maxInFlightUploadBytes = maxInFlightUploadBytes,
        _cancelDrainTimeout = cancelDrainTimeout;
@@ -791,7 +791,7 @@ class RemoteFileService {
 
   /// Maximum bytes kept simultaneously in flight across pipelined SFTP writes.
   /// Matches the 2 MiB SSH channel window (~64 × 32 KiB SFTP write packets).
-  static const _defaultMaxInFlightUploadBytes = 2 * 1024 * 1024;
+  static const maxInFlightUploadBytes = 2 * 1024 * 1024;
 
   /// Maximum concurrent chunk write requests kept in flight.
   static const _maxInFlightUploadChunks = 32;
