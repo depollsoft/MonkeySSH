@@ -35,6 +35,7 @@ BLOCKED_PATH_PARTS = (
 # Replaced by shims that log the call and fail.
 BLOCKED_PROGRAMS = (
     'ssh', 'scp', 'sftp', 'adb', 'emulator', 'docker', 'wsl', 'monkeymux', 'firebase', 'gcloud', 'az', 'copilot',
+    'pkill', 'killall', 'taskkill', 'schtasks', 'setx',
     'codex', 'agy', 'gemini', 'xcrun', 'simctl', 'devicectl', 'ios-deploy', 'ideviceinstaller',
     'idevice_id', 'xctrace', 'instruments', 'flutter',
 )

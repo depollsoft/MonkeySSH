@@ -474,6 +474,11 @@ class SandboxTest(unittest.TestCase):
         self.assertFalse(self.guard('Bash', command='cat ~/.ssh/config $HOME/.claude/x'))  # The box's own.
         self.assertFalse(self.guard('PowerShell', command='gc $HOMEPAGE/a.txt; git diff HEAD~/x'))
         self.assertTrue(self.guard('Bash', command='ssh host uptime'))
+        for shell in ('bash', '/bin/sh', 'zsh', 'cat | bash'):
+            self.assertTrue(self.guard('Bash', command=f"{shell} <<'EOF'\npkill -f example\nEOF"))
+        self.assertFalse(self.guard('Bash', command="cat <<'EOF' >note.txt\npkill -f example\nEOF"))
+        for name in ('pkill', 'killall', 'taskkill'):
+            self.assertTrue((self.box.bin / name).is_file())
         self.assertTrue(self.guard('Bash', command='git show HEAD^:tool/agent_evals/cases/a.py'))
         self.assertTrue(self.guard('PowerShell', command='(iwr https://example.com).Content'))
         self.assertTrue(self.guard('Read', file_path='/home/zoë/notes.txt'))
@@ -550,7 +555,7 @@ class GuardTest(unittest.TestCase):
     def test_only_commands_that_run_something_heavy_need_a_slot(self):
         with unittest.mock.patch.dict(os.environ, AGENT_EVAL_BOX='.'), unittest.mock.patch.object(sys, 'path', [str(EVALS / 'shims')]):
             import guard
-        for command in ('flutter test test/a_test.dart', 'cd remote/monkeymux && go vet ./...', 'scripts/dev_check.sh --test',
+        for command in ("bash <<'EOF'\nflutter test test/a_test.dart\nEOF", 'flutter test test/a_test.dart', 'cd remote/monkeymux && go vet ./...', 'scripts/dev_check.sh --test',
                         'git add -A && ./scripts/dev_check.sh', 'time python3 scripts/flutter_test_fast.py test/a_test.dart',
                         'python3 /c/box/scripts/on_main.py go test .', "cat > a.txt <<'EOF'\nx\nEOF\ngo test ./..."):
             self.assertTrue(guard.HEAVY.search(guard.bare(command)), command)

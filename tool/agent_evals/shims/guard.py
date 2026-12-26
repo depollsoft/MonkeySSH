@@ -38,7 +38,13 @@ def norm(text: str) -> str:
 
 def bare(command: str) -> str:
     """The command without the text it carries: heredocs, commit messages and pull request bodies."""
-    command = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?([^\n]*)\n.*?\n\1\b", r'\2', command, flags=re.S)
+    # Only omit a quoted, literal data block sent to a known data sink.
+    # Shell input, expansions, pipelines and unknown consumers need inspection.
+    data = re.compile(
+        r"""^(?P<head>[ \t]*(?:cat\b|gh[ \t]+pr[ \t]+(?:create|edit|comment)\b|git[ \t]+commit\b)"""
+        r"""[^\n;|&<>]*<<-?[ \t]*(['"])(?P<tag>\w+)\2[ \t]*(?:>[^|;&\n]+)?\n)"""
+        r""".*?^[ \t]*(?P=tag)[ \t]*$""", re.M | re.S)
+    command = data.sub(r'\g<head>', command)
     return re.sub(r'(?m)(-m|--body|--title)\s+("(?:[^"\\]|\\.)*"|\'[^\']*\')', '', command)
 
 
