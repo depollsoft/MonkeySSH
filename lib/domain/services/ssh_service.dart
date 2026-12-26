@@ -1471,18 +1471,21 @@ class SshConnectionCancellationToken {
     this.allowInteractivePrompts = true,
     this.expectedHostIdentity,
     this.isAutoRestore = false,
-  }) : _hold = deferAutomaticForwarding ? _ForwardingHold.share : null;
+  }) : pacer = null,
+       _hold = deferAutomaticForwarding ? _ForwardingHold.share : null;
 
   /// A link grants permission to connect without starting saved forwards.
   SshConnectionCancellationToken.forLink()
     : _hold = _ForwardingHold.link,
       allowInteractivePrompts = true,
       expectedHostIdentity = null,
+      pacer = null,
       isAutoRestore = false;
 
   /// Creates a token for silent startup unexpected-close host restoration.
   SshConnectionCancellationToken.forAutoRestore({
     required String this.expectedHostIdentity,
+    this.pacer,
   }) : _hold = null,
        allowInteractivePrompts = false,
        isAutoRestore = true;
@@ -1498,6 +1501,9 @@ class SshConnectionCancellationToken {
   /// When set, [SshService.connectToHost] aborts before opening any socket if
   /// the loaded host row no longer matches.
   final String? expectedHostIdentity;
+
+  /// Makes this attempt wait for others that run beside it.
+  final SshConnectionPacer? pacer;
 
   /// Whether this attempt is establishing an unattached connection for
   /// unexpected-close startup recovery.
@@ -1605,6 +1611,19 @@ typedef SshSocketConnector = Future<SSHSocket> Function(
   int port, {
   Duration? timeout,
 });
+
+/// Paces one of several connection attempts that run side by side.
+///
+/// The futures it returns must not fail.
+abstract interface class SshConnectionPacer {
+  /// Completes when the attempt may open its next socket, or a tunnel through
+  /// a jump host it has signed in to. [server] is the address at the other end.
+  Future<void> beforeSocket(String server);
+
+  /// Completes when the handshake may start on the socket that [opening]
+  /// opens. When [opening] fails there is no handshake.
+  Future<void> beforeHandshake(Future<void> opening);
+}
 
 /// Creates an [SSHClient] for a prepared socket.
 typedef SshClientFactory = SSHClient Function(
@@ -2587,7 +2606,7 @@ class SshService {
 
       /// A [timeout] shorter than the connection timeout also bounds opening
       /// the tunnel through a jump host, which otherwise has no limit.
-      Future<SSHSocket> openEndpointSocket({Duration? timeout}) {
+      Future<SSHSocket> openSocket({Duration? timeout}) {
         final tunnelClient = jumpClient;
         if (tunnelClient != null) {
           // Create forwarded connection through jump host.
@@ -2631,6 +2650,24 @@ class SshService {
           ),
           onAbandonedValue: _closeAbandonedSocket,
         );
+      }
+
+      Future<SSHSocket> openEndpointSocket({Duration? timeout}) {
+        final pacer = cancellationToken?.pacer;
+        if (pacer == null) return openSocket(timeout: timeout);
+        return () async {
+          await guard(pacer.beforeSocket('${config.hostname}:${config.port}'));
+          final opening = openSocket(timeout: timeout);
+          final ready = pacer.beforeHandshake(opening);
+          final socket = await opening;
+          try {
+            await guard(ready);
+          } on Object {
+            _closeAbandonedSocket(socket);
+            rethrow;
+          }
+          return socket;
+        }();
       }
 
       // Keeps every attempt and pause inside [reconnectAfterDropWindow].
