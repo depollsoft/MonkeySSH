@@ -19,6 +19,7 @@ import '../../../domain/models/terminal_program_status.dart';
 import '../../../domain/models/tmux_state.dart';
 import '../../../domain/services/local_notification_service.dart';
 import '../../../domain/services/remote_file_service.dart';
+import '../../../domain/services/settings_service.dart';
 import '../../../domain/services/shell_completion_service.dart';
 import '../../../domain/services/ssh_service.dart';
 import '../../models/app_platform_file.dart';
@@ -1525,10 +1526,6 @@ String? terminalTextBeforeCursor(Terminal terminal) {
   return builder.toString().substring(0, cursorOffset);
 }
 
-const _minTerminalFontSize = 8.0;
-
-const _maxTerminalFontSize = 32.0;
-
 const _terminalFollowOutputTolerance = 1.0;
 
 const _maxTerminalFilePathVerificationCandidates = 12;
@@ -1640,20 +1637,9 @@ typedef NormalizedTerminalPathSnapshot = ({
 /// like tmux can use the full available width and height.
 const terminalViewportPadding = EdgeInsets.zero;
 
-/// Clamps a terminal font size into the supported zoom range.
-double clampTerminalFontSize(num size) {
-  // `num.clamp` does not sanitize NaN consistently across Dart versions, so
-  // guard non-finite inputs explicitly to avoid a NaN font size propagating
-  // into the painter (which crashes layout/paint integer math).
-  if (!size.isFinite) {
-    return _minTerminalFontSize;
-  }
-  return size.clamp(_minTerminalFontSize, _maxTerminalFontSize).toDouble();
-}
-
 /// Scales a terminal font size while keeping it within the supported range.
 double scaleTerminalFontSize(double baseSize, double scale) =>
-    clampTerminalFontSize(baseSize * scale);
+    clampFontSize(baseSize * scale);
 
 /// Applies an incremental pinch delta to the currently displayed font size.
 double applyTerminalScaleDelta(
@@ -1664,7 +1650,7 @@ double applyTerminalScaleDelta(
   // Ignore degenerate gesture frames (e.g. coincident focal points producing a
   // zero or non-finite scale) so a bad frame can't drive the font size to NaN.
   if (!nextScale.isFinite || nextScale <= 0) {
-    return clampTerminalFontSize(currentFontSize);
+    return clampFontSize(currentFontSize);
   }
   final safePreviousScale = (previousScale.isFinite && previousScale > 0)
       ? previousScale

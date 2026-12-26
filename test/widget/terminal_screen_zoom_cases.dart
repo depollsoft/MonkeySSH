@@ -1,15 +1,16 @@
 // ignore_for_file: public_member_api_docs
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal/terminal_screen_policy.dart';
 
 void registerTerminalScreenZoomTests() {
   group('terminal_screen_zoom', () {
     group('terminal font zoom helpers', () {
       test('clamps font size to supported minimum and maximum', () {
-        expect(clampTerminalFontSize(2), 8);
-        expect(clampTerminalFontSize(18), 18);
-        expect(clampTerminalFontSize(64), 32);
+        expect(clampFontSize(2), 8);
+        expect(clampFontSize(18), 18);
+        expect(clampFontSize(64), 32);
       });
 
       test('scales font size and keeps it in range', () {
@@ -27,9 +28,9 @@ void registerTerminalScreenZoomTests() {
       test('sanitizes non-finite font sizes instead of propagating NaN', () {
         // A NaN/Infinity font size must not reach the painter; it would crash
         // layout/paint integer math (e.g. `width ~/ cellSize.width`).
-        expect(clampTerminalFontSize(double.nan).isFinite, isTrue);
-        expect(clampTerminalFontSize(double.infinity).isFinite, isTrue);
-        expect(clampTerminalFontSize(double.negativeInfinity).isFinite, isTrue);
+        expect(clampFontSize(double.nan).isFinite, isTrue);
+        expect(clampFontSize(double.infinity).isFinite, isTrue);
+        expect(clampFontSize(double.negativeInfinity).isFinite, isTrue);
         expect(scaleTerminalFontSize(14, double.nan).isFinite, isTrue);
       });
 
@@ -39,7 +40,9 @@ void registerTerminalScreenZoomTests() {
         expect(applyTerminalScaleDelta(18, 1, double.nan), 18);
         expect(applyTerminalScaleDelta(18, 1, double.infinity), 18);
         expect(applyTerminalScaleDelta(18, double.nan, 1.2).isFinite, isTrue);
-        expect(applyTerminalScaleDelta(18, 0, 1.2).isFinite, isTrue);
+        // A previous scale that cannot be right counts as 1.
+        expect(applyTerminalScaleDelta(16, 0, 1.5), 24);
+        expect(applyTerminalScaleDelta(16, -1, 0.5), 8);
       });
 
       test('prefers session font size over the global default', () {

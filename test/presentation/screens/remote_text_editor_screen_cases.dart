@@ -68,36 +68,6 @@ Widget _previewText(BuildContext context, String text) =>
 /// Registers tests from remote_text_editor_screen_test.dart.
 void registerPresentationScreensRemoteTextEditorScreenTests() {
   group('remote_text_editor_screen', () {
-    group('clampRemoteEditorFontSize', () {
-      for (final (input, expected) in [
-        (4.0, 8.0),
-        (64.0, 32.0),
-        (16.0, 16.0),
-      ]) {
-        test('clamps $input to $expected', () {
-          expect(clampRemoteEditorFontSize(input), expected);
-        });
-      }
-    });
-
-    group('applyRemoteEditorScaleDelta', () {
-      for (final (fontSize, previousScale, scale, expected) in [
-        (16.0, 1.0, 1.5, closeTo(24.0, 0.01)),
-        (16.0, 2.0, 1.0, closeTo(8.0, 0.01)),
-        (16.0, 0.0, 1.0, closeTo(16.0, 0.01)),
-        (16.0, -1.0, 0.5, closeTo(8.0, 0.01)),
-        (32.0, 1.0, 2.0, 32.0),
-        (8.0, 2.0, 1.0, 8.0),
-      ]) {
-        test('scales $fontSize from $previousScale to $scale', () {
-          expect(
-            applyRemoteEditorScaleDelta(fontSize, previousScale, scale),
-            expected,
-          );
-        });
-      }
-    });
-
     group('resolveRemoteEditorVisualScale', () {
       for (final (fontSize, pinchFontSize, expected) in [
         (16.0, null, 1.0),

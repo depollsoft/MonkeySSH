@@ -14,18 +14,18 @@ import '../../domain/models/terminal_theme.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/remote_file_edit_session.dart';
 import '../../domain/services/remote_file_service.dart';
+import '../../domain/services/settings_service.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
 import '../widgets/terminal_text_style.dart';
 import '../widgets/unsaved_changes_guard.dart';
 import 'remote_text_editor_conflict.dart';
 import 'sftp_browser_logic.dart' show isHtmlFileName, maxSftpWholeTextBytes;
+import 'terminal/terminal_screen_policy.dart' show applyTerminalScaleDelta;
 
 part 'remote_text_editor_pages.dart';
 
 const _unwrappedEditorTrailingSlack = 24.0;
-const _minRemoteEditorFontSize = 8.0;
-const _maxRemoteEditorFontSize = 32.0;
 const _remoteEditorFontStep = 1.0;
 const _remoteEditorGutterDigitSlots = 4;
 const _remoteEditorGutterLeftPadding = 4.0;
@@ -38,24 +38,6 @@ const _remoteTextEditorSurfaceKey = ValueKey<String>('remoteTextEditorSurface');
 const _remoteTextEditorContentTransformKey = ValueKey<String>(
   'remoteTextEditorContentTransform',
 );
-
-/// Clamps the remote editor font size into the supported zoom range.
-@visibleForTesting
-double clampRemoteEditorFontSize(num size) =>
-    size.clamp(_minRemoteEditorFontSize, _maxRemoteEditorFontSize).toDouble();
-
-/// Applies an incremental pinch delta to the displayed remote editor font size.
-@visibleForTesting
-double applyRemoteEditorScaleDelta(
-  double currentFontSize,
-  double previousScale,
-  double nextScale,
-) {
-  final safePreviousScale = previousScale <= 0 ? 1.0 : previousScale;
-  return clampRemoteEditorFontSize(
-    currentFontSize * (nextScale / safePreviousScale),
-  );
-}
 
 /// Resolves the transient visual scale applied while a pinch is active.
 @visibleForTesting
@@ -281,7 +263,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     super.initState();
     _isNewFile = widget.isNewFile;
     _editorFocusNode = FocusNode();
-    _fontSize = clampRemoteEditorFontSize(widget.initialFontSize);
+    _fontSize = clampFontSize(widget.initialFontSize);
     _horizontalScrollController =
         widget.horizontalScrollController ?? ScrollController();
     _ownsHorizontalScrollController = widget.horizontalScrollController == null;
@@ -770,7 +752,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   }
 
   void _changeFontSize(double delta) {
-    final nextFontSize = clampRemoteEditorFontSize(_fontSize + delta);
+    final nextFontSize = clampFontSize(_fontSize + delta);
     if ((_fontSize - nextFontSize).abs() < 0.01) {
       return;
     }
@@ -792,7 +774,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   void _handleEditorScaleUpdate(double scale) {
     final displayedFontSize = _pinchFontSize ?? _fontSize;
     final previousScale = _lastPinchScale ?? 1;
-    final nextPinchFontSize = applyRemoteEditorScaleDelta(
+    final nextPinchFontSize = applyTerminalScaleDelta(
       displayedFontSize,
       previousScale,
       scale,
@@ -810,7 +792,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   }
 
   void _handleEditorScaleEnd() {
-    final nextFontSize = clampRemoteEditorFontSize(_pinchFontSize ?? _fontSize);
+    final nextFontSize = clampFontSize(_pinchFontSize ?? _fontSize);
     final didChange = (_fontSize - nextFontSize).abs() >= 0.01;
     setState(() {
       _fontSize = nextFontSize;
@@ -1198,7 +1180,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                     ),
                   if (!previewing && _showDesktopZoomButtons(theme.platform))
                     IconButton(
-                      onPressed: _fontSize <= _minRemoteEditorFontSize
+                      onPressed: _fontSize <= minFontSize
                           ? null
                           : () => _changeFontSize(-_remoteEditorFontStep),
                       icon: const Icon(Icons.zoom_out),
@@ -1221,7 +1203,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                     ),
                   if (!previewing && _showDesktopZoomButtons(theme.platform))
                     IconButton(
-                      onPressed: _fontSize >= _maxRemoteEditorFontSize
+                      onPressed: _fontSize >= maxFontSize
                           ? null
                           : () => _changeFontSize(_remoteEditorFontStep),
                       icon: const Icon(Icons.zoom_in),

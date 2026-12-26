@@ -13185,7 +13185,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted || connectionId == null) {
       return;
     }
-    final next = clampTerminalFontSize(fontSize);
+    final next = clampFontSize(fontSize);
     setState(() => _sessionFontSizeOverride = next);
     ref
         .read(activeSessionsProvider.notifier)
