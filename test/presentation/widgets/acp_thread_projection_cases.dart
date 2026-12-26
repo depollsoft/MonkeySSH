@@ -175,6 +175,18 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
       expect(hugeSummary, hasLength(240));
       expect(hugeSummary, endsWith('…'));
 
+      // An emoji at the cut is left out, not cut in half.
+      final emojiAtCut = '${'x' * 238}😀 and more';
+      for (final part in [
+        AcpTextPart(emojiAtCut),
+        AcpImagePart(AcpImageContent(bytes: _pngBytes, label: emojiAtCut)),
+      ]) {
+        expect(
+          acpUserPromptSummary(AcpUserPromptEntry(id: 'emoji', parts: [part])),
+          '${'x' * 238}…',
+        );
+      }
+
       expect(
         acpUserPromptSummary(
           AcpUserPromptEntry(

@@ -36,6 +36,22 @@ void registerTerminalStateRegressionTests() {
       expect(terminal.cursor.foreground, NamedColor.red | CellColor.named);
     });
 
+    test('HPA, HPR and VPR move the cursor along one axis', () {
+      final terminal = Terminal()..resize(10, 5);
+      final buffer = terminal.buffer;
+
+      terminal.write('\x1b[2;3H\x1b[a');
+      expect((buffer.cursorX, buffer.cursorY), (3, 1));
+      terminal.write('\x1b[2e');
+      expect((buffer.cursorX, buffer.cursorY), (3, 3));
+      terminal.write('\x1b[6`');
+      expect((buffer.cursorX, buffer.cursorY), (5, 3));
+      terminal.write('\x1b[99a\x1b[99e');
+      expect((buffer.cursorX, buffer.cursorY), (9, 4));
+      terminal.write('\x1b[`');
+      expect((buffer.cursorX, buffer.cursorY), (0, 4));
+    });
+
     test('overflowing CSI counts cannot become negative cell ranges', () {
       final terminal = Terminal()..resize(5, 2);
       terminal.write('ABCDE\r\x1b[9223372036854775808PZ');

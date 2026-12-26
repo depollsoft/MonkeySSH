@@ -18,6 +18,8 @@ import 'package:monkeyssh/domain/services/host_key_verification.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 
+import 'helpers/live_ssh_terminal_helpers.dart';
+
 const _testHost = String.fromEnvironment('TEST_SSH_HOST');
 const _testPort = int.fromEnvironment('TEST_SSH_PORT');
 const _testUsername = String.fromEnvironment('TEST_SSH_USERNAME');
@@ -95,7 +97,7 @@ void main() {
         ),
       );
 
-      await _pumpUntilConnected(tester);
+      await pumpUntilConnected(tester, description: 'SSH connection to host');
 
       const localText = 'local-device-copy';
       await Clipboard.setData(const ClipboardData(text: localText));
@@ -115,17 +117,6 @@ void main() {
         !_hasSharedClipboardTestConfig ||
         defaultTargetPlatform != TargetPlatform.android,
   );
-}
-
-Future<void> _pumpUntilConnected(WidgetTester tester) async {
-  for (var i = 0; i < 60; i += 1) {
-    await tester.pump(const Duration(milliseconds: 250));
-    if (find.text('Connecting...').evaluate().isEmpty) {
-      break;
-    }
-  }
-  expect(find.textContaining('Failed to start shell'), findsNothing);
-  expect(find.textContaining('Connection failed'), findsNothing);
 }
 
 Future<SSHClient> _connectVerifierClient() async {

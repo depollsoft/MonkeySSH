@@ -8,6 +8,7 @@ import 'acp_sign_in_terminal_cases.dart';
 import 'adaptive_button_row_cases.dart';
 import 'ai_session_picker_cases.dart';
 import 'ambient_motion_cases.dart';
+import 'device_debug_sheet_cases.dart';
 import 'hosts_screen_cases.dart';
 import 'monkey_terminal_prompt_tap_cases.dart';
 import 'monkey_terminal_view_cases.dart';
@@ -27,6 +28,7 @@ void main() {
   registerWidgetAdaptiveButtonRowTests();
   registerWidgetAiSessionPickerTests();
   registerWidgetAmbientMotionTests();
+  registerWidgetDeviceDebugSheetTests();
   registerWidgetHostsScreenTests();
   registerWidgetMonkeyTerminalPromptTapTests();
   registerWidgetMonkeyTerminalViewTests();

@@ -2,8 +2,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/main.dart' as app;
+import 'package:monkeyssh/presentation/widgets/mono_header_title.dart';
 
 Finder _desktopNavItem(String label) => find.widgetWithText(InkWell, label);
+Finder _panelTitled(String title) => find.byWidgetPredicate(
+  (widget) => widget is MonoHeaderTitle && widget.title == title,
+);
 Future<void> _launchDesktopApp(WidgetTester tester) async {
   await tester.binding.setSurfaceSize(const Size(1400, 900));
   addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -21,13 +25,19 @@ void main() {
       await _launchDesktopApp(tester);
 
       // Verify home screen elements
-      expect(find.text('MonkeySSH'), findsOneWidget);
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is MonoHeaderTitle && widget.title.startsWith('MonkeySSH'),
+        ),
+        findsOneWidget,
+      );
       expect(_desktopNavItem('Hosts'), findsOneWidget);
       expect(_desktopNavItem('Connections'), findsOneWidget);
       expect(_desktopNavItem('Keys'), findsOneWidget);
       expect(_desktopNavItem('Snippets'), findsOneWidget);
       expect(_desktopNavItem('Settings'), findsOneWidget);
-      expect(find.text('New Host'), findsOneWidget);
+      expect(find.text('Add Host'), findsOneWidget);
     });
 
     testWidgets('Navigate to Hosts screen', (tester) async {
@@ -38,7 +48,8 @@ void main() {
       await tester.pumpAndSettle();
 
       // Verify hosts screen
-      expect(find.text('New Host'), findsOneWidget);
+      expect(_panelTitled('hosts'), findsOneWidget);
+      expect(find.text('Add Host'), findsOneWidget);
     });
 
     testWidgets('Navigate to Settings screen', (tester) async {
@@ -51,8 +62,8 @@ void main() {
       // Verify settings screen
       expect(find.text('Settings'), findsOneWidget);
       expect(find.text('Appearance'), findsOneWidget);
-      expect(find.text('Security'), findsOneWidget);
-      expect(find.text('Terminal'), findsOneWidget);
+      expect(find.text('Security & Privacy'), findsOneWidget);
+      expect(find.text('Terminal & Input'), findsOneWidget);
     });
 
     testWidgets('Navigate to Keys screen', (tester) async {
@@ -63,7 +74,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Verify keys screen
-      expect(find.text('SSH Keys'), findsOneWidget);
+      expect(_panelTitled('keys'), findsOneWidget);
       expect(find.text('Add Key'), findsOneWidget);
     });
 
@@ -75,8 +86,8 @@ void main() {
       await tester.pumpAndSettle();
 
       // Verify snippets screen
-      expect(find.text('Snippets'), findsOneWidget);
-      expect(find.text('Add Snippet'), findsOneWidget);
+      expect(_panelTitled('snippets'), findsOneWidget);
+      expect(find.text('Add Snippet'), findsWidgets);
     });
   });
 }

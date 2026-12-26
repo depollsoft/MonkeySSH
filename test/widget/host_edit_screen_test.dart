@@ -124,9 +124,10 @@ MonetizationService _buildProMonetizationService() {
 }
 
 class _FixedWifiNetworkService extends WifiNetworkService {
-  _FixedWifiNetworkService(this.permission, {this.reply});
+  _FixedWifiNetworkService(this.permission, {this.reply, this.ssid});
 
   final WifiPermissionStatus permission;
+  final String? ssid;
 
   /// When set, requestPermission returns this instead of [permission].
   final Future<WifiPermissionStatus>? reply;
@@ -135,7 +136,7 @@ class _FixedWifiNetworkService extends WifiNetworkService {
   Future<WifiPermissionStatus> requestPermission() async => reply ?? permission;
 
   @override
-  Future<String?> getCurrentSsid() async => null;
+  Future<String?> getCurrentSsid() async => ssid;
 }
 
 /// The permissions channel was never registered (a build bug).
@@ -149,6 +150,7 @@ class _CapturingTestConnectionSshService extends SshService {
   _CapturingTestConnectionSshService({
     super.hostRepository,
     super.keyRepository,
+    super.wifiNetworkService,
   });
 
   SshConnectionConfig? capturedConfig;
@@ -194,6 +196,29 @@ class _RecordingAppPermissionService extends AppPermissionService {
     openAppSettingsCalls++;
     return true;
   }
+}
+
+/// Also saves the jump host the edited host goes through.
+class _BastionHostRepository extends FakeHostRepository {
+  _BastionHostRepository({
+    required super.host,
+    required super.database,
+    required super.encryptionService,
+  });
+
+  static final _bastion = _testHost(
+    id: 2,
+    label: 'Bastion',
+    autoConnectRequiresConfirmation: false,
+  );
+
+  @override
+  Future<Host?> getById(int id) async =>
+      id == _bastion.id ? _bastion : super.getById(id);
+
+  @override
+  Stream<List<Host>> watchAll() =>
+      super.watchAll().map((hosts) => [...hosts, _bastion]);
 }
 
 class _RejectingHostRepository extends FakeHostRepository {
@@ -422,6 +447,29 @@ void main() {
         expect(harness.hostRepository.insertedHost, isNotNull);
       });
     }
+
+    testWidgets('saves the hostname and username without stray spaces', (
+      tester,
+    ) async {
+      final harness = await _pumpHostCreateScreen(tester);
+      await _fillRequiredHostFields(tester);
+      final hostname = find.byKey(const Key('host-hostname-field'));
+      await tester.enterText(hostname, '  ');
+      await tester.enterText(
+        find.byKey(const Key('host-username-field')),
+        'root ',
+      );
+
+      await _tapBottomSave(tester);
+      expect(find.text('Please enter a hostname'), findsOneWidget);
+      expect(harness.hostRepository.insertedHost, isNull);
+
+      await tester.enterText(hostname, ' new.example.com ');
+      await _tapBottomSave(tester);
+      final saved = harness.hostRepository.insertedHost!;
+      expect(saved.hostname.value, 'new.example.com');
+      expect(saved.username.value, 'root');
+    });
 
     for (final error in <Exception>[
       InvalidDataException('invalid stored data'),
@@ -1214,6 +1262,20 @@ void main() {
         expect(harness.hostRepository.insertedHost, isNull);
       },
     );
+
+    testWidgets('keeps the custom command after a look at the agent startup', (
+      tester,
+    ) async {
+      await _pumpHostCreateScreen(tester, hasPro: true);
+      await _selectStartupMode(tester, 'Run custom command');
+      const command = Key('host-auto-connect-command-field');
+      await tester.enterText(find.byKey(command), 'htop');
+
+      await _selectStartupMode(tester, 'Launch coding agent');
+      await _selectStartupMode(tester, 'Run custom command');
+
+      expect(_fieldText(tester, command), 'htop');
+    });
 
     testWidgets('shows one selected coding agent icon in closed dropdown', (
       tester,
@@ -2208,6 +2270,44 @@ void main() {
       },
     );
 
+    testWidgets('shows a remote forward from the server to this device', (
+      tester,
+    ) async {
+      final fixture = HostEditFixture(
+        host: _testHost(
+          id: 1,
+          label: 'Forwarding Host',
+          autoConnectRequiresConfirmation: false,
+        ),
+      );
+      await fixture.setSurfaceSize(tester);
+      await fixture.pump(
+        tester,
+        portForwards: [
+          PortForward(
+            id: 1,
+            name: 'Webhook',
+            hostId: 1,
+            forwardType: 'remote',
+            localHost: 'localhost',
+            localPort: 3000,
+            remoteHost: '0.0.0.0',
+            remotePort: 9000,
+            autoStart: true,
+            createdAt: DateTime(2026),
+          ),
+        ],
+      );
+
+      final endpoint = find.text('R 0.0.0.0:9000 → localhost:3000');
+      await tester.scrollUntilVisible(
+        endpoint,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(endpoint, findsOneWidget);
+    });
+
     testWidgets('keeps auto-run command read-only without Pro access', (
       tester,
     ) async {
@@ -2609,6 +2709,49 @@ void main() {
       expect(config!.password, 'secret');
       expect(config.identityKeys, isNull);
     });
+
+    for (final (ssid, viaJumpHost) in [('Office', false), ('Cafe', true)]) {
+      testWidgets('on Wi-Fi $ssid takes the route a real connection would', (
+        tester,
+      ) async {
+        final fixture = HostEditFixture(
+          host:
+              _testHost(
+                id: 1,
+                label: 'Behind Bastion',
+                autoConnectRequiresConfirmation: false,
+              ).copyWith(
+                jumpHostId: const Value(2),
+                skipJumpHostOnSsids: const Value('Office'),
+              ),
+        );
+        final hosts = _BastionHostRepository(
+          host: fixture.host,
+          database: fixture.database,
+          encryptionService: fixture.encryptionService,
+        );
+        final sshService = _CapturingTestConnectionSshService(
+          hostRepository: hosts,
+          wifiNetworkService: _FixedWifiNetworkService(
+            WifiPermissionStatus.granted,
+            ssid: ssid,
+          ),
+        );
+        await fixture.setSurfaceSize(tester);
+        await fixture.pump(
+          tester,
+          hostRepository: hosts,
+          overrides: [sshServiceProvider.overrideWithValue(sshService)],
+        );
+
+        await tapTestConnection(tester);
+
+        expect(
+          sshService.capturedConfig!.jumpHost,
+          viaJumpHost ? isNotNull : isNull,
+        );
+      });
+    }
 
     testWidgets('uses explicit key instead of Auto keys when selected', (
       tester,

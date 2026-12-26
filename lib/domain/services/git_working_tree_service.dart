@@ -30,6 +30,7 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/git_working_tree.dart';
+import '../models/markdown_fence.dart';
 import 'diagnostics_log_service.dart';
 import 'shell_quoting.dart';
 import 'ssh_exec_queue.dart';
@@ -1030,17 +1031,8 @@ String buildGitHunkPrompt({
     quoted.add(line);
     chars += line.length + 1;
   }
-  var longestRun = 0;
-  for (final line in quoted) {
-    final run = RegExp('`+')
-        .allMatches(line)
-        .fold<int>(
-          0,
-          (longest, match) => math.max(longest, match.end - match.start),
-        );
-    longestRun = math.max(longestRun, run);
-  }
-  final fence = '`' * math.max(3, longestRun + 1);
+  final quotedText = quoted.join('\n');
+  final fence = markdownFenceFor(quotedText);
   final where = switch (file.group) {
     GitChangeGroup.staged => 'a staged change',
     GitChangeGroup.unstaged => 'an unstaged change',
@@ -1051,7 +1043,7 @@ String buildGitHunkPrompt({
     ..writeln('About this hunk in ${file.path} ($where in the working tree):')
     ..writeln()
     ..writeln('${fence}diff')
-    ..writeln(quoted.join('\n'))
+    ..writeln(quotedText)
     ..writeln(fence);
   if (omitted > 0) {
     buffer.writeln('($omitted more lines of this hunk not shown)');

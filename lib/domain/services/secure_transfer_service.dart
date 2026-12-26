@@ -213,10 +213,12 @@ class SecureTransferService {
     this._db,
     this._keyRepository,
     this._hostRepository, {
+    SettingsService? appSettings,
     DiagnosticsLogger diagnosticsLogger = const NoopDiagnosticsLogger(),
     Future<void> Function()? onHostsChanged,
     TransferArgon2idProfile argon2idProfile = const TransferArgon2idProfile(),
-  }) : _argon2idProfile = argon2idProfile..validate(),
+  }) : _appSettings = appSettings,
+       _argon2idProfile = argon2idProfile..validate(),
        _diagnosticsLogger = diagnosticsLogger,
        _onHostsChanged = onHostsChanged;
 
@@ -224,6 +226,9 @@ class SecureTransferService {
   final AppDatabase _db;
   final KeyRepository _keyRepository;
   final HostRepository _hostRepository;
+
+  /// The settings the running app reads, which may hold cached values.
+  final SettingsService? _appSettings;
   final DiagnosticsLogger _diagnosticsLogger;
   final Future<void> Function()? _onHostsChanged;
 
@@ -552,6 +557,8 @@ class SecureTransferService {
       }
       return createdHost;
     });
+    // Only now, because an import that fails is rolled back.
+    await _appSettings?.reload(SettingKeys.hostCliLaunchPreferences);
     await _notifyHostsChanged();
     return importedHost;
   }
@@ -1721,6 +1728,7 @@ final secureTransferServiceProvider = Provider<SecureTransferService>(
     ref.watch(databaseProvider),
     ref.watch(keyRepositoryProvider),
     ref.watch(hostRepositoryProvider),
+    appSettings: ref.watch(settingsServiceProvider),
     diagnosticsLogger: ref.watch(diagnosticsLoggerProvider),
     onHostsChanged: () => ref
         .read(activeSessionsProvider.notifier)

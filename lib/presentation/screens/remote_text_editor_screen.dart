@@ -313,6 +313,11 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   late List<String> _pages;
   late List<String> _savedPages;
   int _pageIndex = 0;
+
+  /// Keeps the field, with its undo history and scroll position, when it moves
+  /// between the wrapped and unwrapped layouts. A reload or page change starts
+  /// afresh.
+  GlobalKey _editorFieldKey = GlobalKey();
   int _lineOffset = 0;
   int _columnOffset = 0;
 
@@ -381,6 +386,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   void _loadDocument(String text, {bool reload = false}) {
     _pages = _splitEditorText(text);
     _savedPages = List.of(_pages);
+    _editorFieldKey = GlobalKey();
     if (_previewText != null) {
       _previewText = _previewBuilder == null ? null : text;
     }
@@ -400,6 +406,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
 
   void _showPage(int index) {
     _pageIndex = index;
+    _editorFieldKey = GlobalKey();
     final start = _editorPageStart(_pages, index);
     _lineOffset = start.line;
     _columnOffset = start.column;
@@ -1394,8 +1401,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                       _updateEditorViewportWidth(viewportWidth);
 
                       final editor = TextField(
-                        // A reload or page change starts a fresh undo history.
-                        key: ValueKey((_pages, _pageIndex)),
+                        key: _editorFieldKey,
                         controller: widget.controller,
                         readOnly: _saving,
                         focusNode: _editorFocusNode,

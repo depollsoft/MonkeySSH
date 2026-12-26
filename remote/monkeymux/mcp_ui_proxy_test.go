@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,9 +30,32 @@ func TestMcpUiHelperProcess(t *testing.T) {
 	case "mock_mcp_server":
 		runMockStdioMcpServer()
 		os.Exit(0)
+	case "last_words":
+		fmt.Printf("%s\n%s\n", mcpUiLastWords("a", 4000), mcpUiLastWords("b", 1000))
+		os.Exit(0)
+	case "leaves_chatter":
+		chatter := exec.Command(os.Args[0], os.Args[1:]...)
+		chatter.Env = append(os.Environ(), "MCP_UI_HELPER_MODE=chatter")
+		chatter.Stdout = os.Stdout
+		if err := chatter.Start(); err != nil {
+			os.Exit(2)
+		}
+		os.Exit(0)
+	case "chatter":
+		for range 400 {
+			if _, err := fmt.Println(mcpUiLastWords("c", 10)); err != nil {
+				os.Exit(0)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		os.Exit(0)
 	default:
 		os.Exit(2)
 	}
+}
+
+func mcpUiLastWords(letter string, length int) string {
+	return `{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"` + strings.Repeat(letter, length) + `"}}`
 }
 
 func runMockStdioMcpServer() {
@@ -573,6 +597,221 @@ func TestMcpUiSessionWrappingAndZeroSecretsInArgs(t *testing.T) {
 	}
 }
 
+func TestMcpUiServersStayWrappedHoweverOftenASessionIsSetUp(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.socketPath = filepath.Join(t.TempDir(), "acp.sock")
+	state := bridge.ensureMcpUiState()
+	state.enabled = true
+	t.Cleanup(bridge.closeMcpUiProxies)
+	request := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"chat","mcpServers":[
+		{"name":"files","command":"files-mcp","args":[],"env":[]},
+		{"type":"http","name":"web","url":"http://127.0.0.1:1/mcp","headers":[]}]}}`)
+
+	requestStarted, endRequest := make(chan struct{}, 1), make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		requestStarted <- struct{}{}
+		<-endRequest
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(func() { close(endRequest) })
+	request = bytes.ReplaceAll(request, []byte("http://127.0.0.1:1"), []byte(upstream.URL))
+
+	var inUse []*mcpUiServerEntry
+	for i := range mcpUiMaxServersPerBridge {
+		id := fmt.Sprintf("load-%d", i)
+		rewritten, _ := bridge.rewriteSessionMcpServers(request, "session/load", id)
+		if bytes.Contains(rewritten, []byte("files-mcp")) || bytes.Contains(rewritten, []byte(upstream.URL+"/")) {
+			t.Fatalf("session setup %d reached the agent without the MCP proxies", i)
+		}
+		if i == 0 {
+			// This agent goes on using the servers of the first setup.
+			for _, entry := range state.byID {
+				inUse = append(inUse, entry)
+				if entry.httpProxy != nil {
+					go func() {
+						if response, err := http.Get(entry.httpProxy.localURL()); err == nil {
+							_ = response.Body.Close()
+						}
+					}()
+					<-requestStarted
+					entry.httpProxy.mu.Lock()
+					entry.httpProxy.lastRequest = 1
+					entry.httpProxy.mu.Unlock()
+					continue
+				}
+				conn, peer := net.Pipe()
+				defer peer.Close()
+				entry.stdioConn = newMcpUiStdioBridgeConn(conn)
+			}
+		}
+		bridge.mu.Lock()
+		bridge.completeMcpUiSessionSetupLocked(id, "", "chat", true)
+		bridge.mu.Unlock()
+	}
+	for _, entry := range inUse {
+		if bridge.lookupMcpUiServerByID(entry.id) == nil {
+			t.Errorf("the %s server in use was dropped", entry.transport)
+		}
+	}
+}
+
+func TestMcpUiServersOfAnUnfinishedSetupStay(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.socketPath = filepath.Join(t.TempDir(), "acp.sock")
+	state := bridge.ensureMcpUiState()
+	state.enabled = true
+	t.Cleanup(bridge.closeMcpUiProxies)
+	begin := func(sessionID string, id string) {
+		request := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":%q,"mcpServers":[
+			{"name":"files","command":"files-mcp","args":[],"env":[]}]}}`, sessionID)
+		if rewritten, _ := bridge.rewriteSessionMcpServers(json.RawMessage(request), "session/load", id); bytes.Contains(rewritten, []byte("files-mcp")) {
+			t.Fatalf("session setup %s reached the agent without the MCP proxy", id)
+		}
+	}
+	finish := func(sessionID string, id string) {
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		bridge.completeMcpUiSessionSetupLocked(id, "", sessionID, true)
+	}
+
+	begin("chat", "slow")
+	server := state.pendingSetup["slow"].entries[0]
+	begin("chat", "quick")
+	finish("chat", "quick")
+	for i := range mcpUiMaxServersPerBridge {
+		id := fmt.Sprintf("load-%d", i)
+		begin("other", id)
+		finish("other", id)
+	}
+	if bridge.lookupMcpUiServerByID(server.id) == nil {
+		t.Fatal("the server of a setup the agent still works on was dropped")
+	}
+
+	// Once that setup is done, a later one replaces its server as usual.
+	finish("chat", "slow")
+	begin("chat", "last")
+	finish("chat", "last")
+	if !server.stale {
+		t.Fatal("the replaced server is not stale")
+	}
+}
+
+func TestMcpUiServersOfASessionThatEndedDuringItsSetupAreStale(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.socketPath = filepath.Join(t.TempDir(), "acp.sock")
+	state := bridge.ensureMcpUiState()
+	state.enabled = true
+	t.Cleanup(bridge.closeMcpUiProxies)
+	begin := func(id string) *mcpUiServerEntry {
+		bridge.rewriteSessionMcpServers(json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load",
+			"params":{"sessionId":"chat","mcpServers":[{"name":"files","command":"files-mcp","args":[],"env":[]}]}}`), "session/load", id)
+		return state.pendingSetup[id].entries[0]
+	}
+
+	ended := begin("ended")
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	bridge.sessionSetupRequests = map[string]string{"ended": "chat"}
+	bridge.noteSessionEndRequestedLocked("close", "chat")
+	bridge.finishSessionEndLocked("close", true)
+	bridge.mu.Unlock()
+	reopened := begin("reopened")
+	bridge.mu.Lock()
+	bridge.completeMcpUiSessionSetupLocked("reopened", "", "chat", true)
+	bridge.completeMcpUiSessionSetupLocked("ended", "", "chat", true)
+	if !ended.stale || reopened.stale {
+		t.Fatalf("stale: the ended setup's server %t, the later one's %t", ended.stale, reopened.stale)
+	}
+}
+
+func TestMcpUiSessionThatHoldsEverySlotIsWrappedAgain(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.socketPath = filepath.Join(t.TempDir(), "acp.sock")
+	bridge.ensureMcpUiState().enabled = true
+	t.Cleanup(bridge.closeMcpUiProxies)
+	server := `{"name":"files","command":"files-mcp","args":[],"env":[]}`
+	request := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"chat","mcpServers":[` +
+		strings.Repeat(server+",", mcpUiMaxServersPerBridge-1) + server + `]}}`)
+	load := func(id string) (wrapped int) {
+		rewritten, _ := bridge.rewriteSessionMcpServers(request, "session/load", id)
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		bridge.completeMcpUiSessionSetupLocked(id, "", "chat", true)
+		return mcpUiMaxServersPerBridge - bytes.Count(rewritten, []byte("files-mcp"))
+	}
+
+	if wrapped := load("first"); wrapped != mcpUiMaxServersPerBridge {
+		t.Fatalf("the first setup wrapped %d servers", wrapped)
+	}
+	// The second finds no free slot, and the first setup's servers are not
+	// given up before the agent has answered it.
+	load("second")
+	if wrapped := load("third"); wrapped != mcpUiMaxServersPerBridge {
+		t.Fatalf("a later setup wrapped %d servers", wrapped)
+	}
+}
+
+func TestMcpUiServerStaysWhileItsProxyConnects(t *testing.T) {
+	bridge := newTestAcpBridge()
+	state := bridge.ensureMcpUiState()
+	entry := &mcpUiServerEntry{id: "files", token: "token", transport: "stdio", stale: true}
+	state.byToken[entry.token] = entry
+
+	if bridge.claimMcpUiServerByToken("other") != nil || bridge.claimMcpUiServerByToken("token") != entry {
+		t.Fatal("the token did not find its server")
+	}
+	if entry.closeIfIdle() {
+		t.Fatal("the server was dropped while its proxy connected")
+	}
+	entry.releaseStdioClaim()
+	if !entry.closeIfIdle() {
+		t.Fatal("the server stayed in use after its proxy left")
+	}
+}
+
+func TestMcpUiAppRequestKeepsAnHTTPServerInUse(t *testing.T) {
+	requestStarted, endRequest := make(chan struct{}), make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestStarted <- struct{}{}
+		<-endRequest
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(upstream.Close)
+	proxy, err := newMcpUiHTTPProxy("web", "web", upstream.URL, nil, "token", newMcpUiToolCache(), func(mcpUiToolEventParams) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(proxy.close)
+	entry := &mcpUiServerEntry{id: "web", transport: "http", httpProxy: proxy}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = entry.callMCP(t.Context(), "resources/read", json.RawMessage(`{"uri":"ui://app"}`), 4096)
+	}()
+	<-requestStarted
+	inUse, lastRequest := entry.usage()
+	closed := entry.closeIfIdle()
+	close(endRequest)
+	<-done
+	if !inUse || lastRequest == 0 {
+		t.Fatalf("during an app's request: in use %t, last request %d", inUse, lastRequest)
+	}
+	if closed {
+		t.Fatal("the server was closed during a request")
+	}
+	if inUse, _ := entry.usage(); inUse {
+		t.Fatal("still in use after the request")
+	}
+	if !entry.closeIfIdle() {
+		t.Fatal("the idle server was not closed")
+	}
+	// A caller that looked the proxy up before it closed gets no request in.
+	if _, _, err := proxy.callRPC(t.Context(), "resources/read", nil, 4096); err == nil {
+		t.Fatal("a request began on a closed server")
+	}
+}
+
 func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	bridge, lines, sockPath := newMcpUiTestBridge(t)
 	writerConn, writerReader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
@@ -629,7 +868,7 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	token := rewritten.Params.McpServers[0].Args[4]
 
 	// Bad token must be rejected.
-	if err := runMcpStdioProxy(sockPath, "wrong-token", bytes.NewReader(nil), io.Discard, io.Discard); err == nil {
+	if err := runMcpStdioProxy(sockPath, "wrong-token", bytes.NewReader(nil), io.Discard, io.Discard, mcpProxyDrainTimeout); err == nil {
 		t.Fatal("expected unauthorized token to fail")
 	}
 
@@ -638,7 +877,7 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	agentOutReader, agentOutWriter := io.Pipe()
 	proxyErrCh := make(chan error, 1)
 	go func() {
-		proxyErrCh <- runMcpStdioProxy(sockPath, token, agentInReader, agentOutWriter, io.Discard)
+		proxyErrCh <- runMcpStdioProxy(sockPath, token, agentInReader, agentOutWriter, io.Discard, mcpProxyDrainTimeout)
 	}()
 	t.Cleanup(func() {
 		_ = agentInWriter.Close()
@@ -906,6 +1145,80 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	case <-proxyErrCh:
 	case <-time.After(3 * time.Second):
 		t.Fatal("stdio proxy did not exit after bridge stop")
+	}
+}
+
+// wrapMcpUiHelperServer wraps TestMcpUiHelperProcess in the given mode as a
+// stdio MCP server, and returns the socket and token its proxy connects with.
+func wrapMcpUiHelperServer(t *testing.T, mode string) (string, string) {
+	t.Helper()
+	bridge, _, sockPath := newMcpUiTestBridge(t)
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, _ := json.Marshal(testExe)
+	_, entry, ok := bridge.wrapStdioMcpServer(nil, map[string]json.RawMessage{
+		"command": command,
+		"args":    json.RawMessage(`["-test.run=^TestMcpUiHelperProcess$"]`),
+		"env": json.RawMessage(`[{"name":"GO_WANT_MCP_UI_HELPER_PROCESS","value":"1"},
+			{"name":"MCP_UI_HELPER_MODE","value":"` + mode + `"}]`),
+	}, mode)
+	if !ok {
+		t.Fatal("the server was not wrapped")
+	}
+	return sockPath, entry.token
+}
+
+func TestMcpUiStdioProxyDeliversTheLastOutputOfAServerThatExits(t *testing.T) {
+	sockPath, token := wrapMcpUiHelperServer(t, "last_words")
+	agentIn, agentInWriter := io.Pipe()
+	defer agentInWriter.Close()
+	var agentOut bytes.Buffer
+	if err := runMcpStdioProxy(sockPath, token, agentIn, auditAcpWriteCloser{write: func(data []byte) (int, error) {
+		if agentOut.Len() == 0 {
+			// The server exits while the agent takes in its first line.
+			// Outlast both the drain deadline and the race runtime's exit delay.
+			time.Sleep(2 * time.Second)
+		}
+		return agentOut.Write(data)
+	}}, io.Discard, 150*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if want := mcpUiLastWords("a", 4000) + "\n" + mcpUiLastWords("b", 1000) + "\n"; agentOut.String() != want {
+		t.Fatalf("the agent got %d bytes, want %d", agentOut.Len(), len(want))
+	}
+}
+
+func TestMcpUiStdioProxyEndsWhileAProcessTheServerLeftKeepsWriting(t *testing.T) {
+	sockPath, token := wrapMcpUiHelperServer(t, "leaves_chatter")
+
+	agentIn, agentInWriter := io.Pipe()
+	heard := make(chan struct{})
+	var hear sync.Once
+	proxyErr := make(chan error, 1)
+	go func() {
+		proxyErr <- runMcpStdioProxy(sockPath, token, agentIn, auditAcpWriteCloser{write: func(data []byte) (int, error) {
+			hear.Do(func() { close(heard) })
+			return len(data), nil
+		}}, io.Discard, 200*time.Millisecond)
+	}()
+	select {
+	case <-heard:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the agent never heard the process that the server left behind")
+	}
+
+	// The agent keeps its side open, because it does not know that the server
+	// is gone.
+	defer agentInWriter.Close()
+	select {
+	case err := <-proxyErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the proxy still runs after its server left")
 	}
 }
 

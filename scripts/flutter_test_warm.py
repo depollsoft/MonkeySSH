@@ -282,6 +282,9 @@ def asset_state(root: Path) -> list[str]:
         if built.is_dir():
             continue
         name = unquote(built.relative_to(bundle).as_posix())
+        # A regular Flutter run may have replaced the bundle between uses.
+        if name in ('AssetManifest.bin', 'FontManifest.json', 'NativeAssetsManifest.json'):
+            state.append(hashlib.sha256(built.read_bytes()).hexdigest())
         # An asset has the same path in the bundle as in its package.
         sources = [root / name]
         if name.startswith('packages/'):
@@ -298,7 +301,15 @@ def asset_state(root: Path) -> list[str]:
         for child in sorted(folder.iterdir()):
             names = [child] if child.is_file() else sorted(child.iterdir()) if child.name.endswith('x') else []
             state += [str(name) for name in names if not name.name.startswith('.')]
+    # Newly populated folders have no corresponding files in the old bundle.
+    for asset in sorted((root / 'assets').rglob('*')):
+        if asset.is_file():
+            state.append(f'{asset}={signature(asset)}')
     return state
+
+
+ENGINE_SETTINGS = ('FLUTTER_PREBUILT_ENGINE_VERSION', 'FLUTTER_TOOL_ARGS', 'FLUTTER_REALM',
+                   'FLUTTER_ENGINE', 'LOCAL_ENGINE', 'FLUTTER_STORAGE_BASE_URL')
 
 
 def fingerprint(root: Path, flutter_root: Path) -> str:
@@ -308,11 +319,21 @@ def fingerprint(root: Path, flutter_root: Path) -> str:
         SCRIPT, root / 'pubspec.yaml', root / 'pubspec_overrides.yaml', root / 'pubspec.lock',
         root / 'dart_test.yaml',
         root / '.dart_tool' / 'package_config.json', *sorted(root.glob('third_party/*/pubspec.yaml')),
+        cache / 'flutter.version.json', cache / 'dart-sdk' / 'version',
+        flutter_root / 'packages/flutter_tools/pubspec.yaml',
         cache / 'flutter_tools.stamp', cache / 'engine.stamp', cache / 'engine-dart-sdk.stamp',
         # What the launcher makes the stamps from after the SDK was updated.
         flutter_root / 'bin' / 'internal' / 'engine.version',
     ]
     digest = hashlib.sha256()
+    # Git may have updated Flutter since the last invocation wrote its stamps.
+    if (flutter_root / '.git').exists():
+        revision = subprocess.run(['git', '-C', str(flutter_root), 'rev-parse', '--verify', 'HEAD'],
+                                  capture_output=True, check=False)
+        if revision.returncode:
+            raise Unsupported('cannot verify Flutter revision')
+        digest.update(revision.stdout)
+    digest.update(json.dumps([os.environ.get(k) for k in ENGINE_SETTINGS]).encode())
     for path in files:
         # By content: every `flutter` command, in any worktree, writes engine.stamp again.
         content = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
@@ -675,6 +696,8 @@ def serve(root: Path) -> int:
 
 
 def parse_arguments(argv: list[str], root: Path) -> argparse.Namespace:
+    if any(os.environ.get(k) for k in ENGINE_SETTINGS):
+        raise Unsupported('custom engine or launcher settings require Flutter')
     class Parser(argparse.ArgumentParser):
         def error(self, message):
             raise Unsupported(message)
@@ -853,7 +876,7 @@ def main(argv: list[str]) -> int:
         code = run_warm(root, args)
         if code is not None:
             return code
-    except Unsupported:
+    except (Unsupported, OSError):
         return run_normally(argv)
     print('No test compiler is running for this worktree yet, so this run is a normal one.',
           file=sys.stderr, flush=True)

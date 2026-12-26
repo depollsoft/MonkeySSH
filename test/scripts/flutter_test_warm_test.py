@@ -242,6 +242,38 @@ class ArgumentsTest(unittest.TestCase):
             seen.add(warm.fingerprint(self.root, self.root))
         self.assertEqual(len(seen), 4)
 
+    def test_tracks_sdk_updates_before_flutter_rewrites_the_stamps(self):
+        sdk = self.root / 'sdk'
+        sdk.mkdir()
+        import subprocess
+
+        def git(*args):
+            subprocess.run(['git', '-c', 'user.name=Tester', '-c', 'user.email=test@example.org', *args],
+                           cwd=sdk, check=True, capture_output=True)
+        git('init', '-q')
+        git('commit', '--allow-empty', '-qm', 'one')
+        before = warm.fingerprint(self.root, sdk)
+        git('commit', '--allow-empty', '-qm', 'two')
+        after = warm.fingerprint(self.root, sdk)
+        self.assertNotEqual(after, before)
+        with mock.patch.dict(os.environ, FLUTTER_PREBUILT_ENGINE_VERSION='override'):
+            self.assertNotEqual(warm.fingerprint(self.root, sdk), after)
+            with self.assertRaises(warm.Unsupported):
+                warm.parse_arguments(['test/a_test.dart'], self.root)
+
+    def test_tracks_an_empty_asset_directory_and_bundle_replacement(self):
+        source = self.root / 'assets/new'
+        source.mkdir(parents=True)
+        built = self.root / warm.ASSET_BUNDLE / 'AssetManifest.bin'
+        built.parent.mkdir(parents=True)
+        built.write_bytes(b'first')
+        seen = {warm.fingerprint(self.root, self.root)}
+        (source / 'new.png').write_bytes(b'image')
+        seen.add(warm.fingerprint(self.root, self.root))
+        built.write_bytes(b'other')
+        seen.add(warm.fingerprint(self.root, self.root))
+        self.assertEqual(len(seen), 3)
+
     def test_fingerprint_follows_bundled_assets(self):
         for name in ('art/my one.png', 'third_party/pack/lib/x.txt'):
             (self.root / name).parent.mkdir(parents=True)

@@ -2,9 +2,10 @@
 
 - Branch from `main` and open PRs against `main`; this repository does not use a `develop` branch.
 - Use JDK 17 for Android/Gradle builds in this repo. JDK 25 fails in the Android/Kotlin toolchain with `IllegalArgumentException: 25.0.1`.
-- Analyze with `python3 scripts/dart_analyze_fast.py --fatal-infos [files]` instead of `flutter analyze`. It reports the same issues from a warm per-worktree server, in about a second instead of 5 to 40. The first call in a worktree starts the server; `--stop` ends it early.
+- Analyze with `python3 scripts/dart_analyze_fast.py --fatal-infos [files]` instead of `flutter analyze`. It reports the same issues from a warm per-worktree server, in about a second instead of 5 to 40. The first call in a worktree starts the server; `--stop` ends it early. A server takes about 2 GB, so at most two run at once over all worktrees (`DART_ANALYZE_DAEMON_MAX`): a new one replaces a server idle for two minutes, or else the check runs `dart analyze`.
 - On macOS, set `JAVA_HOME="$(/usr/libexec/java_home -v 17)"` before running `flutter build ...` or `./gradlew ...` for Android.
-- Run targeted tests with `python3 scripts/flutter_test_warm.py test/foo_test.dart [--plain-name ...]` instead of `flutter test`. It keeps the compiler running, so a run after an edit takes 0.3 to 2.5 seconds instead of 2.5 to 5. Other options, whole directories, CI and Windows go to `scripts/flutter_test_fast.py`, which takes every `flutter test` argument. The compiler holds up to 2 GB until 10 idle minutes have passed; `--stop` ends it early.
+- Build for the iOS simulator with `FLUTTER_XCODE_ARCHS="$(uname -m)" flutter build ios --simulator ...`. Without it, Xcode compiles every file for Intel as well. `flutter run` already builds for one architecture.
+- Run targeted tests with `python3 scripts/flutter_test_fast.py` instead of `flutter test`. It takes the same arguments and runs the same tests, but keeps the compiled app between small and large tests.
 
 ## Material and Cupertino imports
 
@@ -86,6 +87,14 @@ which jactionlint accepts (upstream actionlint 1.7.12 does not).
 The `tooling` job fails when a workflow is missing from the lockfile. Dependabot updates
 lockfile entries for workflows that are already onboarded, but it never onboards new ones.
 Never edit the lockfile by hand.
+
+## Repeated local tests
+
+When editing one widget or service repeatedly on macOS or Linux, run
+`python3 scripts/flutter_test_warm.py test/foo_test.dart [--plain-name ...]`.
+The first run uses `flutter_test_fast.py` and starts a compiler. Later runs can reuse it.
+A compiler can use about 2 GB and stops after ten idle minutes. Use `--stop` to end it sooner.
+Windows, CI, unsupported flags and custom engine settings go through `flutter_test_fast.py`.
 
 ## Background steps in ci.yml
 

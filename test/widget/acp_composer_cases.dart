@@ -3253,6 +3253,38 @@ void registerWidgetAcpComposerTests() {
       );
     }
 
+    for (final (name, character) in [
+      ('emoji', '😀'),
+      ('joined emoji', '👩‍👩‍👧'),
+      ('combining mark', 'e\u0301'),
+    ]) {
+      testWidgets('toolbar arrows step over a whole $name', (tester) async {
+        final controller = _makeController(_RecordingManager());
+        final focusController = AcpComposerFocusController();
+        addTearDown(controller.dispose);
+        await _pump(tester, controller, focusController: focusController);
+        await tester.enterText(find.byType(TextField), 'a${character}b');
+        final field = tester
+            .widget<TextField>(find.byType(TextField))
+            .controller!;
+
+        focusController
+          ..sendSpecialKey(TerminalKey.arrowLeft)
+          ..sendSpecialKey(TerminalKey.arrowLeft);
+        await tester.pump();
+        expect(field.selection.baseOffset, 1);
+        focusController.insertText('X');
+        await tester.pump();
+        expect(controller.text, 'aX${character}b');
+
+        focusController.sendSpecialKey(TerminalKey.arrowRight);
+        await tester.pump();
+        focusController.insertText('Y');
+        await tester.pump();
+        expect(controller.text, 'aX${character}Yb');
+      });
+    }
+
     testWidgets('external focus controller opens and dismisses the composer', (
       tester,
     ) async {

@@ -4,7 +4,9 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show immutable, listEquals;
 
+import '../../domain/models/utf16_prefix.dart';
 import '../models/acp_timeline.dart';
+import 'acp_markdown_data_images.dart';
 import 'acp_markdown_virtualization.dart';
 
 final Expando<String> _userPromptSummaryCache = Expando<String>(
@@ -46,7 +48,7 @@ String _buildAcpUserPromptSummary(AcpUserPromptEntry entry) {
   if (text.isNotEmpty) {
     final value = text.toString();
     return truncated && value.length >= maxLength
-        ? '${value.substring(0, maxLength - 1)}…'
+        ? '${utf16Prefix(value, maxLength - 1)}…'
         : value;
   }
 
@@ -67,7 +69,7 @@ String _buildAcpUserPromptSummary(AcpUserPromptEntry entry) {
   ]..removeWhere((label) => label.isEmpty);
   if (attachments.isEmpty) return 'Your message';
   final summary = attachments.join(' · ');
-  return summary.length <= 240 ? summary : '${summary.substring(0, 239)}…';
+  return summary.length <= 240 ? summary : '${utf16Prefix(summary, 239)}…';
 }
 
 bool _isPromptSummaryWhitespace(int rune) =>
@@ -102,7 +104,7 @@ String? acpThreadMarkdown(AcpTimelineEntry entry) => switch (entry) {
   _ => null,
 };
 
-final Expando<List<String>> _assistantMarkdownChunks = Expando<List<String>>(
+final _assistantMarkdownSplits = Expando<AcpMarkdownVirtualSplitState>(
   'ACP virtual Markdown segments',
 );
 
@@ -117,12 +119,10 @@ List<String> _resolveAssistantMarkdownChunks(
   AcpTimelineEntry entry,
   String markdown,
 ) {
-  final cached = _assistantMarkdownChunks[entry];
-  if (cached != null) return cached;
+  final cached = _assistantMarkdownSplits[entry];
+  if (cached != null) return cached.chunks;
   if (markdown.length <= kAcpMarkdownVirtualChunkChars) {
-    final single = <String>[markdown];
-    _assistantMarkdownChunks[entry] = single;
-    return single;
+    return [markdown];
   }
   final previous = _markdownSplitStatesByEntryId.remove(entry.id);
   final next = splitAcpMarkdownForVirtualizationIncremental(
@@ -135,7 +135,7 @@ List<String> _resolveAssistantMarkdownChunks(
       _markdownSplitStatesByEntryId.keys.first,
     );
   }
-  _assistantMarkdownChunks[entry] = next.chunks;
+  _assistantMarkdownSplits[entry] = next;
   return next.chunks;
 }
 
@@ -454,6 +454,36 @@ final class AcpThreadChild {
         queuedGroupEntryIndices: queuedGroupEntryIndices,
         queuedStackSegment: segment,
       );
+
+  /// Only a virtual segment consisting of one piece of a larger fence
+  /// shares its frame, scroll position and copy action with sibling rows.
+  AcpMarkdownFencePart? get fencePart {
+    if (markdownPartIndex case final index?) {
+      return _assistantMarkdownSplits[entry]?.fencePartAt(index);
+    }
+    if (userTextChunkIndex case final index?) {
+      final part = (entry as AcpUserPromptEntry).parts[userPartSourceIndex!];
+      return acpUserTextPartSplit(part as AcpTextPart).fencePartAt(index);
+    }
+    return null;
+  }
+
+  /// The source offset stays fixed even if the opener moves to a new row
+  /// as more of a streaming reply arrives.
+  int? openFenceStart() {
+    final message = entry;
+    if (message is! AcpAssistantMessageEntry ||
+        (markdownPartIndex ?? 0) != (markdownPartCount ?? 1) - 1) {
+      return null;
+    }
+    // The renderable segment can have a synthetic closing marker. Inspect
+    // the original tail to tell whether the agent is still writing code.
+    final split = _assistantMarkdownSplits[message];
+    final source = split?.hasDataImage == false
+        ? message.markdown
+        : normalizeAcpMarkdownDataImages(message.markdown);
+    return acpOpenFenceStart(source, split?.sourceStarts.last ?? 0);
+  }
 
   bool get isEntryContinuation =>
       (markdownPartIndex ?? 0) > 0 ||

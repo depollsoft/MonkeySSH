@@ -33,6 +33,11 @@ const monkeyMuxAcpSharedQueueCapability = 'shared_queue';
 /// brings only the end of a long conversation.
 const monkeyMuxAcpHistoryPagesCapability = 'history_pages';
 
+/// Capability a bridge advertises when it can send the end of a conversation as
+/// a rewind left it. A chat asks for that when the rewind went back to before
+/// what it has.
+const monkeyMuxAcpHistoryRewindsCapability = 'history_rewinds';
+
 /// Helper failure message for a locked Cursor Agent login keychain.
 ///
 /// Mirrors `errCursorAgentKeychainLocked` in `remote/monkeymux/acp_bridge.go`;
@@ -80,6 +85,7 @@ final class MonkeyMuxAcpBridgeMetadata {
     this.sessionId,
     this.openSessionIds = const {},
     this.recoveryPending = false,
+    this.drainingExit = false,
     this.sessionTitle,
     this.cwd,
     this.pendingPermissionCount,
@@ -130,6 +136,9 @@ final class MonkeyMuxAcpBridgeMetadata {
 
   /// SHA-256 hash of the approved provider command.
   final String commandHash;
+
+  /// The provider has exited but its final frames are still being delivered.
+  final bool drainingExit;
 
   /// Current provider process state.
   final MonkeyMuxAcpProviderState state;
