@@ -216,8 +216,8 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   late bool _isNewFile;
   late FocusNode _editorFocusNode;
   late double _fontSize;
-  late ScrollController _horizontalScrollController;
-  late bool _ownsHorizontalScrollController;
+  late final ScrollController _horizontalScrollController;
+  late final bool _ownsHorizontalScrollController;
   final ScrollController _editorScrollController = ScrollController();
   final ScrollController _lineNumberScrollController = ScrollController();
   bool _selectionVisibilityUpdateScheduled = false;
@@ -299,43 +299,6 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
         _editorFocusNode.requestFocus();
       }
     });
-  }
-
-  @override
-  void didUpdateWidget(covariant RemoteTextEditorScreen oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.removeListener(_handleControllerChanged);
-      _loadDocument(widget.controller.text);
-      _isNewFile = widget.isNewFile;
-      widget.controller.addListener(_handleControllerChanged);
-      _cachedText = null;
-      _cachedSelection = null;
-      _cachedMeasuredWidthText = null;
-      _cachedMeasuredWidth = null;
-      _cachedCaretX = null;
-      _refreshCachedMetrics();
-      _lastHasUnsavedChanges = _hasUnsavedChanges;
-      _lastLineCount = _lineCount;
-      _lastLongestLine = _cachedLongestLine;
-      _lastLongestNonAsciiLine = _cachedLongestNonAsciiLine;
-      _scheduleSelectionVisibilityUpdate();
-    }
-    if (oldWidget.initialFontSize != widget.initialFontSize &&
-        _pinchFontSize == null) {
-      _fontSize = clampRemoteEditorFontSize(widget.initialFontSize);
-    }
-    if (oldWidget.horizontalScrollController !=
-        widget.horizontalScrollController) {
-      if (_ownsHorizontalScrollController) {
-        _horizontalScrollController.dispose();
-      }
-      _horizontalScrollController =
-          widget.horizontalScrollController ?? ScrollController();
-      _ownsHorizontalScrollController =
-          widget.horizontalScrollController == null;
-      _scheduleSelectionVisibilityUpdate();
-    }
   }
 
   void _loadDocument(String text, {bool reload = false}) {

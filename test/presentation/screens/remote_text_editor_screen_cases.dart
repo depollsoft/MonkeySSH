@@ -267,7 +267,7 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         ),
       );
 
-      testWidgets('disposes measurement painters on replacement and teardown', (
+      testWidgets('disposes measurement painters on edits and teardown', (
         tester,
       ) async {
         final painters = <TextPainter>[];
@@ -281,18 +281,13 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         addTearDown(
           () => FlutterMemoryAllocations.instance.removeListener(onAllocation),
         );
-        final first = TextEditingController(text: 'first line');
-        final second = TextEditingController(text: 'replacement controller');
-        addTearDown(first.dispose);
-        addTearDown(second.dispose);
+        final controller = TextEditingController(text: 'first line');
+        addTearDown(controller.dispose);
 
-        await tester.pumpWidget(buildEditor(controller: first));
+        await tester.pumpWidget(buildEditor(controller: controller));
         await tester.pumpAndSettle();
         // Text changes replace the cached content painter.
-        first.text = 'a longer line with a different measured width';
-        await tester.pumpAndSettle();
-        // A controller change clears the cache before measuring again.
-        await tester.pumpWidget(buildEditor(controller: second));
+        controller.text = 'a longer line with a different measured width';
         await tester.pumpAndSettle();
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pumpAndSettle();
