@@ -1445,6 +1445,61 @@ void main() {
       },
     );
 
+    test('a restarted child message stays after a shared main reply', () async {
+      start(
+        turns: 20,
+        liveTurns: 68,
+        liveMaxEntries: 203,
+        then: (host) {
+          host
+            ..addSubagentAnswer(title: 'Scout', answer: 'Part')
+            ..addTurn()
+            ..addSubagentAnswer(title: 'Scout', answer: 'Part');
+          for (var i = 0; i < 67; i++) {
+            host.addTurn();
+          }
+        },
+      );
+      final tail = rowsOf(view());
+      expect(tail.take(2), ['Answer 20', 'AcpSubagentTranscriptEntry']);
+      await settle();
+      reads('Answer 20', nearStart: true);
+      await settle();
+      for (var i = 0; i < 5; i++) {
+        if (i > 0) liveTurn();
+        final rows = rowsOf(view());
+        expect(rows.skip(rows.indexOf(tail.first)).take(2), tail.take(2));
+        expect(subagents(), hasLength(1));
+      }
+    });
+
+    test(
+      'an overlap keeps a local answer before the next child reply',
+      () async {
+        start();
+        live = domain.AcpTimelineBuilder()
+          ..appendQuestionResponse([
+            (question: 'Where?', answer: 'Here', note: null),
+          ], childSessionId: 'Scout');
+        comes([
+          ...host.addSubagentAnswer(title: 'Scout', answer: 'Understood'),
+          ...host.addTurn(),
+        ]);
+        view();
+        await settle();
+        reads('Prompt 40', nearStart: true);
+        await settle();
+        final scout = subagents().single;
+        final window = history.subagent(scout.launchToolCallId)!;
+        for (final agent in [scout, window(session)!]) {
+          expect(agent.entries, [
+            isA<AcpQuestionResponseEntry>(),
+            isA<AcpAssistantMessageEntry>(),
+          ]);
+        }
+      },
+    );
+
     test('history inside a nested worker holds its launch in place', () async {
       const launch = {
         'sessionUpdate': 'tool_call',
