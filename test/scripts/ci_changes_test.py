@@ -523,11 +523,17 @@ class WorkflowContractsTest(unittest.TestCase):
         mm_if = jobs['monkeymux-assets']['if']
         self.assertIn("needs.changes.outputs.run_check == 'true' || needs.changes.outputs.go == 'true'", mm_if)
         self.assertIn("needs.changes.outputs.monkeymux_cached != 'true'", mm_if)
-        self.assertIn("needs.changes.outputs.monkeymux_github_cached != 'true'", mm_if)
+        # Ubicloud runners cannot read GitHub's cache, where the payload lives,
+        # so any change that builds on them needs the artifact.
+        self.assertIn(
+            "((github.event_name == 'merge_group' || github.event_name == 'pull_request') && "
+            "(needs.changes.outputs.android == 'true' || needs.changes.outputs.linux == 'true'))",
+            ' '.join(mm_if.split()),
+        )
         self.assertIn("needs.changes.outputs.go == 'true'", mm_if)
         self.assertIn('monkeymux-assets', jobs['go-test']['needs'])
         self.assertEqual(self.workflows['build-deploy.yml']['jobs']['monkeymux-assets']['runs-on'],
-                         "${{ needs.validate-build-inputs.outputs.signed-preview-key != '' && 'macos-26' || 'ubicloud-standard-4' }}")
+                         "${{ needs.validate-build-inputs.outputs.signed-preview-key != '' && 'macos-26' || 'ubuntu-latest' }}")
 
     def test_tooling_discovers_all_python_suites_and_publication_validates_artifacts(self):
         steps = self.workflows['ci.yml']['jobs']['tooling']['steps']
@@ -723,18 +729,6 @@ class WorkflowContractsTest(unittest.TestCase):
             "needs.cache-probe.outputs.warm_linux_flutter == 'true'",
             jobs['warm-linux-flutter']['if'],
         )
-        warm_linux_steps = jobs['warm-linux-flutter']['steps']
-        warm_linux_lookup = next(
-            s for s in warm_linux_steps if s.get('id') == 'monkeymux-github-cache'
-        )
-        self.assertTrue(warm_linux_lookup['with']['lookup-only'])
-        warm_linux_save = next(
-            s for s in warm_linux_steps if s.get('name') == 'Save MonkeyMux assets to GitHub cache'
-        )
-        self.assertIn(
-            "steps.monkeymux-github-cache.outputs.cache-hit != 'true'",
-            warm_linux_save['if'],
-        )
         self.assertIn('warm-windows-go', jobs['ci']['needs'])
         self.assertIn('"warm-windows-go:$WARM_WINDOWS_GO_RESULT"', jobs['ci']['steps'][0]['run'])
         self.assertIn('warm-linux-flutter', jobs['ci']['needs'])
@@ -775,13 +769,6 @@ class WorkflowContractsTest(unittest.TestCase):
             setup_idx = next(i for i, s in enumerate(steps) if s.get('uses', '').startswith('actions/setup-go@'))
             self.assertIn('go env GOCACHE', steps[setup_idx + 1].get('run', ''), (workflow_name, job_name))
             self.assertIn('touch -c', steps[setup_idx + 1].get('run', ''), (workflow_name, job_name))
-        # monkeymux-assets exports whether the Ubicloud cache verified cleanly so
-        # Ubicloud consumers can restore directly from Ubicloud cache while still
-        # falling back to the freshly rebuilt artifact on cache miss/corruption.
-        self.assertEqual(
-            jobs['monkeymux-assets']['outputs']['cache_valid'],
-            '${{ steps.monkeymux-ready.outputs.ready }}',
-        )
         for name in ['check', 'test']:
             fetch = next(
                 s for s in jobs[name]['steps']
@@ -791,23 +778,16 @@ class WorkflowContractsTest(unittest.TestCase):
                 fetch['with']['source'],
                 "${{ needs.monkeymux-assets.result == 'skipped' && 'cache' || 'artifact' }}",
             )
-        for name in ['build-android', 'build-linux']:
+        for name in ['build-android', 'build-linux', 'go-test']:
             fetch = next(
                 s for s in jobs[name]['steps']
                 if s.get('uses') == '$/.github/actions/fetch-monkeymux-assets'
             )
-            self.assertEqual(
-                fetch['with']['source'],
-                "${{ (needs.monkeymux-assets.result == 'skipped' || (needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true')) && 'cache' || 'artifact' }}",
-            )
-        go_fetch = next(
-            s for s in jobs['go-test']['steps']
-            if s.get('uses') == '$/.github/actions/fetch-monkeymux-assets'
-        )
-        self.assertEqual(
-            go_fetch['with']['source'],
-            "${{ runner.os == 'Linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}",
-        )
+            self.assertEqual(fetch['with']['source'], 'artifact')
+            self.assertIn("needs.monkeymux-assets.result == 'success'", jobs[name]['if'])
+            self.assertNotIn("needs.monkeymux-assets.result == 'skipped'", jobs[name]['if'])
+        for name in ['changes', 'monkeymux-assets', 'tooling']:
+            self.assertEqual(jobs[name]['runs-on'], 'ubuntu-latest')
         # Build Android caches the Android NDK in background alongside CMake.
         android_steps = jobs['build-android']['steps']
         ndk_restore = next(s for s in android_steps if s.get('id') == 'android-ndk-cache')

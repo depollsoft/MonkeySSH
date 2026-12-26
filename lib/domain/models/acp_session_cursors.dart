@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
@@ -16,6 +18,7 @@ final class AcpSessionCursor {
     this.anchor,
     this.canFork = false,
     this.canRewind = false,
+    this.hasCapabilities = true,
   });
 
   /// Agent-owned opaque id. Never parsed or built by this client.
@@ -30,6 +33,23 @@ final class AcpSessionCursor {
   /// Whether `session/rewind` currently accepts this cursor.
   final bool canRewind;
 
+  /// Whether any update said what [canFork] and [canRewind] are. Without one an
+  /// earlier copy of the cursor can know.
+  final bool hasCapabilities;
+
+  /// This cursor as [later] has it, a copy of it with what came since. The
+  /// anchor never moves.
+  AcpSessionCursor continuedBy(AcpSessionCursor later) {
+    final granting = later.hasCapabilities ? later : this;
+    return AcpSessionCursor(
+      cursorId: cursorId,
+      anchor: anchor ?? later.anchor,
+      canFork: granting.canFork,
+      canRewind: granting.canRewind,
+      hasCapabilities: granting.hasCapabilities,
+    );
+  }
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -37,6 +57,7 @@ final class AcpSessionCursor {
           cursorId == other.cursorId &&
           canFork == other.canFork &&
           canRewind == other.canRewind &&
+          hasCapabilities == other.hasCapabilities &&
           anchor?.type == other.anchor?.type &&
           anchor?.entityId == other.anchor?.entityId &&
           anchor?.position == other.anchor?.position;
@@ -46,6 +67,7 @@ final class AcpSessionCursor {
     cursorId,
     canFork,
     canRewind,
+    hasCapabilities,
     anchor?.type,
     anchor?.entityId,
     anchor?.position,
@@ -87,6 +109,22 @@ final class AcpSessionCursors {
   int get hashCode => const MapEquality<String, AcpSessionCursor>().hash(_byId);
 }
 
+/// Joins the cursors of [parts], which come in the order of the conversation.
+///
+/// Where several have the same one, the last that knows says what it grants. Its
+/// anchor is the first that is known, as it never moves.
+AcpSessionCursors joinAcpSessionCursors(Iterable<AcpSessionCursors> parts) {
+  final known = parts.where((part) => !part.isEmpty).toList();
+  if (known.isEmpty) return const AcpSessionCursors.empty();
+  if (known.length == 1) return known.single;
+  final joined = <String, AcpSessionCursor>{};
+  for (final cursor in known.expand((part) => part.values)) {
+    joined[cursor.cursorId] =
+        joined[cursor.cursorId]?.continuedBy(cursor) ?? cursor;
+  }
+  return AcpSessionCursors._(Map.unmodifiable(joined));
+}
+
 /// Applies `cursor_update` upserts for one root session, bounded in size.
 ///
 /// The first update for a cursor id creates it with no capabilities, then
@@ -100,8 +138,8 @@ final class AcpSessionCursorTracker {
   AcpSessionCursorTracker({this.maxCursors = defaultMaxCursors})
     : assert(maxCursors > 0);
 
-  /// Default bound: a little more than one cursor per retained timeline entry.
-  static const defaultMaxCursors = 512;
+  /// Default bound: one cursor per retained timeline entry.
+  static const defaultMaxCursors = 2048;
 
   /// Most cursors held at once.
   final int maxCursors;
@@ -124,6 +162,8 @@ final class AcpSessionCursorTracker {
       canRewind: update.hasCapabilities
           ? update.canRewind
           : previous?.canRewind ?? false,
+      hasCapabilities:
+          update.hasCapabilities || (previous?.hasCapabilities ?? false),
     );
     if (previous == next) return false;
     if (previous == null && _cursors.length >= maxCursors) {
@@ -139,6 +179,18 @@ final class AcpSessionCursorTracker {
     final before = _cursors.length;
     _cursors.removeWhere((_, cursor) => test(cursor));
     if (_cursors.length != before) _snapshot = null;
+  }
+
+  /// Has [cursors] in place of those it had, or the last [maxCursors] of them.
+  void replaceWith(AcpSessionCursors cursors) {
+    _cursors
+      ..clear()
+      ..addEntries(
+        cursors._byId.entries.skip(
+          math.max(0, cursors._byId.length - maxCursors),
+        ),
+      );
+    _snapshot = null;
   }
 
   /// The current cursors, rebuilt only after a change.

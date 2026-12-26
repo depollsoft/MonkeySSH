@@ -277,7 +277,9 @@ Future<Uint8List?> _seal(_SealJob job) async {
   final plain = JsonUtf8Encoder().convert(job.chat.encode(job.timeline));
   if (plain.length > job.maxBytes) return null;
   final box = await AesGcm.with256bits().encrypt(
-    GZipCodec(level: ZLibOption.minLevel + 1).encode(plain),
+    // Fastest compression. `ZLibOption.minLevel` is -1, zlib's default, and the
+    // level after it, 0, stores without compressing.
+    GZipCodec(level: 1).encode(plain),
     secretKey: SecretKeyData(job.key),
   );
   return (BytesBuilder(copy: false)

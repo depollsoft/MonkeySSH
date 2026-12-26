@@ -29,6 +29,7 @@ import '../models/acp_provider.dart';
 import '../models/acp_quota.dart';
 import '../models/acp_recent_session.dart';
 import '../models/acp_saved_chat.dart';
+import '../models/acp_session_cursors.dart';
 import '../models/acp_session_keys.dart';
 import '../models/acp_session_state.dart';
 import '../models/acp_session_workspace.dart';
@@ -54,6 +55,7 @@ import 'acp_concurrency_policy.dart';
 import 'acp_copilot_event_bridge.dart';
 import 'acp_executable_probe.dart';
 import 'acp_history_load_worker.dart';
+import 'acp_history_pages.dart';
 import 'acp_json_rpc_connection.dart';
 import 'acp_mcp_over_acp_bridge.dart';
 import 'acp_mcp_server_service.dart';
@@ -3948,17 +3950,20 @@ class AcpSessionManager {
   ///
   /// With [cursorId], the fork keeps only the history before that session
   /// cursor. It must be one the agent announced on [key] that currently
-  /// grants `fork`; any other id fails without asking the agent.
+  /// grants `fork`; any other id fails without asking the agent. [paged] is
+  /// that cursor as an earlier part of the conversation has it, which came
+  /// from the host in a page.
   Future<AcpSessionLaunchResult> forkSession(
     AcpSessionKey key, {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     String? cursorId,
+    AcpSessionCursor? paged,
   }) async {
     // A fork from a point the agent no longer offers fails before anything
     // is stopped for it.
     bool staleCursor(_SessionController controller) =>
         cursorId != null &&
-        !controller.state.timeline.cursors.canFork(cursorId);
+        !(controller.sessionCursor(cursorId, paged)?.canFork ?? false);
     if (_controllerFor(key) case final controller?
         when staleCursor(controller)) {
       return AcpSessionLaunchFailed(key, _staleForkCursorError);
@@ -3989,7 +3994,7 @@ class AcpSessionManager {
       if (_blockedByStartingLaunch(decision)) {
         return _Continue(
           _reservationsChanged().then(
-            (_) => forkSession(key, cursorId: cursorId),
+            (_) => forkSession(key, cursorId: cursorId, paged: paged),
           ),
         );
       }
@@ -4001,7 +4006,7 @@ class AcpSessionManager {
       final reservation = _reserveSlot();
       final pending = () async {
         try {
-          return await controller.fork(cursorId: cursorId);
+          return await controller.fork(cursorId: cursorId, paged: paged);
         } finally {
           reservation.release();
         }
@@ -4016,10 +4021,16 @@ class AcpSessionManager {
   ///
   /// [cursorId] must be one the agent announced on [key] that currently
   /// grants `rewind`; any other id fails without asking the agent, and so
-  /// does a session with a turn running or prompts waiting. The agent stops
-  /// background work and leaves files as they are. Prompts sent meanwhile
-  /// wait here until it is done. Returns a safe error instead of throwing.
-  Future<AcpRewindResult> rewindSession(AcpSessionKey key, String cursorId) {
+  /// does a session with a turn running or prompts waiting. [paged] is that
+  /// cursor as an earlier part of the conversation has it, which came from the
+  /// host in a page. The agent stops background work and leaves files as they
+  /// are. Prompts sent meanwhile wait here until it is done. Returns a safe
+  /// error instead of throwing.
+  Future<AcpRewindResult> rewindSession(
+    AcpSessionKey key,
+    String cursorId, {
+    AcpSessionCursor? paged,
+  }) {
     final controller = _controllerFor(key);
     if (controller == null) {
       return Future.value((
@@ -4027,7 +4038,7 @@ class AcpSessionManager {
         mayHaveRemoved: false,
       ));
     }
-    return controller.rewind(cursorId);
+    return controller.rewind(cursorId, paged: paged);
   }
 
   static const _staleRewindCursorError = AcpSessionError(
@@ -6930,6 +6941,9 @@ class _BridgeAttachment {
   /// Whether [requestHistory] brings any part of a conversation.
   bool get pagesHistory => _session.pagesHistory;
 
+  /// Whether [requestHistory] also brings what a rewind left.
+  bool get sendsRewoundHistory => _session.sendsRewoundHistory;
+
   /// Asks the bridge for a part of a conversation.
   Future<String> requestHistory(AcpJsonMap request) =>
       _session.requestHistory(request);
@@ -8439,6 +8453,7 @@ class _SessionController {
         _pendingBridgeSessionSetups.isEmpty &&
         _setupStatus == null &&
         _historyLoadDone == null &&
+        _rewoundRest == null &&
         _replacementSessionId == null &&
         !_needsInitialHistory &&
         !_historyGap &&
@@ -11360,6 +11375,27 @@ class _SessionController {
     }
   }
 
+  /// The cursor [cursorId] of this session: as the host has it, [paged], with an
+  /// earlier part of the conversation, and as the agent announced it here since.
+  AcpSessionCursor? sessionCursor(String cursorId, [AcpSessionCursor? paged]) {
+    final here = _timelineBuilder.snapshot().cursors[cursorId];
+    if (paged?.cursorId != cursorId) return here;
+    return here == null ? paged : paged?.continuedBy(here);
+  }
+
+  /// Stops offering [cursor] for what the agent refused it for.
+  void _withdrawCursor(AcpSessionCursor cursor, {bool canFork = false}) {
+    _timelineBuilder.apply(
+      AcpCursorUpdate(
+        cursorId: cursor.cursorId,
+        anchor: cursor.anchor,
+        hasCapabilities: true,
+        canFork: canFork,
+      ),
+    );
+    _update((s) => s.copyWith(timeline: _timelineBuilder.snapshot()));
+  }
+
   var _rewinding = false;
 
   /// The cursor of the last `session_rewound` applied since the rewind in
@@ -11368,7 +11404,10 @@ class _SessionController {
 
   /// Sends `session/rewind`. The agent reports what it removed with a
   /// `session_rewound` update before it answers.
-  Future<AcpRewindResult> rewind(String cursorId) async {
+  Future<AcpRewindResult> rewind(
+    String cursorId, {
+    AcpSessionCursor? paged,
+  }) async {
     AcpRewindResult refused(AcpSessionError error) =>
         (error: error, mayHaveRemoved: false);
     if (_disposed ||
@@ -11395,7 +11434,7 @@ class _SessionController {
         ),
       );
     }
-    final cursor = _timelineBuilder.snapshot().cursors[cursorId];
+    final cursor = sessionCursor(cursorId, paged);
     if (cursor == null || !cursor.canRewind) {
       return refused(AcpSessionManager._staleRewindCursorError);
     }
@@ -11411,11 +11450,13 @@ class _SessionController {
         timeout: _rewindTimeout,
       );
       if (!_disposed) _applyReceivedSessionUpdates();
+      await _rewoundRestShown();
       _diagnostics.info('acp.session', 'rewound');
       return (error: null, mayHaveRemoved: true);
     } on Object catch (error) {
       if (!_disposed) _applyReceivedSessionUpdates();
       final rewound = _rewoundCursorId == cursorId;
+      await _rewoundRestShown();
       _diagnostics.warning(
         'acp.session',
         'rewind_failed',
@@ -11433,16 +11474,11 @@ class _SessionController {
         return (error: _mapClientError(error), mayHaveRemoved: true);
       }
       if (error.code != -32602) return refused(_mapClientError(error));
-      // The agent no longer accepts the cursor: stop offering it.
       if (!_disposed) {
-        _timelineBuilder.apply(
-          AcpCursorUpdate(
-            cursorId: cursorId,
-            hasCapabilities: true,
-            canFork: _timelineBuilder.snapshot().cursors.canFork(cursorId),
-          ),
+        _withdrawCursor(
+          cursor,
+          canFork: sessionCursor(cursorId, paged)?.canFork ?? false,
         );
-        _update((s) => s.copyWith(timeline: _timelineBuilder.snapshot()));
       }
       return refused(AcpSessionManager._staleRewindCursorError);
     } finally {
@@ -14253,16 +14289,21 @@ class _SessionController {
         _loadNotifications[notification] != true;
     // Asked before the timeline drops the cursor along with the history. A
     // timeline that a load is about to replace says nothing.
+    final asksForRest =
+        rewinds && toTimeline && _asksForRewoundRest(update.cursorId);
     final rewoundOutOfSight =
         rewinds &&
         toTimeline &&
+        !asksForRest &&
         !_timelineBuilder.isEmpty &&
         !_timelineBuilder.canPlaceCursor(update.cursorId);
     if (rewinds) _rewoundCursorId = update.cursorId;
-    final childrenBefore = rewinds
+    final childrenBefore = rewinds && !asksForRest
         ? _childrenInTimeline(_timelineBuilder)
         : const <String>{};
-    if (toTimeline) {
+    if (asksForRest) {
+      _askForRewoundRest(update.cursorId);
+    } else if (toTimeline) {
       // State-only updates never reach a timeline, and a worker stops before
       // anything else written here, so the list stays short.
       if (_historyLoadLateWrites case final late?
@@ -14529,6 +14570,135 @@ class _SessionController {
         'chat to see where it continues from.',
     severity: 'warning',
   );
+
+  /// Completes when the last rewind that [_askForRewoundRest] was for shows.
+  Future<void>? _rewoundRest;
+
+  /// Waits until no rewind is left to show. Another device can go back further
+  /// while the host answers for one, which then never shows.
+  Future<void> _rewoundRestShown() async {
+    while (_rewoundRest != null) {
+      await _rewoundRest;
+    }
+  }
+
+  /// Whether the host has to say what a rewind to [cursorId] left: this copy
+  /// does not know the place, or has nothing from before it.
+  bool _asksForRewoundRest(String cursorId) =>
+      attachment.sendsRewoundHistory &&
+      _historyLoadDone == null &&
+      _loadingTimelineBuilder == null &&
+      !_timelineBuilder.isEmpty &&
+      !_timelineBuilder.keepsSomeBefore(cursorId) &&
+      (!_timelineBuilder.canPlaceCursor(cursorId) ||
+          _state.earlierMessages != AcpEarlierMessages.none ||
+          _timelineBuilder.snapshot().overflowed);
+
+  /// Gets the end of the conversation as the rewind to [cursorId] left it. The
+  /// chat shows what it had until that is here.
+  void _askForRewoundRest(String cursorId) {
+    final builder = _timelineBuilder;
+    final placed = builder.canPlaceCursor(cursorId);
+    final childrenHere = builder.childrenBefore(cursorId);
+    final known = _childParents.keys.toSet();
+    final firstOrder = builder.awaitRewound();
+    final done = Completer<void>();
+    final waiting = _rewoundRest = done.future;
+    // A later rewind asks again, and a load brings the whole conversation.
+    bool superseded() =>
+        _disposed ||
+        !identical(waiting, _rewoundRest) ||
+        !identical(builder, _timelineBuilder) ||
+        _loadingTimelineBuilder != null;
+    unawaited(() async {
+      AcpHistoryPage? rest;
+      try {
+        rest = await readAcpHistoryPage(
+          await requestHistory({'op': 'page', 'rewound': cursorId})
+              .timeout(_rewoundRestTimeout),
+          sessionId: _key.acpSessionId,
+          firstOrder: firstOrder,
+        );
+        if (rest.stale) rest = null;
+      } on Object catch (error) {
+        _diagnostics.warning(
+          'acp.session',
+          'rewound_rest_failed',
+          fields: {'errorType': error.runtimeType},
+        );
+      }
+      final shows = !superseded();
+      // Before the chat changes, which saves it: one that waits is not saved.
+      if (identical(waiting, _rewoundRest)) _rewoundRest = null;
+      if (shows) {
+        _takeRewoundRest(
+          rest,
+          placed: placed,
+          children: rest?.children ?? childrenHere,
+          // Without an answer, one whose start is no longer here counts as
+          // left: it began before all that is.
+          known: rest == null ? const {} : known,
+        );
+      }
+      done.complete();
+    }());
+  }
+
+  /// Shows [rest], what a rewind left, in place of what it removed. Without it
+  /// the removed messages go if the place of the rewind was [placed] here, as
+  /// then they are all there is.
+  ///
+  /// The subagents [children] are left. Of the others, those here or in [known]
+  /// were removed, unless they started since.
+  void _takeRewoundRest(
+    AcpHistoryPage? rest, {
+    required bool placed,
+    required Set<String> children,
+    required Set<String> known,
+  }) {
+    if (rest == null && !placed) {
+      // The next attach opens the chat anew, or a load does.
+      _noteHistoryGap();
+      _diagnostics.warning('acp.session', 'rewind_not_placed');
+      _update(
+        (s) => s.copyWith(
+          notices: _enqueueNotice(s.notices, _rewoundOutOfSightNotice),
+        ),
+      );
+      return;
+    }
+    final before = _childrenInTimeline(_timelineBuilder).union(known);
+    _timelineBuilder.takeRewound(
+      rest?.timeline ?? const AcpTimeline.empty(),
+      children: children,
+    );
+    final left = _childrenInTimeline(_timelineBuilder).union(children);
+    _rewoundChildren.removeAll(left);
+    final gone = _withDescendants(before.difference(left));
+    if (gone.isNotEmpty) _rememberRewoundChildren(gone);
+    final wholeConversation = rest != null && rest.first && rest.complete;
+    _update(
+      (s) => _withoutChildren(s, gone).copyWith(
+        timeline: _timelineBuilder.snapshot(),
+        earlierMessages: wholeConversation
+            ? AcpEarlierMessages.none
+            : AcpEarlierMessages.onHost,
+        // Its place was among what is gone.
+        clearHandoffContextResetAfterOrder: true,
+      ),
+    );
+    _diagnostics.info(
+      'acp.session',
+      'rewound_rest_taken',
+      fields: {
+        'entries': rest?.timeline.length ?? 0,
+        'wholeConversation': wholeConversation,
+      },
+    );
+  }
+
+  /// A prompt that replaces the removed ones waits this long at most.
+  static const _rewoundRestTimeout = Duration(seconds: 10);
 
   static const _maxNotices = 5;
   static const _maxPromptSuggestions = 8;
@@ -17492,7 +17662,10 @@ class _SessionController {
     }
   }
 
-  Future<AcpSessionLaunchResult> fork({String? cursorId}) async {
+  Future<AcpSessionLaunchResult> fork({
+    String? cursorId,
+    AcpSessionCursor? paged,
+  }) async {
     // The fork runs outside the lifecycle queue: a session selected while it
     // ran stays selected.
     final selectedBefore = _manager._selectedKeyValue;
@@ -17570,11 +17743,9 @@ class _SessionController {
       if (cursorId == null || error.code != -32602) {
         return AcpSessionLaunchFailed(_key, _mapClientError(error));
       }
-      // The agent no longer accepts the cursor: stop offering it.
-      _timelineBuilder.apply(
-        AcpCursorUpdate(cursorId: cursorId, hasCapabilities: true),
+      _withdrawCursor(
+        sessionCursor(cursorId, paged) ?? AcpSessionCursor(cursorId: cursorId),
       );
-      _update((s) => s.copyWith(timeline: _timelineBuilder.snapshot()));
       return AcpSessionLaunchFailed(
         _key,
         AcpSessionManager._staleForkCursorError,

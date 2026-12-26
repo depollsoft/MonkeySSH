@@ -33,6 +33,11 @@ const monkeyMuxAcpSharedQueueCapability = 'shared_queue';
 /// brings only the end of a long conversation.
 const monkeyMuxAcpHistoryPagesCapability = 'history_pages';
 
+/// Capability a bridge advertises when it can send the end of a conversation as
+/// a rewind left it. A chat asks for that when the rewind went back to before
+/// what it has.
+const monkeyMuxAcpHistoryRewindsCapability = 'history_rewinds';
+
 /// Helper failure message for a locked Cursor Agent login keychain.
 ///
 /// Mirrors `errCursorAgentKeychainLocked` in `remote/monkeymux/acp_bridge.go`;

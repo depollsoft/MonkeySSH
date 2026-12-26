@@ -183,6 +183,14 @@ final class AcpMessageEntry extends AcpTimelineEntry {
   /// oldest content is dropped and the retained size stays flat.
   int get streamedSize => droppedSize + acpContentSize(content);
 
+  /// Whether all of the message is here. A limit on this device can have
+  /// dropped a part, or the host left it out of a page of the conversation.
+  bool get isInFull =>
+      droppedSize == 0 &&
+      !content.any(
+        (block) => block is AcpTextContent && block.text.contains(_leftOutNote),
+      );
+
   /// Whether this is a prompt this client sent, as opposed to one the agent
   /// echoed or replayed.
   bool get isLocalPrompt =>
@@ -251,10 +259,12 @@ final class AcpMessageEntry extends AcpTimelineEntry {
   ///
   /// A timeline that has dropped a message begins it again with the next
   /// chunk, so [later] can be only a part, which may repeat some of this one.
-  AcpMessageEntry continuedBy(AcpMessageEntry later) {
-    if (later.isWhole) return later;
-    var repeated = _repeatedLength(_textOf(content), _textOf(later.content));
-    if (repeated == null) return later;
+  /// The result has [order], or that of [later].
+  AcpMessageEntry continuedBy(AcpMessageEntry later, {int? order}) {
+    var repeated = later.isWhole
+        ? null
+        : _repeatedLength(_textOf(content), _textOf(later.content));
+    if (repeated == null) return later._at(order ?? later.order);
     final joined = [...content];
     for (final block in later.content) {
       if (block is! AcpTextContent) {
@@ -277,7 +287,7 @@ final class AcpMessageEntry extends AcpTimelineEntry {
     }
     return AcpMessageEntry(
       role: later.role,
-      order: later.order,
+      order: order ?? later.order,
       messageId: later.messageId,
       parentToolCallId: later.parentToolCallId,
       queued: later.queued,
@@ -287,6 +297,20 @@ final class AcpMessageEntry extends AcpTimelineEntry {
       content: joined,
     );
   }
+
+  AcpMessageEntry _at(int order) => order == this.order
+      ? this
+      : AcpMessageEntry(
+          role: role,
+          order: order,
+          messageId: messageId,
+          parentToolCallId: parentToolCallId,
+          queued: queued,
+          isWhole: isWhole,
+          droppedSize: droppedSize,
+          startedAt: startedAt,
+          content: content,
+        );
 
   static String _textOf(List<AcpContentBlock> content) =>
       content.whereType<AcpTextContent>().map((block) => block.text).join();
@@ -596,6 +620,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     rawInput: rawInput,
     rawOutput: rawOutput,
     canCancel: canCancel,
+    hasCapabilities: canCancel,
     parentToolCallId: parentToolCallId,
     isSubagent: isSubagent,
     meta: meta,
@@ -627,6 +652,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     this.rawInput,
     this.rawOutput,
     this.canCancel = false,
+    this.hasCapabilities = false,
     this.parentToolCallId,
     this.isSubagent = false,
     AcpJsonMap meta = const <String, Object?>{},
@@ -695,6 +721,10 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// Whether the agent allows cancelling this tool call via `tool_call/cancel`
   /// (ACP v2 `capabilities.cancel`).
   final bool canCancel;
+
+  /// Whether any update said what [canCancel] is. Without one an earlier copy
+  /// of the tool call can know.
+  final bool hasCapabilities;
 
   /// Launching tool call for a nested subagent update, when present.
   final String? parentToolCallId;
@@ -870,6 +900,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       rawInput: nextRawInput,
       rawOutput: nextRawOutput,
       canCancel: update.hasCapabilities ? update.canCancel : canCancel,
+      hasCapabilities: hasCapabilities || update.hasCapabilities,
       parentToolCallId: child == null
           ? (acpMetaParentToolCallId(update.meta) ?? parentToolCallId)
           : acpChildGroup(child),
@@ -913,6 +944,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     rawInput: rawInput,
     rawOutput: rawOutput,
     canCancel: canCancel,
+    hasCapabilities: hasCapabilities,
     parentToolCallId: parentToolCallId,
     isSubagent: isSubagent,
     meta: meta,
@@ -933,8 +965,9 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// timeline.
   ///
   /// A timeline that has dropped a tool call begins it again with the next
-  /// update, so [later] can lack what only earlier updates said.
-  AcpToolCallEntry continuedBy(AcpToolCallEntry later) {
+  /// update, so [later] can lack what only earlier updates said. The result
+  /// has [order], or that of [later].
+  AcpToolCallEntry continuedBy(AcpToolCallEntry later, {int? order}) {
     final merged = merge(
       AcpToolCallUpdate(
         toolCallId: toolCallId,
@@ -956,7 +989,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
         locations: later.locations.isEmpty ? null : later.locations,
         rawInput: later.rawInput,
         rawOutput: later.rawOutput,
-        hasCapabilities: later.canCancel,
+        hasCapabilities: later.hasCapabilities,
         canCancel: later.canCancel,
         meta: later.meta,
       ),
@@ -978,7 +1011,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     }
     return AcpToolCallEntry._(
       toolCallId: toolCallId,
-      order: later.order,
+      order: order ?? later.order,
       title: merged.title,
       name: merged.name,
       reason: merged.reason,
@@ -993,6 +1026,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
       rawInput: merged.rawInput,
       rawOutput: merged.rawOutput,
       canCancel: merged.canCancel,
+      hasCapabilities: merged.hasCapabilities,
       parentToolCallId: later.parentToolCallId ?? merged.parentToolCallId,
       isSubagent: merged.isSubagent || later.isSubagent,
       meta: merged.meta,
@@ -1036,6 +1070,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
         rawInput: rawInput,
         rawOutput: rawOutput,
         canCancel: canCancel,
+        hasCapabilities: hasCapabilities,
         parentToolCallId: parentToolCallId,
         isSubagent: isSubagent,
         meta: meta,
@@ -1078,6 +1113,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     rawInput: rawInput ?? this.rawInput,
     rawOutput: rawOutput ?? this.rawOutput,
     canCancel: canCancel,
+    hasCapabilities: hasCapabilities,
     parentToolCallId: parentToolCallId,
     isSubagent: isSubagent,
     meta: meta,
@@ -1107,6 +1143,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
           status == other.status &&
           imageResults == other.imageResults &&
           canCancel == other.canCancel &&
+          hasCapabilities == other.hasCapabilities &&
           const DeepCollectionEquality().equals(rawInput, other.rawInput) &&
           const DeepCollectionEquality().equals(rawOutput, other.rawOutput) &&
           parentToolCallId == other.parentToolCallId &&
@@ -1156,6 +1193,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     Object.hash(
       reason,
       canCancel,
+      hasCapabilities,
       streamedTerminalId,
       streamedTerminalCwd,
       streamedTerminalExitCode,
@@ -1212,21 +1250,24 @@ final class AcpActivityRecord extends AcpTimelineEntry {
 
   /// This record as it went on in [later], the same one from another timeline,
   /// which can have begun after the first updates. A plan always comes whole.
-  AcpActivityRecord continuedBy(AcpActivityRecord later) =>
-      kind == 'plan' || kind == 'legacyPlan'
-      ? later
-      : AcpActivityRecord(
-          order: later.order,
-          kind: later.kind,
-          id: later.id,
-          scope: later.scope,
-          fields: Map.unmodifiable({...fields, ...later.fields}),
-          body: body.continuedBy(later.body),
-          contentRevision: later.body.isWhole
-              ? later.contentRevision
-              : contentRevision,
-          updateSequence: later.updateSequence,
-        );
+  /// The result has [order], or that of [later].
+  AcpActivityRecord continuedBy(AcpActivityRecord later, {int? order}) {
+    final isPlan = kind == 'plan' || kind == 'legacyPlan';
+    return AcpActivityRecord(
+      order: order ?? later.order,
+      kind: later.kind,
+      id: later.id,
+      scope: later.scope,
+      fields: isPlan
+          ? later.fields
+          : Map.unmodifiable({...fields, ...later.fields}),
+      body: isPlan ? later.body : body.continuedBy(later.body),
+      contentRevision: isPlan || later.body.isWhole
+          ? later.contentRevision
+          : contentRevision,
+      updateSequence: later.updateSequence,
+    );
+  }
 }
 
 /// An answer sent to the agent during a turn. It has no prompt ID, queue
@@ -1314,6 +1355,11 @@ final class AcpModelChangeEntry extends AcpTimelineEntry {
 }
 
 const _childPrefix = 'child\u0000';
+
+/// What the bridge puts in place of content that is too large for a page. It
+/// mirrors `acpHistoryLeftOutNote` in
+/// `remote/monkeymux/acp_transcript_pages.go`.
+const _leftOutNote = '\n\n[Part of this is too large to show here.]\n\n';
 
 /// Internal grouping key for a standard child session.
 String acpChildGroup(String sessionId) => '$_childPrefix$sessionId';
@@ -1417,6 +1463,7 @@ final class AcpDisplayTerminal {
     this.outputTruncated = false,
     this.exitStatus,
     this.canCancel = false,
+    this.hasCapabilities = true,
   });
 
   /// Terminal identifier.
@@ -1447,6 +1494,10 @@ final class AcpDisplayTerminal {
   /// Whether `terminal/cancel` is allowed for this terminal.
   final bool canCancel;
 
+  /// Whether any update said what [canCancel] is. Without one an earlier copy
+  /// of the terminal can know.
+  final bool hasCapabilities;
+
   /// This terminal as it went on in [later], the same one from another
   /// timeline, which can have begun after the first updates.
   AcpDisplayTerminal continuedBy(AcpDisplayTerminal later) {
@@ -1457,6 +1508,7 @@ final class AcpDisplayTerminal {
         ? later.output
         : '$output${later.output.substring(repeated)}';
     final kept = _tailSubstring(joined, kAcpToolStreamedOutputMaxChars);
+    final granting = later.hasCapabilities ? later : this;
     return AcpDisplayTerminal(
       terminalId: terminalId,
       command: later.command ?? command,
@@ -1468,7 +1520,8 @@ final class AcpDisplayTerminal {
           (repeated == null ? later.outputTruncated : outputTruncated) ||
           kept.length < joined.length,
       exitStatus: later.exitStatus ?? exitStatus,
-      canCancel: later.canCancel,
+      canCancel: granting.canCancel,
+      hasCapabilities: granting.hasCapabilities,
     );
   }
 
@@ -1484,7 +1537,8 @@ final class AcpDisplayTerminal {
           hasWholeOutput == other.hasWholeOutput &&
           outputTruncated == other.outputTruncated &&
           exitStatus == other.exitStatus &&
-          canCancel == other.canCancel;
+          canCancel == other.canCancel &&
+          hasCapabilities == other.hasCapabilities;
 
   @override
   int get hashCode => Object.hash(
@@ -1497,6 +1551,7 @@ final class AcpDisplayTerminal {
     outputTruncated,
     exitStatus,
     canCancel,
+    hasCapabilities,
   );
 
   // Never include command, cwd, or output.
@@ -1641,6 +1696,70 @@ final class AcpTimeline {
     const MapEquality<String, AcpDisplayTerminal>().hash(terminals),
   );
 }
+
+/// The tool call or subagent that [entry] is a part of, if any. A subagent goes
+/// by its [acpChildGroup].
+String? acpTimelineEntryOwner(AcpTimelineEntry entry) {
+  final owner = switch (entry) {
+    AcpMessageEntry(:final parentToolCallId) ||
+    AcpToolCallEntry(:final parentToolCallId) ||
+    AcpQuestionResponseEntry(:final parentToolCallId) => parentToolCallId,
+    AcpActivityRecord(:final scope?) => acpChildGroup(scope),
+    _ => null,
+  };
+  return owner == null || owner.isEmpty ? null : owner;
+}
+
+/// What [acpTimelineEntryOwner] returns for the parts of [entry], or `null`
+/// when it can have none.
+String? _groupLedBy(AcpTimelineEntry entry) => switch (entry) {
+  AcpToolCallEntry(:final toolCallId) => toolCallId,
+  AcpActivityRecord(kind: 'child', :final id) => acpChildGroup(id),
+  _ => null,
+};
+
+/// What says that an entry of one timeline and one of another are the same
+/// message, tool call or activity.
+///
+/// A message the agent gave no id has none in the main conversation. One of a
+/// subagent goes by its text.
+Object? acpTimelineEntryIdentity(AcpTimelineEntry entry) => switch (entry) {
+  AcpToolCallEntry(:final toolCallId) => ('tool', toolCallId),
+  AcpActivityRecord(kind: 'child', :final id) => ('child', id),
+  AcpActivityRecord(:final kind, :final scope, :final id) => (kind, scope, id),
+  AcpMessageEntry(:final messageId?, :final role, :final parentToolCallId)
+      when !entry.isLocalPrompt && messageId.isNotEmpty =>
+    (role, parentToolCallId, messageId),
+  AcpMessageEntry(:final parentToolCallId?, :final role) => (
+    role,
+    parentToolCallId,
+    acpContentSize(entry.content),
+    AcpMessageEntry._textOf(entry.content),
+  ),
+  _ => null,
+};
+
+/// [entry] as it went on in [later], which has the same
+/// [acpTimelineEntryIdentity]. It has [order], or that of [later].
+AcpTimelineEntry acpTimelineEntryContinued(
+  AcpTimelineEntry entry,
+  AcpTimelineEntry later, {
+  int? order,
+}) => switch ((entry, later)) {
+  (final AcpMessageEntry a, final AcpMessageEntry b) => a.continuedBy(
+    b,
+    order: order,
+  ),
+  (final AcpToolCallEntry a, final AcpToolCallEntry b) => a.continuedBy(
+    b,
+    order: order,
+  ),
+  (final AcpActivityRecord a, final AcpActivityRecord b) => a.continuedBy(
+    b,
+    order: order,
+  ),
+  _ => later,
+};
 
 /// A content block was too large to retain in full; a small marker replaces
 /// the truncated portion so the timeline stays within its byte budget.
@@ -2346,6 +2465,13 @@ class AcpTimelineBuilder {
   int _reconciledThroughOrder;
   int _turnStartOrder;
   var _rewinds = 0;
+
+  /// The first order after the rewind while [takeRewound] is awaited.
+  int? _rewoundOrder;
+
+  /// What the messages of subagents that were open at [awaitRewound] went by
+  /// then, by their order. One without an ID goes by its text, and goes on.
+  final _openAtRewind = <int, Object?>{};
   ({int order, int target})? _ambiguousReplayEcho;
   AcpJsonMap? _openTailMeta;
   AcpJsonMap? _openTailExtensions;
@@ -3653,6 +3779,229 @@ class AcpTimelineBuilder {
     return true;
   }
 
+  /// Whether a rewind to [cursorId] leaves a part of the conversation here: it
+  /// has a place, and something comes before that.
+  bool keepsSomeBefore(String cursorId) => _entriesBefore(cursorId).any(
+    (entry) =>
+        (entry is AcpMessageEntry || entry is AcpToolCallEntry) &&
+        acpTimelineEntryOwner(entry) == null,
+  );
+
+  /// The subagents that are here from before [cursorId], if that has a place. A
+  /// rewind to it leaves them.
+  Set<String> childrenBefore(String cursorId) => {
+    for (final entry in _entriesBefore(cursorId))
+      if (entry is AcpActivityRecord && entry.kind == 'child') entry.id,
+  };
+
+  Iterable<AcpTimelineEntry> _entriesBefore(String cursorId) {
+    final anchor = _cursors.snapshot()[cursorId]?.anchor;
+    if (anchor == null) return const [];
+    final cut = AcpCursorPlacement(
+      _entries,
+      userMessageAliases: _userMessageAliases(),
+    ).cutFor(anchor);
+    return _entries.take(cut ?? 0);
+  }
+
+  /// Makes room for what a rewind left of the conversation, when all that is
+  /// here came after the place it went back to. That was removed, and stays
+  /// only until [takeRewound] puts the rest in its place. What is added from
+  /// now on came after the rewind.
+  ///
+  /// Returns the order for the first entry of the rest.
+  int awaitRewound() {
+    final order = _nextOrder;
+    _nextOrder += _maxRewoundEntries;
+    _rewoundOrder = _nextOrder;
+    _openMessages.remove(null);
+    _openAtRewind
+      ..clear()
+      ..addAll({
+        for (final (:index, :order, plain: _) in _openMessages.values)
+          order: acpTimelineEntryIdentity(_entries[index]),
+      });
+    _clearPendingUserEcho();
+    _ambiguousReplayEcho = null;
+    _turnStartOrder = _nextOrder;
+    _cursors.replaceWith(const AcpSessionCursors.empty());
+    return order;
+  }
+
+  /// More than a page of a conversation has.
+  static const _maxRewoundEntries = 1 << 20;
+
+  /// Whether [entry] is a message of the main conversation from before the
+  /// rewind that [takeRewound] is awaited for. It gets nothing any more: the
+  /// agent can use the ID of a message that it removed again.
+  bool _wasRewound(AcpTimelineEntry entry) =>
+      entry is AcpMessageEntry &&
+      entry.order < (_rewoundOrder ?? entry.order) &&
+      acpTimelineEntryOwner(entry) == null;
+
+  /// Puts [earlier], the end of the conversation as a rewind left it, in place
+  /// of what was here at [awaitRewound].
+  ///
+  /// The plan stays, which is no part of the conversation, and so does what is
+  /// here of the subagents that are left. Those are [children] and the ones
+  /// that [earlier] has something of. What came since of one that the rewind
+  /// removed goes with it.
+  void takeRewound(AcpTimeline earlier, {Set<String> children = const {}}) {
+    final rewoundOrder = _rewoundOrder ?? _nextOrder;
+    _rewoundOrder = null;
+    final entries = [...earlier.entries];
+    final places = {
+      for (final (place, entry) in entries.indexed)
+        ?acpTimelineEntryIdentity(entry): place,
+    };
+    // The tool calls and subagents whose parts stay, and those whose parts go.
+    final left = {
+      for (final child in children) acpChildGroup(child),
+      for (final entry in entries) ...{
+        ?_groupLedBy(entry),
+        ?acpTimelineEntryOwner(entry),
+      },
+    };
+    final gone = <String>{};
+    final before = <AcpTimelineEntry>[];
+    final removed = <AcpTimelineEntry>[];
+    bool isPrompt(AcpTimelineEntry entry) =>
+        entry is AcpMessageEntry &&
+        entry.role == AcpMessageRole.user &&
+        acpTimelineEntryOwner(entry) == null;
+    var lastPrompt = entries.lastIndexWhere(isPrompt);
+    for (final entry in _entries) {
+      final owner = acpTimelineEntryOwner(entry);
+      final group = _groupLedBy(entry);
+      final isSince = entry.order >= rewoundOrder;
+      final isOwnMessage = entry is AcpMessageEntry && owner == null;
+      final place = switch (entry) {
+        // One without an ID is new, whatever it says.
+        AcpMessageEntry(:final messageId)
+            when isSince && (messageId ?? '').isEmpty =>
+          null,
+        _ =>
+          places[_openAtRewind[entry.order] ?? acpTimelineEntryIdentity(entry)],
+      };
+      if (isSince ? gone.contains(owner) : isOwnMessage) {
+        removed.add(entry);
+        if (group != null) gone.add(group);
+        continue;
+      }
+      if (place != null && (!isOwnMessage || place >= lastPrompt)) {
+        // It began before the rewind, and can have gone on since.
+        final order = entries[place].order;
+        entries[place] = acpTimelineEntryContinued(
+          entries[place],
+          entry,
+          order: order,
+        );
+        _openMessages.updateAll(
+          (_, open) => open.order == entry.order
+              ? (index: open.index, order: order, plain: open.plain)
+              : open,
+        );
+      } else if (isSince) {
+        if (isPrompt(entry)) lastPrompt = entries.length;
+        entries.add(entry);
+      } else if (left.contains(owner) ||
+          entry is AcpActivityRecord &&
+              (left.contains(group) ||
+                  entry.scope == null && entry.kind == 'plan')) {
+        before.add(entry);
+      } else {
+        // What came between a tool call from before [earlier] and that is not
+        // here, so the tool call cannot be either.
+        removed.add(entry);
+        if (group != null && !left.contains(group)) gone.add(group);
+        continue;
+      }
+      if (group != null) left.add(group);
+    }
+    _openAtRewind.clear();
+    entries.insertAll(0, before);
+    _entries
+      ..clear()
+      ..addAll(entries);
+    _totalBytes = entries.fold(
+      0,
+      (bytes, entry) => bytes + approximateTimelineEntryBytes(entry),
+    );
+    for (final entry in entries.whereType<AcpActivityRecord>()) {
+      _nextActivityUpdateSequence = math.max(
+        _nextActivityUpdateSequence,
+        entry.updateSequence,
+      );
+      if (entry.kind == 'child') _evictedChildren.remove(entry.id);
+    }
+    _rebuildIndexes();
+    for (final entry in removed) {
+      if (entry is AcpMessageEntry) {
+        if (entry.messageId case final id?) {
+          _forgetSteerEcho(id, enforceLimits: false);
+          _forgetEchoedRemoteUserMessageIds(id);
+        }
+      } else if (entry is AcpActivityRecord &&
+          entry.kind == 'child' &&
+          !left.contains(acpChildGroup(entry.id))) {
+        _markChildEvicted(entry.id);
+      }
+    }
+    earlier.childLabels.forEach(
+      (child, label) => _childLabels.putIfAbsent(child, () => label),
+    );
+    earlier.childRuntimes.forEach(
+      (child, runtime) => _childRuntimes.putIfAbsent(child, () => runtime),
+    );
+    _takeRewoundTerminals(earlier.terminals, rewoundOrder: rewoundOrder);
+    _cursors.replaceWith(
+      joinAcpSessionCursors([earlier.cursors, _cursors.snapshot()]),
+    );
+    _overflowed = earlier.overflowed;
+    _rewinds++;
+    _enforceLimits();
+  }
+
+  /// Puts the terminals of what a rewind left, [earlier], between those from
+  /// before the rewind and those from [rewoundOrder] on. One that is here too
+  /// can have started here with what came since.
+  void _takeRewoundTerminals(
+    Map<String, AcpDisplayTerminal> earlier, {
+    required int rewoundOrder,
+  }) {
+    if (earlier.isEmpty) return;
+    final here = Map.of(_terminals);
+    _terminals.clear();
+    void keep({required bool since}) => here.forEach((key, terminal) {
+      if (!earlier.containsKey(key) &&
+          (terminal.order >= rewoundOrder) == since) {
+        _terminals[key] = terminal;
+      }
+    });
+    keep(since: false);
+    earlier.forEach((key, terminal) {
+      final later = here[key];
+      _terminals[key] = later == null
+          ? _MutableDisplayTerminal.of(terminal)
+          : _MutableDisplayTerminal.of(
+              terminal.continuedBy(later.snapshot()),
+              pendingBytes: later.decoder.pendingBytes,
+            );
+    });
+    keep(since: true);
+    while (_terminals.length > _kMaxRetainedTerminals) {
+      _terminals.remove(_terminals.keys.first);
+    }
+    for (final (index, entry) in _entries.indexed.toList()) {
+      if (entry is! AcpToolCallEntry) continue;
+      final synced = _syncToolCallTerminals(
+        entry,
+        child: acpChildSessionId(entry.parentToolCallId),
+      );
+      if (!identical(synced, entry)) _replaceEntry(index, synced);
+    }
+  }
+
   /// Keeps replies sent during a load whose replay we did not adopt.
   void retainQuestionResponsesFrom(AcpTimelineBuilder loading) {
     for (final entry
@@ -3781,6 +4130,7 @@ class AcpTimelineBuilder {
       rawInput: defaults?.rawInput,
       rawOutput: defaults?.rawOutput,
       canCancel: defaults?.canCancel ?? false,
+      hasCapabilities: defaults?.hasCapabilities ?? false,
       parentToolCallId: defaults?.parentToolCallId,
       isSubagent: defaults?.isSubagent ?? false,
       meta: defaults?.meta ?? const <String, Object?>{},
@@ -3879,6 +4229,7 @@ class AcpTimelineBuilder {
         if (entry is AcpMessageEntry && entry.isLocalPrompt) {
           crossedLocalPrompt = true;
         }
+        if (_wasRewound(entry)) continue;
         if (entry is AcpMessageEntry &&
             entry.role == role &&
             entry.messageId == messageId &&
@@ -4366,6 +4717,7 @@ class AcpTimelineBuilder {
 
     for (var i = _entries.length - 1; i >= 0; i--) {
       final entry = _entries[i];
+      if (_wasRewound(entry)) continue;
       if (entry is AcpMessageEntry &&
           entry.role == role &&
           entry.messageId == messageId &&
@@ -4648,7 +5000,7 @@ class AcpTimelineBuilder {
     if (_terminals.length >= _kMaxRetainedTerminals) {
       _terminals.remove(_terminals.keys.first);
     }
-    final created = _MutableDisplayTerminal(terminalId);
+    final created = _MutableDisplayTerminal(terminalId, order: _nextOrder);
     _terminals[key] = created;
     return created;
   }
@@ -4670,7 +5022,9 @@ class AcpTimelineBuilder {
       }
     }
     if (update.hasCapabilities) {
-      state.canCancel = update.canCancel;
+      state
+        ..canCancel = update.canCancel
+        ..hasCapabilities = true;
     }
     _syncTerminalToToolCalls(state.snapshot(), child: child);
   }
@@ -5172,6 +5526,7 @@ class AcpTimelineBuilder {
       rawInput: rawInput,
       rawOutput: rawOutput,
       canCancel: entry.canCancel,
+      hasCapabilities: entry.hasCapabilities,
       parentToolCallId: entry.parentToolCallId,
       isSubagent: entry.isSubagent,
       meta: boundedMeta,
@@ -5494,9 +5849,31 @@ class AcpTimelineBuilder {
 }
 
 final class _MutableDisplayTerminal {
-  _MutableDisplayTerminal(this.terminalId);
+  _MutableDisplayTerminal(this.terminalId, {this.order = 0});
+
+  /// Goes on from [terminal], whose output ended with [pendingBytes] of a
+  /// character.
+  factory _MutableDisplayTerminal.of(
+    AcpDisplayTerminal terminal, {
+    List<int> pendingBytes = const [],
+  }) => _MutableDisplayTerminal(terminal.terminalId)
+    ..command = terminal.command
+    ..cwd = terminal.cwd
+    ..size = terminal.size
+    ..exitStatus = terminal.exitStatus
+    ..hasWholeOutput = terminal.hasWholeOutput
+    ..canCancel = terminal.canCancel
+    ..hasCapabilities = terminal.hasCapabilities
+    ..decoder.restore(
+      terminal.output,
+      truncated: terminal.outputTruncated,
+      pendingBytes: pendingBytes,
+    );
 
   final String terminalId;
+
+  /// The order that the next entry had when this came.
+  final int order;
   final AcpV2TerminalDecoder decoder = AcpV2TerminalDecoder();
   String? command;
   String? cwd;
@@ -5504,6 +5881,7 @@ final class _MutableDisplayTerminal {
   AcpDisplayTerminalExitStatus? exitStatus;
   bool hasWholeOutput = false;
   bool canCancel = false;
+  bool hasCapabilities = false;
 
   AcpDisplayTerminal snapshot() => AcpDisplayTerminal(
     terminalId: terminalId,
@@ -5515,6 +5893,7 @@ final class _MutableDisplayTerminal {
     outputTruncated: decoder.truncated,
     exitStatus: exitStatus,
     canCancel: canCancel,
+    hasCapabilities: hasCapabilities,
   );
 }
 

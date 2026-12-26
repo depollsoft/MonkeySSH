@@ -17,10 +17,15 @@ import (
 //
 // Positions are transcript serials. What a load replaces or a rewind removes
 // ends an epoch, and a page asked for by a position of an earlier one is
-// refused, so that a view never puts parts of two conversations together.
+// refused, so that a view never puts parts of two conversations together. An
+// index then says up to where the view's positions still hold: a rewind leaves
+// what comes before it as it was.
 
 const (
 	acpHistoryPagesCapability = "history_pages"
+	// acpHistoryRewindsCapability says that a view can ask for the end of the
+	// conversation as a rewind left it.
+	acpHistoryRewindsCapability = "history_rewinds"
 	// acpHistoryTailBytes is how much of a conversation comes with the attach,
 	// more to reach the start of a turn or of a running tool call.
 	acpHistoryTailBytes = 1024 * 1024
@@ -51,11 +56,17 @@ type acpHistoryRequest struct {
 	Epoch uint64 `json:"epoch"`
 	// Anchors name, for an index, entries the view has, oldest first.
 	Anchors []acpHistoryAnchor `json:"anchors"`
+	// Since asks, for an index, how much of what the view has from that epoch
+	// is still the conversation.
+	Since *uint64 `json:"since"`
 	// Before asks for the page that ends there.
 	Before *uint64 `json:"before"`
 	// From asks for the page that starts there, and goes no further than Until.
 	From  uint64  `json:"from"`
 	Until *uint64 `json:"until"`
+	// Rewound asks for the page that ends where the last rewind to that cursor
+	// took place, without what came since, which the view was sent.
+	Rewound string `json:"rewound"`
 }
 
 // acpHistoryAnchor names a message or tool call by its ID, or a prompt by its
@@ -78,18 +89,80 @@ type acpHistoryReply struct {
 	// Anchor is which of the anchors was found, and AnchorStart where.
 	Anchor      *int   `json:"anchor,omitempty"`
 	AnchorStart uint64 `json:"anchorStart,omitempty"`
-	// Complete reports that the conversation starts with what is kept here.
+	// Complete reports that the conversation starts with what is kept here, and
+	// not with something that the agent alone has.
 	Complete bool               `json:"complete,omitempty"`
 	Prompts  []acpHistoryPrompt `json:"prompts,omitempty"`
+	// Kept answers Since: what the view has of before that position stays.
+	Kept *uint64 `json:"kept,omitempty"`
 	// From and To are the ends of a page, and First that nothing is before it.
 	From  uint64 `json:"from,omitempty"`
 	To    uint64 `json:"to,omitempty"`
 	First bool   `json:"first,omitempty"`
-	// Frames are the page's notifications as the agent sent them.
+	// Frames are the page's notifications as the agent sent them, and then the
+	// cursors that name its messages.
 	Frames []json.RawMessage `json:"frames,omitempty"`
 	// Parents has, for each subagent heard from in Frames and those above it,
 	// the session that started it, which can be on another page.
 	Parents map[string]string `json:"parents,omitempty"`
+	// Children are all subagents of the conversation, wherever they started. It
+	// comes with what a rewind left, so that a view knows which it removed.
+	Children []string `json:"children,omitempty"`
+}
+
+// acpTranscriptEpoch is what began an epoch: a load that replaced the
+// conversation of a session, or a rewind that removed the end of it.
+type acpTranscriptEpoch struct {
+	sessionID string
+	// kept is where what is gone begins.
+	kept uint64
+	// cursorID is what a rewind went back to, and end where it took place.
+	// What came later has positions from there on. A rewind to a place that is
+	// not kept here has no cursorID: what it left is not known, as after a load.
+	cursorID string
+	end      uint64
+}
+
+// acpTranscriptEpochsMax bounds the epochs a bridge can compare. A view that
+// has something from before them starts over.
+const acpTranscriptEpochsMax = 256
+
+func (b *acpBridge) beginEpochLocked(epoch acpTranscriptEpoch) {
+	b.transcript.epoch++
+	if len(b.transcript.epochs) >= acpTranscriptEpochsMax {
+		b.transcript.epochs = slices.Delete(b.transcript.epochs, 0, 1)
+	}
+	b.transcript.epochs = append(b.transcript.epochs, epoch)
+}
+
+// keptSinceLocked returns up to where positions in the conversation of
+// sessionID hold that a view was told in the epoch since, if that is known.
+func (b *acpBridge) keptSinceLocked(sessionID string, since uint64) (uint64, bool) {
+	known := len(b.transcript.epochs)
+	if since > b.transcript.epoch || b.transcript.epoch-since > uint64(known) {
+		return 0, false
+	}
+	kept := b.transcript.serial
+	for _, epoch := range b.transcript.epochs[known-int(b.transcript.epoch-since):] {
+		if b.sameSessionTreeLocked(epoch.sessionID, sessionID) {
+			kept = min(kept, epoch.kept)
+		}
+	}
+	return kept, true
+}
+
+// rewoundAtLocked returns where the last rewind of sessionID to cursorID took
+// place, unless the conversation was replaced since.
+func (b *acpBridge) rewoundAtLocked(sessionID, cursorID string) (uint64, bool) {
+	for _, epoch := range slices.Backward(b.transcript.epochs) {
+		if epoch.cursorID == "" && b.sameSessionTreeLocked(epoch.sessionID, sessionID) {
+			break
+		}
+		if epoch.sessionID == sessionID && epoch.cursorID == cursorID {
+			return epoch.end, true
+		}
+	}
+	return 0, false
 }
 
 // acpHistoryUnits says where the message, tool call or other unit begins that
@@ -104,6 +177,15 @@ func (u acpHistoryUnits) start(entry *acpTranscriptEntry) uint64 {
 		return start
 	}
 	return entry.serial
+}
+
+// cursor returns where the message or tool call begins that cursor names.
+func (u acpHistoryUnits) cursor(cursor acpTranscriptCursor) (uint64, bool) {
+	unit, ok := u.units[cursor.sessionID][acpTranscriptUnitKey{cursor.entity, cursor.entityID}]
+	if cursor.after {
+		return unit.last, ok
+	}
+	return unit.first, ok
 }
 
 // acpEntryPrompt is what a transcript entry says of a prompt.
@@ -296,9 +378,16 @@ const (
 	acpTakeNote
 )
 
+// acpTranscriptView says what a view gets of the transcript as it attaches.
+type acpTranscriptView struct {
+	takes func(*acpTranscriptEntry) acpTranscriptTake
+	has   func(acpTranscriptCursor) bool
+}
+
 // pagedTailLocked returns what a view that pages gets as it attaches, and the
-// root sessions whose conversation starts before that.
-func (b *acpBridge) pagedTailLocked() (func(*acpTranscriptEntry) acpTranscriptTake, []string) {
+// root sessions whose conversation starts before that. The cursors before that
+// come with the pages of the messages that they name.
+func (b *acpBridge) pagedTailLocked() (acpTranscriptView, []string) {
 	units := b.placeConversationsLocked(func(string) bool { return true })
 	rootOf := b.sessionRootsLocked()
 	starts, cut := b.tailStartsLocked(units, rootOf)
@@ -317,7 +406,7 @@ func (b *acpBridge) pagedTailLocked() (func(*acpTranscriptEntry) acpTranscriptTa
 		earlier = append(earlier, root)
 	}
 	slices.Sort(earlier)
-	return func(entry *acpTranscriptEntry) acpTranscriptTake {
+	takes := func(entry *acpTranscriptEntry) acpTranscriptTake {
 		// The current plan and session state hold however old they are.
 		if newest[latest{entry.kind, entry.sessionID}] == entry {
 			return acpTakeEntry
@@ -330,10 +419,22 @@ func (b *acpBridge) pagedTailLocked() (func(*acpTranscriptEntry) acpTranscriptTa
 			return acpTakeEntry
 		}
 		return acpTakeNothing
-	}, earlier
+	}
+	has := func(cursor acpTranscriptCursor) bool {
+		start, cuts := starts[cursor.sessionID]
+		at, placed := units.cursor(cursor)
+		if first := cut[cursor.sessionID]; first != nil && at == units.start(first) {
+			return true
+		}
+		return !cuts || !placed || at >= start
+	}
+	return acpTranscriptView{takes, has}, earlier
 }
 
-func acpWholeTail(*acpTranscriptEntry) acpTranscriptTake { return acpTakeEntry }
+var acpWholeTail = acpTranscriptView{
+	takes: func(*acpTranscriptEntry) acpTranscriptTake { return acpTakeEntry },
+	has:   func(acpTranscriptCursor) bool { return true },
+}
 
 // historyOp answers a view's request for the list of prompts or for a page.
 func (b *acpBridge) historyOp(client *acpBridgeClient, data json.RawMessage) {
@@ -448,6 +549,11 @@ func (b *acpBridge) historyIndexLocked(request acpHistoryRequest) acpHistoryRepl
 	prompts := b.historyPromptsLocked(request.SessionID, units)
 	_, whole := b.transcript.whole[request.SessionID]
 	reply := acpHistoryReply{Epoch: b.transcript.epoch, Complete: whole}
+	if request.Since != nil {
+		if kept, known := b.keptSinceLocked(request.SessionID, *request.Since); known {
+			reply.Kept = &kept
+		}
+	}
 	for index, anchor := range request.Anchors[:min(len(request.Anchors), acpHistoryAnchorsMax)] {
 		start, found := uint64(0), false
 		if anchor.ID != "" {
@@ -500,7 +606,14 @@ type acpHistorySpan struct {
 
 func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 	b.mu.Lock()
-	if request.Epoch != b.transcript.epoch {
+	// What came from there on is left out.
+	end := b.transcript.serial
+	fresh := request.Epoch == b.transcript.epoch
+	if request.Rewound != "" {
+		end, fresh = b.rewoundAtLocked(request.SessionID, request.Rewound)
+		request.Before = &end
+	}
+	if !fresh {
 		defer b.mu.Unlock()
 		return acpHistoryReply{Epoch: b.transcript.epoch, Stale: true}
 	}
@@ -519,6 +632,9 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 		prompts[prompt.Start] = true
 	}
 	included := func(entry *acpTranscriptEntry) bool {
+		if entry.serial >= end {
+			return false
+		}
 		_, placed := units.starts[entry]
 		return placed || (entry.kind == "plan" && entry.sessionID != request.SessionID &&
 			belongs(entry.sessionID) && b.stagedLoadLocked(entry) == nil)
@@ -546,7 +662,15 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 		return 1
 	})
 	first, last := acpHistoryPageSpans(spans, request)
-	reply := acpHistoryReply{Epoch: b.transcript.epoch, First: first == 0}
+	_, whole := b.transcript.whole[request.SessionID]
+	reply := acpHistoryReply{Epoch: b.transcript.epoch, First: first == 0, Complete: whole}
+	if request.Rewound != "" {
+		for _, child := range b.childAssociations {
+			if belongs(child.Update.Child) {
+				reply.Children = append(reply.Children, child.Update.Child)
+			}
+		}
+	}
 	if first == last {
 		reply.From, reply.To = request.From, request.From
 		if request.Before != nil {
@@ -609,6 +733,16 @@ func (b *acpBridge) historyPage(request acpHistoryRequest) acpHistoryReply {
 		frames = append(frames, frame{kind: entry.kind, data: entry.encoded()})
 	}
 	announce(b.transcript.serial)
+	for _, cursor := range b.transcript.cursors {
+		at, placed := units.cursor(cursor)
+		if !placed || cursor.stale || cursor.sessionID != request.SessionID ||
+			at < reply.From || at >= reply.To {
+			continue
+		}
+		if data, ok := acpTranscriptCursorFrame(cursor); ok {
+			frames = append(frames, frame{kind: "cursor_update", data: data})
+		}
+	}
 	b.mu.Unlock()
 
 	// Where not all of it fits, the newest counts: a later update of a tool
