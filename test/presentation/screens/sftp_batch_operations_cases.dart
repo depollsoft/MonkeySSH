@@ -260,7 +260,9 @@ void registerPresentationScreensSftpBatchOperationsTests() {
       );
       expect(find.text('cancelling after this file'), findsOneWidget);
 
-      progress.start(1, 'next.txt');
+      progress
+        ..end(0)
+        ..start(1, 'next.txt');
       await tester.pump();
       expect(find.text('cancelling'), findsOneWidget);
     });

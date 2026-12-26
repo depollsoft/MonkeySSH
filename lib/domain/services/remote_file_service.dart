@@ -807,6 +807,10 @@ class RemoteFileService {
   /// offset order. Existing files are replaced only after the staged upload
   /// closes successfully. A single-use stream cannot fall back to truncation.
   ///
+  /// Servers that refuse to rename over a file have the old one set aside for
+  /// a moment, and a connection lost right then leaves it there. Without
+  /// [mayMoveAside] the upload fails instead, with the old file untouched.
+  ///
   /// [expectNew] saves the check for an existing file by trying to create
   /// [remotePath] first. The result is the same when something is there, but
   /// takes one more request, so set it only for names the app made up.
@@ -815,6 +819,7 @@ class RemoteFileService {
     required String remotePath,
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
+    bool mayMoveAside = true,
     bool expectNew = false,
     void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
@@ -823,6 +828,7 @@ class RemoteFileService {
     remotePath: remotePath,
     stream: stream,
     applyPrivateMode: applyPrivateMode,
+    mayMoveAside: mayMoveAside,
     expectNew: expectNew,
     beforeWrite: beforeWrite,
     onProgress: onProgress,
@@ -1148,6 +1154,7 @@ class RemoteFileService {
     int? newFileGroupID,
     Future<void> Function()? beforeReplace,
     bool applyPrivateMode = false,
+    bool mayMoveAside = true,
     bool expectNew = false,
     void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
@@ -1326,7 +1333,7 @@ class RemoteFileService {
       try {
         await sftp.rename(temporaryPath, target);
       } on SftpStatusError catch (error) {
-        if (error.code != SftpStatusCode.failure) rethrow;
+        if (error.code != SftpStatusCode.failure || !mayMoveAside) rethrow;
         // Without posix-rename the target's name must be free first. The
         // refused rename was another round trip, so check again before
         // moving anything aside.

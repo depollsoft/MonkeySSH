@@ -22,6 +22,9 @@ import '../../helpers/tooltip_finder.dart';
 
 const _home = '/home/demo';
 
+/// How the path of a file that is still being uploaded beside others starts.
+const _staged = '$_home/.monkeyssh-upload-';
+
 /// Flat host tree: files with sizes and folders, plus per-path failures.
 class _HostSftp extends Fake implements SftpClient {
   _HostSftp({Map<String, int>? files, Set<String>? directories})
@@ -30,6 +33,7 @@ class _HostSftp extends Fake implements SftpClient {
 
   final Map<String, int> files;
   final Set<String> directories;
+  final links = <String>{};
   final failures = <String, Object>{};
   final removed = <String>[];
   final renamed = <(String, String)>[];
@@ -48,7 +52,10 @@ class _HostSftp extends Fake implements SftpClient {
       return SftpFileAttrs(mode: const SftpFileMode.value(0x41ED));
     }
     if (files[path] case final size?) {
-      return SftpFileAttrs(size: size, mode: const SftpFileMode.value(0x81A4));
+      return SftpFileAttrs(
+        size: size,
+        mode: SftpFileMode.value(links.contains(path) ? 0xA1FF : 0x81A4),
+      );
     }
     _missing();
   }
@@ -99,6 +106,15 @@ class _HostSftp extends Fake implements SftpClient {
   }
 
   @override
+  Future<void> renameNoReplace(String oldPath, String newPath) async {
+    if (files.containsKey(newPath)) {
+      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+      throw SftpStatusError(SftpStatusCode.failure, 'Failure');
+    }
+    await rename(oldPath, newPath);
+  }
+
+  @override
   Future<void> mkdir(String path, [SftpFileAttrs? attrs]) async {
     directories.add(path);
   }
@@ -118,6 +134,7 @@ class _HostSftp extends Fake implements SftpClient {
 /// Records transfers instead of touching SFTP handles.
 class _TransferService extends RemoteFileService {
   final downloadFailures = <String, Object>{};
+  final downloads = <String>[];
   final uploads = <String>[];
   final completedUploads = <String>[];
   Completer<void>? uploadGate;
@@ -135,6 +152,7 @@ class _TransferService extends RemoteFileService {
     int? maxBytes,
     RemoteFileDownloadCancelToken? cancelToken,
   }) async {
+    downloads.add(remotePath);
     // ignore: only_throw_errors, dartssh2 models protocol errors this way.
     if (downloadFailures[remotePath] case final failure?) throw failure;
     await downloadGate?.future;
@@ -148,6 +166,7 @@ class _TransferService extends RemoteFileService {
     required String remotePath,
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
+    bool mayMoveAside = true,
     bool expectNew = false,
     void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
@@ -640,6 +659,34 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('several files delete at the same time', (tester) async {
+    final sftp = _HostSftp(
+      files: {'$_home/a.txt': 1, '$_home/b.txt': 2, '$_home/c.txt': 3},
+    );
+    final slow = sftp.removeGates['$_home/a.txt'] = Completer<void>();
+    await _pumpBrowser(
+      tester,
+      _container(sftp, store: MemorySftpBrowserViewStore()),
+    );
+
+    await _selectFiles(tester, ['a.txt', 'b.txt', 'c.txt']);
+    await tester.tap(_barAction('Delete'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+    await tester.pumpAndSettle();
+
+    expect(sftp.removed, ['$_home/b.txt', '$_home/c.txt']);
+    expect(find.text('deleting 3 of 3'), findsOneWidget);
+    // Cancel cannot take back a file that is being deleted.
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
+    await tester.pump();
+    slow.complete();
+    await tester.pumpAndSettle();
+    expect(sftp.removed, hasLength(3));
+    expect(find.text('Deleted 3 files'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('several files download in one action with per-file results', (
     tester,
   ) async {
@@ -676,11 +723,16 @@ void main() {
       platform: TargetPlatform.linux,
     );
 
+    final arrived = transfers.downloadGate = Completer<void>();
     await _selectFiles(tester, ['a.txt', 'b.txt', 'c.txt']);
     await tester.runAsync(() async {
       await tester.tap(_barAction('Download'));
       for (var i = 0; i < 200; i++) {
         await tester.pump();
+        // The host gets every request before the first file arrives.
+        if (transfers.downloads.length == 3 && !arrived.isCompleted) {
+          arrived.complete();
+        }
         if (find.text('Download results').evaluate().isNotEmpty) break;
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
@@ -705,7 +757,10 @@ void main() {
           name: 'first.txt',
           bytes: Uint8List.fromList([1, 2, 3, 4]),
         ),
-        AppPlatformFile(name: 'second.txt', bytes: Uint8List.fromList([2])),
+        AppPlatformFile(
+          name: 'second.txt',
+          bytes: Uint8List.fromList([2, 3, 4]),
+        ),
       ];
     final previous = FilePickerPlatform.instance;
     FilePickerPlatform.instance = picker;
@@ -725,10 +780,41 @@ void main() {
     transfers.uploadGate!.complete();
     await tester.pumpAndSettle();
 
-    expect(transfers.uploads, ['$_home/first.txt']);
-    expect(sftp.removed, ['$_home/first.txt']);
+    // Both were under way, and neither had its own name yet.
+    expect(transfers.uploads, hasLength(2));
+    expect(transfers.uploads, everyElement(startsWith(_staged)));
+    expect(sftp.removed, unorderedEquals(transfers.uploads));
+    expect(sftp.files.keys, ['$_home/other.txt']);
     expect(find.text('Upload cancelled'), findsOneWidget);
     expect(findTooltip('Add to folder'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('uploads through a link go one at a time', (tester) async {
+    _usePicker(
+      _Picker()
+        ..files = [
+          // The link itself on a host that ignores case.
+          AppPlatformFile(name: 'alias.txt', bytes: Uint8List.fromList([1])),
+          AppPlatformFile(name: 'target.txt', bytes: Uint8List.fromList([2])),
+        ],
+    );
+    final sftp = _HostSftp(files: {'$_home/Alias.txt': 1})
+      ..links.add('$_home/Alias.txt');
+    final transfers = _TransferService()..uploadGate = Completer<void>();
+    await _pumpBrowser(
+      tester,
+      _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
+    );
+
+    await _tapUploadFiles(tester);
+    expect(transfers.uploads, ['$_home/alias.txt']);
+    transfers.uploadGate!.complete();
+    await tester.pumpAndSettle();
+    expect(transfers.completedUploads, [
+      '$_home/alias.txt',
+      '$_home/target.txt',
+    ]);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1218,7 +1304,10 @@ void main() {
     final picker = _Picker()
       ..files = [
         AppPlatformFile(name: 'first.txt', bytes: Uint8List.fromList([1, 2])),
-        AppPlatformFile(name: 'second.txt', bytes: Uint8List.fromList([3])),
+        AppPlatformFile(
+          name: 'second.txt',
+          bytes: Uint8List.fromList([3, 4, 5]),
+        ),
       ];
     final previous = FilePickerPlatform.instance;
     FilePickerPlatform.instance = picker;
@@ -1236,8 +1325,11 @@ void main() {
     transfers.uploadGate!.complete();
     await tester.pumpAndSettle();
 
-    expect(sftp.removed, isEmpty);
-    expect(transfers.uploads, ['$_home/first.txt']);
+    expect(
+      transfers.uploads,
+      unorderedEquals(['$_home/first.txt', startsWith(_staged)]),
+    );
+    expect(sftp.removed, [startsWith(_staged)]);
     expect(find.text('Upload cancelled. Uploaded 1 of 2 files.'), findsOne);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -1252,8 +1344,10 @@ void main() {
       SftpStatusCode.permissionDenied,
       'denied',
     );
+    // Whatever goes wrong with a running file after Cancel, it was cancelled.
     final gate = Completer<void>();
     sftp.removeGates['$_home/b.txt'] = gate;
+    sftp.failures['$_home/b.txt'] = SftpAbortError('SFTP channel closed');
     await _pumpBrowser(
       tester,
       _container(sftp, store: MemorySftpBrowserViewStore()),
@@ -1272,6 +1366,9 @@ void main() {
     expect(find.text('Delete results'), findsOneWidget);
     expect(find.text('Failed: Permission denied'), findsOneWidget);
     expect(find.text('Skipped: Cancelled'), findsOneWidget);
+    expect(sftp.removed, ['$_home/c.txt']);
+    expect(find.text('c.txt'), findsOneWidget);
+    expect(find.text('Done'), findsWidgets);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1506,7 +1603,10 @@ void main() {
             name: 'notes.txt',
             bytes: Uint8List.fromList([1, 2, 3, 4]),
           ),
-          AppPlatformFile(name: 'second.txt', bytes: Uint8List.fromList([5])),
+          AppPlatformFile(
+            name: 'second.txt',
+            bytes: Uint8List.fromList([5, 6, 7]),
+          ),
         ],
     );
     final sftp = _HostSftp(files: {'$_home/notes.txt': 9});
@@ -1526,8 +1626,12 @@ void main() {
     // Opening the file already dropped its old contents, so the new ones
     // are written in full rather than cut short.
     expect(transfers.completedUploads, ['$_home/notes.txt']);
-    expect(transfers.uploads, ['$_home/notes.txt']);
-    expect(sftp.removed, isEmpty);
+    expect(
+      transfers.uploads,
+      unorderedEquals(['$_home/notes.txt', startsWith(_staged)]),
+    );
+    expect(sftp.removed, [startsWith(_staged)]);
+    expect(sftp.files.keys, ['$_home/notes.txt']);
     expect(find.text('Upload cancelled. Uploaded 1 of 2 files.'), findsOne);
     await tester.pumpWidget(const SizedBox.shrink());
   });

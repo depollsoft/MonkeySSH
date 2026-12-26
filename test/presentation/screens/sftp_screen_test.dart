@@ -2377,15 +2377,17 @@ void main() {
                 name: 'first.txt',
                 bytes: Uint8List.fromList([1]),
               ),
-              AppPlatformFile(
-                name: 'second.txt',
-                bytes: Uint8List.fromList([2]),
-              ),
               if (hasEarlierSuccess)
                 AppPlatformFile(
-                  name: 'third.txt',
-                  bytes: Uint8List.fromList([3]),
+                  name: 'second.txt',
+                  bytes: Uint8List.fromList([2]),
                 ),
+              // Waits for the file before it, which may have the same name on
+              // the host.
+              AppPlatformFile(
+                name: hasEarlierSuccess ? 'SECOND.txt' : 'FIRST.txt',
+                bytes: Uint8List.fromList([3]),
+              ),
             ];
           final previous = FilePickerPlatform.instance;
           FilePickerPlatform.instance = picker;
@@ -2393,17 +2395,23 @@ void main() {
           final sftp = await _pumpCrashlyticsBrowser(tester);
           final failedFile = MockSftpFile();
           final failedName = hasEarlierSuccess ? 'second.txt' : 'first.txt';
-          final skippedName = hasEarlierSuccess ? 'third.txt' : 'second.txt';
           final successfulFile = MockSftpFile();
+          // Uploads that may run together get their names when complete.
+          final isStaged = startsWith('/home/demo/.monkeyssh-upload-');
+          Future<SftpFile> open() => sftp.open(
+            any(that: isStaged),
+            mode: any(named: 'mode'),
+          );
+          Future<void> publish(String name) =>
+              sftp.renameNoReplace(any(that: isStaged), '/home/demo/$name');
+          final files = [if (hasEarlierSuccess) successfulFile, failedFile];
+          when(open).thenAnswer((_) async => files.removeAt(0));
           final isPrivate = isA<SftpFileMode>().having(
             (mode) => mode.value,
             'value',
             remoteUploadFileMode.value,
           );
           if (hasEarlierSuccess) {
-            when(
-              () => sftp.open('/home/demo/first.txt', mode: any(named: 'mode')),
-            ).thenAnswer((_) async => successfulFile);
             when(
               () => successfulFile.writeBytes(
                 any(),
@@ -2417,15 +2425,12 @@ void main() {
                 throw SftpStatusError(SftpStatusCode.opUnsupported, 'denied');
               }
             });
-            when(() => sftp.setStat('/home/demo/first.txt', any()))
+            when(() => sftp.setStat(any(that: isStaged), any()))
                 .thenAnswer((_) async {});
+            when(() => publish('first.txt')).thenAnswer((_) async {});
           }
-          when(
-            () => sftp.open('/home/demo/$failedName', mode: any(named: 'mode')),
-          ).thenAnswer((_) async => failedFile);
           when(() => failedFile.setStat(any())).thenAnswer((_) async {});
-          when(() => sftp.remove('/home/demo/$failedName'))
-              .thenAnswer((_) async {});
+          when(() => sftp.remove(any(that: isStaged))).thenAnswer((_) async {});
           when(() => failedFile.writeBytes(any(), offset: any(named: 'offset')))
               .thenAnswer((_) => Future<void>.error(failure));
           final failedClosed = Completer<void>();
@@ -2458,29 +2463,25 @@ void main() {
           );
           verify(() => failedFile.writeBytes(any())).called(1);
           verify(failedFile.close).called(1);
-          verifyNever(() => sftp.setStat('/home/demo/$failedName', any()));
+          verifyNever(() => publish(failedName));
+          verify(open).called(hasEarlierSuccess ? 2 : 1);
           // Only the partial file is cleaned up.
-          expect(verify(() => sftp.remove(captureAny())).captured, [
-            '/home/demo/$failedName',
-          ]);
-          verifyNever(
-            () =>
-                sftp.open('/home/demo/$skippedName', mode: any(named: 'mode')),
-          );
+          expect(verify(() => sftp.remove(captureAny())).captured, [isStaged]);
           if (hasEarlierSuccess) {
             verify(() => successfulFile.writeBytes(any())).called(1);
             verify(successfulFile.close).called(1);
+            verify(() => publish('first.txt')).called(1);
             final onHandle = verify(() => successfulFile.setStat(captureAny()))
                 .captured;
             expect((onHandle.single as SftpFileAttrs).mode, isPrivate);
-            if (modeByPath) {
-              final onPath = verify(
-                () => sftp.setStat('/home/demo/first.txt', captureAny()),
-              ).captured;
-              expect((onPath.single as SftpFileAttrs).mode, isPrivate);
-            } else {
-              verifyNever(() => sftp.setStat('/home/demo/first.txt', any()));
-            }
+          }
+          if (hasEarlierSuccess && modeByPath) {
+            final onPath = verify(
+              () => sftp.setStat(any(that: isStaged), captureAny()),
+            ).captured;
+            expect((onPath.single as SftpFileAttrs).mode, isPrivate);
+          } else {
+            verifyNever(() => sftp.setStat(any(), any()));
           }
           verify(() => sftp.listdir('/home/demo'))
               .called(hasEarlierSuccess ? 2 : 1);
@@ -2925,23 +2926,30 @@ void main() {
           when(broken.openRead).thenAnswer(
             (_) => Stream.error(const FileSystemException('read failed')),
           );
+          // Names that may be one on the host, so that each file waits for the
+          // one before it.
           picker.files = [
             AppPlatformFile(name: 'first.txt', bytes: Uint8List.fromList([1])),
             if (failRead)
-              AppPlatformFile(name: 'second.txt', xFile: broken)
+              AppPlatformFile(name: 'FIRST.txt', xFile: broken)
             else
               AppPlatformFile(
-                name: 'second.txt',
+                name: 'FIRST.txt',
                 bytes: Uint8List.fromList([2]),
               ),
             if (failRead)
               AppPlatformFile(
-                name: 'third.txt',
+                name: 'First.txt',
                 bytes: Uint8List.fromList([3]),
               ),
           ];
           when(sshClient.sftp).thenAnswer((_) async => sftp);
           when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
+          final published = <String>[];
+          when(() => sftp.renameNoReplace(any(), any()))
+              .thenAnswer((invocation) async {
+                published.add(invocation.positionalArguments.last as String);
+              });
           when(() => sftp.listdir(any()))
               .thenAnswer((_) async => [_fileEntry('notes.txt')]);
           when(() => remoteFiles.resolveInitialDirectory(sftp))
@@ -2955,6 +2963,7 @@ void main() {
               sftp: sftp,
               remotePath: any(named: 'remotePath'),
               stream: any(named: 'stream'),
+              expectNew: true,
               onProgress: any(named: 'onProgress'),
             ),
           ).thenAnswer((invocation) async {
@@ -2981,14 +2990,16 @@ void main() {
           await tester.tap(find.text('Upload files'));
           await tester.pump();
           await tester.pump();
-          expect(destinations, ['/home/demo/first.txt']);
+          final staged = startsWith('/home/demo/.monkeyssh-upload-');
+          expect(destinations, [staged]);
           await tester.tap(find.text('home'));
           await tester.pumpAndSettle();
           firstUpload.complete();
           await tester.pumpAndSettle();
-          expect(destinations, [
+          expect(destinations, [staged, staged]);
+          expect(published, [
             '/home/demo/first.txt',
-            '/home/demo/second.txt',
+            if (!failRead) '/home/demo/FIRST.txt',
           ]);
           // Navigation lists /home once; batch completion refreshes it again,
           // including when only the first file was uploaded successfully.

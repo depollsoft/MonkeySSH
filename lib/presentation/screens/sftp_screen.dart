@@ -1627,7 +1627,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       RemoteFileSelection(
         remotePath: joinRemotePath(_currentPath, file.filename),
         displayName: file.filename,
-        sizeBytes: file.attr.size,
+        // A listing gives the length of a link itself, not of the file.
+        sizeBytes: file.attr.isSymbolicLink ? null : file.attr.size,
         mimeType: inferRemoteFileMimeType(file.filename),
       );
 
@@ -2699,7 +2700,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     // let it replace a link that points nowhere.
     final taken = onlyCaseDiffers
         ? (await sftp.listdir(directory)).any((entry) => entry.filename == to)
-        : await _remoteEntryExists(sftp, target);
+        : await RemoteFileService.exists(sftp, target);
     if (taken) return false;
     try {
       await sftp.renameNoReplace(source, target);
@@ -3264,6 +3265,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
 
     final destinationDirectory = _currentPath;
+    final links = [
+      for (final entry in _files)
+        if (entry.attr.isSymbolicLink) entry.filename,
+    ];
     final telemetryService = ref.read(telemetryServiceProvider);
     final remoteFileService = ref.read(remoteFileServiceProvider);
     late final List<PlatformFile> result;
@@ -3332,49 +3337,21 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     _beginBatch(progress);
     final SftpBatchReport report;
     try {
-      // A failure stops the batch: the rest usually fail the same way, and a
-      // dropped connection would otherwise report every file separately.
-      report = await runSftpBatch<PlatformFile>(
-        items: selectedFiles,
-        nameOf: (file) => file.name,
+      report = await uploadSftpFiles(
+        sftp: sftp,
+        service: remoteFileService,
+        files: selectedFiles,
+        destination: destinationDirectory,
         progress: progress,
-        stopOnFailure: true,
-        stoppedDetail: 'Not uploaded',
-        run: (file, index) async {
-          int? totalBytes;
-          try {
-            totalBytes = await file.length();
-          } on Exception {
-            // Progress falls back to counting files.
-          }
-          progress.start(index, file.name, totalBytes: totalBytes);
-          final remotePath = joinRemotePath(destinationDirectory, file.name);
-          final existed = await _remoteEntryExists(sftp, remotePath);
-          progress.throwIfCancelled();
-          // Once a replacement starts, finish publishing it before stopping
-          // the batch. The service owns the staged file and its cleanup.
-          if (existed) progress.finishCurrentItem();
-          try {
-            await remoteFileService.uploadStream(
-              sftp: sftp,
-              remotePath: remotePath,
-              stream: file.readAsByteStream(),
-              onProgress: (uploadedBytes) {
-                // A file whose last byte is written is kept even when Cancel
-                // arrives as it finishes.
-                if (!existed &&
-                    (totalBytes == null || uploadedBytes < totalBytes)) {
-                  progress.throwIfCancelled();
-                }
-                progress.updateBytes(uploadedBytes);
-              },
-            );
-          } on Object catch (error) {
-            if (!existed || !progress.cancelRequested) rethrow;
-            // A failed publish still needs to be reported after Cancel.
-            throw SftpBatchItemFailure(describeSftpBatchError(error));
-          }
-        },
+        // Through a link, two of the names can lead to one file.
+        width:
+            links.any(
+              (link) => selectedFiles.any(
+                (file) => mayBeSameFileName(link, file.name),
+              ),
+            )
+            ? 1
+            : sftpBatchWidth,
       );
     } finally {
       _endBatch(progress);
