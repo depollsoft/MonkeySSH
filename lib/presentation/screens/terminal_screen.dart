@@ -483,6 +483,14 @@ class _ExtraKeysToggleKeycap extends StatelessWidget {
 
 const _terminalSftpPathPrefix = 'monkeyssh-sftp-path:';
 
+/// Line snapshots and row ranges shared by the rows of one underline refresh,
+/// and the rows around the screen that are read for them.
+typedef _TerminalPathScan = ({
+  ({int first, int last}) rows,
+  ({String text, List<int> columnOffsets}) Function(int lineIndex)
+  lineSnapshotAt,
+  TerminalPathRowRangeScan rowRanges,
+});
 typedef _TerminalPathSnapshotAnalysis = ({
   List<TerminalPathMatch> detectedPaths,
   NormalizedTerminalPathSnapshot normalizedSnapshot,
@@ -2834,12 +2842,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         .whereType<int>()
         .where((pid) => pid > 0)
         .toSet();
+    // The roots only tell automatic forwarding which listeners are the
+    // user's, and window titles and activity change far more often than panes.
+    final queryAllPanes =
+        queryTmuxPanePids &&
+        sessionName != null &&
+        (_host?.autoForwardPorts ?? false);
     unawaited(
-      session.updateAutomaticPortForwardProcessRoots(
-        processRoots ?? const <int>{},
-      ),
+      session.updateAutomaticPortForwardProcessRoots({
+        // A tmux window names only its active pane, so a root missing here may
+        // belong to another pane. Only the query below can tell, and dropping
+        // the root now would restart the port watcher on every window update.
+        if (queryAllPanes) ...session.automaticPortForwardProcessRoots,
+        ...?processRoots,
+      }),
     );
-    if (queryTmuxPanePids && sessionName != null) {
+    if (queryAllPanes) {
       unawaited(
         _syncAllAutomaticPortForwardProcessRoots(
           session,
@@ -2857,9 +2875,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required int generation,
     String? extraFlags,
   }) async {
-    // The roots only tell automatic forwarding which listeners are the
-    // user's, and window titles and activity change far more often than panes.
-    if (!(_host?.autoForwardPorts ?? false)) return;
     try {
       final panePids = await _tmuxService.listPanePids(
         session,
@@ -13317,10 +13332,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   ) {
     // Refresh insertion order so the bounded map retains recently visited
     // native windows without coupling UI scroll state to transcript/domain data.
+    // A state is small, and the bound is above how many chats anyone opens.
     _nativeAcpScrollStates
       ..remove(sessionKey.value)
       ..[sessionKey.value] = state;
-    while (_nativeAcpScrollStates.length > 32) {
+    while (_nativeAcpScrollStates.length > 512) {
       _nativeAcpScrollStates.remove(_nativeAcpScrollStates.keys.first);
     }
   }

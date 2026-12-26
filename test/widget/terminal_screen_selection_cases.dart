@@ -2947,6 +2947,71 @@ void registerTerminalScreenSelectionTests() {
         expect(reads, lessThanOrEqualTo(130));
       });
 
+      test(
+        'a scan shared by many rows gives each the range of its own scan',
+        () {
+          const pieces = [
+            'alpha',
+            'lib/',
+            'lib/main.dart',
+            '/srv/app/lib',
+            '~/code/',
+            '/',
+            '/doit',
+            'https://example.com/a',
+            'dules/pkg',
+            'L30:40',
+            'Read ',
+            'word word',
+            '',
+            '- item',
+            '日本/語.md',
+          ];
+          final random = Random(5);
+          for (var screen = 0; screen < 150; screen++) {
+            final lineCount = 1 + random.nextInt(random.nextBool() ? 30 : 300);
+            final boxed = random.nextBool();
+            final mixed = random.nextBool();
+            final wrapChance = random.nextInt(3) / 8;
+            final repeated = pieces[random.nextInt(pieces.length)];
+            final lines = List.generate(lineCount, (_) {
+              final text = mixed || random.nextInt(20) == 0
+                  ? pieces[random.nextInt(pieces.length)] +
+                        pieces[random.nextInt(pieces.length)]
+                  : repeated;
+              return boxed ? '│ $text │' : text;
+            });
+            final wrapped = List.generate(
+              lineCount,
+              (row) => row > 0 && random.nextDouble() < wrapChance,
+            );
+            final reads = List.filled(lineCount, 0);
+            final scan = TerminalPathRowRangeScan(
+              lineCount: lineCount,
+              isWrappedAt: (row) => wrapped[row],
+              lineTextAt: (row) {
+                reads[row]++;
+                return lines[row];
+              },
+            );
+            for (var i = 0; i < 25; i++) {
+              final row = random.nextInt(lineCount);
+              expect(
+                scan.resolve(row),
+                resolveTerminalPathSnapshotRowRange(
+                  lineCount: lineCount,
+                  row: row,
+                  isWrappedAt: (row) => wrapped[row],
+                  lineTextAt: (row) => lines[row],
+                ),
+                reason: 'screen $screen, row $row',
+              );
+            }
+            expect(reads, everyElement(lessThanOrEqualTo(1)));
+          }
+        },
+      );
+
       test('records signatureStartRow and signatureEndRow across every inspected wrapped row', () {
         const lines = [
           'Open /Users/me/lib',
@@ -3222,13 +3287,14 @@ void registerTerminalScreenSelectionTests() {
       /// The paths and links in the text around [row], and the cells of each.
       ///
       /// Reads the line in [row] from [firstRow], the lines before it from
-      /// [firstContextRow], and nothing after [lastRow].
+      /// [firstContextRow], and nothing after [lastRow], or uses [range].
       ({Set<String> found, int startRow, int endRow, bool isWhole}) read(
         Terminal terminal,
         int row, {
         int firstRow = 0,
         int firstContextRow = 0,
         int? lastRow,
+        TerminalPathSnapshotRowRange? range,
       }) {
         final lines = terminal.buffer.lines;
         ({String text, List<int> columnOffsets}) lineSnapshotAt(int i) {
@@ -3241,7 +3307,7 @@ void registerTerminalScreenSelectionTests() {
         }
 
         bool isWrappedAt(int i) => lines[i].isWrapped;
-        final range = resolveTerminalPathSnapshotRowRange(
+        range ??= resolveTerminalPathSnapshotRowRange(
           row: row,
           lineCount: lines.length,
           firstRow: firstRow,
@@ -3461,37 +3527,70 @@ void registerTerminalScreenSelectionTests() {
           final terminal = show([
             for (var j = 0; j < 12; j++) ...block(width),
           ], width: width);
-          final rows = terminal.buffer.height;
-          for (var j = 0; j < 12; j++) {
-            final row = random.nextInt(rows);
-            final firstRow = max(0, row - random.nextInt(pick([3, 30])));
+          final lines = terminal.buffer.lines;
+          for (var j = 0; j < 4; j++) {
+            final middle = random.nextInt(lines.length);
+            final firstRow = max(0, middle - random.nextInt(pick([3, 30])));
             final context = max(0, firstRow - random.nextInt(pick([1, 40])));
-            final lastRow = min(rows - 1, row + random.nextInt(pick([3, 30])));
-            final whole = read(terminal, row);
-            final early = read(
-              terminal,
-              row,
+            final lastRow = min(
+              lines.length - 1,
+              middle + random.nextInt(pick([3, 30])),
+            );
+            // As in a refresh, where all shown rows share a scan.
+            final scan = TerminalPathRowRangeScan(
+              lineCount: lines.length,
               firstRow: firstRow,
               firstContextRow: context,
               lastRow: lastRow,
+              isWrappedAt: (row) => lines[row].isWrapped,
+              lineTextAt: (row) => buildTerminalLineSnapshot(
+                lines[row],
+                width,
+                preserveTrailingPadding: false,
+              ).text,
             );
-            final reason =
-                'screen $i row $row from $context/$firstRow to $lastRow';
-            expect(
-              early.found.difference(whole.found),
-              isEmpty,
-              reason: reason,
-            );
-            if (early.isWhole) {
-              // This is kept for other limits, too.
+            for (var k = 0; k < 4; k++) {
+              final row = firstRow + random.nextInt(lastRow - firstRow + 1);
+              final reason =
+                  'screen $i row $row from $context/$firstRow to $lastRow';
+              final range = scan.resolve(row);
+              final whole = read(terminal, row);
+              final early = read(
+                terminal,
+                row,
+                firstContextRow: context,
+                lastRow: lastRow,
+                range: range,
+              );
               expect(
-                (early.startRow, early.endRow, early.found.length),
-                (whole.startRow, whole.endRow, whole.found.length),
+                early.found.difference(whole.found),
+                isEmpty,
                 reason: reason,
               );
+              if (early.isWhole) {
+                // This is kept for other limits, too.
+                expect(
+                  (early.startRow, early.endRow, early.found.length),
+                  (whole.startRow, whole.endRow, whole.found.length),
+                  reason: reason,
+                );
+              }
+              expect(
+                range,
+                resolveTerminalPathSnapshotRowRange(
+                  row: row,
+                  lineCount: lines.length,
+                  firstRow: firstRow,
+                  firstContextRow: context,
+                  lastRow: lastRow,
+                  isWrappedAt: scan.isWrappedAt,
+                  lineTextAt: scan.lineTextAt,
+                ),
+                reason: reason,
+              );
+              foundWhole += whole.found.length;
+              foundEarly += early.found.length;
             }
-            foundWhole += whole.found.length;
-            foundEarly += early.found.length;
           }
         }
         // Some reads stop within a path or link and some don't.
@@ -3723,6 +3822,64 @@ void registerTerminalScreenSelectionTests() {
           terminalSensitivePromptTextBeforeCursor(terminal),
           '${'x' * 9}:',
         );
+      });
+    });
+
+    group('a password prompt that echoes mask characters', () {
+      bool asksForSecret(Terminal terminal) =>
+          terminalCursorMayFollowSensitivePrompt(terminal) &&
+          terminalTextLooksLikeSensitiveInputPrompt(
+            terminalSensitivePromptTextBeforeCursor(terminal),
+            stripEscapeSequences: false,
+          );
+
+      for (final mask in ['*', '•', '●']) {
+        test('stays sensitive while $mask is echoed', () {
+          final terminal = Terminal()
+            ..resize(20, 24)
+            ..write('[sudo] password: ');
+          expect(asksForSecret(terminal), isTrue);
+          // Far enough to wrap onto the next row.
+          for (var typed = 1; typed <= 12; typed++) {
+            terminal.write(mask);
+            expect(asksForSecret(terminal), isTrue, reason: '$typed typed');
+          }
+          terminal.write('\r\n');
+          expect(asksForSecret(terminal), isFalse);
+        });
+      }
+
+      test('stays sensitive however much is typed', () {
+        final terminal = Terminal()
+          ..resize(80, 24)
+          ..write('${'x' * 200} password: ');
+        expect(asksForSecret(terminal), isTrue);
+        terminal.write('*' * 300);
+        expect(asksForSecret(terminal), isTrue);
+      });
+
+      test('is given up after more masks than a secret has characters', () {
+        final terminal = Terminal()
+          ..resize(80, 24)
+          ..write('Password: ${'*' * 1001}');
+        expect(terminalSensitivePromptTextBeforeCursor(terminal), isNull);
+        expect(asksForSecret(terminal), isFalse);
+      });
+
+      test('is not assumed for other text after the colon', () {
+        for (final text in [
+          'Password: hunter2',
+          'Password: hunter2**',
+          'the password: is **',
+          'Username: ***',
+          '****',
+          r'$ ls *',
+        ]) {
+          final terminal = Terminal()
+            ..resize(40, 24)
+            ..write(text);
+          expect(asksForSecret(terminal), isFalse, reason: text);
+        }
       });
     });
 

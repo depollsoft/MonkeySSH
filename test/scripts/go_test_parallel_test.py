@@ -11,20 +11,21 @@ import go_test_parallel as runner  # noqa: E402
 
 
 class GoTestParallelTest(unittest.TestCase):
-    def test_deals_every_listed_test_out_exactly_once(self):
+    def test_batches_hold_every_listed_test_exactly_once(self):
         names = runner.parse_names('TestA\r\nTestB\nExampleC\nFuzzD\nTestA\nok  \texample.com\t0.1s\n')
         self.assertEqual(names, ['TestA', 'TestB', 'ExampleC', 'FuzzD'])
-        for shards in (1, 3, 9):
-            dealt = runner.deal(names, shards)
-            self.assertTrue(all(dealt))
-            self.assertEqual(sorted(name for part in dealt for name in part), sorted(names))
+        for count in (1, 3, 9):
+            batches = runner.batches(names, count)
+            self.assertTrue(all(batches))
+            self.assertLessEqual(len(batches), count)
+            self.assertEqual([name for batch in batches for name in batch], names)
 
-    def test_adds_processes_rather_than_exceed_a_command_line(self):
+    def test_adds_batches_rather_than_exceed_a_command_line(self):
         names = [f'Test{"x" * 90}{i}' for i in range(2000)]
-        dealt = runner.deal(names, 2)
-        self.assertGreater(len(dealt), 2)
-        self.assertTrue(all(len('|'.join(part)) < runner._MAX_PATTERN for part in dealt))
-        self.assertEqual(sum(map(len, dealt)), len(names))
+        batches = runner.batches(names, 2)
+        self.assertGreater(len(batches), 2)
+        self.assertTrue(all(len('|'.join(batch)) < runner._MAX_PATTERN for batch in batches))
+        self.assertEqual(sum(map(len, batches)), len(names))
 
     def test_failure_output_follows_interleaved_parallel_tests(self):
         output = (

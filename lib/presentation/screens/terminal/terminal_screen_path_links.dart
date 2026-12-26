@@ -262,33 +262,72 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     return hash;
   }
 
-  /// Reads the text that a path or link in [row] can span.
+  /// The rows to read around [row] for the paths or links in it.
   ///
-  /// A soft-wrapped line can be as long as the scrollback, so of the line in
-  /// [row] this reads at most [margin] rows and a few more either side of the
-  /// shown ones. Every shown row gets the same range, so they agree on what is
-  /// in the line. The start of a path over several lines can be further back.
+  /// These are the shown rows, at least [margin] rows and a few more. Every
+  /// shown row gets the same ones, so they agree on what is in a long line.
+  ({int first, int last}) _terminalPathRowsToRead(int row, {int? margin}) {
+    final shownRows = _terminalViewKey.currentState?.renderTerminal.shownRows;
+    return resolveTerminalScanRange(
+      firstRow: min(row, shownRows?.first ?? row),
+      lastRow: max(row, shownRows?.last ?? row),
+      lineCount: _terminal.buffer.height,
+      margin: margin ?? maxTerminalPathContinuationLines,
+    );
+  }
+
+  /// Starts a scan of [rows] that several [_buildTerminalPathTapSnapshot] calls
+  /// can share for as long as the buffer does not change.
+  ///
+  /// A soft-wrapped line can be as long as the scrollback, so this limits how
+  /// much of it is read. The start of a path over several lines can be further
+  /// back.
+  _TerminalPathScan _startTerminalPathScan(({int first, int last}) rows) {
+    final buffer = _terminal.buffer;
+    final lineSnapshots = <int, ({String text, List<int> columnOffsets})>{};
+    ({String text, List<int> columnOffsets}) lineSnapshotAt(int lineIndex) =>
+        lineSnapshots.putIfAbsent(
+          lineIndex,
+          () => _buildNativeSelectionLineSnapshot(
+            buffer.lines[lineIndex],
+            buffer.viewWidth,
+          ),
+        );
+    return (
+      rows: rows,
+      lineSnapshotAt: lineSnapshotAt,
+      rowRanges: TerminalPathRowRangeScan(
+        lineCount: buffer.height,
+        firstRow: rows.first,
+        firstContextRow: max(
+          0,
+          rows.first - resolveTerminalLineScanRows(buffer.viewWidth),
+        ),
+        lastRow: rows.last,
+        isWrappedAt: (lineIndex) => buffer.lines[lineIndex].isWrapped,
+        lineTextAt: (lineIndex) => lineSnapshotAt(lineIndex).text,
+      ),
+    );
+  }
+
+  /// Reads the text that a path or link in [row] can span, from [scan] or from
+  /// a new one with [margin] rows around the screen.
   TerminalPathTapSnapshot? _buildTerminalPathTapSnapshot(
     int row, {
-    int margin = maxTerminalPathContinuationLines,
+    _TerminalPathScan? scan,
+    int? margin,
   }) {
     final buffer = _terminal.buffer;
     if (row < 0 || row >= buffer.height) {
       return null;
     }
 
-    final shownRows = _terminalViewKey.currentState?.renderTerminal.shownRows;
-    final scan = resolveTerminalScanRange(
-      firstRow: min(row, shownRows?.first ?? row),
-      lastRow: max(row, shownRows?.last ?? row),
-      lineCount: buffer.height,
-      margin: margin,
-    );
+    final rows = scan?.rows ?? _terminalPathRowsToRead(row, margin: margin);
 
     // Locate the canonical start of the wrapped-line group so that all rows
     // in the group share the same cache key.
     var groupStart = row;
-    while (groupStart > scan.first && buffer.lines[groupStart].isWrapped) {
+    while (groupStart > rows.first && buffer.lines[groupStart].isWrapped) {
       groupStart--;
     }
 
@@ -306,7 +345,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     }
 
     // Scrolling moves the rows to read. What was found whole stays the same.
-    for (final readRows in [null, scan]) {
+    for (final readRows in [null, rows]) {
       final cached = _terminalPathSnapshotCache[(groupStart, readRows)];
       if (cached != null &&
           cached.rowSignature ==
@@ -321,29 +360,9 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       }
     }
 
-    final lineSnapshots = <int, ({String text, List<int> columnOffsets})>{};
-    ({String text, List<int> columnOffsets}) lineSnapshotAt(int lineIndex) =>
-        lineSnapshots.putIfAbsent(
-          lineIndex,
-          () => _buildNativeSelectionLineSnapshot(
-            buffer.lines[lineIndex],
-            buffer.viewWidth,
-          ),
-        );
-    String lineTextAt(int lineIndex) => lineSnapshotAt(lineIndex).text;
-
-    final rowRange = resolveTerminalPathSnapshotRowRange(
-      firstRow: scan.first,
-      firstContextRow: max(
-        0,
-        scan.first - resolveTerminalLineScanRows(buffer.viewWidth),
-      ),
-      lastRow: scan.last,
-      lineCount: buffer.height,
-      row: row,
-      isWrappedAt: (lineIndex) => buffer.lines[lineIndex].isWrapped,
-      lineTextAt: lineTextAt,
-    );
+    final (:lineSnapshotAt, :rowRanges, rows: _) =
+        scan ?? _startTerminalPathScan(rows);
+    final rowRange = rowRanges.resolve(row);
     final startRow = rowRange.startRow;
     final endRow = rowRange.endRow;
     final signatureStartRow = rowRange.signatureStartRow;
@@ -358,7 +377,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       lineSnapshotAt: lineSnapshotAt,
     );
     _terminalPathSnapshotCache.add(
-      (groupStart, snapshot.cutStart || snapshot.cutEnd ? scan : null),
+      (groupStart, snapshot.cutStart || snapshot.cutEnd ? rows : null),
       (
         startRow: startRow,
         endRow: endRow,
@@ -907,6 +926,9 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     final underlines =
         <({String path, TerminalTextUnderline underline, Rect touchRect})>[];
     final buffer = _terminal.buffer;
+    final scan = _startTerminalPathScan(
+      _terminalPathRowsToRead(rowRange.first),
+    );
     var row = rowRange.first;
     while (row <= rowRange.last) {
       // Skip single, non-wrapped rows that contain no path-like characters.
@@ -920,7 +942,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         row++;
         continue;
       }
-      final pathSnapshot = _buildTerminalPathTapSnapshot(row);
+      final pathSnapshot = _buildTerminalPathTapSnapshot(row, scan: scan);
       if (pathSnapshot == null) {
         row++;
         continue;

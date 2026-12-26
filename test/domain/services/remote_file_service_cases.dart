@@ -8,6 +8,8 @@ import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import '../../helpers/mocks.dart';
 import 'remote_file_service_crashlytics_cases.dart';
 import 'remote_file_service_io_cases.dart';
+import 'remote_file_service_new_upload_cases.dart';
+import 'remote_file_service_upload_directories_cases.dart';
 import 'sftp_screen_path_resolution_cases.dart';
 
 /// Registers tests from remote_file_service_test.dart.
@@ -364,6 +366,8 @@ void registerDomainServicesRemoteFileServiceTests() {
     });
     registerRemoteFileServiceCrashlyticsTests();
     registerRemoteFileServiceIoTests();
+    registerRemoteFileServiceNewUploadTests();
+    registerRemoteFileServiceUploadDirectoriesTests();
     registerSftpScreenPathResolutionTests();
   });
 }
