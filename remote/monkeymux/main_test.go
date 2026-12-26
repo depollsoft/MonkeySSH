@@ -9041,10 +9041,6 @@ func TestRestoreWindowOptionsDropProcessOwnedTerminalModes(t *testing.T) {
 			"2031": true,
 			"7":    false,
 		},
-		InsertModeEnabled:        true,
-		InsertModeKnown:          true,
-		ApplicationKeypadEnabled: true,
-		ApplicationKeypadKnown:   true,
 	}
 
 	options := createWindowOptionsForRestore(state, false)
@@ -9318,47 +9314,15 @@ func TestRestoreFromSnapshotPreservesMouseDragMode(t *testing.T) {
 	}
 }
 
-func TestRestoreFromLegacySnapshotPrefersSgrMouseDrag(t *testing.T) {
-	t.Parallel()
-	restore := restoreFromWindowSnapshots([]windowSnapshot{
-		{
-			ID:                        "@1",
-			Index:                     0,
-			Name:                      "Mouse app",
-			TerminalReportsMouseWheel: true,
-			TerminalMouseReportSgr:    true,
-			TerminalBracketedPaste:    true,
-		},
-	})
-
-	if restore == nil || len(restore.Windows) != 1 {
-		t.Fatalf("restore windows = %#v, want one window", restore)
-	}
-	modes := restore.Windows[0].PrivateModes
-	if !modes["1002"] {
-		t.Fatalf("restore private modes = %#v, want legacy SGR drag mode", modes)
-	}
-	if !modes["1006"] {
-		t.Fatalf("restore private modes = %#v, want SGR report mode", modes)
-	}
-	if !modes["2004"] {
-		t.Fatalf("restore private modes = %#v, want bracketed paste mode", modes)
-	}
-}
-
 func TestRestoreSnapshotPreservesDisplayModesAndDropsProcessModes(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
 	window := &muxWindow{
-		id:                       "@1",
-		index:                    0,
-		name:                     "Mouse app",
-		privateModes:             map[string]bool{"1049": true, "7": false, "9999": true},
-		insertModeEnabled:        true,
-		insertModeKnown:          true,
-		applicationKeypadEnabled: true,
-		applicationKeypadKnown:   true,
-		lastActivity:             time.Now(),
+		id:           "@1",
+		index:        0,
+		name:         "Mouse app",
+		privateModes: map[string]bool{"1049": true, "7": false, "9999": true},
+		lastActivity: time.Now(),
 	}
 	server.windows = []*muxWindow{window}
 	server.activeID = "@1"
@@ -9376,12 +9340,6 @@ func TestRestoreSnapshotPreservesDisplayModesAndDropsProcessModes(t *testing.T) 
 	}
 	if _, ok := state.PrivateModes["9999"]; ok {
 		t.Fatal("restore preserved untracked private mode")
-	}
-	if !state.InsertModeKnown || !state.InsertModeEnabled {
-		t.Fatal("restore did not preserve insert mode")
-	}
-	if !state.ApplicationKeypadKnown || !state.ApplicationKeypadEnabled {
-		t.Fatal("restore did not preserve application keypad mode")
 	}
 
 	options := createWindowOptionsForRestore(state, false)

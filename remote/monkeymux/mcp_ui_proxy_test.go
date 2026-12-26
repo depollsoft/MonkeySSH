@@ -650,6 +650,34 @@ func TestMcpUiServersOfAnUnfinishedSetupStay(t *testing.T) {
 	}
 }
 
+func TestMcpUiServersOfASessionThatEndedDuringItsSetupAreStale(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.socketPath = filepath.Join(t.TempDir(), "acp.sock")
+	state := bridge.ensureMcpUiState()
+	state.enabled = true
+	t.Cleanup(bridge.closeMcpUiProxies)
+	begin := func(id string) *mcpUiServerEntry {
+		bridge.rewriteSessionMcpServers(json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load",
+			"params":{"sessionId":"chat","mcpServers":[{"name":"files","command":"files-mcp","args":[],"env":[]}]}}`), "session/load", id)
+		return state.pendingSetup[id].entries[0]
+	}
+
+	ended := begin("ended")
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	bridge.sessionSetupRequests = map[string]string{"ended": "chat"}
+	bridge.noteSessionEndRequestedLocked("close", "chat")
+	bridge.finishSessionEndLocked("close", true)
+	bridge.mu.Unlock()
+	reopened := begin("reopened")
+	bridge.mu.Lock()
+	bridge.completeMcpUiSessionSetupLocked("reopened", "", "chat", true)
+	bridge.completeMcpUiSessionSetupLocked("ended", "", "chat", true)
+	if !ended.stale || reopened.stale {
+		t.Fatalf("stale: the ended setup's server %t, the later one's %t", ended.stale, reopened.stale)
+	}
+}
+
 func TestMcpUiSessionThatHoldsEverySlotIsWrappedAgain(t *testing.T) {
 	bridge := newTestAcpBridge()
 	bridge.socketPath = filepath.Join(t.TempDir(), "acp.sock")
@@ -1133,14 +1161,16 @@ func TestMcpUiStdioProxyEndsWhileAProcessTheServerLeftKeepsWriting(t *testing.T)
 		t.Fatal("the agent never heard the process that the server left behind")
 	}
 
-	_ = agentInWriter.Close()
+	// The agent keeps its side open, because it does not know that the server
+	// is gone.
+	defer agentInWriter.Close()
 	select {
 	case err := <-proxyErr:
 		if err != nil {
 			t.Fatal(err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("the proxy still runs after its agent left")
+		t.Fatal("the proxy still runs after its server left")
 	}
 }
 

@@ -355,6 +355,9 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 					report := b.boolOptionReports[acpSessionOptionID{sessionID, opt.id}]
 					b.mu.Unlock()
 					kept, reported = report.value, report.seq > beforeSeq
+					if waitCtx.Err() != nil {
+						break
+					}
 				}
 				stopWaiting()
 				if reported && kept != boolVal {

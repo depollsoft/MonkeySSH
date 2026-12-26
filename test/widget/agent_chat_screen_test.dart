@@ -6869,11 +6869,22 @@ void registerAgentChatScreenTests({required int slice}) {
     late _PagingAcpSessionManager manager;
 
     AcpSessionManagerState state() => AcpSessionManagerState(
-      sessions: [FakeHistoryHost.session(live.snapshot())],
+      sessions: [
+        FakeHistoryHost.session(
+          live.snapshot(),
+          initialization: AcpInitializeResult(
+            protocolVersion: 1,
+            agentCapabilities: fakeAcpForkCapabilities(),
+          ),
+        ),
+      ],
     );
 
-    void start({void Function(FakeHistoryHost host)? earlier}) {
-      host = FakeHistoryHost(turns: 12);
+    void start({
+      void Function(FakeHistoryHost host)? earlier,
+      bool hasCursors = false,
+    }) {
+      host = FakeHistoryHost(turns: 12, hasCursors: hasCursors);
       earlier?.call(host);
       for (var turn = 12; turn < 90; turn++) {
         host.addTurn();
@@ -6990,6 +7001,139 @@ void registerAgentChatScreenTests({required int slice}) {
       await show(others);
       expect(row('Answer 89').hitTestable(), findsOneWidget);
       expect(chatOffersLatest(tester), isFalse);
+    });
+
+    testWidgets('keeps the place of every chat', (tester) async {
+      start();
+      final session = manager.state.sessions.single;
+      final keys = [
+        for (var chat = 0; chat < 6; chat++)
+          AcpSessionKey.of(
+            hostId: 1,
+            providerId: 'claude',
+            bridgeId: 'bridge-$chat',
+            acpSessionId: FakeHistoryHost.sessionId,
+          ),
+      ];
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [for (final key in keys) session.copyWith(key: key)],
+        ),
+      );
+      final histories = AcpChatHistories(manager);
+      addTearDown(histories.dispose);
+      final left = <AcpSessionKey, AcpChatScrollState>{};
+      Future<void> show(AcpSessionKey key) async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            routeKey: key,
+            embedded: true,
+            initialScrollState: left[key],
+            onScrollChanged: (key, state) => left[key] = state,
+            overrides: [acpChatHistoriesProvider.overrideWithValue(histories)],
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      final tops = <double>[];
+      for (final (chat, key) in keys.indexed) {
+        await show(key);
+        selectStop(tester, 20 + chat * 5);
+        await tester.pumpAndSettle();
+        // Not at the start of a page, nor of a row.
+        await tester.drag(find.byType(AcpMessageThread), const Offset(0, -90));
+        await tester.pumpAndSettle();
+        tops.add(tester.getTopLeft(row('Answer ${21 + chat * 5}')).dy);
+      }
+      for (final (chat, key) in keys.indexed) {
+        await show(key);
+        expect(
+          tester.getTopLeft(row('Answer ${21 + chat * 5}')).dy,
+          closeTo(tops[chat], 1),
+        );
+        expect(promptRailStops(tester).count, 90);
+      }
+    });
+
+    testWidgets('stays in place when another device goes back', (tester) async {
+      start();
+      await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
+      await tester.pumpAndSettle();
+      selectStop(tester, 20);
+      await tester.pumpAndSettle();
+      final top = tester.getTopLeft(row('Prompt 20')).dy;
+      await tester.runAsync(() => host.rewindLive(live, turns: 60));
+      manager.emit(state());
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(row('Prompt 20')).dy, top);
+      expect(promptRailStops(tester), (count: 60, current: 20));
+
+      // What it reads is gone after this one, and the end is there instead.
+      await tester.runAsync(() => host.rewindLive(live, turns: 12));
+      manager.emit(state());
+      await tester.pumpAndSettle();
+      expect(row('Answer 11').hitTestable(), findsOneWidget);
+      expect(row('Prompt 20'), findsNothing);
+      expect(promptRailStops(tester).count, 12);
+    });
+
+    testWidgets('edits and forks from an old message', (tester) async {
+      start(hasCursors: true);
+      await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
+      await tester.pumpAndSettle();
+      selectStop(tester, 20);
+      await tester.pumpAndSettle();
+      Future<void> openActions(String text) async {
+        final shown = tester.getRect(row(text));
+        double distance(Rect corner) =>
+            (corner.center.dy - shown.center.dy).abs();
+        final corner = find
+            .byKey(const ValueKey('acp-entry-corner'))
+            .evaluate()
+            .map((element) => tester.getRect(find.byWidget(element.widget)))
+            .reduce((a, b) => distance(a) < distance(b) ? a : b);
+        await tester.tapAt(corner.center);
+        await tester.pumpAndSettle();
+      }
+
+      await openActions('Answer 21');
+      await tester.tap(findTooltip('Fork after this message'));
+      await tester.pumpAndSettle();
+      expect(manager.forkCursorIds, [FakeHistoryHost.cursorOf(22)]);
+      expect(manager.pagedCursors.single?.canFork, isTrue);
+
+      await openActions('Prompt 21');
+      manager.onRewind = () async {
+        await host.rewindLive(live, turns: 21);
+        manager.emit(state());
+        return (error: null, mayHaveRemoved: true);
+      };
+      await tester.tap(findTooltip('Edit message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Edit message'));
+      await tester.pumpAndSettle();
+      expect(manager.rewindCursorIds, [FakeHistoryHost.cursorOf(21)]);
+      expect(manager.pagedCursors.last?.canRewind, isTrue);
+      // The conversation ends before the message, which can be sent again.
+      expect(row('Answer 20').hitTestable(), findsOneWidget);
+      expect(row('Prompt 21'), findsNothing);
+      expect(chatOffersLatest(tester), isFalse);
+      expect(promptRailStops(tester).count, 21);
+      expect(
+        tester
+            .widget<TextField>(
+              find.descendant(
+                of: find.byType(AcpComposer),
+                matching: find.byType(TextField),
+              ),
+            )
+            .controller!
+            .text,
+        'Prompt 21',
+      );
     });
 
     testWidgets('opens a subagent with its earlier part and what it does now', (

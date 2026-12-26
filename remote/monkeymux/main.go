@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.357"
+	monkeyMuxVersion                  = "0.1.361"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -947,10 +947,6 @@ type restoreWindowState struct {
 	CursorVisible              bool                      `json:"cursorVisible,omitempty"`
 	CursorVisibilityKnown      bool                      `json:"cursorVisibilityKnown,omitempty"`
 	PrivateModes               map[string]bool           `json:"privateModes,omitempty"`
-	InsertModeEnabled          bool                      `json:"insertModeEnabled,omitempty"`
-	InsertModeKnown            bool                      `json:"insertModeKnown,omitempty"`
-	ApplicationKeypadEnabled   bool                      `json:"applicationKeypadEnabled,omitempty"`
-	ApplicationKeypadKnown     bool                      `json:"applicationKeypadKnown,omitempty"`
 	TerminalProgress           *terminalProgressSnapshot `json:"terminalProgress,omitempty"`
 	// ProgramResume is the command the window's program reported through
 	// OSC 7577; see programResumeForRestore.
@@ -1173,6 +1169,7 @@ type muxWindow struct {
 	// for.
 	foregroundCommandPid         int
 	foregroundCommand            string
+	foregroundAgent              foregroundAgent
 	lastForegroundCommandRefresh time.Time
 	lastProcessStartRefresh      time.Time
 	paneTitle                    string
@@ -4105,36 +4102,12 @@ func restoreFromWindowSnapshots(windows []windowSnapshot) *serverRestore {
 			NativeAcpSessionID:         window.NativeAcpSessionID,
 			NativeAcpDefaultStore:      window.NativeAcpDefaultStore,
 			LastActivityEpochSeconds:   window.LastActivityEpochSeconds,
-			PrivateModes:               privateModesFromWindowSnapshot(window),
+			PrivateModes:               copyPrivateModes(window.PrivateModes),
 			TerminalProgress:           copyTerminalProgressSnapshot(window.TerminalProgress),
 			Active:                     window.Active,
 		})
 	}
 	return restore
-}
-
-func privateModesFromWindowSnapshot(window windowSnapshot) map[string]bool {
-	if modes := copyPrivateModes(window.PrivateModes); len(modes) > 0 {
-		return modes
-	}
-	modes := map[string]bool{}
-	if window.TerminalReportsMouseWheel {
-		if window.TerminalMouseReportSgr {
-			modes["1002"] = true
-		} else {
-			modes["1000"] = true
-		}
-	}
-	if window.TerminalMouseReportSgr {
-		modes["1006"] = true
-	}
-	if window.TerminalBracketedPaste {
-		modes["2004"] = true
-	}
-	if len(modes) == 0 {
-		return nil
-	}
-	return modes
 }
 
 func enrichRestoreWithCapturedShellHistory(session string, restore *serverRestore) {
@@ -4643,7 +4616,7 @@ func processTableSnapshot(now time.Time, force bool) map[int]processInfo {
 		return commandProcessTableCache.processes
 	}
 	started := time.Now()
-	processes := readProcessTable()
+	processes := processTableForCommandNames()
 	commandProcessTableCache.processes = processes
 	commandProcessTableCache.loadedAt = now
 	if processes == nil {
@@ -18687,13 +18660,18 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		w.lastForegroundCommandRefresh.IsZero() ||
 		now.Sub(w.lastForegroundCommandRefresh) >= processCommandRecheckInterval
 	existingCommand := w.foregroundCommand
+	existingAgent := w.foregroundAgent
 	s.mu.Unlock()
 
 	command := existingCommand
+	var agent foregroundAgent
 	if needCommandLookup {
-		if force {
+		switch {
+		case force:
 			command = commandNameForProcessGroupWithProcesses(pgrp, refreshCachedProcessTable(now))
-		} else {
+		case agentToolFromCommandName(existingCommand) != "":
+			command, agent = recheckAgentCommand(pgrp, existingCommand, existingAgent)
+		default:
 			command = commandNameForProcessGroup(pgrp)
 		}
 	}
@@ -18797,6 +18775,7 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 	if command != "" {
 		if needCommandLookup {
 			w.lastForegroundCommandRefresh = now
+			w.foregroundAgent = agent
 		}
 		w.noteForegroundCommandLocked(pgrp, command)
 		w.resetWheelGovernorIfInactiveLocked()

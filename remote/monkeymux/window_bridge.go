@@ -16,10 +16,6 @@ var (
 	stopNativeAcpBridgeIfIdleForDemote = requestAcpBridgeStopIfIdleAndWait
 )
 
-func promoteTargetAcpSessionID(_ string, _ string, sessionID string) string {
-	return sessionID
-}
-
 // promoteWindowToAcp gracefully shuts down a live CLI agent running in a
 // terminal window with a verified exact session identity, starts a persistent
 // native ACP bridge, and replaces the window in-place preserving its @N ID,
@@ -115,11 +111,10 @@ func (s *muxServer) promoteWindowToAcp(
 	// Claim the target ACP session before retiring the live terminal window so
 	// another client cannot race to start a duplicate provider for the same
 	// conversation while promotion is in flight.
-	targetAcpSessionID := promoteTargetAcpSessionID(request.ProviderID, tool, sessionID)
 	existingBridge, finishSessionClaim, claimErr := claimAcpSessionStartForPromote(
 		ctx,
 		request.ProviderID,
-		targetAcpSessionID,
+		sessionID,
 		"",
 	)
 	if claimErr != nil {
@@ -185,7 +180,7 @@ func (s *muxServer) promoteWindowToAcp(
 		request.Command,
 		oldCwd,
 		func(bridge *acpBridge) {
-			acpBridgeForChat(targetAcpSessionID)(bridge)
+			acpBridgeForChat(sessionID)(bridge)
 			bridge.setOrchestratorContext(muxSession, muxSocket, "")
 			if disableChildOrchestrator {
 				bridge.setDisableChildOrchestratorMcp(true)
@@ -232,11 +227,11 @@ func (s *muxServer) promoteWindowToAcp(
 		s.updateNativeAcpSessionID(newWindow.id, bridgeID, nextSessionID)
 	}); initialSessionID != "" {
 		s.seedNativeAcpSessionID(newWindow.id, bridgeID, initialSessionID)
-	} else if validAcpSessionID(targetAcpSessionID) {
+	} else if validAcpSessionID(sessionID) {
 		// Publish the pending target session immediately so a client that
 		// disconnects before receiving the promote response can still recover
 		// the intended session on reconnect.
-		s.seedNativeAcpSessionID(newWindow.id, bridgeID, targetAcpSessionID)
+		s.seedNativeAcpSessionID(newWindow.id, bridgeID, sessionID)
 	}
 	return newWindow, bridgeID, tool, sessionID, nil
 }
