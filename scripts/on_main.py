@@ -12,7 +12,8 @@ without touching your edits, this worktree's index or the stash list, which all
 worktrees of a clone share. The copy is a temporary worktree of the commit this
 branch started from (`--ref` picks another) and is removed afterwards. Give
 the command paths relative to the repository: an absolute one would lead back
-to this checkout, so it is refused.
+to this checkout. This catches literal paths, but cannot predict paths built
+by a script at runtime.
 
 Without a command it runs the Bash script on standard input. Use that for
 patterns and for several lines: with pyenv on Windows, `python3` is a batch file
@@ -72,7 +73,8 @@ def names_checkout(word: str, root: Path) -> bool:
     # one path at a time so that ".." cannot consume part of another argument.
     candidates = [text]
     try:
-        candidates += shlex.split(text)
+        # Shell quoting must be decoded before normalizing Windows separators.
+        candidates.extend(part.replace('\\', '/') for part in shlex.split(word))
     except ValueError:
         pass  # An incomplete quote should not suppress the literal check.
     for candidate in candidates:

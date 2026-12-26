@@ -78,6 +78,14 @@ class OnMainTest(unittest.TestCase):
         beside = f'{self.repo}.worktrees/other'
         self.assertEqual(self.on_main(sys.executable, '-c', 'import sys; print(sys.argv[1])', beside).stdout.strip(), beside)
 
+    def test_script_with_a_space_in_the_checkout_name(self):
+        self.repo = self.repo.rename(self.repo.with_name('working tree'))
+        path = self.repo.as_posix()
+        for name in (path.replace(' ', r'\ '), f'"{path}"', f"'{path}'"):
+            result = self.on_main(script=f'cat {name}/file.txt')
+            self.assertEqual(result.returncode, 2, name)
+            self.assertNotIn('Checking out', result.stderr)
+
     def test_rejects_a_symlink_to_the_edited_checkout(self):
         link = self.repo.parent / 'link'
         try:
