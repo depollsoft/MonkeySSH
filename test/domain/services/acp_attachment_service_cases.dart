@@ -1098,9 +1098,10 @@ void registerDomainServicesAcpAttachmentServiceTests() {
         when(() => remoteFileService.resolveInitialDirectory(sftp))
             .thenAnswer((_) async => '/home/demo');
         when(
-          () => remoteFileService.ensureDirectoryExists(
+          () => remoteFileService.ensureUploadDirectories(
             sftp,
-            any(),
+            parent: any(named: 'parent'),
+            directory: any(named: 'directory'),
             mode: any(named: 'mode'),
           ),
         ).thenAnswer((_) async {});
@@ -1152,16 +1153,10 @@ void registerDomainServicesAcpAttachmentServiceTests() {
           expect(result.sizeBytes, 5);
           expect(progress, <int>[0, 2, 5]);
           verify(
-            () => remoteFileService.ensureDirectoryExists(
+            () => remoteFileService.ensureUploadDirectories(
               sftp,
-              '/home/demo/.cache/monkeyssh',
-              mode: remoteUploadDirectoryMode,
-            ),
-          ).called(1);
-          verify(
-            () => remoteFileService.ensureDirectoryExists(
-              sftp,
-              '/home/demo/.cache/monkeyssh/uploads',
+              parent: '/home/demo/.cache/monkeyssh',
+              directory: '/home/demo/.cache/monkeyssh/uploads',
               mode: remoteUploadDirectoryMode,
             ),
           ).called(1);
@@ -1205,15 +1200,10 @@ void registerDomainServicesAcpAttachmentServiceTests() {
           'acp-1783814400000-win1-clip.mp4',
         );
         verify(
-          () => remoteFileService.ensureDirectoryExists(
+          () => remoteFileService.ensureUploadDirectories(
             sftp,
-            '/C:/Users/demo/.cache/monkeyssh',
-          ),
-        ).called(1);
-        verify(
-          () => remoteFileService.ensureDirectoryExists(
-            sftp,
-            '/C:/Users/demo/.cache/monkeyssh/uploads',
+            parent: '/C:/Users/demo/.cache/monkeyssh',
+            directory: '/C:/Users/demo/.cache/monkeyssh/uploads',
           ),
         ).called(1);
         verify(

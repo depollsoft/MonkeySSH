@@ -182,14 +182,10 @@ final class SftpAcpAttachmentUploader implements AcpAttachmentUploader {
       final uploadDirectory = buildRemoteClipboardUploadDirectory(
         homeDirectory,
       );
-      await remoteFileService.ensureDirectoryExists(
+      await remoteFileService.ensureUploadDirectories(
         sftp,
-        parentDirectory,
-        mode: directoryMode,
-      );
-      await remoteFileService.ensureDirectoryExists(
-        sftp,
-        uploadDirectory,
+        parent: parentDirectory,
+        directory: uploadDirectory,
         mode: directoryMode,
       );
 

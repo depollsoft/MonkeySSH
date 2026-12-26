@@ -545,6 +545,10 @@ void main() {
       expect(installation.version, '9.9.9');
       expect(installation.installedDuringCall, isFalse);
       expect(remoteFileService.uploadCount, 0);
+      // A reused helper refreshes its launcher in the background.
+      await _waitUntil(
+        () => commands.any((command) => command.contains(' mac-launcher')),
+      );
       expect(
         commands,
         contains(
@@ -601,6 +605,109 @@ void main() {
         );
       },
     );
+  }
+
+  for (final windows in [false, true]) {
+    group('launcher refresh (windows=$windows)', () {
+      late _InstallHarness harness;
+      late Completer<SSHSession> launcher;
+
+      bool isLauncher(String command) => windows
+          ? command.startsWith('powershell ') &&
+                decodeEncodedPowerShell(command)
+                    .contains('MONKEYMUX_LAUNCHER_MANAGED')
+          : command.contains(' mac-launcher');
+      bool isCleanup(String command) => windows
+          ? command.startsWith('powershell ') &&
+                decodeEncodedPowerShell(command).contains('MONKEYMUX_CLEANUP')
+          : command.endsWith(' prune-builds');
+
+      setUp(() {
+        harness = _InstallHarness(
+          windows: windows,
+          remote: windows
+              ? _FakeRemoteFileService(homeDirectory: '/C:/Users/proof')
+              : null,
+        );
+        launcher = Completer<SSHSession>();
+        when(() => harness.sftp.rename(any(), any())).thenAnswer((_) async {});
+        when(
+          () => harness.client.execute(any(), pty: any(named: 'pty')),
+        ).thenAnswer((invocation) {
+          final command = invocation.positionalArguments.single as String;
+          harness.commands.add(command);
+          if (isLauncher(command)) return launcher.future;
+          final output = windows ? _windowsOutputForCommand : _outputForCommand;
+          return Future.value(
+            _execSession(
+              output(
+                command,
+                expectedSha: harness.digest,
+                remoteFileService: harness.remote,
+              ),
+            ),
+          );
+        });
+      });
+
+      SSHSession launcherSucceeded() => _execSession(
+        windows ? 'MONKEYMUX_LAUNCHER_MANAGED\r\n' : _markedOutput(''),
+      );
+
+      test('does not hold up a reused helper; cleanup follows it', () async {
+        harness.remote.uploaded = true;
+        final installation = await harness.installer
+            .ensureInstalled(harness.session, priority: SshExecPriority.normal)
+            .timeout(const Duration(seconds: 2));
+        expect(installation.installedDuringCall, isFalse);
+        await _waitUntil(() => harness.commands.any(isLauncher));
+
+        // The refresh takes the low-priority slot, so attach still has one.
+        final normal = harness.session.runQueuedExec(() async => 'ran');
+        expect(await normal.timeout(const Duration(seconds: 2)), 'ran');
+        var lowRan = false;
+        final low = harness.session.runQueuedExec(() async {
+          lowRan = true;
+        }, priority: SshExecPriority.low);
+        await pumpEventQueue();
+        expect(lowRan, isFalse);
+        expect(harness.commands.where(isCleanup), isEmpty);
+
+        launcher.complete(launcherSucceeded());
+        await _waitUntil(() => harness.commands.any(isCleanup));
+        expect(harness.commands.where(isLauncher), hasLength(1));
+        expect(harness.commands.where(isCleanup), hasLength(1));
+        await low;
+      });
+
+      test('a disconnect during it raises nothing and skips cleanup', () async {
+        harness.remote.uploaded = true;
+        await harness.installer
+            .ensureInstalled(harness.session)
+            .timeout(const Duration(seconds: 2));
+        await _waitUntil(() => harness.commands.any(isLauncher));
+        harness.installer.clearCache(harness.session.connectionId);
+        launcher.completeError(const SocketException('disconnected'));
+        await pumpEventQueue();
+        expect(harness.commands.where(isCleanup), isEmpty);
+        expect(
+          activeQueuedSshExecCountForTesting(harness.session.connectionId),
+          0,
+        );
+      });
+
+      test('still completes before a fresh install does', () async {
+        var completed = false;
+        final install = harness.installer
+            .ensureInstalled(harness.session, confirmInstall: (_) async => true)
+            .whenComplete(() => completed = true);
+        await _waitUntil(() => harness.commands.any(isLauncher));
+        await pumpEventQueue();
+        expect(completed, isFalse);
+        launcher.complete(launcherSucceeded());
+        expect((await install).installedDuringCall, isTrue);
+      });
+    });
   }
 
   for (final confirmation in ['missing', 'declined', 'accepted']) {
@@ -941,6 +1048,27 @@ void main() {
         expect(launcherCommands, hasLength(3));
         expect(launcherCommands[1], launcherCommands.first);
         expect(launcherCommands.last, contains('9.9.8/$platform/monkeymux'));
+
+        // Once the launcher names current, mac-launcher has nothing to do and
+        // must not take the install lock while a terminal attaches.
+        final link = Link('${home.path}/.local/bin/monkeymux');
+        await link.create(current.path, recursive: true);
+        final linked = await install(
+          '9.9.8',
+          approve: false,
+          selection: '9.9.9 $digest',
+        );
+        expect(linked.executablePath, fresh.executablePath);
+        expect(linked.version, '9.9.9');
+        expect(launcherCommands, hasLength(3));
+        await link.update(preview.executablePath);
+        await install('9.9.8', approve: false, selection: '9.9.9 $digest');
+        expect(launcherCommands, hasLength(4));
+        await link.update(current.path);
+        await expectLater(
+          install('9.9.10', approve: false),
+          throwsA(isA<MonkeyMuxInstallDeclinedException>()),
+        );
         expect(sha256.convert(await current.readAsBytes()).toString(), digest);
       },
       skip: Platform.isWindows,
@@ -1242,12 +1370,16 @@ void main() {
       expect(reused.executablePath, installed.executablePath);
       expect(reused.installedDuringCall, isFalse);
       expect(harness.remote.uploadCount, 1);
-      final launcher = harness.commands
+      // One launcher from the install, one from the reuse in the background.
+      List<String> launchers() => harness.commands
           .where((command) => command.startsWith('powershell '))
           .map(decodeEncodedPowerShell)
-          .lastWhere((script) => script.contains('MONKEYMUX_LAUNCHER_MANAGED'));
+          .where((script) => script.contains('MONKEYMUX_LAUNCHER_MANAGED'))
+          .toList();
+      await _waitUntil(() => launchers().length >= 2);
+      expect(launchers(), hasLength(2));
       expect(
-        launcher,
+        launchers().last,
         contains('9.9.9\\windows-amd64\\${harness.digest}\\monkeymux.exe'),
       );
     },
