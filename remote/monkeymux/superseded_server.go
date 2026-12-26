@@ -72,13 +72,13 @@ func (s *muxServer) runSupersededChecks(ticks <-chan time.Time, newerServer func
 			last = pid
 			confirmed = false
 			if pid == 0 {
-				s.superseded.Store(false)
+				s.pushNotifier().setSuperseded(false)
 			}
 			continue
 		}
 		if !confirmed {
 			confirmed = true
-			s.superseded.Store(true)
+			s.pushNotifier().setSuperseded(true)
 			continue
 		}
 		s.releaseForeignNativeWindows(hostedAcpBridgeIDs)
