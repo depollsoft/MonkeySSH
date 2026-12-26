@@ -1,0 +1,85 @@
+name: Sign Windows desktop release
+
+# Called twice. Only the first signature can be embedded in both packages.
+# Keep all compilation, packaging and source code outside the OIDC job.
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      signing-environment:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  sign:
+    name: Sign and verify ${{ inputs.target }}
+    if: >-
+      github.event_name == 'release' && startsWith(github.ref, 'refs/tags/') &&
+      github.event.release.tag_name != 'store-assets' &&
+      (inputs.target == 'app' || inputs.target == 'setup') &&
+      (inputs.signing-environment == 'windows-signing' || inputs.signing-environment == 'windows-signing-review')
+    runs-on: windows-2025
+    timeout-minutes: 15
+    environment: ${{ inputs.signing-environment }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: windows-${{ inputs.target }}-unsigned
+          path: signing
+
+      - name: Check signing input
+        shell: pwsh
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          $files = @(Get-ChildItem -LiteralPath signing -File -Recurse -Force)
+          if ($files.Count -ne 1) { throw 'Expected a single executable' }
+          $pattern = if ($env:TARGET -eq 'app') { '^monkeyssh\.exe$' } else { '^MonkeySSH-\d+\.\d+\.\d+-windows-x64-setup\.exe$' }
+          if ($files[0].Name -cnotmatch $pattern) { throw 'Unexpected signing input' }
+
+      - uses: azure/login@v3.1.0
+        with:
+          client-id: ${{ vars.WINDOWS_SIGNING_CLIENT_ID }}
+          tenant-id: ${{ vars.WINDOWS_SIGNING_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - uses: azure/artifact-signing-action@v2.0.0
+        with:
+          endpoint: ${{ vars.WINDOWS_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.WINDOWS_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.WINDOWS_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\signing
+          files-folder-filter: exe
+          cache-dependencies: false
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: MonkeySSH
+          description-url: https://github.com/depollsoft/MonkeySSH
+
+      - name: Require a timestamped signature from the configured publisher
+        shell: pwsh
+        env:
+          PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+        run: |
+          $files = @(Get-ChildItem -LiteralPath signing -File -Recurse -Force)
+          if ($files.Count -ne 1) { throw 'Unexpected signing output' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $files[0].FullName
+          if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+              !$signature.TimeStamperCertificate -or !$env:PUBLISHER -or
+              $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -cne $env:PUBLISHER) {
+            throw 'Missing or invalid MonkeySSH signature, timestamp or publisher'
+          }
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-${{ inputs.target }}-signed
+          path: signing/*.exe
+          if-no-files-found: error
+          retention-days: 1

@@ -246,6 +246,16 @@ class SecureTransferService {
     SettingKeys.sftpBrowserFilters,
   };
 
+  // An archive cannot make its recipient a purchase source. Keep this
+  // installation's own store state when replacing the library.
+  static const _billingSettings = {
+    SettingKeys.monetizationProUnlocked,
+    SettingKeys.monetizationDebugUnlocked,
+    SettingKeys.monetizationActiveProductId,
+    SettingKeys.monetizationActiveOfferId,
+    SettingKeys.monetizationEntitlementUpdatedAt,
+  };
+
   /// Settings that stay on this device and never travel. The MonkeyMux offer
   /// list belongs to this device's onboarding, and its host ids would point
   /// at other hosts elsewhere. Agent forwarding hands a host this phone's
@@ -254,6 +264,8 @@ class SecureTransferService {
   /// exist on this device. Extended keyboard visibility depends on the
   /// device's own keyboard and form factor.
   static const _deviceLocalSettingsKeys = {
+    ..._billingSettings,
+    SettingKeys.nearbyProSources,
     SettingKeys.nearbySyncKey,
     SettingKeys.nearbySyncState,
     monkeyMuxOfferPendingSettingKey,
@@ -1270,7 +1282,9 @@ class SecureTransferService {
         ? await _settingsService.getString(SettingKeys.showKeyboardToolbar)
         : null;
     if (clearExisting) {
-      await _db.customStatement('DELETE FROM settings');
+      await (_db.delete(
+        _db.settings,
+      )..where((row) => row.key.isNotIn(_billingSettings))).go();
     }
     if (localShowKeyboardToolbar != null) {
       await _db

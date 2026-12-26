@@ -5,9 +5,11 @@ import 'dart:io';
 import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/isolate.dart' show DriftRemoteException;
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 void main() {
   late AppDatabase db;
@@ -80,6 +82,25 @@ void main() {
       });
       return rootDirectory;
     }
+
+    test(
+      'Linux starts and reopens without an XDG Documents directory',
+      () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        final support = await createTestRootDirectory('linux-no-documents');
+        Future<File> resolve() => resolveDatabaseFile(
+          getSupportDirectory: () async => support,
+          getDocumentsDirectory: () async =>
+              throw MissingPlatformDirectoryException('No Documents'),
+          applyFilePolicy: noOpFilePolicy,
+        );
+        final file = await resolve();
+        expect(file.path, p.join(support.path, 'flutty.db'));
+        await file.writeAsString('current');
+        expect(await (await resolve()).readAsString(), 'current');
+      },
+    );
 
     test('migrates legacy flutty.db from documents to app support', () async {
       final rootDirectory = await createTestRootDirectory('migration');

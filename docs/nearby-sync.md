@@ -2,19 +2,21 @@
 
 ## Pair devices
 
-Nearby sync is an opt-in MonkeySSH Pro feature on macOS, iOS and Android. It needs
+Nearby sync is an opt-in MonkeySSH Pro feature on macOS, iOS, Android, Windows and Linux. It needs
 no SSH host, MonkeySSH account, or cloud service. Each paired device keeps a
 copy of your library. A phone can carry an edit from a tablet to a third device
 even if those two devices are never open together.
 
-1. On each device with important data, use **Settings → Import & Export →
+1. If you have Pro and important data, use **Settings → Import & Export →
    Export app data** to save an encrypted backup. Keep its passphrase separately.
+   On a device without a backup, use **Merge both libraries** to keep local items.
 2. Connect both devices to the same local network over Wi-Fi or Ethernet.
    Keep MonkeySSH active and unlocked. In **Settings → Import & Export**,
-   choose **Nearby sync → Start group** on the first device. To add another
+   choose **Nearby sync → Start group** on a device with Pro. To add another
    device later, use **Pair another device** on any member.
-3. On the other device, open **Nearby sync** and choose **Scan code**.
-   Scan the QR directly from your own device and select **Preview libraries**.
+3. On the other device, open **Nearby sync**. On Windows and Linux, use **Enter code**
+   as described below. On a device with a camera, choose **Scan code** and
+   scan the QR directly from your own device. Select **Preview libraries**.
    Allow camera and local network access when prompted. On Mac, stop screen
    sharing and recording before choosing **Show code** or **Use camera**.
 4. Compare the item counts and choose which library to keep. Leave both apps
@@ -22,6 +24,31 @@ even if those two devices are never open together.
 5. Tap **Sync now** to check the connection. A reply means another paired device
    committed an exchange. It only confirms that peer. Check each device if
    you have several.
+
+### Share Pro across your own devices
+
+Buy or restore Pro on an iPhone, iPad, Mac or Android device. Your other
+devices can join without buying again. Update both apps before pairing.
+**Joining also shares your SSH credentials.** Only pair devices you control.
+
+Each device with a store purchase shares access for up to 30 days after a
+successful purchase check. Other devices can pass on the remaining time.
+For example, if your laptop syncs with your phone today and with your PC
+ten days later, the PC gets up to 20 days. It never needs to meet the phone
+directly. A verified lifetime purchase also needs to stay in touch with the
+group at least every 30 days.
+
+If a purchase ends or its device leaves, the other devices stop counting that
+source as the news reaches them. When a device leaves offline or is lost,
+the last grant expires on its original schedule. A second active source
+keeps access available. Leaving on a device that uses shared Pro removes
+that access immediately. Your own store purchases stay yours.
+
+If all sources expire, library sync pauses. Open MonkeySSH on a purchase
+device with store access, then sync the paired devices again. **Check for Pro**
+requests a refresh without having to pair again. Discovery and purchase checks
+can continue while the library is paused, only while unlocked and in the
+foreground.
 
 ### Pair without a camera
 
@@ -39,7 +66,7 @@ Anyone who copies it can join the group and read or change your library when
 reachable. Never scan a code sent to you by someone else. Don't save a screenshot
 or include one in a bug report. Android requests screenshot protection on both the
 QR display and the scanning device. On iOS the app hides both during detected screen recording or
-mirroring, but a still screenshot can capture it. On Mac, screenshots and
+mirroring, but a still screenshot can capture it. On Mac, Windows and Linux, screenshots and
 recordings can include pairing information. Losing focus hides the code and
 camera preview. Confirm again to show them after returning to the app.
 
@@ -100,7 +127,12 @@ local IP address changes. If no one replies, keep both apps open,
 check local network permissions, and avoid guest Wi-Fi that isolates devices.
 Nearby sync uses private IPv4 networks with Bonjour or Android network
 service discovery. Locking the app or putting it in the background stops sync.
-On Mac, keep the MonkeySSH window focused while syncing. If permission was
+On Mac, Windows and Linux, keep the MonkeySSH window focused while syncing.
+On Windows, use a physical Ethernet or Wi-Fi adapter and allow MonkeySSH
+through the firewall on your trusted private network. Linux discovery uses
+Avahi on the system bus and a private IPv4 address on a physical Wi-Fi or
+Ethernet adapter. If no peers appear, check that `avahi-daemon` is running
+and that the network permits multicast DNS. Keep your desktop keyring unlocked. If permission was
 denied, check **System Settings → Privacy & Security → Local Network** and
 **Camera**. You can use a text code without granting camera permission.
 
@@ -165,6 +197,22 @@ have been offline can distinguish deleted records from new ones. Each exchange
 sends the full library. This protocol should receive an independent security
 audit before general release.
 
+An optional `p: 1` in the authenticated proof negotiates a separate source
+exchange before the library. Peers without it can still sync with devices
+that already have Pro. Each source uses its group writer ID and advances its
+own revision on renewal or withdrawal. Relays forward remaining milliseconds,
+never more than 30 days. A zero duration withdraws the grant. A newer
+revision takes precedence and equal revisions can only shorten access.
+The encrypted device-local map keeps expired revisions to reject stale
+updates. Neither receipts nor store identifiers travel. The protocol trusts
+paired members to report purchases honestly. It does not independently
+validate another device’s purchase with the store.
+
+Both sides must confirm access before sending libraries. A preview sends
+no grants. The joining device rechecks access before committing the reviewed
+library and its source map together. Backups exclude both membership and
+billing state.
+
 The device stores enrollment and per-row metadata under the existing encrypted
 database secret mechanism. A stable portable identity maps to installation-local
 SQLite IDs. A version vector tracks each independent field or related set of
@@ -175,7 +223,7 @@ Deletion markers propagate through other members. Merge runs against a fresh
 local read inside a Drift transaction. Unresolved conflicts, missing dependencies and
 unreadable secrets abort the transaction.
 
-Before release, test with macOS, iOS and Android devices using disposable
+Before release, test with macOS, iOS, Android, Windows and Linux devices using disposable
 credentials. Check pairing in each direction, denied permissions, background
 and lock during transfer, rejoining after restarting both apps, concurrent
 edit versus delete, and a third device catching up through the second. Restore

@@ -15,6 +15,7 @@ import 'auth_service.dart';
 import 'monetization_service.dart';
 import 'nearby_group.dart';
 import 'nearby_network.dart';
+import 'nearby_pro.dart';
 import 'port_forward_runtime_service.dart';
 import 'settings_service.dart';
 import 'ssh_service.dart';
@@ -26,7 +27,14 @@ bool get supportsNearbySync =>
     !kIsWeb &&
     (defaultTargetPlatform == TargetPlatform.iOS ||
         defaultTargetPlatform == TargetPlatform.android ||
-        defaultTargetPlatform == TargetPlatform.macOS);
+        defaultTargetPlatform == TargetPlatform.macOS ||
+        supportsNearbyTextPairing);
+
+/// Desktop clients without a camera plugin or a local store.
+bool get supportsNearbyTextPairing =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.linux);
 
 /// Creates one disposable transport per unlocked foreground session.
 typedef NearbyNetworkFactory = NearbyNetwork Function({
@@ -43,16 +51,27 @@ class NearbySyncController extends ChangeNotifier {
   /// Creates a controller for a device library.
   NearbySyncController(
     this._repository, {
+    required MonetizationService billing,
     NearbyNetworkFactory networkFactory = NearbyNetwork.new,
-  }) : _networkFactory = networkFactory {
+  }) : _networkFactory = networkFactory,
+       _billing = billing {
     _enrollments = _repository.enrollment.distinct().listen((value) {
+      // The initial null from Drift can arrive during an unpaired preview.
+      if (_enrollment == value) return;
       _stop();
+      if (_enrollment != null) {
+        _billing.setNearbyProUntil(null);
+      }
       _enrollment = value;
       lastReceipt = null;
       unawaited(_start());
       notifyListeners();
     }, onError: _error);
   }
+
+  final MonetizationService _billing;
+  bool _leaving = false;
+  bool get _hasAccess => !_leaving && _billing.currentState.isProUnlocked;
 
   final NearbySyncRepository _repository;
   final NearbyNetworkFactory _networkFactory;
@@ -68,7 +87,7 @@ class NearbySyncController extends ChangeNotifier {
   bool _disposed = false;
 
   /// QR material is available only while unlocked and in the foreground.
-  bool get canPair => _allowed && !_disposed;
+  bool get canPair => _allowed && !_disposed && (!enabled || _hasAccess);
 
   /// A biometric sheet can finish just before the platform resumes us.
   /// Never start network activity or reveal a code until both gates reopen.
@@ -107,7 +126,18 @@ class NearbySyncController extends ChangeNotifier {
   /// Whether an explicit check is still running.
   bool checking = false;
 
-  /// Reconciles lifecycle, app lock and entitlement changes.
+  /// A source purchase or withdrawal can change without a library edit.
+  void billingChanged(MonetizationState? before, MonetizationState? next) {
+    if (_disposed) return;
+    if (before?.storeWithdrawn != next?.storeWithdrawn ||
+        before?.storeVerifiedAt != next?.storeVerifiedAt ||
+        before?.activeProductId != next?.activeProductId) {
+      unawaited(_network?.sync());
+    }
+    if (before?.isProUnlocked != next?.isProUnlocked) notifyListeners();
+  }
+
+  /// Reconciles lifecycle and app lock independently of library access.
   void setAllowed({required bool allowed, bool transient = false}) {
     if (allowed == _allowed) {
       if (!allowed &&
@@ -134,7 +164,7 @@ class NearbySyncController extends ChangeNotifier {
   }) => _withMembers(
     code,
     current,
-    (members, active) =>
+    (members, active, _) =>
         _repository.previewJoin(code: code, members: members, active: active),
   );
 
@@ -147,7 +177,8 @@ class NearbySyncController extends ChangeNotifier {
   }) => _withMembers(
     code,
     current,
-    (members, active) => _repository.join(
+    (members, active, sources) => _repository.join(
+      sources: sources,
       code: code,
       members: members,
       active: active,
@@ -165,16 +196,26 @@ class NearbySyncController extends ChangeNotifier {
   Future<T> _withMembers<T>(
     String code,
     bool Function() current,
-    Future<T> Function(List<SyncLibrary>, bool Function()) apply,
+    Future<T> Function(List<SyncLibrary>, bool Function(), NearbyProSources)
+    apply,
   ) async {
     if (!canPair || enabled || !current() || _reader != null) {
       throw StateError('Pairing unavailable');
     }
     final generation = _generation;
     final replies = InitialSyncReplies();
+    final sources = NearbyProSources();
+    var paused = false;
     Object? failure;
     final reader = _networkFactory(
-      group: NearbyGroup.preview(code),
+      group: NearbyGroup.preview(
+        code,
+        pro: (
+          read: () async => NearbyProSources(),
+          receive: (incoming) async => sources.merge(incoming),
+          allowed: () => _hasAccess,
+        ),
+      ),
       snapshot: () async => const {},
       accept: (library) async {
         if (failure != null) return;
@@ -185,7 +226,13 @@ class NearbySyncController extends ChangeNotifier {
         }
       },
       onReceipt: () {},
-      onError: (error) => failure ??= error,
+      onError: (error) {
+        if (error is NoNearbyPro) {
+          paused = true;
+        } else {
+          failure ??= error;
+        }
+      },
     );
     _reader = reader;
     bool active() =>
@@ -206,8 +253,14 @@ class NearbySyncController extends ChangeNotifier {
       if (!active()) throw StateError('Pairing interrupted');
       if (failure case final Exception problem) throw problem;
       if (failure != null) throw StateError('Preview failed');
-      if (replies.members.isEmpty) throw const NoSyncMember();
-      return await apply(replies.members, active);
+      bool mayJoin() {
+        sources.observe(DateTime.now());
+        return _hasAccess || sources.sharedUntil() != null;
+      }
+
+      if (replies.members.isEmpty && !paused) throw const NoSyncMember();
+      if (!mayJoin() || replies.members.isEmpty) throw const NoNearbyPro();
+      return await apply(replies.members, () => active() && mayJoin(), sources);
     } finally {
       if (identical(_reader, reader)) cancelPreview();
     }
@@ -215,7 +268,7 @@ class NearbySyncController extends ChangeNotifier {
 
   /// Starts a new group after explicit local approval.
   Future<void> enroll(String code) async {
-    if (!_allowed) throw StateError('Sync unavailable');
+    if (!_allowed || !_hasAccess) throw StateError('Sync unavailable');
     NearbyGroup(code);
     await _repository.enroll(code);
   }
@@ -223,9 +276,9 @@ class NearbySyncController extends ChangeNotifier {
   /// Only call after authenticating the user to reveal the QR.
   Future<String> pairingCode() async {
     final value = _enrollment;
-    if (!_allowed || value == null) throw StateError('Unavailable');
+    if (!canPair || value == null) throw StateError('Unavailable');
     final code = await _repository.readPairingCode(value);
-    if (!_allowed || value != _enrollment) {
+    if (!canPair || value != _enrollment) {
       throw StateError('Unavailable');
     }
     return code;
@@ -233,8 +286,24 @@ class NearbySyncController extends ChangeNotifier {
 
   /// Leaves this group without erasing the library.
   Future<void> forget() async {
-    _stop();
-    await _repository.forget();
+    if (_leaving || !enabled) return;
+    _leaving = true;
+    try {
+      // Announce a withdrawal without exchanging libraries. Offline peers
+      // age out on their own, so departure never depends on a reply.
+      if (_network != null) {
+        try {
+          await _network!.sync().timeout(const Duration(seconds: 2));
+        } on Exception {
+          // Best effort, including when discovery shuts down during leave.
+        }
+      }
+      _stop();
+      await _repository.forget();
+      _billing.setNearbyProUntil(null);
+    } finally {
+      _leaving = false;
+    }
   }
 
   /// Resolves only the versions shown, then asks the peer again.
@@ -255,7 +324,7 @@ class NearbySyncController extends ChangeNotifier {
       try {
         await _repository.reconcile(
           enrollment: enrollment,
-          active: () => generation == _generation,
+          active: () => generation == _generation && _hasAccess,
           decisions: _decisions,
         );
         if (generation != _generation) return;
@@ -296,7 +365,7 @@ class NearbySyncController extends ChangeNotifier {
 
   Future<void> _start() {
     final value = _enrollment;
-    if (!_allowed || value == null) return Future.value();
+    if (!_allowed || _leaving || value == null) return Future.value();
     final starting = _starting;
     if (starting != null) return starting;
     if (_network != null) return Future.value();
@@ -317,14 +386,46 @@ class NearbySyncController extends ChangeNotifier {
   Future<void> _open(String value, int generation) async {
     bool active() => generation == _generation;
     try {
-      final code = await pairingCode();
+      final code = await _repository.readPairingCode(value);
       if (!active()) return;
+      Future<NearbyProSources> exchangeSources([NearbyProSources? peer]) async {
+        final result = await _repository.updateSources(
+          value,
+          active: active,
+          update: (sources, writer) {
+            if (peer == null) {
+              sources.publish(writer, _billing.currentState, leaving: _leaving);
+            } else {
+              sources.merge(peer, writer: writer);
+            }
+          },
+        );
+        if (active() && !_leaving) {
+          _billing.setNearbyProUntil(
+            result.sources.sharedUntil(writer: result.writer),
+          );
+        }
+        return result.sources;
+      }
+
+      await exchangeSources();
+      if (!active()) return;
+      bool canSync() => active() && _hasAccess;
       final network = _network = _networkFactory(
-        group: NearbyGroup(code),
+        group: NearbyGroup(
+          code,
+          pro: (
+            read: exchangeSources,
+            receive: (peer) async {
+              await exchangeSources(peer);
+            },
+            allowed: canSync,
+          ),
+        ),
         snapshot: () async {
           final library = await _repository.reconcile(
             enrollment: value,
-            active: active,
+            active: canSync,
             decisions: _decisions,
           );
           if (active() && conflict?.localOnly == true) {
@@ -337,7 +438,7 @@ class NearbySyncController extends ChangeNotifier {
         accept: (remote) async {
           final merged = await _repository.reconcile(
             enrollment: value,
-            active: active,
+            active: canSync,
             remote: remote,
             decisions: _decisions,
           );
@@ -511,14 +612,13 @@ final nearbySyncProvider = Provider<NearbySyncController>((ref) {
         }
       },
     ),
+    billing: ref.watch(monetizationServiceProvider),
   );
   void update() {
     final auth = ref.read(authStateProvider);
-    final paid = ref.read(monetizationStateProvider).asData?.value;
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     final authorized =
-        (auth == AuthState.unlocked || auth == AuthState.notConfigured) &&
-        paid?.allowsFeature(MonetizationFeature.migrationImportExport) == true;
+        auth == AuthState.unlocked || auth == AuthState.notConfigured;
     controller.setAllowed(
       allowed: authorized && lifecycle == AppLifecycleState.resumed,
       transient: authorized && lifecycle == AppLifecycleState.inactive,
@@ -528,7 +628,11 @@ final nearbySyncProvider = Provider<NearbySyncController>((ref) {
   final lifecycle = AppLifecycleListener(onStateChange: (_) => update());
   ref
     ..listen(authStateProvider, (_, _) => update())
-    ..listen(monetizationStateProvider, (_, _) => update())
+    ..listen(
+      monetizationStateProvider,
+      (before, next) =>
+          controller.billingChanged(before?.asData?.value, next.asData?.value),
+    )
     ..onDispose(lifecycle.dispose)
     ..onDispose(controller.dispose);
   update();

@@ -9,9 +9,11 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../app/theme.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/services/monetization_service.dart';
+import '../../domain/services/nearby_sync_controller.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../widgets/premium_badge.dart';
 import '../widgets/system_vertical_bar.dart';
+import 'settings/settings_system_sections.dart';
 
 final _privacyPolicyUri = Uri.parse(
   'https://github.com/depollsoft/MonkeySSH/blob/main/docs/privacy-policy.md',
@@ -327,6 +329,17 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
             ],
             const SizedBox(height: 20),
             _SubscriptionLegalCard(
+              shared: state.usesNearbyPro,
+              onNearby: supportsNearbyTextPairing
+                  ? () => Navigator.of(context).push<void>(
+                      MaterialPageRoute(
+                        builder: (_) => Scaffold(
+                          appBar: AppBar(title: const Text('Import & Export')),
+                          body: const SafeArea(child: TransferSettingsBody()),
+                        ),
+                      ),
+                    )
+                  : null,
               onOpenPrivacyPolicy: () =>
                   _openLegalUrl(_privacyPolicyUri, 'the privacy policy'),
               onOpenTermsOfUse:
@@ -430,7 +443,8 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
                                   MonetizationBillingPeriod.annual
                               ? annualSavingsPercent
                               : null,
-                          hasAnyActiveSubscription: state.isProUnlocked,
+                          hasAnyActiveSubscription:
+                              state.entitlements.proUnlocked,
                           isBusy: isBusy,
                           canManageSubscription: manageSubscriptionUrl != null,
                           onSelect: () => _purchasePro(offer.id),
@@ -441,97 +455,99 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
                     .toList(growable: false),
               ),
             ],
-            const SizedBox(height: 24),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      priceLabel,
-                      style: FluttyTheme.displayMono(
-                        fontSize: 22,
-                        fontWeight: FontWeight.w700,
-                        color: colorScheme.onSurface,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    if (priceDetailLabel case final detail?) ...[
-                      Text(detail, style: priceCardTextStyle),
-                      const SizedBox(height: 8),
-                    ],
-                    if (introductoryOfferLabel case final intro?) ...[
-                      _UpgradeBanner(
-                        message: intro,
-                        backgroundColor: colorScheme.primaryContainer,
-                        foregroundColor: colorScheme.onPrimaryContainer,
-                        compact: true,
-                      ),
-                      const SizedBox(height: 8),
-                    ],
-                    Text(
-                      state.isProUnlocked
-                          ? isLifetimeUnlocked
-                                ? 'You already own MonkeySSH Pro Lifetime. If an older monthly or annual subscription is still active, manage it in ${_storefrontLabel()} to cancel future renewals.'
-                                : switch (state.activeOffer) {
-                                    final activeOffer? =>
-                                      '${activeOffer.planLabel} is active on this device.',
-                                    null => 'MonkeySSH Pro is already unlocked on this device.',
-                                  }
-                          : 'One connected native chat is free. You can restore purchases or manage your plan from Settings.',
-                      style: priceCardEmphasisStyle,
-                    ),
-                    if (state.lastError case final error?
-                        when error.isNotEmpty) ...[
-                      const SizedBox(height: 12),
+            if (!supportsNearbyTextPairing) ...[
+              const SizedBox(height: 24),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
                       Text(
-                        error,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colorScheme.error,
+                        priceLabel,
+                        style: FluttyTheme.displayMono(
+                          fontSize: 22,
+                          fontWeight: FontWeight.w700,
+                          color: colorScheme.onSurface,
                         ),
                       ),
-                    ],
-                    if (!isBusy &&
-                        !isLifetimeUnlocked &&
-                        state.offers.isEmpty &&
-                        state.billingAvailability !=
-                            MonetizationBillingAvailability.unsupported) ...[
-                      const SizedBox(height: 12),
-                      OutlinedButton.icon(
-                        onPressed: () => unawaited(
-                          ref
-                              .read(monetizationServiceProvider)
-                              .refreshCatalog(),
+                      const SizedBox(height: 8),
+                      if (priceDetailLabel case final detail?) ...[
+                        Text(detail, style: priceCardTextStyle),
+                        const SizedBox(height: 8),
+                      ],
+                      if (introductoryOfferLabel case final intro?) ...[
+                        _UpgradeBanner(
+                          message: intro,
+                          backgroundColor: colorScheme.primaryContainer,
+                          foregroundColor: colorScheme.onPrimaryContainer,
+                          compact: true,
                         ),
-                        icon: const Icon(Icons.refresh),
-                        label: const Text('Retry'),
+                        const SizedBox(height: 8),
+                      ],
+                      Text(
+                        state.isProUnlocked
+                            ? isLifetimeUnlocked
+                                  ? 'You already own MonkeySSH Pro Lifetime. If an older monthly or annual subscription is still active, manage it in ${_storefrontLabel()} to cancel future renewals.'
+                                  : switch (state.activeOffer) {
+                                      final activeOffer? =>
+                                        '${activeOffer.planLabel} is active on this device.',
+                                      null => 'MonkeySSH Pro is already unlocked on this device.',
+                                    }
+                            : 'One connected native chat is free. You can restore purchases or manage your plan from Settings.',
+                        style: priceCardEmphasisStyle,
                       ),
+                      if (state.lastError case final error?
+                          when error.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        Text(
+                          error,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: colorScheme.error,
+                          ),
+                        ),
+                      ],
+                      if (!isBusy &&
+                          !isLifetimeUnlocked &&
+                          state.offers.isEmpty &&
+                          state.billingAvailability !=
+                              MonetizationBillingAvailability.unsupported) ...[
+                        const SizedBox(height: 12),
+                        OutlinedButton.icon(
+                          onPressed: () => unawaited(
+                            ref
+                                .read(monetizationServiceProvider)
+                                .refreshCatalog(),
+                          ),
+                          icon: const Icon(Icons.refresh),
+                          label: const Text('Retry'),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(height: 20),
-            OutlinedButton(
-              onPressed: isBusy ? null : _restorePurchases,
-              child: Text(
-                _restoreInProgress ? 'Working...' : 'Restore purchases',
+              const SizedBox(height: 20),
+              OutlinedButton(
+                onPressed: isBusy ? null : _restorePurchases,
+                child: Text(
+                  _restoreInProgress ? 'Working...' : 'Restore purchases',
+                ),
               ),
-            ),
-            TextButton(
-              onPressed: isBusy || manageSubscriptionUrl == null
-                  ? null
-                  : _openManageSubscriptions,
-              style: TextButton.styleFrom(
-                foregroundColor: colorScheme.onSurface,
+              TextButton(
+                onPressed: isBusy || manageSubscriptionUrl == null
+                    ? null
+                    : _openManageSubscriptions,
+                style: TextButton.styleFrom(
+                  foregroundColor: colorScheme.onSurface,
+                ),
+                child: Text(
+                  isLifetimeUnlocked
+                      ? 'Manage existing subscription'
+                      : 'Manage subscription',
+                ),
               ),
-              child: Text(
-                isLifetimeUnlocked
-                    ? 'Manage existing subscription'
-                    : 'Manage subscription',
-              ),
-            ),
+            ],
             if (state.debugUnlockAvailable) ...[
               const SizedBox(height: 24),
               SwitchListTile(
@@ -555,10 +571,14 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
 
 class _SubscriptionLegalCard extends StatelessWidget {
   const _SubscriptionLegalCard({
+    required this.shared,
+    required this.onNearby,
     required this.onOpenPrivacyPolicy,
     this.onOpenTermsOfUse,
   });
 
+  final bool shared;
+  final VoidCallback? onNearby;
   final VoidCallback onOpenPrivacyPolicy;
   final VoidCallback? onOpenTermsOfUse;
 
@@ -574,26 +594,45 @@ class _SubscriptionLegalCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'subscription details',
+              onNearby == null
+                  ? 'subscription details'
+                  : defaultTargetPlatform == TargetPlatform.linux
+                  ? 'Pro on Linux'
+                  : 'Pro on Windows',
               style: FluttyTheme.displayMono(
                 fontSize: 15,
                 color: theme.colorScheme.onSurface,
               ),
             ),
             const SizedBox(height: 8),
-            Text(
-              'MonkeySSH Pro subscriptions are auto-renewable. Monthly plans '
-              'renew every month and annual plans renew every year. Prices are '
-              'shown on the plan cards below and load from your storefront.',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: colorScheme.onSurfaceVariant,
+            if (shared)
+              const Text(
+                'Pro is shared through Nearby sync. Sync with a device that has a current purchase at least once every 30 days.',
               ),
-            ),
+            if (onNearby != null && !shared)
+              const Text(
+                'Start a Nearby sync group on your phone, tablet or Mac with MonkeySSH Pro. Join it on this computer to share Pro and your saved SSH library.',
+              ),
+            if (onNearby == null)
+              Text(
+                'MonkeySSH Pro subscriptions are auto-renewable. Monthly plans '
+                'renew every month and annual plans renew every year. Prices are '
+                'shown on the plan cards below and load from your storefront.',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
             const SizedBox(height: 12),
             Wrap(
               spacing: 8,
               runSpacing: 8,
               children: [
+                if (onNearby != null)
+                  FilledButton.icon(
+                    onPressed: onNearby,
+                    icon: const Icon(Icons.devices_rounded),
+                    label: const Text('Open Nearby sync'),
+                  ),
                 TextButton.icon(
                   onPressed: onOpenPrivacyPolicy,
                   icon: const Icon(Icons.privacy_tip_outlined),

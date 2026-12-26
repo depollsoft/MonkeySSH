@@ -11,7 +11,6 @@ import '../../../domain/services/auth_service.dart';
 import '../../../domain/services/nearby_group.dart';
 import '../../../domain/services/nearby_sync_controller.dart';
 import '../../widgets/premium_access.dart';
-import '../../widgets/premium_badge.dart';
 import '../../widgets/public_key_share_sheet.dart';
 import '../transfer_screen.dart';
 import 'initial_sync_dialog.dart';
@@ -40,8 +39,8 @@ class NearbySyncSettings extends ConsumerWidget {
           sync.problem,
           receipt,
         )) {
-          (false, _, _, _) => 'Paused · MonkeySSH Pro required',
           (_, true, _, _) => 'Checking nearby devices…',
+          (false, _, _, _) => 'Library sync paused. Open MonkeySSH on a paired device with Pro to renew access.',
           (_, _, final String error, _) => error,
           (_, _, _, final DateTime time) =>
             'Last device reply at ${TimeOfDay.fromDateTime(time).format(context)}',
@@ -54,22 +53,22 @@ class NearbySyncSettings extends ConsumerWidget {
               ListTile(
                 leading: const Icon(Icons.devices_rounded, size: 22),
                 title: const Text('Nearby sync'),
-                subtitle: const Text(
-                  'Sync over a local network while both apps are active.',
+                subtitle: Text(
+                  hasAccess
+                      ? 'Sync over a local network while both apps are active.'
+                      : 'Join your group to share Pro and sync your library.',
                 ),
-                trailing: hasAccess
-                    ? const Icon(Icons.chevron_right_rounded)
-                    : const PremiumBadge(),
+                trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => unawaited(_pair(context, ref, sync)),
               )
             else ...[
               ListTile(
                 leading: const Icon(Icons.sync_rounded, size: 22),
-                title: const Text('Sync now'),
+                title: Text(hasAccess ? 'Sync now' : 'Check for Pro'),
                 subtitle: Text(status),
-                onTap: !hasAccess || sync.checking ? null : sync.syncNow,
+                onTap: sync.checking ? null : sync.syncNow,
               ),
-              if (conflict != null)
+              if (hasAccess && conflict != null)
                 ListTile(
                   leading: const Icon(Icons.difference_outlined, size: 22),
                   title: const Text('Review conflicting edits'),
@@ -115,11 +114,12 @@ class NearbySyncSettings extends ConsumerWidget {
                           }
                         },
                 ),
-              ListTile(
-                leading: const Icon(Icons.qr_code_rounded, size: 22),
-                title: const Text('Pair another device'),
-                onTap: () => unawaited(_pair(context, ref, sync)),
-              ),
+              if (hasAccess)
+                ListTile(
+                  leading: const Icon(Icons.qr_code_rounded, size: 22),
+                  title: const Text('Pair another device'),
+                  onTap: () => unawaited(_pair(context, ref, sync)),
+                ),
               ListTile(
                 leading: const Icon(Icons.link_off_rounded, size: 22),
                 title: const Text('Leave sync group'),
@@ -139,7 +139,7 @@ class NearbySyncSettings extends ConsumerWidget {
         scrollable: true,
         title: const Text('Stop syncing this device?'),
         content: const Text(
-          'Your data stays on this device. Other devices can still sync with each other. To revoke a lost code, start a new group on all your remaining devices.',
+          'Your library stays on this device. You stop sharing Pro with this group. Devices that are offline may keep shared access for up to 30 days. To revoke a lost code, start a new group on all your remaining devices.',
         ),
         actions: [
           TextButton(
@@ -194,14 +194,6 @@ class NearbySyncSettings extends ConsumerWidget {
     WidgetRef ref,
     NearbySyncController sync,
   ) async {
-    final access = await requireMonetizationFeatureAccess(
-      context: context,
-      ref: ref,
-      feature: MonetizationFeature.migrationImportExport,
-      blockedAction: 'Sync paired devices',
-      blockedOutcome: 'Unlock Pro to sync your encrypted library over Wi-Fi.',
-    );
-    if (!access || !context.mounted) return;
     try {
       final existing = sync.enabled;
       final action = existing
@@ -215,16 +207,17 @@ class NearbySyncSettings extends ConsumerWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     const Text(
-                      'Paired devices share hosts, passwords, private keys, snippets, and forwarding rules while active on the same local network. Edits and deletions travel both ways.\n\n'
-                      'Use only your own devices. Save an encrypted backup before pairing.',
+                      'Paired devices share Pro, hosts, passwords, private keys, snippets, and forwarding rules on the same local network. Edits and deletions travel both ways.\n\n'
+                      'Use only your own devices. Shared Pro lasts up to 30 days after the last purchase check. Save an encrypted backup before pairing.',
                     ),
                     const SizedBox(height: 12),
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.qr_code_scanner_rounded),
-                      title: const Text('Scan code'),
-                      onTap: () => Navigator.pop(context, _Action.scan),
-                    ),
+                    if (!supportsNearbyTextPairing)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.qr_code_scanner_rounded),
+                        title: const Text('Scan code'),
+                        onTap: () => Navigator.pop(context, _Action.scan),
+                      ),
                     ListTile(
                       contentPadding: EdgeInsets.zero,
                       leading: const Icon(Icons.keyboard_outlined),
@@ -239,14 +232,26 @@ class NearbySyncSettings extends ConsumerWidget {
                     onPressed: () => Navigator.pop(context),
                     child: const Text('Cancel'),
                   ),
-                  FilledButton(
-                    onPressed: () => Navigator.pop(context, _Action.create),
-                    child: const Text('Start group'),
-                  ),
+                  if (hasAccess || !supportsNearbyTextPairing)
+                    FilledButton(
+                      onPressed: () => Navigator.pop(context, _Action.create),
+                      child: const Text('Start group'),
+                    ),
                 ],
               ),
             );
       if (action == null || !context.mounted) return;
+      if (action == _Action.create) {
+        final access = await requireMonetizationFeatureAccess(
+          context: context,
+          ref: ref,
+          feature: MonetizationFeature.migrationImportExport,
+          blockedAction: 'Start a sync group',
+          blockedOutcome:
+              'Unlock Pro to sync your encrypted library over Wi-Fi.',
+        );
+        if (!access || !context.mounted) return;
+      }
       String? joiningCode;
       if (action != _Action.create) {
         final route = DialogRoute<String>(
@@ -355,7 +360,9 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
   bool _showText = false;
   _SpokenCode _spoken = _SpokenCode.hidden;
   bool _acknowledged = false;
-  final _mac = defaultTargetPlatform == TargetPlatform.macOS;
+  final _desktop =
+      defaultTargetPlatform == TargetPlatform.macOS ||
+      supportsNearbyTextPairing;
 
   @override
   void initState() {
@@ -378,10 +385,10 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
       },
     );
     widget.sync.addListener(_checkAccess);
-    // AppKit has no reliable window capture exclusion. Require an explicit
-    // acknowledgement on Mac before showing a secret or mounting the camera.
+    // Require an explicit acknowledgement on desktop before displaying
+    // a secret or mounting the camera.
     // The two mobile runners continue to require their native protection.
-    if (_mac) return;
+    if (_desktop) return;
     _privacy.setMethodCallHandler((call) async {
       if (mounted && call.method == 'canDisplay') {
         _captureChanged = true;
@@ -430,7 +437,7 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
 
   @override
   void dispose() {
-    if (!_mac) {
+    if (!_desktop) {
       _privacy.setMethodCallHandler(null);
       _privacy.invokeMethod<bool>('protect', false).ignore();
     }
@@ -443,19 +450,19 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
   // platform preview until the same protection as the QR is in effect.
   bool get _visible =>
       _foreground &&
-      (_mac ? _acknowledged : _private) &&
+      (_desktop ? _acknowledged : _private) &&
       widget.sync.canPair &&
       widget.sync.enabled == (widget.code != null);
 
   @override
   Widget build(BuildContext context) {
     final code = widget.code;
-    if (_mac && !_visible) {
+    if (_desktop && !_visible) {
       return AlertDialog(
         scrollable: true,
         title: const Text('Keep your pairing code private'),
         content: const Text(
-          'Stop screen sharing and recording before continuing. macOS can capture the code or camera preview. Anyone with the code can access your saved SSH keys.',
+          'Stop screen sharing and recording before continuing. Screenshots can reveal your pairing code. Anyone with the code can access your saved SSH keys.',
         ),
         actions: [
           TextButton(

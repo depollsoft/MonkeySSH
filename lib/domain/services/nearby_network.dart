@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:bonsoir/bonsoir.dart';
+import 'package:flutter/services.dart';
 
 import 'nearby_group.dart';
+import 'nearby_pro.dart';
 import 'sync_snapshot.dart';
 
 /// The listener and DNS-SD registration need a fresh LAN address.
@@ -71,17 +73,33 @@ class NearbyNetwork {
   int _incoming = 0;
   bool _opening = false;
 
+  /// Match both classic and predictable Linux Ethernet and WLAN names.
+  /// The sysfs device link excludes container bridges and virtual peers.
+  static bool linuxLanInterface(String name, {required bool hasDevice}) =>
+      hasDevice &&
+      RegExp(r'^(?:eth[0-9]+|(?:en|wl)[a-zA-Z0-9_.-]+)$').hasMatch(name);
+
   static Future<InternetAddress> _lanAddress() async {
     // Mobile devices can expose private cellular addresses too. Never
     // listen on all interfaces or fall back to cellular when Wi-Fi is off.
     final interfaces = await NetworkInterface.list(
       type: InternetAddressType.IPv4,
     );
+    final windowsLan = Platform.isWindows
+        ? await const MethodChannel('xyz.depollsoft.monkeyssh/nearby')
+                  .invokeListMethod<int>('lanInterfaces') ??
+              const <int>[]
+        : null;
     for (final interface in interfaces) {
-      if (!RegExp(r'^(en|eth|wlan|ap|bridge)[0-9]+$')
-          .hasMatch(interface.name)) {
-        continue;
-      }
+      final name = interface.name;
+      final lan = Platform.isLinux
+          ? linuxLanInterface(
+              name,
+              hasDevice: Directory('/sys/class/net/$name/device').existsSync(),
+            )
+          : windowsLan?.contains(interface.index) ??
+                RegExp(r'^(en|eth|wlan|ap|bridge)[0-9]+$').hasMatch(name);
+      if (!lan) continue;
       for (final address in interface.addresses) {
         if (_private(address)) return address;
       }
@@ -203,7 +221,7 @@ class NearbyNetwork {
     InternetAddress? address;
     try {
       address = await _address();
-    } on SocketException {
+    } on Exception {
       // Losing the interface also invalidates the current registration.
     }
     if (_closed) return;
@@ -342,6 +360,7 @@ class NearbyNetwork {
     if (!initiator) _incoming++;
     var authenticated = false;
     var preview = false;
+    var paused = false;
     try {
       await group.exchange(
         socket,
@@ -352,11 +371,13 @@ class NearbyNetwork {
         active: () => !_closed,
         onAuthenticated: () => authenticated = true,
         onPreview: () => preview = true,
+        onPaused: () => paused = true,
         onPreviewFailure: (error) {
           if (!_closed) onError(error);
         },
       );
-      if (!_closed && !preview) onReceipt();
+      if (!_closed && !preview && !paused) onReceipt();
+      if (!_closed && paused && group.previewOnly) onError(const NoNearbyPro());
     } on Object catch (error) {
       // Previewing or cancelling a join must not change a member's status.
       // A lost connection only means that member didn't finish replying.

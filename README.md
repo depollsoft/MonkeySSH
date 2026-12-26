@@ -100,9 +100,12 @@ Core SSH, terminal, SFTP, the agent window mode choice, and one connected native
 
 ## Backup and sync
 
-On Mac, iPhone, iPad and Android, open **Settings → Import & Export → Nearby sync**.
-Start a group on one device. On each additional device, choose **Scan code**
-or **Enter code**. For camera-free pairing, choose **Show text code** on
+On Mac, iPhone, iPad, Android, Windows or Linux, open **Settings → Import & Export → Nearby sync**.
+Start a group on a device with Pro. Your other devices can join to share Pro
+and the library, including passwords and private keys. Keep at least one
+purchase device syncing with the group every 30 days. On each additional
+device, choose **Scan code** or **Enter code** (Windows and Linux use **Enter code**).
+For camera-free pairing, choose **Show text code** on
 the device displaying the QR. Select **Preview libraries** to compare item
 counts. Merge both libraries or confirm which one should replace the other.
 Keep MonkeySSH active on the same local network
@@ -117,7 +120,19 @@ Firebase Analytics and Crashlytics are compiled only into telemetry-enabled buil
 
 ## Platforms
 
-Store releases target iPhone, iPhone Duo, iPad, Android, and macOS (Mac App Store and TestFlight). The repository also carries Windows, Linux, and web targets.
+Store releases target iPhone, iPhone Duo, iPad, Android, and macOS (Mac App Store and TestFlight).
+
+Download desktop builds from [GitHub Releases](https://github.com/depollsoft/MonkeySSH/releases/latest).
+Choose the **Windows x64 installer** for a Start menu entry, or extract the entire
+portable ZIP and run `monkeyssh.exe`. On **Linux x64**, install the `.deb`
+with `sudo apt install ./MonkeySSH-1.2.3-linux-amd64.deb` (substitute the
+downloaded filename), or make the AppImage executable and run it. The Linux
+build targets Ubuntu 24.04 and compatible systems. It uses GTK 3, a desktop
+Secret Service keyring and Avahi for Nearby sync.
+
+See [desktop verification and setup](docs/deployment.md#desktop-downloads)
+to check a package before installing it. To update, download the new version
+and rerun the installer or replace the extracted bundle or AppImage.
 
 ## Development
 
