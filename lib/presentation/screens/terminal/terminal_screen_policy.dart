@@ -1673,12 +1673,18 @@ final _terminalLinkPattern = RegExp(
   caseSensitive: false,
 );
 
-final _terminalFilePathPattern = RegExp(
-  r'''(?:[A-Za-z]:[\\/](?:[^\s<>"'$#&|;]+)?|~(?:/[^\s<>"'$#&|;]+)?|/(?:[^\s<>"'$#&|;]+)|\.\.?/(?:[^\s<>"'$#&|;]+)|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)''',
+/// Matches what may be a file path.
+///
+/// A relative path is only tried at the start of a word. Trying it at every
+/// character finds nothing more, since the rest of a word fails where the word
+/// does, but takes quadratic time in a long word such as a hex dump or a token.
+@visibleForTesting
+final terminalFilePathPattern = RegExp(
+  r'''(?:[A-Za-z]:[\\/](?:[^\s<>"'$#&|;]+)?|~(?:/[^\s<>"'$#&|;]+)?|/(?:[^\s<>"'$#&|;]+)|\.\.?/(?:[^\s<>"'$#&|;]+)|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)''',
 );
 
 final _terminalFilePathLineSuffixPattern = RegExp(
-  r'''(?:[A-Za-z]:[\\/](?:[^\s<>"'$#&|;]+)?|~(?:/[^\s<>"'$#&|;]+)?/?|/(?:[^\s<>"'$#&|;]+)?|\.\.?/(?:[^\s<>"'$#&|;]+)?|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?)$''',
+  r'''(?:[A-Za-z]:[\\/](?:[^\s<>"'$#&|;]+)?|~(?:/[^\s<>"'$#&|;]+)?/?|/(?:[^\s<>"'$#&|;]+)?|\.\.?/(?:[^\s<>"'$#&|;]+)?|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?)$''',
 );
 
 // A wrapped `L360:430` range only follows an extension (`main.dartL360:430`);
@@ -2459,7 +2465,7 @@ bool _startsFreshTerminalFilePathLine(String text) =>
     text.startsWith('../');
 
 String? _leadingTerminalFilePathCandidate(String text) {
-  final match = _terminalFilePathPattern.matchAsPrefix(text);
+  final match = terminalFilePathPattern.matchAsPrefix(text);
   if (match == null) {
     return null;
   }
@@ -2615,7 +2621,7 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
             (previousIsBareOrSingleSegmentRootSlash &&
                 !previousHasWordContext)) &&
         trimmedNextText.startsWith('/')) {
-      final nextTokenMatch = _terminalFilePathPattern.matchAsPrefix(
+      final nextTokenMatch = terminalFilePathPattern.matchAsPrefix(
         trimmedNextText,
       );
       if (nextTokenMatch != null) {
@@ -3046,9 +3052,7 @@ List<TerminalPathMatch> detectTerminalFilePathMatches(
 ) {
   final detectedPaths = <TerminalPathMatch>[];
 
-  for (final match in _terminalFilePathPattern.allMatches(
-    normalizedText.text,
-  )) {
+  for (final match in terminalFilePathPattern.allMatches(normalizedText.text)) {
     final previousCharacter = match.start == 0
         ? null
         : normalizedText.text.substring(match.start - 1, match.start);
