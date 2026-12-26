@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:crypto/crypto.dart' show sha256;
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
@@ -112,6 +114,7 @@ class _Gateway implements PushMessagingGateway {
     required String platform,
     String? deviceId,
     bool appNotifications = false,
+    String? liveActivityToken,
   }) => throw UnimplementedError();
 
   @override
@@ -338,6 +341,40 @@ void registerAppPushNotificationBridgeTests() {
       await tester.pumpAndSettle();
       expect(find.text('home connections'), findsOneWidget);
     });
+
+    testWidgets('a Live Activity opens only a matching delivered push', (
+      tester,
+    ) async {
+      final notifications = _ActivityNotifications()
+        ..delivered = [
+          const DeliveredNotification.remote('collapse', 'sealed'),
+        ];
+      final (_, _, router) = await _pump(
+        tester,
+        target: target,
+        notifications: notifications,
+      );
+      Future<void> tap(String payload) async {
+        final digest = sha256.convert(payload.codeUnits);
+        await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+          SystemChannels.navigation.name,
+          SystemChannels.navigation.codec.encodeMethodCall(
+            MethodCall('pushRouteInformation', <String, Object?>{
+              'location': 'monkeyssh://activity/$digest',
+              'state': null,
+            }),
+          ),
+          (_) {},
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await tap('no-longer-delivered');
+      expect(router.state.uri.toString(), '/');
+      await tap('sealed');
+      expect(router.state.uri.queryParameters['tmuxWindowId'], '@3');
+      expect(router.state.uri.queryParameters['connectionId'], '21');
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     testWidgets('a cold-start tap is routed once the app is ready', (
       tester,

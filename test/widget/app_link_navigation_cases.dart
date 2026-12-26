@@ -111,6 +111,7 @@ class _PushGateway implements PushMessagingGateway {
     required String platform,
     String? deviceId,
     bool appNotifications = false,
+    String? liveActivityToken,
   }) => throw UnimplementedError();
 
   @override

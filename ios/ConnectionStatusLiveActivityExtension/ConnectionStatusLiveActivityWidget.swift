@@ -1,4 +1,5 @@
 import ActivityKit
+import CryptoKit
 import SwiftUI
 import UIKit
 import WidgetKit
@@ -7,65 +8,156 @@ import WidgetKit
 struct ConnectionStatusLiveActivityWidget: Widget {
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: ConnectionStatusAttributes.self) { context in
-      VStack(alignment: .leading, spacing: 8) {
-        HStack(alignment: .firstTextBaseline) {
-          HStack(spacing: 8) {
-            monkeyLogo(size: 20)
-            Text("\(context.state.connectionCount) active")
-              .font(.headline)
-          }
-          Spacer()
-          Text(connectionStatusSummary(for: context.state))
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.trailing)
+      let summary = Summary(context)
+      VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 8) {
+          monkeyLogo(size: 20)
+          Text(summary.title)
+            .font(.headline)
+            .lineLimit(2)
+            .privacySensitive(summary.isEvent)
+          Spacer(minLength: 4)
+          statusBadge(summary)
         }
-
-        Text("Showing the last known SSH status")
-          .font(.caption)
+        Text(summary.detail)
+          .font(.subheadline)
           .foregroundStyle(.secondary)
+          .lineLimit(2)
+          .privacySensitive(summary.isEvent)
       }
+      .foregroundStyle(.white)
       .padding()
+      .widgetURL(summary.url)
       .activityBackgroundTint(Color.black)
       .activitySystemActionForegroundColor(Color.green)
     } dynamicIsland: { context in
-      DynamicIsland {
+      let summary = Summary(context)
+      return DynamicIsland {
         DynamicIslandExpandedRegion(.leading) {
-          HStack(spacing: 8) {
-            monkeyLogo(size: 24, style: .dynamicIsland)
-            VStack(alignment: .leading, spacing: 4) {
-              Text("SSH")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-              Text("\(context.state.connectionCount) active")
-                .font(.headline)
-            }
+          HStack(spacing: 6) {
+            monkeyLogo(size: 22, style: .dynamicIsland)
+            Text("MonkeySSH").font(.caption.bold())
           }
         }
         DynamicIslandExpandedRegion(.trailing) {
-          Text(connectionStatusSummary(for: context.state))
-            .font(.caption)
-            .multilineTextAlignment(.trailing)
-            .lineLimit(2)
+          statusBadge(summary)
         }
         DynamicIslandExpandedRegion(.bottom) {
-          Text("Showing the last known SSH status")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
-            .frame(maxWidth: .infinity, alignment: .leading)
+          VStack(alignment: .leading, spacing: 3) {
+            Text(summary.title).font(.headline).lineLimit(1)
+            Text(summary.detail)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .lineLimit(2)
+          }
+          .privacySensitive(summary.isEvent)
+          .frame(maxWidth: .infinity, alignment: .leading)
         }
       } compactLeading: {
-        monkeyLogo(size: 32, style: .dynamicIsland)
+        monkeyLogo(size: 28, style: .dynamicIsland)
       } compactTrailing: {
-        Text("\(context.state.connectionCount)")
-          .font(.caption2.bold())
+        HStack(spacing: 2) {
+          if let symbol = summary.symbol {
+            Image(systemName: symbol).foregroundStyle(summary.tint)
+          }
+          if let count = summary.count {
+            Text("\(count)").monospacedDigit()
+          }
+        }
+        .font(.caption.bold())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(summary.title))
+        .privacySensitive(summary.isEvent)
       } minimal: {
-        monkeyLogo(
-          size: 32,
-          style: .dynamicIsland,
-          accessibilityLabel: "MonkeySSH"
-        )
+        if let symbol = summary.symbol {
+          Image(systemName: symbol)
+            .foregroundStyle(summary.tint)
+            .accessibilityLabel(Text(summary.title))
+            .privacySensitive(summary.isEvent)
+        } else {
+          monkeyLogo(size: 28, style: .dynamicIsland, accessibilityLabel: "MonkeySSH")
+        }
+      }
+      .widgetURL(summary.url)
+    }
+  }
+
+  private func statusBadge(_ summary: Summary) -> some View {
+    HStack(spacing: 4) {
+      if let symbol = summary.symbol {
+        Image(systemName: symbol).foregroundStyle(summary.tint)
+      }
+      if let date = summary.date {
+        Text(date, style: .relative).monospacedDigit()
+      } else {
+        Text(summary.badge)
+      }
+    }
+    .font(.caption)
+    .lineLimit(1)
+    .layoutPriority(1)
+  }
+
+  private struct Summary {
+    var title = "MonkeySSH"
+    var detail = "Open MonkeySSH for current status"
+    var badge = "SSH"
+    var url: URL?
+    var symbol: String?
+    var tint = Color.green
+    var count: Int?
+    var date: Date?
+    var isEvent: Bool { date != nil }
+
+    init(_ context: ActivityViewContext<ConnectionStatusAttributes>) {
+      let state = context.state
+      if let total = state.connectionCount, let connected = state.connectedCount {
+        let waiting = state.waitingCount ?? 0
+        let working = state.workingCount ?? 0
+        badge = connected == total ? "\(total) connected" : "\(connected)/\(total) connected"
+        title = [waiting > 0 ? "\(waiting) waiting on you" : nil,
+                 working > 0 ? "\(working) working" : nil]
+          .compactMap { $0 }.joined(separator: " · ")
+        if title.isEmpty { title = total == 1 ? "1 SSH connection" : "\(total) SSH connections" }
+        detail = "Last known SSH status"
+        count = waiting > 0 ? waiting : (working > 0 ? working : total)
+        if waiting > 0 {
+          symbol = "exclamationmark.bubble.fill"
+          tint = .orange
+        } else if working > 0 {
+          symbol = "gearshape.fill"
+        }
+        return
+      }
+
+      // ActivityKit replaces the entire snapshot. Never infer connection
+      // counts from an event or show details after the relay's stale date.
+      symbol = "clock"
+      tint = .secondary
+      if #available(iOS 16.2, *), context.isStale { return }
+      guard let payload = state.payload, let timestamp = state.updatedAt,
+        let group = PushNotificationContextKeychain.accessGroup(),
+        let data = PushNotificationContextKeychain.read(accessGroup: group),
+        let preferences = PushNotificationContext(json: data),
+        let event = PushNotificationPresentation.liveActivity(payload: payload, context: preferences)
+      else { return }
+      // A link can select a delivered push, never supply its own target.
+      let digest = SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
+      url = URL(string: "monkeyssh://activity/\(digest)")
+      tint = .green
+      title = event.text.title
+      detail = event.text.body
+      date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+      switch event.kind {
+      case .permission:
+        symbol = "hand.raised.fill"
+        tint = .orange
+      case .input:
+        symbol = "questionmark.bubble.fill"
+        tint = .orange
+      case .finished: symbol = "checkmark.circle.fill"
+      case .alert: symbol = "bell.fill"
+      case .clear, .test: break
       }
     }
   }
@@ -187,14 +279,5 @@ struct ConnectionStatusLiveActivityWidget: Widget {
       ? "DynamicIslandMonkeyMonochromePrivate"
       : "DynamicIslandMonkeyMonochrome"
     return MonkeyLogoAssetAvailability.assetNameIfAvailable(assetName)
-  }
-
-  private func connectionStatusSummary(
-    for state: ConnectionStatusAttributes.ContentState
-  ) -> String {
-    if state.connectedCount == state.connectionCount {
-      return "All sessions connected"
-    }
-    return "\(state.connectedCount)/\(state.connectionCount) connected"
   }
 }
