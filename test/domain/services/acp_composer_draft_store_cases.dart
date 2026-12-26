@@ -313,6 +313,29 @@ void registerDomainServicesAcpComposerDraftStoreTests() {
       expect(opened.notice?.fromEarlierRun, isTrue);
     });
 
+    test(
+      'a row saved before names were kept still counts its losses',
+      () async {
+        await settings.setString(
+          _draftKey,
+          jsonEncode({
+            'savedAt': now.millisecondsSinceEpoch,
+            'v': kAcpSavedComposerDraftVersion,
+            'text': 'older row',
+            'attachments': <Object>[],
+            'unsaved': 2,
+          }),
+        );
+
+        final opened = await store().open(_identity);
+        expect(opened.draft.text, 'older row');
+        expect(
+          opened.notice,
+          const AcpRestoredDraftNotice(unavailableAttachmentCount: 2),
+        );
+      },
+    );
+
     test('the loss is reported once; the next launch restores what is left '
         'without repeating it', () async {
       await store().save(
