@@ -53,7 +53,6 @@ import 'package:monkeyssh/domain/services/terminal_command_mark_tracker.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/domain/services/wifi_network_service.dart';
-import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
@@ -1395,71 +1394,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(script, contains(r'$__flBuf=[byte[]]::new(2)'));
       expect(script, contains(r'OpenStandardInput().ReadAsync($__flBuf,0,1)'));
       expect(script, contains(r'if($__flEnded.Wait(500)){break}'));
+      // Every poll of the WMI-backed cmdlet loads the host's WMI service.
+      expect(script, isNot(contains('Get-NetTCPConnection')));
+      expect(script, contains('GetActiveTcpListeners()'));
     });
-
-    test('Windows watcher exits when its channel sends EOF', () async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion)
-          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-      final session = _testSession(
-        client,
-        connectionId: 7,
-        hostname: 'dev.example.com',
-      );
-
-      // Windows OpenSSH runs an exec command through `cmd.exe /c` with a
-      // pipe for stdin. Closing the stdin that Dart gives a child process
-      // does not reach the watcher, so a PowerShell harness owns the
-      // watcher's pipes and reports what it sees.
-      final command = session.buildAutomaticPortForwardWatcherCommand();
-      final harness =
-          '''
-\$psi=New-Object System.Diagnostics.ProcessStartInfo
-\$psi.FileName='cmd.exe'
-\$psi.Arguments='/c "$command"'
-\$psi.UseShellExecute=\$false
-\$psi.RedirectStandardInput=\$true
-\$psi.RedirectStandardOutput=\$true
-\$watcher=[System.Diagnostics.Process]::Start(\$psi)
-\$unavailable=\$false
-do{
-  \$line=\$watcher.StandardOutput.ReadLine()
-  if(\$line -eq '$_automaticPortDiscoveryUnavailableMarker'){\$unavailable=\$true}
-}while(\$null -ne \$line -and \$line -ne '$_automaticPortWatcherSnapshotEndMarker')
-'snapshot=' + (\$null -ne \$line)
-'unavailable=' + \$unavailable
-Start-Sleep -Seconds 2
-'aliveBeforeEof=' + (-not \$watcher.HasExited)
-\$watcher.StandardInput.Close()
-'exitedAfterEof=' + \$watcher.WaitForExit(${abandonedSshExecCloseGrace.inMilliseconds})
-if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
-''';
-      final process = await Process.start('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-EncodedCommand',
-        encodePowerShellCommand(harness),
-      ]);
-      addTearDown(
-        () => Process.run('taskkill', ['/PID', '${process.pid}', '/T', '/F']),
-      );
-      process.stderr.drain<void>().ignore();
-      final output = await process.stdout
-          .transform(utf8.decoder)
-          .join()
-          .timeout(const Duration(seconds: 30));
-
-      // Nothing changes on a quiet host, so the watcher writes nothing after
-      // its first snapshot and only stdin can tell it the channel is gone.
-      expect(const LineSplitter().convert(output), [
-        'snapshot=True',
-        'unavailable=False',
-        'aliveBeforeEof=True',
-        'exitedAfterEof=True',
-      ]);
-    }, skip: Platform.isWindows ? false : 'Needs Windows PowerShell');
 
     test('keeps shell lineage stable across reconnect connection IDs', () {
       const config = SshConnectionConfig(
@@ -2028,6 +1966,38 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
       verifyNever(() => late.stdout);
     });
 
+    testWidgets('bounds watcher starts while process roots keep changing', (
+      tester,
+    ) async {
+      final client = MockSshClient();
+      final session = _testSession(client);
+      var opens = 0;
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            opens++;
+            await Future<void>.delayed(const Duration(seconds: 3));
+            await session.updateAutomaticPortForwardProcessRoots({opens});
+            final watcher = MockSessionWithChannel();
+            when(() => watcher.done).thenAnswer((_) async {});
+            return watcher;
+          });
+
+      bool? started;
+      unawaited(
+        session
+            .startAutomaticPortForwardWatcher(generation: 0)
+            .then((value) => started = value),
+      );
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(seconds: 3));
+      expect(opens, 3);
+      expect(started, isNull);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(seconds: 3));
+      expect(started, isFalse);
+      expect(opens, 4);
+    });
+
     test(
       'reapplies the watcher snapshot when only exclusions change',
       () async {
@@ -2243,6 +2213,128 @@ if(-not \$watcher.HasExited){& taskkill.exe /PID \$watcher.Id /T /F *> \$null}
 
       expect(session.activeTunnels.single.remotePort, 4898);
       expect(session.activeTunnels.single.isShellRelated, isTrue);
+    });
+
+    group('process roots that change while a watcher opens', () {
+      // One listener, started from pane 200. Like the real script, the fake
+      // marks the descendants of the roots in the watcher's own command.
+      late List<String> watcherRoots;
+      late List<Completer<void>> openings;
+      late int openChannels;
+      late SshSession session;
+
+      void connect({String remoteVersion = 'SSH-2.0-OpenSSH_9.6'}) {
+        watcherRoots = [];
+        openings = [];
+        openChannels = 0;
+        final client = MockSshClient();
+        when(() => client.remoteVersion).thenReturn(remoteVersion);
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          invocation,
+        ) async {
+          final roots =
+              RegExp(r'''root_pids=['"]*([\d,]*)''')
+                  .firstMatch(invocation.positionalArguments.first as String)
+                  ?.group(1) ??
+              '';
+          watcherRoots.add(roots);
+          expect(++openChannels, 1, reason: 'the old channel must close');
+          final opening = Completer<void>();
+          openings.add(opening);
+          await opening.future;
+          final watcher = MockSessionWithChannel();
+          final done = Completer<void>();
+          when(() => watcher.stdout).thenAnswer(
+            (_) => Stream.multi(
+              (stdout) => stdout.add(
+                utf8.encode(
+                  '$_automaticPortWatcherSnapshotBeginMarker\n'
+                  '__monkeyssh_shell_descendant_pids__:'
+                  '${roots.contains('200') ? 42 : ''}\n'
+                  'LISTEN 0 4096 127.0.0.1:4898 0.0.0.0:* '
+                  'users:(("node",pid=42,fd=9))\n'
+                  '$_automaticPortWatcherSnapshotEndMarker\n',
+                ),
+              ),
+            ),
+          );
+          when(() => watcher.stderr).thenAnswer((_) => const Stream.empty());
+          when(() => watcher.done).thenAnswer((_) => done.future);
+          when(watcher.close).thenAnswer((_) {
+            openChannels--;
+            done.complete();
+          });
+          return watcher;
+        });
+        session = _testSession(
+          client,
+          connectionId: 7,
+          hostname: 'dev.example.com',
+        );
+        addTearDown(
+          () => session.configureAutomaticPortForwarding(enabled: false),
+        );
+      }
+
+      Future<void> finishOpening(int index) async {
+        await _waitUntil(() => openings.length > index);
+        openings[index].complete();
+      }
+
+      test('keep the forward of a pane that is back in time', () async {
+        connect();
+        await session.updateAutomaticPortForwardProcessRoots({100, 200});
+        final configured = session.configureAutomaticPortForwarding(
+          enabled: true,
+          proxyHost: 'dev-box.localhost',
+          includeHostLevelListeners: false,
+        );
+        await finishOpening(0);
+        await configured;
+        final localPort = session.activeTunnels.single.localPort;
+
+        final updated = session.updateAutomaticPortForwardProcessRoots({100});
+        await _waitUntil(() => openings.length == 2);
+        await session.updateAutomaticPortForwardProcessRoots({100, 200});
+        await finishOpening(1);
+        await finishOpening(2);
+        await updated;
+
+        expect(watcherRoots, ['100,200', '100', '100,200']);
+        expect(session.activeTunnels.single.isShellRelated, isTrue);
+        expect(session.activeTunnels.single.localPort, localPort);
+      });
+
+      test('reach the first watcher', () async {
+        connect();
+        final configured = session.configureAutomaticPortForwarding(
+          enabled: true,
+          proxyHost: 'dev-box.localhost',
+        );
+        await _waitUntil(() => openings.length == 1);
+        await session.updateAutomaticPortForwardProcessRoots({100, 200});
+        await finishOpening(0);
+        await finishOpening(1);
+        await configured;
+
+        expect(watcherRoots, ['', '100,200']);
+        expect(session.activeTunnels.single.isShellRelated, isTrue);
+      });
+
+      test('never reopen a Windows watcher', () async {
+        connect(remoteVersion: 'SSH-2.0-OpenSSH_for_Windows_9.5');
+        final configured = session.configureAutomaticPortForwarding(
+          enabled: true,
+          proxyHost: 'dev-box.localhost',
+        );
+        await _waitUntil(() => openings.length == 1);
+        await session.updateAutomaticPortForwardProcessRoots({100, 200});
+        await finishOpening(0);
+        await configured;
+
+        expect(openings, hasLength(1));
+        expect(session.automaticPortForwardWatcherActive, isTrue);
+      });
     });
 
     test(

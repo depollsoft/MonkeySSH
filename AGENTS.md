@@ -2,7 +2,10 @@
 
 - Branch from `main` and open PRs against `main`; this repository does not use a `develop` branch.
 - Use JDK 17 for Android/Gradle builds in this repo. JDK 25 fails in the Android/Kotlin toolchain with `IllegalArgumentException: 25.0.1`.
+- Analyze with `python3 scripts/dart_analyze_fast.py --fatal-infos [files]` instead of `flutter analyze`. It reports the same issues from a warm per-worktree server, in about a second instead of 5 to 40. The first call in a worktree starts the server; `--stop` ends it early. A server takes about 2 GB, so at most two run at once over all worktrees (`DART_ANALYZE_DAEMON_MAX`): a new one replaces a server idle for two minutes, or else the check runs `dart analyze`.
 - On macOS, set `JAVA_HOME="$(/usr/libexec/java_home -v 17)"` before running `flutter build ...` or `./gradlew ...` for Android.
+- Build for the iOS simulator with `FLUTTER_XCODE_ARCHS="$(uname -m)" flutter build ios --simulator ...`. Without it, Xcode compiles every file for Intel as well. `flutter run` already builds for one architecture.
+- Run targeted tests with `python3 scripts/flutter_test_fast.py` instead of `flutter test`. It takes the same arguments and runs the same tests, but keeps the compiled app between small and large tests.
 
 ## Material and Cupertino imports
 
@@ -153,6 +156,8 @@ To test a fold layout without moving the simulator's hinge, inject the fold with
 ## MonkeyMux Go tests on a Windows dev machine
 
 CI runs the MonkeyMux Go suite on both Linux and Windows (the `go-test` job), because the two platforms cover disjoint sets: most of the suite is `//go:build !windows` and needs `creack/pty` plus the `unixPty` type, while the ConPTY backend tests are `//go:build windows`.
+
+Run the suite locally with `python3 scripts/go_test_parallel.py` (`--race`, `--run REGEXP`). It runs the same tests as `go test ./...` in under half the time by splitting them over processes, and prints only failures.
 
 On a Windows workstation `go test ./...` in `remote/monkeymux` therefore only runs the ~17 portable + Windows-tagged tests. To run the full Linux set locally, use WSL:
 

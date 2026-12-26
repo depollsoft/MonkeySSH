@@ -1030,10 +1030,27 @@ func parseSingleOrchestratorKey(key string) ([]byte, error) {
 		return []byte("\x1b[24~"), nil
 	}
 
-	if rest, ok := cutKeyModifierPrefix(lower, "ctrl+", "ctrl-", "c-"); ok {
+	if rest, ok := cutKeyModifierPrefix(lower, "ctrl+", "ctrl-"); ok {
 		return parseCtrlKey(rest)
 	}
-	if rest, ok := cutKeyModifierPrefix(key, "Alt+", "alt+", "ALT+", "Alt-", "alt-", "ALT-", "M-", "m-"); ok {
+	// The short prefixes also start ordinary text, such as "c-style".
+	if rest, ok := strings.CutPrefix(lower, "c-"); ok {
+		if chord, err := parseCtrlKey(rest); err == nil {
+			return chord, nil
+		}
+		return []byte(key), nil
+	}
+	rest, isAlt := cutKeyModifierPrefix(key, "Alt+", "alt+", "ALT+", "Alt-", "alt-", "ALT-")
+	if !isAlt {
+		if rest, short := cutKeyModifierPrefix(key, "M-", "m-"); short {
+			inner, err := parseSingleOrchestratorKey(rest)
+			if err != nil || string(inner) == rest && utf8.RuneCountInString(rest) != 1 {
+				return []byte(key), nil
+			}
+			return append([]byte{0x1b}, inner...), nil
+		}
+	}
+	if isAlt {
 		if rest == "" {
 			return nil, fmt.Errorf("invalid Alt key %q", key)
 		}

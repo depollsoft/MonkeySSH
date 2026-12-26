@@ -11,6 +11,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       final detectedPath = _resolveTerminalFilePathAtOffset(
         offset,
         forgiving: _isMobilePlatform,
+        forTap: true,
       );
       if (detectedPath != null) {
         target = '$_terminalSftpPathPrefix$detectedPath';
@@ -121,6 +122,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   String? _resolveTerminalFilePathAtOffset(
     CellOffset offset, {
     bool forgiving = false,
+    bool forTap = false,
   }) {
     final detectedPath = _detectTerminalFilePathAtOffset(
       offset,
@@ -133,10 +135,19 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     // Prime verification even for optimistically active paths so the link can
     // shrink to (or drop below) the longest existing substring once resolved.
     _pathVerifier.primeTerminalFilePathVerification(detectedPath);
-    return _pathVerifier.isInteractiveTerminalFilePath(detectedPath)
+    if (_pathVerifier.isInteractiveTerminalFilePath(detectedPath)) {
+      return detectedPath;
+    }
+    return forTap && _retryMissingPathAtCell(detectedPath, offset)
         ? detectedPath
         : null;
   }
+
+  // A file mentioned by an agent may have been created since the last check.
+  // Only retry a direct hit, never a neighbouring cell from touch forgiveness.
+  bool _retryMissingPathAtCell(String path, CellOffset offset) =>
+      _pathVerifier.wasMissing(path) &&
+      _detectTerminalFilePathAtCell(offset) == path;
 
   String? _detectTerminalFilePathAtOffset(
     CellOffset offset, {
@@ -250,7 +261,33 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     return hash;
   }
 
-  _TerminalPathTapSnapshot? _buildTerminalPathTapSnapshot(int row) {
+  /// Starts a scan that several [_buildTerminalPathTapSnapshot] calls can share
+  /// for as long as the buffer does not change.
+  _TerminalPathScan _startTerminalPathScan() {
+    final buffer = _terminal.buffer;
+    final lineSnapshots = <int, ({String text, List<int> columnOffsets})>{};
+    ({String text, List<int> columnOffsets}) lineSnapshotAt(int lineIndex) =>
+        lineSnapshots.putIfAbsent(
+          lineIndex,
+          () => _buildNativeSelectionLineSnapshot(
+            buffer.lines[lineIndex],
+            buffer.viewWidth,
+          ),
+        );
+    return (
+      lineSnapshotAt: lineSnapshotAt,
+      rowRanges: TerminalPathRowRangeScan(
+        lineCount: buffer.height,
+        isWrappedAt: (lineIndex) => buffer.lines[lineIndex].isWrapped,
+        lineTextAt: (lineIndex) => lineSnapshotAt(lineIndex).text,
+      ),
+    );
+  }
+
+  _TerminalPathTapSnapshot? _buildTerminalPathTapSnapshot(
+    int row, {
+    _TerminalPathScan? scan,
+  }) {
     final buffer = _terminal.buffer;
     if (row < 0 || row >= buffer.height) {
       return null;
@@ -289,23 +326,8 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       return cached.snapshot;
     }
 
-    final lineSnapshots = <int, ({String text, List<int> columnOffsets})>{};
-    ({String text, List<int> columnOffsets}) lineSnapshotAt(int lineIndex) =>
-        lineSnapshots.putIfAbsent(
-          lineIndex,
-          () => _buildNativeSelectionLineSnapshot(
-            buffer.lines[lineIndex],
-            buffer.viewWidth,
-          ),
-        );
-    String lineTextAt(int lineIndex) => lineSnapshotAt(lineIndex).text;
-
-    final rowRange = resolveTerminalPathSnapshotRowRange(
-      lineCount: buffer.height,
-      row: row,
-      isWrappedAt: (lineIndex) => buffer.lines[lineIndex].isWrapped,
-      lineTextAt: lineTextAt,
-    );
+    final (:lineSnapshotAt, :rowRanges) = scan ?? _startTerminalPathScan();
+    final rowRange = rowRanges.resolve(row);
     final startRow = rowRange.startRow;
     final endRow = rowRange.endRow;
     final signatureStartRow = rowRange.signatureStartRow;
@@ -777,6 +799,9 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     }
     if (candidatePath != null &&
         !_pathVerifier.isInteractiveTerminalFilePath(candidatePath)) {
+      if (_retryMissingPathAtCell(candidatePath, offset)) {
+        return candidatePath;
+      }
       _pathVerifier.primeTerminalFilePathVerification(candidatePath);
     }
     return tappedPath != null &&
@@ -876,6 +901,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     final underlines =
         <({String path, TerminalTextUnderline underline, Rect touchRect})>[];
     final buffer = _terminal.buffer;
+    final scan = _startTerminalPathScan();
     var row = rowRange.first;
     while (row <= rowRange.last) {
       // Skip single, non-wrapped rows that contain no path-like characters.
@@ -889,7 +915,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         row++;
         continue;
       }
-      final pathSnapshot = _buildTerminalPathTapSnapshot(row);
+      final pathSnapshot = _buildTerminalPathTapSnapshot(row, scan: scan);
       if (pathSnapshot == null) {
         row++;
         continue;

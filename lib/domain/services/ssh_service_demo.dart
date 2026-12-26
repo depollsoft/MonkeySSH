@@ -412,6 +412,12 @@ class _AppReviewDemoSftpClient implements SftpClient {
     SftpFileOpenMode mode = SftpFileOpenMode.read,
   }) async {
     final normalized = _normalizeDemoSftpPath(path);
+    if ((mode.flag & SftpFileOpenMode.exclusive.flag) != 0 &&
+        _files.containsKey(normalized)) {
+      // SFTP v3 has no "already exists" status code.
+      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+      throw SftpStatusError(SftpStatusCode.failure, 'File exists');
+    }
     if ((mode.flag & SftpFileOpenMode.truncate.flag) != 0) {
       _files[normalized] = Uint8List(0);
     } else {

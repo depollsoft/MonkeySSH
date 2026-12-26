@@ -46,15 +46,23 @@ Future<T> withSftpOperationTimeout<T>(
   },
 );
 
-/// Lists [remotePath] using a per-page progress timeout so large directories
-/// over high-RTT links keep making progress instead of hitting a single total
+/// Lists [remotePath] using a progress timeout so large directories over
+/// high-RTT links keep making progress instead of hitting a single total
 /// deadline, while genuinely stalled channels still time out, drop the stalled
-/// waiter, and close their remote directory handle.
+/// waiters, and close their remote directory handle.
+///
+/// Stops with an [SftpAbortError] once [stillWanted] returns false.
 Future<List<SftpName>> listSftpDirectoryWithProgressTimeout(
   SftpClient sftp,
   String remotePath, {
   Duration timeout = _sftpOperationTimeout,
-}) => SftpClient.listdirWithPageTimeout(sftp, remotePath, pageTimeout: timeout);
+  bool Function()? stillWanted,
+}) => SftpClient.listdirWithPageTimeout(
+  sftp,
+  remotePath,
+  pageTimeout: timeout,
+  stillWanted: stillWanted,
+);
 
 /// User-facing timeout message for SFTP operations.
 String sftpTimeoutMessage(String action) =>
@@ -392,16 +400,30 @@ String resolveUnsafeSftpUploadNameMessage(List<PlatformFile> files) =>
     : '${files.length} selected files have unsafe names';
 
 /// Returns a validation error for a new remote folder name, or null if valid.
-String? validateSftpDirectoryName(String name) {
+String? validateSftpDirectoryName(String name) =>
+    _validateSftpEntryName(name, 'Folder name');
+
+/// Returns a validation error for the new name of an item of [directory], or
+/// null if valid.
+String? validateSftpRename(String name, {required String directory}) {
+  final error = _validateSftpEntryName(name, 'Name');
+  if (error != null) return error;
+  // Windows paths take `\` as a separator, elsewhere it is part of the name.
+  return joinRemotePath(directory, name).endsWith('/$name')
+      ? null
+      : r'Name cannot contain \';
+}
+
+String? _validateSftpEntryName(String name, String label) {
   final trimmedName = name.trim();
   if (trimmedName.isEmpty) {
-    return 'Folder name is required';
+    return '$label is required';
   }
   if (trimmedName == '.' || trimmedName == '..') {
-    return 'Choose a folder name, not a navigation shortcut';
+    return 'Choose a ${label.toLowerCase()}, not a navigation shortcut';
   }
   if (trimmedName.contains('/')) {
-    return 'Folder name cannot contain /';
+    return '$label cannot contain /';
   }
   return null;
 }

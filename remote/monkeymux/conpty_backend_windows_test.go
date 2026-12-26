@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -197,6 +198,25 @@ func TestConPtyRejectsInvalidInputBeforeCreate(t *testing.T) {
 				t.Fatalf("failure returned resources: %v %v %v %v %v", write, read, console, process, pid)
 			}
 		})
+	}
+}
+
+func TestConPtyStartTriesThePreferredSystemBackendOnce(t *testing.T) {
+	preferredConPtyBackend()
+	previous, previousLog := preferredConPty, log.Writer()
+	t.Cleanup(func() {
+		preferredConPty = previous
+		log.SetOutput(previousLog)
+	})
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	preferredConPty = systemConPty
+
+	if _, _, _, _, _, _, err := startConPty(`"`+t.TempDir()+`\missing.exe"`, nil, "", 80, 24); err == nil {
+		t.Fatal("a missing executable started")
+	}
+	if logged.Len() > 0 {
+		t.Fatalf("the system backend was tried again: %s", logged.String())
 	}
 }
 

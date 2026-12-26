@@ -3115,6 +3115,9 @@ exit 17
           opening.complete(controlSession);
           await tester.pump();
           expect(requests, hasLength(1));
+          // A request made while the channel is opening needs a fresh list
+          // for initial session detection.
+          expect(requests.single, isNot(contains('cached')));
 
           _respondToWindowListRequest(
             stdoutController,
@@ -3122,6 +3125,19 @@ exit 17
             terminalBracketedPasteMode: false,
           );
           expect(await windowsFuture, hasLength(1));
+
+          // Once connected, a paste can use the cached list. Process updates
+          // will follow on the established channel.
+          final next = service.refreshWindows(session, 'work');
+          await tester.pump();
+          expect(requests, hasLength(2));
+          expect(requests.last['cached'], isTrue);
+          _respondToWindowListRequest(
+            stdoutController,
+            requests.last,
+            terminalBracketedPasteMode: false,
+          );
+          expect(await next, hasLength(1));
 
           await tester.runAsync(() async {
             await stdoutController.close();

@@ -24,7 +24,7 @@ file, and intermediate secrets are checked by their SHA-256 digests.
 | Party | Sees |
 | --- | --- |
 | MonkeyMux host | Device id, sealed ticket, device public key, host reference, allowed categories, mute expiry, and whether the app is watching, alive in the background, or neither |
-| Function, Google, Apple | Sealed ticket and the Firebase Installation ID (or, from older app builds, FCM token) inside it, host IP address, timing, coarse event kind, collapse key, encrypted payload |
+| Function, Google, Apple | Sealed ticket and the Firebase Installation ID (or, from older app builds, FCM token) inside it, optional iOS Live Activity update token, host IP address, timing, coarse event kind, collapse key, encrypted payload |
 | App (device key holder) | Everything in the payload |
 
 Besides opaque ids, the payload names the workspace and, when known, the
@@ -91,8 +91,10 @@ they expire. A ticket with both, or neither, does not open.
 AES-256-GCM with a 16-byte tag. Binding the key id into the AAD means a ticket
 cannot be replayed under a different key id. `p` is optional and only used for
 platform-specific message fields and the `platform` log field. `a` is present
-when the app registered with `appNotifications`: it posts its own
-notifications from data-only messages (see "FCM message").
+when the app registered with `appNotifications` and means the app posts its own
+notifications from data-only messages (see "FCM message"). An iOS ticket
+may also contain `"l": "<hex update token>"` for one already running Live
+Activity. Only the Function opens these fields. Older relays ignore `l`.
 
 A ticket stops opening 90 days after `i`, or when `i` is more than a day in the
 future. The app renews its ticket at least weekly, and hosts receive the new one
@@ -192,6 +194,11 @@ Play services predate FID registration (before 26.12): FCM reports a legacy
 token through `onRegistered` there, which the app recognizes by its `:`. The function accepts exactly one of the two and logs which
 (`target: "fid" | "token"`), so the remaining token registrations can be
 watched as they age out.
+
+An opted-in iOS app may include `liveActivityToken` with its FID, encoded as
+16 to 192 bytes in lowercase hexadecimal. The Function ignores this field on
+other platforms, legacy token registrations or invalid input. The token is
+sealed into the ticket and never sent separately to the SSH host.
 
 The Android app sends `appNotifications: true`: it posts its own notifications
 from data-only messages, which Android builds before that could not show. Any
@@ -943,8 +950,8 @@ The endpoint is `https://us-central1-monkeyssh.cloudfunctions.net/pushNotify`.
   (`monkeyssh_push_notify_v1`); iOS keeps it in the keychain group
   `<team>.<bundle id>.push` (service `xyz.depollsoft.monkeyssh.push`, account
   `notification-context-v1`, readable after first unlock on this device only),
-  which the app and its notification service extension share. It never
-  leaves the phone.
+  which the app shares with the notification service and Live Activity
+  extensions. It never leaves the phone.
 - **Android:** pushes arrive as data only (for a ticket with `a`). A
   FlutterFire background handler, registered at startup, opens the payload and
   posts the notification on the channel for the kind, in the window's
@@ -1136,16 +1143,17 @@ method channel (`write` with `{"json": ...}`, `delete`):
 | Accessible | after first unlock, this device only |
 | Data | `{"v": 1, "seed": "<base64url device private key>", "hosts": {"<hostRef>": "<label>"}}` |
 
-Both targets name the access group in Info.plist (`MonkeySSHPushKeychainGroup`)
-and list it in `keychain-access-groups`. The app lists its own group,
+Runner and both push extensions name the access group in Info.plist
+(`MonkeySSHPushKeychainGroup`) and list it in `keychain-access-groups`.
+The app lists its own group,
 `<AppIdentifierPrefix><bundle id>`, first: the first group is the default for
 keychain items written without one, so every secret the app already stores
 keeps its group. Builds re-signed by `fastlane resign_ipa` (TestFlight and
 Firebase builds of the private app) are signed with the profile's
 entitlements, whose first group is `TEAMID.*`; the lane keeps that order,
-appends the push group, and writes the concrete group into both Info.plists,
-because an unsigned build leaves `$(AppIdentifierPrefix)` empty. The extension
-lists the push group alone.
+appends the push group, and writes the concrete group into all three Info.plists,
+because an unsigned build leaves `$(AppIdentifierPrefix)` empty. Each push
+extension lists the push group alone.
 
 The extension ids are `xyz.depollsoft.monkeyssh.NotificationService` and
 `xyz.depollsoft.monkeyssh.private.NotificationService`. The Regenerate iOS
@@ -1154,6 +1162,54 @@ match creates their profiles. `scripts/test_ios_push_notification_content.sh`
 checks the decryption and text against the shared vectors. The Build iOS CI
 job runs it.
 
-## Follow-ups
+### Ongoing SSH status and Live Activities
 
-- Live Activity push updates for #922.
+The Android foreground service and iOS Live Activity show connected sessions,
+how many are working and how many are waiting on the user. The counts come
+from attached native chats and explicit program status in MonkeyMux windows.
+A blocked chat counts only as waiting. Connections to the same saved host
+and workspace share one window count. This uses the existing status stream,
+without querying processes or polling for detached agents. The counts stay
+on the device. They remain last-known values if the app is suspended.
+
+With push enabled, the app requests an ActivityKit **update** token for its
+SSH activity. The first token and each rotation renew the ticket when there
+is a registered MonkeyMux link. The app syncs the sealed ticket as usual.
+It falls back to local status if the request fails. Opting out ends the
+push-enabled activity. Disconnecting the last session ends the activity too.
+The server cannot remotely start an activity.
+
+After FCM accepts an ordinary approval, question, completion or alert, the
+Function can send one more [FCM Live Activity update](https://firebase.google.com/docs/cloud-messaging/customize-messages/live-activity).
+It uses the same FID and the token sealed in that ticket, for up to eight
+hours after issuance. This best-effort send has a short timeout. Its failure
+does not refund the event budget, revoke registration or retry the alert.
+The update has priority 5, no alert or sound, and a five-minute expiry.
+The [ActivityKit payload](https://developer.apple.com/documentation/activitykit/starting-and-updating-live-activities-with-activitykit-push-notifications)
+uses the relay clock for `timestamp` and `stale-date`.
+
+```json
+{"event":"update","timestamp":1760000000,"stale-date":1760000300,"content-state":{"payload":"<encrypted event>","updatedAt":1760000000}}
+```
+
+On the Lock Screen and Dynamic Island the latest event replaces the local
+counts. The widget opens the ciphertext with the shared notification context
+and applies the same host preferences and mutes. Unknown hosts, missing
+preferences, unreadable events and stale updates show no private text.
+ActivityKit reports staleness on iOS 16.2 and later. On 16.1 the relative
+time remains visible until the next update. Events can arrive out of order
+or be throttled, and the latest event may already have been answered.
+Returning to the foreground restores the local snapshot. A silent `clear`
+removes an event only if the window and timestamp match the existing rules.
+
+A tap carries only the SHA-256 digest of the encrypted payload in a
+`monkeyssh://activity/<digest>` URL. The app matches it against Notification
+Center before using the normal push tap route and app lock. A dismissed or
+replaced alert has no matching target. The URL cannot supply a command,
+host, window or payload.
+
+For a release check, opt in on a signed iPhone, attach to MonkeyMux and
+background the app. Trigger a real approval from another device. Verify the
+alert, Live Activity details and tap destination. Repeat with a muted host,
+a closed window and after opting out. The test-push button intentionally
+does not replace live work.

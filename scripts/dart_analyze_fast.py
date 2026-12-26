@@ -12,6 +12,10 @@ Guarantees parity with `dart analyze --fatal-warnings --fatal-infos`:
     script changes.
   * Synchronizes modified/added/deleted Dart files on disk before querying
     errors so filesystem-watcher lag can never serve stale results.
+  * Listens on a Unix domain socket, or on Windows (where Python has none) on a
+    loopback port that only answers requests carrying the daemon's token.
+  * Ends the analysis server with the daemon, however the daemon ends, and runs
+    only a few servers at a time over all worktrees: each takes about 2 GB.
   * Filters out TODO diagnostics (matching `dart analyze` defaults) and
     enforces --fatal-warnings and --fatal-infos identically.
   * Falls back transparently to `dart analyze` on CI, when
@@ -21,14 +25,20 @@ Guarantees parity with `dart analyze --fatal-warnings --fatal-infos`:
 from __future__ import annotations
 
 import argparse
+import ctypes
 try:
     import fcntl
-except ImportError:  # pragma: no cover - Windows uses fallback mode
+except ImportError:  # Windows
     fcntl = None
 import hashlib
 import json
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None
 import os
 from pathlib import Path
+import secrets
 import selectors
 import shutil
 import signal
@@ -42,8 +52,23 @@ import time
 SCRIPT_PATH = Path(__file__).resolve()
 DEFAULT_IDLE_TIMEOUT = 1200  # 20 minutes
 CONNECT_TIMEOUT = 1.5
-STARTUP_TIMEOUT = 45.0
+STARTUP_TIMEOUT = 45.0 if os.name != 'nt' else 300.0
+# The first whole-repo analysis can take a minute on Windows. A check of a few
+# files does not wait for that: it runs `dart analyze` while the daemon warms up.
+COLD_TARGETED_WAIT = STARTUP_TIMEOUT if os.name != 'nt' else 3.0
 REQUEST_TIMEOUT = 120.0
+# A client sends its whole request at once. The daemon serves one at a time, so
+# a connection that stays silent or never ends its line must not hold it up.
+RECEIVE_DEADLINE = 2.0
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
+HAS_UNIX_SOCKETS = hasattr(socket, 'AF_UNIX')
+# Every warm server keeps about 2 GB, so all worktrees together run this many.
+# A check that gets none runs `dart analyze`, which returns its memory after.
+DEFAULT_MAX_SERVERS = 2
+# Never stop a server for another worktree this soon after its last check, or
+# worktrees in use at the same time would keep restarting each other's.
+RECENTLY_USED = 120.0
+NO_SERVER_SLOT = 3
 IGNORED_TOP_DIRS = frozenset({
     '.dart_tool',
     '.git',
@@ -74,7 +99,13 @@ def find_repo_root(start: Path) -> Path:
 def resolve_dart_bin() -> str:
     dart = shutil.which('dart')
     if dart:
-        return os.path.realpath(dart)
+        dart = os.path.realpath(dart)
+        # On Windows Flutter's `dart` is a batch file, which takes over a second
+        # to start and would leave the real process behind when terminated.
+        sdk_dart = Path(dart).parent / 'cache' / 'dart-sdk' / 'bin' / 'dart.exe'
+        if os.name == 'nt' and sdk_dart.is_file():
+            return str(sdk_dart)
+        return dart
     flutter = shutil.which('flutter')
     if flutter:
         candidate = Path(os.path.realpath(flutter)).parent / 'dart'
@@ -116,8 +147,306 @@ def lock_path_for(root: Path) -> Path:
     return Path(f'{socket_path_for(root)}.lock')
 
 
+def try_lock(lock_file) -> bool:
+    try:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        return False
+    return True
+
+
+def lock_exclusive(lock_file) -> None:
+    """Block until this process holds the startup lock."""
+    if fcntl is not None:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        return
+    while not try_lock(lock_file):
+        time.sleep(0.05)
+
+
+def unlock(lock_file) -> None:
+    try:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        else:
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+
+
+def retry_while_open(action, timeout: float = 1.0) -> None:
+    """Run ``action`` again while Windows refuses it because of an open file.
+
+    Windows neither deletes nor replaces a file that another process has open,
+    and clients that wait for the daemon keep opening its address file.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            action()
+            return
+        except PermissionError:
+            if os.name != 'nt' or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
+def end_children_with_this_process():
+    """Make the system end this process's children when it ends, even if killed.
+
+    The analysis server keeps running when its input closes, so without this a
+    killed daemon would leave it behind for good. Call it before starting the
+    server. Returns a function to call once the children have ended normally.
+    """
+    if os.name == 'nt':
+        _join_kill_on_close_job()
+        return lambda: None
+
+    # The daemon leads its own process group. This shell sleeps until the pipe,
+    # which only the daemon holds, brings a line or closes.
+    if os.getpgrp() != os.getpid():
+        os.setpgid(0, 0)
+    guard = subprocess.Popen(
+        ['/bin/sh', '-c', 'read -r _ || kill -s KILL -- "-$1"', 'sh', str(os.getpid())],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+    def dismiss() -> None:
+        try:
+            guard.communicate(b'\n', timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            guard.kill()
+            guard.wait()
+
+    return dismiss
+
+
+def _join_kill_on_close_job() -> None:
+    """Put this process and its future children in a job that ends with it.
+
+    Windows closes this process's only handle to the job when the process ends,
+    and that ends everything still in the job.
+    """
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ('PerProcessUserTimeLimit', ctypes.c_int64),
+            ('PerJobUserTimeLimit', ctypes.c_int64),
+            ('LimitFlags', ctypes.c_uint32),
+            ('MinimumWorkingSetSize', ctypes.c_size_t),
+            ('MaximumWorkingSetSize', ctypes.c_size_t),
+            ('ActiveProcessLimit', ctypes.c_uint32),
+            ('Affinity', ctypes.c_size_t),
+            ('PriorityClass', ctypes.c_uint32),
+            ('SchedulingClass', ctypes.c_uint32),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ('BasicLimitInformation', BasicLimits),
+            ('IoInfo', ctypes.c_uint64 * 6),
+            ('ProcessMemoryLimit', ctypes.c_size_t),
+            ('JobMemoryLimit', ctypes.c_size_t),
+            ('PeakProcessMemoryUsed', ctypes.c_size_t),
+            ('PeakJobMemoryUsed', ctypes.c_size_t),
+        ]
+
+    extended_limit_information = 9
+    kill_on_job_close = 0x2000
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.SetInformationJobObject.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+    limits = ExtendedLimits()
+    limits.BasicLimitInformation.LimitFlags = kill_on_job_close
+    # Never closed here: that would end this process too.
+    job = kernel32.CreateJobObjectW(None, None)
+    if (
+        not job
+        or not kernel32.SetInformationJobObject(
+            job, extended_limit_information, ctypes.byref(limits), ctypes.sizeof(limits))
+        or not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def state_dir() -> Path:
+    """Return the directory that all of the user's daemons share.
+
+    It does not follow TEMP, which can differ between the sessions of one user.
+    """
+    override = os.environ.get('DART_ANALYZE_DAEMON_STATE_DIR')
+    if override:
+        path = Path(override)
+    elif os.name == 'nt':
+        base = os.environ.get('LOCALAPPDATA') or tempfile.gettempdir()
+        path = Path(base) / 'monkeyssh-dart-analyze'
+    else:
+        path = Path('/tmp') / f'monkeyssh-dart-analyze-{os.getuid()}'
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name != 'nt' and os.lstat(path).st_uid != os.getuid():
+        raise PermissionError(f'{path} belongs to another user')
+    return path
+
+
+class ServerSlot:
+    """One of the few permits to run an analysis server.
+
+    A daemon holds its slot through a file lock until it exits, so the system
+    frees the slot however the daemon ends.
+    """
+
+    def __init__(self, directory: Path, index: int) -> None:
+        self._holder = directory / f'slot-{index}.json'
+        self._lock_file = open(directory / f'slot-{index}.lock', 'a+', encoding='utf-8')
+
+    def take(self, sock_path: Path) -> bool:
+        if not try_lock(self._lock_file):
+            return False
+        # The time of this file is the time the slot was last used.
+        tmp = self._holder.with_suffix(f'.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps({'socket': str(sock_path)}), encoding='utf-8')
+        retry_while_open(lambda: tmp.replace(self._holder))
+        return True
+
+    def touch(self) -> None:
+        try:
+            os.utime(self._holder)
+        except OSError:
+            pass
+
+    def idle_seconds(self) -> float:
+        try:
+            return time.time() - self._holder.stat().st_mtime
+        except OSError:
+            return 0.0  # Its holder is just starting.
+
+    def holder_address(self) -> str | None:
+        try:
+            return str(json.loads(self._holder.read_text(encoding='utf-8'))['socket'])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def ask_holder_to_stop(self) -> bool:
+        address = self.holder_address()
+        if address is None:
+            return False
+        reply = request_daemon(Path(address), {'action': 'evict'}, timeout=3.0)
+        return bool(reply and reply.get('ok'))
+
+    def close(self) -> None:
+        self._lock_file.close()
+
+
+def acquire_server_slot(sock_path: Path, limit: int) -> ServerSlot | None:
+    """Take a free slot, or the least recently used one if it has been idle."""
+    slots = [ServerSlot(state_dir(), index) for index in range(1, limit + 1)]
+    taken: ServerSlot | None = None
+    try:
+        taken = next((slot for slot in slots if slot.take(sock_path)), None)
+        if taken is None:
+            # This worktree's previous daemon, on its way out, comes first.
+            own = [slot for slot in slots if slot.holder_address() == str(sock_path)]
+            by_idle_time = sorted(slots, key=ServerSlot.idle_seconds, reverse=True)
+            for slot in own or by_idle_time:
+                if not own and slot.idle_seconds() < RECENTLY_USED:
+                    break
+                if not own and not slot.ask_holder_to_stop():
+                    continue
+                # The holder lets go once its server has ended.
+                deadline = time.monotonic() + 10.0
+                while taken is None and time.monotonic() < deadline:
+                    if slot.take(sock_path):
+                        taken = slot
+                    else:
+                        time.sleep(0.05)
+                break
+        return taken
+    finally:
+        for slot in slots:
+            if slot is not taken:
+                slot.close()
+
+
+def bind_server(sock_path: Path) -> tuple[socket.socket, str | None]:
+    """Listen at ``sock_path`` and return the socket and the token it requires.
+
+    Without Unix sockets, ``sock_path`` is a file in the user's own temporary
+    directory that holds the loopback port and the token.
+    """
+    if HAS_UNIX_SOCKETS:
+        server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o177)
+        try:
+            server_sock.bind(str(sock_path))
+            server_sock.listen(16)
+        except BaseException:
+            server_sock.close()
+            raise
+        finally:
+            os.umask(old_umask)
+        return server_sock, None
+
+    token = secrets.token_hex(32)
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        server_sock.bind(('127.0.0.1', 0))
+        server_sock.listen(16)
+        address = {'port': server_sock.getsockname()[1], 'token': token}
+        # Publish complete contents at once: clients poll for this file.
+        tmp = sock_path.with_suffix(f'.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(address), encoding='utf-8')
+        retry_while_open(lambda: tmp.replace(sock_path))
+    except BaseException:
+        server_sock.close()
+        raise
+    return server_sock, token
+
+
+def connect_client(sock_path: Path) -> tuple[socket.socket, str | None]:
+    """Connect to the daemon at ``sock_path``; raises OSError if it is gone."""
+    if HAS_UNIX_SOCKETS:
+        family, address, token = socket.AF_UNIX, str(sock_path), None
+    else:
+        try:
+            published = json.loads(sock_path.read_text(encoding='utf-8'))
+            address = ('127.0.0.1', int(published['port']))
+            token = str(published['token'])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise OSError(f'unreadable daemon address: {exc}') from exc
+        family = socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(CONNECT_TIMEOUT)
+        sock.connect(address)
+    except BaseException:
+        sock.close()
+        raise
+    return sock, token
+
+
 def meta_path_for(root: Path) -> Path:
     return root / '.dart_tool' / 'dart_analyze_daemon.json'
+
+
+def log_path_for(root: Path) -> Path:
+    # Windows cannot delete a file or directory that a process has open, so there
+    # nothing the daemon holds may live in the worktree: `git worktree remove`
+    # would fail until the daemon went idle.
+    if os.name == 'nt':
+        return Path(f'{socket_path_for(root)}.log')
+    return root / '.dart_tool' / 'dart_analyze_daemon.log'
 
 
 def scan_dart_files(root: Path) -> dict[str, tuple[int, int]]:
@@ -215,8 +544,11 @@ class AnalysisServerBridge:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding='utf-8',
+            errors='replace',
             bufsize=1,
-            cwd=str(self.root),
+            cwd=tempfile.gettempdir() if os.name == 'nt' else str(self.root),
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
@@ -318,6 +650,7 @@ class AnalysisServerBridge:
         self._request(
             'analysis.setAnalysisRoots',
             {'included': [str(self.root)], 'excluded': []},
+            timeout=max(60.0, STARTUP_TIMEOUT),
         )
         self._wait_for_idle(require_analyzing_edge=True, timeout=STARTUP_TIMEOUT)
 
@@ -463,6 +796,7 @@ class AnalysisServerBridge:
                 self.proc.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait()
 
 
 def filter_errors(
@@ -508,7 +842,7 @@ def format_errors(root: Path, errors: list[dict]) -> str:
         loc = err.get('location', {})
         raw_file = loc.get('file', '')
         try:
-            rel_file = str(Path(raw_file).resolve().relative_to(root_resolved))
+            rel_file = Path(raw_file).resolve().relative_to(root_resolved).as_posix()
         except Exception:
             rel_file = raw_file
         line = loc.get('startLine', 1)
@@ -527,6 +861,19 @@ def _wait_for_socket_release(sock_path: Path, timeout: float = 3.0) -> None:
         time.sleep(0.05)
 
 
+def _unlink_own_socket(sock_path: Path, inode: int | None) -> None:
+    """Remove the daemon's address unless another daemon has replaced it."""
+    def remove_if_own() -> None:
+        # Check on every attempt: a new daemon may take over in between.
+        if os.lstat(sock_path).st_ino == inode:
+            sock_path.unlink()
+
+    try:
+        retry_while_open(remove_if_own)
+    except OSError:
+        pass  # Clients treat an address that nobody answers as no daemon.
+
+
 def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -> int:
     sock_path = socket_path_for(root)
     lock_path = lock_path_for(root)
@@ -538,15 +885,13 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
     bridge: AnalysisServerBridge | None = None
     server_sock: socket.socket | None = None
     bound_inode: int | None = None
+    token: str | None = None
+    children_ended = None
 
     def _release_startup_lock() -> None:
         nonlocal lock_held
         if lock_held:
-            if fcntl is not None:
-                try:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
+            unlock(lock_file)
             lock_held = False
         try:
             lock_file.close()
@@ -554,9 +899,8 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
             pass
 
     try:
-        if fcntl is not None:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            lock_held = True
+        lock_exclusive(lock_file)
+        lock_held = True
 
         # If a live daemon with the same config already started while we waited
         # on the startup lock, reuse it instead of spawning a second server.
@@ -569,21 +913,22 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
 
         # Remove stale socket if present.
         try:
-            sock_path.unlink()
+            retry_while_open(sock_path.unlink)
         except FileNotFoundError:
             pass
 
+        limit = int(os.environ.get('DART_ANALYZE_DAEMON_MAX', DEFAULT_MAX_SERVERS))
+        slot = acquire_server_slot(sock_path, limit)
+        if slot is None:
+            print(f'All {limit} analysis server slots are in use.', file=sys.stderr)
+            return NO_SERVER_SLOT
+
+        children_ended = end_children_with_this_process()
         bridge = AnalysisServerBridge(root, dart_bin)
         bridge.initialize()
 
-        server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        old_umask = os.umask(0o177)
-        try:
-            server_sock.bind(str(sock_path))
-        finally:
-            os.umask(old_umask)
+        server_sock, token = bind_server(sock_path)
         bound_inode = os.lstat(sock_path).st_ino
-        server_sock.listen(16)
         server_sock.setblocking(False)
 
         meta = {
@@ -596,17 +941,16 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
         meta_tmp = meta_path.with_suffix('.tmp')
         meta_tmp.write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
         meta_tmp.replace(meta_path)
-    except Exception:
+        slot.touch()  # The check that started this daemon comes next.
+    except BaseException:
         if server_sock is not None:
             server_sock.close()
-        if bound_inode is not None:
-            try:
-                if os.lstat(sock_path).st_ino == bound_inode:
-                    sock_path.unlink()
-            except FileNotFoundError:
-                pass
+        _unlink_own_socket(sock_path, bound_inode)
+        # Without a bridge a server may still have started. Then the exit of this
+        # process ends it.
         if bridge is not None:
             bridge.shutdown()
+            children_ended()
         raise
     finally:
         _release_startup_lock()
@@ -630,6 +974,8 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
             if remaining <= 0:
                 break
             events = sel.select(timeout=min(remaining, 1.0))
+            if not (root / 'pubspec.yaml').is_file():
+                break  # The worktree was removed.
             if not events:
                 continue
             try:
@@ -638,50 +984,67 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
                 continue
             last_activity = time.monotonic()
             with conn:
-                conn.settimeout(REQUEST_TIMEOUT)
                 try:
-                    req_raw = _recv_line(conn)
+                    req_raw = _recv_request(conn)
+                    conn.settimeout(REQUEST_TIMEOUT)
                     if not req_raw:
                         continue
                     req = json.loads(req_raw)
+                    if not isinstance(req, dict):
+                        raise ValueError('not an object')
                 except Exception as exc:
-                    _send_json(conn, {'ok': False, 'error': f'bad request: {exc}'})
+                    _reply(conn, {'ok': False, 'error': f'bad request: {exc}'})
+                    continue
+
+                if token is not None and not secrets.compare_digest(
+                    # JSON can carry lone surrogates, which strict UTF-8 rejects.
+                    str(req.get('token', '')).encode(errors='replace'), token.encode()
+                ):
+                    _reply(conn, {'ok': False, 'error': 'bad token'})
                     continue
 
                 action = req.get('action')
                 if action == 'ping':
-                    _send_json(conn, {'ok': True, 'pid': os.getpid(), 'fingerprint': fingerprint})
+                    _reply(conn, {
+                        'ok': True,
+                        'pid': os.getpid(),
+                        'server_pid': bridge.proc.pid,
+                        'fingerprint': fingerprint,
+                    })
                 elif action == 'shutdown':
-                    _send_json(conn, {'ok': True})
+                    _reply(conn, {'ok': True})
                     stop_requested = True
+                elif action == 'evict':
+                    # A check may have come in since the other daemon looked.
+                    idle = slot.idle_seconds() >= RECENTLY_USED
+                    _reply(conn, {'ok': idle})
+                    if idle:
+                        stop_requested = True
                 elif action == 'analyze':
                     if req.get('fingerprint') != fingerprint:
-                        _send_json(conn, {'ok': False, 'stale': True})
+                        _reply(conn, {'ok': False, 'stale': True})
                         stop_requested = True
                         continue
+                    slot.touch()
                     try:
                         raw_errors = bridge.get_errors(
                             bool(req.get('whole_repo', False)),
                             list(req.get('files', [])),
                         )
-                        _send_json(conn, {'ok': True, 'errors': raw_errors})
+                        _reply(conn, {'ok': True, 'errors': raw_errors})
                     except Exception as exc:
-                        _send_json(conn, {'ok': False, 'error': str(exc)})
+                        _reply(conn, {'ok': False, 'error': str(exc)})
                         stop_requested = True
+                    slot.touch()
                 else:
-                    _send_json(conn, {'ok': False, 'error': f'unknown action: {action}'})
+                    _reply(conn, {'ok': False, 'error': f'unknown action: {action}'})
     finally:
         sel.close()
         server_sock.close()
         # Unlink only the socket inode owned by this process and do it before
         # bridge.shutdown() so a replacement daemon can bind cleanly without
         # having its new socket removed seconds later.
-        if bound_inode is not None:
-            try:
-                if os.lstat(sock_path).st_ino == bound_inode:
-                    sock_path.unlink()
-            except FileNotFoundError:
-                pass
+        _unlink_own_socket(sock_path, bound_inode)
         try:
             if meta_path.is_file():
                 existing = json.loads(meta_path.read_text(encoding='utf-8'))
@@ -690,6 +1053,7 @@ def run_daemon(root: Path, dart_bin: str, fingerprint: str, idle_timeout: int) -
         except Exception:
             pass
         bridge.shutdown()
+        children_ended()
     return 0
 
 
@@ -707,20 +1071,47 @@ def _recv_line(sock: socket.socket) -> str:
     return b''.join(chunks).decode('utf-8', errors='replace')
 
 
+def _recv_request(sock: socket.socket) -> str:
+    """Read one request line within RECEIVE_DEADLINE and MAX_REQUEST_BYTES."""
+    deadline = time.monotonic() + RECEIVE_DEADLINE
+    data = bytearray()
+    while b'\n' not in data:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('no complete request in time')
+        sock.settimeout(remaining)
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+        if len(data) > MAX_REQUEST_BYTES:
+            raise ValueError('request too large')
+    return bytes(data).partition(b'\n')[0].decode('utf-8', errors='replace')
+
+
 def _send_json(sock: socket.socket, obj: dict) -> None:
     data = (json.dumps(obj) + '\n').encode('utf-8')
     sock.sendall(data)
 
 
+def _reply(conn: socket.socket, obj: dict) -> None:
+    """Answer a client, which may have given up waiting and disconnected."""
+    try:
+        _send_json(conn, obj)
+    except OSError:
+        pass
+
+
 def request_daemon(sock_path: Path, payload: dict, timeout: float = REQUEST_TIMEOUT) -> dict | None:
     if not sock_path.exists():
         return None
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        sock.settimeout(CONNECT_TIMEOUT)
-        sock.connect(str(sock_path))
+        sock, token = connect_client(sock_path)
+    except OSError:
+        return None
+    try:
         sock.settimeout(timeout)
-        _send_json(sock, payload)
+        _send_json(sock, payload if token is None else {**payload, 'token': token})
         raw = _recv_line(sock)
         if not raw:
             return None
@@ -731,12 +1122,18 @@ def request_daemon(sock_path: Path, payload: dict, timeout: float = REQUEST_TIME
         sock.close()
 
 
-def spawn_daemon(root: Path, idle_timeout: int, expected_fingerprint: str | None = None) -> bool:
+def spawn_daemon(
+    root: Path,
+    idle_timeout: int,
+    expected_fingerprint: str | None = None,
+    wait: float = STARTUP_TIMEOUT,
+) -> bool:
+    """Start a daemon and return whether it answered within ``wait`` seconds."""
     sock_path = socket_path_for(root)
-    log_path = root / '.dart_tool' / 'dart_analyze_daemon.log'
+    log_path = log_path_for(root)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, 'ab') as log_file:
-        subprocess.Popen(
+        daemon = subprocess.Popen(
             [
                 sys.executable,
                 str(SCRIPT_PATH),
@@ -749,15 +1146,26 @@ def spawn_daemon(root: Path, idle_timeout: int, expected_fingerprint: str | None
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=log_file,
+            cwd=tempfile.gettempdir() if os.name == 'nt' else None,
             start_new_session=True,
             close_fds=True,
+            # Windows ignores start_new_session. Without a console of its own,
+            # the daemon would end with the terminal that first started it.
+            creationflags=(
+                getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+            ),
         )
-    deadline = time.monotonic() + STARTUP_TIMEOUT
+    deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
+        # It ends early when another daemon is up already, or without a slot.
+        ended = daemon.poll() is not None
         resp = request_daemon(sock_path, {'action': 'ping'}, timeout=2.0)
         if resp and resp.get('ok'):
             if expected_fingerprint is None or resp.get('fingerprint') == expected_fingerprint:
                 return True
+        if ended:
+            return False
         time.sleep(0.05)
     return False
 
@@ -848,6 +1256,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--_daemon', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('targets', nargs='*')
     args = parser.parse_args(argv)
+    # Diagnostics quote source text, which a Windows code page cannot always print.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
 
     root = (args.root or find_repo_root(Path.cwd())).resolve()
     dart_bin = resolve_dart_bin()
@@ -877,7 +1289,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ci_active = os.environ.get('CI', '').lower() in {'1', 'true', 'yes'}
     daemon_disabled = os.environ.get('DART_ANALYZE_DAEMON', '1') == '0'
-    if args.no_daemon or ci_active or daemon_disabled or not hasattr(socket, 'AF_UNIX'):
+    if args.no_daemon or ci_active or daemon_disabled:
         return run_fallback_dart_analyze(
             root,
             dart_bin,
@@ -908,7 +1320,12 @@ def main(argv: list[str] | None = None) -> int:
         # Start (or restart after stale config) the daemon, then retry once.
         if resp and resp.get('stale'):
             _wait_for_socket_release(sock_path, timeout=3.0)
-        if spawn_daemon(root, args.idle_timeout, expected_fingerprint=fingerprint):
+        if spawn_daemon(
+            root,
+            args.idle_timeout,
+            expected_fingerprint=fingerprint,
+            wait=STARTUP_TIMEOUT if whole_repo else COLD_TARGETED_WAIT,
+        ):
             resp = request_daemon(sock_path, payload)
 
     if not resp or not resp.get('ok'):
