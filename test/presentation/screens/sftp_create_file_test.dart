@@ -188,7 +188,6 @@ void main() {
 
         await _openNewFileSheet(tester);
 
-        // Invalid path separator
         await tester.enterText(_newFileField, 'bad/name.txt');
         await tester.pump();
         expect(
@@ -207,7 +206,6 @@ void main() {
           isNull,
         );
 
-        // Existing folder
         await tester.enterText(_newFileField, 'src');
         await tester.pump();
         expect(
@@ -216,7 +214,6 @@ void main() {
         );
         expect(find.text('Open existing'), findsNothing);
 
-        // Existing file offers Open existing
         await tester.enterText(_newFileField, 'readme.txt');
         await tester.pump();
         expect(

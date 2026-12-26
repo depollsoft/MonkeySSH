@@ -50,11 +50,9 @@ final _onePixelPngBytes = base64Decode(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/luzp0wAAAABJRU5ErkJggg==',
 );
 
-Future<void> _completeSftpClose(Invocation _) async {}
-
 class _MockSftpClient extends Mock implements SftpClient {
   _MockSftpClient() {
-    when(close).thenAnswer(_completeSftpClose);
+    when(close).thenAnswer((_) async {});
     // Paths are missing unless a test says otherwise.
     when(() => stat(any(), followLink: any(named: 'followLink'))).thenAnswer(
       (_) => Future<SftpFileAttrs>.error(
@@ -2238,7 +2236,6 @@ void main() {
       when(() => staleSftp.absolute('.')).thenAnswer((_) async => '/home/demo');
       when(() => staleSftp.listdir('/home/demo'))
           .thenThrow(SSHStateError('Connection closed'));
-      when(staleSftp.close).thenAnswer((_) async {});
       when(() => freshSftp.listdir('/home/demo')).thenAnswer(
         (_) async => [
           SftpName(
@@ -2285,7 +2282,6 @@ void main() {
       when(() => staleSftp.absolute('.')).thenAnswer((_) async => '/home/demo');
       when(() => staleSftp.listdir('/home/demo'))
           .thenAnswer((_) async => [_fileEntry('notes.txt')]);
-      when(staleSftp.close).thenAnswer((_) async {});
       when(() => freshSftp.listdir('/home/demo'))
           .thenAnswer((_) async => [_fileEntry('notes.txt')]);
 
@@ -3107,11 +3103,6 @@ void main() {
   });
 
   group('SFTP Markdown documents', () {
-    setUpAll(() {
-      registerFallbackValue(SftpFileOpenMode.read);
-      registerFallbackValue(SftpFileAttrs());
-    });
-
     testWidgets(
       'tapping a Markdown file opens it rendered, not in the editor',
       (tester) async {

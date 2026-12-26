@@ -378,7 +378,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
       });
     });
 
-    group('review round 1', () {
+    group('early closes, failed reads and re-keyed drafts', () {
       testWidgets('edits survive the composer closing before the saved draft '
           'loads', (tester) async {
         final settings = MemorySettingsService();
@@ -590,9 +590,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
           isEmpty,
         );
       });
-    });
 
-    group('review round 2', () {
       testWidgets('text typed in a composer that closes during a shared read '
           'shows up in the composer that replaced it', (tester) async {
         final settings = MemorySettingsService();
@@ -644,9 +642,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
           isNull,
         );
       });
-    });
 
-    group('pre-merge review', () {
       testWidgets('a re-keyed draft is written under the new id at once, '
           'before the old rows are deleted', (tester) async {
         final settings = MemorySettingsService();

@@ -120,7 +120,6 @@ class _FlakyBridgesManager extends FakeAcpSessionManager {
   }
 }
 
-/// Registers tests for [NativeAcpWindowPreloader].
 void registerPresentationControllersNativeAcpWindowPreloaderTests() {
   group('native_acp_window_preloader', () {
     late FakeAcpSessionManager manager;

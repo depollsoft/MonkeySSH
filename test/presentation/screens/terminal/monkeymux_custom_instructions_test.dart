@@ -19,11 +19,8 @@ Future<({InMemorySftpClient server, String? Function() poppedResult})>
 _pumpPushedSftpEditor(
   WidgetTester tester, {
   required String initialPath,
-  String? initialWorkingDirectory,
   Map<String, String> files = const {},
   Set<String> directories = const {},
-  bool openInEditor = true,
-  bool createIfMissing = true,
 }) async {
   final server = InMemorySftpClient();
   for (final dir in directories) {
@@ -49,9 +46,8 @@ _pumpPushedSftpEditor(
                       hostId: 1,
                       connectionId: 7,
                       initialPath: initialPath,
-                      initialWorkingDirectory: initialWorkingDirectory,
-                      openInEditor: openInEditor,
-                      createIfMissing: createIfMissing,
+                      openInEditor: true,
+                      createIfMissing: true,
                       showCloseButton: true,
                     ),
                   ),

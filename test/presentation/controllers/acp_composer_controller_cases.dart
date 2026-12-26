@@ -38,7 +38,6 @@ class _ThrowingUploader implements AcpAttachmentUploader {
 /// The agent answered `session/prompt` with an error: a confirmed failure.
 const _agentError = AcpRemoteException(code: -32603, message: 'Internal error');
 
-/// Completes every prompt with [stopReason] instead of `end_turn`.
 /// Completes the nth prompt with the nth of [stopReasons], repeating the
 /// last one, instead of `end_turn`.
 class _StoppingAcpSessionManager extends RecordingAcpSessionManager {

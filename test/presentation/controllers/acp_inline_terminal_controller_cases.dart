@@ -60,8 +60,6 @@ ProviderContainer _terminalContainer(FakeAcpSessionManager manager) {
   );
 }
 
-/// Registers tests for `AcpInlineTerminalSession`, `AcpInlineTerminalRegistry`,
-/// command construction, and timeline merging.
 void registerPresentationControllersAcpInlineTerminalControllerTests() {
   group('acp_inline_terminal_controller', () {
     test('buildAcpInlineTerminalCommand wraps POSIX command with cwd', () {

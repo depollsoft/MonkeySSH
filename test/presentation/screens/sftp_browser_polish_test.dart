@@ -293,10 +293,6 @@ Future<void> _openFilter(WidgetTester tester) async {
 }
 
 void main() {
-  setUpAll(() {
-    registerFallbackValue(Uint8List(0));
-  });
-
   testWidgets('filter toggle removes the whole row and reclaims its height', (
     tester,
   ) async {

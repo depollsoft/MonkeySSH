@@ -41,7 +41,6 @@ Map<String, Object?> _cursor(
   },
 };
 
-/// Registers fork point mapping tests.
 void registerPresentationModelsAcpForkPointsTests() {
   group('acpForkPoints', () {
     late d.AcpTimelineBuilder builder;

@@ -28,7 +28,6 @@ class _FakeWebViewHarness {
   int unmountCount = 0;
   AcpMcpAppWebViewConfig? lastConfig;
   final List<Map<String, Object?>> hostMessages = <Map<String, Object?>>[];
-  final List<String> hostScripts = <String>[];
 
   Widget build(BuildContext context, AcpMcpAppWebViewConfig config) {
     lastConfig = config;
@@ -41,7 +40,6 @@ class _FakeWebViewHarness {
       onUnmounted: () => unmountCount++,
       onDeliver: (message, script) {
         hostMessages.add(message);
-        hostScripts.add(script);
       },
     );
   }
@@ -161,7 +159,6 @@ class _ModelContextSessionManager extends RecordingAcpSessionManager {
 McpUiAttachment _inlineHtmlAttachment({
   String id = 'att-1',
   String title = 'Metrics Viewer',
-  String html = '<!doctype html><html><body><h1>Metrics</h1></body></html>',
   bool? prefersBorder,
   String? serverId = 'srv-1',
   String? serverName = 'Telemetry',
@@ -172,7 +169,6 @@ McpUiAttachment _inlineHtmlAttachment({
       <String, Object?>{'type': 'text', 'text': 'ok'},
     ],
   },
-  bool isCancelled = false,
 }) => McpUiAttachment(
   id: id,
   resourceUri: 'ui://telemetry/metrics',
@@ -182,12 +178,11 @@ McpUiAttachment _inlineHtmlAttachment({
   toolName: toolName,
   toolInput: toolInput,
   toolResult: toolResult,
-  isCancelled: isCancelled,
   inlineResource: McpUiResourcePayload(
     uri: 'ui://telemetry/metrics',
     mimeType: kMcpUiHtmlMimeType,
     kind: McpUiResourceKind.html,
-    html: html,
+    html: '<!doctype html><html><body><h1>Metrics</h1></body></html>',
     meta: McpUiResourceMeta(prefersBorder: prefersBorder),
   ),
 );
@@ -242,7 +237,6 @@ void main() {
         expect(harness.mountCount, 0);
         expect(find.text('FAKE_MCP_WEBVIEW'), findsNothing);
 
-        // Toggle inline.
         await tester.tap(find.text('Show inline'));
         await tester.pumpAndSettle();
 
@@ -302,14 +296,12 @@ void main() {
           isTrue,
         );
 
-        // Open fullscreen sheet.
         await tester.tap(find.text('Open'));
         await tester.pumpAndSettle();
         expect(find.byType(AcpMcpAppSheet), findsOneWidget);
         expect(find.byType(VerticalBarAppBar), findsOneWidget);
         expect(find.text('FAKE_MCP_WEBVIEW'), findsOneWidget);
 
-        // Inspect source from sheet AppBar.
         await tester.tap(findTooltip('Inspect source'));
         await tester.pumpAndSettle();
         expect(find.byType(AcpResourceTextSheet), findsOneWidget);
@@ -389,7 +381,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(openedUris, <Uri>[Uri.parse('https://example.com/guide')]);
 
-        // Inspect source opens AcpResourceTextSheet.
         await tester.tap(find.text('Inspect source').first);
         await tester.pumpAndSettle();
         expect(find.byType(AcpResourceTextSheet), findsOneWidget);
