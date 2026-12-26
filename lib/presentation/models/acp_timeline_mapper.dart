@@ -1786,10 +1786,22 @@ List<AcpTimelineEntry> _nestSubagentEntries(
     );
   }
 
-  final result = [
+  final grouped = [
     for (final entry in topLevel) groupEntry(entry, 0, null, null),
   ];
-  for (final parent in childrenByParent.keys.toList(growable: false)) {
+  if (childrenByParent.isEmpty) return grouped;
+
+  // Retained launches have already claimed their children. Where a long
+  // chat has lost a launch, put the row at its first remaining child entry
+  // so it doesn't push newer replies off screen.
+  final result = <AcpTimelineEntry>[];
+  var nextRoot = 0;
+  for (final entry in source) {
+    final parent = entry.parentToolCallId;
+    if (parent == null || parent.isEmpty) {
+      result.add(grouped[nextRoot++]);
+      continue;
+    }
     final orphaned = childrenByParent.remove(parent);
     if (orphaned != null && orphaned.isNotEmpty) {
       final childId = d.acpChildSessionId(parent);

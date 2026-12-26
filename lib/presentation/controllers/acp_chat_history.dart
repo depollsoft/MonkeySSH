@@ -1155,9 +1155,9 @@ class AcpChatHistory extends ChangeNotifier {
     };
   }
 
-  /// Leaves out of [entries] what a page has of a subagent that started on one
-  /// which is not here yet. It is shown with that start, and would otherwise be
-  /// a row of its own below the newest message.
+  /// Skip paged subagent output until the page with its launch arrives.
+  /// Otherwise its row would move from the first loaded update to the launch
+  /// as the reader scrolls back.
   List<domain.AcpTimelineEntry> _withOwnersHere(
     List<domain.AcpTimelineEntry> entries,
   ) {

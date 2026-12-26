@@ -377,6 +377,67 @@ void registerAcpSubagentPresentationTests() {
       expect(acpSubagentEntryTarget(entries, 'missing'), isNull);
     });
 
+    test(
+      'trimmed subagent launches leave their rows inline as replies stream',
+      () {
+        final builder = AcpTimelineBuilder(
+          limits: const AcpTimelineLimits(maxEntries: 6),
+        );
+        for (final id in ['audit', 'build']) {
+          builder.apply(
+            AcpActivityUpdate({
+              'sessionUpdate': 'subagent_update',
+              'sessionId': id,
+              'title': id,
+            }),
+          );
+        }
+        void chunk(String id, String text, {String? child}) => builder.apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': id,
+            'content': {'type': 'text', 'text': text},
+          }),
+          childSessionId: child,
+        );
+
+        // Only the two launch records fall out of the live timeline.
+        chunk('start', 'Starting');
+        chunk('check', 'Checking', child: 'audit');
+        chunk('progress', 'Waiting');
+        chunk('compile', 'Compiling', child: 'build');
+        chunk('done', 'Checked', child: 'audit');
+        void expectReply(String reply) {
+          final state = _session(
+            builder.snapshot(),
+            children: {'audit': _live('idle'), 'build': _live('running')},
+          ).copyWith(promptStatus: AcpPromptStatus.streaming);
+          final rows = mapAcpSessionTimeline(state);
+          expect(rows, [
+            isA<p.AcpAssistantMessageEntry>(),
+            isA<p.AcpSubagentTranscriptEntry>()
+                .having((a) => a.title, 'title', 'audit')
+                .having((a) => a.entries, 'entries', hasLength(2)),
+            isA<p.AcpAssistantMessageEntry>(),
+            isA<p.AcpSubagentTranscriptEntry>().having(
+              (a) => a.title,
+              'title',
+              'build',
+            ),
+            isA<p.AcpAssistantMessageEntry>()
+                .having((m) => m.markdown, 'markdown', reply)
+                .having((m) => m.status, 'status', p.AcpStreamStatus.streaming),
+          ]);
+          expect(acpOngoingSubagents(state, rows).single.title, 'build');
+        }
+
+        chunk('reply', 'Here');
+        expectReply('Here');
+        chunk('reply', ' are the results');
+        expectReply('Here are the results');
+      },
+    );
+
     test('trimmed subagents keep their names in orphans, switcher, messages '
         'and session links', () {
       final builder =
