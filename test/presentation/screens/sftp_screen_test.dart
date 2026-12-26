@@ -2142,11 +2142,11 @@ void main() {
           return attrs.future;
         });
         when(
-          () => file.readBytes(
+          () => file.read(
             length: any(named: 'length'),
             offset: any(named: 'offset'),
           ),
-        ).thenAnswer((_) async => Uint8List(10));
+        ).thenAnswer((_) => Stream.value(Uint8List(10)));
         when(file.close).thenAnswer((_) async {
           closed.complete();
           // ignore: only_throw_errors, dartssh2 models SSH errors as interfaces.

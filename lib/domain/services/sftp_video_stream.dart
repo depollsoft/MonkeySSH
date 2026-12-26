@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
@@ -384,10 +385,18 @@ class SftpVideoStream implements RemoteVideoSource {
   ) async {
     try {
       final length = _blockLength(index);
-      final bytes = await _remoteFile.readBytes(
+      final chunks = BytesBuilder(copy: false);
+      await for (final chunk in _remoteFile.read(
         offset: index * _blockBytes,
         length: length,
-      );
+      )) {
+        chunks.add(chunk);
+        // A slow host may take longer than the timeout for a whole block.
+        if (generation == _generation && _failure.value == null) {
+          _watchForStall();
+        }
+      }
+      final bytes = chunks.takeBytes();
       if (generation != _generation) {
         throw const RemoteFileDownloadCancelledException();
       }

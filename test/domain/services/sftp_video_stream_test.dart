@@ -26,6 +26,9 @@ class _HostSftp extends InMemorySftpClient {
   Future<void> _line = Future.value();
   Object? readFailure;
   Object? statFailure;
+
+  /// Sends each read in this many replies, [pace] apart.
+  int pieces = 1;
   int closedFiles = 0;
 
   @override
@@ -53,6 +56,12 @@ class _HostFile extends Fake implements SftpFile {
 
   @override
   Future<Uint8List> readBytes({int? length, int offset = 0}) async {
+    final bytes = BytesBuilder();
+    await read(length: length, offset: offset).forEach(bytes.add);
+    return bytes.takeBytes();
+  }
+
+  Future<Uint8List> _reply(int? length, int offset) async {
     _host
       ..reads.add(offset)
       ..mostWaiting = max(_host.mostWaiting, ++_host.waiting);
@@ -68,6 +77,22 @@ class _HostFile extends Fake implements SftpFile {
       return await _file.readBytes(length: length, offset: offset);
     } finally {
       _host.waiting--;
+    }
+  }
+
+  @override
+  Stream<Uint8List> read({
+    int? length,
+    int offset = 0,
+    void Function(int bytesRead)? onProgress,
+    int chunkSize = 0,
+    int maxPendingRequests = 0,
+  }) async* {
+    final bytes = await _reply(length, offset);
+    final size = (bytes.length / _host.pieces).ceil();
+    for (var at = 0; at < bytes.length; at += size) {
+      if (at > 0) await Future<void>.delayed(_host.pace!);
+      yield Uint8List.sublistView(bytes, at, min(at + size, bytes.length));
     }
   }
 
@@ -366,6 +391,18 @@ void main() {
       // The last of these waits for far longer than the limit.
       expect((await stream.complete()).readAsBytesSync(), video);
       expect(watch.elapsed, greaterThan(limit * 2));
+      expect(stream.failure.value, isNull);
+    });
+
+    test('that needs long for every block is left alone', () async {
+      await stream.close();
+      host
+        ..pieces = 8
+        ..pace = const Duration(milliseconds: 60)
+        // One block of the small video takes about 0.5 s.
+        ..writeFile(_path, video = Uint8List.sublistView(video, 0, _block));
+      stream = await open(stallTimeout: const Duration(milliseconds: 250));
+      expect((await fetch()).bytes, video);
       expect(stream.failure.value, isNull);
     });
 
