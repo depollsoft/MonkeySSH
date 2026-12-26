@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import '../services/acp_pending_draft_service.dart';
 import '../services/terminal_command_mark_tracker.dart';
 import 'acp_attachment.dart';
+import 'markdown_fence.dart';
 
 /// Maximum UTF-8 bytes of command output attached during "Fix with Agent"
 /// escalation.
@@ -117,14 +118,16 @@ AcpPendingComposerContext buildTerminalCommandEscalationContext({
     contextBuffer.writeln('- Status: `running`');
   }
   if (command.isNotEmpty) {
+    final fence = markdownFenceFor(command);
     contextBuffer
       ..writeln()
       ..writeln('Command:')
-      ..writeln('```sh')
+      ..writeln('${fence}sh')
       ..writeln(command)
-      ..writeln('```');
+      ..writeln(fence);
   }
   if (bounded.text.isNotEmpty) {
+    final fence = markdownFenceFor(bounded.text);
     contextBuffer
       ..writeln()
       ..writeln(
@@ -132,9 +135,9 @@ AcpPendingComposerContext buildTerminalCommandEscalationContext({
             ? 'Output (truncated from ${bounded.totalLines} lines):'
             : 'Output:',
       )
-      ..writeln('```')
+      ..writeln(fence)
       ..writeln(bounded.text)
-      ..writeln('```');
+      ..writeln(fence);
   } else {
     contextBuffer
       ..writeln()

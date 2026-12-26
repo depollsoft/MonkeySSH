@@ -1768,18 +1768,14 @@ class TerminalToolbarDispatcher {
       }
     } else {
       final modifier = _getModifierPrefix();
-      final isArrow = switch (key) {
-        TerminalKey.arrowUp ||
-        TerminalKey.arrowDown ||
-        TerminalKey.arrowLeft ||
-        TerminalKey.arrowRight => true,
-        _ => false,
-      };
-      terminal.textInput(
-        isArrow && modifier.isNotEmpty
-            ? '\x1b[1;$modifier${legacySequence[2]}'
-            : legacySequence,
-      );
+      if (modifier.isEmpty) {
+        // The key table follows application cursor-key mode.
+        terminal.keyInput(key);
+      } else if (legacySequence.endsWith('~')) {
+        terminal.textInput('\x1b[${legacySequence[2]};$modifier~');
+      } else {
+        terminal.textInput('\x1b[1;$modifier${legacySequence[2]}');
+      }
     }
     onKeyPressed?.call();
     if (consumeOneShot) {

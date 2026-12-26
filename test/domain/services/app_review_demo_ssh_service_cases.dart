@@ -260,6 +260,56 @@ void registerAppReviewDemoSshServiceTests() {
       final sftp = await session.sftp();
       final files = await sftp.listdir('/home/reviewer/work/monkeyssh-demo');
       expect(files.map((file) => file.filename), contains('README.md'));
+      expect((await sftp.listdir('/')).map((file) => file.filename), ['home']);
+
+      const notes = '/home/reviewer/notes';
+      await sftp.mkdir(notes);
+      await sftp.mkdir('$notes/old');
+      await (await sftp.open(
+        '$notes/old/a.txt',
+        mode: SftpFileOpenMode.create,
+      )).close();
+      for (final parent in ['/home/reviewer/missing', '$notes/old/a.txt']) {
+        final child = '$parent/child';
+        await expectLater(
+          sftp.mkdir(child),
+          throwsA(isA<SftpStatusError>()),
+          reason: parent,
+        );
+        expect(await RemoteFileService.exists(sftp, child), isFalse);
+      }
+      await sftp.mkdir('/home/reviewer/full');
+      await sftp.mkdir('/home/reviewer/full/old');
+      for (final target in [
+        '$notes/old/notes',
+        '/home/reviewer/full',
+        '$notes/old/a.txt',
+        '/home/reviewer/missing/notes',
+      ]) {
+        await expectLater(
+          sftp.rename(notes, target),
+          throwsA(isA<SftpStatusError>()),
+          reason: target,
+        );
+      }
+      expect((await sftp.listdir('$notes/old')).map((file) => file.filename), [
+        'a.txt',
+      ]);
+      expect(await sftp.listdir('/home/reviewer/full/old'), isEmpty);
+      await sftp.rename(notes, '/home/reviewer/plans');
+      expect(await RemoteFileService.exists(sftp, notes), isFalse);
+      expect(
+        (await sftp.listdir('/home/reviewer/plans/old'))
+            .map((file) => file.filename),
+        ['a.txt'],
+      );
+      await expectLater(
+        sftp.rmdir('/home/reviewer/plans/old'),
+        throwsA(isA<SftpStatusError>()),
+      );
+      await sftp.remove('/home/reviewer/plans/old/a.txt');
+      await sftp.rmdir('/home/reviewer/plans/old');
+      expect(await sftp.listdir('/home/reviewer/plans'), isEmpty);
 
       const uploadedText = 'streamed demo upload';
       const uploadedPath = '/home/reviewer/work/monkeyssh-demo/upload.txt';
@@ -279,15 +329,19 @@ void registerAppReviewDemoSshServiceTests() {
         contains('upload.txt'),
       );
 
-      const shorterText = 'short';
-      await const RemoteFileService().uploadBytes(
-        sftp: sftp,
-        remotePath: uploadedPath,
-        bytes: Uint8List.fromList(utf8.encode(shorterText)),
-      );
-      uploadedFile = await sftp.open(uploadedPath);
-      expect(utf8.decode(await uploadedFile.readBytes()), shorterText);
-      await uploadedFile.close();
+      // Each upload replaces the longer one before it, leaving none of its
+      // bytes behind.
+      for (final (text, expectNew) in [('shorter', false), ('short', true)]) {
+        await const RemoteFileService().uploadBytes(
+          sftp: sftp,
+          remotePath: uploadedPath,
+          bytes: Uint8List.fromList(utf8.encode(text)),
+          expectNew: expectNew,
+        );
+        uploadedFile = await sftp.open(uploadedPath);
+        expect(utf8.decode(await uploadedFile.readBytes()), text);
+        await uploadedFile.close();
+      }
 
       final binaryBytes = Uint8List.fromList(
         List<int>.generate(20 * 1024, (index) => index % 256),

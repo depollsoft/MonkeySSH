@@ -15,6 +15,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/connection_attention.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
+import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
@@ -2467,6 +2468,69 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         container.dispose();
         unawaited(manager.dispose());
       });
+    });
+
+    test('background status counts live work once, without polling', () async {
+      final first = _session(connectionId: 10, hostId: 1);
+      final sessions = _Sessions([
+        first,
+        _session(connectionId: 11, hostId: 1),
+      ]);
+      final mux = _MockMonkeyMuxService();
+      final windows = StreamController<TmuxWindowChangeEvent>();
+      when(() => mux.watchWindowStatusChanges(first, 'main'))
+          .thenAnswer((_) => windows.stream);
+      final busy = fakeAcpSession(promptStatus: AcpPromptStatus.streaming);
+      final manager = FakeAcpSessionManager(
+        sessions: [
+          busy.copyWith(pendingPermissions: [_permission(DateTime(2026))]),
+          fakeAcpSession(
+            key: fakeAcpKey(hostId: 2),
+            promptStatus: AcpPromptStatus.streaming,
+          ),
+        ],
+      );
+      final container = _container(
+        sessions: sessions,
+        manager: manager,
+        monkeyMux: mux,
+        lister: (_) => fail('must not poll'),
+      );
+      addTearDown(manager.dispose);
+      addTearDown(windows.close);
+      addTearDown(container.dispose);
+      final counts = container.listen(backgroundWorkCountsProvider, (_, _) {});
+      windows.add(
+        TmuxWindowListEvent([
+          _nativeWindow('bridge-1'),
+          const TmuxWindow(
+            index: 0,
+            name: 'shell',
+            isActive: true,
+            programStatus: TerminalProgramStatus(
+              state: TerminalProgramState.working,
+            ),
+          ),
+          const TmuxWindow(
+            index: 1,
+            name: 'shell',
+            isActive: false,
+            programStatus: TerminalProgramStatus(
+              state: TerminalProgramState.blocked,
+            ),
+          ),
+        ]),
+      );
+      await pumpEventQueue();
+      expect(counts.read(), (working: 1, waiting: 2));
+      windows.add(const TmuxWindowReloadEvent());
+      manager.emit(AcpSessionManagerState(sessions: [busy]));
+      await pumpEventQueue();
+      expect(counts.read(), (working: 1, waiting: 0));
+      sessions.dropAll();
+      await pumpEventQueue();
+      expect(counts.read(), (working: 0, waiting: 0));
+      expect(windows.hasListener, isFalse);
     });
 
     group('workspace bridge scoping', () {

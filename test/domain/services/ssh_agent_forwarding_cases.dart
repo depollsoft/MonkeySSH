@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/services/ssh_agent_forwarding.dart';
 import 'package:monkeyssh/domain/services/ssh_wire.dart';
+import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:pointycastle/export.dart' as pc;
 
 import '../../helpers/mocks.dart';
@@ -57,6 +58,34 @@ Uint8List _signRequest(Uint8List keyBlob, Uint8List data, {int flags = 0}) =>
     ]);
 
 final _requestIdentities = Uint8List.fromList([11]);
+
+class _MockAgentHandler extends Mock implements SSHAgentHandler {}
+
+class _IdleSocket implements SSHSocket {
+  final _incoming = StreamController<Uint8List>();
+  final _outgoing = StreamController<List<int>>();
+
+  @override
+  Stream<Uint8List> get stream => _incoming.stream;
+
+  @override
+  StreamSink<List<int>> get sink => _outgoing.sink;
+
+  @override
+  Future<void> get done async {}
+
+  @override
+  Future<void> close() async {
+    unawaited(_incoming.close());
+    unawaited(_outgoing.close());
+  }
+
+  @override
+  Future<void> flush() async {}
+
+  @override
+  void destroy() {}
+}
 
 ({String algorithm, Uint8List signature}) _readSignResponse(
   Uint8List response,
@@ -129,6 +158,24 @@ bool _verifyRsa(
 /// Registers tests from ssh_agent_forwarding_test.dart.
 void registerDomainServicesSshAgentForwardingTests() {
   group('ssh_agent_forwarding', () {
+    test('sends keepalives half as often while the app is off screen', () {
+      final client = createAgentForwardingSshClient(
+        _IdleSocket(),
+        username: 'demo',
+        agentHandler: _MockAgentHandler(),
+        keepAliveInterval: const Duration(seconds: 30),
+      );
+      final level = UserEngagementMonitor.instance.level;
+      addTearDown(() {
+        level.value = UserEngagement.interacting;
+        client.close();
+      });
+
+      expect(client.currentKeepAliveInterval!(), const Duration(seconds: 30));
+      level.value = UserEngagement.away;
+      expect(client.currentKeepAliveInterval!(), const Duration(seconds: 60));
+    });
+
     late OpenSSHEd25519KeyPair ed25519;
     late OpenSSHRsaKeyPair rsa;
 

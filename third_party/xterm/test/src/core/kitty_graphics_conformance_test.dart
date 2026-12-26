@@ -256,6 +256,28 @@ void main() {
       expect((terminal.buffer.cursorX, terminal.buffer.cursorY), (2, 1));
     });
 
+    testWidgets('a child sent without an id outlives another placement', (
+      tester,
+    ) async {
+      await tester.runAsync(() async {
+        final terminal = _terminal();
+        _store(terminal, 1);
+        _store(terminal, 2);
+        terminal
+          ..write('\x1b_Ga=p,i=1,C=1,q=2\x1b\\')
+          ..write('\x1b_Ga=p,i=2,C=1,q=2\x1b\\')
+          ..write('\x1b_Ga=T,f=32,s=1,v=1,P=1,H=2,q=2;$_pixel\x1b\\');
+        await _until(() => terminal.graphics.placements.length == 3);
+        final child =
+            terminal.graphics.placements.singleWhere((p) => p.isRelative);
+
+        terminal.write('\x1b_Ga=d,d=i,i=2,q=2\x1b\\');
+
+        expect(terminal.graphics.placements, contains(child));
+        expect(terminal.graphics.imageById(child.imageId), isNotNull);
+      });
+    });
+
     test('retransmitting the parent image deletes relative placements', () {
       final terminal = _terminal();
       _store(terminal, 1);

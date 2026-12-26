@@ -365,14 +365,13 @@ class _AcpNewSessionOptionsSectionState
     final summarized =
         options
             .whereType<AcpSelectConfigOption>()
-            .where((option) => option.category?.toLowerCase() == 'model')
+            .where(isAcpModelConfigOption)
             .firstOrNull ??
         options.whereType<AcpSelectConfigOption>().firstOrNull;
     if (summarized == null) return null;
-    final isModel = summarized.category?.toLowerCase() == 'model';
     final choices = acpSelectConfigChoices(
       summarized,
-      inferModelGroups: isModel,
+      inferModelGroups: isAcpModelConfigOption(summarized),
     );
     final label = choices
         .where((choice) => choice.value == summarized.currentValue)

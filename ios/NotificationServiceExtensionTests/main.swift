@@ -305,6 +305,34 @@ do {
   equal(quiet("alert", at: 101, alert: ["notice", "bell"]), false, "enabled bell")
 }
 
+do {
+  let prefs = PushNotificationContext(
+    seed: deviceSeed, hosts: ["h": "Box"],
+    allowed: ["h": ["attention", "finished"]], mutedUntilMs: ["h": 2000]
+  )
+  func activity(_ kind: String, host: String = "h", seconds: TimeInterval = 3)
+    -> PushNotificationPresentation?
+  {
+    let json = #"{"v":1,"hostRef":"\#(host)","kind":"\#(kind)","agent":"codex","title":"Task","ts":1}"#
+    return PushNotificationPresentation.liveActivity(
+      payload: seal(json, to: device.publicKey), context: prefs,
+      now: Date(timeIntervalSince1970: seconds)
+    )?.text
+  }
+  equal(activity("permission")?.title, "Codex needs approval", "activity title")
+  equal(activity("input")?.body, "Task · Box", "activity detail")
+  equal(activity("finished")?.title, "Codex finished", "activity completion")
+  check(activity("input", seconds: 1) == nil, "muted activity")
+  check(activity("finished", host: "deleted") == nil, "unknown host")
+  for kind in ["test", "clear", "alert"] {
+    check(activity(kind) == nil, "unexpected activity for \(kind)")
+  }
+  check(PushNotificationPresentation.liveActivity(payload: payload, context: context) == nil,
+        "legacy context without host preferences")
+  check(PushNotificationPresentation.liveActivity(payload: "invalid", context: prefs) == nil,
+        "unreadable event")
+}
+
 let titles: [(kind: String, agent: String?, title: String)] = [
   ("permission", "claude", "Claude Code needs approval"),
   ("permission", nil, "Approval needed"),

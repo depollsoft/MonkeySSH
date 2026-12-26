@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart' as domain;
@@ -23,6 +24,7 @@ import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_agent_work_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_plan.dart';
+import 'package:monkeyssh/presentation/widgets/acp_subagent_window.dart';
 import 'package:monkeyssh/presentation/widgets/acp_task_section.dart';
 
 import '../helpers/tooltip_finder.dart';
@@ -195,6 +197,23 @@ void main() {
         expect(jumpedTo?.id, 'plan');
       },
     );
+
+    testWidgets('a long plan preview leaves out an emoji at its cut', (
+      tester,
+    ) async {
+      final board = AcpTaskBoard(
+        current: AcpTaskList(
+          id: 'plan',
+          plan: ui.AcpPlan(markdown: '${'x' * 599}😀 and more'),
+          target: const AcpActivityEntryTarget(1, 'plan'),
+          updateSequence: 1,
+        ),
+      );
+      await tester.pumpWidget(
+        _wrapWidget(AcpTaskSection(board: board, onShowInChat: (_) {})),
+      );
+      expect(find.text('x' * 599), findsOneWidget);
+    });
 
     testWidgets(
       'compact mode shows 3 representative rows and All N tasks button',
@@ -603,7 +622,7 @@ void main() {
     testWidgets(
       'resolves nested grandchild subagent activity targets recursively after transcript shifts',
       (tester) async {
-        final builder = domain.AcpTimelineBuilder()
+        void addAgents(domain.AcpTimelineBuilder builder) => builder
           ..apply(
             AcpActivityUpdate(const {
               'sessionUpdate': 'subagent_update',
@@ -630,6 +649,17 @@ void main() {
             ),
             childSessionId: 'grandchild-1',
           );
+        final builder = domain.AcpTimelineBuilder();
+        addAgents(builder);
+        final shiftedBuilder = domain.AcpTimelineBuilder()
+          ..apply(
+            const AcpContentChunkUpdate(
+              kind: 'user_message_chunk',
+              content: AcpTextContent('Earlier prompt'),
+              messageId: 'earlier-prompt',
+            ),
+          );
+        addAgents(shiftedBuilder);
 
         final initialSession = fakeAcpSession().copyWith(
           promptStatus: AcpPromptStatus.streaming,
@@ -665,16 +695,38 @@ void main() {
         await tester.pumpWidget(_wrapChat(manager));
         await tester.pumpAndSettle();
 
-        // Expand the activity bar and tap the nested leaf tool inside the
-        // grandchild subagent; AgentChatScreen should open the lead subagent
-        // cleanly without throwing or missing the recursively nested ID.
         await tester.tap(find.byType(AcpOngoingActivityBar));
         await tester.pumpAndSettle();
         expect(find.text('Run leaf check'), findsOneWidget);
 
+        // The bar keeps finished work for a moment, so its rows still hold the
+        // indexes from before the transcript shifted.
+        manager.emit(
+          AcpSessionManagerState(
+            sessions: [
+              initialSession.copyWith(
+                timeline: shiftedBuilder.snapshot(),
+                childStates: const {},
+                liveTools: const {},
+              ),
+            ],
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
         await tester.tap(find.text('Run leaf check'));
         await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
+        final window = find.byType(AcpSubagentWindow);
+        expect(window, findsOneWidget);
+        expect(
+          find.descendant(of: window, matching: find.text('Leaf worker')),
+          findsWidgets,
+        );
+        expect(
+          find.descendant(of: window, matching: find.text('Run leaf check')),
+          findsOneWidget,
+        );
       },
     );
 

@@ -15,6 +15,11 @@ import (
 )
 
 type pushVectorFile struct {
+	Ticket struct {
+		Activity struct {
+			Ticket string `json:"ticket"`
+		} `json:"activity"`
+	} `json:"ticket"`
 	Payload struct {
 		Info            string `json:"info"`
 		DeviceLabel     string `json:"deviceLabel"`
@@ -56,6 +61,19 @@ func loadPushVectors(t *testing.T) pushVectorFile {
 		t.Fatal(err)
 	}
 	return vectors
+}
+
+func TestPushActivityTicketFitsRegistration(t *testing.T) {
+	vectors := loadPushVectors(t)
+	record := pushDeviceRecord{
+		DeviceID:  "pX7cQe2LrV0sNw4yJk9aTg",
+		HostRef:   "test",
+		PublicKey: vectors.Payload.DevicePublic,
+		Ticket:    vectors.Ticket.Activity.Ticket,
+	}
+	if err := validatePushRecord(record); err != nil {
+		t.Fatalf("opaque Live Activity ticket rejected: %v", err)
+	}
 }
 
 func mustPushBytes(t *testing.T, value string) []byte {

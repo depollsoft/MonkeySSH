@@ -1029,9 +1029,12 @@ class _PipeSocket extends Stream<Uint8List> implements Socket {
 }
 
 class _CancellableConnectSshService extends SshService {
-  _CancellableConnectSshService({this.expectedAttempts = 1});
+  _CancellableConnectSshService({this.expectedAttempts = 1, this.settle});
 
   final int expectedAttempts;
+
+  /// Holds a cancelled attempt open until it completes.
+  final Completer<void>? settle;
   final Completer<void> connectStarted = Completer<void>();
   final Completer<void> allAttemptsStarted = Completer<void>();
   final List<SshConnectionCancellationToken> receivedTokens = [];
@@ -1061,6 +1064,7 @@ class _CancellableConnectSshService extends SshService {
       ),
     );
     await cancellationToken.cancelled;
+    await settle?.future;
     return const SshConnectionResult.userCancelled();
   }
 }
@@ -1356,9 +1360,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       );
 
       final command = session.buildAutomaticPortForwardWatcherCommand();
-      final syntaxCheck = await Process.run('/bin/sh', ['-n', '-c', command]);
-
-      expect(syntaxCheck.exitCode, 0, reason: '${syntaxCheck.stderr}');
+      if (!Platform.isWindows) {
+        final syntaxCheck = await Process.run('/bin/sh', ['-n', '-c', command]);
+        expect(syntaxCheck.exitCode, 0, reason: '${syntaxCheck.stderr}');
+      }
       expect(command, startsWith('/bin/sh -c '));
       expect(command, contains('sleep 0.5'));
       expect(command, contains('cat >/dev/null'));
@@ -1962,6 +1967,38 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       verifyNever(() => late.stdout);
     });
 
+    testWidgets('bounds watcher starts while process roots keep changing', (
+      tester,
+    ) async {
+      final client = MockSshClient();
+      final session = _testSession(client);
+      var opens = 0;
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((_) async {
+            opens++;
+            await Future<void>.delayed(const Duration(seconds: 3));
+            await session.updateAutomaticPortForwardProcessRoots({opens});
+            final watcher = MockSessionWithChannel();
+            when(() => watcher.done).thenAnswer((_) async {});
+            return watcher;
+          });
+
+      bool? started;
+      unawaited(
+        session
+            .startAutomaticPortForwardWatcher(generation: 0)
+            .then((value) => started = value),
+      );
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(seconds: 3));
+      expect(opens, 3);
+      expect(started, isNull);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(seconds: 3));
+      expect(started, isFalse);
+      expect(opens, 4);
+    });
+
     test(
       'reapplies the watcher snapshot when only exclusions change',
       () async {
@@ -2177,6 +2214,128 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
       expect(session.activeTunnels.single.remotePort, 4898);
       expect(session.activeTunnels.single.isShellRelated, isTrue);
+    });
+
+    group('process roots that change while a watcher opens', () {
+      // One listener, started from pane 200. Like the real script, the fake
+      // marks the descendants of the roots in the watcher's own command.
+      late List<String> watcherRoots;
+      late List<Completer<void>> openings;
+      late int openChannels;
+      late SshSession session;
+
+      void connect({String remoteVersion = 'SSH-2.0-OpenSSH_9.6'}) {
+        watcherRoots = [];
+        openings = [];
+        openChannels = 0;
+        final client = MockSshClient();
+        when(() => client.remoteVersion).thenReturn(remoteVersion);
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+          invocation,
+        ) async {
+          final roots =
+              RegExp(r'''root_pids=['"]*([\d,]*)''')
+                  .firstMatch(invocation.positionalArguments.first as String)
+                  ?.group(1) ??
+              '';
+          watcherRoots.add(roots);
+          expect(++openChannels, 1, reason: 'the old channel must close');
+          final opening = Completer<void>();
+          openings.add(opening);
+          await opening.future;
+          final watcher = MockSessionWithChannel();
+          final done = Completer<void>();
+          when(() => watcher.stdout).thenAnswer(
+            (_) => Stream.multi(
+              (stdout) => stdout.add(
+                utf8.encode(
+                  '$_automaticPortWatcherSnapshotBeginMarker\n'
+                  '__monkeyssh_shell_descendant_pids__:'
+                  '${roots.contains('200') ? 42 : ''}\n'
+                  'LISTEN 0 4096 127.0.0.1:4898 0.0.0.0:* '
+                  'users:(("node",pid=42,fd=9))\n'
+                  '$_automaticPortWatcherSnapshotEndMarker\n',
+                ),
+              ),
+            ),
+          );
+          when(() => watcher.stderr).thenAnswer((_) => const Stream.empty());
+          when(() => watcher.done).thenAnswer((_) => done.future);
+          when(watcher.close).thenAnswer((_) {
+            openChannels--;
+            done.complete();
+          });
+          return watcher;
+        });
+        session = _testSession(
+          client,
+          connectionId: 7,
+          hostname: 'dev.example.com',
+        );
+        addTearDown(
+          () => session.configureAutomaticPortForwarding(enabled: false),
+        );
+      }
+
+      Future<void> finishOpening(int index) async {
+        await _waitUntil(() => openings.length > index);
+        openings[index].complete();
+      }
+
+      test('keep the forward of a pane that is back in time', () async {
+        connect();
+        await session.updateAutomaticPortForwardProcessRoots({100, 200});
+        final configured = session.configureAutomaticPortForwarding(
+          enabled: true,
+          proxyHost: 'dev-box.localhost',
+          includeHostLevelListeners: false,
+        );
+        await finishOpening(0);
+        await configured;
+        final localPort = session.activeTunnels.single.localPort;
+
+        final updated = session.updateAutomaticPortForwardProcessRoots({100});
+        await _waitUntil(() => openings.length == 2);
+        await session.updateAutomaticPortForwardProcessRoots({100, 200});
+        await finishOpening(1);
+        await finishOpening(2);
+        await updated;
+
+        expect(watcherRoots, ['100,200', '100', '100,200']);
+        expect(session.activeTunnels.single.isShellRelated, isTrue);
+        expect(session.activeTunnels.single.localPort, localPort);
+      });
+
+      test('reach the first watcher', () async {
+        connect();
+        final configured = session.configureAutomaticPortForwarding(
+          enabled: true,
+          proxyHost: 'dev-box.localhost',
+        );
+        await _waitUntil(() => openings.length == 1);
+        await session.updateAutomaticPortForwardProcessRoots({100, 200});
+        await finishOpening(0);
+        await finishOpening(1);
+        await configured;
+
+        expect(watcherRoots, ['', '100,200']);
+        expect(session.activeTunnels.single.isShellRelated, isTrue);
+      });
+
+      test('never reopen a Windows watcher', () async {
+        connect(remoteVersion: 'SSH-2.0-OpenSSH_for_Windows_9.5');
+        final configured = session.configureAutomaticPortForwarding(
+          enabled: true,
+          proxyHost: 'dev-box.localhost',
+        );
+        await _waitUntil(() => openings.length == 1);
+        await session.updateAutomaticPortForwardProcessRoots({100, 200});
+        await finishOpening(0);
+        await configured;
+
+        expect(openings, hasLength(1));
+        expect(session.automaticPortForwardWatcherActive, isTrue);
+      });
     });
 
     test(
@@ -6324,6 +6483,86 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(notifier.getConnectionAttempt(42)?.cancelled, isTrue);
       expect(notifier.getConnectionAttempt(42)?.isCancelling, isFalse);
       expect(cancellableService.receivedToken?.isCancelled, isTrue);
+    });
+
+    for (final alreadyCancelled in [false, true]) {
+      test(
+        'shows cancellation during host lookup, pre-cancelled=$alreadyCancelled',
+        () async {
+          final lookup = Completer<Host?>();
+          final hosts = MockHostRepository();
+          when(() => hosts.getById(42)).thenAnswer((_) => lookup.future);
+          final service = _CancellableConnectSshService();
+          final local = ProviderContainer(
+            overrides: [
+              sshServiceProvider.overrideWithValue(service),
+              hostRepositoryProvider.overrideWithValue(hosts),
+              portForwardRepositoryProvider.overrideWithValue(
+                _emptyPortForwardRepository(),
+              ),
+            ],
+          );
+          addTearDown(local.dispose);
+          final notifier = local.read(activeSessionsProvider.notifier);
+          final token = SshConnectionCancellationToken();
+          if (alreadyCancelled) token.cancel();
+          final pending = notifier.connect(
+            42,
+            forceNew: true,
+            cancellationToken: token,
+          );
+          if (!alreadyCancelled) token.cancel();
+          await pumpEventQueue();
+          final waiting = notifier.getConnectionAttempt(42);
+          lookup.complete(null);
+          final result = await pending;
+          expect(waiting?.isCancelling, isTrue);
+          expect(waiting?.latestMessage, 'Cancelling connection…');
+          expect(result.cancelled, isTrue);
+          expect(notifier.getConnectionAttempt(42)?.cancelled, isTrue);
+          expect(service.receivedTokens, isEmpty);
+        },
+      );
+    }
+
+    test('a cancelled token shows as cancelling until it settles', () async {
+      final sshService = _CancellableConnectSshService(
+        settle: Completer<void>(),
+      );
+      final hostRepository = MockHostRepository();
+      when(() => hostRepository.getById(any())).thenAnswer((_) async => null);
+      final localContainer = ProviderContainer(
+        overrides: [
+          sshServiceProvider.overrideWithValue(sshService),
+          hostRepositoryProvider.overrideWithValue(hostRepository),
+          portForwardRepositoryProvider.overrideWithValue(
+            _emptyPortForwardRepository(),
+          ),
+        ],
+      );
+      addTearDown(localContainer.dispose);
+      final notifier = localContainer.read(activeSessionsProvider.notifier);
+      final older = SshConnectionCancellationToken();
+      final newer = SshConnectionCancellationToken();
+
+      final pending = [
+        notifier.connect(42, forceNew: true, cancellationToken: older),
+        notifier.connect(42, forceNew: true, cancellationToken: newer),
+      ];
+      await pumpEventQueue();
+
+      older.cancel();
+      await pumpEventQueue();
+      expect(notifier.getConnectionAttempt(42)?.isCancelling, isFalse);
+
+      newer.cancel();
+      await pumpEventQueue();
+      expect(notifier.getConnectionAttempt(42)?.isCancelling, isTrue);
+
+      sshService.settle!.complete();
+      await Future.wait(pending);
+      expect(notifier.getConnectionAttempt(42)?.isCancelling, isFalse);
+      expect(notifier.getConnectionAttempt(42)?.cancelled, isTrue);
     });
 
     for (final demo in [false, true]) {

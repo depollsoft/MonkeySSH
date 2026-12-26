@@ -68,6 +68,8 @@ func TestMain(m *testing.M) {
 	// Probes against real ps, lsof and sqlite3 must not fail a test because
 	// the machine was busy (see processMetadataTimeout).
 	processMetadataTimeout = 30 * time.Second
+	// Tests keep Claude's sessions in a home directory of their own.
+	_ = os.Unsetenv("CLAUDE_CONFIG_DIR")
 	history, err := os.MkdirTemp("", "monkeymux-test-history-")
 	if err != nil {
 		panic(err)
@@ -430,9 +432,10 @@ func TestCodexIdentityHookTrustedHash(t *testing.T) {
 	}
 	// Characters serde_json leaves literal must not be HTML-escaped, and a
 	// different timeout is a different identity.
-	plain, html := codexIdentityHookTrustedHash("a<b>&c", 5), codexIdentityHookTrustedHash("a\\u003cb\\u003e\\u0026c", 5)
-	if plain == html {
-		t.Fatal("HTML-escaped and literal commands hashed alike")
+	identity := `{"event_name":"session_start","hooks":[{"async":false,"command":"a<b>&c","timeout":5,"type":"command"}]}`
+	want := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(identity)))
+	if got := codexIdentityHookTrustedHash("a<b>&c", 5); got != want {
+		t.Errorf("hash of a command with <, > and & = %s, want %s", got, want)
 	}
 	if codexIdentityHookTrustedHash("x", 5) == codexIdentityHookTrustedHash("x", 6) {
 		t.Fatal("timeout is not part of the trust identity")

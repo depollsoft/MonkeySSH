@@ -2,15 +2,10 @@
 
 - Branch from `main` and open PRs against `main`; this repository does not use a `develop` branch.
 - Use JDK 17 for Android/Gradle builds in this repo. JDK 25 fails in the Android/Kotlin toolchain with `IllegalArgumentException: 25.0.1`.
-- Analyze with `python3 scripts/dart_analyze_fast.py --fatal-infos [files]` instead of `flutter analyze`. It reports the same issues from a warm per-worktree server, in about a second instead of 5 to 40. The first call in a worktree starts the server; `--stop` ends it early.
+- Analyze with `python3 scripts/dart_analyze_fast.py --fatal-infos [files]` instead of `flutter analyze`. It reports the same issues from a warm per-worktree server, in about a second instead of 5 to 40. The first call in a worktree starts the server; `--stop` ends it early. A server takes about 2 GB, so at most two run at once over all worktrees (`DART_ANALYZE_DAEMON_MAX`): a new one replaces a server idle for two minutes, or else the check runs `dart analyze`.
 - On macOS, set `JAVA_HOME="$(/usr/libexec/java_home -v 17)"` before running `flutter build ...` or `./gradlew ...` for Android.
+- Build for the iOS simulator with `FLUTTER_XCODE_ARCHS="$(uname -m)" flutter build ios --simulator ...`. Without it, Xcode compiles every file for Intel as well. `flutter run` already builds for one architecture.
 - Run targeted tests with `python3 scripts/flutter_test_fast.py` instead of `flutter test`. It takes the same arguments and runs the same tests, but keeps the compiled app between small and large tests.
-
-## Shell commands
-
-- The shell is zsh, which aborts a command when a glob matches nothing. Quote globs meant for a program (`--include='*.dart'`), and find files that may not exist with `git ls-files '*name*'`.
-- Never pipe a test or analyzer run into `tail`, `grep` or `head`: that hides the exit status and cuts off the failure. Redirect to a file and read that.
-- Delete by exact path: `rm` the files, then `rmdir` the directory. No `rm -r`, `rm -f` or globs.
 
 ## Material and Cupertino imports
 
@@ -79,6 +74,12 @@ suite against the vendored terminal, on Linux. It fails on a failure missing fro
 now passes, so an emulation fix deletes its tests from that list. Locally, in
 `third_party/xterm`: `test/esctest/fetch_esctest.sh DIR`, then
 `ESCTEST_DIR=DIR flutter test test/esctest` (`ESCTEST_UPDATE=1` rewrites the list).
+
+## Shell commands
+
+- On macOS the default shell is zsh. An unmatched glob can stop a command. Quote globs meant for a program (`--include='*.dart'`). Find files that may be missing with `git ls-files '*name*'`.
+- Redirect test and analyzer output to a file before filtering it with `tail`, `grep` or `head`. A pipeline can hide the exit status or cut off the failure.
+- In a Unix shell, delete files by exact path with `rm` and remove empty directories with `rmdir`. Avoid recursive deletion, force flags and globs.
 
 ## Workflow lockfile
 
