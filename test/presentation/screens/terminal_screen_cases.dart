@@ -7,6 +7,7 @@ import 'dart:ui';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart'
     show ValueListenable, defaultTargetPlatform;
 import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
@@ -66,6 +67,7 @@ import 'package:monkeyssh/domain/services/agent_worktree_service.dart';
 import 'package:monkeyssh/domain/services/app_review_prompt_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/device_debug_service.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -88,11 +90,13 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/shell_completion_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
+import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/models/incoming_share.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
@@ -553,6 +557,42 @@ class _MockAgentManagementService extends Mock
 Future<void> _completeSftpClose(Invocation _) async {}
 
 class _MockRemoteFileService extends Mock implements RemoteFileService {}
+
+class _FakeFilePicker extends FilePickerPlatform {
+  List<PlatformFile> files = [];
+
+  @override
+  Future<List<PlatformFile>> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async => files;
+}
+
+class _PasteTelemetryService extends TelemetryService {
+  _PasteTelemetryService()
+    : super(
+        status: TelemetryServiceStatus.disabledByBuild,
+        collectionEnabled: false,
+        diagnosticsLogger: const NoopDiagnosticsLogger(),
+      );
+
+  final pasteSources = <String>[];
+
+  @override
+  Future<void> logTerminalPasteUsed({
+    required String source,
+    required bool requiredReview,
+  }) async => pasteSources.add(source);
+}
 
 class _MockSftpClient extends Mock implements SftpClient {
   _MockSftpClient() {
@@ -1792,14 +1832,39 @@ void registerTerminalScreenTests({
         expect(didHideToolbar, isTrue);
       });
 
+      test('native chat failures do not name tmux', () {
+        const resume = TmuxResumeAcpSessionAction(
+          providerId: 'claude',
+          acpSessionId: 'session',
+        );
+        const openWindow = TmuxOpenAcpWindowAction(
+          windowIndex: 1,
+          bridgeId: 'bridge',
+          providerId: 'claude',
+        );
+        for (final action in [resume, openWindow]) {
+          for (final error in [TimeoutException(''), StateError('')]) {
+            expect(
+              tmuxActionFailureMessage(error, action),
+              isNot(contains('tmux')),
+            );
+          }
+        }
+        expect(
+          tmuxActionFailureMessage(
+            StateError(''),
+            const TmuxResumeSessionAction('claude --resume'),
+          ),
+          contains('tmux'),
+        );
+      });
+
       test('does not apply empty remote clipboard text locally', () {
         expect(
           shouldApplyRemoteClipboardTextToLocal(
             remoteText: '',
             lastObservedRemoteText: null,
             lastObservedLocalText: 'alpha',
-            lastAppliedRemoteText: null,
-            recentLocalClipboardText: null,
             recentLocalClipboardAt: null,
             now: DateTime(2026),
           ),
@@ -1815,8 +1880,6 @@ void registerTerminalScreenTests({
             remoteText: 'stale remote',
             lastObservedRemoteText: 'older remote',
             lastObservedLocalText: 'older local',
-            lastAppliedRemoteText: null,
-            recentLocalClipboardText: 'fresh local',
             recentLocalClipboardAt: now.subtract(const Duration(seconds: 1)),
             now: now,
           ),
@@ -1834,8 +1897,6 @@ void registerTerminalScreenTests({
               remoteText: 'fresh remote',
               lastObservedRemoteText: 'older remote',
               lastObservedLocalText: 'older local',
-              lastAppliedRemoteText: null,
-              recentLocalClipboardText: 'local',
               recentLocalClipboardAt: now.subtract(const Duration(seconds: 10)),
               now: now,
             ),
@@ -2931,6 +2992,77 @@ void registerTerminalScreenTests({
             reason:
                 'an unsupported poll must stop both timers, not just flag it',
           );
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
+        'text copied again after another copy still syncs both ways',
+        (tester) async {
+          var device = 'start';
+          var remote = 'start';
+          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            (call) async {
+              if (call.method == 'Clipboard.setData') {
+                device = (call.arguments as Map)['text'] as String;
+              }
+              return call.method == 'Clipboard.getData'
+                  ? {'text': device}
+                  : null;
+            },
+          );
+          addTearDown(
+            () => tester.binding.defaultBinaryMessenger
+                .setMockMethodCallHandler(SystemChannels.platform, null),
+          );
+          when(() => sshClient.execute(any())).thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.single as String;
+            final written = RegExp("flutty_clipboard_payload='([^']*)'")
+                .firstMatch(command)
+                ?.group(1);
+            if (written != null) remote = utf8.decode(base64Decode(written));
+            final output = written == null
+                ? base64Encode(utf8.encode(remote))
+                : '';
+            final channel = _MockShellChannel();
+            when(() => channel.stdout).thenAnswer(
+              (_) => Stream.value(Uint8List.fromList(utf8.encode(output))),
+            );
+            when(() => channel.stderr)
+                .thenAnswer((_) => const Stream<Uint8List>.empty());
+            when(() => channel.done).thenAnswer((_) async {});
+            return channel;
+          });
+          Future<void> sync() async {
+            for (var tick = 0; tick < 3; tick++) {
+              await tester.pump(const Duration(seconds: 1));
+              await _settle(tester);
+            }
+          }
+
+          await pumpScreen(
+            tester,
+            sharedClipboard: true,
+            sharedClipboardLocalRead: true,
+          );
+          await _settle(tester);
+
+          device = 'first';
+          await sync();
+          expect(remote, 'first');
+          remote = 'second';
+          await sync();
+          expect(device, 'second');
+          remote = 'first';
+          await sync();
+          expect(device, 'first');
+          device = 'second';
+          await sync();
+          expect(remote, 'second');
+
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();
         },
@@ -7353,6 +7485,68 @@ void registerTerminalScreenTests({
           await tester.pump();
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
       }
+
+      testWidgets('a picked upload counts once, and only when it is pasted', (
+        tester,
+      ) async {
+        final files = _MockRemoteFileService();
+        final sftp = _MockSftpClient();
+        when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+        when(() => files.resolveInitialDirectory(sftp))
+            .thenAnswer((_) async => '/home/test');
+        when(
+          () => files.ensureUploadDirectories(
+            sftp,
+            parent: any(named: 'parent'),
+            directory: any(named: 'directory'),
+            mode: any(named: 'mode'),
+          ),
+        ).thenAnswer((_) async {});
+        when(
+          () => files.uploadStream(
+            sftp: sftp,
+            remotePath: any(named: 'remotePath'),
+            stream: any(named: 'stream'),
+            applyPrivateMode: any(named: 'applyPrivateMode'),
+            expectNew: true,
+            onProgress: any(named: 'onProgress'),
+          ),
+        ).thenAnswer((_) async {});
+        final picker = _FakeFilePicker();
+        final previousPicker = FilePickerPlatform.instance;
+        FilePickerPlatform.instance = picker;
+        addTearDown(() => FilePickerPlatform.instance = previousPicker);
+        final telemetry = _PasteTelemetryService();
+        await pumpScreen(
+          tester,
+          remoteFileService: files,
+          overrides: [telemetryServiceProvider.overrideWithValue(telemetry)],
+        );
+        await _settle(tester);
+        Future<void> choose(String label) async {
+          await openTerminalOverflowSubmenu(tester, 'Paste');
+          await tester.tap(terminalMenuItemButton(label));
+          await _settle(tester);
+        }
+
+        await choose('Paste media');
+        await choose('Paste files');
+        expect(telemetry.pasteSources, isEmpty);
+
+        picker.files = [
+          AppPlatformFile(name: 'photo.png', bytes: Uint8List.fromList([1])),
+        ];
+        for (final label in ['Paste media', 'Paste files']) {
+          await choose(label);
+          await tester.tap(find.text('Upload and paste'));
+          await _settle(tester);
+          await tester.pump(const Duration(milliseconds: 300));
+          await _settle(tester);
+        }
+        expect(telemetry.pasteSources, ['picked_media', 'picked_files']);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
       for (final windowChange in ['none', 'away', 'awayAndBack']) {
         testWidgets(
@@ -33596,16 +33790,41 @@ void registerTerminalScreenTests({
         );
       }
 
-      testWidgets(
-        'mobile path underline taps open SFTP while system selection is enabled',
-        (tester) async {
+      for (final (description, initiallyMissing, parentExists) in [
+        (
+          'mobile path underline taps open SFTP while system selection is enabled',
+          false,
+          false,
+        ),
+        (
+          'a direct tap retries a file created after a missing path check',
+          true,
+          false,
+        ),
+        (
+          'a direct tap retries a file when only its parent was cached',
+          true,
+          true,
+        ),
+      ]) {
+        testWidgets(description, (tester) async {
           const remotePath = '/var/log/app.log';
           final sftp = _MockSftpClient();
           final openedPaths = <String>[];
 
           when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
-          when(() => sftp.stat(remotePath))
-              .thenAnswer((_) async => SftpFileAttrs());
+          var exists = !initiallyMissing;
+          when(() => sftp.stat(any())).thenAnswer((invocation) async {
+            final path = invocation.positionalArguments.single;
+            if (parentExists && path == '/var/log') {
+              return SftpFileAttrs(mode: const SftpFileMode.value(1 << 14));
+            }
+            if (exists && path == remotePath) {
+              return SftpFileAttrs();
+            }
+            // ignore: only_throw_errors
+            throw SftpStatusError(SftpStatusCode.noSuchFile, 'missing');
+          });
 
           final router = GoRouter(
             initialLocation:
@@ -33643,17 +33862,25 @@ void registerTerminalScreenTests({
           final terminalView = tester.widget<MonkeyTerminalView>(
             find.byType(MonkeyTerminalView),
           );
-          expect(terminalView.inlineUnderlines, hasLength(1));
+          expect(
+            terminalView.inlineUnderlines,
+            hasLength(initiallyMissing && !parentExists ? 0 : 1),
+          );
+          verify(() => sftp.stat(remotePath)).called(1);
+          exists = true;
           expect(find.byType(SelectionArea), findsOneWidget);
 
           final terminalState = tester.state<MonkeyTerminalViewState>(
             find.byType(MonkeyTerminalView),
           );
-          final underline = terminalView.inlineUnderlines.single;
+          final cell = initiallyMissing
+              ? CellOffset(parentExists ? 18 : 7, 0)
+              : CellOffset(
+                  terminalView.inlineUnderlines.single.startColumn,
+                  terminalView.inlineUnderlines.single.row,
+                );
           final tapPosition = terminalState.renderTerminal.localToGlobal(
-            terminalState.renderTerminal.getOffset(
-                  CellOffset(underline.startColumn, underline.row),
-                ) +
+            terminalState.renderTerminal.getOffset(cell) +
                 terminalState.renderTerminal.cellSize.center(Offset.zero),
           );
 
@@ -33666,10 +33893,13 @@ void registerTerminalScreenTests({
           await _settle(tester);
 
           expect(openedPaths, [remotePath]);
-          verify(() => sftp.stat(remotePath)).called(1);
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.android),
-      );
+          if (initiallyMissing) {
+            verify(() => sftp.stat(remotePath)).called(1);
+          } else {
+            verifyNever(() => sftp.stat(remotePath));
+          }
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      }
 
       testWidgets(
         'a desktop touch opens one target when a link sits above a path',

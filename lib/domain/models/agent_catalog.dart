@@ -414,12 +414,6 @@ final class AgentYoloSpec {
 
   /// YOLO arguments accepted ahead of this agent's ACP entrypoint.
   List<String> get acpArguments => acpArgumentsOverride ?? arguments;
-
-  /// Compiled regular expressions matching options stripped in YOLO mode.
-  List<RegExp> buildConflictPatterns() => [
-    for (final option in valuedOptions.keys) _valuedOptionPattern(option),
-    for (final flag in permissiveFlags) _bareFlagPattern(flag),
-  ];
 }
 
 /// Declarative session resume, restore-continue, and launch-argv extraction
@@ -706,14 +700,6 @@ final _museVersionOutputPattern = RegExp(
   r'Muse Code [^\r\n]*\((\d+\.\d+\.\d+-R\d+(?:\.\d+)?)\)',
 );
 final _grokUnifiedBinaryPattern = RegExp(r'^agent-host(?:-[0-9].*)?$');
-
-RegExp _bareFlagPattern(String name) =>
-    RegExp('(?<!\\S)${RegExp.escape(name)}(?=\\s|\$)');
-
-RegExp _valuedOptionPattern(String name) => RegExp(
-  '(?<!\\S)${RegExp.escape(name)}(?:=|\\s+)'
-  r"""(?:"[^"]*"|'[^']*'|\S+)""",
-);
 
 final _claudeDescriptor = AgentDescriptor(
   identity: const AgentIdentitySpec(

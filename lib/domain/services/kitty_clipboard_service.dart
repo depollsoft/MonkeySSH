@@ -777,23 +777,27 @@ class KittyClipboardHandler {
           serve(mime, _snapshotData(grant.snapshot, mime));
         }
       } else {
-        try {
-          if (listing) {
-            types = await _platform.availableTypes();
+        // What the platform fails to read is reported the way the spec reports
+        // any unavailable type, by sending no data for it. The rest is served.
+        Future<T?> attempt<T>(Future<T?> Function() read) async {
+          try {
+            return await read();
+          } on PlatformException {
+            return null;
+          } on MissingPluginException {
+            return null;
           }
-          for (final mime in mimes) {
-            // Nobody is left to answer: stop reading the clipboard.
-            if (_disposed || _taskChannelAbandoned) {
-              return;
-            }
-            serve(mime, await _platform.read(mime));
+        }
+
+        if (listing) {
+          types = await attempt(_platform.availableTypes);
+        }
+        for (final mime in mimes) {
+          // Nobody is left to answer: stop reading the clipboard.
+          if (_disposed || _taskChannelAbandoned) {
+            return;
           }
-        } on PlatformException {
-          // What was read so far is still served; a type the platform failed
-          // to read is reported the way the spec reports any unavailable
-          // type, by sending no data for it.
-        } on MissingPluginException {
-          // As above.
+          serve(mime, await attempt(() => _platform.read(mime)));
         }
       }
       if (_disposed || _taskChannelAbandoned) {

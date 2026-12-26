@@ -2854,7 +2854,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
 
     group('TerminalTextInputHandler lifetime', () {
       testWidgets(
-        'platform close invalidates pending editing without notifying',
+        'platform close invalidates pending editing and notifies once',
         (tester) async {
           final decision = Completer<bool>();
           var reviews = 0;
@@ -2900,7 +2900,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           );
           expect(harness.controller.isKeyboardVisible, isFalse);
           expect(harness.focusNode.hasFocus, isTrue);
-          expect(notifications, 0);
+          expect(notifications, 1);
           expect(tester.testTextInput.log, isEmpty);
         },
       );

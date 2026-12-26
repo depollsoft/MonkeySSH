@@ -351,6 +351,7 @@ class _AppReviewDemoSftpClient implements SftpClient {
     for (final entry in _demoSftpFiles.entries)
       entry.key: Uint8List.fromList(utf8.encode(entry.value)),
   };
+  final _directories = {..._demoSftpDirectories};
   bool _closed = false;
 
   @override
@@ -364,9 +365,9 @@ class _AppReviewDemoSftpClient implements SftpClient {
   Future<List<SftpName>> listdir(String path) async {
     final directory = _normalizeDemoSftpPath(path);
     final entries = <SftpName>[];
-    for (final child in _demoSftpDirectoryChildren(directory, _files.keys)) {
+    for (final child in _children(directory)) {
       final childPath = _joinDemoSftpPath(directory, child);
-      final isDirectory = _demoSftpDirectories.contains(childPath);
+      final isDirectory = _directories.contains(childPath);
       entries.add(
         SftpName(
           filename: child,
@@ -380,10 +381,25 @@ class _AppReviewDemoSftpClient implements SftpClient {
     return entries;
   }
 
+  List<String> _children(String directory) =>
+      _demoSftpDirectoryChildren(directory, [..._directories, ..._files.keys]);
+
+  bool _exists(String path) =>
+      _files.containsKey(path) || _directories.contains(path);
+
+  bool _hasDirectoryParent(String path) {
+    final parent = path.substring(0, path.lastIndexOf('/'));
+    return _directories.contains(parent.isEmpty ? '/' : parent);
+  }
+
+  // dartssh2 models protocol errors this way.
+  // ignore: only_throw_errors
+  Never _refuse() => throw SftpStatusError(SftpStatusCode.failure, 'Failure');
+
   @override
   Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async {
     final normalized = _normalizeDemoSftpPath(path);
-    if (_demoSftpDirectories.contains(normalized)) {
+    if (_directories.contains(normalized)) {
       return _demoDirectoryAttrs();
     }
     final content = _files[normalized];
@@ -420,10 +436,18 @@ class _AppReviewDemoSftpClient implements SftpClient {
   }
 
   @override
-  Future<void> mkdir(String path, [SftpFileAttrs? attrs]) async {}
+  Future<void> mkdir(String path, [SftpFileAttrs? attrs]) async {
+    final normalized = _normalizeDemoSftpPath(path);
+    if (_exists(normalized) || !_hasDirectoryParent(normalized)) _refuse();
+    _directories.add(normalized);
+  }
 
   @override
-  Future<void> rmdir(String dirname) async {}
+  Future<void> rmdir(String dirname) async {
+    final normalized = _normalizeDemoSftpPath(dirname);
+    if (_children(normalized).isNotEmpty) _refuse();
+    _directories.remove(normalized);
+  }
 
   @override
   Future<void> remove(String filename) async {
@@ -436,20 +460,36 @@ class _AppReviewDemoSftpClient implements SftpClient {
   @override
   Future<void> rename(String oldPath, String newPath) async {
     final oldNormalized = _normalizeDemoSftpPath(oldPath);
-    final content = _files.remove(oldNormalized);
-    if (content != null) {
-      _files[_normalizeDemoSftpPath(newPath)] = content;
+    final newNormalized = _normalizeDemoSftpPath(newPath);
+    if (newNormalized == oldNormalized) return;
+    // As on a real host, a folder cannot move into itself, and only a file
+    // replaces a file, and a folder an empty one.
+    if (!_exists(oldNormalized) ||
+        !_hasDirectoryParent(newNormalized) ||
+        newNormalized.startsWith('$oldNormalized/') ||
+        _exists(newNormalized) &&
+            (_files.containsKey(oldNormalized) !=
+                    _files.containsKey(newNormalized) ||
+                _children(newNormalized).isNotEmpty)) {
+      _refuse();
+    }
+    bool moves(String path) =>
+        path == oldNormalized || path.startsWith('$oldNormalized/');
+    String moved(String path) =>
+        '$newNormalized${path.substring(oldNormalized.length)}';
+    for (final path in _directories.where(moves).toList()) {
+      _directories
+        ..remove(path)
+        ..add(moved(path));
+    }
+    for (final path in _files.keys.where(moves).toList()) {
+      _files[moved(path)] = _files.remove(path)!;
     }
   }
 
   @override
   Future<void> renameNoReplace(String oldPath, String newPath) async {
-    final newNormalized = _normalizeDemoSftpPath(newPath);
-    if (_files.containsKey(newNormalized) ||
-        _demoSftpDirectories.contains(newNormalized)) {
-      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
-      throw SftpStatusError(SftpStatusCode.failure, 'Failure');
-    }
+    if (_exists(_normalizeDemoSftpPath(newPath))) _refuse();
     await rename(oldPath, newPath);
   }
 
@@ -933,16 +973,15 @@ String _demoForwardHttpResponse(String remoteHost, int remotePort) {
 
 List<String> _demoSftpDirectoryChildren(
   String directory,
-  Iterable<String> filePaths,
+  Iterable<String> paths,
 ) {
   final children = <String>{};
-  for (final path in [..._demoSftpDirectories, ...filePaths]) {
-    if (path == directory || !path.startsWith('$directory/')) {
+  final prefix = directory == '/' ? '/' : '$directory/';
+  for (final path in paths) {
+    if (path == directory || !path.startsWith(prefix)) {
       continue;
     }
-    final remainder = path.substring(
-      directory == '/' ? 1 : directory.length + 1,
-    );
+    final remainder = path.substring(prefix.length);
     if (remainder.isEmpty || remainder.contains('/')) {
       continue;
     }

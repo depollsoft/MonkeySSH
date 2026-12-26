@@ -2527,9 +2527,13 @@ class TmuxService implements RemoteMultiplexerService {
   String _wrapCommand(SshSession session, String command) {
     final utf8Command = _forceUtf8TmuxCommand(command);
     final cachedPath = _connectionStates[session.connectionId]?.tmuxPath;
-    final prefixedCommand = cachedPath != null
+    final prefixedCommand = cachedPath == null
+        ? utf8Command
+        : utf8Command.trimLeft().startsWith('tmux ')
         ? utf8Command.replaceFirst('tmux -u ', '$cachedPath -u ')
-        : utf8Command;
+        // A script calls tmux several times. Its calls stay as they are,
+        // because a quoted session name may read like one.
+        : '${_pathLookupPrefix(cachedPath)}$utf8Command';
     // Sourcing the login-shell profile can be slow (hundreds of ms when a
     // user's ~/.zprofile is heavy), and a single window switch issues several
     // exec commands. Once the tmux binary path is cached we only need the
@@ -2542,12 +2546,20 @@ class TmuxService implements RemoteMultiplexerService {
     final profilePrefix = needsProfile
         ? _profilePrefix(session.connectionId)
         : '';
-    final tmuxPathSetup = needsProfile && utf8Command.startsWith('tmux ')
+    final tmuxPathSetup = needsProfile && utf8Command.contains('tmux -u ')
         ? '${cachedPath == null ? remoteZshLoginPathPrefix : ''}$remoteSystemPathPrefix'
         : '';
     return '$profilePrefix$tmuxPathSetup'
         'export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8; '
         '$prefixedCommand';
+  }
+
+  /// Makes the shell find the program at [executable] first.
+  String _pathLookupPrefix(String executable) {
+    final slash = executable.lastIndexOf('/');
+    return slash <= 0
+        ? ''
+        : 'PATH=${shellEscapePosix(executable.substring(0, slash))}:"\$PATH"; ';
   }
 
   String _forceUtf8TmuxCommand(String command) {
@@ -4611,7 +4623,6 @@ class _TmuxWindowChangeObserver {
       'stderr_line',
       fields: {'connectionId': session.connectionId, 'charCount': line.length},
     );
-    _scheduleRestart();
   }
 
   void _emitEvent(TmuxWindowChangeEvent event) {

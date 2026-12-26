@@ -24,6 +24,7 @@ import 'package:monkeyssh/domain/services/user_engagement.dart';
 import '../../helpers/host_script_shell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/powershell_test_helpers.dart';
 
 /// Registers tests from monkeymux_service_test.dart.
 void registerDomainServicesMonkeymuxServiceTests() {
@@ -366,16 +367,43 @@ exit 17
           windows: true,
         );
 
-        // Values with spaces are wrapped in double quotes; a trailing backslash
-        // before the closing quote is doubled and embedded quotes are
-        // backslash-escaped so CommandLineToArgvW recovers the exact argument.
+        final script = decodeEncodedPowerShell(command);
         expect(
-          command,
-          r'"C:\Program Files\mm\monkeymux.exe" attach --quiet '
-          '--update-policy never '
-          r'--cwd "C:\src\my app\\" --name "Codex agent" '
-          r'--command "python -c \"print(1)\"" workspace',
+          script,
+          contains(r"$i.FileName='C:\Program Files\mm\monkeymux.exe';"),
         );
+        expect(
+          script,
+          contains(
+            r"$i.Arguments='attach --quiet --update-policy never "
+            r'--cwd "C:\src\my app\\" --name "Codex agent" '
+            r'--command "python -c \"print(1)\"" workspace',
+          ),
+        );
+        expect(script, contains(r'$p.WaitForExit();exit $p.ExitCode'));
+      });
+
+      test('protects Windows expansion characters without changing simple attaches', () {
+        String build(String directory) => buildMonkeyMuxAttachCommand(
+          executablePath: r'C:\Program Files\mm\monkeymux.exe',
+          sessionName: 'work',
+          workingDirectory: directory,
+          windows: true,
+        );
+        expect(
+          build(r'C:\R&D'),
+          r'pushd;& "C:\Program Files\mm\monkeymux.exe" attach --quiet --cwd "C:\R&D" work',
+        );
+        for (final directory in [
+          r'C:\src\my app\',
+          r'C:\%TEMP%',
+          r'C:\$HOME',
+          r'C:\a`b',
+        ]) {
+          final script = decodeEncodedPowerShell(build(directory));
+          expect(script, contains('ProcessStartInfo'));
+          expect(script, contains(directory));
+        }
       });
 
       test('leaves space-free Windows arguments unquoted', () {
@@ -386,6 +414,25 @@ exit 17
         );
 
         expect(command, r'C:\mm\monkeymux.exe attach --quiet work');
+      });
+
+      test('quotes Windows arguments that hold shell syntax', () {
+        String quoted(String directory) => buildMonkeyMuxAttachCommand(
+          executablePath: r'C:\mm\monkeymux.exe',
+          sessionName: 'work',
+          workingDirectory: directory,
+          windows: true,
+        );
+
+        // cmd.exe splits an unquoted C:\R&D at the ampersand and loses the
+        // session name; PowerShell rejects it, and reads ; ( ) { } , ' @ # too.
+        for (final character in "&|<>^();,'{}@#".split('')) {
+          expect(
+            quoted('C:\\R${character}D'),
+            r'C:\mm\monkeymux.exe attach --quiet '
+            '--cwd "C:\\R${character}D" work',
+          );
+        }
       });
 
       test('emits --orchestrator-mcp only when explicitly set', () {
@@ -4514,7 +4561,7 @@ exit 17
         expect(updated, isTrue);
         expect(commands, hasLength(2));
         expect(commands.first, startsWith('powershell '));
-        expect(commands.last, '"$winNewer" set-orchestrator-mcp off');
+        expect(commands.last, 'pushd;& "$winNewer" set-orchestrator-mcp off');
       });
     });
 
@@ -4687,7 +4734,12 @@ exit 17
             );
 
         expect(version, '0.1.90');
-        expect(commands.single, r'"C:\Program Files\mm\monkeymux.exe" version');
+        // PowerShell needs the call operator before a quoted path, and cmd.exe
+        // needs a command before that operator.
+        expect(
+          commands.single,
+          r'pushd;& "C:\Program Files\mm\monkeymux.exe" version',
+        );
       });
 
       test('returns null when the probe produces no output', () async {

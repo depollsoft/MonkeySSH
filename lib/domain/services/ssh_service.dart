@@ -3527,12 +3527,7 @@ class SshService {
     onUserInfoRequest: onUserInfoRequest,
     identities: identities,
     keepAliveInterval: keepAliveInterval,
-    currentKeepAliveInterval: keepAliveInterval == null
-        ? null
-        : () =>
-              UserEngagementMonitor.instance.level.value == UserEngagement.away
-              ? keepAliveInterval * 2
-              : keepAliveInterval,
+    currentKeepAliveInterval: sshKeepAliveIntervalNow(keepAliveInterval),
     pipelineChannelRequests: true,
   );
 
@@ -8840,6 +8835,25 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     _connectionCancellationTokens
         .putIfAbsent(hostId, () => <SshConnectionCancellationToken>{})
         .add(cancellationToken);
+    unawaited(
+      cancellationToken.cancelled.then((_) {
+        final pending = _connectionCancellationTokens[hostId];
+        if (!ref.mounted || !(pending?.contains(cancellationToken) ?? false)) {
+          return;
+        }
+        final attempt = _connectionAttempts[hostId];
+        if (attempt == null || attempt.cancelRequested) return;
+        _updateConnectionAttempt(
+          hostId,
+          ConnectionProgressUpdate(
+            state: attempt.state,
+            message: 'Cancelling connection…',
+          ),
+          owner: cancellationToken,
+          cancelRequested: true,
+        );
+      }),
+    );
 
     final SshConnectionResult result;
     try {
@@ -8894,10 +8908,45 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     required SshConnectionCancellationToken cancellationToken,
   }) async {
     final telemetry = ref.read(telemetryServiceProvider);
+    // This lookup can outlive the dialog that started the connection.
+    // Give the cancellation listener an attempt to update before awaiting it.
+    final cancelling = cancellationToken.isCancelled;
+    _updateConnectionAttempt(
+      hostId,
+      ConnectionProgressUpdate(
+        state: SshConnectionState.connecting,
+        message: cancelling
+            ? 'Cancelling connection…'
+            : 'Preparing connection…',
+      ),
+      owner: cancellationToken,
+      resetLog: true,
+      cancelRequested: cancelling,
+    );
     final host = await _telemetryHostForConnection(hostId);
+    if (cancellationToken.isCancelled) {
+      _updateConnectionAttempt(
+        hostId,
+        const ConnectionProgressUpdate(
+          state: SshConnectionState.error,
+          message: 'Connection cancelled',
+        ),
+        owner: cancellationToken,
+        cancelled: true,
+      );
+      return const SshConnectionResult.userCancelled();
+    }
     if (!forceNew) {
       final existingConnectionId = getPreferredConnectionForHost(hostId);
       if (existingConnectionId != null) {
+        // A reused session has no new handshake to settle the preparing state.
+        if (identical(
+          _progressOwners[hostId],
+          cancellationToken._progressKey,
+        )) {
+          _connectionAttempts.remove(hostId);
+          state = {...state};
+        }
         DiagnosticsLogService.instance.info(
           'ssh.active',
           'reuse_connection',
@@ -8925,16 +8974,6 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         authMethod: _telemetryAuthMethodFromHost(host),
         usesJumpHost: host?.jumpHostId != null,
       ),
-    );
-    _updateConnectionAttempt(
-      hostId,
-      const ConnectionProgressUpdate(
-        state: SshConnectionState.connecting,
-        message: 'Preparing connection…',
-      ),
-      owner: cancellationToken,
-      resetLog: true,
-      cancelRequested: false,
     );
 
     final result = await _sshService.connectToHost(
