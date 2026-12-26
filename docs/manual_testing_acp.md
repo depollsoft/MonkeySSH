@@ -325,8 +325,11 @@ MCP task delegation only).
    above the composer showing that conversation context will be sent with your
    next prompt (with a dismiss button if you want a fresh start instead).
 5. Ask about something from before the handoff. The new agent knows, a compact
-   **Handed off from** status row sits above your message (expandable to
-   inspect the carried context), and your own message bubble stays clean.
+   **Handed off from** status row sits above your message, and your own message
+   bubble stays clean. With Codex, also try a handoff where the first message
+   invokes a skill (for example, `/$doit` with a task that refers to the earlier
+   conversation). Stop it mid-reply. The earlier messages should still be
+   visible above your skill prompt.
 6. Close and reopen the chat from Recents. The **Handed off from** status row
    and clean prompt bubble stay intact on replay.
 7. Hand off again from the new agent to a third agent (or back to the first).

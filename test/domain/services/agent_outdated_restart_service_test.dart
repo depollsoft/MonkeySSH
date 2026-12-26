@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
@@ -156,6 +157,7 @@ class _InMemoryBridge {
   MonkeyMuxAcpProviderState state = MonkeyMuxAcpProviderState.running;
   int connectCount = 0;
   int promptCount = 0;
+  Object? lastPrompt;
   int newSessionCount = 0;
   bool failPromptsWithAuthRequired = false;
   bool forkSession = false;
@@ -278,6 +280,7 @@ class _InMemoryBridge {
             return;
           }
           promptCount++;
+          lastPrompt = (request.params! as Map<String, Object?>)['prompt'];
           final gate = holdPrompt;
           if (gate != null) {
             await gate.future;
@@ -4073,6 +4076,67 @@ void main() {
   });
 
   group('AcpSessionManager.handOffSession', () {
+    test(
+      'hands an Antigravity conversation to Codex with the first skill prompt',
+      () async {
+        final connector = _RestartTestConnector()
+          ..sessionIdsToCreate.addAll(['agy-chat', 'codex-chat']);
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: _MemoryRecentSessions(),
+          isProUnlocked: () => true,
+        );
+        addTearDown(manager.dispose);
+
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.antigravity,
+          cwd: '/work',
+        );
+        final oldKey = (started as AcpSessionLaunchStarted).key;
+        await manager.prompt(oldKey, const [
+          AcpTextContent('Investigate the parser'),
+        ]);
+        final source = manager.state.byKeyValue(oldKey.value)!;
+        final context = buildAcpHandoffContext(
+          timeline: source.timeline,
+          sourceAgentLabel: source.providerLabel,
+        )!;
+        final result = await manager.handOffSession(
+          oldKey,
+          providerId: AcpBuiltinProviderIds.codex,
+          cwd: source.cwd,
+          pendingHandoffContext: context,
+        );
+        final next = (result as AcpSessionLaunchStarted).key;
+        expect(connector.replacedBridges, [oldKey.bridgeId]);
+        expect(
+          manager.state.byKeyValue(next.value)!.pendingHandoffContext,
+          context,
+        );
+
+        const task = AcpTextContent('/doit implement the fix');
+        await manager.prompt(next, const [task]);
+        final codex = connector.bridges[next.bridgeId]!;
+        expect(codex.lastPrompt, [
+          AcpTextContent(context.note).toJson(),
+          task.toJson(),
+        ]);
+        final delivered = manager.state.byKeyValue(next.value)!;
+        expect(delivered.pendingHandoffContext, isNull);
+        final carried = buildAcpHandoffContext(
+          timeline: delivered.timeline,
+          sourceAgentLabel: delivered.providerLabel,
+        )!;
+        expect(carried.note, contains('Investigate the parser'));
+        expect(carried.note, contains(task.text));
+
+        const followUp = AcpTextContent('Run the tests');
+        await manager.prompt(next, const [followUp]);
+        expect(codex.lastPrompt, [followUp.toJson()]);
+      },
+    );
+
     test('replaces the bridge in place for a fresh target session and emits rekey events', () async {
       final connector = _RestartTestConnector()
         ..sessionIdsToCreate.addAll(['claude-sess-1', 'codex-sess-1']);
