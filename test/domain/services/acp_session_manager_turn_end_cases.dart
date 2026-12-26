@@ -378,6 +378,53 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       await untilIdle(key);
     });
 
+    for (final during in ['the turn', 'the reattach']) {
+      test("another device's steer during $during does not hide the end of a "
+          'turn joined midway', () async {
+        final key = await start();
+        void steer(FakeAcpTransport wire) => wire
+          ..notify(kAcpPeerPromptMethod, {
+            'sessionId': key.acpSessionId,
+            'requestId': 'steer',
+            'prompt': [
+              {'type': 'text', 'text': 'steer'},
+            ],
+          })
+          ..reply('steer', const {'outcome': 'injected'});
+        if (during == 'the reattach') duringSetup = steer;
+        await joinTurn(key);
+        if (during == 'the turn') steer(wireOf(key));
+        await _pump();
+        expect(connector.statusCount, 0);
+        turnsInFlight = 0;
+        wireOf(key).reply('prompt-unknown', _endTurn);
+        await untilIdle(key);
+        expect(connector.statusCount, 1);
+      });
+    }
+
+    test('a check that fails after a newer turn began does not lose what was '
+        'heard of that turn', () async {
+      final key = await start();
+      await peerTurn(key, requestId: 'one');
+      final older = connector.answerGate = Completer<void>();
+      wireOf(key).reply('one', _endTurn);
+      await peerTurn(key, requestId: 'two');
+      await peerTurn(key, requestId: 'three');
+      final newer = connector.answerGate = Completer<void>();
+      // This check still finds a turn, and the end comes during it.
+      wireOf(key).reply('two', _endTurn);
+      turnsInFlight = 0;
+      wireOf(key).reply('three', _endTurn);
+      expect(connector.statusCount, 1);
+      older.completeError(StateError('connection lost'));
+      await _pump();
+      connector.answerGate = null;
+      newer.complete();
+      await untilIdle(key);
+      expect(connector.statusCount, 2);
+    });
+
     test('turns that keep starting do not renew the limit on checks', () async {
       final key = await start();
       await peerTurn(key);
@@ -421,8 +468,6 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       connector.answerGate = null;
       // The answer under way says that nothing runs.
       await peerTurn(key, requestId: 'prompt-2');
-      // Nor is it checked for what others are answered.
-      wireOf(key).reply('another-chat', _endTurn);
       gate.complete();
       await _pump();
       expect(connector.statusCount, 0);

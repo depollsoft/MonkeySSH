@@ -10556,13 +10556,16 @@ class _SessionController {
     }
     // Only the answers to these say that what runs now may be over. Another
     // could come before the bridge counts this prompt, or while its answer
-    // from before the prompt is on the way.
-    final requests = _detachedTurnRequests ?? <Object>{};
-    if (requests.length >= _maxDetachedTurnRequests) {
-      requests.remove(requests.first);
-    }
+    // from before the prompt is on the way. A turn joined midway may still
+    // run with this one, and any answer may be its.
+    final requests = _detachedTurnInFlight ? _detachedTurnRequests : <Object>{};
     final answered = _answeredRequests.remove(requestId);
-    if (requestId != null && !answered) requests.add(requestId);
+    if (requests != null && requestId != null && !answered) {
+      if (requests.length >= _maxDetachedTurnRequests) {
+        requests.remove(requests.first);
+      }
+      requests.add(requestId);
+    }
     _startDetachedTurnMonitor(refreshSetup: false);
     _detachedTurnRequests = requests;
     // Whoever shows the prompts held back acts on it after the last of them.
@@ -18395,14 +18398,12 @@ class _SessionController {
     _showHeldRemotePrompts();
     var hinted = _turnEndHinted;
     if (turnRunning) {
-      final requests = _detachedTurnRequests;
       // A replayed prompt may have started the monitor already. Starting it
       // again drops the answer to its check, so that is made again.
       if (_detachedTurnInFlight && _detachedTurnStatusTimer == null) {
         hinted = true;
       }
       _startDetachedTurnMonitor();
-      _detachedTurnRequests = requests;
     }
     _turnEndHinted = false;
     if (hinted && _detachedTurnInFlight) _onTurnEndHint();
@@ -18555,6 +18556,7 @@ class _SessionController {
         'detached_turn_status_retry',
         fields: {'errorType': error.runtimeType},
       );
+      if (_disposed || generation != _detachedTurnMonitorGeneration) return;
       // Asking again at once would most likely fail as well.
       _turnEndHinted = false;
       _scheduleDetachedTurnStatusPoll(generation);
