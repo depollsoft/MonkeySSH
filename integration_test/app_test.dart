@@ -20,7 +20,6 @@ void main() {
     ) async {
       await _launchDesktopApp(tester);
 
-      // Verify home screen elements
       expect(find.text('MonkeySSH'), findsOneWidget);
       expect(_desktopNavItem('Hosts'), findsOneWidget);
       expect(_desktopNavItem('Connections'), findsOneWidget);
@@ -33,22 +32,18 @@ void main() {
     testWidgets('Navigate to Hosts screen', (tester) async {
       await _launchDesktopApp(tester);
 
-      // Tap on Hosts card
       await tester.tap(_desktopNavItem('Hosts'));
       await tester.pumpAndSettle();
 
-      // Verify hosts screen
       expect(find.text('New Host'), findsOneWidget);
     });
 
     testWidgets('Navigate to Settings screen', (tester) async {
       await _launchDesktopApp(tester);
 
-      // Tap on settings navigation item
       await tester.tap(_desktopNavItem('Settings'));
       await tester.pumpAndSettle();
 
-      // Verify settings screen
       expect(find.text('Settings'), findsOneWidget);
       expect(find.text('Appearance'), findsOneWidget);
       expect(find.text('Security'), findsOneWidget);
@@ -58,11 +53,9 @@ void main() {
     testWidgets('Navigate to Keys screen', (tester) async {
       await _launchDesktopApp(tester);
 
-      // Tap on Keys card
       await tester.tap(_desktopNavItem('Keys'));
       await tester.pumpAndSettle();
 
-      // Verify keys screen
       expect(find.text('SSH Keys'), findsOneWidget);
       expect(find.text('Add Key'), findsOneWidget);
     });
@@ -70,11 +63,9 @@ void main() {
     testWidgets('Navigate to Snippets screen', (tester) async {
       await _launchDesktopApp(tester);
 
-      // Tap on Snippets card
       await tester.tap(_desktopNavItem('Snippets'));
       await tester.pumpAndSettle();
 
-      // Verify snippets screen
       expect(find.text('Snippets'), findsOneWidget);
       expect(find.text('Add Snippet'), findsOneWidget);
     });

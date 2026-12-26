@@ -231,7 +231,7 @@ void registerPresentationShortcutsAppShortcutsTests() {
       });
     });
 
-    group('layout handling (review round 1)', () {
+    group('layout handling', () {
       test('shifted digit aliases need Shift', () {
         // UK and German ISO keyboards type "#" without Shift.
         expect(

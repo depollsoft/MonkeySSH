@@ -734,13 +734,8 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
   int runningServerStatusFromInstalledHelpersCalls = 0;
   bool hasLiveControlChannelValue = false;
   bool supportsBracketedPasteControlInputValue = false;
-  bool supportsWindowRestartValue = false;
   bool supportsWindowPromoteDemoteValue = false;
   bool focusClientChangedValue = true;
-  MonkeyMuxImageReplayResult imageReplayResult = MonkeyMuxImageReplayResult(
-    served: const <int>{},
-    retryableFailure: false,
-  );
   final imageReplayFutures = <Future<MonkeyMuxImageReplayResult>>[];
   final controlOperations = <String>[];
   final resizeTerminalCalls =
@@ -769,8 +764,7 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
   ) => supportsBracketedPasteControlInputValue;
 
   @override
-  bool supportsWindowRestart(SshSession session, String sessionName) =>
-      supportsWindowRestartValue;
+  bool supportsWindowRestart(SshSession session, String sessionName) => false;
 
   @override
   bool supportsWindowPromoteDemote(SshSession session, String sessionName) =>
@@ -865,7 +859,10 @@ class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {
     if (imageReplayFutures.isNotEmpty) {
       return imageReplayFutures.removeAt(0);
     }
-    return imageReplayResult;
+    return MonkeyMuxImageReplayResult(
+      served: const <int>{},
+      retryableFailure: false,
+    );
   }
 }
 
@@ -880,9 +877,13 @@ class _MockMonkeyMuxInstallerService extends Mock
 }
 
 class _PromptingMonkeyMuxInstallerService implements MonkeyMuxInstallerService {
-  _PromptingMonkeyMuxInstallerService({required this.request, this.upload});
+  _PromptingMonkeyMuxInstallerService({this.upload});
 
-  final MonkeyMuxInstallRequest request;
+  static const request = MonkeyMuxInstallRequest(
+    platform: 'darwin-arm64',
+    version: '0.1.14',
+    size: 1536,
+  );
 
   /// When set, an approved install reports half its bytes uploaded and waits
   /// for this to complete before finishing.
@@ -2652,7 +2653,6 @@ void registerTerminalScreenTests({
       MonkeyMuxInstallerService? monkeyMuxInstaller,
       AcpSessionManager? acpSessionManager,
       ShellCompletionService? shellCompletionService,
-      AndroidDeviceDebugPlatform? deviceDebugPlatform,
       RemoteAdbCommandRunner? remoteAdbCommandRunner,
       AgentManagementService? agentManagementService,
       RemoteFileService? remoteFileService,
@@ -2701,7 +2701,7 @@ void registerTerminalScreenTests({
                 agentManagementService,
               ),
             androidDeviceDebugPlatformProvider.overrideWithValue(
-              deviceDebugPlatform ?? FakeAndroidDeviceDebugPlatform(),
+              FakeAndroidDeviceDebugPlatform(),
             ),
             if (remoteAdbCommandRunner != null)
               remoteAdbCommandRunnerProvider.overrideWithValue(
@@ -5243,7 +5243,6 @@ void registerTerminalScreenTests({
       ) async {
         await pumpScreen(
           tester,
-          deviceDebugPlatform: FakeAndroidDeviceDebugPlatform(),
           remoteAdbCommandRunner: FakeRemoteAdbCommandRunner(),
         );
 
@@ -7989,11 +7988,9 @@ void registerTerminalScreenTests({
       testWidgets(
         'MonkeyMux re-asserts the viewport when the shared grid is too small',
         (tester) async {
-          // Regression for the long-standing Windows corruption: once viewport
-          // clipping is on, the terminal buffer is sized only by the server. A
-          // published grid smaller than the rendered viewport draws output into
-          // too few cells and leaves the rest blank, and previously nothing
-          // corrected it until the user opened or closed the keyboard.
+          // Once viewport clipping is on, only the server sizes the terminal
+          // buffer, so a published grid smaller than the viewport leaves part
+          // of the screen blank until the app corrects it.
           final monkeyMuxService = _MockMonkeyMuxService();
           const initialWindows = <TmuxWindow>[
             TmuxWindow(index: 0, name: 'agent', isActive: true, id: '@0'),
@@ -8789,9 +8786,7 @@ void registerTerminalScreenTests({
           ];
 
           addTearDown(windowEvents.close);
-          // Real tmux clients enable focus tracking + alt buffer on attach;
-          // the outer focus gate skips focus sends to a bare shell, so simulate
-          // those signals on the session terminal before the screen pumps.
+          // The focus gate skips a bare shell, so enable focus tracking first.
           session.terminal!.write('\x1b[?1004h');
           host = _buildHost(
             id: host.id,
@@ -8876,9 +8871,7 @@ void registerTerminalScreenTests({
             TmuxWindow(index: 1, id: '@9', name: 'agent', isActive: false),
           ];
 
-          // Real tmux clients enable focus tracking + alt buffer on attach;
-          // the outer focus gate skips focus sends to a bare shell, so simulate
-          // those signals on the session terminal before the screen pumps.
+          // The focus gate skips a bare shell, so enable focus tracking first.
           session.terminal!.write('\x1b[?1004h');
           host = _buildHost(
             id: host.id,
@@ -9717,12 +9710,9 @@ void registerTerminalScreenTests({
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
-      // Ctrl+U used to leave the popup over the cleared prompt, and, when it
-      // came before the shell echoed the last key, the typed prefix behind in
-      // the optimistic snapshot, so every later request completed a line nobody
-      // typed ("git chls ~/b"), also when the next keys came before the shell
-      // redrew the cleared line. A popup opened again after being hidden also
-      // stayed empty until something else rebuilt the screen.
+      // Ctrl+U must also drop the optimistic snapshot of keys that the shell
+      // has not echoed yet, or later requests complete a line nobody typed
+      // ("git chls ~/b").
       for (final (echoedFirst, typedBeforeRedraw) in [
         (true, false),
         (false, false),
@@ -9826,8 +9816,7 @@ void registerTerminalScreenTests({
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
       // Input notifies listeners before the shell echoes it, so a Backspace
-      // followed by a key used to look like a line that stopped leading into
-      // the snapshot, which was dropped and seeded again from "cat ab".
+      // followed by a key must not seed the snapshot again from "cat ab".
       testWidgets('completes edits typed before their echo', (tester) async {
         final completionService = _TestShellCompletionService(
           cachedSuggestions: const <ShellCompletionSuggestion>[],
@@ -9987,7 +9976,6 @@ void registerTerminalScreenTests({
 
           expect(find.text('checkout'), findsOneWidget);
 
-          // Hitting Return/Enter should dismiss the completion popup immediately
           session.terminal!.keyInput(TerminalKey.enter);
           await tester.pump();
 
@@ -10009,9 +9997,7 @@ void registerTerminalScreenTests({
         var refreshCount = 0;
 
         addTearDown(windowEvents.close);
-        // Real tmux clients enable focus tracking + alt buffer on attach;
-        // the outer focus gate skips focus sends to a bare shell, so simulate
-        // those signals on the session terminal before the screen pumps.
+        // The focus gate skips a bare shell, so enable focus tracking first.
         session.terminal!.write('\x1b[?1004h');
         host = _buildHost(
           id: host.id,
@@ -10176,9 +10162,7 @@ void registerTerminalScreenTests({
           var refreshCount = 0;
 
           addTearDown(windowEvents.close);
-          // Real tmux clients enable focus tracking + alt buffer on attach;
-          // the outer focus gate skips focus sends to a bare shell, so simulate
-          // those signals on the session terminal before the screen pumps.
+          // The focus gate skips a bare shell, so enable focus tracking first.
           session.terminal!.write('\x1b[?1004h');
           host = _buildHost(id: host.id, tmuxSessionName: tmuxSessionName);
           when(() => tmuxService.foregroundSessionNameOrThrow(session))
@@ -13712,9 +13696,6 @@ void registerTerminalScreenTests({
         (tester) async {
           final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          final windowEvents =
-              StreamController<TmuxWindowChangeEvent>.broadcast();
-          addTearDown(windowEvents.close);
           const bridgeId = 'aaaa1111bbbb2222cccc3333dddd4444';
           final provisionalKey = fakeAcpKey(
             hostId: host.id,
@@ -13735,11 +13716,7 @@ void registerTerminalScreenTests({
           const windows = [
             TmuxWindow(index: 0, id: '@0', name: 'shell', isActive: true),
           ];
-          stubMuxWindows(
-            monkeyMuxService,
-            () => windows,
-            events: windowEvents.stream,
-          );
+          stubMuxWindows(monkeyMuxService, () => windows);
 
           await pumpScreen(
             tester,
@@ -13773,9 +13750,6 @@ void registerTerminalScreenTests({
           session = recordingSession;
           final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
-          final windowEvents =
-              StreamController<TmuxWindowChangeEvent>.broadcast();
-          addTearDown(windowEvents.close);
           const bridgeId = 'ffff1111aaaa2222bbbb3333cccc4444';
           final nativeKey = fakeAcpKey(
             hostId: host.id,
@@ -13819,7 +13793,7 @@ void registerTerminalScreenTests({
               .thenAnswer((_) async => const [shellWindow, nativeWindow]);
           when(
             () => monkeyMuxService.watchWindowChanges(recordingSession, 'work'),
-          ).thenAnswer((_) => windowEvents.stream);
+          ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
           when(
             () => monkeyMuxService.viewAcpWindow(
               recordingSession,
@@ -13989,9 +13963,6 @@ void registerTerminalScreenTests({
           final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
           final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
-          final windowEvents =
-              StreamController<TmuxWindowChangeEvent>.broadcast();
-          addTearDown(windowEvents.close);
           const bridgeA = 'aaaa0000bbbb1111cccc2222dddd3333';
           const bridgeB = 'eeee4444ffff5555aaaa6666bbbb7777';
           final keyA = fakeAcpKey(
@@ -14048,11 +14019,7 @@ void registerTerminalScreenTests({
               version: '0.1.279',
             );
           }
-          stubMuxWindows(
-            monkeyMuxService,
-            () => initialWindows,
-            events: windowEvents.stream,
-          );
+          stubMuxWindows(monkeyMuxService, () => initialWindows);
           stubMuxWindows(
             monkeyMuxService,
             () => initialWindows,
@@ -14117,9 +14084,6 @@ void registerTerminalScreenTests({
           final tmuxService = _MockTmuxService();
           final monkeyMuxService = _MockMonkeyMuxService();
           final monkeyMuxInstallerService = _MockMonkeyMuxInstallerService();
-          final windowEvents =
-              StreamController<TmuxWindowChangeEvent>.broadcast();
-          addTearDown(windowEvents.close);
           const bridgeA = '1111aaaa2222bbbb3333cccc4444dddd';
           const bridgeB = '5555eeee6666ffff7777aaaa8888bbbb';
           final keyA = fakeAcpKey(
@@ -14183,11 +14147,7 @@ void registerTerminalScreenTests({
               version: '0.1.279',
             );
           }
-          stubMuxWindows(
-            monkeyMuxService,
-            () => initialWindows,
-            events: windowEvents.stream,
-          );
+          stubMuxWindows(monkeyMuxService, () => initialWindows);
           stubMuxWindows(
             monkeyMuxService,
             () => initialWindows,
@@ -16952,35 +16912,29 @@ void registerTerminalScreenTests({
                       ),
                     );
                     await _settle(tester);
-                    if (find.text('Close window?').evaluate().isNotEmpty) {
-                      failNextSelectionLookup = failSelectionLookup;
-                      gateNextSelectionLookup = navigationDuringRestore;
-                      gateNextWindowSelection =
-                          navigationDuringAttach ||
-                          nativeWindowSwitchFailure ||
-                          queuedNativeWindowOpen;
-                      gateNextWindowClose =
-                          navigationDuringClose || rekeyDuringClose;
-                      gateTerminalWindowSelection =
-                          navigationDuringTerminalSwitch ||
-                          terminalSwitchFailure;
-                      if (individualRekeyDuringClose) {
-                        acpManager
-                          ..recordSessionKeySuccessor(
-                            closingKey,
-                            namedClosingKey,
-                          )
-                          ..emit(namedClosingState);
-                        await _settle(tester);
-                        expect(
-                          session.activeNativeAcpSessionKey,
-                          namedClosingKey,
-                        );
-                      }
-                      await tester.tap(
-                        find.widgetWithText(FilledButton, 'Close window'),
+                    failNextSelectionLookup = failSelectionLookup;
+                    gateNextSelectionLookup = navigationDuringRestore;
+                    gateNextWindowSelection =
+                        navigationDuringAttach ||
+                        nativeWindowSwitchFailure ||
+                        queuedNativeWindowOpen;
+                    gateNextWindowClose =
+                        navigationDuringClose || rekeyDuringClose;
+                    gateTerminalWindowSelection =
+                        navigationDuringTerminalSwitch || terminalSwitchFailure;
+                    if (individualRekeyDuringClose) {
+                      acpManager
+                        ..recordSessionKeySuccessor(closingKey, namedClosingKey)
+                        ..emit(namedClosingState);
+                      await _settle(tester);
+                      expect(
+                        session.activeNativeAcpSessionKey,
+                        namedClosingKey,
                       );
                     }
+                    await tester.tap(
+                      find.widgetWithText(FilledButton, 'Close window'),
+                    );
                     if (navigationDuringClose ||
                         rekeyDuringClose ||
                         individualRekeyRace) {
@@ -17448,10 +17402,8 @@ void registerTerminalScreenTests({
             ),
           );
           await _settle(tester);
-          if (find.text('Close window?').evaluate().isNotEmpty) {
-            await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
-            await _settle(tester);
-          }
+          await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
+          await _settle(tester);
 
           verifyNever(() => monkeyMuxService.refreshWindows(session, 'work'));
           expect(
@@ -17688,10 +17640,8 @@ void registerTerminalScreenTests({
             ),
           );
           await _settle(tester);
-          if (find.text('Close window?').evaluate().isNotEmpty) {
-            await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
-            await tester.pump();
-          }
+          await tester.tap(find.widgetWithText(FilledButton, 'Close window'));
+          await tester.pump();
           await tester.pump();
           expect(find.text('Renamed native task'), findsNothing);
 
@@ -24451,13 +24401,7 @@ void registerTerminalScreenTests({
       testWidgets('prompts before installing MonkeyMux for foreground attach', (
         tester,
       ) async {
-        final monkeyMuxInstallerService = _PromptingMonkeyMuxInstallerService(
-          request: const MonkeyMuxInstallRequest(
-            platform: 'darwin-arm64',
-            version: '0.1.14',
-            size: 1536,
-          ),
-        );
+        final monkeyMuxInstallerService = _PromptingMonkeyMuxInstallerService();
         final monkeyMuxService = _MockMonkeyMuxService();
         final tmuxService = _MockTmuxService();
         const sessionName = 'work';
@@ -24519,11 +24463,6 @@ void registerTerminalScreenTests({
       ) async {
         final upload = Completer<void>();
         final monkeyMuxInstallerService = _PromptingMonkeyMuxInstallerService(
-          request: const MonkeyMuxInstallRequest(
-            platform: 'darwin-arm64',
-            version: '0.1.14',
-            size: 1536,
-          ),
           upload: upload,
         );
         addTearDown(monkeyMuxInstallerService.progress.dispose);
@@ -24595,11 +24534,6 @@ void registerTerminalScreenTests({
             final settingsService = SettingsService(db);
             final presetService = AgentLaunchPresetService(settingsService);
             final installer = _PromptingMonkeyMuxInstallerService(
-              request: const MonkeyMuxInstallRequest(
-                platform: 'darwin-arm64',
-                version: '0.1.14',
-                size: 1536,
-              ),
               // Any unintended upload stays pending and prevents startup.
               upload: Completer<void>(),
             );
@@ -24826,11 +24760,6 @@ void registerTerminalScreenTests({
               testCase.showsUpgradeDecision &&
               testCase.updatePolicy == MonkeyMuxServerUpdatePolicy.never;
           final monkeyMuxInstallerService = _PromptingMonkeyMuxInstallerService(
-            request: const MonkeyMuxInstallRequest(
-              platform: 'darwin-arm64',
-              version: '0.1.14',
-              size: 1536,
-            ),
             // A deferred update must attach without ever starting this upload.
             upload: deferred ? Completer<void>() : null,
           );
@@ -24972,13 +24901,7 @@ void registerTerminalScreenTests({
               capabilities: {'shutdown'},
               nativeAcpWindowCount: 1,
             );
-            final installer = _PromptingMonkeyMuxInstallerService(
-              request: const MonkeyMuxInstallRequest(
-                platform: 'darwin-arm64',
-                version: '0.1.14',
-                size: 1536,
-              ),
-            );
+            final installer = _PromptingMonkeyMuxInstallerService();
             addTearDown(installer.progress.dispose);
             final mux = _MockMonkeyMuxService()
               ..installedHelpersStatus = oldServer
@@ -25373,13 +25296,8 @@ void registerTerminalScreenTests({
       testWidgets(
         'opens a regular terminal when MonkeyMux install prompt is declined',
         (tester) async {
-          final monkeyMuxInstallerService = _PromptingMonkeyMuxInstallerService(
-            request: const MonkeyMuxInstallRequest(
-              platform: 'darwin-arm64',
-              version: '0.1.14',
-              size: 1536,
-            ),
-          );
+          final monkeyMuxInstallerService =
+              _PromptingMonkeyMuxInstallerService();
           final monkeyMuxService = _MockMonkeyMuxService();
           final tmuxService = _MockTmuxService();
           session = newSession();

@@ -32,19 +32,16 @@ class _AlwaysOnNotifier extends BooleanSettingsNotifier {
 }
 
 class _FakeWakeLockService extends TerminalWakeLockService {
-  final List<bool> states = <bool>[];
   bool isHeld = false;
 
   @override
   Future<void> setOwnerActive(int ownerId, {required bool active}) async {
     isHeld = active;
-    states.add(active);
   }
 
   @override
   Future<void> releaseOwner(int ownerId) async {
     isHeld = false;
-    states.add(false);
   }
 }
 
@@ -135,7 +132,6 @@ class _ControllableActiveSessionsNotifier extends ActiveSessionsNotifier {
   MockSSHSession shell,
   StreamController<Uint8List> stdout,
   StreamController<Uint8List> stdin,
-  Completer<void> done,
   List<String> writtenCommands,
 })
 _makeSession({
@@ -214,7 +210,6 @@ _makeSession({
     shell: shell,
     stdout: stdout,
     stdin: stdin,
-    done: done,
     writtenCommands: writtenCommands,
   );
 }
@@ -280,7 +275,7 @@ void main() {
   );
 
   testWidgets(
-    'Bug #2: stale notification connectionId belonging to host B never attaches to host B and connects to host A instead',
+    'stale notification connectionId belonging to host B never attaches to host B and connects to host A instead',
     (tester) async {
       final hostA = testHost(id: 10, label: 'host-a');
       when(() => hostRepo.getById(10)).thenAnswer((_) async => hostA);
@@ -335,7 +330,7 @@ void main() {
   );
 
   testWidgets(
-    'Bug #6: background disconnect during fresh shell startup clears _isConnecting and reconnects on resume',
+    'background disconnect during fresh shell startup clears _isConnecting and reconnects on resume',
     (tester) async {
       final host = testHost(id: 11, label: 'startup-bg');
       when(() => hostRepo.getById(11)).thenAnswer((_) async => host);
@@ -393,7 +388,7 @@ void main() {
   );
 
   testWidgets(
-    'Bug #7: cancelling during _openShell disconnects the new session and skips auto-forwards and auto-connect',
+    'cancelling during _openShell disconnects the new session and skips auto-forwards and auto-connect',
     (tester) async {
       final host = testHost(
         id: 12,
@@ -449,7 +444,7 @@ void main() {
   );
 
   testWidgets(
-    'Perf #2: covering TerminalScreen with an opaque route deactivates wake lock and pauses remote clipboard polling',
+    'covering TerminalScreen with an opaque route deactivates wake lock and pauses remote clipboard polling',
     (tester) async {
       final host = testHost(id: 13, label: 'covered-screen');
       when(() => hostRepo.getById(13)).thenAnswer((_) async => host);

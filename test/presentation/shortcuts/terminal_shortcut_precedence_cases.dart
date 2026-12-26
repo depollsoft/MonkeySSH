@@ -201,7 +201,6 @@ void registerPresentationShortcutsTerminalShortcutPrecedenceTests() {
         await _chord(tester, [
           LogicalKeyboardKey.controlLeft,
         ], LogicalKeyboardKey.keyC);
-        // Ctrl+Shift+T is an app chord on Android only.
         await _chord(tester, [
           LogicalKeyboardKey.controlLeft,
           LogicalKeyboardKey.shiftLeft,
@@ -221,7 +220,7 @@ void registerPresentationShortcutsTerminalShortcutPrecedenceTests() {
       }, variant: ios);
     });
 
-    group('keys pressed outside the terminal (review round 1)', () {
+    group('keys pressed outside the terminal', () {
       testWidgets('never send repeats or releases into the program', (
         tester,
       ) async {
