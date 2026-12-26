@@ -46,7 +46,7 @@ platform :ios do
 
   # Extensions that read the keychain item the app shares for push text
   # (ios/Runner/PushNotificationContextKeychain.swift).
-  PUSH_KEYCHAIN_EXTENSIONS = ['NotificationServiceExtension'].freeze
+  PUSH_KEYCHAIN_EXTENSIONS = %w[NotificationServiceExtension ConnectionStatusLiveActivityExtension].freeze
 
   METADATA_DIRS = {
     'xyz.depollsoft.monkeyssh.private' => './fastlane/metadata-private',

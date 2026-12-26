@@ -88,6 +88,39 @@ export const androidChannelId = "agent-attention";
 export const androidRoutineChannelId = "agent-updates-v2";
 const androidIcon = "ic_notification_monkey";
 const timeToLiveSeconds = 3600;
+const activityFreshSeconds = 5 * 60;
+
+/**
+ * A silent update to an existing activity. The widget opens the same
+ * encrypted event as the notification extension. Keep content-state in
+ * sync with ConnectionStatusAttributes.ContentState.
+ */
+export function buildLiveActivityUpdate(
+  target: PushTarget,
+  liveActivityToken: string,
+  payload: string,
+  nowSeconds: number,
+): TargetedMessage {
+  return {
+    ...target,
+    apns: {
+      liveActivityToken,
+      headers: {
+        "apns-push-type": "liveactivity",
+        "apns-priority": "5",
+        "apns-expiration": String(nowSeconds + activityFreshSeconds),
+      },
+      payload: {
+        aps: {
+          timestamp: nowSeconds,
+          event: "update",
+          "stale-date": nowSeconds + activityFreshSeconds,
+          "content-state": { payload, updatedAt: nowSeconds },
+        },
+      },
+    },
+  };
+}
 
 /** Inputs for [buildFcmMessage]. */
 export interface FcmMessageInput {

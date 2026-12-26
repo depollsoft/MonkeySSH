@@ -18,16 +18,56 @@ func acpStateEnded(state string) bool {
 // the status requests held for it. The caller holds b.mu.
 func (b *acpBridge) endLocked(state string) {
 	b.state = state
+	b.drainingExit = false
 	if b.ended != nil {
 		close(b.ended)
 		b.ended = nil
 	}
 }
 
+// Mark the provider as finished immediately, but keep acp wait from retiring
+// the window until the final state has made it through each live writer.
+func (b *acpBridge) startDrainLocked(state string) []*acpBridgeClient {
+	b.state = state
+	b.drainingExit = true
+	clients := make([]*acpBridgeClient, 0, len(b.clients))
+	for _, client := range b.clients {
+		clients = append(clients, client)
+	}
+	return clients
+}
+
+// All clients share one deadline. Closing a window explicitly still cancels
+// its clients immediately, and a stalled reader cannot hold the window open.
+func (b *acpBridge) finishDrain(state string, clients []*acpBridgeClient) {
+	if clients == nil {
+		return
+	}
+	if len(clients) > 0 {
+		timer := time.NewTimer(acpProviderDrainTimeout)
+		defer timer.Stop()
+	drain:
+		for _, client := range clients {
+			select {
+			case <-client.finalFlushed:
+			case <-client.done:
+			case <-client.displaced:
+			case <-timer.C:
+				break drain
+			}
+		}
+	}
+	b.mu.Lock()
+	if b.state == state {
+		b.endLocked(state)
+	}
+	b.mu.Unlock()
+}
+
 // waitEnded blocks until the chat has ended, the peer is gone or hold passes.
 func (b *acpBridge) waitEnded(conn net.Conn, hold time.Duration) {
 	b.mu.Lock()
-	if acpStateEnded(b.state) {
+	if acpStateEnded(b.state) && !b.drainingExit {
 		b.mu.Unlock()
 		return
 	}
