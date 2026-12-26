@@ -385,13 +385,16 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 						kept, reported = value, true
 					}
 				}
-				for seen := beforeSeq; !reported && b.waitOptionsUpdate(ctx, seen); {
+				// One limit for the whole wait: other options may keep changing.
+				waitCtx, stopWaiting := context.WithTimeout(ctx, handoffModelUpdateWait)
+				for seen := beforeSeq; !reported && b.waitOptionsUpdate(waitCtx, seen); {
 					b.mu.Lock()
 					seen = b.optionsSeq
 					report := b.boolOptionReports[acpSessionOptionID{sessionID, opt.id}]
 					b.mu.Unlock()
 					kept, reported = report.value, report.seq > beforeSeq
 				}
+				stopWaiting()
 				if reported && kept != boolVal {
 					return fmt.Errorf("%s did not set config option %q to %t (kept %t)",
 						label, handoffClip(opt.id, handoffMaxModelLabelClip), boolVal, kept)
