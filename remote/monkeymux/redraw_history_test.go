@@ -889,6 +889,20 @@ func TestRedrawPauseEndMarkerStaysOutOfCutEscapeSequence(t *testing.T) {
 		})
 	}
 
+	t.Run("aborted escapes before a privacy string", func(t *testing.T) {
+		for _, aborted := range []string{"\x1b[38;", "\x1b", "\x1b("} {
+			for _, start := range []string{"\x1b^", "\x1bX"} {
+				hidden := start + "hidden\a" + "more"
+				head := painted + aborted
+				got := wrapSynchronizedTerminalOutputBeforeIncompleteSequence(nil, []byte(head+hidden), 0)
+				want := string(terminalSynchronizedOutputBegin) + head + string(terminalSynchronizedOutputEnd) + hidden
+				if string(got) != want {
+					t.Errorf("after %q, got %q, want %q", aborted, got, want)
+				}
+			}
+		}
+	})
+
 	t.Run("resuming a paused window", func(t *testing.T) {
 		server := newMuxServerWithSize("test", 120, 40)
 		window := &muxWindow{id: "@2", index: 1, agentTool: "copilot"}
