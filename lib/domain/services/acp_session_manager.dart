@@ -3253,7 +3253,22 @@ class AcpSessionManager {
             if (handedOff case AcpSessionLaunchStarted(key: final nextKey)) {
               replacementStarted = true;
               publish(nextKey);
-              await _stopAll([key]);
+              try {
+                await _stopAll([key]);
+              } on Object catch (error) {
+                if (!_disposed &&
+                    identical(_controllers[key.value], controller)) {
+                  controller._endReplacement();
+                }
+                _diagnostics.warning(
+                  'acp.manager',
+                  'hand_off_stop_previous_failed',
+                  fields: {
+                    'hostId': key.hostId,
+                    'errorType': error.runtimeType,
+                  },
+                );
+              }
             } else if (!_disposed &&
                 identical(_controllers[key.value], controller)) {
               controller._endReplacement();

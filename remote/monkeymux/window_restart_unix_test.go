@@ -1263,3 +1263,94 @@ func TestReplaceAcpBridgeWindowCrossProviderStartFailureKeepsOldWindowAlive(t *t
 		t.Fatalf("original window/server state corrupted: restarting=%v closing=%v closed=%v", restarting, closing, closed)
 	}
 }
+
+func TestReplaceAcpBridgeWindowCrossProviderStopFailureStopsNewBridgeAndKeepsOldWindow(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	origStop := stopNativeAcpBridgeForWindow
+	origStart := startAcpBridgeForReplace
+	origArgs := nativeAcpWindowArguments
+	t.Cleanup(func() {
+		stopNativeAcpBridgeForWindow = origStop
+		startAcpBridgeForReplace = origStart
+		nativeAcpWindowArguments = origArgs
+	})
+
+	const oldBridgeID = "0123456789abcdef0123456789abcdef"
+	const newBridgeID = "fedcba9876543210fedcba9876543210"
+	stopErr := errors.New("outgoing bridge busy")
+
+	var (
+		stopsMu sync.Mutex
+		stops   []string
+	)
+	stopNativeAcpBridgeForWindow = func(id string) error {
+		stopsMu.Lock()
+		stops = append(stops, id)
+		stopsMu.Unlock()
+		if id == oldBridgeID {
+			return stopErr
+		}
+		return nil
+	}
+	nativeAcpWindowArguments = func(string) ([]string, error) {
+		return []string{"/bin/sh", "-c", "sleep 60"}, nil
+	}
+	startAcpBridgeForReplace = func(
+		ctx context.Context,
+		providerID string,
+		providerLabel string,
+		command string,
+		cwd string,
+		configure func(*acpBridge),
+	) (*acpBridge, error) {
+		return &acpBridge{id: newBridgeID, providerID: providerID}, nil
+	}
+
+	server := newMuxServer("replace-cross-provider-stop-fail")
+	t.Cleanup(server.close)
+
+	win, err := server.createWindow(createWindowOptions{
+		name:                "Claude Code",
+		cwd:                 home,
+		command:             "sleep 60",
+		nativeAcpBridgeID:   oldBridgeID,
+		nativeAcpProviderID: "builtin:claude-agent-acp",
+	})
+	if err != nil {
+		t.Fatalf("create window: %v", err)
+	}
+
+	client := &controlClient{}
+	handled, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
+		ID:              "req-handoff-stop-fail",
+		Type:            "start_acp_bridge",
+		ReplaceBridgeID: oldBridgeID,
+		ProviderID:      "builtin:codex",
+		Provider:        "Codex",
+		Command:         "codex-acp",
+		Cwd:             home,
+	})
+	if !handled || !errors.Is(err, stopErr) {
+		t.Fatalf("expected stop error to propagate, got handled=%v err=%v", handled, err)
+	}
+	stopsMu.Lock()
+	gotStops := slices.Clone(stops)
+	stopsMu.Unlock()
+	if want := []string{oldBridgeID, newBridgeID}; !slices.Equal(gotStops, want) {
+		t.Fatalf("stops = %v, want %v", gotStops, want)
+	}
+	snaps := server.snapshots()
+	if len(snaps) != 1 || snaps[0].ID != win.id || snaps[0].NativeAcpBridgeID != oldBridgeID {
+		t.Fatalf("original window must remain intact after stop failure: %+v", snaps)
+	}
+	server.mu.Lock()
+	restarting := win.restarting
+	closing := win.closing
+	server.mu.Unlock()
+	if restarting || closing {
+		t.Fatalf("original window flags should reset after stop failure: restarting=%v closing=%v", restarting, closing)
+	}
+}

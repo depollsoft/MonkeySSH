@@ -440,11 +440,14 @@ class _RestartTestConnector
   Future<bool> supportsInPlaceBridgeReplacement(int hostId) async =>
       inPlaceSupported;
 
+  bool returnLegacyGuard = true;
+
   @override
   Future<AcpLegacyRestartWorkspaceRelease?> acquireLegacyRestartWorkspaceGuard(
     int hostId, {
     String? cwd,
   }) async {
+    if (!returnLegacyGuard) return null;
     events.add('acquireLegacyGuard');
     final hook = onAcquireLegacyRestartWorkspaceGuard;
     if (hook != null) {
@@ -4216,6 +4219,44 @@ void main() {
           AcpConnectionStatus.ready,
         );
         expect(manager.state.byKeyValue(forkKey.value), isNull);
+      },
+    );
+
+    test(
+      'clears replacement flag when stopping standalone outgoing bridge fails',
+      () async {
+        final connector = _RestartTestConnector(inPlaceSupported: false)
+          ..returnLegacyGuard = false
+          ..sessionIdsToCreate.addAll(['claude-sess-1', 'codex-sess-1']);
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: _MemoryRecentSessions(),
+          isProUnlocked: () => true,
+        );
+        addTearDown(manager.dispose);
+
+        final started = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/work',
+        );
+        final oldKey = (started as AcpSessionLaunchStarted).key;
+        connector.onStopBridge = (hostId, bridgeId, waitForExit) async {
+          if (bridgeId == oldKey.bridgeId) {
+            throw const MonkeyMuxAcpBridgeException(
+              MonkeyMuxAcpBridgeErrorKind.sshChannel,
+              'SSH dropped while stopping old bridge',
+            );
+          }
+        };
+
+        final result = await manager.handOffSession(
+          oldKey,
+          providerId: AcpBuiltinProviderIds.codex,
+          cwd: '/work',
+        );
+        expect(result, isA<AcpSessionLaunchStarted>());
+        expect(manager.isReplacingBridge(oldKey), isFalse);
       },
     );
   });

@@ -5923,14 +5923,46 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
     if (!mounted) return;
     if (terminalSignIn != null) {
-      await _signInAndRetry(terminalSignIn);
+      if (_key != previous) {
+        await _signInAndRetry(terminalSignIn);
+      } else {
+        final signedIn = await runAcpTerminalSignIn(
+          context,
+          ref,
+          terminalSignIn,
+          terminalTheme: widget.preferredTerminalTheme,
+          fontFamily: widget.preferredFontFamily,
+          fontSize: widget.preferredFontSize,
+        );
+        if (signedIn && mounted && _key == previous) {
+          await _handOffTo(agent);
+        }
+      }
       return;
     }
     if (providerAuthErrorKind != null) {
-      await _openTerminalForAuth(
-        errorKind: providerAuthErrorKind,
-        retrySetup: true,
-      );
+      if (_key != previous) {
+        await _openTerminalForAuth(
+          errorKind: providerAuthErrorKind,
+          retrySetup: true,
+        );
+      } else {
+        final signedIn = await runAcpProviderTerminalSignIn(
+          context,
+          ref,
+          hostId: widget.hostId,
+          providerId: agent.providerId,
+          providerLabel: agent.label,
+          workingDirectory: session.cwd,
+          errorKind: providerAuthErrorKind,
+          terminalTheme: widget.preferredTerminalTheme,
+          fontFamily: widget.preferredFontFamily,
+          fontSize: widget.preferredFontSize,
+        );
+        if (signedIn == true && mounted && _key == previous) {
+          await _handOffTo(agent);
+        }
+      }
       return;
     }
     switch (result) {
