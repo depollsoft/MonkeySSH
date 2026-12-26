@@ -2401,6 +2401,57 @@ void main() {
     expect(tester.getBottomLeft(views.first), tester.getTopLeft(views.last));
   });
 
+  testWidgets(
+    'a long fence restores its pan and remeasures at a smaller scale',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      final entries = [
+        AcpAssistantMessageEntry(
+          id: 'wide',
+          markdown: '```text\n${'long row ' * 905}\n${'short\n' * 16}```',
+        ),
+        AcpAssistantMessageEntry(id: 'next', markdown: 'more text\n\n' * 200),
+      ];
+      Future<void> show(double scale) async {
+        await tester.pumpWidget(
+          wrap(
+            MediaQuery(
+              data: MediaQueryData(textScaler: TextScaler.linear(scale)),
+              child: AcpMessageThread(entries: entries, controller: controller),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      final views = find.descendant(
+        of: find.byType(AcpCodeBlock),
+        matching: find.byType(SingleChildScrollView),
+      );
+      ScrollController horizontal() =>
+          tester.widget<SingleChildScrollView>(views.first).controller!;
+      await show(1.5);
+      final wide = horizontal().position.maxScrollExtent;
+      horizontal().jumpTo(200);
+      await tester.pumpAndSettle();
+      controller.jumpTo(3500);
+      await tester.pumpAndSettle();
+      expect(views, findsNothing);
+      controller.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(horizontal().offset, 200);
+      await show(1);
+      expect(horizontal().position.maxScrollExtent, lessThan(wide * 0.8));
+      expect(
+        tester
+            .widgetList<SingleChildScrollView>(views)
+            .map((v) => v.controller!.offset),
+        [200, 200],
+      );
+    },
+  );
+
   testWidgets('keeps long transcripts lazy', (tester) async {
     await tester.pumpWidget(
       wrap(

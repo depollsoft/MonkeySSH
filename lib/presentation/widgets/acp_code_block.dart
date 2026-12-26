@@ -130,15 +130,31 @@ class AcpCodeBlockSlice extends InheritedWidget {
       part != oldWidget.part || scroll != oldWidget.scroll;
 }
 
+typedef _Typography = (TextStyle, TextScaler);
+typedef _Measurement = ({_Typography typography, double width});
+
+/// The horizontal pan and last measured width, without any mounted views.
+class AcpCodeBlockScrollState {
+  /// Starts at [offset] before any slices have reported their widths.
+  const AcpCodeBlockScrollState(this.offset) : _measurement = null;
+
+  const AcpCodeBlockScrollState._(this.offset, this._measurement);
+
+  /// Distance from the leading edge in logical pixels.
+  final double offset;
+  final _Measurement? _measurement;
+}
+
 /// Keeps columns aligned across independently mounted rows of one fence.
 class AcpCodeBlockScrollGroup {
   /// Releases the group when the last visible slice leaves the transcript.
-  AcpCodeBlockScrollGroup(this._onEmpty, {double initialOffset = 0})
-    : _offset = initialOffset;
+  AcpCodeBlockScrollGroup(this._onEmpty, {AcpCodeBlockScrollState? initial})
+    : _offset = initial?.offset ?? 0,
+      _measurement = ValueNotifier(initial?._measurement);
 
-  final VoidCallback _onEmpty;
+  final ValueChanged<AcpCodeBlockScrollState> _onEmpty;
   final _controllers = <ScrollController>{};
-  final _width = ValueNotifier<double>(0);
+  final ValueNotifier<_Measurement?> _measurement;
   double _offset;
   bool _syncing = false;
 
@@ -150,46 +166,56 @@ class AcpCodeBlockScrollGroup {
     _controllers.add(controller);
     controller.addListener(() {
       if (_syncing || !controller.position.hasContentDimensions) return;
-      _syncing = true;
-      try {
-        _offset = controller.offset.clamp(
-          0.0,
-          controller.position.maxScrollExtent,
-        );
-        for (final peer in _controllers) {
-          if (peer == controller ||
-              !peer.hasClients ||
-              !peer.position.hasContentDimensions) {
-            continue;
-          }
-          final target = _offset.clamp(0.0, peer.position.maxScrollExtent);
-          if (peer.offset != target) peer.jumpTo(target);
-        }
-      } finally {
-        _syncing = false;
-      }
+      _offset = controller.offset.clamp(
+        0.0,
+        controller.position.maxScrollExtent,
+      );
+      _align();
     });
     return controller;
+  }
+
+  void _align() {
+    if (_syncing) return;
+    _syncing = true;
+    try {
+      for (final peer in _controllers) {
+        if (!peer.hasClients || !peer.position.hasContentDimensions) continue;
+        final target = _offset.clamp(0.0, peer.position.maxScrollExtent);
+        if (peer.offset != target) peer.jumpTo(target);
+      }
+    } finally {
+      _syncing = false;
+    }
   }
 
   void _leave(ScrollController controller) {
     _controllers.remove(controller);
     controller.dispose();
     if (_controllers.isEmpty) {
-      _width.dispose();
-      _onEmpty();
+      _onEmpty(AcpCodeBlockScrollState._(_offset, _measurement.value));
+      _measurement.dispose();
     }
   }
 
   // A short row must scroll as far as the widest row. Learn the width from
   // mounted slices only, without laying out the rest of the fence.
-  bool _measure(ScrollMetricsNotification notification) {
+  bool _measure(
+    ScrollMetricsNotification notification,
+    _Typography typography,
+  ) {
     final metrics = notification.metrics;
     if (notification.depth == 0 &&
         metrics.axis == Axis.horizontal &&
         metrics.maxScrollExtent > 0) {
       final width = metrics.viewportDimension + metrics.maxScrollExtent;
-      if (width > _width.value) _width.value = width;
+      final old = _measurement.value;
+      if (old == null || old.typography != typography || width > old.width) {
+        _measurement.value = (typography: typography, width: width);
+      }
+      // The narrower slices may have clamped to zero for the frame in
+      // which we dropped the minimum. Restore the pan as they grow again.
+      _align();
     }
     return false;
   }
@@ -424,6 +450,7 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
       deferPathDetection: widget.isStreaming,
     );
     final group = _scrollGroup;
+    final typography = (style, MediaQuery.textScalerOf(context));
     final view = SingleChildScrollView(
       controller: _horizontal,
       // Bouncing just the touched slice would pull the columns apart.
@@ -432,9 +459,13 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
       child: group == null
           ? text
           : ValueListenableBuilder(
-              valueListenable: group._width,
-              builder: (context, width, child) => ConstrainedBox(
-                constraints: BoxConstraints(minWidth: width),
+              valueListenable: group._measurement,
+              // Drop the old minimum before measuring smaller text. Otherwise
+              // the scroll metrics keep reporting the old, wider constraint.
+              builder: (context, size, child) => ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: size?.typography == typography ? size!.width : 0,
+                ),
                 child: child,
               ),
               child: Align(
@@ -447,7 +478,7 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
     return group == null
         ? view
         : NotificationListener<ScrollMetricsNotification>(
-            onNotification: group._measure,
+            onNotification: (event) => group._measure(event, typography),
             child: view,
           );
   }

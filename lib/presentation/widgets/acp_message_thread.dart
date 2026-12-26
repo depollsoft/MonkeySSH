@@ -618,10 +618,13 @@ class AcpMessageThread extends StatefulWidget {
   State<AcpMessageThread> createState() => _AcpMessageThreadState();
 }
 
+// Entry, prompt part (if any), and source offset of the opening fence.
+typedef _FenceKey = (String, int?, int);
+
 class _AcpMessageThreadState extends State<AcpMessageThread> {
-  final _fenceScroll = <(String, int?, int), AcpCodeBlockScrollGroup>{};
-  (String, int?, int)? _scrollingFence;
-  double _unsplitOffset = 0;
+  final _fenceScroll = <_FenceKey, AcpCodeBlockScrollGroup>{};
+  final _savedPans = <_FenceKey, AcpCodeBlockScrollState>{};
+  _FenceKey? _scrollingFence;
   final GlobalKey _centerKey = GlobalKey();
   final GlobalKey _earlierSliverKey = GlobalKey();
   final GlobalKey _forwardSliverKey = GlobalKey();
@@ -3272,6 +3275,15 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     return _buildThreadRow(context, _forwardChildren[forwardIndex]);
   }
 
+  // Keep only recent nonzero pans. A disposed row must not keep its
+  // controllers, text or recognizers alive.
+  void _savePan(_FenceKey key, AcpCodeBlockScrollState state) {
+    _savedPans.remove(key);
+    if (state.offset == 0) return;
+    _savedPans[key] = state;
+    if (_savedPans.length > 32) _savedPans.remove(_savedPans.keys.first);
+  }
+
   // The first split can move the code into a different sliver child when
   // prose precedes it. Seed the group from the reader's last horizontal pan.
   void _rememberFenceScroll(AcpThreadChild row, ScrollNotification event) {
@@ -3282,11 +3294,16 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       final start = row.openFenceStart(block.code);
       _scrollingFence = start == null ? null : (row.entry.id, null, start);
     }
-    if (_scrollingFence?.$1 == row.entry.id) {
-      _unsplitOffset = event.metrics.pixels.clamp(
-        0.0,
-        event.metrics.maxScrollExtent,
+    final key = _scrollingFence;
+    if (key != null && key.$1 == row.entry.id) {
+      final metrics = event.metrics;
+      _savePan(
+        key,
+        AcpCodeBlockScrollState(
+          metrics.pixels.clamp(0.0, metrics.maxScrollExtent),
+        ),
       );
+      if (event is ScrollEndNotification) _scrollingFence = null;
     }
   }
 
@@ -3556,10 +3573,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         );
         group = _fenceScroll.putIfAbsent(
           key,
-          () => AcpCodeBlockScrollGroup(
-            () => _fenceScroll.remove(key),
-            initialOffset: _scrollingFence == key ? _unsplitOffset : 0,
-          ),
+          () => AcpCodeBlockScrollGroup((state) {
+            _fenceScroll.remove(key);
+            _savePan(key, state);
+          }, initial: _savedPans.remove(key)),
         );
         if (key == _scrollingFence) _scrollingFence = null;
       }
