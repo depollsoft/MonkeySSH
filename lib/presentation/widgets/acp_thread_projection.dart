@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart' show immutable, listEquals;
 
 import '../models/acp_timeline.dart';
+import 'acp_markdown_data_images.dart';
 import 'acp_markdown_virtualization.dart';
 
 final Expando<String> _userPromptSummaryCache = Expando<String>(
@@ -464,6 +465,23 @@ final class AcpThreadChild {
       return acpUserTextPartSplit(part as AcpTextPart).fencePartAt(index);
     }
     return null;
+  }
+
+  /// The source offset stays fixed even if the opener moves to a new row
+  /// as more of a streaming reply arrives.
+  int? openFenceStart(String code) {
+    final message = entry;
+    if (message is! AcpAssistantMessageEntry ||
+        (markdownPartIndex ?? 0) != (markdownPartCount ?? 1) - 1) {
+      return null;
+    }
+    final local = acpOpenFenceStart(
+      markdown ?? normalizeAcpMarkdownDataImages(message.markdown),
+      code,
+    );
+    if (local == null) return null;
+    final starts = _assistantMarkdownSplits[message]?.sourceStarts;
+    return (starts?.last ?? 0) + local;
   }
 
   bool get isEntryContinuation =>

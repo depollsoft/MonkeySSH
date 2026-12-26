@@ -620,6 +620,8 @@ class AcpMessageThread extends StatefulWidget {
 
 class _AcpMessageThreadState extends State<AcpMessageThread> {
   final _fenceScroll = <(String, int?, int), AcpCodeBlockScrollGroup>{};
+  (String, int?, int)? _scrollingFence;
+  double _unsplitOffset = 0;
   final GlobalKey _centerKey = GlobalKey();
   final GlobalKey _earlierSliverKey = GlobalKey();
   final GlobalKey _forwardSliverKey = GlobalKey();
@@ -3270,6 +3272,24 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     return _buildThreadRow(context, _forwardChildren[forwardIndex]);
   }
 
+  // The first split can move the code into a different sliver child when
+  // prose precedes it. Seed the group from the reader's last horizontal pan.
+  void _rememberFenceScroll(AcpThreadChild row, ScrollNotification event) {
+    if (event is ScrollStartNotification) {
+      final block = event.context
+          ?.findAncestorWidgetOfExactType<AcpCodeBlock>();
+      if (block == null) return;
+      final start = row.openFenceStart(block.code);
+      _scrollingFence = start == null ? null : (row.entry.id, null, start);
+    }
+    if (_scrollingFence?.$1 == row.entry.id) {
+      _unsplitOffset = event.metrics.pixels.clamp(
+        0.0,
+        event.metrics.maxScrollExtent,
+      );
+    }
+  }
+
   Widget _buildThreadRow(BuildContext context, AcpThreadChild threadChild) {
     final entry = threadChild.entry;
     final focus = widget.searchFocus;
@@ -3525,15 +3545,39 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         corner: corner,
       );
     }
-    if (threadChild.fencePart case final part?) {
-      final key = (entry.id, threadChild.userPartSourceIndex, part.firstIndex);
+    final part = threadChild.fencePart;
+    if (entry is AcpAssistantMessageEntry || part != null) {
+      AcpCodeBlockScrollGroup? group;
+      if (part != null) {
+        final key = (
+          entry.id,
+          threadChild.userPartSourceIndex,
+          part.sourceStart,
+        );
+        group = _fenceScroll.putIfAbsent(
+          key,
+          () => AcpCodeBlockScrollGroup(
+            () => _fenceScroll.remove(key),
+            initialOffset: _scrollingFence == key ? _unsplitOffset : 0,
+          ),
+        );
+        if (key == _scrollingFence) _scrollingFence = null;
+      }
       content = AcpCodeBlockSlice(
         part: part,
-        scroll: _fenceScroll.putIfAbsent(
-          key,
-          () => AcpCodeBlockScrollGroup(() => _fenceScroll.remove(key)),
+        scroll: group,
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (event) {
+            if (part == null &&
+                entry is AcpAssistantMessageEntry &&
+                entry.status == AcpStreamStatus.streaming &&
+                event.metrics.axis == Axis.horizontal) {
+              _rememberFenceScroll(threadChild, event);
+            }
+            return false;
+          },
+          child: content,
         ),
-        child: content,
       );
     }
     // Keep the user's side of the conversation recognizable during fast

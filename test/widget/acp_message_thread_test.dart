@@ -2320,6 +2320,87 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+  testWidgets(
+    'growing a fence keeps the columns in view and clamps an edge drag',
+    (tester) async {
+      final row = '| ${'column ' * 80}|\n';
+      Future<void> show(int count) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMessageThread(
+              entries: [
+                AcpAssistantMessageEntry(
+                  id: 'growing',
+                  markdown: 'Intro\n\n```markdown\n${row * count}',
+                  status: AcpStreamStatus.streaming,
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      final views = find.descendant(
+        of: find.byType(AcpCodeBlock),
+        matching: find.byType(SingleChildScrollView),
+      );
+      Iterable<double> offsets() => tester
+          .stateList<ScrollableState>(
+            find.descendant(of: views, matching: find.byType(Scrollable)),
+          )
+          .where((state) => state.position.axis == Axis.horizontal)
+          .map((state) => state.position.pixels);
+      await show(12);
+      expect(views, findsOneWidget);
+      await tester.timedDrag(
+        views.first,
+        const Offset(-140, 0),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      final before = offsets().first;
+      expect(before, greaterThan(0));
+      await show(18);
+      expect(views, findsNWidgets(2));
+      expect(offsets(), [before, before]);
+
+      final gesture = await tester.startGesture(tester.getCenter(views.last));
+      await gesture.moveBy(const Offset(50, 0));
+      await gesture.moveBy(Offset(before + 100, 0));
+      await tester.pump();
+      expect(offsets(), [0, 0]);
+      await gesture.up();
+      await tester.pumpAndSettle();
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
+  testWidgets('a code fence in a long plan has no gap between rows', (
+    tester,
+  ) async {
+    final row = '| ${'column ' * 80}|\n';
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          entries: [
+            AcpPlanEntry(
+              id: 'plan',
+              plan: AcpPlan(markdown: '```markdown\n${row * 18}```'),
+            ),
+          ],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final views = find.descendant(
+      of: find.byType(AcpCodeBlock),
+      matching: find.byType(SingleChildScrollView),
+    );
+    expect(views, findsNWidgets(2));
+    expect(tester.getBottomLeft(views.first), tester.getTopLeft(views.last));
+  });
+
   testWidgets('keeps long transcripts lazy', (tester) async {
     await tester.pumpWidget(
       wrap(

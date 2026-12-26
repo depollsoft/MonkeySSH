@@ -116,10 +116,10 @@ class AcpCodeBlockSlice extends InheritedWidget {
   });
 
   /// Which edges and actions this slice owns.
-  final AcpMarkdownFencePart part;
+  final AcpMarkdownFencePart? part;
 
   /// Shared horizontal offset for this fence only.
-  final AcpCodeBlockScrollGroup scroll;
+  final AcpCodeBlockScrollGroup? scroll;
 
   /// The current slice, or null for a self-contained code block.
   static AcpCodeBlockSlice? maybeOf(BuildContext context) =>
@@ -133,12 +133,13 @@ class AcpCodeBlockSlice extends InheritedWidget {
 /// Keeps columns aligned across independently mounted rows of one fence.
 class AcpCodeBlockScrollGroup {
   /// Releases the group when the last visible slice leaves the transcript.
-  AcpCodeBlockScrollGroup(this._onEmpty);
+  AcpCodeBlockScrollGroup(this._onEmpty, {double initialOffset = 0})
+    : _offset = initialOffset;
 
   final VoidCallback _onEmpty;
   final _controllers = <ScrollController>{};
   final _width = ValueNotifier<double>(0);
-  double _offset = 0;
+  double _offset;
   bool _syncing = false;
 
   ScrollController _join() {
@@ -425,6 +426,8 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
     final group = _scrollGroup;
     final view = SingleChildScrollView(
       controller: _horizontal,
+      // Bouncing just the touched slice would pull the columns apart.
+      physics: group == null ? null : const ClampingScrollPhysics(),
       scrollDirection: Axis.horizontal,
       child: group == null
           ? text

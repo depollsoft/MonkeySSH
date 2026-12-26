@@ -167,7 +167,7 @@ String _promptPreviewText(md.Node node) {
 /// One independently laid out piece of a fenced code block. Only the first
 /// piece shows the copy action. Resolve the complete code only on that tap.
 typedef AcpMarkdownFencePart = ({
-  int firstIndex,
+  int sourceStart,
   bool first,
   bool last,
   String Function()? fullCode,
@@ -224,7 +224,7 @@ final class AcpMarkdownVirtualSplitState {
     final last = !_continuations.containsKey(index + 1);
     if (first == index && last) return null;
     return (
-      firstIndex: first,
+      sourceStart: sourceStarts[first],
       first: first == index,
       last: last,
       fullCode: first == index ? () => _fullCode(first) : null,
@@ -243,10 +243,33 @@ final class AcpMarkdownVirtualSplitState {
       sourceStarts[first],
       after < sourceStarts.length ? sourceStarts[after] : null,
     );
-    final block = md.Document(encodeHtml: false).parse(fence).first;
-    final text = block.textContent;
-    return text.endsWith('\n') ? text.substring(0, text.length - 1) : text;
+    return _fenceCode(fence);
   }
+}
+
+String _fenceCode(String fence) {
+  final text = md.Document(encodeHtml: false).parse(fence).first.textContent;
+  return text.endsWith('\n') ? text.substring(0, text.length - 1) : text;
+}
+
+/// Finds the open fence being scrolled in the last, still unsplit segment.
+/// Only called on scroll start. Ignore other blocks earlier in that segment.
+int? acpOpenFenceStart(String segment, String code) {
+  String? marker;
+  var opening = 0;
+  var start = 0;
+  while (start < segment.length) {
+    final end = segment.indexOf('\n', start);
+    final line = segment.substring(start, end < 0 ? null : end);
+    if (marker == null) opening = start;
+    marker = acpMarkdownFenceAfterLine(line, marker);
+    if (end < 0) break;
+    start = end + 1;
+  }
+  if (marker == null || _fenceCode(segment.substring(opening)) != code) {
+    return null;
+  }
+  return opening;
 }
 
 /// Splits a large Markdown document into independently renderable segments.

@@ -288,7 +288,7 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       final last = complete.chunks.length - 2;
       for (var index = 1; index <= last; index++) {
         final part = complete.fencePartAt(index)!;
-        expect(part.firstIndex, 1);
+        expect(part.sourceStart, 'Intro\n'.length);
         expect(part.first, index == 1);
         expect(part.last, index == last);
       }
