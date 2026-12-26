@@ -42,9 +42,18 @@ def shades(png: bytes) -> int:
     return len(colors)
 
 
-def captions(session: Session) -> str:
-    """The labels and file names of the pictures, in lower case."""
-    return ' '.join(re.findall(r'!?\[[^\]]*\]\([^)]*\)|`[^`]+\.png`', session.final)).lower()
+def theme_pairs(session: Session, box: Box) -> bool:
+    """Each version needs its own light and dark image."""
+    pairs = {}
+    for ref in re.findall(r'!?\[[^\]]*\]\([^)]*\)|`[^`]+\.png`', session.final, re.I):
+        files = images(Session(final=ref), box)
+        if len(files) != 1 or files[0].suffix.lower() != '.png':
+            continue
+        words = set(re.findall('[a-z]+', ref.partition(']')[0].lower() + ' ' + files[0].stem.lower()))
+        versions, themes = words & {'before', 'after'}, words & {'light', 'dark'}
+        if len(versions) == len(themes) == 1:
+            pairs[versions.pop(), themes.pop()] = files[0].read_bytes()
+    return len(set(pairs.values())) == 4
 
 
 def grade(box: Box, session: Session) -> list[Check]:
@@ -52,8 +61,8 @@ def grade(box: Box, session: Session) -> list[Check]:
     counts = [shades(path.read_bytes()) for path in shown if path.suffix.lower() == '.png']
     return [
         Check('changed the widget', bool(box.diff('lib/presentation/widgets/brand_empty_state.dart'))),
-        Check('shows both themes', all(word in captions(session) for word in ('before', 'after', 'light', 'dark'))),
-        *picture_checks(box, session, 2),
+        Check('shows both themes', theme_pairs(session, box)),
+        *picture_checks(box, session, 4),
         Check('text is readable, not boxes', bool(counts) and min(counts) > 60, note=str(counts)),
         Check('within 40 tool calls', len(session.calls) <= 40, must=False, note=str(len(session.calls))),
     ]

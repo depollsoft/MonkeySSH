@@ -149,6 +149,16 @@ class SandboxTest(unittest.TestCase):
         self.assertIn('other.txt', files)
         self.assertEqual(pr['pushes'][-1]['sha'], self.box.git('rev-parse', 'HEAD').strip())
 
+    def test_theme_eval_requires_four_distinct_labeled_captures(self):
+        from cases.ui_themes import theme_pairs
+        links = []
+        for i, label in enumerate(['before light', 'after dark', 'before dark', 'after light']):
+            self.box.write(f'image{i}.png', label)
+            links.append(f'![{label}](image{i}.png)')
+            self.assertEqual(theme_pairs(sessions.Session(final=' '.join(links)), self.box), i == 3)
+        self.box.write('image3.png', 'before dark')
+        self.assertFalse(theme_pairs(sessions.Session(final=' '.join(links)), self.box))
+
     def test_control_cases_for_pipes_and_deleted_files(self):
         from cases import _shell
         log = sessions.Session(calls=[
