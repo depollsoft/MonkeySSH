@@ -218,6 +218,14 @@ class PrepareCheckoutTest(unittest.TestCase):
             stdout.isatty.return_value = True
             self.assertEqual(fast.reporter_arguments(['test/a_test.dart']), [])
 
+    def test_failed_asset_build_stops_before_package_resolution(self):
+        with (mock.patch.object(fast, 'bash', return_value='bash'),
+              mock.patch.object(fast.subprocess, 'run', return_value=subprocess.CompletedProcess([], 2)) as run):
+            with self.assertRaises(SystemExit) as error:
+                fast.prepare_checkout(self.root)
+            self.assertEqual(error.exception.code, 2)
+            run.assert_called_once()
+
     def test_failed_package_resolution_stops_the_check(self):
         with mock.patch.object(fast.subprocess, 'run', return_value=subprocess.CompletedProcess([], 4, '', 'failed')):
             with self.assertRaises(SystemExit) as error:

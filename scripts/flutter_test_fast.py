@@ -199,7 +199,9 @@ def prepare_checkout(root: Path) -> None:
     script = root / 'scripts' / 'build_monkeymux_assets.sh'
     if script.is_file() and not (root / 'assets' / 'monkeymux' / 'manifest.json').is_file():
         print('New worktree: building the MonkeyMux assets.', file=sys.stderr, flush=True)
-        subprocess.run([bash(), 'scripts/build_monkeymux_assets.sh'], cwd=root, stdout=sys.stderr, check=False)
+        built = subprocess.run([bash(), 'scripts/build_monkeymux_assets.sh'], cwd=root, stdout=sys.stderr, check=False)
+        if built.returncode:
+            raise SystemExit(built.returncode)
     get_packages(root)
 
 
