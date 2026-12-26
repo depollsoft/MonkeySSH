@@ -1006,6 +1006,27 @@ void registerTerminalPathVerifierTests() {
         );
       });
 
+      test('shows a link confirmed just before the connection fails', () {
+        final paths = [for (var i = 0; i < 40; i++) 'src/file$i.txt'];
+        checking(
+          paths,
+          (async, verifier, repaints) {
+            async.elapse(const Duration(milliseconds: 130));
+            expect(linked(verifier, paths), paths.take(1));
+            expect(repaints, hasLength(1));
+
+            // The checks that fail again after the pause change nothing.
+            async.elapse(const Duration(minutes: 1));
+            expect(repaints, hasLength(1));
+          },
+          stat: (path) async {
+            if (path == '/project/${paths.first}') return SftpFileAttrs();
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+            return Future.error(SSHStateError('Connection closed'));
+          },
+        );
+      });
+
       test('stops every check when the connection fails and then pauses', () {
         final paths = [for (var i = 0; i < 40; i++) 'src/file$i.txt'];
         var asked = 0;

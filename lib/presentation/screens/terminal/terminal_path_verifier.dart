@@ -609,8 +609,15 @@ class TerminalPathVerifier {
         debugPrint('$stackTrace');
       }
     } finally {
-      reveal?.cancel();
       _activeTerminalPathVerificationKeys.clear();
+      // Links confirmed just before the end, or before a failure, show now.
+      if (reveal case final pending?) {
+        pending.cancel();
+        if (ownsScope()) {
+          cacheChanged = false;
+          onCacheChanged();
+        }
+      }
     }
 
     if (cacheChanged && ownsScope()) {
