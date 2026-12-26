@@ -168,15 +168,27 @@ class _AcpPathTextState extends State<AcpPathText> {
   Widget _buildText(TextSpan span) {
     if (!widget.inSelectionArea) return SelectableText.rich(span);
     // Lines are as high, and wrap at the same width, as in SelectableText,
-    // which keeps room for a cursor at the end.
-    final style = DefaultTextStyle.of(context).style.merge(widget.style);
+    // which keeps room for a cursor at the end. The area selects a RichText
+    // itself, while a Text would first add a selection container of its own.
+    final selection = DefaultSelectionStyle.of(context);
+    var style = DefaultTextStyle.of(context).style.merge(widget.style);
+    if (MediaQuery.boldTextOf(context)) {
+      style = style.copyWith(fontWeight: FontWeight.bold);
+    }
     return Padding(
       padding: const EdgeInsetsDirectional.only(
         end: AcpPathText.selectionAreaEndInset,
       ),
-      child: Text.rich(
-        span,
-        strutStyle: StrutStyle.fromTextStyle(style, forceStrutHeight: true),
+      child: MouseRegion(
+        cursor: selection.mouseCursor ?? SystemMouseCursors.text,
+        child: RichText(
+          text: TextSpan(style: style, children: [span]),
+          textScaler: MediaQuery.textScalerOf(context),
+          strutStyle: StrutStyle.fromTextStyle(style, forceStrutHeight: true),
+          selectionRegistrar: SelectionContainer.maybeOf(context),
+          selectionColor:
+              selection.selectionColor ?? DefaultSelectionStyle.defaultColor,
+        ),
       ),
     );
   }

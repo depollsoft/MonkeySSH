@@ -155,7 +155,8 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
   bool _followTail = true;
   bool _copied = false;
   Timer? _copiedResetTimer;
-  final _selection = _ParagraphSelection();
+  final _selectionArea = GlobalKey<SelectionAreaState>();
+  var _selection = _ParagraphSelection();
 
   Brightness? _cachedBrightness;
   Color? _cachedSurface;
@@ -192,8 +193,8 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
       _paragraphViews = Expando<Widget>();
     }
     if (outputChanged) {
+      if (_inParagraphs) _clearSelectionPostFrame();
       _inParagraphs = true;
-      _keepSelection();
       if (_followTail) _scrollToTailPostFrame();
     }
     if (!oldWidget.running && widget.running && _followTail) {
@@ -216,15 +217,29 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
     });
   }
 
-  bool get _hasOutput => _stdout.isNotEmpty || _stderr.isNotEmpty;
-
-  void _keepSelection() {
-    _selection.textWillChange();
+  /// Drops the selection when the text changes, as a text with a selection of
+  /// its own does.
+  ///
+  /// Flutter would put it back at the same place on the screen, which shows
+  /// other text once the output scrolls.
+  void _clearSelectionPostFrame() {
+    if (!_selection.isActive) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      // The paragraphs take in their new text in callbacks of this frame.
+      if (!mounted) return;
+      if (_selectionArea.currentState == null) {
+        // Nothing shows the paragraphs any more, so nothing can clear them.
+        _selection.dispose();
+        _selection = _ParagraphSelection();
+        return;
+      }
+      // Flutter takes in the changed paragraphs in callbacks of this frame.
       scheduleMicrotask(() {
-        if (!mounted) return;
-        if (widget.running || _hasOutput) _selection.textChanged();
+        final area = _selectionArea.currentState;
+        if (!mounted || area == null) return;
+        _selection.dispatchSelectionEvent(const ClearSelectionEvent());
+        area.selectableRegion
+          ..hideToolbar()
+          ..clearSelection();
       });
     });
   }
@@ -309,6 +324,7 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
           palette: palette,
         );
       }
+      if (themeChanged && _lines != null) _clearSelectionPostFrame();
       _paragraphViews = Expando<Widget>();
       _cachedBrightness = brightness;
       _cachedSurface = wellSurface;
@@ -440,32 +456,37 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
       background: headerSurface,
     );
     final activeSignal = legibleColor(scheme.primary, background: wellSurface);
-    final output = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        ..._paragraphs('stdout', _stdout, outputStyle),
-        if (hasStdout && hasStderr)
-          Padding(
-            key: const ValueKey('stderr label'),
-            padding: const EdgeInsets.only(top: 6, bottom: 2),
-            child: SelectionContainer.disabled(
-              child: Text(
-                'stderr',
-                style: mono.copyWith(
-                  fontSize: 10,
-                  fontWeight: FontWeight.w600,
-                  color: legibleDiffColor(
-                    scheme.error,
-                    background: wellSurface,
-                    ink: scheme.onSurface,
+    // The style is also the default one, because a text with links takes its
+    // line height from there.
+    final output = DefaultTextStyle.merge(
+      style: outputStyle,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ..._paragraphs('stdout', _stdout, outputStyle),
+          if (hasStdout && hasStderr)
+            Padding(
+              key: const ValueKey('stderr label'),
+              padding: const EdgeInsets.only(top: 6, bottom: 2),
+              child: SelectionContainer.disabled(
+                child: Text(
+                  'stderr',
+                  style: mono.copyWith(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    color: legibleDiffColor(
+                      scheme.error,
+                      background: wellSurface,
+                      ink: scheme.onSurface,
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        ..._paragraphs('stderr', _stderr, outputStyle),
-      ],
+          ..._paragraphs('stderr', _stderr, outputStyle),
+        ],
+      ),
     );
     final scrollView = NotificationListener<ScrollNotification>(
       key: _scrollViewKey,
@@ -484,6 +505,7 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
           children: [
             if (widget.truncated)
               Padding(
+                key: const ValueKey('trimmed label'),
                 padding: const EdgeInsets.only(bottom: 4),
                 child: SelectionContainer.disabled(
                   child: Text(
@@ -496,7 +518,11 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
                 ),
               ),
             if (_inParagraphs)
-              SelectionContainer(delegate: _selection, child: output)
+              SelectionContainer(
+                key: const ValueKey('output'),
+                delegate: _selection,
+                child: output,
+              )
             else
               output,
             if (widget.running)
@@ -617,6 +643,7 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
                 // the edge scrolls. One text brings its own selection.
                 child: _inParagraphs
                     ? SelectionArea(
+                        key: _selectionArea,
                         contextMenuBuilder: _buildSelectionMenu,
                         child: scrollView,
                       )
@@ -661,177 +688,38 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
 
 /// Selects across paragraphs as across the lines of one text.
 final class _ParagraphSelection extends StaticSelectionContainerDelegate {
-  // Where the two edges and the tops of the paragraphs are inside this
-  // container. The base class and the paragraphs remember the edges as places
-  // on the screen, which show other text once output has scrolled by.
-  Offset? _start;
-  Offset? _end;
-  final Map<Selectable, double> _tops = {};
-  double _width = 0;
-  bool _textChanging = false;
-
-  /// Just inside a paragraph, whose text ends short of the width.
-  static const _leftInset = 0.5;
-  static const _rightInset = AcpPathText.selectionAreaEndInset + 0.5;
-
-  /// Call before the paragraphs change, and [textChanged] once they have.
-  void textWillChange() => _textChanging = true;
-
-  /// Puts the selection back on the text that it was on.
-  void textChanged() {
-    if (!_textChanging) return;
-    _textChanging = false;
-    final start = _start;
-    final end = _end;
-    if (start == null && end == null) return;
-    if (!hasSize || _width != containerSize.width) {
-      // The lines wrap at other places now.
-      dispatchSelectionEvent(const ClearSelectionEvent());
-      return;
-    }
-    final toGlobal = getTransformTo(null);
-    Offset? moved(Offset? edge) => edge == null
-        ? null
-        : MatrixUtils.transformPoint(
-            toGlobal,
-            edge.translate(0, _shiftAt(edge.dy)),
-          );
-    final newStart = moved(start);
-    final newEnd = moved(end);
-    selectables.forEach(clearInternalSelectionStateForSelectable);
-    if (newStart != null) {
-      updateLastSelectionEdgeLocation(
-        globalSelectionEdgeLocation: newStart,
-        forEnd: false,
-      );
-    }
-    if (newEnd != null) {
-      dispatchSelectionEvent(
-        SelectionEdgeUpdateEvent.forEnd(globalPosition: newEnd),
-      );
-    }
-    if (newStart != null) {
-      dispatchSelectionEvent(
-        SelectionEdgeUpdateEvent.forStart(globalPosition: newStart),
-      );
-    }
-    // The edges reach only the paragraphs that hold them.
-    final first = math.min(
-      currentSelectionStartIndex,
-      currentSelectionEndIndex,
-    );
-    final last = math.max(currentSelectionStartIndex, currentSelectionEndIndex);
-    for (var i = first + 1; first >= 0 && i < last; i++) {
-      final range = selectables[i].getSelection();
-      if (range == null ||
-          (range.endOffset - range.startOffset).abs() !=
-              selectables[i].contentLength) {
-        ensureChildUpdated(selectables[i]);
-      }
-    }
-  }
-
-  /// How far the text at [y] moved.
-  ///
-  /// A paragraph that grew at its end moved as far as its top. One that lost
-  /// text at its start moved as far as the paragraph below it.
-  double _shiftAt(double y) {
-    MapEntry<Selectable, double>? at;
-    MapEntry<Selectable, double>? below;
-    for (final entry in _tops.entries) {
-      if (entry.value <= y) {
-        if (at == null || entry.value > at.value) at = entry;
-      } else if (below == null || entry.value < below.value) {
-        below = entry;
-      }
-    }
-    final shifts = [
-      for (final entry in [?at, ?below]) _topOf(entry.key) - entry.value,
-    ];
-    return shifts.isEmpty ? 0 : shifts.reduce(math.min);
-  }
-
-  double _topOf(Selectable paragraph) =>
-      MatrixUtils.transformPoint(getTransformFrom(paragraph), Offset.zero).dy;
-
-  @override
-  void updateLastSelectionEdgeLocation({
-    required Offset globalSelectionEdgeLocation,
-    required bool forEnd,
-  }) {
-    super.updateLastSelectionEdgeLocation(
-      globalSelectionEdgeLocation: globalSelectionEdgeLocation,
-      forEnd: forEnd,
-    );
-    // While the text changes, these are the old places on the screen.
-    if (_textChanging) return;
-    final toLocal = Matrix4.tryInvert(getTransformTo(null));
-    if (toLocal == null) return;
-    final edge = MatrixUtils.transformPoint(
-      toLocal,
-      globalSelectionEdgeLocation,
-    );
-    if (forEnd) {
-      _end = edge;
-    } else {
-      _start = edge;
-    }
-    _width = containerSize.width;
-    _tops.clear();
-    for (final paragraph in selectables) {
-      _tops[paragraph] = _topOf(paragraph);
-    }
-  }
-
-  @override
-  void clearInternalSelectionState() {
-    super.clearInternalSelectionState();
-    _start = _end = null;
-    _tops.clear();
-  }
-
-  @override
-  void remove(Selectable selectable) {
-    _tops.remove(selectable);
-    super.remove(selectable);
-  }
+  /// Whether a paragraph holds an edge of the selection.
+  bool get isActive =>
+      currentSelectionStartIndex != -1 || currentSelectionEndIndex != -1;
 
   // Beside a paragraph, an edge would move to the paragraph's start or end
-  // instead of staying on the line that the pointer is at. Below the last line
-  // it would take in the output that comes later.
+  // instead of staying on the line that the pointer is at.
   @override
   SelectionResult handleSelectionEdgeUpdate(SelectionEdgeUpdateEvent event) {
-    final size = containerSize;
-    final toGlobal = getTransformTo(null);
-    final toLocal = Matrix4.tryInvert(toGlobal);
-    if (toLocal == null || size.width <= 8 || size.height <= 1) {
-      return super.handleSelectionEdgeUpdate(event);
+    final pointer = event.globalPosition;
+    for (final paragraph in selectables) {
+      final box = MatrixUtils.transformRect(
+        paragraph.getTransformTo(null),
+        paragraph.boundingBoxes.reduce((a, b) => a.expandToInclude(b)),
+      );
+      if (pointer.dy < box.top || pointer.dy >= box.bottom || box.width <= 1) {
+        continue;
+      }
+      final x = pointer.dx.clamp(box.left + 0.5, box.right - 0.5);
+      final position = Offset(x, pointer.dy);
+      return super.handleSelectionEdgeUpdate(
+        event.type == SelectionEventType.startEdgeUpdate
+            ? SelectionEdgeUpdateEvent.forStart(
+                globalPosition: position,
+                granularity: event.granularity,
+              )
+            : SelectionEdgeUpdateEvent.forEnd(
+                globalPosition: position,
+                granularity: event.granularity,
+              ),
+      );
     }
-    final right = size.width - _rightInset;
-    final bottom = size.height - 0.5;
-    var local = event.globalPosition.isFinite
-        ? MatrixUtils.transformPoint(toLocal, event.globalPosition)
-        : Offset(right, bottom);
-    if (local.dy < 0) {
-      local = const Offset(_leftInset, 0.5);
-    } else if (local.dy > bottom) {
-      local = Offset(right, bottom);
-    }
-    final position = MatrixUtils.transformPoint(
-      toGlobal,
-      Offset(local.dx.clamp(_leftInset, right), local.dy),
-    );
-    return super.handleSelectionEdgeUpdate(
-      event.type == SelectionEventType.startEdgeUpdate
-          ? SelectionEdgeUpdateEvent.forStart(
-              globalPosition: position,
-              granularity: event.granularity,
-            )
-          : SelectionEdgeUpdateEvent.forEnd(
-              globalPosition: position,
-              granularity: event.granularity,
-            ),
-    );
+    return super.handleSelectionEdgeUpdate(event);
   }
 
   // A paragraph holds no line feed at its end.

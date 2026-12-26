@@ -480,6 +480,7 @@ void main() {
       required String stdout,
       String? stderr,
       bool running = true,
+      bool truncated = false,
       ThemeData? theme,
       ValueChanged<String>? onTapPath,
     }) => _wrap(
@@ -489,6 +490,7 @@ void main() {
         stdout: stdout,
         stderr: stderr,
         running: running,
+        truncated: truncated,
         onTapPath: onTapPath,
       ),
     );
@@ -565,7 +567,7 @@ void main() {
       expect(_paragraphs(tester).single.onTapPath, isNull);
     });
 
-    testWidgets('a selection spans paragraphs and outlives new output', (
+    testWidgets('a selection spans paragraphs until new output arrives', (
       tester,
     ) async {
       String? copied;
@@ -615,42 +617,107 @@ void main() {
       expect(lines[1], 'line 95 of the output');
       expect(lines.last, startsWith('line 96'));
 
-      final first = copied;
+      // New output drops it, as it does in a single text, however it changes.
       final all = output(0, 160);
-      Future<void> expectKept(Widget widget) async {
-        copied = null;
-        await tester.pumpWidget(widget);
+      Future<void> selectAll() async {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
         await tester.pump();
-        await copy();
-        expect(copied, first);
       }
 
-      // More paragraphs, more text in the last one, text dropped at the start,
-      // and stderr below.
-      await expectKept(pane(stdout: output(0, 140)));
-      await expectKept(pane(stdout: output(0, 141)));
-      await expectKept(pane(stdout: all.substring(100)));
-      await expectKept(pane(stdout: all.substring(1200)));
-      await expectKept(pane(stdout: all.substring(1200), stderr: 'oh\n'));
-      await expectKept(
-        pane(stdout: '${all.substring(1200)}more\n', stderr: 'oh\nno\n'),
-      );
+      for (final (next, text) in [
+        (pane(stdout: all), all),
+        (pane(stdout: all.substring(1200)), all.substring(1200)),
+        (
+          pane(stdout: all.substring(1200), stderr: 'oh\n'),
+          '${all.substring(1200)}oh\n',
+        ),
+        (
+          pane(stdout: all.substring(1200), theme: FluttyTheme.light),
+          all.substring(1200),
+        ),
+        (
+          pane(stdout: output(0, 90), running: false, truncated: true),
+          output(0, 90),
+        ),
+      ]) {
+        copied = null;
+        await tester.pumpWidget(next);
+        await tester.pump();
+        await copy();
+        expect(copied, isNull);
+        await selectAll();
+        await copy();
+        expect(copied, text.trimRight());
+      }
 
-      // Still there once the command ends.
-      await expectKept(pane(stdout: all.substring(1200), running: false));
-
-      // Selecting everything, then losing all of it.
-      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
-      await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
-      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
-      copied = null;
-      await copy();
-      expect(copied, all.substring(1200).trimRight());
-      await tester.pumpWidget(pane(stdout: output(300, 320)));
+      // Nothing is left to show it.
+      await tester.pumpWidget(pane(stdout: '', running: false));
       await tester.pump();
-      await tester.pumpWidget(pane(stdout: ''));
+      await tester.pumpWidget(pane(stdout: 'back\n'));
       await tester.pump();
       expect(tester.takeException(), isNull);
+      await tester.tapAt(tester.getCenter(find.byType(AcpPathText)));
+      await selectAll();
+      await copy();
+      expect(copied, 'back');
+    });
+
+    testWidgets('a drag beside a short line stays on that line', (
+      tester,
+    ) async {
+      await tester.pumpWidget(pane(stdout: 'one\ntwo\nsix\n'));
+      await tester.pump();
+      final start = tester.getTopLeft(find.byType(AcpPathText));
+      final gesture = await tester.startGesture(
+        start + const Offset(1, 8),
+        kind: PointerDeviceKind.mouse,
+      );
+      addTearDown(gesture.removePointer);
+      await tester.pump();
+      await gesture.moveTo(start + const Offset(300, 24));
+      await tester.pump();
+      String? copied;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            ..setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              if (call.method == 'Clipboard.setData') {
+                copied = (call.arguments as Map)['text'] as String?;
+              }
+              return null;
+            });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      expect(copied, 'one\ntwo');
+
+      // Output that arrives during the drag.
+      await tester.pumpWidget(pane(stdout: 'one\ntwo\nsix\nten\n'));
+      await gesture.moveTo(start + const Offset(300, 40));
+      await tester.pump();
+      await gesture.up();
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('lines with a path are as high as other lines', (tester) async {
+      for (final running in [true, false]) {
+        final heights = [
+          for (final raw in ['one\ntwo\n', 'one\n/tmp/a.log\n'])
+            await () async {
+              await tester.pumpWidget(const SizedBox());
+              await tester.pumpWidget(
+                pane(stdout: raw, running: running, onTapPath: (_) {}),
+              );
+              return tester.getSize(find.byType(AcpPathText)).height;
+            }(),
+        ];
+        expect(heights.last, heights.first);
+      }
     });
 
     testWidgets('a finished command shows its output as one text', (

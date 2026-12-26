@@ -332,8 +332,14 @@ final class _AnsiStyleCache {
   final AcpAnsiPalette palette;
   final _resolved = <_AnsiCellStyle, TextStyle>{};
 
-  TextStyle resolve(_AnsiCellStyle style) =>
-      _resolved.putIfAbsent(style, () => style.resolve(baseStyle, palette));
+  TextStyle resolve(_AnsiCellStyle style) {
+    // Output with ever new colors, such as a gradient, does not fill memory.
+    if (_resolved.length >= 1024) _resolved.clear();
+    return _resolved.putIfAbsent(
+      style,
+      () => style.resolve(baseStyle, palette),
+    );
+  }
 }
 
 /// Joins cells of the same style into spans.
