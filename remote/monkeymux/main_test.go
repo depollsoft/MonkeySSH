@@ -11133,7 +11133,7 @@ func TestJSONStringFieldValuesFromFileEndsCoversBothEnds(t *testing.T) {
 			if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			got := jsonStringFieldValuesFromFileEnds(path, "cwd")
+			got := slices.Collect(jsonStringFieldValuesFromFileEnds(path, "cwd"))
 			want := []string{"/work/project", "/work/project/.claude/worktrees/feature"}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("cwd values = %#v, want %#v", got, want)
