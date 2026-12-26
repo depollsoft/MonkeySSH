@@ -479,7 +479,6 @@ class HostEditViewModel extends Notifier<HostEditState> {
         .read(saveHostCommandProvider)
         .execute(
           input: input,
-          existingHostId: hostId,
           existingHost: state.existingHost,
           presetAction: _buildPresetAction(
             draft: request.draft,

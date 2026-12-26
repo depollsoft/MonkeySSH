@@ -174,8 +174,8 @@ class SaveHostCommand {
 
   /// Persists the host described by [input].
   ///
-  /// Pass [existingHostId] and [existingHost] when updating an existing record;
-  /// leave both null to insert a new host.
+  /// Pass [existingHost] when updating an existing record; leave it null to
+  /// insert a new host.
   ///
   /// [presetAction] controls whether the agent preset is saved, deleted, or
   /// left as-is.  [cliPreferences] non-null overwrites the stored CLI
@@ -187,16 +187,15 @@ class SaveHostCommand {
   /// appropriate error UI.
   Future<int> execute({
     required SaveHostInput input,
-    int? existingHostId,
     Host? existingHost,
     AgentPresetAction presetAction = const LeaveAgentPresetUnchanged(),
     HostCliLaunchPreferences? cliPreferences,
   }) => _db.transaction(() async {
     final int savedHostId;
 
-    if (existingHostId != null && existingHost != null) {
+    if (existingHost != null) {
       await _hostRepository.validateProxyName(
-        hostId: existingHostId,
+        hostId: existingHost.id,
         label: input.label,
         customName: input.portProxyName,
       );
@@ -238,7 +237,7 @@ class SaveHostCommand {
           agentOrchestrator: input.agentFeatures.agentOrchestrator,
         ),
       );
-      savedHostId = existingHostId;
+      savedHostId = existingHost.id;
     } else {
       savedHostId = await _hostRepository.insert(
         HostsCompanion.insert(

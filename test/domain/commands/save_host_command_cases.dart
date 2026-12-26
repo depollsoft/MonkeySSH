@@ -92,7 +92,6 @@ void registerDomainCommandsSaveHostCommandTests() {
           expect(await hostRepo.getNotificationPrefs(copy), unmuted);
           await command.execute(
             input: _minimalInput(prefs: unmuted),
-            existingHostId: id,
             existingHost: host,
           );
           expect(await hostRepo.getNotificationPrefs(id), unmuted);
@@ -189,7 +188,6 @@ void registerDomainCommandsSaveHostCommandTests() {
             // Run the command again with DeleteAgentPreset.
             await command.execute(
               input: _minimalInput(),
-              existingHostId: id,
               existingHost: await hostRepo.getById(id),
               presetAction: const DeleteAgentPreset(),
             );
@@ -223,7 +221,6 @@ void registerDomainCommandsSaveHostCommandTests() {
           // Re-run with cliPreferences == null.
           await command.execute(
             input: _minimalInput(),
-            existingHostId: id,
             existingHost: await hostRepo.getById(id),
           );
 
@@ -242,7 +239,6 @@ void registerDomainCommandsSaveHostCommandTests() {
               label: 'Renamed Host',
               hostname: 'new.example.com',
             ),
-            existingHostId: id,
             existingHost: existingHost,
           );
 
@@ -257,7 +253,6 @@ void registerDomainCommandsSaveHostCommandTests() {
 
           await command.execute(
             input: _minimalInput(label: 'Updated'),
-            existingHostId: id,
             existingHost: existingHost,
           );
 
