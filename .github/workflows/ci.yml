@@ -728,8 +728,8 @@ jobs:
         if: runner.os == 'Linux'
         run: find "$(go env GOCACHE)" -type f -exec touch -c {} + 2>/dev/null || true
 
-      # Checked on Linux only: the repository has no .gitattributes, so a
-      # Windows runner checks out CRLF and gofmt would flag every file.
+      # The files are the same on every platform (.gitattributes checks Go files
+      # out with LF), so once is enough.
       - name: Check formatting
         if: "!matrix.part"
         run: |

@@ -4,6 +4,7 @@
     python3 scripts/flutter_test_fast.py test/widget/foo_test.dart --plain-name bar
 
 Takes the arguments of ``flutter test`` and runs the same tests in the same way.
+Outside a terminal the default reporter prints only failures and the final count.
 It saves time in two places:
 
   * ``flutter test`` starts its compiler from the kernel that the previous run
@@ -16,15 +17,26 @@ It saves time in two places:
 
 The compiler recompiles each source file that is newer than the kernel it starts
 from, so a kernel that is put back keeps its original modification time.
+
+Two runs in one checkout share that kernel: one crashes while it copies the
+file, and may then hang for good. So a second run waits for the first. To test
+several files at once, name them all in one run.
+
+In a new worktree it first builds the MonkeyMux assets, which Git ignores and
+without which every test run fails with "Failed to build asset bundle".
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+import contextlib
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
+from typing import BinaryIO
 
 # A kernel this much smaller than the kept one came from a smaller test. One
 # nearly as large is worth more than the kept one because it is newer.
@@ -134,6 +146,84 @@ def keep_largest_kernels(root: Path, flutter_root: Path) -> None:
             print(f'Could not keep the test kernel: {error}', file=sys.stderr)
 
 
+@contextlib.contextmanager
+def only_run(root: Path) -> Iterator[None]:
+    """Wait until no other run of this script tests this checkout.
+
+    The system gives the lock back when its holder ends, however that happens.
+    """
+    path = root / 'build' / 'test_cache' / 'running.lock'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+b') as file:
+        waiting = False
+        while not try_lock(file):
+            if not waiting:
+                waiting = True
+                print(
+                    'Waiting for another test run in this checkout to end. '
+                    'One run can test several files: name them all.',
+                    file=sys.stderr, flush=True,
+                )
+            time.sleep(0.2)
+        yield
+
+
+def try_lock(file: BinaryIO) -> bool:
+    try:
+        if os.name == 'nt':
+            import msvcrt
+
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def bash() -> str:
+    """Git's own bash on Windows, where `bash` alone can mean WSL."""
+    if os.name == 'nt':
+        core = subprocess.run(['git', '--exec-path'], capture_output=True, text=True, check=False).stdout.strip()
+        for parent in Path(core).parents:
+            if (parent / 'bin' / 'bash.exe').is_file():
+                return str(parent / 'bin' / 'bash.exe')
+    return 'bash'
+
+
+def prepare_checkout(root: Path) -> None:
+    """Add what a new worktree lacks before Flutter can build it."""
+    script = root / 'scripts' / 'build_monkeymux_assets.sh'
+    if script.is_file() and not (root / 'assets' / 'monkeymux' / 'manifest.json').is_file():
+        print('New worktree: building the MonkeyMux assets.', file=sys.stderr, flush=True)
+        built = subprocess.run([bash(), 'scripts/build_monkeymux_assets.sh'], cwd=root, stdout=sys.stderr, check=False)
+        if built.returncode:
+            raise SystemExit(built.returncode)
+    get_packages(root)
+
+
+def get_packages(root: Path) -> None:
+    """Run `flutter pub get` if this checkout never has."""
+    if (root / 'pubspec.yaml').is_file() and not (root / '.dart_tool' / 'package_config.json').is_file():
+        print('New checkout: running `flutter pub get`.', file=sys.stderr, flush=True)
+        done = subprocess.run(
+            [shutil.which('flutter') or 'flutter', 'pub', 'get'], cwd=root, capture_output=True, text=True,
+            encoding='utf-8', errors='replace', check=False,
+        )
+        if done.returncode:
+            print(done.stdout + done.stderr, file=sys.stderr)
+            raise SystemExit(done.returncode)
+
+
+def reporter_arguments(argv: list[str]) -> list[str]:
+    """Print only failures, so that nobody has to cut the output with a pipe."""
+    chosen = any(a in ('--reporter', '--machine', '-h', '--help') or a.startswith(('--reporter=', '-r')) for a in argv)
+    return [] if chosen or sys.stdout.isatty() else ['--reporter=failures-only']
+
+
 def main(argv: list[str]) -> int:
     flutter = shutil.which('flutter')
     if flutter is None:
@@ -142,13 +232,20 @@ def main(argv: list[str]) -> int:
     root = find_repo_root(Path.cwd())
     flutter_root = Path(flutter).resolve().parents[1]
     command = direct_tool_command(Path(flutter)) or [flutter]
-    command.append('test')
+    command += ['test', *reporter_arguments(argv)]
     env = {**os.environ, 'FLUTTER_ROOT': str(flutter_root)}
-    sys.stdout.flush()
-    try:
+    if '-h' in argv or '--help' in argv:
         return subprocess.run([*command, *argv], env=env).returncode
-    finally:
-        keep_largest_kernels(root, flutter_root)
+    with only_run(root):
+        if '--no-test-assets' in argv:
+            get_packages(root)
+        else:
+            prepare_checkout(root)
+        sys.stdout.flush()
+        try:
+            return subprocess.run([*command, *argv], env=env).returncode
+        finally:
+            keep_largest_kernels(root, flutter_root)
 
 
 if __name__ == '__main__':

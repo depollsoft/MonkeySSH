@@ -52,9 +52,10 @@ def github_hash_files(root: Path, paths: list[str], *, crlf: bool = False) -> st
     """Match GitHub Actions ``hashFiles(...)`` SHA-256 algorithm.
 
     Set ``crlf=True`` when predicting ``hashFiles(...)`` on Windows runners:
-    without a ``.gitattributes`` file, Git for Windows checks out text files
-    with CRLF line endings (``core.autocrlf=true``), so ``hashFiles`` on
-    Windows hashes CRLF bytes while Linux and macOS runners hash LF bytes.
+    Git for Windows checks out text files with CRLF line endings
+    (``core.autocrlf=true``) unless ``.gitattributes`` says otherwise, which it
+    does for none of the files hashed here. So ``hashFiles`` on Windows hashes
+    CRLF bytes while Linux and macOS runners hash LF bytes.
     """
     outer = hashlib.sha256()
     matched = 0

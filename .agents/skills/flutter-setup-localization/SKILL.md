@@ -182,7 +182,7 @@ use-escaping: true
 
 ### Complete Widget Implementation
 ```dart
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_gen/gen_l10n/app_localizations.dart';
 
 class GreetingWidget extends StatelessWidget {
