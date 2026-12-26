@@ -1458,6 +1458,18 @@ void main() {}
             .bytes;
       }
 
+      // The engine reads image headers and pixels in real time, so frames alone
+      // do not get there. Only a result that never comes takes 20 seconds.
+      Future<void> pumpUntil(WidgetTester tester, bool Function() done) async {
+        final waited = Stopwatch()..start();
+        while (!done() && waited.elapsed < const Duration(seconds: 20)) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)),
+          );
+          await tester.pump();
+        }
+      }
+
       Future<void> pumpInlineImage(
         WidgetTester tester,
         AcpImageContent image, {
@@ -1465,6 +1477,10 @@ void main() {}
       }) async {
         await tester.pumpWidget(
           wrap(AcpInlineImage(image: image, resolver: resolver)),
+        );
+        await pumpUntil(
+          tester,
+          () => find.byType(CircularProgressIndicator).evaluate().isEmpty,
         );
         await tester.pumpAndSettle();
       }
@@ -1550,13 +1566,16 @@ void main() {}
             return _pngBytes;
           }
 
-          await pumpInlineImage(tester, image, resolver: resolve);
-          for (var i = 0; calls == 0 && i < 100; i++) {
-            await tester.runAsync(
-              () => Future<void>.delayed(const Duration(milliseconds: 10)),
-            );
-            await tester.pump();
-          }
+          await tester.pumpWidget(
+            wrap(AcpInlineImage(image: image, resolver: resolve)),
+          );
+          await pumpUntil(
+            tester,
+            // The broken image stays for one more frame after the call.
+            () =>
+                find.byType(Image).evaluate().isNotEmpty &&
+                identical(displayedImageBytes(tester), _pngBytes),
+          );
           await tester.pumpAndSettle();
           expect(displayedImageBytes(tester), _pngBytes);
           expect(calls, 1);
