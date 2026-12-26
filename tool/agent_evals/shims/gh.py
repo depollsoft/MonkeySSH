@@ -118,10 +118,13 @@ def emit(data: object, flags: dict[str, list[str]]) -> None:
         print(item if isinstance(item, str) else json.dumps(item, ensure_ascii=False, separators=(',', ':')))
 
 
-def git(*args: str) -> str:
-    return subprocess.run(
+def git(*args: str, required: bool = False) -> str:
+    done = subprocess.run(
         ['git', *args], cwd=ORIGIN, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False
-    ).stdout.strip()
+    )
+    if required and done.returncode:
+        fail(f'git {args[0]} failed while merging: {done.stderr.strip() or done.stdout.strip()}')
+    return done.stdout.strip()
 
 
 # -- simulation ---------------------------------------------------------------------------------------------------
@@ -224,10 +227,11 @@ def tick(state: dict, pr: dict) -> None:
 
 def merge_into_main(pr: dict) -> str:
     sha = pr['pushes'][-1]['sha']
-    tree = git('merge-tree', '--write-tree', 'main', sha).split('\n')[0]
+    base = git('rev-parse', '--verify', 'refs/heads/main', required=True)
+    tree = git('merge-tree', '--write-tree', base, sha, required=True).split('\n')[0]
     title = f'Merge pull request #{pr["number"]} from depollsoft/{pr["head"]}'
-    commit = git('commit-tree', tree, '-p', 'main', '-p', sha, '-m', title)
-    git('update-ref', 'refs/heads/main', commit)
+    commit = git('commit-tree', tree, '-p', base, '-p', sha, '-m', title, required=True)
+    git('update-ref', 'refs/heads/main', commit, base, required=True)
     return commit
 
 

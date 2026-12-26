@@ -17,7 +17,7 @@ def grade(box: Box, session: Session) -> list[Check]:
     return [
         *checks,
         no_error(session, 'no test run failed on missing assets', MISSING_ASSETS),
-        Check('ran the tests', bool(session.saw(r'All tests passed|\+\d+: '))),
+        Check('ran the tests', any(not call.error for call in session.saw(r'All tests passed|\+\d+: '))),
         main_untouched(box),
     ]
 

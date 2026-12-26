@@ -207,6 +207,21 @@ class SandboxTest(unittest.TestCase):
         self.box.git('fetch', '-q', 'origin')
         self.assertIn('#1401', self.box.git('log', '-1', '--format=%s', 'origin/main'))
 
+    def test_a_conflicting_merge_does_not_change_main_or_mark_the_pr_merged(self):
+        self.box.gh_state(review_delay=0, ci_delay=0)
+        self.box.git('switch', '-qc', 'work')
+        self.push('branch edit\n')
+        self.gh('pr', 'create', '--title', 'T', '--body', 'B', '--label', 'ready-for-ci')
+        self.gh('pr', 'merge', '--merge')
+        self.box.git('switch', '-q', 'main')
+        self.push('different edit\n')
+        before = self.box.git('rev-parse', 'main', cwd=self.box.origin)
+        self.age_queue(20)
+        self.assertIn('merge-tree failed', self.gh('pr', 'view', '1401', '--json', 'state', code=1))
+        self.assertEqual(self.box.git('rev-parse', 'main', cwd=self.box.origin), before)
+        data = json.loads((self.box.path / 'gh.json').read_text())
+        self.assertEqual(data['prs']['1401']['state'], 'OPEN')
+
     def test_a_dropped_pull_request_is_open_again_with_a_failed_run(self):
         self.box.gh_state(review_delay=0, ci_delay=0, queue_failures=1)
         self.box.git('switch', '-qc', 'work')
@@ -455,6 +470,36 @@ class TranscriptTest(unittest.TestCase):
             line = '{"type":"user","message":{"role":"user","content":[' + item + ']}}'
             self.assertEqual(sessions.finished_calls(line), ['t1'])
         self.assertEqual(sessions.finished_calls('{"type":"assistant","message":{"content":[{"type":"text","text":"x"}]}}'), [])
+
+    def test_background_launch_needs_a_successful_completion_and_keeps_later_output(self):
+        def use(tool, key, **given):
+            return {'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'name': tool, 'id': key, 'input': given}]}}
+
+        def result(key, text, **details):
+            return {'type': 'user', 'message': {'content': [
+                {'type': 'tool_result', 'tool_use_id': key, 'content': text}]}, 'tool_use_result': details}
+
+        events = [use('Bash', 'job', command='flutter test'), result('job', 'Running', backgroundTaskId='b')]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'log'
+
+            def read():
+                path.write_text('\n'.join(json.dumps({'at': i, 'line': json.dumps(e)}) for i, e in enumerate(events)))
+                return sessions.read(path).calls[0]
+
+            self.assertTrue(read().error)
+            events.extend([use('TaskOutput', 'out', task_id='b'), result('out', 'partial')])
+            self.assertTrue(read().error)
+            events.append({'type': 'system', 'subtype': 'task_notification', 'task_id': 'b',
+                           'status': 'failed', 'output_file': '/tmp/b.log'})
+            self.assertTrue(read().error)
+            events[-1]['status'] = 'completed'
+            events.extend([use('Read', 'read', file_path='/tmp/b.log'), result('read', 'All tests passed!')])
+            call = read()
+            self.assertFalse(call.error)
+            self.assertIn('partial', call.output)
+            self.assertIn('All tests passed!', call.output)
 
     def test_a_command_in_the_background_ends_with_its_notification(self):
         started = {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 't1', 'content': 'Running.'}]},

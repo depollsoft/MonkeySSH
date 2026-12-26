@@ -222,6 +222,13 @@ def private_paths() -> list[str]:
 def read(path: Path) -> Session:
     session = Session()
     pending: dict[str, Call] = {}
+    background: dict[str, Call] = {}
+    outputs: dict[str, Call] = {}
+
+    def output_file(call: Call, name: str | None) -> None:
+        if name:
+            outputs[os.path.normcase(os.path.normpath(name))] = call
+
     for row in path.read_text(encoding='utf-8').splitlines():
         stamped = json.loads(row)
         try:
@@ -231,12 +238,20 @@ def read(path: Path) -> Session:
         kind = event.get('type')
         if kind == 'system' and event.get('subtype') == 'init':
             session.skills = event.get('skills', [])
+        elif kind == 'system' and event.get('subtype') == 'task_notification':
+            source = background.get(event.get('task_id')) or pending.get(event.get('tool_use_id'))
+            if source:
+                source.error = event.get('status') != 'completed' or event.get('exit_code') not in (None, 0)
+                source.seconds = stamped['at'] - source.start
+                output_file(source, event.get('output_file'))
+                if event.get('output'):
+                    source.output += '\n' + str(event['output'])
         elif kind == 'assistant':
             for item in event['message'].get('content', []):
                 if item.get('type') == 'text' and not event.get('parent_tool_use_id'):
                     session.texts.append(item['text'])
                 elif item.get('type') == 'tool_use':
-                    call = Call(item['name'], item.get('input') or {}, start=stamped['at'])
+                    call = Call(item['name'], item.get('input') or {}, start=stamped['at'], error=True)
                     pending[item['id']] = call
                     session.calls.append(call)
         elif kind == 'user' and isinstance(event['message'].get('content'), list):
@@ -248,6 +263,27 @@ def read(path: Path) -> Session:
                         part.get('text', '') for part in content or [] if isinstance(part, dict))
                     call.error = bool(item.get('is_error'))
                     call.seconds = stamped['at'] - call.start
+                    details = event.get('tool_use_result')
+                    details = details if isinstance(details, dict) else {}
+                    task_id = details.get('backgroundTaskId')
+                    if task_id and call.command:
+                        # The launch acknowledgement says nothing about the exit status.
+                        background[task_id] = call
+                        call.error = True
+                        output_file(call, details.get('outputFile') or details.get('output_file'))
+                    elif call.tool == 'TaskOutput' and not call.error:
+                        source = background.get(call.given.get('task_id'))
+                        task = details.get('task')
+                        if source:
+                            source.output += '\n' + call.output
+                            if isinstance(task, dict) and task.get('status') in ('completed', 'failed', 'killed'):
+                                source.error = task['status'] != 'completed' or task.get('exitCode') not in (None, 0)
+                                source.seconds = stamped['at'] - source.start
+                    elif call.tool == 'Read' and not call.error:
+                        name = call.given.get('file_path') or ''
+                        source = outputs.get(os.path.normcase(os.path.normpath(name)))
+                        if source:
+                            source.output += '\n' + call.output
         elif kind == 'result':
             session.final = event.get('result') or ''
             session.cost = event.get('total_cost_usd') or 0.0
