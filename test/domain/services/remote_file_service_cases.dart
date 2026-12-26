@@ -9,6 +9,7 @@ import '../../helpers/mocks.dart';
 import 'remote_file_service_crashlytics_cases.dart';
 import 'remote_file_service_io_cases.dart';
 import 'remote_file_service_new_upload_cases.dart';
+import 'remote_file_service_replace_cases.dart';
 import 'remote_file_service_upload_directories_cases.dart';
 import 'sftp_screen_path_resolution_cases.dart';
 
@@ -367,6 +368,7 @@ void registerDomainServicesRemoteFileServiceTests() {
     registerRemoteFileServiceCrashlyticsTests();
     registerRemoteFileServiceIoTests();
     registerRemoteFileServiceNewUploadTests();
+    registerRemoteFileServiceReplaceTests();
     registerRemoteFileServiceUploadDirectoriesTests();
     registerSftpScreenPathResolutionTests();
   });
