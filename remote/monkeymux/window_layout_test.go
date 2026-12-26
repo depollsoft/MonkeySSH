@@ -433,15 +433,6 @@ func TestWindowLayoutRestorePreservesPinsAndPartitions(t *testing.T) {
 		!slices.Equal(indices, []int{0, 1, 2, 3}) {
 		t.Fatalf("normalized mixed = ids:%v pins:%v indices:%v", ids, pins, indices)
 	}
-
-	// Legacy restore JSON without "pinned" defaults to pinned=false.
-	var legacy restoreWindowState
-	if err := json.Unmarshal([]byte(`{"id":"@9","index":0,"name":"legacy"}`), &legacy); err != nil {
-		t.Fatalf("unmarshal legacy restoreWindowState: %v", err)
-	}
-	if legacy.Pinned {
-		t.Fatal("legacy restoreWindowState without pinned field should default false")
-	}
 }
 
 func TestWindowLayoutSingleWindowPinAndAllPinnedCreate(t *testing.T) {

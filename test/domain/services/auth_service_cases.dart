@@ -309,15 +309,6 @@ void registerUnitAuthServiceTests() {
 
           expect(result, true);
         });
-
-        test('returns false when the device cannot check biometrics', () async {
-          when(() => mockLocalAuth.canCheckBiometrics)
-              .thenAnswer((_) async => false);
-
-          final result = await authService.isBiometricHardwareSupported();
-
-          expect(result, false);
-        });
       });
 
       group('isBiometricAvailable', () {

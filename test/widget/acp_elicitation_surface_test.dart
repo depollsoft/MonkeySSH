@@ -691,21 +691,25 @@ void main() {
     await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
 
-    Future<void> submit(String value) async {
+    Future<void> submit(String value, bool Function() answered) async {
       await tester.enterText(find.byType(TextField), value);
       await tester.tap(find.text('Send'));
       // The pattern runs in a worker isolate, which needs real time.
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 300)),
-      );
+      for (var i = 0; i < 1000 && !answered(); i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
       await tester.pumpAndSettle();
     }
 
-    await submit('Not A Slug');
-    expect(find.text('Does not match the expected format'), findsOneWidget);
+    final mismatch = find.text('Does not match the expected format');
+    await submit('Not A Slug', () => mismatch.evaluate().isNotEmpty);
+    expect(mismatch, findsOneWidget);
     expect(calls.log, isEmpty);
 
-    await submit('fix-payments');
+    await submit('fix-payments', () => calls.log.isNotEmpty);
     expect(calls.log, ['accept:s:slug']);
     expect(calls.accepted.single.$2, {'slug': 'fix-payments'});
   });

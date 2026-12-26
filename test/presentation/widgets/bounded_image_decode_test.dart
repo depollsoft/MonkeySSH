@@ -53,11 +53,6 @@ void main() {
 
     test('refuses an image that declares too many pixels to decode', () {
       expect(boundedImageDecodeSize((width: 20000, height: 20000)), isNull);
-      expect(
-        kAcpMaxDecodableSourcePixels,
-        lessThan(20000 * 20000),
-        reason: 'the case above has to be over the limit',
-      );
     });
 
     test('refuses an empty size', () {

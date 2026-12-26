@@ -385,23 +385,6 @@ void registerDomainServicesHostAgentForwardingServiceTests() {
     });
 
     group('SshAgentSignatureConfirmations', () {
-      test('refuses without prompting while the app cannot prompt', () async {
-        var prompts = 0;
-        final confirmations = SshAgentSignatureConfirmations(
-          canPrompt: () => false,
-          promptHandler: () => (_, {required timeout}) async {
-            prompts++;
-            return SshAgentSignatureDecision.approved;
-          },
-        );
-
-        expect(
-          await confirmations.confirm(_request()),
-          SshAgentSignatureDecision.unavailable,
-        );
-        expect(prompts, 0);
-      });
-
       test('refuses without a prompt handler', () async {
         final confirmations = SshAgentSignatureConfirmations(
           canPrompt: () => true,

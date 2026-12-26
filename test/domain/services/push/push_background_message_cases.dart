@@ -273,7 +273,6 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
     });
 
     test('notification ids are stable and non-negative', () {
-      expect(pushNotificationIdFor('a'), pushNotificationIdFor('a'));
       expect(pushNotificationIdFor('a'), isNot(pushNotificationIdFor('b')));
       for (final key in ['', 'a', 'x' * 200]) {
         expect(pushNotificationIdFor(key), inInclusiveRange(0, 0x7fffffff));

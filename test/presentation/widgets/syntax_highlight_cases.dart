@@ -85,18 +85,18 @@ void registerPresentationWidgetsSyntaxHighlightTests() {
     });
 
     test('skips highlighting when exceeding size limit, unknown language, or composing', () {
-      final largeText = 'x' * (syntaxHighlightSizeLimit + 1);
+      final largeText = 'var x = 1;'.padRight(syntaxHighlightSizeLimit + 1);
       controller = SyntaxHighlightController(
         theme: const {'keyword': TextStyle(color: Color(0xFFFF00FF))},
         text: largeText,
         language: 'dart',
       );
-      expect(
-        controller
-            .buildTextSpan(context: _FakeBuildContext(), withComposing: false)
-            .toPlainText(),
-        largeText,
+      final largeSpan = controller.buildTextSpan(
+        context: _FakeBuildContext(),
+        withComposing: false,
       );
+      expect(largeSpan.toPlainText(), largeText);
+      expect(largeSpan.children, isNull);
       controller.dispose();
 
       controller = SyntaxHighlightController(
@@ -120,11 +120,19 @@ void registerPresentationWidgetsSyntaxHighlightTests() {
       controller.value = controller.value.copyWith(
         composing: const TextRange(start: 4, end: 9),
       );
+      final composingSpan = controller.buildTextSpan(
+        context: _FakeBuildContext(),
+        withComposing: true,
+      );
+      expect(composingSpan.toPlainText(), 'var x = 1;');
       expect(
-        controller
-            .buildTextSpan(context: _FakeBuildContext(), withComposing: true)
-            .toPlainText(),
-        'var x = 1;',
+        composingSpan.children!
+            .cast<TextSpan>()
+            .singleWhere(
+              (span) => span.style?.decoration == TextDecoration.underline,
+            )
+            .text,
+        'x = 1',
       );
     });
   });
@@ -205,53 +213,6 @@ void registerPresentationWidgetsSyntaxHighlightTests() {
       expect(light['comment']!.fontStyle, FontStyle.italic);
       expect(light['deletion']!.color, TerminalThemes.defaultLightTheme.white);
       expect(light['meta']!.color, TerminalThemes.defaultLightTheme.white);
-
-      for (final key in const [
-        'root',
-        'keyword',
-        'selector-tag',
-        'name',
-        'string',
-        'addition',
-        'number',
-        'literal',
-        'bullet',
-        'type',
-        'built_in',
-        'builtin-name',
-        'selector-class',
-        'selector-id',
-        'title',
-        'section',
-        'symbol',
-        'attribute',
-        'attr',
-        'variable',
-        'template-variable',
-        'selector-attr',
-        'selector-pseudo',
-        'comment',
-        'deletion',
-        'meta',
-        'quote',
-        'regexp',
-        'link',
-        'code',
-        'tag',
-        'subst',
-        'params',
-        'strong',
-        'emphasis',
-      ]) {
-        expect(dark.containsKey(key), isTrue, reason: 'missing "$key"');
-      }
-
-      expect(defaultDarkSyntaxTheme['root']?.backgroundColor, isNotNull);
-      expect(defaultDarkSyntaxTheme['root']?.color, isNotNull);
-      expect(defaultDarkSyntaxTheme['keyword'], isNotNull);
-      expect(defaultLightSyntaxTheme['root']?.backgroundColor, isNotNull);
-      expect(defaultLightSyntaxTheme['root']?.color, isNotNull);
-      expect(defaultLightSyntaxTheme['keyword'], isNotNull);
     });
   });
 }

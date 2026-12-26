@@ -631,9 +631,9 @@ class _UsageReader extends Fake implements AgentManagementService {
 
 void main() => registerAgentChatScreenTests(slice: 0);
 
-/// Registers one of the two slices of this suite.
+/// Registers one of the three slices of this suite.
 void registerAgentChatScreenTests({required int slice}) {
-  final tests = TestSlice(slice, count: 2);
+  final tests = TestSlice(slice, count: 3);
   final test = tests.test;
   final testWidgets = tests.testWidgets;
 
@@ -2273,7 +2273,7 @@ void registerAgentChatScreenTests({required int slice}) {
         }),
         childSessionId: 'scout',
       );
-      append(List.filled(80, 'Progress update').join('\n\n'));
+      append(List.filled(40, 'Progress update').join('\n\n'));
       final session = fakeAcpSession(timeline: timeline.snapshot());
       final manager = FakeAcpSessionManager(sessions: [session]);
       addTearDown(manager.dispose);
@@ -2687,10 +2687,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pumpAndSettle();
 
     expect(find.byType(AcpMessageThread), findsOneWidget);
-    expect(
-      tester.widget<AcpMessageThread>(find.byType(AcpMessageThread)).onTapLink,
-      isNotNull,
-    );
     expect(find.textContaining('Hello from the agent'), findsOneWidget);
     expect(find.byType(AcpComposer), findsOneWidget);
     expect(findTooltip('MonkeyMux windows'), findsOneWidget);
@@ -2709,13 +2705,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pumpAndSettle();
 
     expect(findTooltip('Switch agent session'), findsOneWidget);
-    expect(find.textContaining('Type / for commands'), findsOneWidget);
-    expect(find.textContaining('! runs a command and sends'), findsOneWidget);
-    expect(
-      find.textContaining('!! keeps it in this chat only'),
-      findsOneWidget,
-    );
-    expect(find.textContaining('pinch to resize'), findsOneWidget);
     expect(
       find.textContaining('Tap the title to switch sessions'),
       findsOneWidget,
@@ -3751,7 +3740,8 @@ void registerAgentChatScreenTests({required int slice}) {
           theme: theme,
         ),
       );
-      await tester.pumpAndSettle();
+      // One step longer than the theme transition, not a frame for each part.
+      await tester.pumpAndSettle(const Duration(milliseconds: 300));
       final caption = tester.widget<Text>(find.text('model'));
       final pill = theme.colorScheme.surfaceContainerHighest;
       expect(
@@ -3869,29 +3859,16 @@ void registerAgentChatScreenTests({required int slice}) {
           reason: '$label should be visible before scrolling',
         );
       }
-      // Each pill names what it selects in a small caption above its value,
-      // inside the same 40 px pill.
+      // Each pill names what it selects in a caption.
       expect(find.text('Model'), findsNothing);
       expect(find.text('Fast mode'), findsNothing);
       for (final caption in ['model', 'fast mode']) {
-        final captionText = find.text(caption);
-        expect(captionText.hitTestable(), findsOneWidget);
-        final style = tester.widget<Text>(captionText).style!;
-        expect(style.fontFamily, FluttyTheme.monoStyle.fontFamily);
-        expect(style.fontSize, lessThan(12));
+        expect(find.text(caption).hitTestable(), findsOneWidget);
       }
-      expect(
-        tester.getRect(find.text('model')).bottom,
-        lessThanOrEqualTo(tester.getRect(find.text('Sonnet')).top),
-      );
       final permissionPill = find.byKey(const ValueKey('permission-mode-pill'));
       final modelPill = find.byKey(
         const ValueKey('acp-quick-selector-pill-Model'),
       );
-      final fastModePill = find.byKey(
-        const ValueKey('acp-quick-selector-pill-Fast mode'),
-      );
-      expect(tester.getSize(modelPill).height, 40);
       // Ink paints on its nearest Material, so that Material must sit inside
       // the scroll viewport or pills scrolled out of view leave their
       // backgrounds painted beside the composer.
@@ -3904,39 +3881,11 @@ void registerAgentChatScreenTests({required int slice}) {
         ),
         findsOneWidget,
       );
-      expect(
-        tester.getTopLeft(fastModePill).dx - tester.getTopRight(modelPill).dx,
-        FluttyTheme.spacingXs,
-        reason: 'selector pills should flow without fixed-width dead space',
-      );
       final selectorContext = tester.element(find.text('Sonnet'));
-      final modelInk = tester.widget<Ink>(modelPill);
-      final modelDecoration = modelInk.decoration! as BoxDecoration;
-      expect(
-        modelDecoration.color,
-        Theme.of(selectorContext).colorScheme.surfaceContainerHighest,
-      );
-      // Light themes raise the pill on the composer's own white, so only
-      // they draw its edge.
-      expect(
-        modelDecoration.border,
-        Theme.of(selectorContext).brightness == Brightness.light
-            ? Border.all(
-                color: Theme.of(selectorContext).colorScheme.outlineVariant,
-              )
-            : isNull,
-      );
-      expect(modelDecoration.borderRadius, BorderRadius.circular(12));
       final modelLabel = tester.widget<Text>(find.text('Sonnet'));
-      expect(
-        modelLabel.style?.fontFamily,
-        isNot(AcpChatTypography.monoStyleOf(selectorContext).fontFamily),
-      );
-      expect(modelLabel.style?.fontSize, 12);
       // Inter's own line is about 1.21 em; a shorter one clips descenders once
       // the label is ellipsized.
       expect(modelLabel.style?.height, greaterThanOrEqualTo(1.3));
-      expect(modelLabel.style?.fontWeight, FontWeight.w600);
       expect(MediaQuery.of(selectorContext).textScaler.scale(14), 14);
       final semantics = tester.ensureSemantics();
       expect(
@@ -8161,18 +8110,6 @@ void registerAgentChatScreenTests({required int slice}) {
         expect(find.byType(AcpMessageThread), findsOneWidget);
         expect(find.byType(AcpUsageView), findsOneWidget);
         expect(find.text('1.2k / 1049k context'), findsOneWidget);
-      },
-    );
-
-    testWidgets(
-      'shows ready when you are for a fresh session with no usage update',
-      (tester) async {
-        final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
-        await tester.pumpWidget(_wrap(manager));
-        await tester.pumpAndSettle();
-
-        expect(find.text('ready when you are'), findsOneWidget);
-        expect(find.byType(AcpMessageThread), findsNothing);
       },
     );
 

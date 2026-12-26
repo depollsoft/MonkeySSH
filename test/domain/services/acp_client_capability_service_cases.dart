@@ -1274,8 +1274,8 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
 
           final process = terminals.processes.single
             ..addOutput(utf8.encode('ok 1\n'), utf8.encode('warn\n'));
-          // Output is batched briefly rather than published per chunk.
-          await Future<void>.delayed(const Duration(milliseconds: 250));
+          // The first chunk is published without waiting out the throttle.
+          await _settle();
           expect(display.value?.output, 'ok 1\nwarn\n');
           expect(display.value?.exited, isFalse);
 

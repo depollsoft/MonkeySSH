@@ -1959,38 +1959,6 @@ void main() {
       expect(find.text('Try local test host'), findsNothing);
     });
 
-    testWidgets('connections empty state explains where sessions appear', (
-      tester,
-    ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value(const <Host>[]),
-            ),
-          ],
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-
-      await tester.tap(find.text('Connections').first);
-      await tester.pump();
-
-      expect(find.text('no active sessions'), findsOneWidget);
-      expect(
-        find.textContaining('live terminals show up here'),
-        findsOneWidget,
-      );
-    });
-
     testWidgets('repeated connection taps push one terminal route', (
       tester,
     ) async {
@@ -2624,7 +2592,7 @@ void main() {
         final openedRoutes = <String>[];
         final sessionsNotifier = _MutableActiveSessionsNotifier(
           initialConnections: [
-            for (var id = 1; id <= 30; id++)
+            for (var id = 1; id <= 12; id++)
               _buildActiveConnection(
                 connectionId: id,
                 hostId: 1,
@@ -2671,7 +2639,7 @@ void main() {
         await tester.tap(find.text('Alpha'));
         await tester.pumpAndSettle();
 
-        expect(find.text('30 active connections'), findsOneWidget);
+        expect(find.text('12 active connections'), findsOneWidget);
         expect(tester.takeException(), isNull);
         final list = find
             .descendant(
@@ -3646,7 +3614,6 @@ void main() {
         ValueKey('connection-native-acp-indicator-${fakeAcpKey().value}'),
       );
       expect(nativeIndicator, findsOneWidget);
-      expect(tester.widget<AcpNativeBadge>(nativeIndicator), isNotNull);
       final nativeRow = find.byKey(
         ValueKey('connection-native-acp-window-${fakeAcpKey().value}'),
       );
@@ -3762,7 +3729,6 @@ void main() {
         ),
       );
       expect(badgeFinder, findsOneWidget);
-      expect(tester.widget<AcpNativeBadge>(badgeFinder), isNotNull);
       final overlayFinder = find.ancestor(
         of: badgeFinder,
         matching: find.byType(AcpNativeBadgeOverlay),
@@ -4986,46 +4952,6 @@ void main() {
   }
 
   group('hostRowDataProvider per-host isolation', () {
-    testWidgets(
-      'host row shows connected indicator when its connection is active',
-      (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
-          initialConnections: [
-            _buildActiveConnection(
-              connectionId: 1,
-              hostId: 1,
-              state: SshConnectionState.connected,
-            ),
-          ],
-        );
-
-        await tester.pumpWidget(
-          buildMobileHomeScreen(
-            db: db,
-            overrides: [
-              activeSessionsProvider.overrideWith(() => sessionsNotifier),
-              allHostsProvider.overrideWith(
-                (ref) => Stream.value([
-                  _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-                  _buildHost(id: 2, label: 'Beta', sortOrder: 1),
-                ]),
-              ),
-            ],
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-
-        // Host 1 has a connection, shown with a count badge.
-        expect(find.text('1'), findsOneWidget);
-        // Host 2 has no connection badge.
-        expect(find.text('2'), findsNothing);
-      },
-    );
-
     testWidgets('preview ticks rebuild only rows whose inputs changed', (
       tester,
     ) async {

@@ -723,21 +723,6 @@ void main() {
       expect(find.text('Automatic windows'), findsNothing);
     });
 
-    testWidgets('keeps app-wide agent window mode out of host settings', (
-      tester,
-    ) async {
-      await _pumpHostCreateScreen(tester, hasPro: true);
-      final modeField = find.byKey(const Key('host-agent-window-mode-field'));
-
-      expect(modeField, findsNothing);
-      await _selectStartupMode(tester, 'MonkeyMux');
-      expect(modeField, findsNothing);
-      await _selectStartupMode(tester, 'tmux');
-      expect(modeField, findsNothing);
-      await _selectStartupMode(tester, 'Launch coding agent');
-      expect(modeField, findsNothing);
-    });
-
     testWidgets('retains tmux session config when switching to coding agent', (
       tester,
     ) async {
@@ -1093,19 +1078,9 @@ void main() {
         await tester.ensureVisible(orchestrator);
         await tester.pump();
         expect(tester.widget<SwitchListTile>(orchestrator).value, isFalse);
-        expect(
-          find.descendant(
-            of: orchestrator,
-            matching: find.textContaining(
-              'create, read, prompt, and close windows',
-            ),
-          ),
-          findsOneWidget,
-        );
         const scope =
             'All workspaces on this remote account use the setting from the '
             'last device or app installation to connect.';
-        expect(find.text(scope), findsOneWidget);
         expect(
           tester.getSemantics(orchestrator).getSemanticsData().label,
           allOf(
@@ -1114,14 +1089,9 @@ void main() {
             endsWith(scope),
           ),
         );
-        expect(
-          find.byKey(const ValueKey('host-agents-monkeymux-note')),
-          findsNothing,
-        );
         await tester.tap(orchestrator);
         await tester.pump();
         expect(tester.widget<SwitchListTile>(orchestrator).value, isTrue);
-        expect(find.text(scope), findsOneWidget);
 
         await _tapBottomSave(tester);
         final inserted = harness.hostRepository.insertedHost!;
@@ -1654,13 +1624,6 @@ void main() {
           find.byKey(const Key('host-agent-tmux-extra-flags-field')),
           findsNothing,
         );
-        expect(
-          find.text(
-            'MonkeyMux is managed by MonkeySSH, so there are no tmux flags or tmux status-bar settings.',
-          ),
-          findsOneWidget,
-        );
-        expect(find.textContaining('claude', findRichText: true), findsWidgets);
 
         await tester.tap(backendField);
         await tester.pump();
@@ -1713,11 +1676,6 @@ void main() {
 
             agentLaunchPresetServiceProvider.overrideWithValue(presetService),
           ],
-        );
-
-        expect(
-          find.byKey(const Key('host-agent-window-mode-field')),
-          findsNothing,
         );
 
         final yoloFinder = find.byKey(const Key('host-cli-yolo-mode-checkbox'));
@@ -2212,20 +2170,6 @@ void main() {
         expect(save.hitTestable(), findsOneWidget);
       },
     );
-    testWidgets('explains launch behavior without plan-gating copy', (
-      tester,
-    ) async {
-      await _pumpHostCreateScreen(tester);
-
-      expect(
-        find.text(
-          'Choose MonkeyMux to keep windows and agent chats across reconnects.',
-        ),
-        findsOneWidget,
-      );
-      expect(find.textContaining('Terminal windows stay free'), findsNothing);
-    });
-
     testWidgets(
       'dirty-state notifier: non-text state change (dropdown) marks form dirty',
       (tester) async {

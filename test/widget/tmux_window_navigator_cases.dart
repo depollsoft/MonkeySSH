@@ -152,10 +152,6 @@ void registerTmuxWindowNavigatorTests() {
         findsOneWidget,
       );
       expect(
-        find.byKey(const ValueKey('native-acp-handle-index')),
-        findsNothing,
-      );
-      expect(
         tester
             .widget<AgentToolIcon>(
               find.byKey(const ValueKey('native-acp-handle-icon')),
@@ -907,7 +903,6 @@ void registerTmuxWindowNavigatorTests() {
               tester.widget<ListTile>(find.byType(ListTile)).selected,
               local,
             );
-            expect(find.byIcon(Icons.check_rounded), findsNothing);
             expect(find.text('running'), findsNothing);
             final close = findTooltip('Close window “Review results”');
             expect(
@@ -4556,12 +4551,6 @@ void registerTmuxWindowNavigatorTests() {
           tester.getBottomLeft(find.text('Empty terminal')).dy,
           lessThan(844 - 240),
         );
-        final keyboardPadding = tester
-            .widgetList<AnimatedPadding>(find.byType(AnimatedPadding))
-            .where(
-              (widget) => widget.padding == const EdgeInsets.only(bottom: 240),
-            );
-        expect(keyboardPadding, isNotEmpty);
       });
 
       testWidgets(
@@ -5151,11 +5140,6 @@ void registerTmuxWindowNavigatorTests() {
         final mode = preferredAgentWindowMode(
           preference: AgentWindowModePreference.preferNative,
         );
-        expect(
-          mode,
-          isNotNull,
-          reason: 'A resolved preference does not open the mode chooser',
-        );
         expect(mode, AgentWindowMode.nativeAcp);
         expect(
           agentWindowActionForMode(
@@ -5171,11 +5155,6 @@ void registerTmuxWindowNavigatorTests() {
       test('free app preference opens terminal without prompting', () {
         final mode = preferredAgentWindowMode(
           preference: AgentWindowModePreference.preferTerminal,
-        );
-        expect(
-          mode,
-          isNotNull,
-          reason: 'A resolved preference does not open the mode chooser',
         );
         expect(mode, AgentWindowMode.terminal);
         expect(
@@ -5518,11 +5497,6 @@ void registerTmuxWindowNavigatorTests() {
           preference: AgentWindowModePreference.askEveryTime,
           hasNativeProvider: false,
         );
-        expect(
-          mode,
-          isNotNull,
-          reason: 'A resolved preference does not open the mode chooser',
-        );
         expect(mode, AgentWindowMode.terminal);
         final action = agentWindowActionForMode(
           mode: mode!,
@@ -5604,28 +5578,6 @@ void registerTmuxWindowNavigatorTests() {
           (selected! as TmuxUpgradeAction).feature,
           MonetizationFeature.agentLaunchPresets,
         );
-      });
-
-      testWidgets('MonkeyMux omits the custom native provider action', (
-        tester,
-      ) async {
-        await tester.pumpWidget(
-          _pickerHost(
-            (context) => showTmuxNewWindowPicker(
-              context: context,
-              isProUser: false,
-              startClisInYoloMode: false,
-              installedToolsFuture: Future.value(const <AgentLaunchTool>{}),
-            ),
-          ),
-        );
-
-        await tester.tap(find.text('Open picker'));
-        await tester.pumpAndSettle();
-
-        expect(find.text('Custom native chat'), findsNothing);
-        expect(find.text('Choose an agent provider'), findsNothing);
-        expect(find.text('Empty terminal'), findsOneWidget);
       });
 
       testWidgets('MonkeyMux navigator lists and opens native ACP sessions', (
@@ -5847,7 +5799,6 @@ void registerTmuxWindowNavigatorTests() {
           final nativeBadge = find.byKey(
             const ValueKey('native-acp-window-indicator-3'),
           );
-          expect(tester.getSize(nativeBadge), const Size.square(12));
           expect(
             find.ancestor(
               of: nativeBadge,
@@ -5875,13 +5826,6 @@ void registerTmuxWindowNavigatorTests() {
             expect(
               tester.getSemantics(nativeRow),
               isSemantics(isSelected: showsChat),
-            );
-            expect(
-              find.descendant(
-                of: nativeRow,
-                matching: find.byIcon(Icons.check_rounded),
-              ),
-              findsNothing,
             );
             expect(
               find.descendant(

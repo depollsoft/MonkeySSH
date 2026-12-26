@@ -402,6 +402,30 @@ class GitDiffTest(unittest.TestCase):
         self.assertEqual(set(self.classify().values()), {'false'})
 
 
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Ubuntu runner packages')
+class ZshInstallTest(unittest.TestCase):
+    def test_failed_extraction_retries_even_when_zpty_already_works(self):
+        # All package and installation commands are stand-ins. The module probe
+        # succeeds on every attempt, like an older installed copy.
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / 'old.deb').touch()
+            installer = (ROOT / 'scripts/ci_install_zsh.sh').read_text().replace('/bin/zsh -c', 'true -c')
+            helpers = """
+sudo() {
+  if [ "$1" = tar ]; then cat >/dev/null; fi
+}
+dpkg-deb() {
+  echo "$2" >> attempts
+  [[ "$2" != *old.deb ]]
+}
+apt-get() { touch new.deb; }
+"""
+            subprocess.run(['bash', '-c', helpers + installer, 'test', str(root)], cwd=root, check=True)
+            self.assertEqual([Path(line).name for line in (root / 'attempts').read_text().splitlines()],
+                             ['old.deb', 'new.deb'])
+
+
 class WorkflowContractsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -696,7 +720,7 @@ class WorkflowContractsTest(unittest.TestCase):
         jobs = ci['jobs']
         warm = {
             'changes', 'cache-probe', 'monkeymux-assets', 'warm-linux-flutter',
-            'ci', 'build-ios', 'build-macos', 'warm-windows-pub',
+            'warm-linux-tests', 'ci', 'build-ios', 'build-macos', 'warm-windows-pub',
             'warm-windows-go', 'build-windows',
         }
         for name, job in jobs.items():
@@ -710,7 +734,8 @@ class WorkflowContractsTest(unittest.TestCase):
                     job['if'],
                 )
         # Push-only cache-warming jobs must never run on PRs or merge_group.
-        for name in ['cache-probe', 'warm-linux-flutter', 'warm-windows-pub', 'warm-windows-go']:
+        for name in ['cache-probe', 'warm-linux-flutter', 'warm-linux-tests',
+                     'warm-windows-pub', 'warm-windows-go']:
             self.assertIn("github.event_name == 'push'", jobs[name]['if'])
             self.assertIn("github.ref == 'refs/heads/main'", jobs[name]['if'])
         # The payload cache is written from main, so that job stays enabled on push.
@@ -749,6 +774,8 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertIn('"warm-windows-go:$WARM_WINDOWS_GO_RESULT"', jobs['ci']['steps'][0]['run'])
         self.assertIn('warm-linux-flutter', jobs['ci']['needs'])
         self.assertIn('"warm-linux-flutter:$WARM_LINUX_FLUTTER_RESULT"', jobs['ci']['steps'][0]['run'])
+        self.assertIn('warm-linux-tests', jobs['ci']['needs'])
+        self.assertIn('"warm-linux-tests:$WARM_LINUX_TESTS_RESULT"', jobs['ci']['steps'][0]['run'])
         # CI Apple builds and unsigned build-deploy iOS builds skip dsymutil,
         # while signed/archive deploy builds retain dwarf-with-dsym.
         for platform in ['ios', 'macos']:
@@ -808,13 +835,61 @@ class WorkflowContractsTest(unittest.TestCase):
         test_steps = jobs['test']['steps']
         zsh_step = next(s for s in test_steps if s.get('id') == 'install-zsh')
         self.assertTrue(zsh_step['background'])
-        self.assertIn('zsh', zsh_step['run'])
+        self.assertIn('scripts/ci_install_zsh.sh', zsh_step['run'])
+        zsh_script = (ROOT / 'scripts/ci_install_zsh.sh').read_text(encoding='utf-8')
         linux_step = next(s for s in jobs['build-linux']['steps'] if s.get('id') == 'apt-packages')
-        for step in (zsh_step, linux_step):
-            self.assertIn('Acquire::Retries=3', step['run'])
-            self.assertIn('Acquire::Languages=none', step['run'])
-            self.assertIn('Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false', step['run'])
-            self.assertIn('Acquire::IndexTargets::deb::CNF::DefaultEnabled=false', step['run'])
+        for script in (zsh_script, linux_step['run']):
+            self.assertIn('Acquire::Retries=3', script)
+            self.assertIn('Acquire::Languages=none', script)
+            self.assertIn('Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false', script)
+            self.assertIn('Acquire::IndexTargets::deb::CNF::DefaultEnabled=false', script)
+            # A vendor archive that is down must not fail the update.
+            self.assertIn('Dir::Etc::sourceparts=-', script)
+
+    def test_test_shards_start_from_caches_that_main_writes(self):
+        jobs = self.workflows['ci.yml']['jobs']
+
+        def cache_steps(job, path):
+            return {
+                step['uses'].split('@')[0].split('/')[-1] + ('-lookup' if step['with'].get('lookup-only') else ''): step
+                for step in jobs[job]['steps']
+                if step.get('uses', '').startswith('actions/cache') and step['with']['path'] == path
+            }
+
+        for path in ['~/zsh-packages', 'build/test_cache/build']:
+            with self.subTest(path=path):
+                # Runs outside main only read: a pull request must not decide
+                # what another one starts from.
+                shard = cache_steps('test', path)
+                self.assertEqual(list(shard), ['restore'])
+                warm = cache_steps('warm-linux-tests', path)
+                self.assertEqual(sorted(warm), ['restore-lookup', 'save'])
+                lookup = warm['restore-lookup']
+                self.assertEqual(
+                    warm['save']['with']['key'],
+                    f"${{{{ steps.{lookup['id']}.outputs.cache-primary-key }}}}",
+                )
+                self.assertEqual(
+                    warm['save']['if'], f"steps.{lookup['id']}.outputs.cache-hit != 'true'"
+                )
+                wanted = shard['restore']['with']
+                prefix = wanted.get('restore-keys', wanted['key'])
+                self.assertTrue(lookup['with']['key'].startswith(prefix), prefix)
+        # The compiler checks sources, but not package versions or language
+        # versions, so a kernel must come from the same pubspec files.
+        self.assertIn(
+            "hashFiles('pubspec.yaml', 'pubspec.lock', 'third_party/*/pubspec.yaml')", prefix
+        )
+        self.assertIn('env.FLUTTER_VERSION', prefix)
+
+    def test_test_kernel_covers_every_suite(self):
+        import ci_test_kernel
+
+        source = ci_test_kernel.seed_source(['a_test.dart', 'app/b_test.dart'])
+        self.assertIn("import 'a_test.dart' as s0;\nimport 'app/b_test.dart' as s1;\n", source)
+        self.assertIn('expect([s0.main, s1.main], hasLength(2))', source)
+        # The shards must neither run the seed nor find one left behind.
+        self.assertFalse((ROOT / ci_test_kernel.SEED).exists())
 
     def test_writeback_benchmark_requires_opt_in_on_same_repo_pr(self):
         steps = self.workflows['ci.yml']['jobs']['test']['steps']
@@ -1031,8 +1106,8 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(action['inputs']['pub-cache']['default'], 'true')
         self.assertEqual(action['inputs']['run-pub-get']['default'], 'true')
         for workflow, expected in [
-                ('ci.yml', {'warm-linux-flutter', 'check', 'test', 'build-android', 'build-ios',
-                            'build-macos', 'warm-windows-pub', 'build-windows', 'build-linux'}),
+                ('ci.yml', {'warm-linux-flutter', 'warm-linux-tests', 'check', 'test', 'build-android',
+                            'build-ios', 'build-macos', 'warm-windows-pub', 'build-windows', 'build-linux'}),
                 ('build-deploy.yml', {'build-android', 'build-ios', 'build-macos'})]:
             jobs = self.workflows[workflow]['jobs']
             users = {name for name, job in jobs.items() for step in job.get('steps', [])
@@ -1453,6 +1528,7 @@ class WorkflowContractsTest(unittest.TestCase):
             'CACHE_PROBE_RESULT': 'skipped',
             'MONKEYMUX_ASSETS_RESULT': 'skipped',
             'WARM_LINUX_FLUTTER_RESULT': 'skipped',
+            'WARM_LINUX_TESTS_RESULT': 'skipped',
             'CHECK_RESULT': 'skipped',
             'TOOLING_RESULT': 'skipped',
             'TEST_RESULT': 'skipped',

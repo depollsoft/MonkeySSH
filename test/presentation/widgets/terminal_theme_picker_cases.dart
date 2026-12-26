@@ -346,14 +346,10 @@ void registerPresentationWidgetsTerminalThemePickerTests() {
           await tester.tap(find.text('Open picker'));
           await tester.pumpAndSettle();
 
-          final transparentBarrier = tester
+          final dimmingBarriers = tester
               .widgetList<ModalBarrier>(find.byType(ModalBarrier))
-              .where(
-                (barrier) =>
-                    barrier.color == null ||
-                    barrier.color == Colors.transparent,
-              );
-          expect(transparentBarrier, isNotEmpty);
+              .where((barrier) => (barrier.color?.a ?? 0) > 0);
+          expect(dimmingBarriers, isEmpty);
 
           final sheetTop = tester.getTopLeft(find.byType(BottomSheet)).dy;
           final handleTop = tester

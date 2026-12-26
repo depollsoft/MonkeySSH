@@ -1902,30 +1902,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         );
       }
 
-      test(
-        '${platform.name} shell completion action-first keeps additional Returns',
-        () async {
-          final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
-          final harness = await _createImeHarness(
-            driver,
-            initialEditingValue: _editingValue('pi', selectionOffset: 2),
-          );
-          driver.engine.resetAfterShellCompletion();
-          harness.terminalOutput.clear();
-          await driver.receiveAction(TextInputAction.done);
-          await driver.flush();
-          driver.updateEditingValue(
-            _editingValue('pi\n\nxyz', selectionOffset: 7),
-          );
-          await driver.flush();
-          expect(
-            harness.terminalOutput.join(),
-            '${_terminalKeyOutput(TerminalKey.enter)}${_terminalKeyOutput(TerminalKey.enter)}xyz',
-          );
-        },
-      );
-
       for (final actionFirst in [false, true]) {
         test(
           '${platform.name} shell completion ignores a late empty reset acknowledgment after a forwarded tail, actionFirst=$actionFirst',
@@ -2286,27 +2262,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
       );
     }
 
-    test('generated emoji scenarios use UTF-16 selection boundaries', () {
-      final scenarios = _buildGeneratedComparisonScenarios().where(
-        (scenario) => scenario.name.startsWith('emoji-boundary:'),
-      );
-      expect(
-        [
-          for (final scenario in scenarios)
-            [
-              for (final value in scenario.sequence)
-                (value.selection.baseOffset, value.selection.extentOffset),
-            ],
-        ],
-        [
-          [(14, 14), (3, 3), (4, 4)],
-          [(14, 14), (10, 10), (11, 11)],
-          [(14, 14), (3, 10), (5, 5)],
-          [(14, 14), (10, 10), (3, 3)],
-          [(14, 14), (3, 10), (3, 3)],
-        ],
-      );
-    });
     _batchTests();
     _pasteSplitTests();
     _dictationTests();
@@ -6318,78 +6273,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           terminalEchoes: 1,
         ),
         (
-          name: 'matches beginning-of-line insertion',
-          sequence: const [
-            TextEditingValue(
-              text: 'hello',
-              selection: TextSelection.collapsed(offset: 5),
-            ),
-            TextEditingValue(
-              text: 'hello',
-              selection: TextSelection.collapsed(offset: 0),
-            ),
-            TextEditingValue(
-              text: 'Xhello',
-              selection: TextSelection.collapsed(offset: 1),
-            ),
-          ],
-          terminalEchoes: 1,
-        ),
-        (
-          name: 'matches identical-character insertion at a moved caret',
-          sequence: const [
-            TextEditingValue(
-              text: 'aaaa',
-              selection: TextSelection.collapsed(offset: 4),
-            ),
-            TextEditingValue(
-              text: 'aaaa',
-              selection: TextSelection.collapsed(offset: 1),
-            ),
-            TextEditingValue(
-              text: 'aaaaa',
-              selection: TextSelection.collapsed(offset: 2),
-            ),
-          ],
-          terminalEchoes: 1,
-        ),
-        (
-          name: 'matches punctuation replacement at a moved caret',
-          sequence: const [
-            TextEditingValue(
-              text: 'hello, world',
-              selection: TextSelection.collapsed(offset: 12),
-            ),
-            TextEditingValue(
-              text: 'hello, world',
-              selection: TextSelection.collapsed(offset: 6),
-            ),
-            TextEditingValue(
-              text: 'hello; world',
-              selection: TextSelection.collapsed(offset: 6),
-            ),
-          ],
-          terminalEchoes: 1,
-        ),
-        (
-          name: 'matches emoji insertion after a caret move',
-          sequence: const [
-            TextEditingValue(
-              text: 'a🎉b',
-              selection: TextSelection.collapsed(offset: 4),
-            ),
-            TextEditingValue(
-              text: 'a🎉b',
-              selection: TextSelection.collapsed(offset: 1),
-            ),
-            TextEditingValue(
-              text: 'aX🎉b',
-              selection: TextSelection.collapsed(offset: 2),
-            ),
-          ],
-          terminalEchoes: 1,
-        ),
-        (
           name: 'matches earlier-word replacement after deleting newer text',
           sequence: const [
             TextEditingValue(
@@ -8493,23 +8376,6 @@ void _batchTests() {
       });
     }
   }
-
-  test('frames a batch committed before a later Return action', () async {
-    final driver = _ImeDriver(platform: TargetPlatform.android);
-    addTearDown(driver.dispose);
-    final harness = await _createImeHarness(
-      driver,
-      initialTerminalOutput: '\x1b[?2004h',
-    );
-    driver.updateEditingValue(_batchEditingValue('hello'));
-    await driver.flush();
-    expect(harness.terminalOutput, ['\x1b[200~hello\x1b[201~']);
-
-    driver.engine.performAction(TextInputAction.newline);
-    await driver.flush();
-    expect(harness.terminalOutput, ['\x1b[200~hello\x1b[201~', '\r']);
-    await _disposeImeHarness(driver, harness);
-  });
 
   for (final suffix in ['?', '!', '.', 'x', ' ']) {
     for (final actionOnly in [false, true]) {

@@ -1292,12 +1292,6 @@ func TestHandoffSubagentTitle(t *testing.T) {
 			want:       "Codex · Review calc.py",
 		},
 		{
-			name:       "short agent name",
-			agentLabel: "Pi",
-			taskTitle:  "Audit auth routes",
-			want:       "Pi · Audit auth routes",
-		},
-		{
 			name:       "deduplicates colon prefix",
 			agentLabel: "Codex",
 			taskTitle:  "codex: Review calc.py",

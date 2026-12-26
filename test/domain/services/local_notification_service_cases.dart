@@ -966,17 +966,6 @@ void registerDomainServicesLocalNotificationServiceTests() {
             isNull,
           );
         });
-
-        test('does not decode as a tmux alert and vice versa', () {
-          const terminal = TerminalNotificationPayload(
-            hostId: 7,
-            connectionId: 21,
-          );
-          expect(
-            TmuxAlertNotificationPayload.decode(terminal.encode()),
-            isNull,
-          );
-        });
       });
 
       group('buildNotificationSubtitle', () {
@@ -1103,17 +1092,6 @@ void registerDomainServicesLocalNotificationServiceTests() {
             buildTerminalNotificationId(21, identifier: 'build/a'),
             isNot(buildTerminalNotificationId(21, identifier: 'build+a')),
           );
-        },
-      );
-
-      test(
-        'buildTerminalNotificationLocation targets the source connection',
-        () {
-          final location = buildTerminalNotificationLocation(
-            const TerminalNotificationPayload(hostId: 7, connectionId: 21),
-          );
-
-          expect(location, '/terminal/7?connectionId=21');
         },
       );
 

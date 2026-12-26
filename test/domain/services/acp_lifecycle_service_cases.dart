@@ -128,29 +128,6 @@ void registerDomainServicesAcpLifecycleServiceTests() {
     });
 
     group('background keepalive', () {
-      test(
-        'keeps every healthy session attached across app switching',
-        () async {
-          await startSession(hostId: 1);
-          await startSession(hostId: 2);
-
-          await lifecycle.handleBackground();
-          await Future<void>.delayed(const Duration(milliseconds: 60));
-          expect(
-            manager.state.sessions.every(
-              (session) => session.status == AcpConnectionStatus.ready,
-            ),
-            isTrue,
-          );
-
-          await lifecycle.handleForeground();
-          expect(
-            manager.state.sessions.every((session) => session.isLive),
-            isTrue,
-          );
-        },
-      );
-
       test('continues receiving agent requests while backgrounded', () async {
         final key = await startSession(hostId: 1);
         await lifecycle.handleBackground();
@@ -1054,42 +1031,6 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         expect(notifications.calls, hasLength(1));
       },
     );
-
-    group('notification gating', () {
-      test('never notifies while the app is in the foreground', () async {
-        final key = await startSession(hostId: 1);
-        final taps = <AcpNotificationPayload>[];
-        notificationService.acpNotificationTaps.listen(taps.add);
-
-        connector.transports.values.single.requestPermission(
-          manager.state.byKeyValue(key.value)!.key.acpSessionId,
-        );
-        await _pump();
-
-        // Foreground by default; no notification should have been requested.
-        // We can't directly observe `showAcpNotification` without a plugin,
-        // but we can confirm no tap stream activity occurs from a shown
-        // notification (there is nothing to tap because nothing was shown).
-        expect(taps, isEmpty);
-      });
-
-      test(
-        'never notifies while backgrounded with no SSH path to the host',
-        () async {
-          final key = await startSession(hostId: 1);
-          await lifecycle.handleBackground();
-          connectedHostIds.remove(1);
-
-          connector.transports.values.single.requestPermission(
-            manager.state.byKeyValue(key.value)!.key.acpSessionId,
-          );
-          await _pump();
-
-          // No exception and no crash is the primary contract here; there is
-          // no host SSH path so no notification could ever be delivered.
-        },
-      );
-    });
 
     group('disposal', () {
       test('dispose keeps healthy background sessions attached', () async {

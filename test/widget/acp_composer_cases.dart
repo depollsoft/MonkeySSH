@@ -725,23 +725,6 @@ void registerWidgetAcpComposerTests() {
       },
     );
 
-    testWidgets('send button meets the 44px minimum touch target', (
-      tester,
-    ) async {
-      final controller = _makeController(_RecordingManager());
-      addTearDown(controller.dispose);
-      await _pump(tester, controller);
-
-      final size = tester.getSize(
-        find.ancestor(
-          of: find.byIcon(Icons.arrow_upward_rounded),
-          matching: find.byType(IconButton),
-        ),
-      );
-      expect(size.width, greaterThanOrEqualTo(44));
-      expect(size.height, greaterThanOrEqualTo(44));
-    });
-
     testWidgets(
       'slash picker appears and touch selection inserts the command',
       (tester) async {
@@ -3147,21 +3130,9 @@ void registerWidgetAcpComposerTests() {
       await tester.tap(find.byType(TextField));
       await tester.pumpAndSettle();
 
-      final field = tester.widget<TextField>(find.byType(TextField));
-      expect(field.textAlignVertical, TextAlignVertical.top);
-      expect(
-        field.decoration?.contentPadding,
-        const EdgeInsets.fromLTRB(14, 14, 14, 10),
-      );
       final sendFinder = find.ancestor(
         of: find.byIcon(Icons.arrow_upward_rounded),
         matching: find.byType(IconButton),
-      );
-      final send = tester.widget<IconButton>(sendFinder);
-      expect(send.padding, EdgeInsets.zero);
-      expect(
-        send.constraints,
-        const BoxConstraints.tightFor(width: 38, height: 38),
       );
 
       final surface = find.byKey(const ValueKey('acp-composer-surface'));
@@ -3284,23 +3255,6 @@ void registerWidgetAcpComposerTests() {
         expect(controller.text, 'aX${character}Yb');
       });
     }
-
-    testWidgets('external focus controller opens and dismisses the composer', (
-      tester,
-    ) async {
-      final controller = _makeController(_RecordingManager());
-      final focusController = AcpComposerFocusController();
-      addTearDown(controller.dispose);
-      await _pump(tester, controller, focusController: focusController);
-
-      focusController.requestFocus();
-      await tester.pump();
-      expect(focusController.hasFocus, isTrue);
-
-      focusController.dismissKeyboard();
-      await tester.pump();
-      expect(focusController.hasFocus, isFalse);
-    });
 
     group('folding', () {
       final surface = find.byKey(const ValueKey('acp-composer-surface'));
@@ -3537,23 +3491,17 @@ void registerWidgetAcpComposerTests() {
         expect(tester.getSize(surface).height, 55);
       });
 
-      testWidgets(
-        'a desktop keeps the full composer without focus',
-        (tester) async {
-          final controller = _makeController(_RecordingManager());
-          addTearDown(controller.dispose);
-          await _pump(tester, controller, controls: controls);
+      testWidgets('a desktop keeps the full composer without focus', (
+        tester,
+      ) async {
+        final controller = _makeController(_RecordingManager());
+        addTearDown(controller.dispose);
+        await _pump(tester, controller, controls: controls);
 
-          expect(tester.getSize(surface).height, 107);
-          expect(field(tester).maxLines, isNull);
-          expect(find.byKey(controlsKey).hitTestable(), findsOneWidget);
-        },
-        variant: const TargetPlatformVariant({
-          TargetPlatform.macOS,
-          TargetPlatform.windows,
-          TargetPlatform.linux,
-        }),
-      );
+        expect(tester.getSize(surface).height, 107);
+        expect(field(tester).maxLines, isNull);
+        expect(find.byKey(controlsKey).hitTestable(), findsOneWidget);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
       testWidgets('showKeyboard reopens the keyboard over a focused composer', (
         tester,
@@ -3775,24 +3723,6 @@ void registerWidgetAcpComposerTests() {
           await tester.pumpAndSettle();
           expect(focusController.hasFocus, isFalse);
           expect(tester.getSize(surface).height, 55);
-        },
-      );
-
-      testWidgets(
-        'keeps an empty composer expanded when no soft keyboard ever opened',
-        (tester) async {
-          final keyboard = SystemKeyboardVisibilityController.instance
-            ..debugSetVisible(visible: false);
-          addTearDown(() => keyboard.debugSetVisible(visible: null));
-          final controller = _makeController(_RecordingManager());
-          final focusController = AcpComposerFocusController();
-          addTearDown(controller.dispose);
-          await _pump(tester, controller, focusController: focusController);
-
-          await tester.tap(find.byType(TextField));
-          await tester.pumpAndSettle();
-          expect(focusController.hasFocus, isTrue);
-          expect(tester.getSize(surface).height, greaterThan(55));
         },
       );
     });

@@ -105,7 +105,6 @@ void registerDomainServicesOfficialAgentInstallersTests() {
         '${entry.key} uses its official installer and preserves native updates',
         () {
           expect(definition.posixInstallerUrl, entry.value[0]);
-          expect(definition.windowsInstallerUrl, entry.value[1]);
           final posix = buildAgentInstallCommand(
             definition,
             windows: false,

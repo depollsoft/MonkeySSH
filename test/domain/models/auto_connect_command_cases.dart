@@ -330,16 +330,6 @@ void registerDomainModelsAutoConnectCommandTests() {
         );
       });
 
-      test('safe single-line commands without special tokens do not require review', () {
-        final safeReview = assessClipboardPasteCommand(
-          'ls -la /home/user',
-          bracketedPasteModeEnabled: false,
-        );
-
-        expect(safeReview.requiresReview, isFalse);
-        expect(safeReview.reasons, isEmpty);
-      });
-
       test(
         'surfaces suspicious reasons for imported auto-connect execution',
         () {

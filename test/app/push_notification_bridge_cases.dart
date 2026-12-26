@@ -546,7 +546,7 @@ void registerAppPushNotificationBridgeTests() {
     });
 
     const finished = PushNavigationTarget(
-      hostId: 4,
+      hostId: 42,
       kind: PushEventKind.finished,
       sessionName: 'main',
       windowId: '@3',
@@ -558,7 +558,7 @@ void registerAppPushNotificationBridgeTests() {
         tester,
         target: finished,
       );
-      unawaited(router.push<void>('/terminal/4'));
+      unawaited(router.push<void>('/terminal/42'));
       await tester.pumpAndSettle();
       final focus =
           ProviderScope.containerOf(
@@ -566,7 +566,7 @@ void registerAppPushNotificationBridgeTests() {
           ).read(pushPageFocusProvider(router.state.pageKey).notifier)..report((
             bridgeId: null,
             acpSessionId: null,
-            hostId: 4,
+            hostId: 42,
             connectionId: 21,
             sessionName: 'main',
             windowId: '@2',
@@ -581,7 +581,7 @@ void registerAppPushNotificationBridgeTests() {
       focus.report((
         bridgeId: null,
         acpSessionId: null,
-        hostId: 4,
+        hostId: 42,
         connectionId: 21,
         sessionName: 'main',
         windowId: '@3',

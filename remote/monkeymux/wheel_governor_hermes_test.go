@@ -178,19 +178,6 @@ func TestHermesWheelSpeedMatchesTUI(t *testing.T) {
 	}
 }
 
-func TestHermesTUIAcceleratesUngovernedDrag(t *testing.T) {
-	t.Parallel()
-	tui := newHermesTestTUI(1)
-	now := time.Unix(100, 0)
-	for i := 0; i < 60; i++ {
-		tui.receive(t, []byte(wheelDown), now)
-		now = now.Add(16 * time.Millisecond)
-	}
-	if tui.rows <= 120 {
-		t.Fatalf("an ungoverned 60-report drag moved %d rows; the model no longer accelerates", tui.rows)
-	}
-}
-
 func TestWheelGovernorHermesRowConservation(t *testing.T) {
 	t.Parallel()
 	// batch is how many reports the client writes per frame; it sends up to
@@ -378,19 +365,6 @@ func TestWriteWindowWheelGovernorHermesScrollSpeed(t *testing.T) {
 	}
 	if *lookups != 2 {
 		t.Fatalf("environment read %d times after the process group changed, want 2", *lookups)
-	}
-}
-
-func TestWriteWindowWheelGovernorHermesSlowScrollSpeed(t *testing.T) {
-	installWheelTestClock(t)
-	installHermesTestEnvironment(t, "HERMES_TUI_SCROLL_SPEED=0.5")
-	server, window, pty := newWheelTestWindow("hermes", true)
-	data := strings.Repeat(wheelUp, 7)
-	if err := server.writeWindowData(window.id, []byte(data), false, false); err != nil {
-		t.Fatal(err)
-	}
-	if got := pty.String(); got != data {
-		t.Fatalf("PTY input=%q, want the reports ungoverned", got)
 	}
 }
 

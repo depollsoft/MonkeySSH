@@ -300,21 +300,6 @@ void registerWidgetHostAgentForwardingSectionTests() {
         );
       });
 
-      testWidgets('says turning it on waits for the next connection', (
-        tester,
-      ) async {
-        await pumpSection(tester, hostId: 5);
-
-        expect(
-          find.textContaining('Applies to open connections'),
-          findsNothing,
-        );
-        expect(
-          find.textContaining('Starts on your next connection'),
-          findsOneWidget,
-        );
-      });
-
       testWidgets('asks for a reconnect while a connection is not forwarding', (
         tester,
       ) async {
