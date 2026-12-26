@@ -27,6 +27,14 @@ This patch changes no code, only where the same names come from:
 - `pubspec.yaml`: adds those two dependencies and drops the dev dependencies
   and screenshot entries that belong to the files not kept.
 
+### Scrollbars and wide tables
+
+`lib/src/builder.dart` strips outer `MediaQuery` safe-area padding around
+embedded horizontal `Scrollbar` widgets (`pre` and `table`) so their thumbs
+stay at the block's bottom edge, and bounds `IntrinsicColumnWidth` tables to
+`max(viewportWidth, minIntrinsicWidth)` inside their horizontal scroll view
+so long cells wrap to fit before scrolling horizontally.
+
 ### Reused blocks
 
 `MarkdownBuilder` in `lib/src/builder.dart` takes `reusesBlocks` (off by
@@ -45,4 +53,5 @@ every `build` that has a block builder.
 ## Going back to upstream
 
 Replace this directory with the published package once upstream moves to
-`material_ui`, and carry the last two patches over.
+`material_ui`, and carry the patches after the first one over unless upstream
+has them.

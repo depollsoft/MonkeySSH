@@ -489,6 +489,13 @@ typedef _TerminalPathTapSnapshot = ({
   List<int> rowStarts,
   List<List<int>> columnOffsets,
 });
+
+/// Line snapshots and row ranges shared by the rows of one underline refresh.
+typedef _TerminalPathScan = ({
+  ({String text, List<int> columnOffsets}) Function(int lineIndex)
+  lineSnapshotAt,
+  TerminalPathRowRangeScan rowRanges,
+});
 typedef _TerminalPathSnapshotAnalysis = ({
   List<TerminalPathMatch> detectedPaths,
   NormalizedTerminalPathSnapshot normalizedSnapshot,
@@ -2821,12 +2828,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         .whereType<int>()
         .where((pid) => pid > 0)
         .toSet();
+    // The roots only tell automatic forwarding which listeners are the
+    // user's, and window titles and activity change far more often than panes.
+    final queryAllPanes =
+        queryTmuxPanePids &&
+        sessionName != null &&
+        (_host?.autoForwardPorts ?? false);
     unawaited(
-      session.updateAutomaticPortForwardProcessRoots(
-        processRoots ?? const <int>{},
-      ),
+      session.updateAutomaticPortForwardProcessRoots({
+        // A tmux window names only its active pane, so a root missing here may
+        // belong to another pane. Only the query below can tell, and dropping
+        // the root now would restart the port watcher on every window update.
+        if (queryAllPanes) ...session.automaticPortForwardProcessRoots,
+        ...?processRoots,
+      }),
     );
-    if (queryTmuxPanePids && sessionName != null) {
+    if (queryAllPanes) {
       unawaited(
         _syncAllAutomaticPortForwardProcessRoots(
           session,
@@ -2844,9 +2861,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required int generation,
     String? extraFlags,
   }) async {
-    // The roots only tell automatic forwarding which listeners are the
-    // user's, and window titles and activity change far more often than panes.
-    if (!(_host?.autoForwardPorts ?? false)) return;
     try {
       final panePids = await _tmuxService.listPanePids(
         session,

@@ -2,7 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'dart:math' as math;
+
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:markdown/markdown.dart' as md;
 
@@ -426,13 +429,20 @@ class MarkdownBuilder implements md.NodeVisitor {
     } else if (_blocks.last.tag == 'pre') {
       child = _ScrollControllerBuilder(
           builder: (BuildContext context, ScrollController preScrollController, Widget? child) {
-            return Scrollbar(
-              controller: preScrollController,
-              child: SingleChildScrollView(
+            return MediaQuery.removePadding(
+              context: context,
+              removeLeft: true,
+              removeTop: true,
+              removeRight: true,
+              removeBottom: true,
+              child: Scrollbar(
                 controller: preScrollController,
-                scrollDirection: Axis.horizontal,
-                padding: styleSheet.codeblockPadding,
-                child: child,
+                child: SingleChildScrollView(
+                  controller: preScrollController,
+                  scrollDirection: Axis.horizontal,
+                  padding: styleSheet.codeblockPadding,
+                  child: child,
+                ),
               ),
             );
           },
@@ -521,14 +531,33 @@ class MarkdownBuilder implements md.NodeVisitor {
         if (styleSheet.tableColumnWidth is FixedColumnWidth || styleSheet.tableColumnWidth is IntrinsicColumnWidth) {
           child = _ScrollControllerBuilder(
             builder: (BuildContext context, ScrollController tableScrollController, Widget? child) {
-              return Scrollbar(
-                controller: tableScrollController,
-                thumbVisibility: styleSheet.tableScrollbarThumbVisibility,
-                child: SingleChildScrollView(
-                  controller: tableScrollController,
-                  scrollDirection: Axis.horizontal,
-                  padding: styleSheet.tablePadding,
-                  child: child,
+              return MediaQuery.removePadding(
+                context: context,
+                removeLeft: true,
+                removeTop: true,
+                removeRight: true,
+                removeBottom: true,
+                child: LayoutBuilder(
+                  builder: (BuildContext context, BoxConstraints constraints) {
+                    final double horizontalPadding = styleSheet.tablePadding?.horizontal ?? 0.0;
+                    final double? viewportWidth =
+                        constraints.hasBoundedWidth ? math.max(0.0, constraints.maxWidth - horizontalPadding) : null;
+                    return Scrollbar(
+                      controller: tableScrollController,
+                      thumbVisibility: styleSheet.tableScrollbarThumbVisibility,
+                      child: SingleChildScrollView(
+                        controller: tableScrollController,
+                        scrollDirection: Axis.horizontal,
+                        padding: styleSheet.tablePadding,
+                        child: viewportWidth == null || child == null
+                            ? child
+                            : _ViewportBoundedTable(
+                                viewportWidth: viewportWidth,
+                                child: child,
+                              ),
+                      ),
+                    );
+                  },
                 ),
               );
             },
@@ -1146,5 +1175,77 @@ class _ScrollControllerBuilderState extends State<_ScrollControllerBuilder> {
   @override
   Widget build(BuildContext context) {
     return widget.builder(context, _controller, widget.child);
+  }
+}
+
+class _ViewportBoundedTable extends SingleChildRenderObjectWidget {
+  const _ViewportBoundedTable({
+    required this.viewportWidth,
+    required super.child,
+  });
+
+  final double viewportWidth;
+
+  @override
+  _RenderViewportBoundedTable createRenderObject(BuildContext context) {
+    return _RenderViewportBoundedTable(viewportWidth: viewportWidth);
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderViewportBoundedTable renderObject,
+  ) {
+    renderObject.viewportWidth = viewportWidth;
+  }
+}
+
+class _RenderViewportBoundedTable extends RenderProxyBox {
+  _RenderViewportBoundedTable({required double viewportWidth}) : _viewportWidth = viewportWidth;
+
+  double _viewportWidth;
+  double get viewportWidth => _viewportWidth;
+  set viewportWidth(double value) {
+    if (_viewportWidth == value) {
+      return;
+    }
+    _viewportWidth = value;
+    markNeedsLayout();
+  }
+
+  BoxConstraints _childConstraints(BoxConstraints constraints) {
+    final RenderBox? table = child;
+    if (table == null || !_viewportWidth.isFinite) {
+      return constraints;
+    }
+    final double minTableWidth = table.getMinIntrinsicWidth(double.infinity);
+    final double targetMaxWidth = math.max(_viewportWidth, minTableWidth);
+    final double maxWidth = math.max(constraints.minWidth, math.min(constraints.maxWidth, targetMaxWidth));
+    return BoxConstraints(
+      minWidth: constraints.minWidth,
+      maxWidth: maxWidth,
+      minHeight: constraints.minHeight,
+      maxHeight: constraints.maxHeight,
+    );
+  }
+
+  @override
+  void performLayout() {
+    final RenderBox? table = child;
+    if (table == null) {
+      size = constraints.smallest;
+      return;
+    }
+    table.layout(_childConstraints(constraints), parentUsesSize: true);
+    size = constraints.constrain(table.size);
+  }
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) {
+    final RenderBox? table = child;
+    if (table == null) {
+      return constraints.smallest;
+    }
+    return constraints.constrain(table.getDryLayout(_childConstraints(constraints)));
   }
 }
