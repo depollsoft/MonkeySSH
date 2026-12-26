@@ -7360,6 +7360,11 @@ func incompleteTrailingSequenceStart(data []byte, startUtf8Remaining int) int {
 			start = i
 		}
 		parser.observe(data[i : i+1])
+		// ESC can abort an unfinished CSI or restart an escape. Track the
+		// new introducer so a bell inside PM or SOS stays part of the string.
+		if data[i] == '\x1b' && parser.state == terminalOutputParserEscape {
+			start = i
+		}
 	}
 	if parser.isGround() {
 		return -1
