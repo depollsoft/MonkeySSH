@@ -2495,6 +2495,9 @@ AcpToolCallEntry _mapToolCall(
     );
     if (synthesized.isNotEmpty) diffs.addAll(synthesized);
   }
+  final textBeforeDiffs = textualDiffs.isEmpty
+      ? ''
+      : textBeforeAcpDiffs(selectedRawOutput!, textualDiffs);
   final rawOutput = textualDiffs.isEmpty ? selectedRawOutput : null;
   final presentationVisibleBlocks = textualDiffs.isEmpty
       ? rawVisibleOutputBlocks
@@ -2531,6 +2534,7 @@ AcpToolCallEntry _mapToolCall(
     selectedRawOutput: rawOutput,
     rawOutputIsStructured: textualDiffs.isEmpty && rawOutputIsStructured,
     diffs: diffs,
+    textBeforeDiffs: textBeforeDiffs,
     locations: mappedLocations,
     terminalIds: terminalIdList,
     displayTerminals: displayTerminalList,

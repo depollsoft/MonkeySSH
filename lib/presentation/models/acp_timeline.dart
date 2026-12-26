@@ -1187,7 +1187,8 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
     '|\x1B[@-Z\\\\-_]',
   );
 
-  static String _normalizedPlain(String value) =>
+  /// Plain text for comparing command output without changing its display.
+  static String normalizeForComparison(String value) =>
       value.replaceAll(_ansiEscape, '').replaceAll('\r\n', '\n').trim();
 
   /// Primary output text when rendering a single terminal pane.
@@ -1203,8 +1204,8 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
     if (!hasStream) return finalOut;
     if (!hasFinal) return stream;
 
-    final plainStream = _normalizedPlain(stream);
-    final plainFinal = _normalizedPlain(finalOut);
+    final plainStream = normalizeForComparison(stream);
+    final plainFinal = normalizeForComparison(finalOut);
     if (plainFinal.isEmpty ||
         plainStream == plainFinal ||
         plainStream.contains(plainFinal)) {
@@ -1255,6 +1256,7 @@ final class AcpEditToolPresentation extends AcpToolPresentation {
   /// Creates an edit tool presentation.
   AcpEditToolPresentation({
     required List<AcpDiff> diffs,
+    this.textBeforeDiffs = '',
     this.addedLines = 0,
     this.removedLines = 0,
     this.isNewFile = false,
@@ -1263,6 +1265,9 @@ final class AcpEditToolPresentation extends AcpToolPresentation {
 
   /// Unified diffs associated with this edit.
   final List<AcpDiff> diffs;
+
+  /// What the tool printed before [diffs], or empty.
+  final String textBeforeDiffs;
 
   /// Total added lines across [diffs].
   final int addedLines;
@@ -1279,6 +1284,7 @@ final class AcpEditToolPresentation extends AcpToolPresentation {
   @override
   List<Object?> get props => [
     diffs,
+    textBeforeDiffs,
     addedLines,
     removedLines,
     isNewFile,
