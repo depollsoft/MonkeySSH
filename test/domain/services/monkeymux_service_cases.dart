@@ -1752,38 +1752,25 @@ exit 17
       test(
         'window actions prefer stable IDs and fall back to indices',
         () async {
-          final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
-          final session = testSshSession(client);
-          final output = StreamController<Uint8List>();
-          final control = _buildRespondingControlSession(
-            output,
-            window: _fakeWindowJson,
+          final _ControlHarness(
+            :service,
+            :session,
+            :requests,
+          ) = _ControlHarness(
+            onRequest: (request, output) => scheduleMicrotask(
+              () => _respondToWindowListRequest(
+                output,
+                request,
+                terminalBracketedPasteMode: false,
+              ),
+            ),
           );
-          when(() => installer.ensureInstalled(session))
-              .thenAnswer((_) async => _fakeInstallation);
-          when(() => client.execute(any(), pty: any(named: 'pty')))
-              .thenAnswer((_) async => control);
-          final service = MonkeyMuxService(
-            installer: installer,
-            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-          )..watchWindowChanges(session, 'work');
-          addTearDown(() async {
-            await service.clearCache(session.connectionId);
-            await output.close();
-          });
+          service.watchWindowChanges(session, 'work');
 
           await service.selectWindow(session, 'work', 2, windowId: '@7');
           await service.killWindow(session, 'work', 2, windowId: '@7');
           await service.killWindow(session, 'work', 2);
 
-          final requests = verify(() => control.write(captureAny())).captured
-              .map(
-                (data) =>
-                    jsonDecode(utf8.decode(data as List<int>))
-                        as Map<String, Object?>,
-              )
-              .toList();
           expect(requests.map((request) => request['type']), [
             'select_window',
             'close_window',
@@ -1803,83 +1790,63 @@ exit 17
       );
 
       test('confirmedWindowSnapshot advances version when window_list arrives before window_closed', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = testSshSession(client);
-        final output = StreamController<Uint8List>();
-        final control = silentControlSession(output);
-        when(() => installer.ensureInstalled(session))
-            .thenAnswer((_) async => _fakeInstallation);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => control);
-
-        void send(Map<String, Object?> frame) => sendFrame(output, frame);
-
-        when(() => control.write(any())).thenAnswer((invocation) {
-          final data = invocation.positionalArguments.single as List<int>;
-          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
-          if (request['type'] == 'list_windows') {
-            send({
-              'id': request['id'],
-              'type': 'window_list',
-              'status': 'ok',
-              'serverId': 'srv-1',
-              'orderRevision': 1,
-              'stateRevision': 1,
-              'windows': [
-                {
-                  'index': 0,
-                  'id': '@1',
-                  'name': 'shell',
-                  'active': false,
-                  'command': 'zsh',
-                },
-                {
-                  'index': 1,
-                  'id': '@2',
-                  'name': 'Claude',
-                  'active': true,
-                  'command': 'monkeymux',
-                  'nativeAcpBridgeId': '0123456789abcdef0123456789abcdef',
-                  'nativeAcpProviderId': 'claude-agent',
-                },
-              ],
-            });
-          } else if (request['type'] == 'close_window') {
-            send({
-              'type': 'window_list',
-              'status': 'ok',
-              'serverId': 'srv-1',
-              'orderRevision': 2,
-              'stateRevision': 2,
-              'windows': [
-                {
-                  'index': 0,
-                  'id': '@1',
-                  'name': 'shell',
-                  'active': true,
-                  'command': 'zsh',
-                },
-              ],
-            });
-            send({
-              'id': request['id'],
-              'type': 'window_closed',
-              'status': 'ok',
-            });
-          }
-        });
-
-        final service = MonkeyMuxService(
-          installer: installer,
-          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        final _ControlHarness(:service, :session) = _ControlHarness(
+          onRequest: (request, output) {
+            void send(Map<String, Object?> frame) => sendFrame(output, frame);
+            if (request['type'] == 'list_windows') {
+              send({
+                'id': request['id'],
+                'type': 'window_list',
+                'status': 'ok',
+                'serverId': 'srv-1',
+                'orderRevision': 1,
+                'stateRevision': 1,
+                'windows': [
+                  {
+                    'index': 0,
+                    'id': '@1',
+                    'name': 'shell',
+                    'active': false,
+                    'command': 'zsh',
+                  },
+                  {
+                    'index': 1,
+                    'id': '@2',
+                    'name': 'Claude',
+                    'active': true,
+                    'command': 'monkeymux',
+                    'nativeAcpBridgeId': '0123456789abcdef0123456789abcdef',
+                    'nativeAcpProviderId': 'claude-agent',
+                  },
+                ],
+              });
+            } else if (request['type'] == 'close_window') {
+              send({
+                'type': 'window_list',
+                'status': 'ok',
+                'serverId': 'srv-1',
+                'orderRevision': 2,
+                'stateRevision': 2,
+                'windows': [
+                  {
+                    'index': 0,
+                    'id': '@1',
+                    'name': 'shell',
+                    'active': true,
+                    'command': 'zsh',
+                  },
+                ],
+              });
+              send({
+                'id': request['id'],
+                'type': 'window_closed',
+                'status': 'ok',
+              });
+            }
+          },
         );
         final sub = service.watchWindowChanges(session, 'work').listen((_) {});
-        addTearDown(() async {
-          await sub.cancel();
-          await service.clearCache(session.connectionId);
-          await output.close();
-        });
+        addTearDown(sub.cancel);
 
         expect(service.confirmedWindowSnapshot(session, 'work'), isNull);
         await service.listWindows(session, 'work');
@@ -1898,18 +1865,12 @@ exit 17
       for (final serverKnowsCommand in [true, false]) {
         test('replays the active window without naming it '
             '(server knows the command: $serverKnowsCommand)', () async {
-          final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
-          final session = testSshSession(client);
-          final output = StreamController<Uint8List>();
-          final control = silentControlSession(output);
-          final requests = <Map<String, Object?>>[];
-          when(() => control.write(any())).thenAnswer((invocation) {
-            final data = invocation.positionalArguments.single as List<int>;
-            final request =
-                jsonDecode(utf8.decode(data)) as Map<String, Object?>;
-            requests.add(request);
-            scheduleMicrotask(() {
+          final _ControlHarness(
+            :service,
+            :session,
+            :requests,
+          ) = _ControlHarness(
+            onRequest: (request, output) => scheduleMicrotask(() {
               if (request['type'] == 'replay_active_window' &&
                   !serverKnowsCommand) {
                 _respondToControlError(output, request);
@@ -1920,20 +1881,9 @@ exit 17
                   terminalBracketedPasteMode: false,
                 );
               }
-            });
-          });
-          when(() => installer.ensureInstalled(session))
-              .thenAnswer((_) async => _fakeInstallation);
-          when(() => client.execute(any(), pty: any(named: 'pty')))
-              .thenAnswer((_) async => control);
-          final service = MonkeyMuxService(
-            installer: installer,
-            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-          )..watchWindowChanges(session, 'work');
-          addTearDown(() async {
-            await service.clearCache(session.connectionId);
-            await output.close();
-          });
+            }),
+          );
+          service.watchWindowChanges(session, 'work');
 
           final replayed = await service.replayActiveWindow(
             session,
@@ -1953,26 +1903,16 @@ exit 17
       }
 
       test('new agent windows carry a command to restore them with', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = testSshSession(client);
-        final output = StreamController<Uint8List>();
-        final control = _buildRespondingControlSession(
-          output,
-          window: _fakeWindowJson,
+        final _ControlHarness(:service, :session, :requests) = _ControlHarness(
+          onRequest: (request, output) => scheduleMicrotask(
+            () => _respondToWindowListRequest(
+              output,
+              request,
+              terminalBracketedPasteMode: false,
+            ),
+          ),
         );
-        when(() => installer.ensureInstalled(session))
-            .thenAnswer((_) async => _fakeInstallation);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => control);
-        final service = MonkeyMuxService(
-          installer: installer,
-          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-        )..watchWindowChanges(session, 'work');
-        addTearDown(() async {
-          await service.clearCache(session.connectionId);
-          await output.close();
-        });
+        service.watchWindowChanges(session, 'work');
 
         await service.createWindow(
           session,
@@ -1982,15 +1922,10 @@ exit 17
         await service.createWindow(session, 'work', command: 'htop');
         await service.createWindow(session, 'work');
 
-        final requests = verify(() => control.write(captureAny())).captured
-            .map(
-              (data) =>
-                  jsonDecode(utf8.decode(data as List<int>))
-                      as Map<String, Object?>,
-            )
-            .where((request) => request['type'] == 'create_window')
-            .toList();
-        expect(requests.map((request) => request['restoreCommand']), [
+        final created = requests.where(
+          (request) => request['type'] == 'create_window',
+        );
+        expect(created.map((request) => request['restoreCommand']), [
           "hermes --profile 'alfred' --continue",
           null,
           null,
@@ -2000,44 +1935,33 @@ exit 17
       test(
         'preserves an exact bracketed paste in one control request',
         () async {
-          final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
-          final session = testSshSession(client, connectionId: 899);
-          final stdoutController = StreamController<Uint8List>();
-          final controlSession = silentControlSession(stdoutController);
-          final requests = <Map<String, Object?>>[];
-
-          when(() => installer.ensureInstalled(session))
-              .thenAnswer((_) async => _fakeInstallation);
-          when(() => client.execute(any(), pty: any(named: 'pty')))
-              .thenAnswer((_) async => controlSession);
-          when(() => controlSession.write(any())).thenAnswer((invocation) {
-            final data = invocation.positionalArguments.single as List<int>;
-            final request =
-                jsonDecode(utf8.decode(data)) as Map<String, Object?>;
-            requests.add(request);
-            final hello = jsonEncode({
-              'type': 'hello',
-              'status': 'ok',
-              'version': '0.1.151',
-              'capabilities': ['inject-input-bracketed-paste'],
-            });
-            final response = jsonEncode({
-              'id': request['id'],
-              'type': 'input_injected',
-              'status': 'ok',
-            });
-            scheduleMicrotask(
-              () => stdoutController.add(
-                Uint8List.fromList(utf8.encode('$hello\n$response\n')),
-              ),
-            );
-          });
-
-          final service = MonkeyMuxService(
-            installer: installer,
-            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-          )..watchWindowChanges(session, 'work');
+          final _ControlHarness(
+            :service,
+            :session,
+            :output,
+            :requests,
+          ) = _ControlHarness(
+            connectionId: 899,
+            onRequest: (request, output) {
+              final hello = jsonEncode({
+                'type': 'hello',
+                'status': 'ok',
+                'version': '0.1.151',
+                'capabilities': ['inject-input-bracketed-paste'],
+              });
+              final response = jsonEncode({
+                'id': request['id'],
+                'type': 'input_injected',
+                'status': 'ok',
+              });
+              scheduleMicrotask(
+                () => output.add(
+                  Uint8List.fromList(utf8.encode('$hello\n$response\n')),
+                ),
+              );
+            },
+          );
+          service.watchWindowChanges(session, 'work');
           const paste = '\x1b[200~/tmp/image.png \x1b[201~';
 
           expect(
@@ -2065,7 +1989,7 @@ exit 17
             isTrue,
           );
 
-          await stdoutController.close();
+          await output.close();
           await service.clearCache(899);
           expect(
             service.supportsBracketedPasteControlInput(session, 'work'),
@@ -2492,38 +2416,26 @@ exit 17
       test(
         'includes cellWidth and cellHeight in resize and focusClient requests',
         () async {
-          final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
-          final session = testSshSession(client, connectionId: 901);
-          final stdoutController = StreamController<Uint8List>();
-          final controlSession = silentControlSession(stdoutController);
-          final requests = <Map<String, Object?>>[];
-
-          when(() => installer.ensureInstalled(session))
-              .thenAnswer((_) async => _fakeInstallation);
-          when(() => client.execute(any(), pty: any(named: 'pty')))
-              .thenAnswer((_) async => controlSession);
-          when(() => controlSession.write(any())).thenAnswer((invocation) {
-            final data = invocation.positionalArguments.single as List<int>;
-            final request =
-                jsonDecode(utf8.decode(data)) as Map<String, Object?>;
-            requests.add(request);
-            final responseType = request['type'] == 'focus_client'
-                ? 'client_focused'
-                : 'resized';
-            final response = {
-              'id': request['id'],
-              'type': responseType,
-              'status': 'ok',
-              if (responseType == 'client_focused') 'focusChanged': true,
-            };
-            scheduleMicrotask(() => sendFrame(stdoutController, response));
-          });
-
-          final service = MonkeyMuxService(
-            installer: installer,
-            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-          )..watchWindowChanges(session, 'work');
+          final _ControlHarness(
+            :service,
+            :session,
+            :requests,
+          ) = _ControlHarness(
+            connectionId: 901,
+            onRequest: (request, output) {
+              final responseType = request['type'] == 'focus_client'
+                  ? 'client_focused'
+                  : 'resized';
+              final response = {
+                'id': request['id'],
+                'type': responseType,
+                'status': 'ok',
+                if (responseType == 'client_focused') 'focusChanged': true,
+              };
+              scheduleMicrotask(() => sendFrame(output, response));
+            },
+          );
+          service.watchWindowChanges(session, 'work');
 
           await service.resizeTerminal(
             session,
@@ -2550,33 +2462,18 @@ exit 17
           expect(requests[1]['type'], 'focus_client');
           expect(requests[1]['cellWidth'], 10);
           expect(requests[1]['cellHeight'], 20);
-
-          await stdoutController.close();
-          await service.clearCache(901);
         },
       );
     });
 
     group('MonkeyMux control channel timeout', () {
       test('listWindows fails instead of hanging when no response arrives', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = testSshSession(client, connectionId: 900);
         // A control channel that opens successfully but never emits a response
         // line reproduces the stuck window switcher: without a timeout the
         // request completer would never resolve.
-        final stdoutController = StreamController<Uint8List>();
-        final controlSession = silentControlSession(stdoutController);
-
-        when(() => installer.ensureInstalled(session))
-            .thenAnswer((_) async => _fakeInstallation);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => controlSession);
-
-        final service = MonkeyMuxService(
-          installer: installer,
-          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-          controlResponseTimeout: const Duration(milliseconds: 80),
+        final _ControlHarness(:client, :service, :session) = _ControlHarness(
+          connectionId: 900,
+          responseTimeout: const Duration(milliseconds: 80),
         );
 
         // Registering the observer routes listWindows through the persistent
@@ -2601,39 +2498,20 @@ exit 17
         expect(windows.single.name, 'Codex');
 
         await reconnectController.close();
-        await stdoutController.close();
-        await service.clearCache(900);
       });
 
       test(
         'refreshWindows starts a new query after an older request fails',
         () async {
-          final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
-          final session = testSshSession(client, connectionId: 901);
-          final stdoutController = StreamController<Uint8List>();
-          final controlSession = silentControlSession(stdoutController);
-          final requests = <Map<String, Object?>>[];
-
-          when(() => installer.ensureInstalled(session))
-              .thenAnswer((_) async => _fakeInstallation);
-          when(() => client.execute(any(), pty: any(named: 'pty')))
-              .thenAnswer((_) async => controlSession);
-          when(() => controlSession.write(any())).thenAnswer((invocation) {
-            final data = invocation.positionalArguments.single as List<int>;
-            requests.add(jsonDecode(utf8.decode(data)) as Map<String, Object?>);
-          });
-
-          final service = MonkeyMuxService(
-            installer: installer,
-            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-          )..watchWindowChanges(session, 'work');
+          final _ControlHarness(:service, :session, :output, :requests) =
+              _ControlHarness(connectionId: 901);
+          service.watchWindowChanges(session, 'work');
           final firstRequest = service.listWindows(session, 'work');
           final freshRequest = service.refreshWindows(session, 'work');
           await pumpEventQueue();
 
           expect(requests, hasLength(1));
-          _respondToControlError(stdoutController, requests.single);
+          _respondToControlError(output, requests.single);
           await expectLater(
             firstRequest,
             throwsA(isA<MonkeyMuxInstallException>()),
@@ -2642,33 +2520,18 @@ exit 17
 
           expect(requests, hasLength(2));
           _respondToWindowListRequest(
-            stdoutController,
+            output,
             requests.last,
             terminalBracketedPasteMode: true,
           );
           final windows = await freshRequest;
 
           expect(windows.single.terminalBracketedPasteMode, isTrue);
-
-          await stdoutController.close();
-          await service.clearCache(901);
         },
       );
       test('listWindows fails instead of hanging when the watcher is disposed', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = testSshSession(client, connectionId: 902);
-        final stdoutController = StreamController<Uint8List>();
-        final controlSession = silentControlSession(stdoutController);
-
-        when(() => installer.ensureInstalled(session))
-            .thenAnswer((_) async => _fakeInstallation);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => controlSession);
-
-        final service = MonkeyMuxService(
-          installer: installer,
-          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+        final _ControlHarness(:client, :service, :session) = _ControlHarness(
+          connectionId: 902,
         );
         final subscription = service
             .watchWindowChanges(session, 'work')
@@ -2704,28 +2567,19 @@ exit 17
 
         await resubscribed.cancel();
         await reconnectController.close();
-        await stdoutController.close();
-        await service.clearCache(902);
       });
 
       test('listWindows recovers after the control channel never opens', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = testSshSession(client, connectionId: 903);
-        final neverOpens = Completer<SSHSession>();
-
-        when(() => installer.ensureInstalled(session))
-            .thenAnswer((_) async => _fakeInstallation);
+        final _ControlHarness(:client, :service, :session) = _ControlHarness(
+          connectionId: 903,
+          responseTimeout: const Duration(milliseconds: 80),
+        );
         // A channel open that never resolves used to block runCommand before the
         // request deadline was armed, so no timeout could ever fire.
+        final neverOpens = Completer<SSHSession>();
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((_) => neverOpens.future);
-
-        final service = MonkeyMuxService(
-          installer: installer,
-          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-          controlResponseTimeout: const Duration(milliseconds: 80),
-        )..watchWindowChanges(session, 'work');
+        service.watchWindowChanges(session, 'work');
 
         await expectLater(
           service.listWindows(session, 'work'),
@@ -2756,36 +2610,26 @@ exit 17
         verify(underlying.destroy).called(1);
 
         await reconnectController.close();
-        await service.clearCache(903);
       });
 
       test(
         'low-priority run_command timeout keeps a live control channel',
         () async {
-          final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
-          final session = testSshSession(client, connectionId: 905);
-          final stdoutController = StreamController<Uint8List>();
-          final controlSession = silentControlSession(stdoutController);
-          final requests = <Map<String, Object?>>[];
-
-          when(() => installer.ensureInstalled(session))
-              .thenAnswer((_) async => _fakeInstallation);
-          when(() => client.execute(any(), pty: any(named: 'pty')))
-              .thenAnswer((_) async => controlSession);
-          when(() => controlSession.write(any())).thenAnswer((invocation) {
-            final data = invocation.positionalArguments.single as List<int>;
-            requests.add(jsonDecode(utf8.decode(data)) as Map<String, Object?>);
-          });
-
-          final service = MonkeyMuxService(
-            installer: installer,
-            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+          final _ControlHarness(
+            :client,
+            :service,
+            :session,
+            :control,
+            :output,
+            :requests,
+          ) = _ControlHarness(
+            connectionId: 905,
             // Only the probe may time out: the requests the test answers get a
             // deadline load cannot reach.
-            controlResponseTimeout: const Duration(seconds: 30),
-            lowPriorityControlResponseTimeout: const Duration(milliseconds: 80),
-          )..watchWindowChanges(session, 'work');
+            responseTimeout: const Duration(seconds: 30),
+            lowPriorityResponseTimeout: const Duration(milliseconds: 80),
+          );
+          service.watchWindowChanges(session, 'work');
           // The server runs run_command asynchronously, so a slow probe never
           // blocks other traffic. Its timeout used to recycle the whole channel
           // and fail every pending window switch along with it.
@@ -2804,48 +2648,34 @@ exit 17
           }
           expect(requests, hasLength(2));
           _respondToWindowListRequest(
-            stdoutController,
+            output,
             requests.singleWhere((request) => request['type'] != 'run_command'),
             terminalBracketedPasteMode: false,
           );
           expect(await windows, hasLength(1));
 
           await expectLater(probe, throwsA(isA<TimeoutException>()));
-          verifyNever(controlSession.close);
+          verifyNever(control.close);
 
           final reload = service.refreshWindows(session, 'work');
           await pumpEventQueue();
           expect(requests, hasLength(3));
           _respondToWindowListRequest(
-            stdoutController,
+            output,
             requests.last,
             terminalBracketedPasteMode: true,
           );
           expect((await reload).single.terminalBracketedPasteMode, isTrue);
           verify(() => client.execute(any(), pty: any(named: 'pty'))).called(1);
-
-          await stdoutController.close();
-          await service.clearCache(905);
         },
       );
 
       test('low-priority timeout on a silent channel recycles it', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = testSshSession(client, connectionId: 906);
-        final stdoutController = StreamController<Uint8List>();
-        final controlSession = silentControlSession(stdoutController);
-
-        when(() => installer.ensureInstalled(session))
-            .thenAnswer((_) async => _fakeInstallation);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => controlSession);
-
-        final service = MonkeyMuxService(
-          installer: installer,
-          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-          controlResponseTimeout: const Duration(milliseconds: 80),
-        )..watchWindowChanges(session, 'work');
+        final _ControlHarness(:service, :session, :control) = _ControlHarness(
+          connectionId: 906,
+          responseTimeout: const Duration(milliseconds: 80),
+        );
+        service.watchWindowChanges(session, 'work');
 
         await expectLater(
           service.runClientCommand(
@@ -2857,39 +2687,23 @@ exit 17
           throwsA(isA<TimeoutException>()),
         );
         await pumpEventQueue();
-        verify(controlSession.close).called(1);
-
-        await stdoutController.close();
-        await service.clearCache(906);
+        verify(control.close).called(1);
       });
 
       testWidgets(
         'queued command waits for channel open timeout instead of aborting at '
         'response timeout',
         (tester) async {
-          final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
-          final session = testSshSession(client, connectionId: 907);
+          // Response timeout is 100ms, so _channelOpenTimeout is 200ms.
+          final h = _ControlHarness(
+            connectionId: 907,
+            responseTimeout: const Duration(milliseconds: 100),
+          );
+          final _ControlHarness(:client, :service, :session, :requests) = h;
           final opening = Completer<SSHSession>();
-          final stdoutController = StreamController<Uint8List>();
-          final controlSession = silentControlSession(stdoutController);
-          final requests = <Map<String, Object?>>[];
-
-          when(() => installer.ensureInstalled(session))
-              .thenAnswer((_) async => _fakeInstallation);
           when(() => client.execute(any(), pty: any(named: 'pty')))
               .thenAnswer((_) => opening.future);
-          when(() => controlSession.write(any())).thenAnswer((invocation) {
-            final data = invocation.positionalArguments.single as List<int>;
-            requests.add(jsonDecode(utf8.decode(data)) as Map<String, Object?>);
-          });
-
-          // Response timeout is 100ms, so _channelOpenTimeout is 200ms.
-          final service = MonkeyMuxService(
-            installer: installer,
-            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-            controlResponseTimeout: const Duration(milliseconds: 100),
-          )..watchWindowChanges(session, 'work');
+          service.watchWindowChanges(session, 'work');
 
           final windowsFuture = service.listWindows(session, 'work');
           // Advance past the 100ms response timeout while SSH exec is still
@@ -2897,7 +2711,7 @@ exit 17
           await tester.pump(const Duration(milliseconds: 150));
           expect(requests, isEmpty);
 
-          opening.complete(controlSession);
+          opening.complete(h.control);
           await tester.pump();
           expect(requests, hasLength(1));
 
@@ -2905,7 +2719,7 @@ exit 17
           // so answering at 50ms succeeds.
           await tester.pump(const Duration(milliseconds: 50));
           _respondToWindowListRequest(
-            stdoutController,
+            h.output,
             requests.single,
             terminalBracketedPasteMode: false,
           );
@@ -2913,41 +2727,27 @@ exit 17
           expect(windows, hasLength(1));
           verify(() => client.execute(any(), pty: any(named: 'pty'))).called(1);
 
-          await tester.runAsync(() async {
-            await stdoutController.close();
-            await service.clearCache(907);
-          });
+          await tester.runAsync(h.close);
         },
       );
 
       testWidgets(
         'delayed helper preparation does not cut into the SSH open deadline',
         (tester) async {
-          final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
-          final session = testSshSession(client, connectionId: 909);
-          final installGate = Completer<MonkeyMuxInstallation>();
-          final opening = Completer<SSHSession>();
-          final stdoutController = StreamController<Uint8List>();
-          final controlSession = silentControlSession(stdoutController);
-          final requests = <Map<String, Object?>>[];
-
-          when(() => installer.ensureInstalled(session))
-              .thenAnswer((_) => installGate.future);
-          when(() => client.execute(any(), pty: any(named: 'pty')))
-              .thenAnswer((_) => opening.future);
-          when(() => controlSession.write(any())).thenAnswer((invocation) {
-            final data = invocation.positionalArguments.single as List<int>;
-            requests.add(jsonDecode(utf8.decode(data)) as Map<String, Object?>);
-          });
-
           // Response timeout is 100ms, so _channelOpenTimeout is 200ms and the
           // outer backstop is 300ms.
-          final service = MonkeyMuxService(
-            installer: installer,
-            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-            controlResponseTimeout: const Duration(milliseconds: 100),
-          )..watchWindowChanges(session, 'work');
+          final h = _ControlHarness(
+            connectionId: 909,
+            responseTimeout: const Duration(milliseconds: 100),
+          );
+          final _ControlHarness(:service, :session, :requests) = h;
+          final installGate = Completer<MonkeyMuxInstallation>();
+          when(() => h.installer.ensureInstalled(session))
+              .thenAnswer((_) => installGate.future);
+          final opening = Completer<SSHSession>();
+          when(() => h.client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) => opening.future);
+          service.watchWindowChanges(session, 'work');
 
           final windowsFuture = service.listWindows(session, 'work');
           // Helper preparation takes 70ms, then SSH open takes 170ms (< 200ms
@@ -2957,51 +2757,33 @@ exit 17
           await tester.pump(const Duration(milliseconds: 170));
           expect(requests, isEmpty);
 
-          opening.complete(controlSession);
+          opening.complete(h.control);
           await tester.pump();
           expect(requests, hasLength(1));
 
           _respondToWindowListRequest(
-            stdoutController,
+            h.output,
             requests.single,
             terminalBracketedPasteMode: false,
           );
           expect(await windowsFuture, hasLength(1));
 
-          await tester.runAsync(() async {
-            await stdoutController.close();
-            await service.clearCache(909);
-          });
+          await tester.runAsync(h.close);
         },
       );
 
       testWidgets('window edits wait until the helper replies to a launch', (
         tester,
       ) async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = testSshSession(client, connectionId: 910);
-        final output = StreamController<Uint8List>();
-        final control = silentControlSession(output);
-        final requests = <String, Object?>{};
-        when(() => installer.ensureInstalled(session))
-            .thenAnswer((_) async => _fakeInstallation);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => control);
-        when(() => control.write(any())).thenAnswer((invocation) {
-          final data = invocation.positionalArguments.single as List<int>;
-          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
-          requests[request['type']! as String] = request['id'];
-        });
-        final service = MonkeyMuxService(
-          installer: installer,
-          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-        )..watchWindowChanges(session, 'work');
+        final h = _ControlHarness(connectionId: 910);
+        final _ControlHarness(:service, :session, :control) = h;
+        service.watchWindowChanges(session, 'work');
 
         void respond(String command, String type) {
-          expect(requests, contains(command));
-          final line = jsonEncode({'id': requests[command], 'type': type});
-          output.add(utf8.encode('$line\n'));
+          final request = h.requests.lastWhere(
+            (request) => request['type'] == command,
+          );
+          sendFrame(h.output, {'id': request['id'], 'type': type});
         }
 
         final launch = service.createWindow(session, 'work');
@@ -3065,56 +2847,43 @@ exit 17
         await tester.pump(const Duration(seconds: 10));
         await ordinaryEdit;
 
-        await tester.runAsync(() async {
-          await output.close();
-          await service.clearCache(910);
-        });
+        await tester.runAsync(h.close);
       });
 
       test(
         'normal-priority commands, launches and queued edits preserve active '
         'ACP streams on timeout',
         () async {
-          final client = MockSshClient();
-          final installer = _MockMonkeyMuxInstaller();
-          final session = testSshSession(client, connectionId: 908)
+          final _ControlHarness(
+            :service,
+            :session,
+            :control,
+            :output,
+            :requests,
+          ) = _ControlHarness(
+            connectionId: 908,
+            responseTimeout: const Duration(milliseconds: 80),
+            onRequest: (request, output) {
+              if (request['type'] == 'ping' ||
+                  request['type'] == 'acp_stream_open') {
+                output.add(
+                  Uint8List.fromList(
+                    utf8.encode(
+                      '${jsonEncode({
+                        'type': 'hello',
+                        'version': '0.1.271',
+                        'capabilities': ['acp-stream-v1'],
+                      })}\n'
+                      '${jsonEncode({'type': 'ok', 'id': request['id']})}\n',
+                    ),
+                  ),
+                );
+              }
+            },
+          );
+          session
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'work';
-          final stdoutController = StreamController<Uint8List>();
-          final controlSession = silentControlSession(stdoutController);
-          final requests = <Map<String, Object?>>[];
-
-          when(() => installer.ensureInstalled(session))
-              .thenAnswer((_) async => _fakeInstallation);
-          when(() => client.execute(any(), pty: any(named: 'pty')))
-              .thenAnswer((_) async => controlSession);
-          when(() => controlSession.write(any())).thenAnswer((invocation) {
-            final data = invocation.positionalArguments.single as List<int>;
-            final request =
-                jsonDecode(utf8.decode(data)) as Map<String, Object?>;
-            requests.add(request);
-            if (request['type'] == 'ping' ||
-                request['type'] == 'acp_stream_open') {
-              stdoutController.add(
-                Uint8List.fromList(
-                  utf8.encode(
-                    '${jsonEncode({
-                      'type': 'hello',
-                      'version': '0.1.271',
-                      'capabilities': ['acp-stream-v1'],
-                    })}\n'
-                    '${jsonEncode({'type': 'ok', 'id': request['id']})}\n',
-                  ),
-                ),
-              );
-            }
-          });
-
-          final service = MonkeyMuxService(
-            installer: installer,
-            agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-            controlResponseTimeout: const Duration(milliseconds: 80),
-          );
           final readyEvents =
               <({int hostId, int connectionId, String sessionName})>[];
           final readySub = MonkeyMuxService.controlChannelReady.listen(
@@ -3157,7 +2926,7 @@ exit 17
             await Future<void>.value();
           }
           _respondToWindowListRequest(
-            stdoutController,
+            output,
             requests.lastWhere((request) => request['type'] == 'list_windows'),
             terminalBracketedPasteMode: false,
           );
@@ -3173,64 +2942,44 @@ exit 17
             hasLength(1),
           );
           expect(acpClosed, isFalse);
-          verifyNever(controlSession.close);
+          verifyNever(control.close);
 
           acpStream.close();
-          await stdoutController.close();
-          await service.clearCache(908);
         },
       );
 
       test('runClientCommand forwards stdin, timeoutMs, and keepPartialOutput and reports timedOut', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = testSshSession(client, connectionId: 912)
+        final _ControlHarness(:service, :session, :requests) = _ControlHarness(
+          connectionId: 912,
+          hello: {
+            'type': 'hello',
+            'status': 'ok',
+            'version': '0.1.283',
+            'capabilities': [monkeyMuxRunCommandOptionsCapability],
+          },
+          onRequest: (request, output) {
+            final response = switch (request['type']) {
+              'ping' => {'id': request['id'], 'type': 'pong', 'status': 'ok'},
+              'run_command' => {
+                'id': request['id'],
+                'type': 'command_output',
+                'status': 'ok',
+                'data': 'partial-line\n',
+                'timedOut': true,
+              },
+              _ => {
+                'id': request['id'],
+                'type': 'window_list',
+                'status': 'ok',
+                'windows': const <Object?>[],
+              },
+            };
+            scheduleMicrotask(() => sendFrame(output, response));
+          },
+        );
+        session
           ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
           ..remoteMuxSessionName = 'work';
-        final stdoutController = StreamController<Uint8List>();
-        final controlSession = silentControlSession(stdoutController);
-        final writes = <Map<String, Object?>>[];
-        when(() => controlSession.write(any())).thenAnswer((invocation) {
-          final data = invocation.positionalArguments.single as List<int>;
-          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
-          writes.add(request);
-          final response = switch (request['type']) {
-            'ping' => {'id': request['id'], 'type': 'pong', 'status': 'ok'},
-            'run_command' => {
-              'id': request['id'],
-              'type': 'command_output',
-              'status': 'ok',
-              'data': 'partial-line\n',
-              'timedOut': true,
-            },
-            _ => {
-              'id': request['id'],
-              'type': 'window_list',
-              'status': 'ok',
-              'windows': const <Object?>[],
-            },
-          };
-          scheduleMicrotask(() => sendFrame(stdoutController, response));
-        });
-        when(() => installer.ensureInstalled(session))
-            .thenAnswer((_) async => _fakeInstallation);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              scheduleMicrotask(
-                () => sendFrame(stdoutController, {
-                  'type': 'hello',
-                  'status': 'ok',
-                  'version': '0.1.283',
-                  'capabilities': [monkeyMuxRunCommandOptionsCapability],
-                }),
-              );
-              return controlSession;
-            });
-
-        final service = MonkeyMuxService(
-          installer: installer,
-          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-        );
         expect(
           await service.supportsRunCommandOptions(session, 'work'),
           isTrue,
@@ -3253,85 +3002,63 @@ exit 17
         expect(result.timedOut, isTrue);
         expect(result.exitCode, isNull);
         expect(result.succeeded, isFalse);
-        final runWrite = writes.singleWhere(
+        final runWrite = requests.singleWhere(
           (entry) => entry['type'] == 'run_command',
         );
         expect(runWrite['stdin'], 'payload\n');
         expect(runWrite['timeoutMs'], 38000);
         expect(runWrite['keepPartialOutput'], isTrue);
-
-        await stdoutController.close();
-        await service.clearCache(912);
       });
 
       test('runStreamingClientCommand delivers command_chunk frames before completion', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = testSshSession(client, connectionId: 914)
-          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-          ..remoteMuxSessionName = 'work';
-        final stdoutController = StreamController<Uint8List>();
-        final controlSession = silentControlSession(stdoutController);
-        final writes = <Map<String, Object?>>[];
         final chunkReceived = Completer<void>();
         final allowFinish = Completer<void>();
-        when(() => controlSession.write(any())).thenAnswer((invocation) {
-          final bytes = invocation.positionalArguments.single as Uint8List;
-          final request =
-              jsonDecode(utf8.decode(bytes).trim()) as Map<String, Object?>;
-          writes.add(request);
-          if (request['type'] == 'run_command') {
-            scheduleMicrotask(() async {
-              sendFrame(stdoutController, {
-                'id': request['id'],
-                'type': 'command_chunk',
-                'status': 'ok',
-                'stream': 'stdout',
-                'data': 'first-chunk\n',
-              });
-              await allowFinish.future;
-              stdoutController.add(
-                Uint8List.fromList(
-                  utf8.encode(
-                    '${jsonEncode({'id': request['id'], 'type': 'command_chunk', 'status': 'ok', 'stream': 'stdout', 'data': 'second-chunk\n'})}\n'
-                    '${jsonEncode({'id': request['id'], 'type': 'command_output', 'status': 'ok', 'exitCode': 0})}\n',
-                  ),
-                ),
-              );
-            });
-          } else {
-            scheduleMicrotask(
-              () => sendFrame(stdoutController, {
-                'id': request['id'],
-                'type': 'window_list',
-                'status': 'ok',
-                'windows': const <Object?>[],
-              }),
-            );
-          }
-        });
-        when(() => installer.ensureInstalled(session))
-            .thenAnswer((_) async => _fakeInstallation);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              scheduleMicrotask(
-                () => sendFrame(stdoutController, {
-                  'type': 'hello',
+        final _ControlHarness(:service, :session, :requests) = _ControlHarness(
+          connectionId: 914,
+          hello: {
+            'type': 'hello',
+            'status': 'ok',
+            'version': '0.1.292',
+            'capabilities': [
+              monkeyMuxRunCommandOptionsCapability,
+              monkeyMuxRunCommandStreamCapability,
+            ],
+          },
+          onRequest: (request, output) {
+            if (request['type'] == 'run_command') {
+              scheduleMicrotask(() async {
+                sendFrame(output, {
+                  'id': request['id'],
+                  'type': 'command_chunk',
                   'status': 'ok',
-                  'version': '0.1.292',
-                  'capabilities': [
-                    monkeyMuxRunCommandOptionsCapability,
-                    monkeyMuxRunCommandStreamCapability,
-                  ],
+                  'stream': 'stdout',
+                  'data': 'first-chunk\n',
+                });
+                await allowFinish.future;
+                output.add(
+                  Uint8List.fromList(
+                    utf8.encode(
+                      '${jsonEncode({'id': request['id'], 'type': 'command_chunk', 'status': 'ok', 'stream': 'stdout', 'data': 'second-chunk\n'})}\n'
+                      '${jsonEncode({'id': request['id'], 'type': 'command_output', 'status': 'ok', 'exitCode': 0})}\n',
+                    ),
+                  ),
+                );
+              });
+            } else {
+              scheduleMicrotask(
+                () => sendFrame(output, {
+                  'id': request['id'],
+                  'type': 'window_list',
+                  'status': 'ok',
+                  'windows': const <Object?>[],
                 }),
               );
-              return controlSession;
-            });
-
-        final service = MonkeyMuxService(
-          installer: installer,
-          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+            }
+          },
         );
+        session
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = 'work';
         expect(await service.supportsRunCommandStream(session, 'work'), isTrue);
 
         final streamedChunks = <String>[];
@@ -3352,62 +3079,38 @@ exit 17
         expect(result.succeeded, isTrue);
         expect(result.output, 'first-chunk\nsecond-chunk\n');
         expect(streamedChunks, ['first-chunk\n', 'second-chunk\n']);
-        final runWrite = writes.singleWhere(
+        final runWrite = requests.singleWhere(
           (entry) => entry['type'] == 'run_command',
         );
         expect(runWrite['streamOutput'], isTrue);
         expect(runWrite['stdoutOnly'], isTrue);
-
-        await stdoutController.close();
-        await service.clearCache(914);
       });
 
       test('supportsWindowsRawRunCommand reflects hello capability', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = testSshSession(client, connectionId: 913);
-        final stdoutController = StreamController<Uint8List>();
-        final controlSession = silentControlSession(stdoutController);
-        when(() => controlSession.write(any())).thenAnswer((invocation) {
-          final data = invocation.positionalArguments.single as List<int>;
-          final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
-          final response = {
-            'id': request['id'],
-            'type': 'window_list',
+        final _ControlHarness(:service, :session) = _ControlHarness(
+          connectionId: 913,
+          hello: {
+            'type': 'hello',
             'status': 'ok',
-            'windows': const <Object?>[],
-          };
-          scheduleMicrotask(() => sendFrame(stdoutController, response));
-        });
-        when(() => installer.ensureInstalled(session))
-            .thenAnswer((_) async => _fakeInstallation);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              scheduleMicrotask(
-                () => sendFrame(stdoutController, {
-                  'type': 'hello',
-                  'status': 'ok',
-                  'version': '0.1.289',
-                  'capabilities': [
-                    monkeyMuxRunCommandOptionsCapability,
-                    monkeyMuxRunCommandWindowsRawCmdCapability,
-                  ],
-                }),
-              );
-              return controlSession;
-            });
-
-        final service = MonkeyMuxService(
-          installer: installer,
-          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+            'version': '0.1.289',
+            'capabilities': [
+              monkeyMuxRunCommandOptionsCapability,
+              monkeyMuxRunCommandWindowsRawCmdCapability,
+            ],
+          },
+          onRequest: (request, output) => scheduleMicrotask(
+            () => sendFrame(output, {
+              'id': request['id'],
+              'type': 'window_list',
+              'status': 'ok',
+              'windows': const <Object?>[],
+            }),
+          ),
         );
         expect(
           await service.supportsWindowsRawRunCommand(session, 'work'),
           isTrue,
         );
-
-        await stdoutController.close();
-        await service.clearCache(913);
       });
 
       test(
@@ -3761,26 +3464,9 @@ exit 17
       }
 
       test('gives every queued control command a distinct id', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = testSshSession(client, connectionId: 904);
-        final stdoutController = StreamController<Uint8List>();
-        final controlSession = silentControlSession(stdoutController);
-        final requests = <Map<String, Object?>>[];
-
-        when(() => installer.ensureInstalled(session))
-            .thenAnswer((_) async => _fakeInstallation);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => controlSession);
-        when(() => controlSession.write(any())).thenAnswer((invocation) {
-          final data = invocation.positionalArguments.single as List<int>;
-          requests.add(jsonDecode(utf8.decode(data)) as Map<String, Object?>);
-        });
-
-        final service = MonkeyMuxService(
-          installer: installer,
-          agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
-        )..watchWindowChanges(session, 'work');
+        final _ControlHarness(:service, :session, :output, :requests) =
+            _ControlHarness(connectionId: 904);
+        service.watchWindowChanges(session, 'work');
         // Commands created in the same tick used to share a microsecond
         // timestamp id, so the second overwrote the first in the pending map and
         // the first caller never received a response.
@@ -3793,16 +3479,13 @@ exit 17
 
         for (final request in requests) {
           _respondToWindowListRequest(
-            stdoutController,
+            output,
             request,
             terminalBracketedPasteMode: false,
           );
         }
         await windowList;
         await panePath;
-
-        await stdoutController.close();
-        await service.clearCache(904);
       });
     });
 
@@ -4885,6 +4568,59 @@ SSHSession _buildRespondingControlSession(
     scheduleMicrotask(() => sendFrame(stdoutController, response));
   });
   return session;
+}
+
+/// A [MonkeyMuxService] on one control channel whose helper the test plays:
+/// [hello] is sent when the channel opens, and each request the app writes is
+/// added to [requests] and passed to [onRequest].
+final class _ControlHarness {
+  _ControlHarness({
+    int connectionId = 1,
+    Duration? responseTimeout,
+    Duration? lowPriorityResponseTimeout,
+    Map<String, Object?>? hello,
+    void Function(
+      Map<String, Object?> request,
+      StreamController<Uint8List> output,
+    )?
+    onRequest,
+  }) {
+    session = testSshSession(client, connectionId: connectionId);
+    control = silentControlSession(output);
+    when(() => installer.ensureInstalled(session))
+        .thenAnswer((_) async => _fakeInstallation);
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async {
+          if (hello != null) scheduleMicrotask(() => sendFrame(output, hello));
+          return control;
+        });
+    when(() => control.write(any())).thenAnswer((invocation) {
+      final data = invocation.positionalArguments.single as List<int>;
+      final request = jsonDecode(utf8.decode(data)) as Map<String, Object?>;
+      requests.add(request);
+      onRequest?.call(request, output);
+    });
+    service = MonkeyMuxService(
+      installer: installer,
+      agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
+      controlResponseTimeout: responseTimeout,
+      lowPriorityControlResponseTimeout: lowPriorityResponseTimeout,
+    );
+    addTearDown(close);
+  }
+
+  final client = MockSshClient();
+  final installer = _MockMonkeyMuxInstaller();
+  final output = StreamController<Uint8List>();
+  final requests = <Map<String, Object?>>[];
+  late final SSHSession control;
+  late final SshSession session;
+  late final MonkeyMuxService service;
+
+  Future<void> close() async {
+    await service.clearCache(session.connectionId);
+    unawaited(output.close());
+  }
 }
 
 void _respondToWindowListRequest(
