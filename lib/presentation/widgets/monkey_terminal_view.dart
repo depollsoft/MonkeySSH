@@ -527,7 +527,6 @@ class MonkeyTerminalView extends StatefulWidget {
     this.liveOutputAutoScrollListenable,
     this.useSystemSelection = false,
     this.systemSelectionContextMenuBuilder,
-    this.onSystemSelectionChanged,
     this.onInsertText,
     this.onPasteText,
     this.onUserInput,
@@ -673,9 +672,6 @@ class MonkeyTerminalView extends StatefulWidget {
 
   /// Builds the context menu for system terminal selection.
   final SelectableRegionContextMenuBuilder? systemSelectionContextMenuBuilder;
-
-  /// Called when system terminal selection changes.
-  final ValueChanged<SelectedContent?>? onSystemSelectionChanged;
 
   /// Called before inserted text is sent to the terminal.
   ///
@@ -1351,7 +1347,6 @@ class MonkeyTerminalViewState extends State<MonkeyTerminalView>
         contextMenuBuilder:
             widget.systemSelectionContextMenuBuilder ??
             _defaultSystemSelectionContextMenu,
-        onSelectionChanged: widget.onSystemSelectionChanged,
         child: child,
       );
     }

@@ -1371,6 +1371,25 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   Future<void> syncBackgroundStatus() async {}
 }
 
+/// Who selects terminal text: the system on a phone, the terminal itself on a
+/// desktop, or the system there after "Native selection" was chosen.
+enum _SelectionOwner { phone, desktopTerminal, desktopSystem }
+
+/// Counts how often its text is read.
+class _CountedLine extends BufferLine {
+  _CountedLine(BufferLine line) : super(line.length) {
+    copyFrom(line, 0, 0, line.length);
+  }
+
+  int reads = 0;
+
+  @override
+  String getText([int? from, int? to]) {
+    reads++;
+    return super.getText(from, to);
+  }
+}
+
 class _TestThemeModeNotifier extends ThemeModeNotifier {
   _TestThemeModeNotifier(this.mode);
 
@@ -5687,6 +5706,415 @@ void registerTerminalScreenTests({
         },
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
+
+      group('selection drag', () {
+        late Terminal terminal;
+        late MonkeyTerminalViewState view;
+        var screenBuilds = 0;
+
+        MonkeyRenderTerminal render() => view.renderTerminal;
+        TerminalController controller() => view.widget.controller!;
+        ScrollController scroll() => view.widget.scrollController!;
+        final snippetItem = terminalMenuItemButton('Create snippet');
+
+        /// The middle of a cell, counted from the first row on screen.
+        Offset cell(int column, int row) => render().localToGlobal(
+          Offset(
+            render().cellSize.width * (column + 0.5),
+            render().cellSize.height * (row + 0.5),
+          ),
+        );
+
+        // Not a tap, because the open menu may cover its button.
+        Future<void> pressMenuButton(WidgetTester tester) async {
+          tester
+              .widget<IconButton>(
+                find.ancestor(
+                  of: find.byIcon(Icons.more_vert),
+                  matching: find.byType(IconButton),
+                ),
+              )
+              .onPressed!();
+          await _settle(tester);
+        }
+
+        /// Whether the menu offers "Create snippet" when it is opened now.
+        Future<bool> menuOffersSnippet(WidgetTester tester) async {
+          await pressMenuButton(tester);
+          expect(terminalMenuItemButton('Snippets'), findsOneWidget);
+          final offered = snippetItem.evaluate().isNotEmpty;
+          await pressMenuButton(tester);
+          expect(terminalMenuItemButton('Snippets'), findsNothing);
+          return offered;
+        }
+
+        void observe(WidgetTester tester) {
+          terminal = session.terminal!;
+          view = tester.state(find.byType(MonkeyTerminalView));
+          debugOnRebuildDirtyWidget = (element, _) {
+            if (element.widget is TerminalScreen) screenBuilds++;
+          };
+          addTearDown(() => debugOnRebuildDirtyWidget = null);
+        }
+
+        Future<void> pumpRows(
+          WidgetTester tester,
+          _SelectionOwner owner, {
+          required int rows,
+        }) async {
+          await pumpScreen(tester);
+          await _settle(tester);
+          session.terminal!.write(
+            [for (var i = 0; i < rows; i++) 'row $i\r\n'].join(),
+          );
+          await tester.pump();
+          if (owner == _SelectionOwner.desktopSystem) {
+            await openTerminalOverflowMenu(tester);
+            await tester.tap(terminalMenuItemButton('Native selection'));
+            await _settle(tester);
+          }
+          observe(tester);
+          expect(
+            view.widget.useSystemSelection,
+            owner != _SelectionOwner.desktopTerminal,
+          );
+        }
+
+        /// Selects from [from] on: with a long press on a phone, by dragging
+        /// the mouse on a desktop.
+        Future<TestGesture> startDrag(WidgetTester tester, Offset from) async {
+          final isPhone = defaultTargetPlatform != TargetPlatform.macOS;
+          final gesture = await tester.startGesture(
+            from,
+            kind: isPhone ? PointerDeviceKind.touch : PointerDeviceKind.mouse,
+          );
+          if (isPhone) await tester.pump(const Duration(seconds: 1));
+          for (var step = 1; step <= 3; step++) {
+            await gesture.moveTo(
+              from + Offset(render().cellSize.width * step, 0),
+            );
+            await tester.pump();
+          }
+          expect(controller().selection!.isCollapsed, isFalse);
+          return gesture;
+        }
+
+        for (final owner in _SelectionOwner.values) {
+          final variant = owner == _SelectionOwner.phone
+              ? const TargetPlatformVariant({
+                  TargetPlatform.android,
+                  TargetPlatform.iOS,
+                })
+              : TargetPlatformVariant.only(TargetPlatform.macOS);
+
+          testWidgets('neither rebuilds the screen nor reads the selected text '
+              '(${owner.name})', (tester) async {
+            await pumpRows(tester, owner, rows: 5000);
+            void jumpToRow(int row) =>
+                scroll().jumpTo(row * render().cellSize.height);
+            // Rows that get selected below, off screen where a selection
+            // reaches that far. The terminal's own only spans the screen.
+            final lines = terminal.buffer.lines;
+            final selected = [
+              for (final row
+                  in owner == _SelectionOwner.desktopTerminal
+                      ? [4509]
+                      : [2500, 3000, 3500])
+                lines[row] = _CountedLine(lines[row]),
+            ];
+            jumpToRow(2000);
+            await tester.pump();
+            final drag = await startDrag(tester, cell(2, 8));
+            expect(controller().selection!.normalized.begin.y, 2008);
+
+            jumpToRow(4500);
+            await tester.pump();
+            await drag.moveTo(cell(1, 10));
+            await tester.pump();
+            screenBuilds = 0;
+            for (final line in selected) {
+              line.reads = 0;
+            }
+            for (var i = 0; i < 20; i++) {
+              await drag.moveTo(cell(i % 6, 8 + i % 7));
+              terminal.write('output $i\r\n');
+              await tester.pump();
+              expect(
+                controller().selection!.normalized.end.y,
+                4500 + 8 + i % 7,
+              );
+            }
+            // Back up across thousands of rows, past where it started.
+            jumpToRow(1000);
+            await tester.pump();
+            await drag.moveTo(cell(1, 7));
+            await tester.pump();
+            final selection = controller().selection!.normalized;
+            expect(selection.begin.y, 1007);
+            expect(
+              selection.end.y,
+              owner == _SelectionOwner.desktopTerminal ? 1008 : 2008,
+            );
+
+            expect(screenBuilds, 0);
+            expect(selected.map((line) => line.reads), everyElement(0));
+            await drag.up();
+            await _settle(tester);
+          }, variant: variant);
+
+          testWidgets('pauses following output until the selection is gone '
+              '(${owner.name})', (tester) async {
+            await pumpRows(tester, owner, rows: 200);
+            final drag = await startDrag(tester, cell(1, 8));
+            final top = scroll().offset;
+            expect(top, scroll().position.maxScrollExtent);
+            for (var i = 0; i < 5; i++) {
+              terminal.write('output $i\r\n');
+              await drag.moveTo(cell(3 + i, 9));
+              await tester.pump();
+            }
+            await drag.up();
+            await _settle(tester);
+            terminal.write('output\r\n');
+            await _settle(tester);
+            expect(scroll().offset, top);
+            expect(scroll().position.maxScrollExtent, greaterThan(top));
+
+            controller().clearSelection();
+            await _settle(tester);
+            expect(scroll().offset, scroll().position.maxScrollExtent);
+            terminal.write('output\r\n');
+            await _settle(tester);
+            expect(scroll().offset, scroll().position.maxScrollExtent);
+            expect(scroll().offset, greaterThan(top));
+
+            // Gone because output pushed it out of the scrollback.
+            expect(render().liveOutputAutoScroll, isTrue);
+            final last = terminal.buffer.absoluteCursorY - 1;
+            controller().setSelection(
+              terminal.buffer.createAnchor(0, last),
+              terminal.buffer.createAnchor(4, last),
+            );
+            await _settle(tester);
+            expect(render().liveOutputAutoScroll, isFalse);
+            terminal.write('\r\n' * terminal.maxLines);
+            await _settle(tester);
+            expect(controller().selection, isNull);
+            expect(render().liveOutputAutoScroll, isTrue);
+            expect(scroll().offset, scroll().position.maxScrollExtent);
+          }, variant: variant);
+
+          testWidgets(
+            'leaves the menu offering a snippet only for selected text '
+            '(${owner.name})',
+            (tester) async {
+              await pumpRows(tester, owner, rows: 60);
+              expect(await menuOffersSnippet(tester), isFalse);
+
+              // Opened by another finger or the keyboard while a drag goes on,
+              // the menu follows the selection from blank cells to text.
+              final drag = await startDrag(tester, cell(20, 8));
+              await pressMenuButton(tester);
+              expect(snippetItem, findsNothing);
+              await drag.moveTo(cell(4, 10));
+              await tester.pump();
+              expect(snippetItem, findsOneWidget);
+              controller().clearSelection();
+              await tester.pump();
+              expect(snippetItem, findsNothing);
+              await pressMenuButton(tester);
+              await drag.up();
+              await _settle(tester);
+
+              Future<bool> offersFor(CellOffset from, CellOffset to) async {
+                controller().setSelection(
+                  terminal.buffer.createAnchorFromOffset(from),
+                  terminal.buffer.createAnchorFromOffset(to),
+                );
+                await tester.pump();
+                return menuOffersSnippet(tester);
+              }
+
+              // Rows 20 and 21 hold "row 20" and "row 21", rows from 70 on
+              // hold nothing.
+              terminal.write('\r\n' * 40);
+              await tester.pump();
+              expect(
+                await offersFor(
+                  const CellOffset(30, 20),
+                  const CellOffset(40, 20),
+                ),
+                isFalse,
+                reason: 'the blank end of a row',
+              );
+              expect(
+                await offersFor(
+                  const CellOffset(2, 70),
+                  const CellOffset(5, 90),
+                ),
+                isFalse,
+                reason: 'blank rows',
+              );
+              expect(
+                await offersFor(
+                  const CellOffset(30, 20),
+                  const CellOffset(3, 21),
+                ),
+                isTrue,
+                reason: 'text after blank cells',
+              );
+              final rows = terminal.buffer.lines.length;
+              expect(
+                await offersFor(
+                  const CellOffset(0, 0),
+                  CellOffset(0, rows - 1),
+                ),
+                isTrue,
+                reason: 'everything',
+              );
+
+              // Nothing tells the screen that output pushed a selection out
+              // of the scrollback.
+              expect(
+                await offersFor(
+                  const CellOffset(0, 20),
+                  const CellOffset(6, 20),
+                ),
+                isTrue,
+              );
+              terminal.write('\r\n' * terminal.maxLines);
+              await tester.pump();
+              expect(controller().selection, isNull);
+              expect(await menuOffersSnippet(tester), isFalse);
+              terminal.write('text');
+              await tester.pump();
+              final last = terminal.buffer.absoluteCursorY;
+              expect(
+                await offersFor(CellOffset(0, last), CellOffset(4, last)),
+                isTrue,
+                reason: 'the next selection',
+              );
+            },
+            variant: variant,
+          );
+        }
+
+        testWidgets(
+          'leaves nothing for a rebuild to update',
+          (tester) async {
+            final semantics = tester.ensureSemantics();
+            await pumpRows(
+              tester,
+              defaultTargetPlatform == TargetPlatform.macOS
+                  ? _SelectionOwner.desktopTerminal
+                  : _SelectionOwner.phone,
+              rows: 200,
+            );
+            final drag = await startDrag(tester, cell(0, 8));
+            for (final row in [10, 14, 11]) {
+              await drag.moveTo(cell(4, row));
+              await tester.pump();
+            }
+            await drag.up();
+            await _settle(tester);
+
+            String semanticsTree() => tester
+                .binding
+                .renderViews
+                .single
+                .owner!
+                .semanticsOwner!
+                .rootSemanticsNode!
+                .toStringDeep();
+            final afterDrag = semanticsTree();
+            screenBuilds = 0;
+            tester.element(find.byType(TerminalScreen)).markNeedsBuild();
+            await _settle(tester);
+            expect(screenBuilds, greaterThan(0));
+            expect(semanticsTree(), afterDrag);
+
+            await pressMenuButton(tester);
+            expect(find.semantics.byLabel('Create snippet'), findsOne);
+            semantics.dispose();
+          },
+          variant: const TargetPlatformVariant({
+            TargetPlatform.android,
+            TargetPlatform.iOS,
+            TargetPlatform.macOS,
+          }),
+        );
+
+        testWidgets('survives a dropped connection', (tester) async {
+          await pumpRows(tester, _SelectionOwner.phone, rows: 60);
+          final drag = await startDrag(tester, cell(0, 8));
+          unawaited(
+            ProviderScope.containerOf(
+              tester.element(find.byType(TerminalScreen)),
+            ).read(activeSessionsProvider.notifier).disconnect(7),
+          );
+          await tester.pump();
+          await drag.moveTo(cell(4, 10));
+          await tester.pump();
+          await drag.up();
+          await _settle(tester);
+          expect(find.text('Connection closed'), findsOneWidget);
+          expect(
+            terminal.buffer.getText(controller().selection),
+            allOf(startsWith('row'), contains('\n')),
+          );
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets('ends when the window changes', (tester) async {
+          const sessionName = 'work';
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: sessionName,
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          const shell = TmuxWindow(
+            index: 0,
+            name: 'shell',
+            isActive: true,
+            id: '@0',
+          );
+          const logs = TmuxWindow(
+            index: 1,
+            name: 'logs',
+            isActive: false,
+            id: '@1',
+          );
+          final muxFixture =
+              createMuxFixture(
+                  _MockTmuxService(),
+                  _MockMonkeyMuxService(),
+                  sessionName,
+                )
+                ..stubPrefetch()
+                ..stubForegroundClient()
+                ..stubWindows(() => const [shell, logs])
+                ..stubWindowEvents()
+                ..stubPaneContext()
+                ..stubThemeRefresh();
+          session.terminal!.write('row\r\n' * 60);
+          await muxFixture.pump(tester);
+          await _settle(tester);
+          observe(tester);
+
+          final drag = await startDrag(tester, cell(0, 8));
+          muxFixture.windowEvents.add(
+            TmuxWindowListEvent([
+              shell.copyWith(isActive: false),
+              logs.copyWith(isActive: true),
+            ]),
+          );
+          await tester.pump();
+          await tester.pump();
+          expect(controller().selection, isNull);
+          await drag.up();
+          await _settle(tester);
+          expect(await menuOffersSnippet(tester), isFalse);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      });
 
       testWidgets('browse files ignores duplicate taps while SFTP is opening', (
         tester,
