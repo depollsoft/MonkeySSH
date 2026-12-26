@@ -47,7 +47,7 @@ query($owner: String!, $repo: String!, $number: Int!, $threads: String, $checks:
         headCommit { oid statusCheckRollup { contexts(first: 100, after: $queue) {
           pageInfo { hasNextPage endCursor }
           nodes { ... on CheckRun {
-          databaseId name status conclusion startedAt detailsUrl checkSuite { workflowRun { databaseId createdAt workflow { name } } }
+          databaseId name status conclusion startedAt detailsUrl checkSuite { workflowRun { databaseId createdAt runAttempt workflow { name } } }
         } }
         } } }
       }
@@ -60,7 +60,7 @@ query($owner: String!, $repo: String!, $number: Int!, $threads: String, $checks:
       commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100, after: $checks) {
         pageInfo { hasNextPage endCursor }
         nodes { ... on CheckRun {
-          databaseId name status conclusion startedAt detailsUrl checkSuite { workflowRun { databaseId createdAt workflow { name } } }
+          databaseId name status conclusion startedAt detailsUrl checkSuite { workflowRun { databaseId createdAt runAttempt workflow { name } } }
         } }
       } } } } }
       timelineItems(last: 50, itemTypes: [LABELED_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
@@ -178,12 +178,13 @@ def ci_state(pr: dict, now: datetime) -> tuple[str, list[dict]]:
     jobs = current_run(pr)
     asked = max((event['createdAt'] for event in events(pr, 'LabeledEvent') if event['label']['name'] == 'ready-for-ci'), default='')
     # A downstream job of the old attempt may start after a new label.
-    # A failed-job rerun can reuse Detect Changes, so look() also checks
-    # the run's own start time when the label and jobs straddle each other.
+    # The Actions API identifies retries even when they reuse Detect Changes.
     started = min((last_start([job]) for job in jobs), default='')
-    if pr.get('attemptStart'):
+    if jobs and jobs[0]['checkSuite']['workflowRun'].get('runAttempt') == 1:
+        started = jobs[0]['checkSuite']['workflowRun']['createdAt']
+    if 'attemptJobs' in pr:
+        jobs = pr['attemptJobs']
         started = pr['attemptStart']
-        jobs = [job for job in jobs if job['status'] != 'COMPLETED' or last_start([job]) >= started]
     if 'ready-for-ci' in [label['name'] for label in pr['labels']['nodes']] and (
             not jobs or started < asked):
         stuck = asked and now - datetime.fromisoformat(asked.replace('Z', '+00:00')) > LABEL_PATIENCE
@@ -195,7 +196,9 @@ def ci_state(pr: dict, now: datetime) -> tuple[str, list[dict]]:
     gate = next((job for job in jobs if job['name'] == 'CI'), None)
     if jobs and any(job['status'] != 'COMPLETED' for job in jobs):
         return 'running', []
-    if jobs and not gate and not any(job['conclusion'] == 'CANCELLED' for job in jobs):
+    if any(job['conclusion'] == 'CANCELLED' for job in jobs):
+        return 'not started', []
+    if jobs and not gate:
         return 'running', []
     # A cancelled run ends with a skipped gate.
     return ('passed' if gate and gate['conclusion'] == 'SUCCESS' else 'not started'), []
@@ -259,7 +262,7 @@ def assess(pr: dict, number: int, queue_run: dict | None = None, now: datetime |
     facts += [f'review of this head: {"done" if reviewed else "not in yet"}, {len(threads)} open threads', f'CI on this head: {ci}']
     if pr['mergeQueueEntry']:
         facts.append(f'merge queue: {pr["mergeQueueEntry"]["state"].lower()}, position {pr["mergeQueueEntry"]["position"]}')
-        queued = current_run({'checks': pr.get('queue', [])})
+        queued = pr['attemptJobs'] if 'attemptJobs' in pr else current_run({'checks': pr.get('queue', [])})
         errors = [j for j in queued if j['conclusion'] in FAILED]
         if errors or pr['mergeQueueEntry']['state'] == 'UNMERGEABLE':
             return failure('The merge queue run failed.', [j for j in errors if j['name'] != 'CI'] or errors, facts)
@@ -307,18 +310,38 @@ def dropped(pr: dict) -> dict | None:
     return next((event for event in reversed(events(pr, 'RemovedFromMergeQueueEvent')) if tested(event) == pr['headRefOid']), None)
 
 
+def read_attempt(pr: dict) -> None:
+    """While a rerun starts, the rollup mixes fresh jobs with failures from the last attempt."""
+    queued = pr['mergeQueueEntry']
+    jobs = current_run({'checks': pr.get('queue', [])} if queued else pr)
+    if not jobs:
+        return
+    run = jobs[0]['checkSuite']['workflowRun']
+    attempt = run.get('runAttempt') or 1
+    if attempt == 1:
+        return
+    path = f'repos/{{owner}}/{{repo}}/actions/runs/{run["databaseId"]}/attempts/{attempt}'
+    metadata = json.loads(gh('api', path))
+    pages = json.loads(gh('api', '--paginate', '--slurp', f'{path}/jobs?per_page=100'))
+    selected = [
+        {'databaseId': job['id'], 'name': job['name'], 'detailsUrl': job['html_url'],
+         'status': job['status'].upper(), 'conclusion': (job['conclusion'] or '').upper()}
+        for page in pages for job in page['jobs']
+        if job['run_attempt'] == attempt and job['name'] != 'Clear ready-for-ci label'
+    ]
+    if not any(j['name'] == 'CI' for j in selected):
+        # There can be a gap before the first job, or a cancellation with no gate.
+        selected.append({'name': 'CI', 'status': metadata['status'].upper(),
+                         'conclusion': (metadata['conclusion'] or '').upper(),
+                         'detailsUrl': metadata['html_url']})
+    pr['attemptJobs'] = selected
+    pr['attemptStart'] = metadata.get('run_started_at') or ''
+
+
 def look(number: int) -> Status:
     pr = fetch(number)
-    if pr['state'] == 'OPEN' and not pr['mergeQueueEntry'] and any(
-            label['name'] == 'ready-for-ci' for label in pr['labels']['nodes']):
-        jobs = current_run(pr)
-        asked = max((event['createdAt'] for event in events(pr, 'LabeledEvent')
-                     if event['label']['name'] == 'ready-for-ci'), default='')
-        if jobs and jobs[0]['checkSuite']['workflowRun']['createdAt'] < asked <= last_start(jobs):
-            run_id = jobs[0]['checkSuite']['workflowRun']['databaseId']
-            run = json.loads(gh('api', f'repos/{{owner}}/{{repo}}/actions/runs/{run_id}'))
-            if run.get('run_attempt', 1) > 1:
-                pr['attemptStart'] = run.get('run_started_at')
+    if pr['state'] == 'OPEN':
+        read_attempt(pr)
     removed = dropped(pr) if pr['state'] == 'OPEN' and not pr['mergeQueueEntry'] else None
     if not removed:
         return assess(pr, number)

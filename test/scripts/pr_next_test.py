@@ -234,9 +234,33 @@ class FetchTest(unittest.TestCase):
     def test_rerun_can_reuse_detect_changes_from_before_the_label(self):
         checks = [check('Detect Changes'), check('Tests', hour=3), check('CI', hour=3)]
         pr = pull(checks=checks, labels=READY, events=[labelled(2)])
-        retry = json.dumps({'run_attempt': 2, 'run_started_at': '2026-01-02T03:00:00Z'})
-        with mock.patch.object(pr_next, 'fetch', return_value=pr), mock.patch.object(pr_next, 'gh', return_value=retry):
-            self.assertEqual(pr_next.look(7).code, 0)
+        for job in checks:
+            job['checkSuite']['workflowRun']['runAttempt'] = 2
+        status = self.retry_status(pr, 'completed', 'success')
+        self.assertEqual(status.code, 0)
+
+    def retry_status(self, pr, state, conclusion):
+        retry = json.dumps({'run_started_at': '2026-01-02T03:00:00Z', 'status': state,
+                            'conclusion': conclusion, 'html_url': 'https://ci/1'})
+        job = dict(id=11, name='Test A', run_attempt=2, status=state, conclusion=conclusion, html_url='https://ci/1/a')
+        pages = json.dumps([{'jobs': [job]}])
+        with mock.patch.object(pr_next, 'fetch', return_value=pr), mock.patch.object(pr_next, 'gh', side_effect=[retry, pages]):
+            return pr_next.look(7)
+
+    def test_retried_job_supersedes_the_old_failure_of_a_second_job(self):
+        jobs = [check('Test A', 'IN_PROGRESS', None), check('Test B', conclusion='FAILURE'),
+                check('CI', conclusion='FAILURE')]
+        for job in jobs:
+            job['checkSuite']['workflowRun']['runAttempt'] = 2
+        for queued in (False, True):
+            pr = (pull(mergeQueueEntry={'position': 1, 'state': 'AWAITING_CHECKS'}, queue=jobs)
+                  if queued else pull(checks=jobs))
+            self.assertTrue(self.retry_status(pr, 'in_progress', None).waiting)
+            self.assertEqual(self.retry_status(pr, 'completed', 'failure').code, 1)
+
+    def test_cancelled_before_start_cannot_reuse_a_successful_gate(self):
+        jobs = [dict(check('Tests', conclusion='CANCELLED'), startedAt=None), check('CI')]
+        self.assertIn('--add-label', pr_next.assess(pull(checks=jobs), 7).next)
 
     def test_reads_every_page_of_threads(self):
         thread = pull(threads=1)['reviewThreads']['nodes'][0]
