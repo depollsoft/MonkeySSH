@@ -406,12 +406,19 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
       );
     }
 
+    final keepsParts = !_isTextJoined(
+      [..._finalizedBlocks, ..._trailingBlocks].expand((block) => block.nodes),
+      _finalizedBlocks
+          .expand((block) => block.nodes)
+          .followedBy(finalized.followedBy(trailing).expand((nodes) => nodes)),
+    );
     final old = [..._trailingBlocks];
     _trailingBlocks.clear();
     final usedRecognizers = Set<GestureRecognizer>.identity();
     for (final (index, nodes) in finalized.followedBy(trailing).indexed) {
       final _Block block;
-      if (index < old.length && _reuseNodes(old[index].nodes, nodes)) {
+      if (index < old.length &&
+          _reuseNodes(old[index].nodes, nodes, keepsParts: keepsParts)) {
         block = old[index];
       } else {
         final children = _builder.build(nodes);
@@ -460,15 +467,19 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
 
 /// Whether [next] shows the same as [old].
 ///
-/// Puts each node of [old] that [next] repeats in the same place back into
-/// [next], because [MarkdownBuilder] finds the widgets of an element by its
-/// identity.
-bool _reuseNodes(List<md.Node>? old, List<md.Node>? next) {
+/// If [keepsParts], puts each node of [old] that [next] repeats in the same
+/// place back into [next], because [MarkdownBuilder] finds the widgets of an
+/// element by its identity.
+bool _reuseNodes(
+  List<md.Node>? old,
+  List<md.Node>? next, {
+  required bool keepsParts,
+}) {
   if (old == null || next == null) return old == next;
   var same = old.length == next.length;
   for (var i = 0; i < old.length && i < next.length; i++) {
-    if (_reuseNode(old[i], next[i])) {
-      next[i] = old[i];
+    if (_reuseNode(old[i], next[i], keepsParts: keepsParts)) {
+      if (keepsParts) next[i] = old[i];
     } else {
       same = false;
     }
@@ -476,11 +487,45 @@ bool _reuseNodes(List<md.Node>? old, List<md.Node>? next) {
   return same;
 }
 
-bool _reuseNode(md.Node old, md.Node next) {
+bool _reuseNode(md.Node old, md.Node next, {required bool keepsParts}) {
   if (old is md.Element && next is md.Element) {
     return old.tag == next.tag &&
         mapEquals(old.attributes, next.attributes) &&
-        _reuseNodes(old.children, next.children);
+        _reuseNodes(old.children, next.children, keepsParts: keepsParts);
   }
   return old is md.Text && next is md.Text && old.text == next.text;
+}
+
+/// Whether [next] is the first to have a second text next to the one of [old].
+///
+/// A screen reader finds the only text of a reply as part of the reply, and
+/// each of several texts by itself. Flutter 3.50.1 moves a text with a link to
+/// the wrong place when that changes, unless its widget is new.
+bool _isTextJoined(Iterable<md.Node> old, Iterable<md.Node> next) =>
+    _countTexts(old, countsCode: false) < 2 &&
+    _countTexts(next, countsCode: true) > _countTexts(old, countsCode: true);
+
+/// The number of texts in [nodes], without those in tables, whose cells a
+/// screen reader always finds by themselves.
+int _countTexts(Iterable<md.Node> nodes, {required bool countsCode}) {
+  var count = 0;
+  var hasInlineText = false;
+  for (final node in nodes) {
+    switch (node) {
+      case md.Element(tag: 'table'):
+        break;
+      case md.Element(tag: 'pre'):
+        if (countsCode) count++;
+      case md.Element(
+        tag: 'ul' || 'ol' || 'li' || 'blockquote' || 'section',
+        :final children,
+      ):
+        count += _countTexts(children ?? const [], countsCode: countsCode);
+      case md.Element(tag: 'p' || 'h1' || 'h2' || 'h3' || 'h4' || 'h5' || 'h6'):
+        count++;
+      default:
+        hasInlineText = hasInlineText || node.textContent.trim().isNotEmpty;
+    }
+  }
+  return hasInlineText ? count + 1 : count;
 }

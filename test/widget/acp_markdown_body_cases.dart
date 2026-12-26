@@ -269,8 +269,8 @@ final _identities = RegExp('#[0-9a-f]+| NEEDS-PAINT');
   void read(SemanticsNode node, int depth) {
     if (depth > 0) {
       final data = node.getSemanticsData();
-      // Not node.transform: Flutter leaves it stale on the only text of a
-      // container, when that text has a link and a second one follows it.
+      // Not node.transform: when a second block follows the only one of a
+      // reply, Flutter can leave it stale on a text with a link.
       semantics
         ..write('$depth ${node.rect} ${data.label} ${data.value} ')
         ..write('${data.flagsCollection.toStrings()} ${data.actions} ')
@@ -498,6 +498,66 @@ void registerWidgetAcpMarkdownBodyTests() {
         final semantics = tester.ensureSemantics();
         for (final data in [before, after, before]) {
           await _expectAsNew(tester, const ValueKey(0), data);
+        }
+        semantics.dispose();
+      });
+    }
+
+    for (final (what, before, more) in [
+      ('item', '- see [a](/x) now', '\n- more'),
+      ('task', '- [ ] see [a](/x) now', '\n- [ ] more'),
+      ('item before code', '- see [a](/x) now', '\n  ```\n  more'),
+      ('nested item', '- > - see [a](/x) now', '\n  > - more'),
+      ('paragraph in an item', '- see [a](/x) now\n\n  b', '\n\n  more'),
+      ('paragraph in a quote', '> see [a](/x) now', '\n>\n> more'),
+    ]) {
+      testWidgets('leaves the only $what in place for a screen reader when '
+          'more streams in', (tester) async {
+        final semantics = tester.ensureSemantics();
+        Future<List<String>> places(Key key, String data) async {
+          await tester.pumpWidget(
+            _app(
+              Semantics(
+                key: const ValueKey('reply'),
+                container: true,
+                child: _Harness(key: key, data: data),
+              ),
+            ),
+          );
+          final places = <String>[];
+          void read(SemanticsNode node, Matrix4 above) {
+            final transform = above.multiplied(
+              node.transform ?? Matrix4.identity(),
+            );
+            final place = MatrixUtils.transformRect(transform, node.rect);
+            places.add('$place ${node.label} ${node.value}');
+            for (final child in node.debugListChildrenInOrder(
+              DebugSemanticsDumpOrder.traversalOrder,
+            )) {
+              read(child, transform);
+            }
+          }
+
+          read(
+            tester
+                .renderObject(find.byKey(const ValueKey('reply')))
+                .debugSemantics!,
+            Matrix4.identity(),
+          );
+          return places;
+        }
+
+        final grown = [
+          for (var end = 0; end <= more.length; end++)
+            await places(
+              const ValueKey('grown'),
+              '$before${more.substring(0, end)}',
+            ),
+        ];
+        expect(grown.last.join(), contains('more'));
+        for (var end = 0; end <= more.length; end++) {
+          final data = '$before${more.substring(0, end)}';
+          expect(grown[end], await places(UniqueKey(), data), reason: data);
         }
         semantics.dispose();
       });
