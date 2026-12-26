@@ -420,10 +420,6 @@ class SyncCipher {
     return clear;
   }
 
-  /// Encrypts a complete revision with a fresh nonce.
-  Future<Uint8List> seal(String name, SyncLibrary records) =>
-      sealMessage(name, records);
-
   /// Seals a protocol message, including the authenticated schema negotiation.
   Future<Uint8List> sealMessage(
     String name,
@@ -437,10 +433,6 @@ class SyncCipher {
     );
     return box.concatenation();
   }
-
-  /// Authenticates the direction and step before returning any data.
-  Future<SyncLibrary> open(String name, Uint8List bytes) async =>
-      decodeLibrary(await openMessage(name, bytes));
 
   /// Opens one frame. Schema information is trusted only after authentication.
   Future<SyncFields> openMessage(String name, Uint8List bytes) async {

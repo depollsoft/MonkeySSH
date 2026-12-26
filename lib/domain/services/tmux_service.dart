@@ -173,7 +173,7 @@ class TmuxService implements RemoteMultiplexerService {
         extraFlags: extraFlags,
         priority: SshExecPriority.low,
       );
-      return parseTmuxVersionOutput(output);
+      return trimmedOrNull(output.trimRight().split('\n').last);
     } on Object catch (error) {
       DiagnosticsLogService.instance.debug(
         'tmux.query',
@@ -264,10 +264,11 @@ class TmuxService implements RemoteMultiplexerService {
     }
   }
 
-  // ── Detection ──────────────────────────────────────────────────────────
-
-  /// Returns the tmux session attached to the primary SSH terminal, if any.
-  Future<String?> foregroundSessionName(
+  /// Returns the name of the tmux session attached to this terminal.
+  ///
+  /// This does not infer a session from arbitrary attached tmux clients on the
+  /// host; those may belong to other SSH logins.
+  Future<String?> currentSessionName(
     SshSession session, {
     String? extraFlags,
   }) async {
@@ -581,42 +582,6 @@ class TmuxService implements RemoteMultiplexerService {
     return request;
   }
 
-  /// Returns the name of the tmux session attached to this terminal.
-  ///
-  /// This does not infer a session from arbitrary attached tmux clients on the
-  /// host; those may belong to other SSH logins.
-  Future<String?> currentSessionName(
-    SshSession session, {
-    String? extraFlags,
-  }) async {
-    DiagnosticsLogService.instance.debug(
-      'tmux.query',
-      'current_session_start',
-      fields: {'connectionId': session.connectionId},
-    );
-    final foregroundName = await foregroundSessionName(
-      session,
-      extraFlags: extraFlags,
-    );
-    if (foregroundName != null) {
-      DiagnosticsLogService.instance.info(
-        'tmux.query',
-        'current_session_foreground',
-        fields: {'connectionId': session.connectionId},
-      );
-      return foregroundName;
-    }
-
-    DiagnosticsLogService.instance.info(
-      'tmux.query',
-      'current_session_unavailable',
-      fields: {'connectionId': session.connectionId},
-    );
-    return null;
-  }
-
-  // ── Window queries ─────────────────────────────────────────────────────
-
   /// Lists all windows in the given tmux [sessionName].
   @override
   Future<List<TmuxWindow>> listWindows(
@@ -685,7 +650,6 @@ class TmuxService implements RemoteMultiplexerService {
       sessionName,
       'list-panes -s -t $quotedName -F ${shellEscapePosix('#{pane_pid}')}',
       extraFlags: extraFlags,
-      forceUtf8: true,
     );
     return parseTmuxPanePids(output);
   }
@@ -728,7 +692,6 @@ class TmuxService implements RemoteMultiplexerService {
         'list-windows -t $quotedName -F '
         '${shellEscapePosix(_tmuxWindowSubscriptionFormat)}',
         extraFlags: extraFlags,
-        forceUtf8: true,
       );
       final parsedWindows = _parseLines(
         output,
@@ -790,7 +753,7 @@ class TmuxService implements RemoteMultiplexerService {
       if (allowCachedFallback &&
           cachedWindows != null &&
           cachedWindows.isNotEmpty &&
-          shouldUseCachedTmuxWindowsAfterListFailure(error)) {
+          shouldTreatTmuxExecChannelAsUnavailable(error)) {
         DiagnosticsLogService.instance.warning(
           'tmux.query',
           'list_windows_cached_after_failure',
@@ -1288,14 +1251,10 @@ class TmuxService implements RemoteMultiplexerService {
   void _applyActiveAgentSessionMetadataToCachedWindows(
     int connectionId,
     Map<int, _ActiveAgentSessionMetadata> metadataByPanePid, {
-    Set<int>? refreshedPanePids,
+    required Set<int> refreshedPanePids,
   }) {
     final state = _connectionStates[connectionId];
-    if (state == null ||
-        metadataByPanePid.isEmpty &&
-            (refreshedPanePids == null || refreshedPanePids.isEmpty)) {
-      return;
-    }
+    if (state == null) return;
     for (final entry in state.windowSnapshotCache.entries.toList(
       growable: false,
     )) {
@@ -1333,21 +1292,6 @@ class TmuxService implements RemoteMultiplexerService {
       }
     }
   }
-
-  /// Returns the active pane working directory for [sessionName], if tmux
-  /// reports one.
-  @override
-  Future<String?> currentPanePath(
-    SshSession session,
-    String sessionName, {
-    SshExecPriority priority = SshExecPriority.normal,
-    String? extraFlags,
-  }) async => (await currentPaneContext(
-    session,
-    sessionName,
-    priority: priority,
-    extraFlags: extraFlags,
-  ))?.currentPath;
 
   /// Returns active pane metadata for [sessionName], if tmux reports it.
   @override
@@ -1660,8 +1604,6 @@ class TmuxService implements RemoteMultiplexerService {
     );
     return observer.stream;
   }
-
-  // ── Window mutations ───────────────────────────────────────────────────
 
   /// Creates a new window in [sessionName], optionally running [command],
   /// setting a window [name], and/or starting in [workingDirectory].
@@ -2138,7 +2080,6 @@ class TmuxService implements RemoteMultiplexerService {
       'display-message -p -t $target '
       '${shellEscapePosix(_tmuxWindowSubscriptionFormat)}',
       extraFlags: extraFlags,
-      forceUtf8: true,
     );
     _requireState(session.connectionId, state);
     final parsedLiveWindow = _parseLines(
@@ -2308,8 +2249,6 @@ class TmuxService implements RemoteMultiplexerService {
       },
     );
   }
-
-  // ── Helpers ────────────────────────────────────────────────────────────
 
   bool _isExecSessionClosed(SshSession session) =>
       (_deadExecSessions[session] ?? false) || session.client.isClosed;
@@ -2720,7 +2659,6 @@ class TmuxService implements RemoteMultiplexerService {
     String sessionName,
     String tmuxCommand, {
     String? extraFlags,
-    bool forceUtf8 = false,
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
     final state = _stateFor(session.connectionId);
@@ -2736,7 +2674,7 @@ class TmuxService implements RemoteMultiplexerService {
     _requireState(session.connectionId, state);
     return _exec(
       session,
-      _tmuxCommand(tmuxCommand, extraFlags: extraFlags, forceUtf8: forceUtf8),
+      _tmuxCommand(tmuxCommand, extraFlags: extraFlags),
       priority: priority,
     );
   }
@@ -3223,21 +3161,12 @@ bool shouldBackOffTmuxExecChannelAfterFailure(Object error) =>
 const _profileFreeTmuxSubcommands = <String>{
   'list-clients',
   'list-windows',
-  'list-sessions',
   'list-panes',
   'select-window',
-  'select-pane',
   'display-message',
-  'has-session',
   'refresh-client',
-  'show-options',
-  'show-option',
   'set-option',
   'kill-window',
-  'kill-session',
-  'kill-pane',
-  'rename-window',
-  'capture-pane',
 };
 
 /// Whether a tmux exec [command] needs the login-shell profile sourced.
@@ -3301,14 +3230,12 @@ bool _isExpectedTmuxOperationError(Object error) =>
     error is SSHChannelOpenError ||
     error is SSHStateError;
 
-bool _shouldTreatTmuxExecChannelAsUnavailable(Object error) =>
+/// Returns whether [error] means the exec channel, not tmux, is unavailable,
+/// so stale tmux windows are safer than failing a refresh.
+@visibleForTesting
+bool shouldTreatTmuxExecChannelAsUnavailable(Object error) =>
     shouldBackOffTmuxExecChannelAfterFailure(error) ||
     error is _TmuxExecChannelCoolingDownException;
-
-/// Returns whether stale tmux windows are safer than failing a refresh.
-@visibleForTesting
-bool shouldUseCachedTmuxWindowsAfterListFailure(Object error) =>
-    _shouldTreatTmuxExecChannelAsUnavailable(error);
 
 /// Resolves the tmux exec channel cooldown after repeated open failures.
 @visibleForTesting
@@ -3346,14 +3273,8 @@ String _diagnosticTmuxCommandKind(String command) {
   if (command.contains('list-windows')) {
     return 'list_windows';
   }
-  if (command.contains('list-sessions')) {
-    return 'list_sessions';
-  }
   if (command.contains('display-message')) {
     return 'display_message';
-  }
-  if (command.contains('has-session')) {
-    return 'has_session';
   }
   if (command.contains('list-clients')) {
     return 'list_clients';
@@ -3376,27 +3297,7 @@ String _diagnosticTmuxCommandKind(String command) {
   if (command.contains('command -v')) {
     return 'tool_detection';
   }
-  if (command.contains('which tmux')) {
-    return 'which_tmux';
-  }
   return 'tmux_exec';
-}
-
-/// Parses a version returned by a tmux version probe.
-@visibleForTesting
-String? parseTmuxVersionOutput(String output) {
-  for (final line in const LineSplitter().convert(output).reversed) {
-    final trimmed = line.trim();
-    if (trimmed.isEmpty) {
-      continue;
-    }
-    final match = RegExp(
-      r'^tmux\s+(.+)$',
-      caseSensitive: false,
-    ).firstMatch(trimmed);
-    return match?.group(1)?.trim() ?? trimmed;
-  }
-  return null;
 }
 
 String _buildForegroundTmuxSessionCommand({String? extraFlags}) {
@@ -3670,11 +3571,9 @@ String _buildTmuxSetPaneColoursCommand(
 }
 
 String _buildTmuxSetPaneColourSubcommand(int index, TerminalThemeData theme) {
-  final color = terminalThemePaletteColor(theme, index);
-  if (color == null) {
-    throw ArgumentError.value(index, 'index', 'Expected ANSI color index 0-15');
-  }
-  final hexColor = formatTerminalThemeRgbHex(color);
+  final hexColor = formatTerminalThemeRgbHex(
+    terminalThemePaletteColor(theme, index)!,
+  );
   final optionName = shellEscapePosix('pane-colours[$index]');
   return r'set-option -p -t "$pane" '
       '$optionName ${shellEscapePosix(hexColor)}';
@@ -3704,25 +3603,21 @@ String _buildTmuxProvideClientThemeReportsCommand(
   TerminalThemeData theme, {
   String? extraFlags,
 }) {
-  final reports = [
-    buildTerminalThemeModeReport(isDark: theme.isDark),
-    buildTerminalThemeRefreshReports(theme),
-  ].where((report) => report.isNotEmpty).toList(growable: false);
-  if (reports.isEmpty) {
-    return '';
-  }
-
-  final refreshReports = reports
-      .map((report) {
-        final reportCommand = TmuxService._tmuxCommand(
-          '${r'refresh-client -t "$client" -r "$pane":'}'
-          '${shellEscapePosix(report)}',
-          extraFlags: extraFlags,
-          forceUtf8: true,
-        );
-        return '$reportCommand 2>/dev/null || true;';
-      })
-      .join(' ');
+  final refreshReports =
+      [
+            buildTerminalThemeModeReport(isDark: theme.isDark),
+            buildTerminalThemeRefreshReports(theme),
+          ]
+          .map((report) {
+            final reportCommand = TmuxService._tmuxCommand(
+              '${r'refresh-client -t "$client" -r "$pane":'}'
+              '${shellEscapePosix(report)}',
+              extraFlags: extraFlags,
+              forceUtf8: true,
+            );
+            return '$reportCommand 2>/dev/null || true;';
+          })
+          .join(' ');
 
   return r'printf "%s\n" "$flutty_theme_report_clients" | '
       'while IFS= read -r client; do '
@@ -3782,30 +3677,21 @@ String? resolveTmuxClientFlagsFromExtraFlags(String? extraFlags) {
       continue;
     }
     if (token.length > 2) {
-      clientFlags.add(_buildReusableTmuxClientFlag(token));
+      clientFlags.add(
+        '${token.substring(0, 2)} ${shellEscapePosixPath(token.substring(2))}',
+      );
       continue;
     }
     if (index + 1 >= tokens.length ||
         _isTmuxCommandSeparatorToken(tokens[index + 1])) {
       continue;
     }
-    clientFlags.add(
-      '$token ${_shellQuoteReusableTmuxClientFlagValue(tokens[index + 1])}',
-    );
+    clientFlags.add('$token ${shellEscapePosixPath(tokens[index + 1])}');
     index++;
   }
 
   return clientFlags.isEmpty ? null : clientFlags.join(' ');
 }
-
-String _buildReusableTmuxClientFlag(String tokenValue) {
-  final flag = tokenValue.substring(0, 2);
-  final value = tokenValue.substring(2);
-  return '$flag ${_shellQuoteReusableTmuxClientFlagValue(value)}';
-}
-
-String _shellQuoteReusableTmuxClientFlagValue(String value) =>
-    shellEscapePosixPath(value);
 
 bool _isReusableTmuxClientFlag(String value) {
   if (value == '-S' || value == '-L' || value == '-f') {
@@ -4533,10 +4419,7 @@ class _TmuxWindowChangeObserver {
   }
 
   void _completeActiveControlCommand() {
-    final request = _activeControlCommand;
-    if (request == null) {
-      return;
-    }
+    final request = _activeControlCommand!;
     _activeControlCommand = null;
     final output = request.output.toString().trimRight();
     DiagnosticsLogService.instance.debug(
@@ -4553,10 +4436,7 @@ class _TmuxWindowChangeObserver {
   }
 
   void _failActiveControlCommand(Object error, StackTrace stackTrace) {
-    final request = _activeControlCommand;
-    if (request == null) {
-      return;
-    }
+    final request = _activeControlCommand!;
     _activeControlCommand = null;
     DiagnosticsLogService.instance.warning(
       'tmux.control',
@@ -4656,7 +4536,7 @@ class _TmuxWindowChangeObserver {
       ),
     );
     _scheduleRestart(
-      channelOpenFailure: _shouldTreatTmuxExecChannelAsUnavailable(error),
+      channelOpenFailure: shouldTreatTmuxExecChannelAsUnavailable(error),
     );
   }
 
@@ -4828,7 +4708,6 @@ class _TmuxWindowChangeObserver {
   Future<void> dispose() => _disposeFuture ??= _dispose();
 
   Future<void> _dispose() async {
-    if (_disposed) return;
     DiagnosticsLogService.instance.info(
       'tmux.watch',
       'dispose',
@@ -4899,7 +4778,6 @@ class _TmuxWindowSwitchActivitySuppression {
     TmuxWindow window, {
     required bool captureSyntheticActivity,
   }) {
-    if (!_matchesTarget(window)) return window;
     final activity = window.lastActivityEpochSeconds;
     if (activity == null ||
         (baselineActivityEpochSeconds != null &&
@@ -4931,13 +4809,6 @@ final tmuxServiceProvider = Provider<TmuxService>(
   (ref) => TmuxService(monkeyMux: ref.watch(monkeyMuxServiceProvider)),
 );
 
-/// Maps a binary's basename (e.g. `claude`) to the matching [AgentLaunchTool],
-/// or `null` if it does not correspond to a supported CLI.
-AgentLaunchTool? agentToolForBinaryName(String binaryName) {
-  final basename = binaryName.trim().split(RegExp(r'[\\/]')).last;
-  return agentLaunchToolForCommandName(basename);
-}
-
 /// Builds the shell command used by [TmuxService.detectInstalledAgentTools]
 /// to resolve agent CLI binaries on a remote host.
 ///
@@ -4955,33 +4826,32 @@ AgentLaunchTool? agentToolForBinaryName(String binaryName) {
 ///   [remoteFallbackPathPrefix] even if shell startup skips them without a TTY.
 /// - Falls back to `/bin/sh` if `$SHELL` is unset, and tolerates missing tools.
 @visibleForTesting
-String buildAgentToolDetectionCommand({AgentLaunchTool? tool}) {
+String buildAgentToolDetectionCommand() {
   final binaries =
-      (tool == null ? AgentLaunchTool.values : [tool])
+      AgentLaunchTool.values
           .expand((t) => t.candidateCommandNames)
           .toSet()
           .toList()
         ..sort();
-  final lookup = binaries.contains('cursor-agent')
-      ? r'if [ "$c" = cursor-agent ]; then '
-            'p=; '
-            r'if [ -n "$PATH" ]; then '
-            r'__fl_d="$PATH:"; '
-            r'while [ -n "$__fl_d" ]; do '
-            r'__fl_dir=${__fl_d%%:*}; __fl_d=${__fl_d#*:}; '
-            r'case "$__fl_dir" in /*) ;; *) continue;; esac; '
-            r'__fl_cand="${__fl_dir%/}/$c"; '
-            r'[ -f "$__fl_cand" ] && [ -x "$__fl_cand" ] || continue; '
-            r'__fl_t="$__fl_cand"; __fl_h=0; '
-            r'while [ -L "$__fl_t" ] && [ "$__fl_h" -lt 16 ]; do '
-            r'__fl_l=$(readlink "$__fl_t" 2>/dev/null) || break; '
-            r'case "$__fl_l" in /*) __fl_t="$__fl_l";; *) __fl_t="${__fl_t%/*}/$__fl_l";; esac; '
-            r'__fl_h=$((__fl_h + 1)); done; '
-            r'case "$__fl_cand:$__fl_t" in */.grok/*|*/agent-host|*/agent-host-*|*/agent-host:*) continue;; esac; '
-            r'p="$__fl_cand"; break; '
-            'done; fi; '
-            r'else p=$(command -v "$c" 2>/dev/null || true); fi; '
-      : r'p=$(command -v "$c" 2>/dev/null || true); ';
+  const lookup =
+      r'if [ "$c" = cursor-agent ]; then '
+      'p=; '
+      r'if [ -n "$PATH" ]; then '
+      r'__fl_d="$PATH:"; '
+      r'while [ -n "$__fl_d" ]; do '
+      r'__fl_dir=${__fl_d%%:*}; __fl_d=${__fl_d#*:}; '
+      r'case "$__fl_dir" in /*) ;; *) continue;; esac; '
+      r'__fl_cand="${__fl_dir%/}/$c"; '
+      r'[ -f "$__fl_cand" ] && [ -x "$__fl_cand" ] || continue; '
+      r'__fl_t="$__fl_cand"; __fl_h=0; '
+      r'while [ -L "$__fl_t" ] && [ "$__fl_h" -lt 16 ]; do '
+      r'__fl_l=$(readlink "$__fl_t" 2>/dev/null) || break; '
+      r'case "$__fl_l" in /*) __fl_t="$__fl_l";; *) __fl_t="${__fl_t%/*}/$__fl_l";; esac; '
+      r'__fl_h=$((__fl_h + 1)); done; '
+      r'case "$__fl_cand:$__fl_t" in */.grok/*|*/agent-host|*/agent-host-*|*/agent-host:*) continue;; esac; '
+      r'p="$__fl_cand"; break; '
+      'done; fi; '
+      r'else p=$(command -v "$c" 2>/dev/null || true); fi; ';
   final inner =
       'for c in ${binaries.join(' ')}; do '
       '$lookup'
@@ -5006,26 +4876,23 @@ String buildAgentToolDetectionCommand({AgentLaunchTool? tool}) {
 /// It only accepts external commands (`Application` or `ExternalScript`) so
 /// aliases, functions, and cmdlets are not mistaken for installed CLIs.
 @visibleForTesting
-String buildWindowsAgentToolDetectionScript({AgentLaunchTool? tool}) {
+String buildWindowsAgentToolDetectionScript() {
   final names =
-      (tool == null ? AgentLaunchTool.values : [tool])
+      AgentLaunchTool.values
           .expand((t) => t.candidateCommandNames)
           .toSet()
           .toList()
         ..sort();
   final quotedNames = names.map(powerShellSingleQuote).join(',');
-  final hasCursor = names.contains('cursor-agent');
-  final grokHelper = hasCursor
-      ? [
-          r'function __flIsGrok($p){',
-          r'$c=$p;try{$c=[IO.Path]::GetFullPath($p);',
-          r'for($h=0;$h -lt 16;$h++){$i=Get-Item -LiteralPath $c -Force;',
-          r"if($i.LinkType -ne 'SymbolicLink'){break};",
-          r'$t=@($i.Target)[0];if(-not $t){break};',
-          r'$c=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $c -Parent),$t))}}catch{};',
-          r"return (($p + '|' + $c) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|\||$)')};",
-        ].join()
-      : '';
+  final grokHelper = [
+    r'function __flIsGrok($p){',
+    r'$c=$p;try{$c=[IO.Path]::GetFullPath($p);',
+    r'for($h=0;$h -lt 16;$h++){$i=Get-Item -LiteralPath $c -Force;',
+    r"if($i.LinkType -ne 'SymbolicLink'){break};",
+    r'$t=@($i.Target)[0];if(-not $t){break};',
+    r'$c=[IO.Path]::GetFullPath([IO.Path]::Combine((Split-Path $c -Parent),$t))}}catch{};',
+    r"return (($p + '|' + $c) -match '(?i)[\\/]\.grok[\\/]|[\\/]agent-host(?:[.-]|\||$)')};",
+  ].join();
   final defaultLookup = [
     r'$__flCmd=Get-Command -Name $__flName -CommandType Application,ExternalScript -ErrorAction SilentlyContinue|Select-Object -First 1;',
     r'if($__flCmd -eq $null){continue};',
@@ -5033,31 +4900,29 @@ String buildWindowsAgentToolDetectionScript({AgentLaunchTool? tool}) {
     r'if([string]::IsNullOrWhiteSpace($__flPath)){$__flPath=$__flCmd.Source};',
     r'if([string]::IsNullOrWhiteSpace($__flPath)){$__flPath=$__flCmd.Name};',
   ].join();
-  final lookup = hasCursor
-      ? [
-          r"if($__flName -eq 'cursor-agent'){",
-          r"$__flPath='';",
-          r'foreach($__flCmd in @(Get-Command -Name $__flName -All -CommandType Application,ExternalScript -ErrorAction SilentlyContinue)){',
-          r'if($null -eq $__flCmd){continue};',
-          r'$__flCand=$__flCmd.Path;',
-          r'if([string]::IsNullOrWhiteSpace($__flCand)){$__flCand=$__flCmd.Source};',
-          r'if([string]::IsNullOrWhiteSpace($__flCand)){$__flCand=$__flCmd.Name};',
-          r'if([string]::IsNullOrWhiteSpace($__flCand)){continue};',
-          r'if(__flIsGrok $__flCand){continue};',
-          r"if($__flCand -match '\.ps1$'){",
-          r"foreach($__flExt in @('.exe','.cmd','.bat')){",
-          r"$__flAlt=$__flCand -replace '\.ps1$',$__flExt;",
-          r'if((Test-Path -LiteralPath $__flAlt -PathType Leaf) -and -not (__flIsGrok $__flAlt)){',
-          r'$__flCand=$__flAlt;break}}};',
-          r'$__flPath=$__flCand;break}',
-          '}else{',
-          defaultLookup,
-          '};',
-        ].join()
-      : defaultLookup;
+  final lookup = [
+    r"if($__flName -eq 'cursor-agent'){",
+    r"$__flPath='';",
+    r'foreach($__flCmd in @(Get-Command -Name $__flName -All -CommandType Application,ExternalScript -ErrorAction SilentlyContinue)){',
+    r'if($null -eq $__flCmd){continue};',
+    r'$__flCand=$__flCmd.Path;',
+    r'if([string]::IsNullOrWhiteSpace($__flCand)){$__flCand=$__flCmd.Source};',
+    r'if([string]::IsNullOrWhiteSpace($__flCand)){$__flCand=$__flCmd.Name};',
+    r'if([string]::IsNullOrWhiteSpace($__flCand)){continue};',
+    r'if(__flIsGrok $__flCand){continue};',
+    r"if($__flCand -match '\.ps1$'){",
+    r"foreach($__flExt in @('.exe','.cmd','.bat')){",
+    r"$__flAlt=$__flCand -replace '\.ps1$',$__flExt;",
+    r'if((Test-Path -LiteralPath $__flAlt -PathType Leaf) -and -not (__flIsGrok $__flAlt)){',
+    r'$__flCand=$__flAlt;break}}};',
+    r'$__flPath=$__flCand;break}',
+    '}else{',
+    defaultLookup,
+    '};',
+  ].join();
   final body = [
     powerShellProfilePathPreamble,
-    if (grokHelper.isNotEmpty) grokHelper,
+    grokHelper,
     '\$__flNames=@($quotedNames);',
     r'foreach($__flName in $__flNames){',
     lookup,
@@ -5091,7 +4956,7 @@ Set<AgentLaunchTool> parseInstalledAgentTools(String output) {
     if (!_looksLikeResolvedAgentToolPath(line)) continue;
     final normalized = line.replaceAll(r'\', '/');
     final binary = normalized.split('/').last;
-    final tool = agentToolForBinaryName(binary);
+    final tool = agentLaunchToolForCommandName(binary);
     if (tool == AgentLaunchTool.cursorAgent &&
         _isGrokUnifiedToolPath(normalized)) {
       continue;
@@ -6277,7 +6142,7 @@ parseAgentActiveSessionMetadataOutput(String output, Set<int> panePids) {
     final fields = line.split(tmuxWindowFieldSeparator);
     if (fields.length < 5) continue;
 
-    final tool = agentToolForBinaryName(fields[0].trim());
+    final tool = agentLaunchToolForCommandName(fields[0]);
     if (tool == null) continue;
     final sessionId = _activeSessionMetadataField(fields[1]);
     if (sessionId.isEmpty) continue;

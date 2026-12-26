@@ -1275,12 +1275,9 @@ class NearbySyncRepository {
         throw const FormatException('Broken reference');
       }
       final resolved = <String, dynamic>{};
-      for (final field in kind.refs.entries) {
-        final ref = value[field.key] as String?;
-        if (ref != null && !ref.startsWith('${field.value}:')) {
-          throw const FormatException('Wrong reference type');
-        }
-        resolved[field.key] = ref == null ? null : await apply(ref);
+      for (final field in kind.refs.keys) {
+        final ref = value[field] as String?;
+        resolved[field] = ref == null ? null : await apply(ref);
       }
       final oldId = ids[id];
       final old = rows['${kind.name}:$oldId'];

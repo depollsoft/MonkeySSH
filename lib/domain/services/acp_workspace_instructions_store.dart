@@ -18,10 +18,6 @@ class AcpWorkspaceInstructionsStore {
   String _key(int hostId, String cwd) =>
       '${SettingKeys.acpWorkspaceInstructionsPrefix}${jsonEncode([hostId, cwd])}';
 
-  /// Reads the saved instruction text for an absolute working directory.
-  Future<String?> read(int hostId, String cwd) async =>
-      (await readEntry(hostId, cwd))?.text;
-
   /// Reads the saved instructions and mode for an absolute working directory.
   ///
   /// Legacy plain-string entries decode as [AcpSystemPromptMode.append].

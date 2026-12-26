@@ -60,11 +60,12 @@ GitCommandRunner _localRunner({
     }
     bytes.add(chunk);
   }
-  await process.exitCode.timeout(timeout);
+  final exitCode = await process.exitCode.timeout(timeout);
   await stderr;
-  return GitCommandOutput(
+  return (
     stdout: const Utf8Decoder(allowMalformed: true).convert(bytes.takeBytes()),
     truncated: truncated,
+    exitCode: exitCode,
   );
 };
 
@@ -427,12 +428,8 @@ void main() {
       final first = diff.hunks.first;
       expect(first.header, '@@ -1,3 +1,4 @@ void main()');
       expect(first.lines, [' a', '-b', '+B', ' c', '+d']);
-      expect(
-        (first.oldStart, first.oldCount, first.newStart, first.newCount),
-        (1, 3, 1, 4),
-      );
+      expect((first.newStart, first.newCount), (1, 4));
       final second = diff.hunks.last;
-      expect((second.oldStart, second.oldCount), (20, 1));
       expect((second.newStart, second.newCount), (21, 2));
       expect(gitUnchangedLinesBetween(null, first), 0);
       expect(gitUnchangedLinesBetween(first, second), 16);
@@ -527,7 +524,7 @@ void main() {
     });
   });
 
-  group('collectCappedSshExecOutput', () {
+  group('readCappedSshExecOutput', () {
     late MockSessionWithChannel exec;
     late StreamController<Uint8List> stdout;
     late Completer<void> done;
@@ -556,7 +553,7 @@ void main() {
     });
 
     test('returns all output and closes the channel normally', () async {
-      final result = collectCappedSshExecOutput(
+      final result = readCappedSshExecOutput(
         exec,
         stdin: utf8.encode('echo hi\n'),
         maxBytes: 64,
@@ -578,7 +575,7 @@ void main() {
     });
 
     test('stops at the cap and destroys the channel', () async {
-      final result = collectCappedSshExecOutput(
+      final result = readCappedSshExecOutput(
         exec,
         maxBytes: 5,
         timeout: const Duration(seconds: 5),
@@ -592,7 +589,7 @@ void main() {
 
     test('times out and destroys the channel', () async {
       await expectLater(
-        collectCappedSshExecOutput(
+        readCappedSshExecOutput(
           exec,
           maxBytes: 5,
           timeout: const Duration(milliseconds: 10),

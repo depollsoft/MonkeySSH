@@ -2,7 +2,7 @@
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
-import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
+import 'package:monkeyssh/domain/models/agent_catalog.dart';
 
 /// Registers tests from acp_provider_test.dart.
 void registerDomainModelsAcpProviderTests() {
@@ -86,7 +86,7 @@ void registerDomainModelsAcpProviderTests() {
             expect(categories.add(provider.telemetryCategory), isTrue);
             expect(tools.add(provider.tool), isTrue);
             expect(
-              agentLaunchToolForBuiltinAcpProviderId(provider.id),
+              agentToolForBuiltinAcpProviderId(provider.id),
               provider.tool,
             );
             expect(acpBuiltinProviderForTool(provider.tool), provider);
@@ -102,7 +102,7 @@ void registerDomainModelsAcpProviderTests() {
             expect(isAcpAppDefinedProviderId(provider.id), isTrue);
             expect(isAcpCustomProviderId(provider.id), isFalse);
           }
-          expect(agentLaunchToolForBuiltinAcpProviderId('custom-id'), isNull);
+          expect(agentToolForBuiltinAcpProviderId('custom-id'), isNull);
           expect(
             acpProviderIdForAgentLaunchTool(
               AgentLaunchTool.claudeCode,
@@ -126,7 +126,10 @@ void registerDomainModelsAcpProviderTests() {
         expect(acpOpenClawProvider.id, 'builtin:openclaw-acp');
         expect(acpGrokBuildProvider.id, 'builtin:grok-build');
         for (final provider in acpBuiltinProviders) {
-          expect(provider.id.startsWith(acpBuiltinProviderIdPrefix), isTrue);
+          expect(
+            provider.id.startsWith(kAgentBuiltinAcpProviderIdPrefix),
+            isTrue,
+          );
         }
       });
 
@@ -162,7 +165,7 @@ void registerDomainModelsAcpProviderTests() {
         expect(acpHermesProvider.launchCommand.argv, ['hermes', 'acp']);
         expect(
           acpHermesProvider.launchProfileSupport?.discoveryKind,
-          AcpLaunchProfileDiscoveryKind.nestedProfileDirectories,
+          AgentLaunchProfileDiscoveryKind.nestedProfileDirectories,
         );
         expect(
           acpHermesProvider
@@ -367,20 +370,16 @@ void registerDomainModelsAcpProviderTests() {
       test('defensively copies its lists so later mutation of the source lists '
           'does not change the probe', () {
         final mutableCandidates = ['agent'];
-        final mutableVersionArgs = ['--version'];
         final mutableRequirements = ['muse'];
         final probe = AcpExecutableProbe(
           candidateExecutableNames: mutableCandidates,
-          versionArguments: mutableVersionArgs,
           requiredExecutableNames: mutableRequirements,
         );
 
         mutableCandidates.add('other-agent');
-        mutableVersionArgs.add('--extra');
         mutableRequirements.add('other');
 
         expect(probe.candidateExecutableNames, ['agent']);
-        expect(probe.versionArguments, ['--version']);
         expect(probe.requiredExecutableNames, ['muse']);
       });
     });

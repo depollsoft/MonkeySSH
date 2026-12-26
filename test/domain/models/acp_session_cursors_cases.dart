@@ -146,7 +146,7 @@ void registerDomainModelsAcpSessionCursorsTests() {
         ..apply(_update('c1', capabilities: null))
         ..apply(_update('c3', capabilities: _fork));
       final cursors = tracker.snapshot();
-      expect(cursors.length, 2);
+      expect(cursors.values, hasLength(2));
       expect(
         [for (final cursor in cursors.values) cursor.cursorId],
         ['c2', 'c3'],
@@ -985,10 +985,10 @@ void registerDomainModelsAcpSessionCursorsTests() {
     test('grants rewind apart from fork', () {
       cursor('user_message', 'u2', 'before');
       final cursors = builder.snapshot().cursors;
-      expect(cursors.canRewind('c'), isTrue);
+      expect(cursors['c']!.canRewind, isTrue);
       expect(cursors.canFork('c'), isFalse);
       builder.apply(_update('c', capabilities: _fork));
-      expect(builder.snapshot().cursors.canRewind('c'), isFalse);
+      expect(builder.snapshot().cursors['c']!.canRewind, isFalse);
       expect(builder.snapshot().cursors.canFork('c'), isTrue);
     });
   });

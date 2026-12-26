@@ -14,23 +14,13 @@ final class _HermesSessionDiscoveryAdapter
     AgentSessionDiscoveryService service,
     SshSession session,
     _AgentSessionDiscoveryRequest request,
-  ) => _discoverHermesSessions(
-    service,
-    session,
-    request.workingDirectory,
-    request.relatedWorkingDirectories,
-    request.max,
-    previewOnly: request.previewOnly,
-  );
-
-  Future<_ToolDiscoveryResult> _discoverHermesSessions(
-    AgentSessionDiscoveryService service,
-    SshSession session,
-    String? workingDirectory,
-    List<String> relatedWorkingDirectories,
-    int max, {
-    bool previewOnly = false,
-  }) async {
+  ) async {
+    final _AgentSessionDiscoveryRequest(
+      :workingDirectory,
+      :relatedWorkingDirectories,
+      :max,
+      :previewOnly,
+    ) = request;
     if (session.remoteIsWindows) {
       return _ToolDiscoveryResult.success(AgentLaunchTool.hermes, []);
     }

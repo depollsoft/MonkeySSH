@@ -223,7 +223,6 @@ void registerDomainModelsAgentWorktreeTests() {
           '{repo}.worktrees/{name}',
         );
         expect(decoded.initialPrompt, preset.initialPrompt);
-        expect(decoded.hasInitialPrompt, isTrue);
       });
 
       test('a worktree preset with only defaults stays enabled', () {
@@ -291,7 +290,7 @@ void registerDomainModelsAgentWorktreeTests() {
         })!;
 
         expect(decoded.launchesInNewWorktree, isFalse);
-        expect(decoded.hasInitialPrompt, isFalse);
+        expect(decoded.initialPrompt, isNull);
       });
 
       test('launchingIn drops the worktree and keeps the rest', () {

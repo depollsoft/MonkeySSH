@@ -339,7 +339,6 @@ MonkeyMuxAcpBridgeMetadata _bridgeMetadata(String bridgeId) =>
     MonkeyMuxAcpBridgeMetadata(
       id: bridgeId,
       provider: 'test',
-      commandHash: 'hash',
       state: MonkeyMuxAcpProviderState.running,
       clientCount: 1,
       pendingRequestCount: 0,
@@ -995,7 +994,6 @@ void main() {
               'agentDisplayName': 'Explore Agent',
             },
           },
-          raw: {},
         ),
       );
       expect(started.synthesizedUpdates, hasLength(1));
@@ -1018,7 +1016,6 @@ void main() {
               'prompt': 'Verify subagent prompt rendering',
             },
           },
-          raw: {},
         ),
       );
       expect(withPrompt.synthesizedUpdates, hasLength(2));
@@ -1048,7 +1045,6 @@ void main() {
             'agentId': 'agent-7',
             'data': {'deltaContent': 'Inspecting files...'},
           },
-          raw: {},
         ),
       );
       final rewrittenChunk = bridge.transformSessionNotification(
@@ -1071,7 +1067,6 @@ void main() {
               'type': 'tool.execution_start',
               'data': {'toolCallId': 'tc-grep', 'toolName': 'rg'},
             },
-            raw: {},
           ),
         )
         ..handleExtensionNotification(
@@ -1087,7 +1082,6 @@ void main() {
                 'mcpToolName': 'list_prs',
               },
             },
-            raw: {},
           ),
         );
       final grepRewritten = bridge.transformSessionNotification(
@@ -1131,7 +1125,6 @@ void main() {
             'agentId': 'agent-7',
             'data': {'success': true},
           },
-          raw: {},
         ),
       );
       expect(ignoredSubCompaction.synthesizedUpdates, isEmpty);
@@ -1144,7 +1137,6 @@ void main() {
             'type': 'session.compaction_complete',
             'data': {'success': true, 'outcome': 'applied'},
           },
-          raw: {},
         ),
       );
       expect(appliedCompaction.synthesizedUpdates, hasLength(1));
@@ -1169,7 +1161,6 @@ void main() {
                     'type': 'session.compaction_complete',
                     'data': {'success': true},
                   },
-                  raw: {},
                 ),
               );
       expect(compactionId(restarted), isNot(first));
@@ -1182,7 +1173,6 @@ void main() {
             'type': 'assistant.turn_start',
             'data': <String, Object?>{},
           },
-          raw: {},
         ),
       );
       expect(turnStart.foregroundSignal, AcpCopilotForegroundSignal.running);
@@ -1195,7 +1185,6 @@ void main() {
             'type': 'assistant.idle',
             'data': {'aborted': true},
           },
-          raw: {},
         ),
       );
       expect(abortedIdle.foregroundSignal, isNull);
@@ -1208,7 +1197,6 @@ void main() {
             'type': 'assistant.idle',
             'data': <String, Object?>{},
           },
-          raw: {},
         ),
       );
       expect(turnIdle.foregroundSignal, AcpCopilotForegroundSignal.idle);
@@ -1222,7 +1210,6 @@ void main() {
             'agentId': 'agent-7',
             'data': {'toolCallId': 'tc-sub-1', 'error': 'Timed out'},
           },
-          raw: {},
         ),
       );
       final failUpdate =
@@ -1280,7 +1267,6 @@ void main() {
               'agentId': 'agent-1',
               'data': {'toolCallId': 'tc-1'},
             },
-            raw: {},
           ),
         )
         // Buffer a short token delta that would collide with root output.
@@ -1293,7 +1279,6 @@ void main() {
               'agentId': 'agent-1',
               'data': {'deltaContent': '\n\n'},
             },
-            raw: {},
           ),
         );
 
@@ -1337,7 +1322,6 @@ void main() {
               'agentId': 'agent-1',
               'data': {'deltaContent': ' the'},
             },
-            raw: {},
           ),
         );
       final completedResult = completed.handleExtensionNotification(
@@ -1349,7 +1333,6 @@ void main() {
             'agentId': 'agent-1',
             'data': {'toolCallId': 'tc-1'},
           },
-          raw: {},
         ),
       );
       expect(completedResult.endedChildSessionIds, ['copilot-task:tc-1']);
@@ -1390,7 +1373,6 @@ void main() {
             'type': 'session.fusion_resolved',
             'data': {'primaryModel': 'gpt-6-luna'},
           },
-          raw: {},
           isReplay: true,
         ),
       );
@@ -1769,8 +1751,11 @@ void main() {
       expect(isEnvVarGuidanceAuthMethod(envMethodWithVars), isTrue);
       expect(isEnvVarGuidanceAuthMethod(envMethodEmpty), isFalse);
       expect(
-        usableAcpAuthMethods([envMethodWithVars, envMethodEmpty, agentMethod])
-            .map((m) => m.id),
+        [
+          envMethodWithVars,
+          envMethodEmpty,
+          agentMethod,
+        ].where(isUsableAcpAuthMethod).map((m) => m.id),
         ['oauth'],
       );
       expect(
@@ -2194,7 +2179,7 @@ void main() {
         'detail': 'SECRET_TOKEN_123 retry in 5s',
       });
       await _settle();
-      final notice = manager.state.byKeyValue(key.value)!.notice;
+      final notice = manager.state.byKeyValue(key.value)!.notices.firstOrNull;
       expect(notice, isNotNull);
       expect(notice!.severity, 'warning');
       expect(notice.title, contains('Rate limited'));

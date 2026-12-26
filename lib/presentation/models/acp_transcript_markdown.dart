@@ -356,15 +356,9 @@ final class _ExportWriter {
         if (status == AcpStreamStatus.streaming) {
           _block('_Still streaming when exported._');
         }
-      case AcpThoughtEntry(:final markdown, :final title):
+      case AcpThoughtEntry(:final markdown):
         final text = _sanitizeMarkdown(markdown);
-        final label = _oneLine(title ?? '');
-        _block(
-          _quote(
-            '**Reasoning${label.isEmpty ? '' : ': $label'}**'
-            '${text.isEmpty ? '' : '\n\n$text'}',
-          ),
-        );
+        _block(_quote('**Reasoning**${text.isEmpty ? '' : '\n\n$text'}'));
       case AcpPlanEntry(:final plan):
         if (plan.markdown case final markdown?) {
           _block('**Plan**\n\n${_sanitizeMarkdown(markdown)}');

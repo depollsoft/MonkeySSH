@@ -464,15 +464,6 @@ const _AcpToolImageState _emptyToolImageState = (
 
 int _clampToolImageCount(int count) => count > 2 ? 2 : count;
 
-_AcpToolImageState _toolImageStateFromResults(
-  AcpToolImageResults results,
-) => switch (results) {
-  AcpToolImageResults.none => _emptyToolImageState,
-  AcpToolImageResults.single => (embedded: 1, links: 0, restricted: false),
-  AcpToolImageResults.multiple => (embedded: 2, links: 0, restricted: false),
-  AcpToolImageResults.restricted => (embedded: 0, links: 0, restricted: true),
-};
-
 _AcpToolImageState _appendToolImageState(
   _AcpToolImageState current,
   AcpToolContent item,
@@ -596,7 +587,6 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     AcpToolStatus? status,
     List<AcpToolContent> content = const <AcpToolContent>[],
     bool hasWholeContent = false,
-    AcpToolImageResults? imageResults,
     List<AcpToolLocation> locations = const <AcpToolLocation>[],
     Object? rawInput,
     Object? rawOutput,
@@ -625,9 +615,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     status: status,
     content: content,
     hasWholeContent: hasWholeContent,
-    imageState: imageResults == null
-        ? _toolImageStateFromContent(content)
-        : _toolImageStateFromResults(imageResults),
+    imageState: _toolImageStateFromContent(content),
     locations: locations,
     rawInput: rawInput,
     rawOutput: rawOutput,
@@ -785,12 +773,6 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   /// Signal reported by `_meta.terminal_exit`.
   final String? streamedTerminalSignal;
 
-  /// Whether this entry has live streaming output (either accumulated via
-  /// `_meta.terminal_output` or bound to a client-managed terminal).
-  bool get hasLiveOutput =>
-      (streamedTerminalOutput?.isNotEmpty ?? false) ||
-      content.any((item) => item is AcpToolTerminal);
-
   /// Whether this entry was synthesized from an uncorrelated
   /// `monkeyssh/mcp_ui/tool_event` notification.
   bool get isSyntheticMcpUi =>
@@ -947,36 +929,12 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
   AcpToolCallEntry appendToolContent(
     AcpToolContent item, {
     DateTime? timestamp,
-  }) => AcpToolCallEntry._(
-    toolCallId: toolCallId,
-    order: order,
-    title: title,
-    name: name,
-    reason: reason,
-    toolKind: toolKind,
-    status: status,
+  }) => _copyWith(
     content: [...content, item],
-    hasWholeContent: hasWholeContent,
     imageState: _appendToolImageState(_imageState, item),
-    locations: locations,
-    rawInput: rawInput,
-    rawOutput: rawOutput,
-    canCancel: canCancel,
-    hasCapabilities: hasCapabilities,
-    parentToolCallId: parentToolCallId,
-    isSubagent: isSubagent,
-    meta: meta,
-    mcpUiAttachments: mcpUiAttachments,
     startedAt: startedAt ?? (!_isTerminalToolStatus(status) ? timestamp : null),
-    updatedAt: timestamp ?? updatedAt,
-    completedAt: completedAt,
+    updatedAt: timestamp,
     streamUpdateCount: streamUpdateCount + 1,
-    streamedTerminalOutput: streamedTerminalOutput,
-    streamedTerminalOutputTruncated: streamedTerminalOutputTruncated,
-    streamedTerminalId: streamedTerminalId,
-    streamedTerminalCwd: streamedTerminalCwd,
-    streamedTerminalExitCode: streamedTerminalExitCode,
-    streamedTerminalSignal: streamedTerminalSignal,
   );
 
   /// This tool call as it went on in [later], the same one from another
@@ -1116,18 +1074,37 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     AcpToolStatus? status,
     Object? rawInput,
     Object? rawOutput,
+  }) => _copyWith(
+    status: status,
+    rawInput: rawInput,
+    rawOutput: rawOutput,
+    mcpUiAttachments: attachments,
+  );
+
+  /// A copy with the arguments that are not null.
+  AcpToolCallEntry _copyWith({
+    int? order,
+    AcpToolStatus? status,
+    List<AcpToolContent>? content,
+    _AcpToolImageState? imageState,
+    Object? rawInput,
+    Object? rawOutput,
+    List<McpUiAttachment>? mcpUiAttachments,
+    DateTime? startedAt,
+    DateTime? updatedAt,
+    int? streamUpdateCount,
   }) => AcpToolCallEntry._(
     toolCallId: toolCallId,
-    order: order,
+    order: order ?? this.order,
     title: title,
     name: name,
     reason: reason,
     toolKind: toolKind,
     status: status ?? this.status,
-    content: content,
+    content: content ?? this.content,
     hasWholeContent: hasWholeContent,
     locations: locations,
-    imageState: _imageState,
+    imageState: imageState ?? _imageState,
     rawInput: rawInput ?? this.rawInput,
     rawOutput: rawOutput ?? this.rawOutput,
     canCancel: canCancel,
@@ -1135,11 +1112,11 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     parentToolCallId: parentToolCallId,
     isSubagent: isSubagent,
     meta: meta,
-    mcpUiAttachments: attachments,
-    startedAt: startedAt,
-    updatedAt: updatedAt,
+    mcpUiAttachments: mcpUiAttachments ?? this.mcpUiAttachments,
+    startedAt: startedAt ?? this.startedAt,
+    updatedAt: updatedAt ?? this.updatedAt,
     completedAt: completedAt,
-    streamUpdateCount: streamUpdateCount,
+    streamUpdateCount: streamUpdateCount ?? this.streamUpdateCount,
     streamedTerminalOutput: streamedTerminalOutput,
     streamedTerminalOutputTruncated: streamedTerminalOutputTruncated,
     streamedTerminalId: streamedTerminalId,
@@ -2520,11 +2497,6 @@ class AcpTimelineBuilder {
 
   /// Latest `title` and `description` seen for each announced child session.
   Map<String, AcpChildLabel> get childLabels => Map.unmodifiable(_childLabels);
-
-  /// Latest runtime identity (`agent`, `providerId`, `model`) seen for each
-  /// announced child session.
-  Map<String, AcpChildRuntime> get childRuntimes =>
-      Map.unmodifiable(_childRuntimes);
 
   /// Whether any transcript entries have been collected.
   bool get isEmpty => _entries.isEmpty;
@@ -4136,41 +4108,9 @@ class AcpTimelineBuilder {
     _enforceLimits();
   }
 
-  AcpToolCallEntry _newToolCall(String id, int order) {
-    final defaults = _toolCallDefaults[id];
-    return AcpToolCallEntry._(
-      toolCallId: id,
-      order: order,
-      title: defaults?.title,
-      name: defaults?.name,
-      reason: defaults?.reason,
-      toolKind: defaults?.toolKind,
-      status: defaults?.status,
-      content: defaults?.content ?? const [],
-      hasWholeContent: defaults?.hasWholeContent ?? false,
-      imageState: defaults?._imageState ?? _emptyToolImageState,
-      locations: defaults?.locations ?? const [],
-      rawInput: defaults?.rawInput,
-      rawOutput: defaults?.rawOutput,
-      canCancel: defaults?.canCancel ?? false,
-      hasCapabilities: defaults?.hasCapabilities ?? false,
-      parentToolCallId: defaults?.parentToolCallId,
-      isSubagent: defaults?.isSubagent ?? false,
-      meta: defaults?.meta ?? const <String, Object?>{},
-      mcpUiAttachments: defaults?.mcpUiAttachments ?? const <McpUiAttachment>[],
-      startedAt: defaults?.startedAt,
-      updatedAt: defaults?.updatedAt,
-      completedAt: defaults?.completedAt,
-      streamUpdateCount: defaults?.streamUpdateCount ?? 0,
-      streamedTerminalOutput: defaults?.streamedTerminalOutput,
-      streamedTerminalOutputTruncated:
-          defaults?.streamedTerminalOutputTruncated ?? false,
-      streamedTerminalId: defaults?.streamedTerminalId,
-      streamedTerminalCwd: defaults?.streamedTerminalCwd,
-      streamedTerminalExitCode: defaults?.streamedTerminalExitCode,
-      streamedTerminalSignal: defaults?.streamedTerminalSignal,
-    );
-  }
+  AcpToolCallEntry _newToolCall(String id, int order) =>
+      _toolCallDefaults[id]?._copyWith(order: order) ??
+      AcpToolCallEntry(toolCallId: id, order: order);
 
   void _applyContentChunk(
     AcpContentChunkUpdate update,
@@ -4645,7 +4585,8 @@ class AcpTimelineBuilder {
     _openMessages[child] = (
       index: index,
       order: order,
-      plain: update.meta.isEmpty && update.extensions.isEmpty,
+      plain:
+          update.meta.isEmpty && (update as AcpExtensible).extensions.isEmpty,
     );
     if (update is! AcpContentChunkUpdate) return;
     // Keep only one full pair of provider-owned metadata maps. Across
@@ -4842,32 +4783,28 @@ class AcpTimelineBuilder {
       return true;
     }
 
-    if (remoteMessageId.isNotEmpty) {
-      for (final MapEntry(:key, :value) in _promptEchoes.entries) {
-        if (value.remoteId != remoteMessageId) continue;
-        if (!blocksMatch(value)) return false;
-        _finishConsumedPromptEchoUpsert(key, remoteMessageId);
-        return true;
-      }
+    for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+      if (value.remoteId != remoteMessageId) continue;
+      if (!blocksMatch(value)) return false;
+      _finishConsumedPromptEchoUpsert(key, remoteMessageId);
+      return true;
+    }
 
-      for (final MapEntry(:key, :value) in _ambiguousEchoes.entries) {
-        if (value.remoteId != remoteMessageId) continue;
-        final pending = _promptEchoes[key];
-        if (pending == null || !blocksMatch(pending)) continue;
-        _finishConsumedPromptEchoUpsert(
-          key,
-          remoteMessageId,
-          clearsAmbiguousStream: true,
-        );
-        return true;
-      }
+    for (final MapEntry(:key, :value) in _ambiguousEchoes.entries) {
+      if (value.remoteId != remoteMessageId) continue;
+      final pending = _promptEchoes[key];
+      if (pending == null || !blocksMatch(pending)) continue;
+      _finishConsumedPromptEchoUpsert(
+        key,
+        remoteMessageId,
+        clearsAmbiguousStream: true,
+      );
+      return true;
     }
 
     final eligible = <String>[];
     for (final MapEntry(:key, :value) in _promptEchoes.entries) {
-      if (value.remoteId != null &&
-          remoteMessageId.isNotEmpty &&
-          value.remoteId != remoteMessageId) {
+      if (value.remoteId != null && value.remoteId != remoteMessageId) {
         continue;
       }
       if (!blocksMatch(value)) continue;
@@ -4875,33 +4812,19 @@ class AcpTimelineBuilder {
     }
     if (eligible.isEmpty) return false;
 
-    String? chosen;
-    if (_ambiguousEchoes.isNotEmpty &&
-        remoteMessageId.isNotEmpty &&
-        _ambiguousEchoes.values.any(
-          (echo) => echo.remoteId != null && echo.remoteId != remoteMessageId,
-        )) {
-      for (final id in eligible) {
-        if (!_ambiguousEchoes.containsKey(id)) {
-          chosen = id;
-          break;
-        }
-      }
-      if (chosen == null) {
-        final firstAmbiguous = _ambiguousEchoes.keys.first;
-        for (final id in eligible) {
-          if (id != firstAmbiguous) {
-            chosen = id;
-            break;
-          }
-        }
-        if (chosen == null && _ambiguousEchoes.length > 1) {
-          chosen = eligible.first;
-        }
-        if (chosen == null) return false;
-      }
+    var chosen = eligible.first;
+    if (_ambiguousEchoes.values.any(
+      (echo) => echo.remoteId != null && echo.remoteId != remoteMessageId,
+    )) {
+      final firstAmbiguous = _ambiguousEchoes.keys.first;
+      final other =
+          eligible.firstWhereOrNull(
+            (id) => !_ambiguousEchoes.containsKey(id),
+          ) ??
+          eligible.firstWhereOrNull((id) => id != firstAmbiguous);
+      if (other == null && _ambiguousEchoes.length == 1) return false;
+      chosen = other ?? chosen;
     }
-    chosen ??= eligible.first;
     _finishConsumedPromptEchoUpsert(chosen, remoteMessageId);
     return true;
   }
@@ -4917,10 +4840,7 @@ class AcpTimelineBuilder {
       _ambiguousEchoes.clear();
     } else if (_ambiguousEchoes.containsKey(localMessageId)) {
       final removed = _ambiguousEchoes.remove(localMessageId)!;
-      final effectiveRemoteId =
-          remoteIdForAmbiguous ??
-          (remoteMessageId.isNotEmpty ? remoteMessageId : null);
-      if (effectiveRemoteId != null && removed.remoteId == effectiveRemoteId) {
+      if (removed.remoteId == (remoteIdForAmbiguous ?? remoteMessageId)) {
         _ambiguousEchoes.clear();
       } else if (_ambiguousEchoes.length == 1) {
         _commitEcho(_ambiguousEchoes.entries.single);
@@ -4946,90 +4866,62 @@ class AcpTimelineBuilder {
     AcpToolCallUpdate update, {
     String? child,
     DateTime? timestamp,
-  }) {
-    final id = acpScopedToolId(child, update.toolCallId);
-    if (update.toolCallId.isEmpty) return;
-    if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
-      _clearPendingUserEcho();
-    }
-    final existingIndex = _toolCallIndex[id];
-    if (existingIndex != null && existingIndex < _entries.length) {
-      final existing = _entries[existingIndex];
-      if (existing is AcpToolCallEntry) {
-        final merged = _syncToolCallTerminals(
-          existing.merge(update, child: child, timestamp: timestamp),
-          child: child,
-        );
-        final absorbed = child == null
-            ? _absorbMatchingSyntheticMcpUi(merged)
-            : merged;
-        final currentIndex = _toolCallIndex[id] ?? existingIndex;
-        if (currentIndex < _entries.length) {
-          _replaceEntry(currentIndex, absorbed);
-        }
-        return;
-      }
-    }
-    final order = _nextOrder++;
-    final merged = _syncToolCallTerminals(
-      _newToolCall(id, order).merge(update, child: child, timestamp: timestamp),
-      child: child,
-    );
-    final absorbed = child == null
-        ? _absorbMatchingSyntheticMcpUi(merged)
-        : merged;
-    final entry = _boundedToolCall(absorbed);
-    if (child == null &&
-        entry.parentToolCallId == null &&
-        !acpMetaIsSubagentTurn(update.meta)) {
-      _settleReplayEcho();
-    }
-    _toolCallIndex[id] = _entries.length;
-    _totalBytes += approximateTimelineEntryBytes(entry);
-    _entries.add(entry);
-    // A tool call interrupts streaming in its own session.
-    _openMessages.remove(child);
-  }
+  }) => _upsertToolCall(
+    update.toolCallId,
+    update.meta,
+    (entry) => entry.merge(update, child: child, timestamp: timestamp),
+    child: child,
+    absorbsSynthetic: true,
+  );
 
   void _applyToolCallContentChunk(
     AcpToolCallContentChunkUpdate update, {
     String? child,
     DateTime? timestamp,
+  }) => _upsertToolCall(
+    update.toolCallId,
+    update.meta,
+    (entry) => entry.appendToolContent(update.content, timestamp: timestamp),
+    child: child,
+  );
+
+  /// Applies [change] to the tool call that [toolCallId] names in [child], or
+  /// to a new one. With [absorbsSynthetic] a root call also takes over the
+  /// `mcp-ui-<eventId>` row that arrived before it.
+  void _upsertToolCall(
+    String toolCallId,
+    AcpJsonMap updateMeta,
+    AcpToolCallEntry Function(AcpToolCallEntry entry) change, {
+    required String? child,
+    bool absorbsSynthetic = false,
   }) {
-    if (update.toolCallId.isEmpty) return;
-    final id = acpScopedToolId(child, update.toolCallId);
-    if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
-      _clearPendingUserEcho();
-    }
+    if (toolCallId.isEmpty) return;
+    final id = acpScopedToolId(child, toolCallId);
+    final isRootTurn = child == null && !acpMetaIsSubagentTurn(updateMeta);
+    if (isRootTurn) _clearPendingUserEcho();
     final existingIndex = _toolCallIndex[id];
-    if (existingIndex != null && existingIndex < _entries.length) {
-      final existing = _entries[existingIndex];
-      if (existing is AcpToolCallEntry) {
-        final updated = _syncToolCallTerminals(
-          existing.appendToolContent(update.content, timestamp: timestamp),
-          child: child,
-        );
-        _replaceEntry(existingIndex, updated);
-        return;
-      }
-    }
-    final order = _nextOrder++;
-    final created = _syncToolCallTerminals(
-      _newToolCall(
-        id,
-        order,
-      ).appendToolContent(update.content, timestamp: timestamp),
+    var entry = _syncToolCallTerminals(
+      change(
+        existingIndex == null
+            ? _newToolCall(id, _nextOrder++)
+            : _entries[existingIndex] as AcpToolCallEntry,
+      ),
       child: child,
     );
-    final entry = _boundedToolCall(created);
-    if (child == null &&
-        entry.parentToolCallId == null &&
-        !acpMetaIsSubagentTurn(update.meta)) {
-      _settleReplayEcho();
+    if (absorbsSynthetic && child == null) {
+      entry = _absorbMatchingSyntheticMcpUi(entry);
     }
+    if (existingIndex != null) {
+      // Absorbing a row before this one moves it.
+      _replaceEntry(_toolCallIndex[id]!, entry);
+      return;
+    }
+    entry = _boundedToolCall(entry);
+    if (isRootTurn && entry.parentToolCallId == null) _settleReplayEcho();
     _toolCallIndex[id] = _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
+    // A tool call interrupts streaming in its own session.
     _openMessages.remove(child);
   }
 

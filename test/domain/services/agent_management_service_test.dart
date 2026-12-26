@@ -94,7 +94,7 @@ void main() {
     expect(timeouts.metadataProbeBase, const Duration(seconds: 20));
     expect(timeouts.usageProbe, const Duration(seconds: 14));
     expect(timeouts.usageReset, const Duration(seconds: 32));
-    expect(timeouts.install, const Duration(seconds: 18));
+    expect(timeouts.usageRead, const Duration(seconds: 18));
     expect(timeouts.defaultRun, const Duration(seconds: 15));
     final command = buildAgentBatchProbeCommand(const [], windows: false);
     expect(command, contains(r'timeout 5 "$@"'));
@@ -1267,7 +1267,13 @@ void main() {
       final runtimes = [
         for (final definition in [
           agentCliRuntimeDefinitions[1],
-          agentAcpRuntimeDefinitions.first,
+          const AgentRuntimeDefinition(
+            id: 'acp:copilot',
+            label: 'Copilot CLI ACP',
+            kind: AgentRuntimeKind.acpAdapter,
+            tool: AgentLaunchTool.copilotCli,
+            executableNames: ['copilot'],
+          ),
         ])
           AgentRuntimeInfo(
             definition: definition,
@@ -1608,30 +1614,16 @@ void main() {
 
   test('registers every supported CLI and built-in ACP adapter', () {
     expect(agentCliRuntimeDefinitions, hasLength(11));
-    expect(agentAcpRuntimeDefinitions, hasLength(11));
     expect(agentStandaloneAcpRuntimeDefinitions, hasLength(4));
     expect(agentRuntimeDefinitions, hasLength(15));
     expect(
       agentStandaloneAcpRuntimeDefinitions.map((definition) => definition.id),
       <String>['acp:claude', 'acp:codex', 'acp:pi', 'acp:muse'],
     );
-    final antigravityAcp = agentAcpRuntimeDefinitions.firstWhere(
-      (definition) => definition.id == 'acp:antigravity',
-    );
-    expect(antigravityAcp.sharesCliInstallation, isTrue);
-    expect(
-      antigravityAcp.executableNames,
-      AgentLaunchTool.antigravity.candidateCommandNames,
-    );
     final cursorCli = agentCliRuntimeDefinitions.firstWhere(
       (definition) => definition.id == 'cli:cursor',
     );
-    final cursorAcp = agentAcpRuntimeDefinitions.firstWhere(
-      (definition) => definition.id == 'acp:cursor',
-    );
-    expect(cursorAcp.sharesCliInstallation, isTrue);
     expect(cursorCli.executableNames, ['cursor-agent', 'agent']);
-    expect(cursorAcp.executableNames, ['cursor-agent', 'agent']);
     expect(
       agentCliRuntimeDefinitions.map((definition) => definition.label),
       containsAll(<String>[
@@ -1811,7 +1803,7 @@ void main() {
           expect(script, contains("'update' '--self'"));
           expect(script, isNot(contains('npm install')));
           expect(
-            agentAcpRuntimeDefinitions
+            agentStandaloneAcpRuntimeDefinitions
                 .singleWhere((d) => d.id == 'acp:pi')
                 .packageName,
             'pi-acp',
@@ -1972,26 +1964,6 @@ void main() {
         });
       }
     }
-
-    test(
-      'shared adapters use the same package and release source as their CLI',
-      () {
-        for (final adapter in agentAcpRuntimeDefinitions.where(
-          (d) => d.sharesCliInstallation,
-        )) {
-          final cli = agentCliRuntimeDefinitions.singleWhere(
-            (d) => d.tool == adapter.tool,
-          );
-          expect(adapter.packageName, cli.packageName, reason: adapter.id);
-          expect(adapter.registry, cli.registry, reason: adapter.id);
-          expect(
-            adapter.executableNames,
-            cli.executableNames,
-            reason: adapter.id,
-          );
-        }
-      },
-    );
   });
 
   test('POSIX metadata reads all registries and official releases without launching adapters', () async {

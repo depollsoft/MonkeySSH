@@ -234,9 +234,9 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
           first,
           reason: AcpDetachReason.connectionLost,
         );
-        final next = AcpSessionKey(
-          host: first.host,
-          provider: first.provider,
+        final next = AcpSessionKey.of(
+          hostId: first.hostId,
+          providerId: first.providerId,
           bridgeId: 'new',
           acpSessionId: first.acpSessionId,
         );

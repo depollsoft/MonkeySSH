@@ -104,7 +104,6 @@ void registerAcpProtocolTests() {
       });
       expect(v2Claude.isV2, isTrue);
       expect(v2Claude.supportsSteering, isFalse);
-      expect(v2Claude.supportsNativeSteering, isTrue);
 
       final v1Plain = AcpInitializeResult.fromJson({
         'protocolVersion': 1,
@@ -113,7 +112,6 @@ void registerAcpProtocolTests() {
       });
       expect(v1Plain.isV2, isFalse);
       expect(v1Plain.supportsSteering, isFalse);
-      expect(v1Plain.supportsNativeSteering, isFalse);
     });
 
     test('parses capabilities and preserves unknown extensions', () {
@@ -156,8 +154,6 @@ void registerAcpProtocolTests() {
       expect(result.agentCapabilities.session.fork, isTrue);
       expect(result.agentCapabilities.session.resume, isTrue);
       expect(result.agentCapabilities.meta['vendor'], 'example');
-      expect(result.agentCapabilities.prompt.extensions['futurePrompt'], 1);
-      expect(result.authMethods.single.extensions['futureAuth'], isTrue);
       expect(result.extensions, contains('futureInitialize'));
     });
 
@@ -243,7 +239,9 @@ void registerAcpProtocolTests() {
         });
         expect(
           [
-            for (final method in usableAcpAuthMethods(result.authMethods))
+            for (final method in result.authMethods.where(
+              isUsableAcpAuthMethod,
+            ))
               [method.id, method.type, ...method.args],
           ],
           expected[adapter],
@@ -897,7 +895,6 @@ void registerAcpProtocolTests() {
           },
         ],
       });
-      expect(perm.isV2, isTrue);
       expect(perm.title, 'Approve shell command');
       expect(perm.description, 'Runs tests in workspace');
       expect(perm.subject, isA<AcpCommandPermissionSubject>());
@@ -927,7 +924,6 @@ void registerAcpProtocolTests() {
           {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
         ],
       });
-      expect(toolPerm.isV2, isTrue);
       expect(toolPerm.title, 'Prompt copy title');
       expect(toolPerm.toolCall.title, 'Edit main.dart');
 
@@ -1062,15 +1058,6 @@ void registerAcpProtocolTests() {
       expect(full.archive, isTrue);
       expect(full.systemPrompt, isTrue);
       expect(full.systemPromptOverride, isTrue);
-      expect(full.extensions, {'futureCap': true});
-      expect(full.toJson(), {
-        'list': <String, Object?>{},
-        'archive': <String, Object?>{},
-        'systemPrompt': {
-          'mode': {'override': <String, Object?>{}},
-        },
-        'futureCap': true,
-      });
 
       final appendOnly = AcpSessionCapabilities.fromJson({
         'archive': true, // Must be a Map capability object, not a bare bool.
@@ -1079,7 +1066,6 @@ void registerAcpProtocolTests() {
       expect(appendOnly.archive, isFalse);
       expect(appendOnly.systemPrompt, isTrue);
       expect(appendOnly.systemPromptOverride, isFalse);
-      expect(appendOnly.toJson(), {'systemPrompt': <String, Object?>{}});
 
       expect(AcpSessionArchiveFilter.exclude.wireValue, 'exclude');
       expect(AcpSessionArchiveFilter.include.wireValue, 'include');
@@ -1094,36 +1080,24 @@ void registerAcpProtocolTests() {
       expect(AcpSystemPromptMode.fromWire(null), AcpSystemPromptMode.append);
     });
 
-    test('parses AcpSessionInfo.archived with toJson, copyWith, equality', () {
-      final parsed = AcpSessionInfo.fromJson(const {
+    test('parses AcpSessionInfo.archived and compares by value', () {
+      const json = {
         'sessionId': 's1',
         'cwd': '/repo',
         'title': 'Fix bug',
         'updatedAt': '2026-11-01T10:00:00Z',
         'archived': true,
         'extra': 42,
-      });
+      };
+      final parsed = AcpSessionInfo.fromJson(json);
       expect(parsed.archived, isTrue);
       expect(parsed.extensions, {'extra': 42});
-      expect(parsed.toJson(), {
-        'sessionId': 's1',
-        'cwd': '/repo',
-        'title': 'Fix bug',
-        'updatedAt': '2026-11-01T10:00:00Z',
-        'archived': true,
-        'extra': 42,
-      });
 
-      final unarchived = parsed.copyWith(archived: false);
-      expect(unarchived.archived, isFalse);
-      expect(unarchived, isNot(equals(parsed)));
-      final cleared = parsed.copyWith(clearArchived: true);
-      expect(cleared.archived, isNull);
-      expect(cleared.toJson().containsKey('archived'), isFalse);
-
-      final clone = AcpSessionInfo.fromJson(parsed.toJson());
-      expect(clone, equals(parsed));
-      expect(clone.hashCode, equals(parsed.hashCode));
+      final same = AcpSessionInfo.fromJson(json);
+      expect(same, equals(parsed));
+      expect(same.hashCode, equals(parsed.hashCode));
+      final active = {...json, 'archived': false};
+      expect(AcpSessionInfo.fromJson(active), isNot(equals(parsed)));
     });
 
     test('parses typed AcpInitializeResult.agentInfo without duplicating in '
@@ -1167,7 +1141,6 @@ void registerAcpProtocolTests() {
         'extraField': 'kept',
       });
       expect(prompt.stopReason, AcpStopReason.endTurn);
-      expect(prompt.extensions, {'extraField': 'kept'});
       expect(
         prompt.usage,
         const AcpTokenUsage(

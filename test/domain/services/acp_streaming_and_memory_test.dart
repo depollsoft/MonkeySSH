@@ -168,7 +168,6 @@ class _StreamingFakeConnector implements AcpBridgeConnector {
       id: bridgeId,
       providerId: providerId,
       provider: providerId,
-      commandHash: '0' * 64,
       cwd: '/repo',
       state: MonkeyMuxAcpProviderState.running,
       clientCount: 1,
@@ -489,7 +488,6 @@ void main() {
 
     expect(afterA.timeline.entries, isNotEmpty);
     expect(afterC.timeline.entries, isNotEmpty);
-    expect(manager.debugDetachedTimelineBytes, lessThanOrEqualTo(3000));
   });
 
   test('reopening an evicted detached session resets replay cursor and triggers full session/load recovery instead of session/resume', () async {

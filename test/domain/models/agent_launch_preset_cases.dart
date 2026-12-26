@@ -120,52 +120,30 @@ void registerDomainModelsAgentLaunchPresetTests() {
           "cursor-agent --force --resume 'cursor-session'",
         ),
         (
-          AgentLaunchTool.openCode,
-          '_continue',
-          true,
-          r'OPENCODE_PERMISSION="{\"*\":\"allow\"}" opencode --auto --continue',
-        ),
-        (
-          AgentLaunchTool.antigravity,
-          '_continue',
-          true,
-          'agy --dangerously-skip-permissions --continue',
-        ),
-        (
-          AgentLaunchTool.cursorAgent,
-          '_continue',
-          true,
-          'cursor-agent --force --continue',
-        ),
-        (
           AgentLaunchTool.cursorAgent,
           'chat-42',
           false,
           "cursor-agent --resume 'chat-42'",
         ),
         (AgentLaunchTool.pi, 'abc123', false, "pi --session 'abc123'"),
-        (AgentLaunchTool.pi, '_continue', false, 'pi --continue'),
         (
           AgentLaunchTool.hermes,
           '20250305_091523_a1b2',
           false,
           "hermes --resume '20250305_091523_a1b2'",
         ),
-        (AgentLaunchTool.hermes, '_continue', true, 'hermes --yolo --continue'),
         (
           AgentLaunchTool.openclaw,
           'main',
           false,
           "openclaw tui --session 'main'",
         ),
-        (AgentLaunchTool.openclaw, '_continue', false, 'openclaw tui'),
         (
           AgentLaunchTool.grokBuild,
           '019f6cb5-f7e4',
           false,
           "grok --resume '019f6cb5-f7e4'",
         ),
-        (AgentLaunchTool.grokBuild, '_continue', true, 'grok --yolo --resume'),
       ]) {
         test('${tool.name} resumes $session with YOLO $yolo', () {
           expect(
@@ -186,6 +164,11 @@ void registerDomainModelsAgentLaunchPresetTests() {
         ('grok --yolo', 'grok --yolo --resume'),
         ("grok --resume '019f'", "grok --resume '019f'"),
         ('pi', 'pi --continue'),
+        (
+          'agy --dangerously-skip-permissions',
+          'agy --dangerously-skip-permissions --continue',
+        ),
+        ('cursor-agent --force', 'cursor-agent --force --continue'),
         ("cd '/srv/app' && hermes", "cd '/srv/app' && hermes --continue"),
         (
           r'OPENCODE_PERMISSION="{\"*\":\"allow\"}" opencode --auto',
@@ -220,22 +203,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
           expect(buildAgentRestoreCommand(command), expected);
         });
       }
-
-      test('matches the continue form of each resume command', () {
-        for (final tool in AgentLaunchTool.values) {
-          final continueArguments = tool.continueArguments;
-          if (continueArguments == null) continue;
-          expect(
-            buildAgentResumeCommand(tool, '_continue'),
-            [
-              tool.commandName,
-              ...tool.launchArguments,
-              ...continueArguments,
-            ].join(' '),
-            reason: tool.name,
-          );
-        }
-      });
     });
 
     group('agentLaunchToolForCommandText', () {

@@ -1,7 +1,5 @@
 part of '../agent_session_discovery_service.dart';
 
-const _piLabelCacheMaxEntries = 512;
-
 const _piSessionLabelExtractorScript = r'''
 const fs = require("fs");
 const readline = require("readline");
@@ -150,46 +148,21 @@ String? piEncodedSessionDirectoryName(String? workingDirectory) {
 
 /// Session discovery adapter for Pi (`~/.pi/agent/sessions`).
 final class _PiSessionDiscoveryAdapter extends _AgentSessionDiscoveryAdapter {
-  /// Pi labels by remote identity and path, valid while the transcript keeps
-  /// its mtime and size. A null label records a bounded miss.
-  final Map<
-    (_AgentSessionDiscoveryScopeKey, String),
-    ({DateTime modifiedAt, int size, String? label})
-  >
-  _labelCache = {};
-
   @override
   AgentLaunchTool get tool => AgentLaunchTool.pi;
-
-  @override
-  void invalidateSession(
-    bool Function(_AgentSessionDiscoveryScopeKey scopeKey) matchesScope,
-  ) {
-    _labelCache.removeWhere((key, _) => matchesScope(key.$1));
-  }
 
   @override
   Future<_ToolDiscoveryResult> discover(
     AgentSessionDiscoveryService service,
     SshSession session,
     _AgentSessionDiscoveryRequest request,
-  ) => _discoverPiSessions(
-    service,
-    session,
-    request.workingDirectory,
-    request.relatedWorkingDirectories,
-    request.max,
-    previewOnly: request.previewOnly,
-  );
-
-  Future<_ToolDiscoveryResult> _discoverPiSessions(
-    AgentSessionDiscoveryService service,
-    SshSession session,
-    String? workingDirectory,
-    List<String> relatedWorkingDirectories,
-    int max, {
-    bool previewOnly = false,
-  }) async {
+  ) async {
+    final _AgentSessionDiscoveryRequest(
+      :workingDirectory,
+      :relatedWorkingDirectories,
+      :max,
+      :previewOnly,
+    ) = request;
     try {
       final scanLimit = _sessionScanLimit(max, previewOnly: previewOnly);
       final metadataReadLimit = _sessionMetadataReadLimit(
@@ -243,19 +216,14 @@ final class _PiSessionDiscoveryAdapter extends _AgentSessionDiscoveryAdapter {
         }
         try {
           final header = parsePiSessionHeader(snapshot.content);
-          final sessionId = header.sessionId?.trim();
-          final sessionWorkingDirectory = header.workingDirectory?.trim();
-          if (sessionId == null ||
-              sessionId.isEmpty ||
-              sessionWorkingDirectory == null ||
-              sessionWorkingDirectory.isEmpty) {
+          if (!header.valid) {
             hadError = true;
             continue;
           }
           rows.add((
             file: file,
-            id: sessionId,
-            cwd: sessionWorkingDirectory,
+            id: header.sessionId!,
+            cwd: header.workingDirectory!,
             // The header timestamp is creation time. File mtime tracks the
             // latest turn and is therefore the picker ordering authority.
             at: file.modifiedAt ?? header.createdAt,
@@ -292,13 +260,15 @@ final class _PiSessionDiscoveryAdapter extends _AgentSessionDiscoveryAdapter {
       final misses = <_ListedFile>[];
       for (final row in rows) {
         final file = row.file;
-        final cached = _labelCache[(identity, file.path)];
-        if (cached != null &&
-            cached.modifiedAt == file.modifiedAt &&
-            cached.size == file.size) {
-          if (cached.label case final label?) cachedLabels[file.path] = label;
-        } else {
+        // A cached null label records a completed extraction that found none.
+        final cached = service._cachedTranscriptMetadata<String?>(
+          identity,
+          file,
+        );
+        if (cached == null) {
           misses.add(file);
+        } else if (cached.metadata case final label?) {
+          cachedLabels[file.path] = label;
         }
       }
       DiagnosticsLogService.instance.debug(
@@ -327,23 +297,17 @@ final class _PiSessionDiscoveryAdapter extends _AgentSessionDiscoveryAdapter {
               session,
               misses.map((file) => file.path).toList(growable: false),
             ).then((extracted) {
-              final labels = extracted ?? const <String, String>{};
-              for (final file in misses) {
-                final (:modifiedAt, :size, path: _) = file;
-                // Retry a failed extraction; cache a completed one, misses too.
-                if (extracted == null || modifiedAt == null || size == null) {
-                  continue;
+              // Retry a failed extraction; cache a completed one, misses too.
+              if (extracted != null) {
+                for (final file in misses) {
+                  service._cacheTranscriptMetadata(
+                    identity,
+                    file,
+                    extracted[file.path],
+                  );
                 }
-                if (_labelCache.length >= _piLabelCacheMaxEntries) {
-                  _labelCache.remove(_labelCache.keys.first);
-                }
-                _labelCache[(identity, file.path)] = (
-                  modifiedAt: modifiedAt,
-                  size: size,
-                  label: labels[file.path],
-                );
               }
-              return labelled({...cachedLabels, ...labels});
+              return labelled({...cachedLabels, ...?extracted});
             }),
       );
     } on Object catch (error) {

@@ -302,8 +302,7 @@ class NearbyNetwork {
       };
       for (final raw in candidates.take(4)) {
         if (_closed) return;
-        final address = InternetAddress.tryParse(raw);
-        if (address == null || !_private(address)) continue;
+        final address = InternetAddress(raw);
         try {
           final socket = await _connectSocket(address, service.port);
           if (_closed) {

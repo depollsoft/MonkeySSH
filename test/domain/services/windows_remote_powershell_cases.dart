@@ -785,8 +785,6 @@ exit 7;
         expect(script, contains('HistorySavePath'));
         expect(script, contains('ConsoleHost_history.txt'));
         expect(script, contains(r'Microsoft\PowerShell\PSReadLine'));
-        expect(script, contains("Append('__FLUTTY_HISTORY_START__')"));
-        expect(script, contains("Append('__FLUTTY_HISTORY_DONE__')"));
         expect(script, contains("Append('bash')"));
         expect(
           script,

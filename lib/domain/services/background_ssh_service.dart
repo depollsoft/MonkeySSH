@@ -61,8 +61,6 @@ class BackgroundSshService {
   static bool get _supportsPlatform =>
       debugIsSupportedPlatformOverride ??
       (!kIsWeb && (Platform.isAndroid || Platform.isIOS));
-  static bool get _supportsBatteryOptimizationControls =>
-      debugIsAndroidPlatformOverride ?? (!kIsWeb && Platform.isAndroid);
 
   /// Overrides platform support checks in tests.
   ///
@@ -78,7 +76,7 @@ class BackgroundSshService {
 
   /// Whether Android battery-optimization controls are available.
   static bool get supportsBatteryOptimizationControls =>
-      _supportsBatteryOptimizationControls;
+      debugIsAndroidPlatformOverride ?? (!kIsWeb && Platform.isAndroid);
 
   /// Publish the latest active connection status to native background UI.
   static Future<void> updateStatus({
@@ -122,7 +120,7 @@ class BackgroundSshService {
 
   /// Whether Android battery optimization is already disabled for the app.
   static Future<bool?> isBatteryOptimizationIgnored() async {
-    if (!_supportsBatteryOptimizationControls) {
+    if (!supportsBatteryOptimizationControls) {
       return true;
     }
     try {
@@ -151,7 +149,7 @@ class BackgroundSshService {
 
   /// Open Android settings so the user can disable battery optimization.
   static Future<bool> requestDisableBatteryOptimization() async {
-    if (!_supportsBatteryOptimizationControls) {
+    if (!supportsBatteryOptimizationControls) {
       return false;
     }
     try {

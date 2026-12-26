@@ -122,9 +122,6 @@ final class AcpTaskBoard {
   /// Whether at least one root or child plan exists.
   bool get isNotEmpty => !isEmpty;
 
-  /// Whether at least one root plan exists.
-  bool get hasRootPlans => current != null || others.isNotEmpty;
-
   /// All root plans, [current] first followed by [others].
   List<AcpTaskList> get rootPlans => <AcpTaskList>[?current, ...others];
 

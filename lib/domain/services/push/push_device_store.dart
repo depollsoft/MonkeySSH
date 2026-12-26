@@ -1,7 +1,6 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../../../data/security/hardened_keychain_store.dart';
@@ -38,16 +37,7 @@ class SecurePushSecretStore implements PushSecretStore {
   Future<void> write(String key, String value) => _hardened.write(key, value);
 
   @override
-  Future<void> delete(String key) async {
-    await _storage.delete(key: key);
-    if (defaultTargetPlatform == TargetPlatform.iOS) {
-      try {
-        await _storage.delete(key: key, iOptions: IOSOptions.defaultOptions);
-      } on PlatformException {
-        // Nothing stored under the legacy accessibility.
-      }
-    }
-  }
+  Future<void> delete(String key) => _storage.delete(key: key);
 }
 
 /// The secrets this device keeps for push notifications.

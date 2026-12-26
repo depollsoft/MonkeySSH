@@ -171,14 +171,7 @@ List<AcpAuthLoopbackTarget> extractAcpAuthLoopbackTargets(Uri uri) {
     for (final values in current.queryParametersAll.values) {
       for (final value in values) {
         if (targets.length >= _maxLoopbackTargetsPerUrl) return;
-        final trimmed = value.trim();
-        if (!trimmed.startsWith('http://') &&
-            !trimmed.startsWith('https://') &&
-            !trimmed.startsWith('HTTP://') &&
-            !trimmed.startsWith('HTTPS://')) {
-          continue;
-        }
-        final nested = parseSafeAcpAuthUri(trimmed);
+        final nested = parseSafeAcpAuthUri(value);
         if (nested != null) {
           walk(nested, depth + 1);
         }
@@ -345,7 +338,7 @@ final class AcpAuthBrowserSession {
                    await sshSession.client.forwardLocal(remoteHost, remotePort),
                  )),
        _urlLauncher = urlLauncher ?? launchUrl,
-       _closeInAppBrowser = closeInAppBrowser ?? _defaultCloseInAppBrowser,
+       _closeInAppBrowser = closeInAppBrowser ?? closeInAppWebView,
        _bindServerSocket = bindServerSocket ?? ServerSocket.bind,
        _platform = platform ?? defaultTargetPlatform,
        _timeout = timeout;
@@ -678,11 +671,6 @@ final class AcpAuthBrowserSession {
       localSocket.destroy();
       return;
     }
-    final connector = _remoteConnector;
-    if (connector == null) {
-      localSocket.destroy();
-      return;
-    }
     final remoteHosts = List<String>.unmodifiable(listener.remoteHosts);
     _activeSockets.add(localSocket);
     late final Future<void> relay;
@@ -691,7 +679,7 @@ final class AcpAuthBrowserSession {
           localSocket,
           port: listener.port,
           remoteHosts: remoteHosts,
-          connector: connector,
+          connector: _remoteConnector!,
         ).whenComplete(() {
           _activeSockets.remove(localSocket);
           _activeRelays.remove(relay);
@@ -899,13 +887,5 @@ final class AcpAuthBrowserSession {
       }
     }
     _activeRemotes.clear();
-  }
-}
-
-Future<void> _defaultCloseInAppBrowser() async {
-  try {
-    await closeInAppWebView();
-  } on Object {
-    // Unsupported on desktop platforms or already dismissed.
   }
 }

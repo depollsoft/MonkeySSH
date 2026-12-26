@@ -128,10 +128,7 @@ class ItermColorSchemeService {
       return const [];
     }
 
-    final terms = normalized
-        .split(RegExp(r'\s+'))
-        .where((term) => term.isNotEmpty)
-        .toList(growable: false);
+    final terms = normalized.split(RegExp(r'\s+'));
     final schemes = await listSchemes();
     return schemes
         .where((scheme) {

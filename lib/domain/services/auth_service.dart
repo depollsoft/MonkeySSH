@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:cryptography/helpers.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -140,8 +141,15 @@ class AuthService {
   }
 
   /// Check if device has biometric hardware.
-  Future<bool> isBiometricHardwareSupported() async =>
-      _isBiometricHardwareSupported();
+  Future<bool> isBiometricHardwareSupported() async {
+    try {
+      return await _localAuth.canCheckBiometrics;
+    } on PlatformException {
+      return false;
+    } on LocalAuthException {
+      return false;
+    }
+  }
 
   /// Check if biometrics are enrolled and ready to use.
   Future<bool> isBiometricAvailable() async {
@@ -164,16 +172,6 @@ class AuthService {
       isBiometricHardwareSupported: biometricHardwareSupported,
       enrolledBiometrics: enrolledBiometrics,
     );
-  }
-
-  Future<bool> _isBiometricHardwareSupported() async {
-    try {
-      return await _localAuth.canCheckBiometrics;
-    } on PlatformException {
-      return false;
-    } on LocalAuthException {
-      return false;
-    }
   }
 
   /// Get available biometric types.
@@ -253,7 +251,10 @@ class AuthService {
       salt: salt,
       iterations: pinRecord.iterations,
     );
-    return _constantTimeEquals(pinRecord.hash, inputHash);
+    return constantTimeBytesEquality.equals(
+      utf8.encode(pinRecord.hash),
+      utf8.encode(inputHash),
+    );
   }
 
   /// Authenticate with biometrics.
@@ -350,21 +351,6 @@ class AuthService {
 
     final salt = await _readSalt();
     return salt != null;
-  }
-
-  bool _constantTimeEquals(String a, String b) {
-    final aBytes = utf8.encode(a);
-    final bBytes = utf8.encode(b);
-    var mismatch = aBytes.length ^ bBytes.length;
-    final maxLength = aBytes.length > bBytes.length
-        ? aBytes.length
-        : bBytes.length;
-    for (var i = 0; i < maxLength; i++) {
-      final aValue = i < aBytes.length ? aBytes[i] : 0;
-      final bValue = i < bBytes.length ? bBytes[i] : 0;
-      mismatch |= aValue ^ bValue;
-    }
-    return mismatch == 0;
   }
 }
 

@@ -19,7 +19,6 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
-import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -45,11 +44,7 @@ class _MockSshService extends Mock implements SshService {}
 class _MockLaunchPreferences extends Mock
     implements HostCliLaunchPreferencesService {}
 
-class _StubHostRepository extends Fake implements HostRepository {
-  @override
-  Stream<HostAgentFeatures> watchAgentFeatures(int hostId) =>
-      Stream.value(const HostAgentFeatures());
-}
+class _StubHostRepository extends Fake implements HostRepository {}
 
 class _FixedHandoffAgents implements AcpHandoffAgents {
   const _FixedHandoffAgents(this.agents);
@@ -853,7 +848,6 @@ void main() {
         final authenticatedIds = <String>[];
         final openedLinks = <Uri>[];
         final request = AcpAuthenticationRequest(
-          hostId: 1,
           providerId: 'custom:openai',
           providerLabel: 'OpenAI Agent',
           methods: const [

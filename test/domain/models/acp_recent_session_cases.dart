@@ -80,17 +80,6 @@ void registerAcpRecentSessionTests() {
         expect(parsed!.lastActivityAt, parsed.createdAt);
       });
 
-      test('rejects out-of-range epoch timestamps without throwing', () {
-        final parsed = AcpRecentSessionRef.tryFromJson(<String, Object?>{
-          'hostId': 1,
-          'providerId': 'p',
-          'bridgeId': 'b',
-          'acpSessionId': 's',
-          'createdAt': 0x7fffffffffffffff,
-        });
-        expect(parsed, isNull);
-      });
-
       test('bounds persisted display metadata while parsing', () {
         final parsed = AcpRecentSessionRef.tryFromJson(<String, Object?>{
           'hostId': 1,
@@ -106,17 +95,16 @@ void registerAcpRecentSessionTests() {
         expect(parsed?.cwd, hasLength(kAcpRecentCwdMaxCharacters));
       });
 
-      test('accepts epoch millisecond timestamps', () {
+      test('accepts a host ID stored as a string', () {
         final parsed = AcpRecentSessionRef.tryFromJson(<String, Object?>{
           'hostId': '9',
           'providerId': 'p',
           'bridgeId': 'b',
           'acpSessionId': 's',
-          'createdAt': 1704067200000,
+          'createdAt': '2024-01-01T00:00:00Z',
         });
         expect(parsed, isNotNull);
         expect(parsed!.hostId, 9);
-        expect(parsed.createdAt, DateTime.utc(2024));
       });
     });
   });

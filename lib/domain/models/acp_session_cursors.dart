@@ -90,17 +90,11 @@ final class AcpSessionCursors {
   /// Every tracked cursor, oldest announcement first.
   Iterable<AcpSessionCursor> get values => _byId.values;
 
-  /// Number of tracked cursors.
-  int get length => _byId.length;
-
   /// Whether no cursor is tracked.
   bool get isEmpty => _byId.isEmpty;
 
   /// Whether [cursorId] was announced and currently grants `session/fork`.
   bool canFork(String cursorId) => _byId[cursorId]?.canFork ?? false;
-
-  /// Whether [cursorId] was announced and currently grants `session/rewind`.
-  bool canRewind(String cursorId) => _byId[cursorId]?.canRewind ?? false;
 
   @override
   bool operator ==(Object other) =>
@@ -192,7 +186,9 @@ final class AcpSessionCursorTracker {
     _cursors
       ..clear()
       ..addEntries(
-        cursors._byId.entries.skip(math.max(0, cursors.length - maxCursors)),
+        cursors._byId.entries.skip(
+          math.max(0, cursors._byId.length - maxCursors),
+        ),
       );
     _snapshot = null;
   }

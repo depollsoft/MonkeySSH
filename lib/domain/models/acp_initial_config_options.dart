@@ -4,30 +4,6 @@ library;
 
 import 'acp_protocol.dart';
 
-/// The values of [picks] that differ from what [listed] would start with,
-/// in the order [listed] has them, ready to send as a setup request's
-/// `configOptions`.
-///
-/// The agent applies the entries in list order, so a model is set before a
-/// reasoning level the model decides on. Only select (`String`) and boolean
-/// (`bool`) options are sent; a pick for an option [listed] does not have,
-/// or of the wrong type, is dropped.
-Map<String, Object> acpInitialConfigOptionPicks(
-  List<AcpSessionConfigOption> listed,
-  Map<String, Object> picks,
-) => <String, Object>{
-  for (final option in listed)
-    if (picks[option.id] case final value?)
-      if (switch (option) {
-        AcpSelectConfigOption(:final currentValue) =>
-          value is String && value != currentValue,
-        AcpBooleanConfigOption(:final currentValue) =>
-          value is bool && value != currentValue,
-        AcpUnknownConfigOption() => false,
-      })
-        option.id: value,
-};
-
 /// The config ids in [sent] whose value the new session does not have, by
 /// the setup response's [result].
 ///

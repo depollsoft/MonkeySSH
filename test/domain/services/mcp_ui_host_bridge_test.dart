@@ -23,7 +23,6 @@ void main() {
                 onReadResource: (_) => const <String, Object?>{},
               )
               // Queue notifications BEFORE ui/initialize.
-              ..sendToolInputPartial(const {'partial': true})
               ..sendToolInput(const {'city': 'Seattle'})
               ..sendToolResult(const {
                 'content': [
@@ -33,8 +32,6 @@ void main() {
               ..updateHostContext(McpUiHostContext(theme: 'light'));
 
         expect(sent, isEmpty);
-        expect(bridge.isInitialized, isFalse);
-        expect(bridge.pendingNotificationCount, 4);
 
         // Step 1: View sends ui/initialize -> Host replies, STILL buffers!
         await bridge.handleIncomingMessage(
@@ -52,12 +49,7 @@ void main() {
           }),
         );
 
-        expect(bridge.hasReceivedInitialize, isTrue);
-        expect(bridge.isInitialized, isFalse);
-        expect(bridge.appInfo, const {
-          'name': 'weather-app',
-          'version': '1.2.0',
-        });
+        // Buffered notifications have NOT leaked before initialized!
         expect(sent, hasLength(1));
         final initResponse = sent.single;
         expect(initResponse['id'], 1);
@@ -78,8 +70,6 @@ void main() {
         expect(hostCaps.containsKey('serverResources'), isTrue);
         expect(hostCaps.containsKey('message'), isTrue);
         expect(hostCaps.containsKey('updateModelContext'), isTrue);
-        // Buffered notifications have NOT leaked before initialized!
-        expect(bridge.pendingNotificationCount, 4);
 
         // Step 2: View sends ui/notifications/initialized -> flush in order!
         await bridge.handleIncomingObject(const {
@@ -88,17 +78,14 @@ void main() {
           'params': <String, Object?>{},
         });
 
-        expect(bridge.isInitialized, isTrue);
-        expect(bridge.pendingNotificationCount, 0);
-        expect(sent, hasLength(5));
-        expect(sent[1]['method'], 'ui/notifications/tool-input-partial');
-        expect(sent[2]['method'], 'ui/notifications/tool-input');
-        expect(sent[3]['method'], 'ui/notifications/tool-result');
-        expect(sent[4]['method'], 'ui/notifications/host-context-changed');
+        expect(sent, hasLength(4));
+        expect(sent[1]['method'], 'ui/notifications/tool-input');
+        expect(sent[2]['method'], 'ui/notifications/tool-result');
+        expect(sent[3]['method'], 'ui/notifications/host-context-changed');
 
         // Subsequent notifications emit immediately.
         bridge.sendToolCancelled(reason: 'user');
-        expect(sent, hasLength(6));
+        expect(sent, hasLength(5));
         expect(sent.last['method'], 'ui/notifications/tool-cancelled');
         expect(sent.last['params'], const {'reason': 'user'});
         bridge.dispose();
@@ -126,9 +113,6 @@ void main() {
         'params': <String, Object?>{},
       });
 
-      expect(bridge.hasReceivedInitialize, isFalse);
-      expect(bridge.isInitialized, isFalse);
-      expect(bridge.pendingNotificationCount, 2);
       expect(sent, isEmpty);
 
       // Complete proper two-step handshake: ui/initialize then initialized.
@@ -141,9 +125,6 @@ void main() {
           'appInfo': {'name': 'weather-app', 'version': '1.0.0'},
         },
       });
-      expect(bridge.hasReceivedInitialize, isTrue);
-      expect(bridge.isInitialized, isFalse);
-      expect(bridge.pendingNotificationCount, 2);
       expect(sent, hasLength(1));
 
       await bridge.handleIncomingObject(const {
@@ -151,8 +132,6 @@ void main() {
         'method': 'ui/notifications/initialized',
         'params': <String, Object?>{},
       });
-      expect(bridge.isInitialized, isTrue);
-      expect(bridge.pendingNotificationCount, 0);
       expect(sent, hasLength(3));
       expect(sent[1]['method'], 'ui/notifications/tool-input');
       expect(sent[2]['method'], 'ui/notifications/tool-result');
@@ -161,63 +140,46 @@ void main() {
   });
 
   group('McpUiHostBridge view-to-host methods', () {
-    test(
-      'clamps size-changed and forwards request-teardown and logs',
-      () async {
-        McpUiReportedSize? reportedSize;
-        var teardownRequested = false;
-        String? loggedLevel;
-        String? loggedLogger;
+    test('clamps size-changed and forwards request-teardown', () async {
+      McpUiReportedSize? reportedSize;
+      var teardownRequested = false;
 
-        final bridge = McpUiHostBridge(
-          sendToView: (_) {},
-          initialHostContext: McpUiHostContext(),
-          onSizeChanged: (size) => reportedSize = size,
-          onRequestTeardown: () => teardownRequested = true,
-          onLogMessage: (level, logger, _) {
-            loggedLevel = level;
-            loggedLogger = logger;
-          },
-        );
+      final bridge = McpUiHostBridge(
+        sendToView: (_) {},
+        initialHostContext: McpUiHostContext(),
+        onSizeChanged: (size) => reportedSize = size,
+        onRequestTeardown: () => teardownRequested = true,
+      );
 
-        await bridge.handleIncomingObject(const {
-          'jsonrpc': '2.0',
-          'method': 'ui/notifications/size-changed',
-          'params': {'width': 99999, 'height': 12},
-        });
-        expect(
-          reportedSize,
-          const McpUiReportedSize(
-            width: kMcpUiMaxReportedWidth,
-            height: kMcpUiMinReportedHeight,
-          ),
-        );
+      await bridge.handleIncomingObject(const {
+        'jsonrpc': '2.0',
+        'method': 'ui/notifications/size-changed',
+        'params': {'width': 99999, 'height': 12},
+      });
+      expect(
+        reportedSize,
+        const McpUiReportedSize(
+          width: kMcpUiMaxReportedWidth,
+          height: kMcpUiMinReportedHeight,
+        ),
+      );
 
-        // Invalid non-positive values are ignored.
-        reportedSize = null;
-        await bridge.handleIncomingObject(const {
-          'jsonrpc': '2.0',
-          'method': 'ui/notifications/size-changed',
-          'params': {'width': -10, 'height': 0},
-        });
-        expect(reportedSize, isNull);
+      // Invalid non-positive values are ignored.
+      reportedSize = null;
+      await bridge.handleIncomingObject(const {
+        'jsonrpc': '2.0',
+        'method': 'ui/notifications/size-changed',
+        'params': {'width': -10, 'height': 0},
+      });
+      expect(reportedSize, isNull);
 
-        await bridge.handleIncomingObject(const {
-          'jsonrpc': '2.0',
-          'method': 'ui/notifications/request-teardown',
-        });
-        expect(teardownRequested, isTrue);
-
-        await bridge.handleIncomingObject(const {
-          'jsonrpc': '2.0',
-          'method': 'notifications/message',
-          'params': {'level': 'warning', 'logger': 'widget', 'data': 'hi'},
-        });
-        expect(loggedLevel, 'warning');
-        expect(loggedLogger, 'widget');
-        bridge.dispose();
-      },
-    );
+      await bridge.handleIncomingObject(const {
+        'jsonrpc': '2.0',
+        'method': 'ui/notifications/request-teardown',
+      });
+      expect(teardownRequested, isTrue);
+      bridge.dispose();
+    });
 
     test('handles ui/request-display-mode', () async {
       final sent = <Map<String, Object?>>[];
@@ -613,7 +575,6 @@ void main() {
         Uri? openedLink;
         String? promptText;
         String? calledTool;
-        String? notified;
 
         final bridge = McpUiHostBridge(
           sendToView: sent.add,
@@ -631,7 +592,6 @@ void main() {
             calledTool = '$name:${args['id']}';
             return const {'ok': true};
           },
-          onNotify: (msg) => notified = msg,
         );
 
         await bridge.handleIncomingObject(const {
@@ -685,7 +645,8 @@ void main() {
           'messageId': 'm-notify',
           'payload': {'message': 'Saved'},
         });
-        expect(notified, 'Saved');
+        expect(sent.last['type'], 'ui-message-response');
+        expect(sent.last['messageId'], 'm-notify');
         bridge.dispose();
       },
     );

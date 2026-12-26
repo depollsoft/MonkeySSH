@@ -44,24 +44,6 @@ void registerDomainServicesRemoteFileServiceTests() {
           expect(normalizeSftpAbsolutePath(r'/srv/a\b'), '/srv/a/b');
         });
 
-        test('joins Windows remote paths for terminal insertion', () {
-          expect(
-            joinRemotePath(
-              '/C:/Users/proof',
-              '.cache/monkeyssh/uploads',
-              style: RemotePathStyle.windows,
-            ),
-            r'C:\Users\proof\.cache\monkeyssh\uploads',
-          );
-          expect(
-            buildRemoteClipboardUploadDirectory(
-              r'C:\Users\proof',
-              style: RemotePathStyle.windows,
-            ),
-            r'C:\Users\proof\.cache\monkeyssh\uploads',
-          );
-        });
-
         test(
           'joins Windows drive-letter SFTP paths without forcing POSIX root',
           () {

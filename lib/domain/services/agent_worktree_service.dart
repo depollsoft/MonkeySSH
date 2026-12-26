@@ -469,10 +469,6 @@ mssh_delete_branch() {
 }
 ''';
 
-/// Quotes [value] as one literal POSIX shell word.
-@visibleForTesting
-String quoteAgentWorktreeShellWord(String value) => shellEscapePosix(value);
-
 /// Quotes a remote path, expanding only a leading `~` to `$HOME`.
 @visibleForTesting
 String quoteAgentWorktreeRemotePath(String path) =>
@@ -497,12 +493,12 @@ String buildAgentWorktreePlanScript({
   required AgentWorktreeTarget target,
 }) {
   final worktree = target.pathIsRepositoryRelative
-      ? '"\$toplevel"${quoteAgentWorktreeShellWord(target.path)}'
+      ? '"\$toplevel"${shellEscapePosix(target.path)}'
       : quoteAgentWorktreeRemotePath(target.path);
   return '$_gitPrelude'
       'repo=${quoteAgentWorktreeRemotePath(repository)}\n'
-      'branch=${quoteAgentWorktreeShellWord(target.branch)}\n'
-      'base=${quoteAgentWorktreeShellWord(baseRef)}\n'
+      'branch=${shellEscapePosix(target.branch)}\n'
+      'base=${shellEscapePosix(baseRef)}\n'
       r'''
 [ -d "$repo" ] || mssh_fail missing_repository ''
 top=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || mssh_fail not_repository ''
@@ -547,12 +543,12 @@ String buildAgentWorktreeAddScript(
   String? launchId,
 }) =>
     '$_gitPrelude'
-    'top=${quoteAgentWorktreeShellWord(plan.repository)}\n'
-    'cand_branch=${quoteAgentWorktreeShellWord(plan.branch)}\n'
-    'cand_wt=${quoteAgentWorktreeShellWord(plan.path)}\n'
-    'commit=${quoteAgentWorktreeShellWord(plan.baseCommit)}\n'
-    'prefix=${quoteAgentWorktreeShellWord(plan.subdirectory)}\n'
-    'launch=${quoteAgentWorktreeShellWord(launchId ?? '')}\n'
+    'top=${shellEscapePosix(plan.repository)}\n'
+    'cand_branch=${shellEscapePosix(plan.branch)}\n'
+    'cand_wt=${shellEscapePosix(plan.path)}\n'
+    'commit=${shellEscapePosix(plan.baseCommit)}\n'
+    'prefix=${shellEscapePosix(plan.subdirectory)}\n'
+    'launch=${shellEscapePosix(launchId ?? '')}\n'
     r'''
 [ -d "$top" ] || mssh_fail missing_repository ''
 if '''
@@ -583,11 +579,11 @@ mssh_emit ok "$phys" "$logical" "$start"
 ''';
 
 String _recordAssignments(AgentWorktreeRecord record) =>
-    'repo=${quoteAgentWorktreeShellWord(record.repository)}\n'
-    'wt=${quoteAgentWorktreeShellWord(record.path)}\n'
-    'branch=${quoteAgentWorktreeShellWord(record.branch)}\n'
-    'base=${quoteAgentWorktreeShellWord(record.baseCommit)}\n'
-    'launch=${quoteAgentWorktreeShellWord(record.launchId ?? '')}\n';
+    'repo=${shellEscapePosix(record.repository)}\n'
+    'wt=${shellEscapePosix(record.path)}\n'
+    'branch=${shellEscapePosix(record.branch)}\n'
+    'base=${shellEscapePosix(record.baseCommit)}\n'
+    'launch=${shellEscapePosix(record.launchId ?? '')}\n';
 
 /// Builds the script that reports a recorded worktree's state.
 @visibleForTesting
@@ -654,7 +650,7 @@ mssh_emit removed "$deleted"
 @visibleForTesting
 String buildAgentWorktreeTmuxSessionScript(String name) =>
     '$_pathSetup'
-    'target=${quoteAgentWorktreeShellWord('=$name')}\n'
+    'target=${shellEscapePosix('=$name')}\n'
     r'''
 command -v tmux >/dev/null 2>&1 || { mssh_emit unknown; exit 0; }
 if ! mssh_err=$(tmux has-session -t "$target" 2>&1 >/dev/null); then
@@ -752,28 +748,6 @@ class AgentWorktreeService {
     }
     throw _errorFrom(fields);
   }
-
-  /// Plans and creates a worktree in one step.
-  Future<AgentWorktreeRecord> create(
-    AgentWorktreeShell shell, {
-    required int hostId,
-    required String repository,
-    required String baseRef,
-    required AgentWorktreeTarget target,
-    String? launchId,
-    DateTime? now,
-  }) async => add(
-    shell,
-    hostId: hostId,
-    plan: await plan(
-      shell,
-      repository: repository,
-      baseRef: baseRef,
-      target: target,
-    ),
-    launchId: launchId,
-    now: now,
-  );
 
   /// Reads whether [record]'s worktree holds work removal would lose.
   Future<AgentWorktreeStatus> status(

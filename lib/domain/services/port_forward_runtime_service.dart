@@ -31,20 +31,13 @@ enum PortForwardActivationStatus {
 /// Result of applying a saved port forward to a connected SSH session.
 class PortForwardActivationResult {
   /// Creates an activation result.
-  const PortForwardActivationResult({
-    required this.status,
-    this.connectionId,
-    this.affectedConnectionCount = 0,
-  });
+  const PortForwardActivationResult({required this.status, this.connectionId});
 
   /// Activation outcome.
   final PortForwardActivationStatus status;
 
   /// Preferred or affected connection, when one was available.
   final int? connectionId;
-
-  /// Number of connected sessions started or restarted.
-  final int affectedConnectionCount;
 }
 
 /// Whether editing [previous] into [current] changes the live tunnel.
@@ -208,7 +201,6 @@ Future<PortForwardActivationResult> _activatePortForwardOnConnectedSession({
           ? PortForwardActivationStatus.started
           : PortForwardActivationStatus.failed,
       connectionId: activeOwners.first.connectionId,
-      affectedConnectionCount: restartedCount,
     );
   }
 
@@ -240,7 +232,6 @@ Future<PortForwardActivationResult> _activatePortForwardOnConnectedSession({
         ? PortForwardActivationStatus.started
         : PortForwardActivationStatus.failed,
     connectionId: targetSession.connectionId,
-    affectedConnectionCount: started ? 1 : 0,
   );
 }
 

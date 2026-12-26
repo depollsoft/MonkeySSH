@@ -8,11 +8,11 @@ import 'package:in_app_purchase_android/billing_client_wrappers.dart';
 import 'package:in_app_purchase_android/in_app_purchase_android.dart';
 import 'package:in_app_purchase_storekit/in_app_purchase_storekit.dart';
 import 'package:in_app_purchase_storekit/store_kit_2_wrappers.dart';
-import 'package:in_app_purchase_storekit/store_kit_wrappers.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../models/monetization.dart';
 import 'diagnostics_log_service.dart';
+import 'serial_task_queue.dart';
 import 'settings_service.dart';
 
 const _lifetimeAlreadyActiveMessage =
@@ -86,7 +86,6 @@ class MonetizationService {
     Duration restoreTimeout = const Duration(seconds: 45),
     Duration restoreEmptyResultGracePeriod = const Duration(seconds: 2),
     Duration catalogTimeout = const Duration(seconds: 30),
-    Future<String> Function()? packageNameLoader,
     DiagnosticsLogger? diagnostics,
   }) : _inAppPurchase = inAppPurchase ?? InAppPurchase.instance,
        _androidPlatformAddition = androidPlatformAddition,
@@ -95,7 +94,6 @@ class MonetizationService {
        _restoreTimeout = restoreTimeout,
        _restoreEmptyResultGracePeriod = restoreEmptyResultGracePeriod,
        _catalogTimeout = catalogTimeout,
-       _packageNameLoader = packageNameLoader ?? _loadPackageName,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
 
   final SettingsService _settings;
@@ -111,7 +109,6 @@ class MonetizationService {
   // instead of blocking on the full [_restoreTimeout].
   final Duration _restoreEmptyResultGracePeriod;
   final Duration _catalogTimeout;
-  final Future<String> Function() _packageNameLoader;
   final DiagnosticsLogger _diagnostics;
   Timer? _restoreEmptyResultTimer;
   final _controller = StreamController<MonetizationState>.broadcast();
@@ -147,7 +144,7 @@ class MonetizationService {
   // the last finisher overwrites `activeProductId`/`activeOfferId`,
   // which can demote a freshly redeemed lifetime back to a stale
   // subscription label.
-  Future<void> _purchaseHandlerChain = Future<void>.value();
+  final _purchaseHandlers = SerialTaskQueue();
   bool _initialized = false;
   MonetizationState _state = MonetizationState.initial(
     debugUnlockAvailable: kDebugMode,
@@ -332,7 +329,7 @@ class MonetizationService {
       return;
     }
     await Future<void>.delayed(_restoreEmptyResultGracePeriod);
-    await _enqueuePurchaseHandler(() async {
+    await _purchaseHandlers.run(() async {
       if (_appleReconciliationObservedEntitlement || _storeActionInProgress) {
         return;
       }
@@ -450,7 +447,7 @@ class MonetizationService {
 
   Future<Set<String>> _productIdsForCurrentStorefront() async {
     final packageName = switch (defaultTargetPlatform) {
-      TargetPlatform.iOS || TargetPlatform.macOS => await _packageNameLoader(),
+      TargetPlatform.iOS || TargetPlatform.macOS => await _loadPackageName(),
       _ => null,
     };
     return MonetizationProductIds.forPlatform(
@@ -661,7 +658,7 @@ class MonetizationService {
       // handler is still applying the entitlement. Let it resolve the
       // restore instead of reporting "no purchase" for a device that is
       // about to become Pro; only give up if the handler itself hangs.
-      await _purchaseHandlerChain.timeout(
+      await _purchaseHandlers.pending?.timeout(
         _restoreEmptyResultGracePeriod,
         onTimeout: () {},
       );
@@ -706,7 +703,7 @@ class MonetizationService {
     if (attempt == null || !isWaitingForPurchases()) {
       return;
     }
-    await _enqueuePurchaseHandler(() async {
+    await _purchaseHandlers.run(() async {
       if (!isWaitingForPurchases()) {
         return;
       }
@@ -805,7 +802,7 @@ class MonetizationService {
               ? _timedOutAttemptsByProductId.remove(purchase.productID)
               : null;
           unawaited(
-            _enqueuePurchaseHandler(
+            _purchaseHandlers.run(
               () => _handleSuccessfulPurchase(
                 purchase,
                 attempt,
@@ -840,14 +837,6 @@ class MonetizationService {
           break;
       }
     }
-  }
-
-  Future<void> _enqueuePurchaseHandler(Future<void> Function() action) {
-    final next = _purchaseHandlerChain.then((_) => action());
-    // Swallow errors so one bad handler doesn't break the chain for
-    // subsequent purchases. Errors are already surfaced via state.
-    _purchaseHandlerChain = next.catchError((Object _) {});
-    return next;
   }
 
   Future<void> _handleSuccessfulPurchase(
@@ -1407,8 +1396,6 @@ _CatalogOfferCandidate? _buildCatalogOfferCandidate(ProductDetails details) {
   return switch (details) {
     final GooglePlayProductDetails googlePlayDetails =>
       _buildGooglePlayOfferCandidate(googlePlayDetails),
-    final AppStoreProductDetails appStoreDetails =>
-      _buildAppStoreOfferCandidate(appStoreDetails),
     final AppStoreProduct2Details appStore2Details =>
       _buildAppStore2OfferCandidate(appStore2Details),
     _ => _buildFallbackOfferCandidate(details),
@@ -1424,7 +1411,6 @@ _CatalogOfferCandidate _buildOfferCandidate({
   String? priceLabel,
   double? rawPrice,
   String? currencyCode,
-  String? currencySymbol,
   String? introductoryOfferLabel,
   String? offerToken,
 }) {
@@ -1444,7 +1430,6 @@ _CatalogOfferCandidate _buildOfferCandidate({
       ),
       rawPrice: rawPrice ?? details.rawPrice,
       currencyCode: currencyCode ?? details.currencyCode,
-      currencySymbol: currencySymbol ?? details.currencySymbol,
       detailLabel: _defaultOfferDetailLabel(billingPeriod),
       introductoryOfferLabel: introductoryOfferLabel,
     ),
@@ -1484,31 +1469,12 @@ _CatalogOfferCandidate? _buildGooglePlayOfferCandidate(
     priceLabel: priceLabel,
     rawPrice: recurringPhase.priceAmountMicros / 1000000,
     currencyCode: recurringPhase.priceCurrencyCode,
-    currencySymbol: _extractCurrencySymbol(
-      priceLabel,
-      recurringPhase.priceCurrencyCode,
-    ),
     introductoryOfferLabel: _buildGooglePlayIntroductoryOfferLabel(
       offerDetails.pricingPhases,
     ),
     offerToken: details.offerToken,
   );
 }
-
-_CatalogOfferCandidate _buildAppStoreOfferCandidate(
-  AppStoreProductDetails details,
-) => _buildOfferCandidate(
-  details: details,
-  groupKey: details.id,
-  preferenceRank: details.skProduct.introductoryPrice == null ? 0 : 1,
-  billingPeriod: _billingPeriodFromIdentifiers(
-    productId: details.id,
-    storeKitPeriod: details.skProduct.subscriptionPeriod,
-  ),
-  introductoryOfferLabel: _buildStoreKitIntroductoryOfferLabel(
-    details.skProduct.introductoryPrice,
-  ),
-);
 
 _CatalogOfferCandidate _buildAppStore2OfferCandidate(
   AppStoreProduct2Details details,
@@ -1569,9 +1535,6 @@ PricingPhaseWrapper _findRecurringPricingPhase(
     phases.last;
 
 int _googlePlayOfferPriority(SubscriptionOfferDetailsWrapper offerDetails) {
-  if (offerDetails.pricingPhases.isEmpty) {
-    return 0;
-  }
   final firstPhase = offerDetails.pricingPhases.first;
   if (firstPhase.priceAmountMicros == 0) {
     return 2;
@@ -1583,7 +1546,6 @@ MonetizationBillingPeriod _billingPeriodFromIdentifiers({
   required String productId,
   String? planId,
   String? recurringIsoPeriod,
-  SKProductSubscriptionPeriodWrapper? storeKitPeriod,
   SK2SubscriptionPeriod? storeKit2Period,
 }) {
   for (final value in [planId, productId]) {
@@ -1600,12 +1562,6 @@ MonetizationBillingPeriod _billingPeriodFromIdentifiers({
   }
   if (recurringIsoPeriod != null) {
     return _billingPeriodFromIsoPeriod(recurringIsoPeriod);
-  }
-  if (storeKitPeriod != null) {
-    return _billingPeriodFromStoreKitPeriod(
-      units: storeKitPeriod.numberOfUnits,
-      unitName: storeKitPeriod.unit.name,
-    );
   }
   if (storeKit2Period != null) {
     return _billingPeriodFromStoreKitPeriod(
@@ -1662,9 +1618,6 @@ String? _defaultOfferDetailLabel(MonetizationBillingPeriod billingPeriod) =>
 String? _buildGooglePlayIntroductoryOfferLabel(
   List<PricingPhaseWrapper> pricingPhases,
 ) {
-  if (pricingPhases.isEmpty) {
-    return null;
-  }
   final firstPhase = pricingPhases.first;
   final recurringPhase = _findRecurringPricingPhase(pricingPhases);
   final duration = _formatPricingPhaseDuration(firstPhase);
@@ -1679,29 +1632,6 @@ String? _buildGooglePlayIntroductoryOfferLabel(
         : '${firstPhase.formattedPrice} for $duration';
   }
   return null;
-}
-
-String? _buildStoreKitIntroductoryOfferLabel(
-  SKProductDiscountWrapper? introductoryPrice,
-) {
-  if (introductoryPrice == null) {
-    return null;
-  }
-  final duration = _formatStoreKitDuration(
-    introductoryPrice.subscriptionPeriod.numberOfUnits,
-    introductoryPrice.subscriptionPeriod.unit.name,
-    repeatCount: introductoryPrice.numberOfPeriods,
-  );
-  if (introductoryPrice.paymentMode == SKProductDiscountPaymentMode.freeTrail) {
-    return duration == null
-        ? 'Free trial for eligible new customers'
-        : '$duration free trial for eligible new customers';
-  }
-  final priceLabel =
-      '${introductoryPrice.priceLocale.currencySymbol}${introductoryPrice.price}';
-  return duration == null
-      ? 'Introductory pricing available'
-      : '$priceLabel for $duration';
 }
 
 String? _buildStoreKit2IntroductoryOfferLabel(
@@ -1776,19 +1706,6 @@ String? _formatIsoDuration(String isoDuration, {required int repeatCount}) {
 
 String _pluralize(int count, String unit) =>
     count == 1 ? '1 $unit' : '$count ${unit}s';
-
-String _extractCurrencySymbol(
-  String formattedPrice,
-  String fallbackCurrencyCode,
-) {
-  final currencySymbol = RegExp(r'^[^\d ]+|[^\d ]+$')
-      .firstMatch(formattedPrice)
-      ?.group(0);
-  if (currencySymbol == null || currencySymbol.isEmpty) {
-    return fallbackCurrencyCode;
-  }
-  return currencySymbol;
-}
 
 class _MonetizationCatalog {
   const _MonetizationCatalog({

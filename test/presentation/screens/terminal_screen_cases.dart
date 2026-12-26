@@ -561,16 +561,10 @@ class _MockSftpClient extends Mock implements SftpClient {
 
 class _FakeAndroidDeviceDebugPlatform implements AndroidDeviceDebugPlatform {
   @override
-  bool get supported => true;
-
-  @override
   Stream<String> get submittedPairingCodes => const Stream<String>.empty();
 
   @override
-  Future<bool> showPairingCodePrompt({
-    required String status,
-    bool busy = false,
-  }) async => true;
+  Future<bool> showPairingCodePrompt({required String status}) async => true;
 
   @override
   Future<void> hidePairingCodePrompt() async {}
@@ -1153,8 +1147,7 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   /// gets a fresh session, as a real reconnect does.
   SshSession reconnectSession;
   final Completer<void>? connectCompleter;
-  final Future<void> Function({required int hostId, int? connectionId})?
-  onWaitForResumeLivenessProbe;
+  final Future<void> Function()? onWaitForResumeLivenessProbe;
   final bool reuseExistingOnConnect;
   final disconnectedConnectionIds = <int>[];
   final connectForceNewValues = <bool>[];
@@ -1171,14 +1164,8 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   ConnectionAttemptStatus? _connectionAttempt;
 
   @override
-  Future<void> waitForResumeLivenessProbe({
-    required int hostId,
-    int? connectionId,
-  }) async {
-    final handler = onWaitForResumeLivenessProbe;
-    if (handler != null) {
-      await handler(hostId: hostId, connectionId: connectionId);
-    }
+  Future<void> waitForResumeLivenessProbe({required int hostId}) async {
+    await onWaitForResumeLivenessProbe?.call();
   }
 
   @override
@@ -2177,8 +2164,6 @@ void registerTerminalScreenTests({
       when(() => hostRepository.getById(host.id)).thenAnswer((_) async => host);
       when(() => hostRepository.getAgentFeatures(any()))
           .thenAnswer((_) async => const HostAgentFeatures());
-      when(() => hostRepository.watchAgentFeatures(any()))
-          .thenAnswer((_) => Stream.value(const HostAgentFeatures()));
       when(() => hostRepository.watchAllAgentFeatures())
           .thenAnswer((_) => Stream.value(const <int, HostAgentFeatures>{}));
       _stubTrueColorLoginShell(sshClient, shellChannel);
@@ -6484,7 +6469,7 @@ void registerTerminalScreenTests({
         ),
       ).thenAnswer((_) async => true);
       when(
-        () => tmuxService.currentPanePath(
+        () => tmuxService.currentPaneContext(
           session,
           tmuxSessionName,
           priority: any(named: 'priority'),
@@ -12314,7 +12299,7 @@ void registerTerminalScreenTests({
             ),
           ).called(1);
           verifyNever(
-            () => tmuxService.currentPanePath(
+            () => tmuxService.currentPaneContext(
               session,
               'work',
               priority: any(named: 'priority'),
@@ -12676,7 +12661,6 @@ void registerTerminalScreenTests({
                       sessionId: siblingKey.acpSessionId,
                       cwd: '/home/dev/project',
                       provider: 'Pi',
-                      commandHash: 'hash',
                       state: MonkeyMuxAcpProviderState.running,
                       clientCount: 0,
                       pendingRequestCount: 0,
@@ -13468,7 +13452,6 @@ void registerTerminalScreenTests({
                       sessionId: primaryKey.acpSessionId,
                       cwd: '/home/dev/project',
                       provider: 'Antigravity',
-                      commandHash: 'hash',
                       state: MonkeyMuxAcpProviderState.running,
                       clientCount: 0,
                       pendingRequestCount: 0,
@@ -14224,7 +14207,7 @@ void registerTerminalScreenTests({
           when(() => monkeyMuxService.listWindows(session, 'work'))
               .thenAnswer((_) async => const [terminalWindow]);
           when(
-            () => monkeyMuxService.currentPanePath(
+            () => monkeyMuxService.currentPaneContext(
               session,
               'work',
               extraFlags: any(named: 'extraFlags'),
@@ -14395,7 +14378,6 @@ void registerTerminalScreenTests({
             sessionTitle: 'Fix UI Alignment And Reconnect State',
             cwd: '/work/MonkeySSH',
             provider: 'Any agent',
-            commandHash: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
             state: MonkeyMuxAcpProviderState.running,
             clientCount: 0,
             pendingRequestCount: 0,
@@ -14836,11 +14818,10 @@ void registerTerminalScreenTests({
           activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: reconnectSession,
-            onWaitForResumeLivenessProbe:
-                ({required hostId, connectionId}) async {
-                  await probeGate.future;
-                  await activeSessions.disconnect(session.connectionId);
-                },
+            onWaitForResumeLivenessProbe: () async {
+              await probeGate.future;
+              await activeSessions.disconnect(session.connectionId);
+            },
           )..disconnectedConnectionIds.add(reconnectSession.connectionId);
 
           host = _buildHost(
@@ -15296,7 +15277,6 @@ void registerTerminalScreenTests({
                 providerId: key.providerId,
                 sessionId: key.acpSessionId,
                 provider: 'Copilot CLI',
-                commandHash: 'hash',
                 state: MonkeyMuxAcpProviderState.running,
                 clientCount: 0,
                 pendingRequestCount: 0,
@@ -15307,7 +15287,6 @@ void registerTerminalScreenTests({
               ),
             ]
             ..authenticationRequest = AcpAuthenticationRequest(
-              hostId: host.id,
               providerId: key.providerId,
               providerLabel: 'Copilot CLI',
               methods: const [
@@ -17573,7 +17552,6 @@ void registerTerminalScreenTests({
                 providerId: key.providerId,
                 sessionId: bridgeSessionId,
                 provider: 'Codex',
-                commandHash: 'hash',
                 state: MonkeyMuxAcpProviderState.running,
                 clientCount: 0,
                 pendingRequestCount: 0,
@@ -17712,7 +17690,6 @@ void registerTerminalScreenTests({
             providerId: AcpBuiltinProviderIds.pi,
             sessionId: 'other',
             provider: 'Pi',
-            commandHash: 'hash',
             state: MonkeyMuxAcpProviderState.running,
             clientCount: 0,
             pendingRequestCount: 0,
@@ -19738,12 +19715,6 @@ void registerTerminalScreenTests({
                             (_) async =>
                                 const HostAgentFeatures(agentHandoff: true),
                           );
-                      when(() => hostRepository.watchAgentFeatures(host.id))
-                          .thenAnswer(
-                            (_) => Stream.value(
-                              const HostAgentFeatures(agentHandoff: true),
-                            ),
-                          );
                       await tester.drag(
                         find.byKey(
                           boundWindow
@@ -20117,12 +20088,6 @@ void registerTerminalScreenTests({
                             .thenAnswer(
                               (_) async =>
                                   const HostAgentFeatures(agentHandoff: true),
-                            );
-                        when(() => hostRepository.watchAgentFeatures(host.id))
-                            .thenAnswer(
-                              (_) => Stream.value(
-                                const HostAgentFeatures(agentHandoff: true),
-                              ),
                             );
                         for (final key in [
                           LogicalKeyboardKey.controlLeft,
@@ -20838,7 +20803,6 @@ void registerTerminalScreenTests({
               sessionId: sessionId,
               cwd: '/home/dev/project',
               provider: providerId,
-              commandHash: 'hash',
               state: MonkeyMuxAcpProviderState.running,
               clientCount: 0,
               pendingRequestCount: 0,
@@ -21262,7 +21226,6 @@ void registerTerminalScreenTests({
                     sessionId: failedKey.acpSessionId,
                     cwd: '/home/dev/project',
                     provider: 'Claude Code',
-                    commandHash: 'hash',
                     state: MonkeyMuxAcpProviderState.running,
                     clientCount: 0,
                     pendingRequestCount: 0,
@@ -21480,7 +21443,6 @@ void registerTerminalScreenTests({
                 sessionId: key.acpSessionId,
                 cwd: '/home/dev/project',
                 provider: 'Codex',
-                commandHash: 'hash',
                 state: MonkeyMuxAcpProviderState.running,
                 clientCount: 0,
                 pendingRequestCount: 0,
@@ -21495,7 +21457,6 @@ void registerTerminalScreenTests({
                 sessionId: 'pi-session',
                 cwd: '/home/dev/project',
                 provider: 'Pi',
-                commandHash: 'hash',
                 state: MonkeyMuxAcpProviderState.running,
                 clientCount: 0,
                 pendingRequestCount: 0,
@@ -22197,7 +22158,6 @@ void registerTerminalScreenTests({
               providerId: key.providerId,
               sessionId: key.acpSessionId,
               provider: 'Copilot',
-              commandHash: 'hash',
               state: MonkeyMuxAcpProviderState.running,
               clientCount: 0,
               pendingRequestCount: 0,
@@ -22347,7 +22307,7 @@ void registerTerminalScreenTests({
             ),
           ).thenAnswer((_) async {});
           when(
-            () => mux.currentPanePath(
+            () => mux.currentPaneContext(
               session,
               'work',
               priority: any(named: 'priority'),
@@ -23618,7 +23578,7 @@ void registerTerminalScreenTests({
               ),
             ).thenAnswer((_) async {});
             when(
-              () => setup.monkeyMuxService.currentPanePath(
+              () => setup.monkeyMuxService.currentPaneContext(
                 session,
                 'work',
                 priority: any(named: 'priority'),
@@ -24979,7 +24939,6 @@ void registerTerminalScreenTests({
                 sessionId: key.acpSessionId,
                 cwd: '/home/dev/project',
                 provider: 'Antigravity',
-                commandHash: 'hash',
                 state: MonkeyMuxAcpProviderState.running,
                 clientCount: 0,
                 pendingRequestCount: 0,
@@ -27943,7 +27902,6 @@ void registerTerminalScreenTests({
                   sessionId: nativeKey.acpSessionId,
                   cwd: '/work/project',
                   provider: 'Codex',
-                  commandHash: 'hash',
                   state: MonkeyMuxAcpProviderState.running,
                   clientCount: 0,
                   pendingRequestCount: 0,

@@ -28,7 +28,7 @@ void registerPresentationControllersAcpSftpClientCacheTests() {
             cache.invalidateIfStale(liveConnection);
             pending.complete(_FakeSftpClient(1));
             expect(await opening, isNull);
-            expect(cache.connectionId, isNull);
+            expect(cache.clientForConnection(1), isNull);
           },
         );
       }
@@ -85,7 +85,6 @@ void registerPresentationControllersAcpSftpClientCacheTests() {
 
           expect(opens, 1);
           expect(identical(first, second), isTrue);
-          expect(cache.connectionId, 1);
           expect(cache.clientForConnection(1), same(first));
         },
       );
@@ -101,7 +100,6 @@ void registerPresentationControllersAcpSftpClientCacheTests() {
         final reopened = await cache.ensure(connectionId: 2, open: open);
 
         expect((reopened! as _FakeSftpClient).id, 2);
-        expect(cache.connectionId, 2);
         // The stale connection no longer resolves to a client.
         expect(cache.clientForConnection(1), isNull);
         expect(cache.clientForConnection(2), same(reopened));
@@ -136,7 +134,6 @@ void registerPresentationControllersAcpSftpClientCacheTests() {
 
           cache.invalidateIfStale(4); // different connection: dropped
           expect(cache.clientForConnection(3), isNull);
-          expect(cache.connectionId, isNull);
         },
       );
 
@@ -155,7 +152,6 @@ void registerPresentationControllersAcpSftpClientCacheTests() {
           );
 
           expect(result, isNull);
-          expect(cache.connectionId, isNull);
           expect(cache.clientForConnection(5), isNull);
         },
       );
@@ -168,7 +164,6 @@ void registerPresentationControllersAcpSftpClientCacheTests() {
         );
 
         expect(result, isNull);
-        expect(cache.connectionId, isNull);
         expect(cache.clientForConnection(1), isNull);
       });
 
@@ -216,7 +211,6 @@ void registerPresentationControllersAcpSftpClientCacheTests() {
         completerB.complete(clientB);
         final resultB = await futureB;
         expect(resultB, same(clientB));
-        expect(cache.connectionId, 2);
         expect(cache.clientForConnection(2), same(clientB));
 
         // A resolves later; being stale, it must resolve to null and leave the
@@ -224,7 +218,6 @@ void registerPresentationControllersAcpSftpClientCacheTests() {
         completerA.complete(clientA);
         final resultA = await futureA;
         expect(resultA, isNull);
-        expect(cache.connectionId, 2);
         expect(cache.clientForConnection(2), same(clientB));
         expect(cache.clientForConnection(1), isNull);
       });
@@ -257,7 +250,6 @@ void registerPresentationControllersAcpSftpClientCacheTests() {
           completerB.complete(clientB);
           final resultB = await futureB;
           expect(resultB, same(clientB));
-          expect(cache.connectionId, 2);
           expect(cache.clientForConnection(2), same(clientB));
         },
       );

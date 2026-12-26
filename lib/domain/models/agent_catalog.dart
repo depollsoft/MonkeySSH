@@ -431,7 +431,6 @@ final class AgentResumeSpec {
     required this.resumeFlag,
     required this.sessionIdArgPatterns,
     this.continueArguments,
-    this.continueResumeArguments,
   });
 
   /// Primary CLI flag or subcommand that accepts a session ID.
@@ -441,11 +440,6 @@ final class AgentResumeSpec {
   /// session in a directory, or `null` when restore only resumes by ID.
   final List<String>? continueArguments;
 
-  /// Optional override used when `buildAgentResumeCommand` receives the
-  /// synthetic `_continue` sentinel on an agent whose [continueArguments] is
-  /// `null` (for example Muse's `resume --last`).
-  final List<String>? continueResumeArguments;
-
   /// Patterns matching a session ID passed on this agent's command line.
   final List<RegExp> sessionIdArgPatterns;
 
@@ -453,15 +447,7 @@ final class AgentResumeSpec {
   List<String> buildArguments(
     String sessionId, {
     required String Function(String) quoteArg,
-  }) {
-    if (sessionId == '_continue') {
-      final continueArgs = continueResumeArguments ?? continueArguments;
-      if (continueArgs != null) {
-        return continueArgs;
-      }
-    }
-    return [resumeFlag, quoteArg(sessionId)];
-  }
+  }) => [resumeFlag, quoteArg(sessionId)];
 
   /// Extracts a session ID from a launch or resume command line, ignoring
   /// flag-like tokens (such as `--last`).
@@ -565,7 +551,6 @@ final class AgentUsageSpec {
   const AgentUsageSpec({
     this.refreshInterval = const Duration(minutes: 5),
     this.ringStrategy = const NoUsageRingsStrategy(),
-    this.supportsModelProvider = false,
   });
 
   /// How long a quota read is reused before polling the provider again.
@@ -573,10 +558,6 @@ final class AgentUsageSpec {
 
   /// How reported quota windows project onto icon usage rings.
   final AgentUsageRingStrategy ringStrategy;
-
-  /// Whether this agent's usage rings are scoped by an active model provider
-  /// reported by the session (for example `provider/model`).
-  final bool supportsModelProvider;
 }
 
 /// Complete domain descriptor for one supported coding agent.
@@ -645,11 +626,6 @@ extension AgentLaunchToolPresentation on AgentLaunchTool {
   /// session discovery.
   String? get discoveredSessionToolName =>
       descriptor.identity.discoveredSessionToolName;
-
-  /// Arguments that make a launch of this tool continue its most recent
-  /// session in the working directory instead of starting a new one; `null`
-  /// when the app only resumes this tool's sessions by id.
-  List<String>? get continueArguments => descriptor.resume.continueArguments;
 
   /// Whether this tool exposes isolated launch profiles.
   bool get supportsLaunchProfiles => descriptor.launchProfile != null;
@@ -961,7 +937,6 @@ final _piDescriptor = AgentDescriptor(
       providerLabels: kPiUsageProviders,
       accountWindowProviders: kPiAccountWindowProviders,
     ),
-    supportsModelProvider: true,
   ),
 );
 
@@ -1119,7 +1094,6 @@ final _museCodeDescriptor = AgentDescriptor(
   ),
   resume: AgentResumeSpec(
     resumeFlag: 'resume',
-    continueResumeArguments: const ['resume', '--last'],
     sessionIdArgPatterns: [_resumeSubcommandPattern],
   ),
   tmuxThemeRefreshMode: AgentTmuxThemeRefreshMode.none,
@@ -1155,11 +1129,6 @@ final Map<String, AgentDescriptor> _descriptorsByStorageName = Map.unmodifiable(
 
 final Map<String, AgentDescriptor> _descriptorsByWireId = Map.unmodifiable({
   for (final descriptor in agentCatalog) descriptor.identity.wireId: descriptor,
-});
-
-final Map<String, AgentDescriptor> _descriptorsByUsageId = Map.unmodifiable({
-  for (final descriptor in agentCatalog)
-    descriptor.identity.usageId: descriptor,
 });
 
 final Map<String, AgentDescriptor> _descriptorsByHandoffId = Map.unmodifiable({
@@ -1225,13 +1194,6 @@ AgentDescriptor? agentDescriptorForWireId(String? wireId) {
   final normalized = wireId?.trim();
   if (normalized == null || normalized.isEmpty) return null;
   return _descriptorsByWireId[normalized];
-}
-
-/// Resolves an [AgentDescriptor] from its quota-probe / runtime usage ID.
-AgentDescriptor? agentDescriptorForUsageId(String? usageId) {
-  final normalized = usageId?.trim();
-  if (normalized == null || normalized.isEmpty) return null;
-  return _descriptorsByUsageId[normalized];
 }
 
 /// Resolves an [AgentDescriptor] from its short handoff ID.

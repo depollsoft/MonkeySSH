@@ -70,17 +70,7 @@ class ClipboardSharingService {
   ///
   /// Returns `null` if the arguments are malformed.
   static (String target, String payload)? parseOsc52Args(List<String> args) {
-    if (args.isEmpty) return null;
-
-    // Some terminals send the target and payload as a single semicolon-
-    // delimited string (e.g. `['c;SGVsbG8=']`), while xterm's parser already
-    // splits them into separate list elements (`['c', 'SGVsbG8=']`).
-    if (args.length == 1) {
-      final parts = args[0].split(';');
-      if (parts.length < 2) return null;
-      return (parts[0], parts.sublist(1).join(';'));
-    }
-
+    if (args.length < 2) return null;
     return (args[0], args.sublist(1).join(';'));
   }
 

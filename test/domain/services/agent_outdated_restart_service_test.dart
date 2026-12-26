@@ -172,7 +172,6 @@ class _InMemoryBridge {
   MonkeyMuxAcpBridgeMetadata metadata() => MonkeyMuxAcpBridgeMetadata(
     id: id,
     provider: 'Copilot CLI',
-    commandHash: 'a' * 64,
     state: state,
     clientCount: 1,
     pendingRequestCount: 0,

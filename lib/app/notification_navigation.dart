@@ -36,15 +36,6 @@ void openNotificationStack({required GoRouter router, String? targetLocation}) {
   unawaited(router.push<void>(targetLocation));
 }
 
-/// Builds the terminal route for a tmux alert notification navigation.
-String buildTmuxAlertNotificationTerminalLocation(
-  TmuxAlertNotificationPayload payload, {
-  required String notificationTapId,
-}) => _appendNotificationTapId(
-  buildTmuxAlertTerminalLocation(payload),
-  notificationTapId,
-);
-
 /// Opens a tmux alert notification with the same stack as manual navigation.
 void openTmuxAlertNotificationStack({
   required GoRouter router,
@@ -52,9 +43,9 @@ void openTmuxAlertNotificationStack({
   required String notificationTapId,
 }) => openNotificationStack(
   router: router,
-  targetLocation: buildTmuxAlertNotificationTerminalLocation(
-    payload,
-    notificationTapId: notificationTapId,
+  targetLocation: _appendNotificationTapId(
+    buildTmuxAlertTerminalLocation(payload),
+    notificationTapId,
   ),
 );
 
@@ -72,15 +63,6 @@ void openAcpNotificationStack({
   ),
 );
 
-/// Builds the terminal route for a terminal desktop notification navigation.
-String buildTerminalNotificationNavigationLocation(
-  TerminalNotificationPayload payload, {
-  required String notificationTapId,
-}) => _appendNotificationTapId(
-  buildTerminalNotificationLocation(payload),
-  notificationTapId,
-);
-
 /// Opens a terminal desktop notification with the same stack as manual
 /// navigation.
 void openTerminalNotificationStack({
@@ -89,9 +71,9 @@ void openTerminalNotificationStack({
   required String notificationTapId,
 }) => openNotificationStack(
   router: router,
-  targetLocation: buildTerminalNotificationNavigationLocation(
-    payload,
-    notificationTapId: notificationTapId,
+  targetLocation: _appendNotificationTapId(
+    buildTerminalNotificationLocation(payload),
+    notificationTapId,
   ),
 );
 

@@ -53,7 +53,6 @@ void main() {
                 command: 'flutter test',
                 cwd: '/repo/monkeyssh',
                 streamedOutput: '\x1B[32m00:01 +12:\x1B[0m passed\n',
-                isLiveOutput: true,
               ),
             ),
           ),

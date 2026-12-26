@@ -91,11 +91,8 @@ class AcpConcurrencyPolicy {
       return const AcpConcurrencyAllowed();
     }
 
-    final otherLiveSessionKeys =
-        currentLiveSessionKeys
-            .where((key) => key != candidateSessionKey)
-            .toList(growable: false)
-          ..sort();
+    final otherLiveSessionKeys = currentLiveSessionKeys.toList(growable: false)
+      ..sort();
 
     if (otherLiveSessionKeys.length < freeConcurrentSessionLimit) {
       return const AcpConcurrencyAllowed();

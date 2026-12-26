@@ -780,8 +780,8 @@ Future<void> _startAgentChat(
   if (launch == null) return;
   final key = launch.key;
   final location = buildAgentChatLocation(
-    hostId: key.host.hostId,
-    providerId: key.provider.providerId,
+    hostId: key.hostId,
+    providerId: key.providerId,
     bridgeId: key.bridgeId,
     acpSessionId: key.acpSessionId,
   );

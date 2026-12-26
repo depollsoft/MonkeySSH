@@ -46,7 +46,10 @@ Finder _windowsHeader() => find.byWidgetPredicate(
   (widget) => widget is PanelHeader && widget.title == 'windows',
 );
 
-class _AlwaysConfirmCloseNotifier extends ConfirmMuxWindowCloseNotifier {
+class _AlwaysConfirmCloseNotifier extends BooleanSettingsNotifier {
+  _AlwaysConfirmCloseNotifier()
+    : super(SettingKeys.confirmMuxWindowClose, defaultValue: true);
+
   @override
   bool build() => true;
 
@@ -168,14 +171,6 @@ class _FakeLayoutMuxService
 
   @override
   Future<TmuxPaneContext?> currentPaneContext(
-    SshSession session,
-    String sessionName, {
-    SshExecPriority priority = SshExecPriority.normal,
-    String? extraFlags,
-  }) async => null;
-
-  @override
-  Future<String?> currentPanePath(
     SshSession session,
     String sessionName, {
     SshExecPriority priority = SshExecPriority.normal,

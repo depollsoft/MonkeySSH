@@ -1,4 +1,3 @@
-import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 
 import 'acp_provider.dart';
@@ -16,10 +15,6 @@ const acpRegistryCustomProviderIdPrefix = 'registry-';
 /// Relative POSIX directory below `$HOME` where verified registry binaries are
 /// extracted.
 const acpRegistryBinaryInstallRoot = '.local/share/monkeyssh/acp-registry';
-
-const _listEquality = ListEquality<String>();
-const _mapEquality = MapEquality<String, String>();
-const _binaryMapEquality = MapEquality<String, AcpRegistryBinaryTarget>();
 
 // Strict allowlists rejecting shell metacharacters, path separators and
 // control characters.
@@ -49,36 +44,21 @@ enum AcpRegistryDistributionKind {
   binary,
 }
 
-/// Returns whether [value] is a safe `https://` URL accepted for registry
-/// metadata and binary archives.
+/// Validates and returns [value] as an `https://` URL string, or throws a
+/// [FormatException] when invalid.
 ///
 /// Rejects `http://`, `file://`, `javascript:`, embedded credentials, control
 /// characters, whitespace, and missing hosts.
-bool isValidAcpRegistryHttpsUrl(String value) =>
-    _tryValidateHttpsUrl(value) != null;
-
-/// Validates and returns [value] as an `https://` URL string, or throws a
-/// [FormatException] when invalid.
 String validateAcpRegistryHttpsUrl(String value, {required String fieldName}) {
-  final validated = _tryValidateHttpsUrl(value);
-  if (validated == null) {
-    throw FormatException('$fieldName must be a valid https:// URL.');
-  }
-  return validated;
-}
-
-String? _tryValidateHttpsUrl(String raw) {
-  final trimmed = raw.trim();
-  if (trimmed.isEmpty || _whitespaceOrControlPattern.hasMatch(trimmed)) {
-    return null;
-  }
+  final trimmed = value.trim();
   final uri = Uri.tryParse(trimmed);
-  if (uri == null ||
+  if (_whitespaceOrControlPattern.hasMatch(trimmed) ||
+      uri == null ||
       uri.scheme.toLowerCase() != 'https' ||
       !uri.hasAuthority ||
       uri.host.isEmpty ||
       uri.userInfo.isNotEmpty) {
-    return null;
+    throw FormatException('$fieldName must be a valid https:// URL.');
   }
   return trimmed;
 }
@@ -169,60 +149,6 @@ String validateAcpRegistryBinaryCmd(String cmd) {
 bool isWindowsAcpRegistryPlatformKey(String platformKey) =>
     platformKey.trim().toLowerCase().startsWith('windows-');
 
-/// Maps an operating system and CPU architecture to an ACP Registry binary
-/// platform key.
-///
-/// Recognizes `Darwin`/`macOS`, `Linux`, and `Windows` paired with
-/// `arm64`/`aarch64` or `x86_64`/`amd64`/`x64`, returning keys such as
-/// `darwin-aarch64`, `darwin-x86_64`, `linux-aarch64`, `linux-x86_64`,
-/// `linux-aarch64-musl`, `linux-x86_64-musl`, `windows-aarch64`, and
-/// `windows-x86_64`. Returns `null` when either input is unrecognized.
-String? resolveAcpRegistryPlatformKey(
-  String os,
-  String arch, {
-  bool musl = false,
-}) {
-  final normalizedOs = _normalizeOs(os);
-  final normalizedArch = _normalizeArch(arch);
-  if (normalizedOs == null || normalizedArch == null) {
-    return null;
-  }
-  if (normalizedOs == 'linux' && musl) {
-    return 'linux-$normalizedArch-musl';
-  }
-  return '$normalizedOs-$normalizedArch';
-}
-
-String? _normalizeOs(String os) {
-  final value = os.trim().toLowerCase();
-  if (value == 'darwin' || value == 'macos' || value == 'osx') {
-    return 'darwin';
-  }
-  if (value == 'linux') {
-    return 'linux';
-  }
-  if (value == 'windows' ||
-      value == 'win32' ||
-      value == 'win64' ||
-      value.startsWith('mingw') ||
-      value.startsWith('msys') ||
-      value.startsWith('cygwin')) {
-    return 'windows';
-  }
-  return null;
-}
-
-String? _normalizeArch(String arch) {
-  final value = arch.trim().toLowerCase();
-  if (value == 'arm64' || value == 'aarch64') {
-    return 'aarch64';
-  }
-  if (value == 'x86_64' || value == 'amd64' || value == 'x64') {
-    return 'x86_64';
-  }
-  return null;
-}
-
 /// Derives a valid, unique custom provider ID for a registry [agentId].
 ///
 /// IDs conform to [validateAcpCustomProviderId] (`a-z`, `0-9`, `.`, `_`, `-`,
@@ -262,19 +188,6 @@ String suggestAcpRegistryCustomProviderId(
   return validateAcpCustomProviderId(candidate);
 }
 
-/// Default POSIX path where [buildAcpRegistryBinaryInstallCommand] extracts a
-/// registry binary executable.
-String defaultAcpRegistryBinaryExecutablePath({
-  required String agentId,
-  required String version,
-  required String relativeCmd,
-}) {
-  final safeId = validateAcpRegistryId(agentId);
-  final safeVersion = validateAcpRegistryVersion(version);
-  final safeCmd = validateAcpRegistryBinaryCmd(relativeCmd);
-  return '~/$acpRegistryBinaryInstallRoot/$safeId/$safeVersion/$safeCmd';
-}
-
 /// Package-runner (`npx` or `uvx`) distribution target for a registry agent.
 @immutable
 final class AcpRegistryPackageTarget {
@@ -306,30 +219,6 @@ final class AcpRegistryPackageTarget {
 
   /// Environment variable hints published by the registry.
   final Map<String, String> env;
-
-  /// Serializes this target to registry JSON format.
-  Map<String, Object?> toJson() => <String, Object?>{
-    'package': package,
-    if (args.isNotEmpty) 'args': args,
-    if (env.isNotEmpty) 'env': env,
-  };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpRegistryPackageTarget &&
-          package == other.package &&
-          _listEquality.equals(args, other.args) &&
-          _mapEquality.equals(env, other.env);
-
-  @override
-  int get hashCode =>
-      Object.hash(package, _listEquality.hash(args), _mapEquality.hash(env));
-
-  @override
-  String toString() =>
-      'AcpRegistryPackageTarget(argCount: ${args.length}, '
-      'envCount: ${env.length})';
 }
 
 /// Archive-backed binary distribution target for a single platform.
@@ -392,10 +281,6 @@ final class AcpRegistryBinaryTarget {
   /// Optional lowercase 64-character hex SHA-256 digest of [archive].
   final String? sha256;
 
-  /// Normalized relative POSIX path for [cmd], validated to stay within the
-  /// extraction directory.
-  String get normalizedRelativeCmd => validateAcpRegistryBinaryCmd(cmd);
-
   /// Whether [archive] ends with a POSIX-extractable extension (`.tar.gz`,
   /// `.tgz`, or `.zip`).
   bool get supportsPosixArchiveInstall {
@@ -418,39 +303,6 @@ final class AcpRegistryBinaryTarget {
       platformKey != null && isWindowsAcpRegistryPlatformKey(platformKey)
       ? supportsWindowsArchiveInstall
       : supportsPosixArchiveInstall;
-
-  /// Serializes this target to registry JSON format.
-  Map<String, Object?> toJson() => <String, Object?>{
-    'archive': archive,
-    'cmd': cmd,
-    if (args.isNotEmpty) 'args': args,
-    if (env.isNotEmpty) 'env': env,
-    if (sha256 != null) 'sha256': sha256,
-  };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpRegistryBinaryTarget &&
-          archive == other.archive &&
-          cmd == other.cmd &&
-          _listEquality.equals(args, other.args) &&
-          _mapEquality.equals(env, other.env) &&
-          sha256 == other.sha256;
-
-  @override
-  int get hashCode => Object.hash(
-    archive,
-    cmd,
-    _listEquality.hash(args),
-    _mapEquality.hash(env),
-    sha256,
-  );
-
-  @override
-  String toString() =>
-      'AcpRegistryBinaryTarget(hasSha256: ${sha256 != null}, '
-      'argCount: ${args.length})';
 }
 
 /// Available distribution channels for an [AcpRegistryAgent].
@@ -509,52 +361,6 @@ final class AcpRegistryDistribution {
   /// Whether at least one binary target publishes a SHA-256 checksum.
   bool get hasVerifiedBinary =>
       binaries.values.any((target) => target.sha256 != null);
-
-  /// Resolves the best binary target for [os] and [arch], or `null` when none
-  /// matches.
-  ///
-  /// On non-musl Linux hosts, falls back to the static `-musl` target when the
-  /// glibc target is absent.
-  AcpRegistryBinaryTarget? binaryTargetForPlatform(
-    String os,
-    String arch, {
-    bool musl = false,
-  }) {
-    final key = resolveAcpRegistryPlatformKey(os, arch, musl: musl);
-    if (key == null) return null;
-    final exact = binaries[key];
-    if (exact != null) return exact;
-    if (!musl && key.startsWith('linux-')) {
-      return binaries['$key-musl'];
-    }
-    return null;
-  }
-
-  /// Serializes this distribution to registry JSON format.
-  Map<String, Object?> toJson() => <String, Object?>{
-    if (npx != null) 'npx': npx!.toJson(),
-    if (uvx != null) 'uvx': uvx!.toJson(),
-    if (binaries.isNotEmpty)
-      'binary': {
-        for (final entry in binaries.entries) entry.key: entry.value.toJson(),
-      },
-  };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpRegistryDistribution &&
-          npx == other.npx &&
-          uvx == other.uvx &&
-          _binaryMapEquality.equals(binaries, other.binaries);
-
-  @override
-  int get hashCode => Object.hash(npx, uvx, _binaryMapEquality.hash(binaries));
-
-  @override
-  String toString() =>
-      'AcpRegistryDistribution(npx: ${npx != null}, uvx: ${uvx != null}, '
-      'binaryTargets: ${binaries.length})';
 }
 
 /// One agent entry from the Official ACP Registry.
@@ -568,11 +374,8 @@ final class AcpRegistryAgent {
     required this.description,
     required this.distribution,
     this.repository,
-    this.website,
     List<String> authors = const <String>[],
     this.license = '',
-    this.licenseUrl,
-    this.iconUrl,
   }) : authors = List<String>.unmodifiable(authors);
 
   /// Parses and validates an agent entry from registry JSON.
@@ -603,10 +406,6 @@ final class AcpRegistryAgent {
       map['repository'],
       fieldName: 'repository',
     );
-    final website = _parseOptionalHttpsUrl(
-      map['website'],
-      fieldName: 'website',
-    );
     final authors = _parseStringList(
       map['authors'],
       fieldName: 'authors',
@@ -616,14 +415,13 @@ final class AcpRegistryAgent {
       map['license'],
       fieldName: 'license',
     );
-    final licenseUrl = _parseOptionalHttpsUrl(
+    // An agent with any unsafe link is left out, though nothing opens these.
+    _parseOptionalHttpsUrl(map['website'], fieldName: 'website');
+    _parseOptionalHttpsUrl(
       map['license_url'] ?? map['licenseUrl'],
       fieldName: 'license_url',
     );
-    final iconUrl = _parseOptionalHttpsUrl(
-      map['icon'] ?? map['iconUrl'],
-      fieldName: 'icon',
-    );
+    _parseOptionalHttpsUrl(map['icon'] ?? map['iconUrl'], fieldName: 'icon');
     final distribution = AcpRegistryDistribution.fromJson(map['distribution']);
     if (!distribution.hasSupportedDistribution) {
       throw const FormatException(
@@ -637,11 +435,8 @@ final class AcpRegistryAgent {
       version: version,
       description: description,
       repository: repository,
-      website: website,
       authors: authors,
       license: license,
-      licenseUrl: licenseUrl,
-      iconUrl: iconUrl,
       distribution: distribution,
     );
   }
@@ -661,20 +456,11 @@ final class AcpRegistryAgent {
   /// Optional validated `https://` source repository URL.
   final String? repository;
 
-  /// Optional validated `https://` homepage URL.
-  final String? website;
-
   /// Publisher or maintainer names.
   final List<String> authors;
 
   /// License identifier or label.
   final String license;
-
-  /// Optional validated `https://` license document URL.
-  final String? licenseUrl;
-
-  /// Optional validated `https://` SVG/image icon URL.
-  final String? iconUrl;
 
   /// Available package and binary distribution channels.
   final AcpRegistryDistribution distribution;
@@ -689,9 +475,6 @@ final class AcpRegistryAgent {
     String? platformKey,
     String? installedBinaryPath,
     Set<String> takenIds = const <String>{},
-    AcpCustomProviderCwdPolicy cwdPolicy =
-        AcpCustomProviderCwdPolicy.chosenDirectory,
-    DateTime? now,
   }) {
     final AcpLaunchCommand launchCommand;
     final Iterable<String> environmentVariableNames;
@@ -722,24 +505,14 @@ final class AcpRegistryAgent {
         );
         environmentVariableNames = target.env.keys;
       case AcpRegistryDistributionKind.binary:
-        AcpRegistryBinaryTarget? target;
-        if (platformKey != null) {
-          target = distribution.binaries[platformKey];
-          if (target == null) {
-            throw const FormatException(
-              'Selected binary platform target is not available for this '
-              'agent.',
-            );
-          }
-        } else if (distribution.binaries.isNotEmpty) {
-          target = distribution.binaries.values.first;
-        }
-        final explicitPath = installedBinaryPath?.trim();
-        if (target == null && (explicitPath == null || explicitPath.isEmpty)) {
+        final target = distribution.binaries[platformKey];
+        if (target == null) {
           throw const FormatException(
-            'This agent does not provide a binary distribution.',
+            'Selected binary platform target is not available for this '
+            'agent.',
           );
         }
+        final explicitPath = installedBinaryPath?.trim();
         if (explicitPath == null || explicitPath.isEmpty) {
           throw const FormatException(
             'Run the install command on your host, then paste the printed '
@@ -756,9 +529,9 @@ final class AcpRegistryAgent {
         }
         launchCommand = AcpLaunchCommand(
           executable: explicitPath,
-          arguments: target?.args ?? const <String>[],
+          arguments: target.args,
         );
-        environmentVariableNames = target?.env.keys ?? const <String>[];
+        environmentVariableNames = target.env.keys;
     }
 
     return AcpCustomProviderDefinition.create(
@@ -766,8 +539,6 @@ final class AcpRegistryAgent {
       label: name,
       launchCommand: launchCommand,
       environmentVariableNames: environmentVariableNames,
-      cwdPolicy: cwdPolicy,
-      now: now,
     );
   }
 
@@ -787,57 +558,6 @@ final class AcpRegistryAgent {
     ];
     return terms.every((term) => haystack.any((field) => field.contains(term)));
   }
-
-  /// Serializes this agent to registry JSON format.
-  Map<String, Object?> toJson() => <String, Object?>{
-    'id': id,
-    'name': name,
-    'version': version,
-    'description': description,
-    if (repository != null) 'repository': repository,
-    if (website != null) 'website': website,
-    'authors': authors,
-    'license': license,
-    if (licenseUrl != null) 'license_url': licenseUrl,
-    if (iconUrl != null) 'icon': iconUrl,
-    'distribution': distribution.toJson(),
-  };
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpRegistryAgent &&
-          id == other.id &&
-          name == other.name &&
-          version == other.version &&
-          description == other.description &&
-          repository == other.repository &&
-          website == other.website &&
-          _listEquality.equals(authors, other.authors) &&
-          license == other.license &&
-          licenseUrl == other.licenseUrl &&
-          iconUrl == other.iconUrl &&
-          distribution == other.distribution;
-
-  @override
-  int get hashCode => Object.hash(
-    id,
-    name,
-    version,
-    description,
-    repository,
-    website,
-    _listEquality.hash(authors),
-    license,
-    licenseUrl,
-    iconUrl,
-    distribution,
-  );
-
-  @override
-  String toString() =>
-      'AcpRegistryAgent(version: $version, '
-      'channels: ${distribution.availableKinds.length})';
 }
 
 /// Top-level Official ACP Registry catalog.
@@ -852,14 +572,10 @@ final class AcpRegistryCatalog {
 
   /// Parses and validates a registry catalog JSON payload.
   ///
-  /// When [skipInvalidAgents] is `false` (the default), any invalid agent entry
-  /// throws a [FormatException]. When `true`, malformed or unsupported agent
-  /// entries are skipped and counted in [skippedAgentCount], while a non-empty
-  /// `agents` array containing zero valid entries still throws.
-  factory AcpRegistryCatalog.fromJson(
-    Object? json, {
-    bool skipInvalidAgents = false,
-  }) {
+  /// Malformed or unsupported agent entries are skipped and counted in
+  /// [skippedAgentCount], while a non-empty `agents` array containing zero
+  /// valid entries throws a [FormatException].
+  factory AcpRegistryCatalog.fromJson(Object? json) {
     final map = _expectJsonObject(json, 'ACP Registry catalog');
     final rawVersion = map['version'];
     if (rawVersion is! String) {
@@ -883,12 +599,11 @@ final class AcpRegistryCatalog {
         }
         agents.add(agent);
       } on FormatException {
-        if (!skipInvalidAgents) rethrow;
         skippedCount += 1;
       }
     }
 
-    if (skipInvalidAgents && rawAgents.isNotEmpty && agents.isEmpty) {
+    if (rawAgents.isNotEmpty && agents.isEmpty) {
       throw const FormatException(
         'Registry catalog contained no valid agents.',
       );
@@ -907,7 +622,7 @@ final class AcpRegistryCatalog {
   /// Validated agents in catalog order.
   final List<AcpRegistryAgent> agents;
 
-  /// Number of entries skipped when parsed with `skipInvalidAgents: true`.
+  /// Number of invalid entries left out of [agents].
   final int skippedAgentCount;
 
   /// Returns agents matching [query] across name, ID, description, and authors.
@@ -918,26 +633,6 @@ final class AcpRegistryCatalog {
         if (agent.matchesQuery(query)) agent,
     ];
   }
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpRegistryCatalog &&
-          version == other.version &&
-          skippedAgentCount == other.skippedAgentCount &&
-          const ListEquality<AcpRegistryAgent>().equals(agents, other.agents);
-
-  @override
-  int get hashCode => Object.hash(
-    version,
-    skippedAgentCount,
-    const ListEquality<AcpRegistryAgent>().hash(agents),
-  );
-
-  @override
-  String toString() =>
-      'AcpRegistryCatalog(version: $version, agentCount: ${agents.length}, '
-      'skippedCount: $skippedAgentCount)';
 }
 
 /// The app's own name for a built-in agent listed as [label], ignoring case.

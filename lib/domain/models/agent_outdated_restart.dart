@@ -2,7 +2,6 @@ import 'package:flutter/foundation.dart';
 
 import 'acp_session_activity.dart';
 import 'acp_session_state.dart';
-import 'agent_catalog.dart';
 import 'agent_launch_preset.dart';
 import 'agent_version.dart';
 import 'command_names.dart';
@@ -62,10 +61,6 @@ bool isAgentVersionOutdated({
   if (running == null || installed == null) return false;
   return compareAgentVersions(running, installed) < 0;
 }
-
-/// Whether a terminal [tool] supports resuming a session by ID on restart.
-bool agentToolSupportsTerminalResume(AgentLaunchTool tool) =>
-    agentDescriptorFor(tool).resume.resumeFlag.trim().isNotEmpty;
 
 /// Whether a native ACP [session] is idle and safe to restart right now.
 bool isNativeAcpSessionIdleForRestart(
@@ -171,11 +166,7 @@ bool isTerminalWindowResumableForRestart(TmuxWindow window) {
     return false;
   }
   final sessionId = window.agentSessionId;
-  if (sessionId == null ||
-      sessionId.isEmpty ||
-      !agentToolSupportsTerminalResume(tool)) {
-    return false;
-  }
+  if (sessionId == null || sessionId.isEmpty) return false;
   return resolveTerminalAgentLaunchProfile(
     tool,
     window.paneStartCommand,

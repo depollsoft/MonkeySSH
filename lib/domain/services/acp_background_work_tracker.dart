@@ -131,66 +131,6 @@ class AcpBackgroundWorkTracker {
     return !identical(before, _state);
   }
 
-  /// Hydrates live background commands and watches from a snapshot primed by a
-  /// running MonkeyMux bridge when this client attached. Existing newer items
-  /// already observed live on this connection are preserved. Returns whether
-  /// [state] changed.
-  bool adoptSnapshot(
-    AcpBackgroundWorkSnapshot snapshot, {
-    required bool Function(String sessionId) ownsSession,
-    required String? Function(String sessionId) scopeFor,
-  }) {
-    if (_disposed || snapshot.isEmpty) return false;
-    final before = _state;
-    final now = _clock();
-    _pruneWatches(now);
-    final commands = Map.of(_state.commands);
-    final watches = Map.of(_state.watches);
-    for (final entry in snapshot.commands) {
-      if (!ownsSession(entry.command.sessionId)) continue;
-      final id = acpScopedToolId(
-        scopeFor(entry.command.sessionId),
-        entry.toolCallId,
-      );
-      if (_excludedCommandIds.contains(id)) {
-        _recordExcluded(_excludedCommandIds, id);
-        continue;
-      }
-      if (!commands.containsKey(id)) {
-        commands[id] = entry.command;
-        _wireToolIds[id] = entry.toolCallId;
-      }
-    }
-    for (final entry in snapshot.watches) {
-      if (!ownsSession(entry.watch.sessionId) || _expired(entry.watch, now)) {
-        continue;
-      }
-      final scopedBase = acpScopedToolId(
-        scopeFor(entry.watch.sessionId),
-        entry.toolCallId,
-      );
-      final id = acpBackgroundWatchKey(
-        scopedBase,
-        memberIndex: entry.watch.memberIndex,
-      );
-      if (_excludedWatchIds.contains(id)) {
-        _recordExcluded(_excludedWatchIds, id);
-        continue;
-      }
-      if (!watches.containsKey(id)) {
-        watches[id] = entry.watch;
-        _wireToolIds[id] = entry.toolCallId;
-        _snapshotWatchIds.add(id);
-      }
-    }
-    _trim(commands);
-    _trim(watches);
-    _pruneWireToolIds(commands, watches);
-    _replace(commands: commands, watches: watches);
-    _schedule();
-    return !identical(before, _state);
-  }
-
   /// Replaces tracked background commands and watches with an authoritative
   /// bridge-primed snapshot in wire order, scoping each item by its owning
   /// session id so multi-session bridges never collide. Returns whether

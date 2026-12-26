@@ -131,7 +131,7 @@ class AcpComposerDraftStore {
       return AcpOpenedComposerDraft(draft: draft ?? _empty, writable: false);
     }
     if (draft == null) return null;
-    return AcpOpenedComposerDraft(draft: draft, notice: _noticeFor(key));
+    return AcpOpenedComposerDraft(draft: draft, notice: _pendingNotices[key]);
   }
 
   /// Opens [identity]'s draft: this run's state when known, otherwise the
@@ -202,7 +202,7 @@ class AcpComposerDraftStore {
       _addedAt[attachment.candidate] ??= savedAt;
     }
     // Queued ahead of the write, so this session's row is never pruned.
-    unawaited(_pruneOnce());
+    unawaited(pruneExpired());
     return _run('save_failed', () async {
       if (!_unreadable.contains(identity.value)) {
         await _write(identity, draft, savedAt: savedAt);
@@ -253,7 +253,7 @@ class AcpComposerDraftStore {
     final source = _remembered[fromKey];
     _invalidate(fromKey);
     _seen.add(fromKey);
-    unawaited(_pruneOnce());
+    unawaited(pruneExpired());
     return _run('move_failed', () async {
       if (_unreadable.contains(toKey)) return;
       if (checkDestination) {
@@ -287,15 +287,12 @@ class AcpComposerDraftStore {
   Future<void> follow(
     AcpComposerDraftIdentity from,
     AcpComposerDraftIdentity to,
-  ) {
-    final following = _following.then((_) => _follow(from, to));
-    _following = following.catchError((Object error) {
-      _log('follow_failed', error);
-    });
-    return following;
-  }
+  ) => _following.run(
+    () => _follow(from, to),
+    onError: (error, _) => _log('follow_failed', error),
+  );
 
-  Future<void> _following = Future<void>.value();
+  final _following = SerialTaskQueue();
 
   Future<void> _follow(
     AcpComposerDraftIdentity from,
@@ -385,7 +382,9 @@ class AcpComposerDraftStore {
   /// Deletes expired, unreadable and surplus drafts. Runs once per process;
   /// later calls return the first run's future. Drafts opened or saved in
   /// this run are never deleted here.
-  Future<void> pruneExpired() => _pruneOnce();
+  Future<void> pruneExpired() => _pruning ??= _mutations
+      .run(_prune)
+      .catchError((Object error) => _log('prune_failed', error));
 
   Future<AcpOpenedComposerDraft> _load(
     AcpComposerDraftIdentity identity,
@@ -446,9 +445,9 @@ class AcpComposerDraftStore {
       caret: saved.caret,
       attachments: attachments,
     );
-    if (unavailable > 0 || saved.isLegacy) {
-      // Rewrite without what was lost, in the current format, so the next
-      // launch does not report the same loss again. Keep the save time.
+    if (unavailable > 0) {
+      // Rewrite without what was lost, so the next launch does not report the
+      // same loss again. Keep the save time.
       _queueCleanup(identity, generation, draft, savedAt: saved.savedAt);
     } else {
       _savedChips[key] = restoredChips;
@@ -484,7 +483,11 @@ class AcpComposerDraftStore {
     if (!identical(merged, loaded)) {
       _queueCleanup(identity, generation, merged, savedAt: _clock().toUtc());
     }
-    return _opened(identity, merged);
+    remember(identity, merged);
+    return AcpOpenedComposerDraft(
+      draft: merged,
+      notice: _pendingNotices[identity.value],
+    );
   }
 
   AcpComposerDraftSnapshot _takeAppends(
@@ -532,20 +535,10 @@ class AcpComposerDraftStore {
   /// The result for a read whose session was cleared meanwhile.
   AcpOpenedComposerDraft _abandoned(AcpComposerDraftIdentity identity) =>
       peek(identity) ??
-      AcpOpenedComposerDraft(draft: _empty, notice: _noticeFor(identity.value));
-
-  AcpOpenedComposerDraft _opened(
-    AcpComposerDraftIdentity identity,
-    AcpComposerDraftSnapshot draft,
-  ) {
-    remember(identity, draft);
-    return AcpOpenedComposerDraft(
-      draft: draft,
-      notice: _noticeFor(identity.value),
-    );
-  }
-
-  AcpRestoredDraftNotice? _noticeFor(String key) => _pendingNotices[key];
+      AcpOpenedComposerDraft(
+        draft: _empty,
+        notice: _pendingNotices[identity.value],
+      );
 
   Future<AcpAttachmentDraft?> _restoreAttachment(
     AcpSavedDraftAttachment attachment,
@@ -763,10 +756,6 @@ class AcpComposerDraftStore {
     }
     return true;
   }
-
-  Future<void> _pruneOnce() => _pruning ??= _mutations
-      .run(_prune)
-      .catchError((Object error) => _log('prune_failed', error));
 
   Future<void> _prune() async {
     // Only the start of each value is read: enough for the save time.

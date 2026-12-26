@@ -30,11 +30,10 @@ AcpToolCall _backgroundCall({required bool running}) => AcpToolCall(
   kind: AcpToolKind.execute,
   status: running ? AcpToolStatus.running : AcpToolStatus.completed,
   isStreaming: running,
-  presentation: AcpCommandToolPresentation(
+  presentation: const AcpCommandToolPresentation(
     command: 'sleep 20; echo done',
     description: 'Sleep 20s then print a marker',
     streamedOutput: 'Command running in background with ID: bk1.',
-    isLiveOutput: running,
     runsInBackground: true,
     outputPath: probeOutputPath,
   ),

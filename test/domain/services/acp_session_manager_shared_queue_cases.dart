@@ -775,7 +775,6 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
               provider: 'Copilot CLI',
               providerId: key.providerId,
               sessionId: key.acpSessionId,
-              commandHash: 'hash',
               state: MonkeyMuxAcpProviderState.running,
               clientCount: 1,
               pendingRequestCount: 0,
@@ -1154,9 +1153,9 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
           key,
           reason: AcpDetachReason.connectionLost,
         );
-        final next = AcpSessionKey(
-          host: key.host,
-          provider: key.provider,
+        final next = AcpSessionKey.of(
+          hostId: key.hostId,
+          providerId: key.providerId,
           bridgeId: 'restored',
           acpSessionId: key.acpSessionId,
         );

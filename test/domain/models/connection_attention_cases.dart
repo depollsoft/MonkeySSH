@@ -27,7 +27,6 @@ MonkeyMuxAcpBridgeMetadata bridge({
   pendingPermissionCount: permissions,
   pendingInputCount: questions,
   provider: 'Copilot CLI',
-  commandHash: 'hash',
   state: state,
   clientCount: clients,
   pendingRequestCount: pending,
@@ -365,14 +364,6 @@ void registerDomainModelsConnectionAttentionTests() {
           ),
           isNull,
         );
-      });
-
-      test('waiting since is the oldest pending request', () {
-        final session = fakeAcpSession(
-          lastActivityAt: DateTime(2026, 1, 1, 12),
-          pendingPermissions: [permission(DateTime(2026, 1, 1, 11))],
-        );
-        expect(acpSessionWaitingSince(session), DateTime(2026, 1, 1, 11));
       });
     });
 

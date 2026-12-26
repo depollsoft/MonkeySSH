@@ -490,11 +490,7 @@ class TerminalNotificationParser {
 
   void _enforcePendingBound(String keepId) {
     if (_pending.length <= _maxPending) return;
-    final removable = _pending.keys.firstWhere(
-      (key) => key != keepId,
-      orElse: () => keepId,
-    );
-    if (removable != keepId) _pending.remove(removable);
+    _pending.remove(_pending.keys.firstWhere((key) => key != keepId));
   }
 
   String _sanitize(String value) {

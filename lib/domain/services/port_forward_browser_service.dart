@@ -61,24 +61,10 @@ String portForwardBrowserFallbackHostForHostId(int hostId) {
       '${(addressValue >> 8) & 0xff}.${addressValue & 0xff}';
 }
 
-/// Normalizes a user-entered proxy name to the prefix stored before
-/// `.localhost`.
-String normalizePortProxyName(String value) =>
-    normalizeOptionalStoredPortProxyName(value) ?? '';
-
-/// Normalizes an optional proxy name, returning null for an empty value.
-String? normalizeOptionalPortProxyName(String? value) {
-  if (value == null) {
-    return null;
-  }
-  final normalized = normalizePortProxyName(value);
-  return normalized.isEmpty ? null : normalized;
-}
-
 /// Returns a validation message when [value] is not a valid `.localhost`
 /// prefix.
 String? validatePortProxyName(String? value) {
-  final normalized = normalizeOptionalPortProxyName(value);
+  final normalized = normalizeOptionalStoredPortProxyName(value);
   if (normalized == null) {
     return null;
   }
@@ -96,14 +82,8 @@ String? validatePortProxyName(String? value) {
 }
 
 /// Builds a stable generated proxy prefix from a host label and database ID.
-String generatedPortProxyName(
-  String hostLabel, {
-  int? hostId,
-  bool includeHostId = false,
-}) {
-  final suffix = includeHostId && hostId != null ? '-$hostId' : '';
-  return '${generatedPortProxySlug(hostLabel)}$suffix';
-}
+String generatedPortProxyName(String hostLabel, {required int hostId}) =>
+    '${generatedPortProxySlug(hostLabel)}-$hostId';
 
 /// Rewrites a loopback [uri] for one forwarded service's browser-only relay.
 ///

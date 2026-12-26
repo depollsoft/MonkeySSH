@@ -99,7 +99,6 @@ const _fallbackOffer = MonetizationOffer(
   displayPriceLabel: r'$0.00 / month',
   rawPrice: 0,
   currencyCode: 'USD',
-  currencySymbol: r'$',
 );
 
 class _MockMonetizationService extends Mock implements MonetizationService {}

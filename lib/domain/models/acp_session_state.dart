@@ -439,15 +439,13 @@ final class AcpSessionState {
     List<AcpSessionConfigOption> configOptions =
         const <AcpSessionConfigOption>[],
     Set<String> deferredConfigOptionIds = const <String>{},
-    AcpPermissionPolicy? permissionPolicy,
-    bool autoApprovePermissions = false,
+    this.permissionPolicy = AcpPermissionPolicy.ask,
     List<AcpAvailableCommand> availableCommands = const <AcpAvailableCommand>[],
     List<AcpPlanEntry> plan = const <AcpPlanEntry>[],
     List<AcpPromptSuggestion> promptSuggestions = const <AcpPromptSuggestion>[],
     this.usage,
     this.lastTurnUsage,
-    List<AcpNoticeUpdate>? notices,
-    AcpNoticeUpdate? notice,
+    List<AcpNoticeUpdate> notices = const <AcpNoticeUpdate>[],
     Map<String, AcpChildActivity> childStates = const {},
     Map<String, AcpTokenUsage> childUsages = const {},
     Map<String, AcpLiveTool> liveTools = const {},
@@ -474,17 +472,7 @@ final class AcpSessionState {
     this.warning,
     this.earlierMessages = AcpEarlierMessages.none,
     this.timeline = const AcpTimeline.empty(),
-  }) : permissionPolicy =
-           permissionPolicy ??
-           (autoApprovePermissions
-               ? AcpPermissionPolicy.yolo
-               : AcpPermissionPolicy.ask),
-       notices = List<AcpNoticeUpdate>.unmodifiable(
-         notices ??
-             (notice == null
-                 ? const <AcpNoticeUpdate>[]
-                 : <AcpNoticeUpdate>[notice]),
-       ),
+  }) : notices = List<AcpNoticeUpdate>.unmodifiable(notices),
        childStates = Map.unmodifiable(childStates),
        childUsages = Map.unmodifiable(childUsages),
        liveTools = Map.unmodifiable(liveTools),
@@ -612,9 +600,6 @@ final class AcpSessionState {
 
   /// Undismissed live advisories in arrival order (bounded).
   final List<AcpNoticeUpdate> notices;
-
-  /// Oldest undismissed live advisory, or `null` when none are queued.
-  AcpNoticeUpdate? get notice => notices.isEmpty ? null : notices.first;
 
   /// Activity confirmed by child announcements on the current connection.
   final Map<String, AcpChildActivity> childStates;
@@ -816,7 +801,6 @@ final class AcpSessionState {
     List<AcpSessionConfigOption>? configOptions,
     Set<String>? deferredConfigOptionIds,
     AcpPermissionPolicy? permissionPolicy,
-    bool? autoApprovePermissions,
     List<AcpAvailableCommand>? availableCommands,
     List<AcpPlanEntry>? plan,
     List<AcpPromptSuggestion>? promptSuggestions,
@@ -824,8 +808,6 @@ final class AcpSessionState {
     AcpTokenUsage? lastTurnUsage,
     bool clearLastTurnUsage = false,
     List<AcpNoticeUpdate>? notices,
-    AcpNoticeUpdate? notice,
-    bool clearNotice = false,
     Map<String, AcpChildActivity>? childStates,
     Map<String, AcpTokenUsage>? childUsages,
     Map<String, AcpLiveTool>? liveTools,
@@ -882,13 +864,7 @@ final class AcpSessionState {
     configOptions: configOptions ?? this.configOptions,
     deferredConfigOptionIds:
         deferredConfigOptionIds ?? this.deferredConfigOptionIds,
-    permissionPolicy:
-        permissionPolicy ??
-        (autoApprovePermissions == null
-            ? this.permissionPolicy
-            : (autoApprovePermissions
-                  ? AcpPermissionPolicy.yolo
-                  : AcpPermissionPolicy.ask)),
+    permissionPolicy: permissionPolicy ?? this.permissionPolicy,
     availableCommands: availableCommands ?? this.availableCommands,
     plan: plan ?? this.plan,
     promptSuggestions: promptSuggestions ?? this.promptSuggestions,
@@ -901,13 +877,7 @@ final class AcpSessionState {
     liveTools: liveTools ?? this.liveTools,
     backgroundWork: backgroundWork ?? this.backgroundWork,
     v2BackgroundWork: v2BackgroundWork ?? this.v2BackgroundWork,
-    notices:
-        notices ??
-        (clearNotice
-            ? const <AcpNoticeUpdate>[]
-            : notice != null
-            ? <AcpNoticeUpdate>[notice]
-            : this.notices),
+    notices: notices ?? this.notices,
     lastStopReason: clearLastStopReason
         ? null
         : (lastStopReason ?? this.lastStopReason),

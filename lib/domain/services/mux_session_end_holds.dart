@@ -1,7 +1,3 @@
-/// Holds a MonkeyMux session's end-of-session disconnect while a window
-/// close still needs the connection.
-library;
-
 import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';

@@ -14,6 +14,10 @@ import 'package:monkeyssh/domain/services/kitty_clipboard_service.dart';
 
 import '../../helpers/recording_diagnostics_logger.dart';
 
+/// The human name the paste event spec asks programs to send with a paste
+/// event's one-time password.
+const _pasteEventName = 'Paste event';
+
 String b64(String value) => base64Encode(utf8.encode(value));
 
 class _FakePlatform implements KittyClipboardPlatform {
@@ -404,7 +408,7 @@ void registerDomainServicesKittyClipboardServiceTests() {
               .group(1)!;
           String pasteRead(String id) =>
               'type=read:id=$id:pw=$password'
-              ':name=${b64(kittyClipboardPasteEventName)};${b64('text/plain')}';
+              ':name=${b64(_pasteEventName)};${b64('text/plain')}';
 
           final read = Completer<Uint8List?>();
           var reads = 0;
@@ -553,7 +557,7 @@ void registerDomainServicesKittyClipboardServiceTests() {
           // Reading the clipboard is off, but the user pasted.
           final harness = _Harness()..canRead = false;
           final password = await sendPasteEvent(harness);
-          final name = b64(kittyClipboardPasteEventName);
+          final name = b64(_pasteEventName);
 
           // A listing does not use the password up.
           harness.osc('type=read:pw=$password:name=$name;${b64('.')}');
@@ -603,7 +607,7 @@ void registerDomainServicesKittyClipboardServiceTests() {
 
         // Both names resolve to the same text; only the first fits.
         harness.osc(
-          'type=read:pw=$password:name=${b64(kittyClipboardPasteEventName)}'
+          'type=read:pw=$password:name=${b64(_pasteEventName)}'
           ';${b64('text/plain UTF8_STRING')}',
         );
         final packets = await harness.packets();
@@ -726,7 +730,7 @@ void registerDomainServicesKittyClipboardServiceTests() {
           ..osc('type=wdata')
           ..osc(
             'type=read:id=r:pw=$password'
-            ':name=${b64(kittyClipboardPasteEventName)};${b64('text/plain')}',
+            ':name=${b64(_pasteEventName)};${b64('text/plain')}',
           );
 
         expect(await harness.packets(), [status('read', 'EPERM', id: 'r')]);

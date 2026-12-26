@@ -31,10 +31,7 @@ class _FakeAndroidDeviceDebugPlatform implements AndroidDeviceDebugPlatform {
   Stream<String> get submittedPairingCodes => pairingCodes.stream;
 
   @override
-  Future<bool> showPairingCodePrompt({
-    required String status,
-    bool busy = false,
-  }) async {
+  Future<bool> showPairingCodePrompt({required String status}) async {
     pairingPromptStatuses.add(status);
     return pairingPromptAllowed;
   }
@@ -57,9 +54,6 @@ class _FakeAndroidDeviceDebugPlatform implements AndroidDeviceDebugPlatform {
     events.add('hideReturn');
     returnPromptHiddenCount++;
   }
-
-  @override
-  bool get supported => true;
 
   @override
   Future<bool> isWirelessDebuggingSupported() async =>
@@ -378,23 +372,18 @@ void registerDomainServicesDeviceDebugServiceTests() {
 
     test('parses a valid Android ADB endpoint', () {
       final endpoint = AndroidAdbEndpoint.fromPlatformValue(const {
-        'serviceName': 'adb-device',
         'host': '192.0.2.10',
         'port': 37123,
       });
 
-      expect(endpoint.serviceName, 'adb-device');
       expect(endpoint.host, '192.0.2.10');
       expect(endpoint.port, 37123);
     });
 
     test('rejects malformed Android ADB endpoints', () {
       expect(
-        () => AndroidAdbEndpoint.fromPlatformValue(const {
-          'serviceName': 'adb-device',
-          'host': '',
-          'port': 0,
-        }),
+        () =>
+            AndroidAdbEndpoint.fromPlatformValue(const {'host': '', 'port': 0}),
         throwsFormatException,
       );
     });
@@ -520,12 +509,10 @@ void registerDomainServicesDeviceDebugServiceTests() {
       late Completer<void> closedCompleter;
 
       const connectEndpoint = AndroidAdbEndpoint(
-        serviceName: 'adb-connect',
         host: '192.0.2.10',
         port: 37123,
       );
       const pairingEndpoint = AndroidAdbEndpoint(
-        serviceName: 'adb-pairing',
         host: '192.0.2.10',
         port: 38947,
       );

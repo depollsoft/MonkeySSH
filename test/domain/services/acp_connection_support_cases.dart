@@ -10,7 +10,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
-import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
@@ -365,7 +364,7 @@ void registerAcpConnectionSupportTests() {
                   if (!adapterWasInstalled)
                     decodeEncodedPowerShell(
                       buildAgentInstallCommand(
-                        agentAcpRuntimeDefinitions.singleWhere(
+                        agentStandaloneAcpRuntimeDefinitions.singleWhere(
                           (definition) => definition.id == 'acp:muse',
                         ),
                         windows: windows,
@@ -1131,16 +1130,6 @@ void registerAcpConnectionSupportTests() {
       expect(executedCommands.single, contains('cursor-agent'));
       expect(executedCommands.single, contains('claude-agent-acp'));
       expect(executedCommands.single, contains('npx'));
-    });
-
-    test('handoff agent IDs come from the shared agent catalog', () {
-      for (final provider in acpBuiltinProviders) {
-        expect(
-          RemoteAcpHandoffAgents.agentId(provider),
-          agentDescriptorFor(provider.tool).identity.handoffId,
-          reason: provider.id,
-        );
-      }
     });
 
     test(

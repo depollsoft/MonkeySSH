@@ -12,7 +12,6 @@ import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
-import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_agent_config_store.dart';
@@ -20,7 +19,6 @@ import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
-import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -51,9 +49,6 @@ Widget _chat(FakeAcpSessionManager manager) {
     overrides: [
       acpSessionManagerProvider.overrideWithValue(manager),
       sshServiceProvider.overrideWithValue(ssh),
-      hostAgentFeaturesProvider.overrideWith(
-        (_, _) => Stream.value(const HostAgentFeatures()),
-      ),
       hostCliLaunchPreferencesServiceProvider.overrideWithValue(
         launchPreferences,
       ),

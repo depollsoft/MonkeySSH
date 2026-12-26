@@ -59,7 +59,6 @@ class ShellCompletionInvocation {
     this.shellCommand,
     this.words = const <String>[],
     this.wordIndex = 0,
-    this.maxSuggestions = 24,
     this.windows = false,
   });
 
@@ -92,9 +91,6 @@ class ShellCompletionInvocation {
 
   /// Remote working directory to run completion lookups from.
   final String? workingDirectory;
-
-  /// Maximum number of suggestions to keep.
-  final int maxSuggestions;
 
   /// Whether the remote shell is cmd.exe or PowerShell, where `\` separates
   /// path components instead of escaping the next character.
@@ -132,6 +128,15 @@ class ShellCompletionSuggestion {
   final String commitSuffix;
 }
 
+/// Maximum number of suggestions to keep.
+const _maxSuggestions = 24;
+
+/// How long exact completion requests can be reused.
+const _cacheTtl = Duration(seconds: 2);
+
+/// How long shell history snapshots can be reused.
+const _historyCacheTtl = Duration(minutes: 5);
+
 /// Resolves shell completions over a short-lived SSH exec side channel.
 class ShellCompletionService {
   /// Creates a shell completion service.
@@ -141,8 +146,6 @@ class ShellCompletionService {
     this.historyTimeout = const Duration(milliseconds: 800),
     this.maxOutputChars = 12000,
     this.maxHistoryOutputChars = 80000,
-    this.cacheTtl = const Duration(seconds: 2),
-    this.historyCacheTtl = const Duration(minutes: 5),
     MonkeyMuxService? monkeyMux,
   }) : _monkeyMux = monkeyMux;
 
@@ -162,12 +165,6 @@ class ShellCompletionService {
 
   /// Maximum stdout characters to buffer from the remote history helper.
   final int maxHistoryOutputChars;
-
-  /// How long exact completion requests can be reused.
-  final Duration cacheTtl;
-
-  /// How long shell history snapshots can be reused.
-  final Duration historyCacheTtl;
 
   final Map<String, _ShellCompletionCacheEntry> _cache =
       <String, _ShellCompletionCacheEntry>{};
@@ -199,7 +196,7 @@ class ShellCompletionService {
     final cacheKey = _shellCompletionCacheKey(session, invocation);
     final cached = _cache[cacheKey];
     final now = DateTime.now();
-    if (cached != null && now.difference(cached.createdAt) <= cacheTtl) {
+    if (cached != null && now.difference(cached.createdAt) <= _cacheTtl) {
       return cached.suggestions;
     }
 
@@ -349,7 +346,7 @@ class ShellCompletionService {
     // serving another connection's snapshot as its own.
     if (cached != null &&
         cached.connectionId == session.connectionId &&
-        now.difference(cached.createdAt) <= historyCacheTtl) {
+        now.difference(cached.createdAt) <= _historyCacheTtl) {
       return cached.commands;
     }
 
@@ -388,7 +385,7 @@ class ShellCompletionService {
   ) {
     final cached = _historyCache[_shellHistoryCacheKey(session, invocation)];
     if (cached == null ||
-        DateTime.now().difference(cached.createdAt) > historyCacheTtl) {
+        DateTime.now().difference(cached.createdAt) > _historyCacheTtl) {
       return null;
     }
     return cached;
@@ -452,52 +449,65 @@ class ShellCompletionService {
     }
   }
 
+  /// Runs a helper for [invocation] over the MonkeyMux control channel, or over
+  /// an SSH exec without one, and returns at most [outputLimit] characters.
+  ///
+  /// Pass [queueExec] unless the caller already holds the session's exec queue.
+  Future<String> _runHelper(
+    SshSession session,
+    ShellCompletionInvocation invocation, {
+    required String Function(ShellCompletionInvocation) windowsScript,
+    required String Function(ShellCompletionInvocation) posixCommand,
+    required int outputLimit,
+    required Duration timeout,
+    required bool queueExec,
+  }) async {
+    final workspace = MonkeyMuxService.workspaceName(session);
+    final monkeyMux = _monkeyMux;
+    final hasMonkeyMux = monkeyMux != null && workspace != null;
+    final command = !session.remoteIsWindows
+        ? posixCommand(invocation)
+        : hasMonkeyMux
+        ? buildCompactWindowsPowerShellCommand(windowsScript(invocation))
+        : buildWindowsPowerShellCommand(windowsScript(invocation));
+    if (hasMonkeyMux &&
+        (!session.remoteIsWindows ||
+            !command.contains('"') ||
+            await _supportsWindowsRawRunCommand(
+              monkeyMux,
+              session,
+              workspace,
+              timeout: timeout,
+            ))) {
+      final result = await monkeyMux
+          .runClientCommand(session, workspace, command, timeout: timeout)
+          .timeout(timeout);
+      return result.output.length > outputLimit
+          ? result.output.substring(0, outputLimit)
+          : result.output;
+    }
+    Future<String> runExec() async => _collectStdout(
+      await openSshExec(session.execute(command), timeout),
+      outputLimit: outputLimit,
+      timeout: timeout,
+    );
+    return queueExec ? session.runQueuedExec(runExec) : runExec();
+  }
+
   Future<List<String>> _runHistoryCommand(
     SshSession session,
     ShellCompletionInvocation invocation,
   ) async {
-    final workspace = MonkeyMuxService.workspaceName(session);
-    final monkeyMux = _monkeyMux;
-    final hasMonkeyMux = monkeyMux != null && workspace != null;
-    final command = session.remoteIsWindows
-        ? (hasMonkeyMux
-              ? buildCompactWindowsPowerShellCommand(
-                  buildWindowsShellHistoryScript(invocation),
-                )
-              : buildWindowsPowerShellCommand(
-                  buildWindowsShellHistoryScript(invocation),
-                ))
-        : buildShellHistoryRemoteCommand(invocation);
     try {
-      if (monkeyMux != null &&
-          workspace != null &&
-          (!session.remoteIsWindows ||
-              !command.contains('"') ||
-              await _supportsWindowsRawRunCommand(
-                monkeyMux,
-                session,
-                workspace,
-                timeout: historyTimeout,
-              ))) {
-        final result = await monkeyMux
-            .runClientCommand(
-              session,
-              workspace,
-              command,
-              timeout: historyTimeout,
-            )
-            .timeout(historyTimeout);
-        final output = result.output.length > maxHistoryOutputChars
-            ? result.output.substring(0, maxHistoryOutputChars)
-            : result.output;
-        return parseShellHistoryOutput(output);
-      }
-      final exec = await openSshExec(session.execute(command), historyTimeout);
       return parseShellHistoryOutput(
-        await _collectStdout(
-          exec,
+        await _runHelper(
+          session,
+          invocation,
+          windowsScript: buildWindowsShellHistoryScript,
+          posixCommand: buildShellHistoryRemoteCommand,
           outputLimit: maxHistoryOutputChars,
           timeout: historyTimeout,
+          queueExec: false,
         ),
       );
     } on TimeoutException {
@@ -559,44 +569,16 @@ class ShellCompletionService {
       }
     }
 
-    final workspace = MonkeyMuxService.workspaceName(session);
-    final monkeyMux = _monkeyMux;
-    final hasMonkeyMux = monkeyMux != null && workspace != null;
-    final command = session.remoteIsWindows
-        ? (hasMonkeyMux
-              ? buildCompactWindowsPowerShellCommand(
-                  buildWindowsShellCompletionScript(invocation),
-                )
-              : buildWindowsPowerShellCommand(
-                  buildWindowsShellCompletionScript(invocation),
-                ))
-        : buildShellCompletionRemoteCommand(invocation);
     try {
-      if (monkeyMux != null &&
-          workspace != null &&
-          (!session.remoteIsWindows ||
-              !command.contains('"') ||
-              await _supportsWindowsRawRunCommand(
-                monkeyMux,
-                session,
-                workspace,
-                timeout: timeout,
-              ))) {
-        final result = await monkeyMux
-            .runClientCommand(session, workspace, command, timeout: timeout)
-            .timeout(timeout);
-        return result.output.length > maxOutputChars
-            ? result.output.substring(0, maxOutputChars)
-            : result.output;
-      }
-      return await session.runQueuedExec(() async {
-        final exec = await openSshExec(session.execute(command), timeout);
-        return _collectStdout(
-          exec,
-          outputLimit: maxOutputChars,
-          timeout: timeout,
-        );
-      });
+      return await _runHelper(
+        session,
+        invocation,
+        windowsScript: buildWindowsShellCompletionScript,
+        posixCommand: buildShellCompletionRemoteCommand,
+        outputLimit: maxOutputChars,
+        timeout: timeout,
+        queueExec: true,
+      );
     } on TimeoutException {
       DiagnosticsLogService.instance.warning(
         'shell_completion',
@@ -638,7 +620,7 @@ class ShellCompletionService {
 
   void _trimCompletionCache(DateTime now) {
     _cache.removeWhere(
-      (key, value) => now.difference(value.createdAt) > cacheTtl,
+      (key, value) => now.difference(value.createdAt) > _cacheTtl,
     );
     const maxEntries = 64;
     if (_cache.length <= maxEntries) {
@@ -653,7 +635,7 @@ class ShellCompletionService {
 
   void _trimHistoryCache(DateTime now) {
     _historyCache.removeWhere(
-      (key, value) => now.difference(value.createdAt) > historyCacheTtl,
+      (key, value) => now.difference(value.createdAt) > _historyCacheTtl,
     );
     const maxEntries = 24;
     if (_historyCache.length <= maxEntries) {
@@ -727,7 +709,6 @@ String _shellCompletionCacheKey(
   invocation.cursorOffset,
   invocation.tokenStart,
   invocation.token,
-  invocation.maxSuggestions,
 ].join('\u001f');
 
 String _shellHistoryCacheKey(
@@ -753,7 +734,6 @@ ShellCompletionInvocation? buildShellCompletionInvocation({
   String? promptPrefix,
   String? workingDirectory,
   String? shellCommand,
-  int maxSuggestions = 24,
   bool windows = false,
 }) {
   final commandSnapshot = resolveShellCompletionCommandLine(
@@ -765,7 +745,6 @@ ShellCompletionInvocation? buildShellCompletionInvocation({
     commandSnapshot: commandSnapshot,
     workingDirectory: workingDirectory,
     shellCommand: shellCommand,
-    maxSuggestions: maxSuggestions,
     windows: windows,
   );
   if (promptPrefix == null ||
@@ -788,7 +767,6 @@ ShellCompletionInvocation? buildShellCompletionInvocation({
     commandSnapshot: fallbackSnapshot,
     workingDirectory: workingDirectory,
     shellCommand: shellCommand,
-    maxSuggestions: maxSuggestions,
     windows: windows,
   );
   return fallbackInvocation ?? invocation;
@@ -798,7 +776,6 @@ ShellCompletionInvocation? _buildShellCompletionInvocationFromCommandSnapshot({
   required ({String commandLine, int cursorOffset})? commandSnapshot,
   required String? workingDirectory,
   required String? shellCommand,
-  required int maxSuggestions,
   required bool windows,
 }) {
   if (commandSnapshot == null) {
@@ -831,10 +808,9 @@ ShellCompletionInvocation? _buildShellCompletionInvocationFromCommandSnapshot({
       : normalize(tokenState.words.first);
   final mode = tokenState.wordIndex == 0
       ? ShellCompletionMode.command
-      : _shellCompletionArgumentMode(
-          commandName: commandName,
-          wordIndex: tokenState.wordIndex,
-        );
+      : commandName == 'cd'
+      ? ShellCompletionMode.directory
+      : ShellCompletionMode.argument;
   final normalizedToken = normalize(tokenState.token);
 
   if (mode == ShellCompletionMode.command && normalizedToken.length < 2) {
@@ -856,19 +832,8 @@ ShellCompletionInvocation? _buildShellCompletionInvocationFromCommandSnapshot({
     words: normalizedWords,
     wordIndex: tokenState.wordIndex,
     workingDirectory: workingDirectory,
-    maxSuggestions: maxSuggestions,
     windows: windows,
   );
-}
-
-ShellCompletionMode _shellCompletionArgumentMode({
-  required String? commandName,
-  required int wordIndex,
-}) {
-  if (commandName == 'cd') {
-    return ShellCompletionMode.directory;
-  }
-  return ShellCompletionMode.argument;
 }
 
 /// Builds local static suggestions for completion modes that do not need SSH.
@@ -886,7 +851,7 @@ List<ShellCompletionSuggestion>? buildShellCompletionStaticSuggestions(
   final commandName = _normalizeShellCompletionCommandName(
     invocation.commandName,
   );
-  final subcommands = _staticSubcommandsFor(commandName);
+  final subcommands = _shellCompletionStaticSubcommands[commandName];
   if (commandName == null || subcommands == null) {
     return null;
   }
@@ -906,7 +871,7 @@ List<ShellCompletionSuggestion>? buildShellCompletionStaticSuggestions(
         commitSuffix: ' ',
       ),
     );
-    if (suggestions.length >= invocation.maxSuggestions) {
+    if (suggestions.length >= _maxSuggestions) {
       break;
     }
   }
@@ -1008,9 +973,9 @@ List<ShellCompletionSuggestion> _buildPreparedShellHistorySuggestions(
       suggestions.add(suggestion);
     }
   }
-  return suggestions.length <= invocation.maxSuggestions
+  return suggestions.length <= _maxSuggestions
       ? suggestions
-      : suggestions.sublist(0, invocation.maxSuggestions);
+      : suggestions.sublist(0, _maxSuggestions);
 }
 
 class _RankedShellHistorySuggestion {
@@ -1124,11 +1089,6 @@ bool _shellHistoryPatternPrefixMatches(
   }
   return true;
 }
-
-List<String>? _staticSubcommandsFor(String? commandName) =>
-    _shellCompletionStaticSubcommands[_normalizeShellCompletionCommandName(
-      commandName,
-    )];
 
 String? _normalizeShellCompletionCommandName(String? commandName) {
   var normalized = commandName?.trim();
@@ -1668,9 +1628,9 @@ List<ShellCompletionSuggestion> parseShellCompletionOutput(
   }
 
   suggestions.sort(_compareShellCompletionSuggestions);
-  return suggestions.length <= invocation.maxSuggestions
+  return suggestions.length <= _maxSuggestions
       ? suggestions
-      : suggestions.sublist(0, invocation.maxSuggestions);
+      : suggestions.sublist(0, _maxSuggestions);
 }
 
 String Function(String) _windowsCompletionEscape(String? shell) =>
@@ -1934,11 +1894,6 @@ List<String> parseShellHistoryOutput(String output) {
       break;
     }
     final line = rawLine.replaceAll('\r', '');
-    if (line.isEmpty ||
-        line == '__FLUTTY_HISTORY_START__' ||
-        line == _shellHistoryDoneMarker) {
-      continue;
-    }
     final separatorIndex = line.indexOf('\t');
     if (separatorIndex <= 0) {
       continue;
@@ -2159,7 +2114,7 @@ String buildShellCompletionRemoteCommand(ShellCompletionInvocation invocation) {
   final cwd = invocation.workingDirectory?.trim();
   final mode = invocation.mode.name;
   final token = invocation.token;
-  final limit = invocation.maxSuggestions * 4;
+  const limit = _maxSuggestions * 4;
   final commandName =
       _normalizeShellCompletionCommandName(invocation.commandName) ?? '';
   final compWordsAssignment = _bashCompWordsAssignment(invocation);
@@ -2439,43 +2394,12 @@ __FLUTTY_COMPLETION__
 }
 
 String _bashCompWordsAssignment(ShellCompletionInvocation invocation) {
-  final words = invocation.words.isEmpty && invocation.commandName != null
-      ? <String>[normalizeShellCompletionToken(invocation.commandName!)]
-      : invocation.words.toList(growable: true);
+  final words = [...invocation.words];
   while (words.length <= invocation.wordIndex) {
     words.add('');
   }
-  if (invocation.wordIndex >= 0 && invocation.wordIndex < words.length) {
-    words[invocation.wordIndex] = invocation.token;
-  }
   return 'COMP_WORDS=(${words.map(shellEscapePosix).join(' ')})';
 }
-
-/// PowerShell logic that normalizes the active Windows shell name into `cmd`,
-/// `powershell`, `pwsh`, or an empty string.
-///
-/// When a mux pane reports its foreground command, Dart assigns `$__flShell`
-/// before this script runs. For plain Windows OpenSSH sessions, that foreground
-/// command is not observable from the side channel, so this falls back to the
-/// OpenSSH `DefaultShell` registry value. Missing `DefaultShell` means OpenSSH is
-/// using its default `cmd.exe` shell.
-const _windowsShellDetectionLogic = r'''
-function __flNormalizeShellName([string]$value){
-if(!$value){return ''}
-$value=[System.IO.Path]::GetFileNameWithoutExtension($value).ToLowerInvariant()
-while($value.StartsWith('-')){$value=$value.Substring(1)}
-if($value -eq 'cmd' -or $value -eq 'powershell' -or $value -eq 'pwsh'){return $value}
-return ''
-}
-function __flResolveShellName(){
-$__flResolved=__flNormalizeShellName $__flShell
-if($__flResolved){return $__flResolved}
-try{$__flDefault=(Get-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction Stop).DefaultShell}catch{$__flDefault=''}
-$__flResolved=__flNormalizeShellName $__flDefault
-if($__flResolved){return $__flResolved}
-return 'cmd'
-}
-''';
 
 /// Static PowerShell logic for [buildWindowsShellCompletionScript]. Reads the
 /// `$__flMode`/`$__flToken`/`$__flCwd`/`$__flLimit` parameters assigned by the
@@ -2569,7 +2493,7 @@ elseif($__flMode -ne 'directory'){if(!(__flEmit 'file' $__val)){break}}
 /// directory mode enumerates the token's directory.
 @visibleForTesting
 String buildWindowsShellCompletionScript(ShellCompletionInvocation invocation) {
-  final limit = invocation.maxSuggestions * 4;
+  const limit = _maxSuggestions * 4;
   final shellCommand = _normalizeShellCompletionCommandName(
     invocation.shellCommand,
   );
@@ -2593,7 +2517,7 @@ String buildWindowsShellCompletionScript(ShellCompletionInvocation invocation) {
     ..write(r'$__flEmitCount=0;')
     ..write('\$__flLimit=$limit;');
   return powerShellUtf8OutputScript(
-    '$assignments$_windowsShellDetectionLogic$_windowsCompletionLogic',
+    '$assignments$windowsShellDetectionLogic$_windowsCompletionLogic',
   );
 }
 
@@ -2612,7 +2536,7 @@ String buildWindowsShellHistoryScript(ShellCompletionInvocation invocation) {
     ..write(r'$__flShell=')
     ..write(powerShellSingleQuote(shellCommand ?? ''))
     ..write(';')
-    ..write(_windowsShellDetectionLogic)
+    ..write(windowsShellDetectionLogic)
     ..write(r'$__flShell=__flResolveShellName;')
     ..write(
       r'$__flHistPaths=New-Object System.Collections.Generic.List[string];',
@@ -2631,18 +2555,12 @@ String buildWindowsShellHistoryScript(ShellCompletionInvocation invocation) {
     ..write(
       r'foreach($__flFb in $__flFallbacks){if($__flFb -and !$__flHistPaths.Contains($__flFb)){$__flHistPaths.Add($__flFb)}}',
     )
-    ..write(r'[void]$__flOut.Append(')
-    ..write(powerShellSingleQuote('__FLUTTY_HISTORY_START__'))
-    ..write(r');[void]$__flOut.Append([char]10);')
     ..write(r"if($__flShell -ne 'cmd'){")
     ..write(
       r'foreach($__flHist in $__flHistPaths){if(Test-Path -LiteralPath $__flHist -PathType Leaf){$__flLines=@(Get-Content -LiteralPath $__flHist -Tail 1200 -Encoding UTF8 -ErrorAction SilentlyContinue);',
     )
     ..write(
       r"foreach($__l in $__flLines){[void]$__flOut.Append('bash');[void]$__flOut.Append([char]9);[void]$__flOut.Append($__l);[void]$__flOut.Append([char]10)}break}}}",
-    )
-    ..write(r'[void]$__flOut.Append(')
-    ..write(powerShellSingleQuote(_shellHistoryDoneMarker))
-    ..write(r');[void]$__flOut.Append([char]10);');
+    );
   return powerShellUtf8OutputScript(body.toString());
 }

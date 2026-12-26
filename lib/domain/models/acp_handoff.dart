@@ -48,7 +48,6 @@ final class AcpHandoffAgent {
     this.safeCommand,
     this.launchCommand,
     this.aliases = const <String>[],
-    this.commandIsSafe = false,
   }) : problem = null,
        transientFailure = false;
 
@@ -63,8 +62,7 @@ final class AcpHandoffAgent {
     this.transientFailure = false,
   }) : command = null,
        safeCommand = null,
-       launchCommand = null,
-       commandIsSafe = true;
+       launchCommand = null;
 
   /// Short id an agent names it by, for example `codex`.
   final String id;
@@ -95,27 +93,6 @@ final class AcpHandoffAgent {
   /// Whether [problem] came from a transient probe error rather than a
   /// confirmed missing installation, so callers avoid caching it.
   final bool transientFailure;
-
-  /// Whether [command] itself was built without permissive YOLO flags.
-  final bool commandIsSafe;
-
-  /// Returns an Ask-mode copy of this agent using [safeCommand] when present
-  /// or [command] when [commandIsSafe] is true, or `null` when no safe command
-  /// is known.
-  AcpHandoffAgent? toSafeAgent() {
-    if (command == null) return this;
-    if (safeCommand case final safe?) {
-      return AcpHandoffAgent(
-        id: id,
-        providerId: providerId,
-        label: label,
-        aliases: aliases,
-        command: safe,
-        commandIsSafe: true,
-      );
-    }
-    return commandIsSafe ? this : null;
-  }
 
   /// The wire form.
   AcpJsonMap toJson() => <String, Object?>{
@@ -491,36 +468,19 @@ String _sanitizeHandoffBody(String text) => text
 String _clipUtf8Bytes(String text, int maxBytes) {
   final bytes = utf8.encode(text);
   if (bytes.length <= maxBytes) return text;
-  final headBytes = (maxBytes * 2) ~/ 3;
-  final tailBytes = maxBytes ~/ 3;
-
-  var headEnd = 0;
-  var acc = 0;
-  for (final rune in text.runes) {
-    final len = utf8.encode(String.fromCharCode(rune)).length;
-    if (acc + len > headBytes) break;
-    acc += len;
-    headEnd += rune > 0xFFFF ? 2 : 1;
+  // Neither cut splits a character: 0b10xxxxxx continues one.
+  var head = maxBytes * 2 ~/ 3;
+  while (bytes[head] & 0xC0 == 0x80) {
+    head--;
   }
-
-  final runes = text.runes.toList(growable: false);
-  var tailRuneStart = runes.length;
-  var tailAcc = 0;
-  for (var i = runes.length - 1; i >= 0; i--) {
-    final len = utf8.encode(String.fromCharCode(runes[i])).length;
-    if (tailAcc + len > tailBytes) break;
-    tailAcc += len;
-    tailRuneStart = i;
+  var tail = bytes.length - maxBytes ~/ 3;
+  while (tail < bytes.length && bytes[tail] & 0xC0 == 0x80) {
+    tail++;
   }
-  var tailStart = text.length;
-  for (var i = runes.length - 1; i >= tailRuneStart; i--) {
-    tailStart -= runes[i] > 0xFFFF ? 2 : 1;
-  }
-  if (tailStart <= headEnd) return text;
-  final omittedChars = text.substring(headEnd, tailStart).runes.length;
-  return '${text.substring(0, headEnd)}\n'
+  final omittedChars = utf8.decode(bytes.sublist(head, tail)).runes.length;
+  return '${utf8.decode(bytes.sublist(0, head))}\n'
       '[... $omittedChars characters left out ...]\n'
-      '${text.substring(tailStart)}';
+      '${utf8.decode(bytes.sublist(tail))}';
 }
 
 String _handoffBlocksToText(List<AcpContentBlock> blocks) {
@@ -753,29 +713,17 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
           awaitingPostResetTurn = false;
           if (parsedHandoff != null) {
             sawDeliveredHandoff = true;
-            if (parsedHandoff.contextBody.isNotEmpty) {
-              items.addAll(
-                _flattenPriorHandoffItems(
-                  parsedHandoff.contextBody,
-                  fallbackSourceLabel: parsedHandoff.sourceLabel,
-                ),
-              );
-            }
-            final userText = _handoffBlocksToText(parsedHandoff.userBlocks);
-            if (userText.isNotEmpty) {
-              items.add(
-                AcpHandoffItem(
-                  kind: AcpHandoffItemKind.user,
-                  who: 'User',
-                  body: _sanitizeHandoffBody(userText),
-                ),
-              );
-            }
-            continue;
+            items.addAll(
+              _flattenPriorHandoffItems(
+                parsedHandoff.contextBody,
+                fallbackSourceLabel: parsedHandoff.sourceLabel,
+              ),
+            );
           }
-          final rawText = _handoffBlocksToText(entry.content);
+          final rawText = _handoffBlocksToText(effectiveUserBlocks);
           if (rawText.isEmpty) continue;
-          if (acpHandoffMessage(rawText) case final report?) {
+          if (acpHandoffMessage(rawText) case final report?
+              when parsedHandoff == null) {
             final reportBody = report.detail == null
                 ? report.body
                 : '${report.detail}\n${report.body}';
@@ -966,12 +914,8 @@ AcpPendingHandoffContext? buildAcpHandoffContext({
   // If even the newest single item exceeded the budget, clip it so we still
   // carry meaningful context rather than dropping everything.
   if (!chosen.any((picked) => picked)) {
-    final fallbackIndex = math.max(
-      0,
-      lastOf(AcpHandoffItemKind.agent) >= 0
-          ? lastOf(AcpHandoffItemKind.agent)
-          : items.length - 1,
-    );
+    final lastAgent = lastOf(AcpHandoffItemKind.agent);
+    final fallbackIndex = lastAgent >= 0 ? lastAgent : items.length - 1;
     final clipped = _clipUtf8Bytes(
       formatted[fallbackIndex],
       math.max(256, remaining - 2),

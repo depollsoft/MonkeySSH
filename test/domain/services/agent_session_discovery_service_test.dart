@@ -2013,27 +2013,18 @@ cwd: /tmp/demo
     });
   });
 
-  group('posixSnapshotBatches', () {
+  group('posixSnapshotBatchSize', () {
     test('keeps a command within the batch budget', () {
       // Claude: two 16 KiB segments per transcript.
-      expect(posixSnapshotBatches(64, perFileBytes: 32 * 1024), (
-        batchSize: 22,
-        batchCount: 3,
-      ));
+      expect(posixSnapshotBatchSize(32 * 1024), 22);
       // Small files still share one command, up to the batch size.
-      expect(posixSnapshotBatches(48, perFileBytes: 2048), (
-        batchSize: 40,
-        batchCount: 2,
-      ));
+      expect(posixSnapshotBatchSize(2048), 40);
       // A file larger than the budget gets a command to itself.
-      expect(posixSnapshotBatches(3, perFileBytes: 4 << 20), (
-        batchSize: 1,
-        batchCount: 3,
-      ));
+      expect(posixSnapshotBatchSize(4 << 20), 1);
       for (final perFileBytes in [2048, 16384, 32768, 65536]) {
-        final batch = posixSnapshotBatches(500, perFileBytes: perFileBytes);
+        final batchSize = posixSnapshotBatchSize(perFileBytes);
         // Base64 adds a third: under 1 MB on the wire.
-        expect(batch.batchSize * perFileBytes * 4 ~/ 3, lessThan(1 << 20));
+        expect(batchSize * perFileBytes * 4 ~/ 3, lessThan(1 << 20));
       }
     });
   });
@@ -2975,11 +2966,7 @@ branch refs/heads/main
           ..remoteMuxSessionName = 'dev';
 
         when(() => backendService.resolve(session)).thenReturn(backend);
-        when(() => backend.capabilities).thenReturn(
-          const TerminalBackendCapabilities(
-            clientCommandsUseControlChannel: true,
-          ),
-        );
+        when(() => backend.clientCommandsUseControlChannel).thenReturn(true);
         when(
           () =>
               backend.runClientCommand(any(), priority: any(named: 'priority')),
@@ -3037,11 +3024,7 @@ branch refs/heads/main
           '2026-08-21T08-10-51-425Z_REAL.jsonl';
 
       when(() => backendService.resolve(session)).thenReturn(backend);
-      when(() => backend.capabilities).thenReturn(
-        const TerminalBackendCapabilities(
-          clientCommandsUseControlChannel: true,
-        ),
-      );
+      when(() => backend.clientCommandsUseControlChannel).thenReturn(true);
       when(
         () => backend.runClientCommand(any(), priority: any(named: 'priority')),
       ).thenAnswer((invocation) async {
@@ -5812,11 +5795,7 @@ branch refs/heads/main
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'dev';
       when(() => backendService.resolve(session)).thenReturn(backend);
-      when(() => backend.capabilities).thenReturn(
-        const TerminalBackendCapabilities(
-          clientCommandsUseControlChannel: true,
-        ),
-      );
+      when(() => backend.clientCommandsUseControlChannel).thenReturn(true);
       when(
         () => backend.runClientCommand(any(), priority: any(named: 'priority')),
       ).thenAnswer((invocation) async {

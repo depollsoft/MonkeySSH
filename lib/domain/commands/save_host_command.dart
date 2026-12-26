@@ -122,10 +122,6 @@ class SaveHostInput {
   final HostAgentFeatures agentFeatures;
 }
 
-// ---------------------------------------------------------------------------
-// Agent-preset action
-// ---------------------------------------------------------------------------
-
 /// Describes what [SaveHostCommand] should do with the stored agent preset.
 sealed class AgentPresetAction {
   const AgentPresetAction();
@@ -151,10 +147,6 @@ final class LeaveAgentPresetUnchanged extends AgentPresetAction {
   /// Creates a [LeaveAgentPresetUnchanged] action.
   const LeaveAgentPresetUnchanged();
 }
-
-// ---------------------------------------------------------------------------
-// Command
-// ---------------------------------------------------------------------------
 
 /// Orchestrates the transactional persistence of a host and its associated
 /// settings (agent preset, CLI launch preferences).
@@ -182,8 +174,8 @@ class SaveHostCommand {
 
   /// Persists the host described by [input].
   ///
-  /// Pass [existingHostId] and [existingHost] when updating an existing record;
-  /// leave both null to insert a new host.
+  /// Pass [existingHost] when updating an existing record; leave it null to
+  /// insert a new host.
   ///
   /// [presetAction] controls whether the agent preset is saved, deleted, or
   /// left as-is.  [cliPreferences] non-null overwrites the stored CLI
@@ -195,16 +187,15 @@ class SaveHostCommand {
   /// appropriate error UI.
   Future<int> execute({
     required SaveHostInput input,
-    int? existingHostId,
     Host? existingHost,
     AgentPresetAction presetAction = const LeaveAgentPresetUnchanged(),
     HostCliLaunchPreferences? cliPreferences,
   }) => _db.transaction(() async {
     final int savedHostId;
 
-    if (existingHostId != null && existingHost != null) {
+    if (existingHost != null) {
       await _hostRepository.validateProxyName(
-        hostId: existingHostId,
+        hostId: existingHost.id,
         label: input.label,
         customName: input.portProxyName,
       );
@@ -246,7 +237,7 @@ class SaveHostCommand {
           agentOrchestrator: input.agentFeatures.agentOrchestrator,
         ),
       );
-      savedHostId = existingHostId;
+      savedHostId = existingHost.id;
     } else {
       savedHostId = await _hostRepository.insert(
         HostsCompanion.insert(
@@ -295,7 +286,6 @@ class SaveHostCommand {
       );
     }
 
-    // Handle agent preset.
     switch (presetAction) {
       case SaveAgentPreset(:final preset):
         await _presetService.setPresetForHost(savedHostId, preset);
@@ -305,7 +295,6 @@ class SaveHostCommand {
         break;
     }
 
-    // Handle CLI preferences.
     if (cliPreferences != null) {
       await _cliPreferencesService.setPreferencesForHost(
         savedHostId,

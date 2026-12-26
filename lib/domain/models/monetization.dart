@@ -265,7 +265,6 @@ class MonetizationOffer {
     required this.displayPriceLabel,
     required this.rawPrice,
     required this.currencyCode,
-    required this.currencySymbol,
     this.detailLabel,
     this.introductoryOfferLabel,
   });
@@ -293,9 +292,6 @@ class MonetizationOffer {
 
   /// ISO currency code for this offer.
   final String currencyCode;
-
-  /// Currency symbol for this offer locale.
-  final String currencySymbol;
 
   /// Secondary billing detail for this offer.
   final String? detailLabel;

@@ -136,16 +136,6 @@ class AcpSlashInsertion {
 
   /// The caret offset within [text] after insertion.
   final int caret;
-
-  @override
-  bool operator ==(Object other) =>
-      other is AcpSlashInsertion && other.text == text && other.caret == caret;
-
-  @override
-  int get hashCode => Object.hash(text, caret);
-
-  @override
-  String toString() => 'AcpSlashInsertion($text, $caret)';
 }
 
 /// Computes the composer text after inserting [command] for the active slash

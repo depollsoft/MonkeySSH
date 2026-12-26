@@ -24,20 +24,10 @@ const _maxRegistryRedirects = 5;
 /// decoded safely.
 final class AcpRegistryFetchException implements Exception {
   /// Creates a registry fetch exception with a user-facing [message].
-  const AcpRegistryFetchException(
-    this.message, {
-    this.statusCode,
-    this.isTimeout = false,
-  });
+  const AcpRegistryFetchException(this.message);
 
   /// Short, user-facing failure description.
   final String message;
-
-  /// Optional HTTP status code when the server returned a non-200 response.
-  final int? statusCode;
-
-  /// Whether the failure was caused by a request timeout.
-  final bool isTimeout;
 
   @override
   String toString() => 'AcpRegistryFetchException($message)';
@@ -65,21 +55,7 @@ class AcpRegistryService {
        _cacheTtl = cacheTtl,
        _maxResponseBytes = maxResponseBytes,
        _clock = clock,
-       _diagnostics = diagnostics {
-    if (_timeout <= Duration.zero) {
-      throw ArgumentError.value(timeout, 'timeout', 'Must be positive.');
-    }
-    if (_cacheTtl < Duration.zero) {
-      throw ArgumentError.value(cacheTtl, 'cacheTtl', 'Must be non-negative.');
-    }
-    if (_maxResponseBytes <= 0) {
-      throw ArgumentError.value(
-        maxResponseBytes,
-        'maxResponseBytes',
-        'Must be positive.',
-      );
-    }
-  }
+       _diagnostics = diagnostics;
 
   final http.Client _client;
   final bool _ownsClient;
@@ -132,13 +108,6 @@ class AcpRegistryService {
     }
   }
 
-  /// Clears any cached catalog so the next [fetchCatalog] fetches fresh data.
-  void clearCache() {
-    _fetchGeneration += 1;
-    _cachedCatalog = null;
-    _cachedAt = null;
-  }
-
   /// Releases the underlying HTTP client when owned by this service.
   void dispose() {
     if (_ownsClient) {
@@ -170,7 +139,6 @@ class AcpRegistryService {
         _logFailure(errorType: 'http_status', statusCode: statusCode);
         throw AcpRegistryFetchException(
           'ACP Registry returned HTTP $statusCode.',
-          statusCode: statusCode,
         );
       }
 
@@ -200,7 +168,7 @@ class AcpRegistryService {
 
       final AcpRegistryCatalog catalog;
       try {
-        catalog = AcpRegistryCatalog.fromJson(decoded, skipInvalidAgents: true);
+        catalog = AcpRegistryCatalog.fromJson(decoded);
       } on FormatException {
         _logFailure(errorType: 'invalid_schema');
         throw const AcpRegistryFetchException(
@@ -230,7 +198,6 @@ class AcpRegistryService {
       _logFailure(errorType: 'timeout', timedOut: true);
       throw const AcpRegistryFetchException(
         'Timed out while loading the ACP Registry. Try again.',
-        isTimeout: true,
       );
     } on http.ClientException {
       _logFailure(errorType: 'network_error');
@@ -258,27 +225,10 @@ class AcpRegistryService {
 
       final request = http.Request('GET', currentUri)
         ..followRedirects = false
-        ..maxRedirects = 0
         ..headers['Accept'] = 'application/json'
         ..headers['User-Agent'] = 'MonkeySSH';
 
       final response = await _client.send(request).timeout(remaining);
-      final responseUrl = response.request?.url;
-      if (responseUrl != null) {
-        try {
-          _validateRegistryUri(responseUrl);
-        } on FormatException {
-          unawaited(_drainSafely(response.stream));
-          _logFailure(
-            errorType: 'insecure_redirect',
-            statusCode: response.statusCode,
-          );
-          throw AcpRegistryFetchException(
-            'ACP Registry redirected to an insecure or invalid URL.',
-            statusCode: response.statusCode,
-          );
-        }
-      }
 
       if (!_isRedirectStatus(response.statusCode)) {
         return response;
@@ -291,9 +241,8 @@ class AcpRegistryService {
           errorType: 'invalid_redirect',
           statusCode: response.statusCode,
         );
-        throw AcpRegistryFetchException(
+        throw const AcpRegistryFetchException(
           'ACP Registry returned a redirect without a destination.',
-          statusCode: response.statusCode,
         );
       }
 
@@ -305,9 +254,8 @@ class AcpRegistryService {
           errorType: 'insecure_redirect',
           statusCode: response.statusCode,
         );
-        throw AcpRegistryFetchException(
+        throw const AcpRegistryFetchException(
           'ACP Registry redirected to an insecure or invalid URL.',
-          statusCode: response.statusCode,
         );
       }
 
@@ -316,9 +264,8 @@ class AcpRegistryService {
           errorType: 'too_many_redirects',
           statusCode: response.statusCode,
         );
-        throw AcpRegistryFetchException(
+        throw const AcpRegistryFetchException(
           'ACP Registry returned too many redirects.',
-          statusCode: response.statusCode,
         );
       }
 
@@ -442,9 +389,3 @@ final acpRegistryServiceProvider = Provider<AcpRegistryService>((ref) {
   ref.onDispose(service.dispose);
   return service;
 });
-
-/// Provider for the currently fetched [AcpRegistryCatalog].
-final acpRegistryCatalogProvider =
-    FutureProvider.autoDispose<AcpRegistryCatalog>(
-      (ref) => ref.watch(acpRegistryServiceProvider).fetchCatalog(),
-    );

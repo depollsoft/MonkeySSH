@@ -103,10 +103,7 @@ class _ControllableActiveSessionsNotifier extends ActiveSessionsNotifier {
   Future<void> syncBackgroundStatus() async {}
 
   @override
-  Future<void> waitForResumeLivenessProbe({
-    required int hostId,
-    int? connectionId,
-  }) async {}
+  Future<void> waitForResumeLivenessProbe({required int hostId}) async {}
 
   @override
   Future<SshConnectionResult> connect(

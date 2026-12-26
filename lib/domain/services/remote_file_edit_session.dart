@@ -413,10 +413,9 @@ class RemoteFileEditSession {
   /// before it starts and again just before the final rename. When
   /// something is back, it throws [RemoteFileChangedDuringSaveException] so
   /// the editor checks again. A file that appears within the single round
-  /// trip between that check and the rename is still replaced: with
-  /// posix-rename, a rename replaces its target, and dartssh2 offers no
-  /// rename that refuses to. A link whose target is gone counts as missing,
-  /// as it does for [checkForChanges], and its target is recreated.
+  /// trip between that check and the rename is still replaced, because the
+  /// rename overwrites its target. A link whose target is gone counts as
+  /// missing, as it does for [checkForChanges], and its target is recreated.
   Future<void> recreate(SftpClient sftp, Uint8List bytes) async {
     await _ensureStillMissing(sftp);
     await service.replaceFileBytes(

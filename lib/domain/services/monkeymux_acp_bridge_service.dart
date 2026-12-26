@@ -819,20 +819,6 @@ AcpExecutableProbeResult parseMonkeyMuxAcpExecutableProbeResult(
   );
 }
 
-/// Parses executable-probe output into allowlisted absolute paths.
-///
-/// [dependencyNames] are presence checks, never adapter launch overrides. Their
-/// executable basenames may differ when the provider supports an explicit path.
-Map<String, String> parseMonkeyMuxAcpExecutableProbeOutput(
-  String output,
-  Iterable<String> requested, {
-  Set<String> dependencyNames = const {},
-}) => parseMonkeyMuxAcpExecutableProbeResult(
-  output,
-  requested,
-  dependencyNames: dependencyNames,
-).paths;
-
 const _acpSupportMarker = '__monkeyssh_acp_support__=';
 
 /// What an ACP support check found.
@@ -1130,7 +1116,6 @@ final class MonkeyMuxAcpBridgeService {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    bool? orchestratorMcp,
     OrchestratorMcpHandshakeAcquirer? orchestratorMcpHandshake,
     MonkeyMuxInstallConfirmation? confirmInstall,
     String? replaceBridgeId,
@@ -1191,7 +1176,7 @@ final class MonkeyMuxAcpBridgeService {
     try {
       final policy = orchestratorMcpHandshake != null && replaceBridgeId == null
           ? await acquirePolicy()
-          : (enabled: orchestratorMcp, unverified: false);
+          : (enabled: null, unverified: false);
       final message = await _runStartHelper(
         session,
         installation,
@@ -1260,7 +1245,6 @@ final class MonkeyMuxAcpBridgeService {
     required String providerLabel,
     required List<String> launchArgv,
     required String cwd,
-    bool? orchestratorMcp,
     OrchestratorMcpHandshakeAcquirer? orchestratorMcpHandshake,
     MonkeyMuxInstallConfirmation? confirmInstall,
   }) async {
@@ -1316,9 +1300,7 @@ final class MonkeyMuxAcpBridgeService {
         command: providerCommand,
         nativeAcpDefaultStore: nativeAcpDefaultStore,
         cwd: cwd,
-        orchestratorMcp: orchestratorLease != null
-            ? orchestratorLease.enabled
-            : orchestratorMcp,
+        orchestratorMcp: orchestratorLease?.enabled,
         unverified: orchestratorLease?.unverified ?? false,
       );
       _diagnostics.info(
@@ -1723,7 +1705,6 @@ final class MonkeyMuxAcpBridgeService {
     required Future<SshSession> Function() sessionProvider,
     required String bridgeId,
     required String providerId,
-    Future<bool?> Function()? orchestratorMcpProvider,
     OrchestratorMcpHandshakeAcquirer? orchestratorMcpHandshake,
     List<Duration> reconnectBackoff = const [
       Duration(milliseconds: 200),
@@ -1755,7 +1736,6 @@ final class MonkeyMuxAcpBridgeService {
       sessionProvider: sessionProvider,
       bridgeId: bridgeId,
       providerHash: _providerHash(providerId),
-      orchestratorMcpProvider: orchestratorMcpProvider,
       orchestratorMcpHandshake: orchestratorMcpHandshake,
       diagnostics: _diagnostics,
       reconnectBackoff: reconnectBackoff,
@@ -1859,20 +1839,13 @@ final class MonkeyMuxAcpBridgeService {
 
   Future<_HelperExecResult> _runCommandResult(
     SshSession session,
-    String command, {
-    SshExecPriority priority = SshExecPriority.normal,
-    Duration timeout = _helperTimeout,
-  }) async {
+    String command,
+  ) async {
     final workspace = MonkeyMuxService.workspaceName(session);
     final mux = _monkeyMuxService;
     try {
       if (workspace != null && mux != null) {
-        final result = await mux.runClientCommand(
-          session,
-          workspace,
-          command,
-          priority: priority,
-        );
+        final result = await mux.runClientCommand(session, workspace, command);
         if (result.timedOut) {
           return (
             stdout: const <int>[],
@@ -1904,8 +1877,7 @@ final class MonkeyMuxAcpBridgeService {
         );
       }
       return await session.runQueuedExec(
-        () => _readHelperExecResult(session, command, timeout: timeout),
-        priority: priority,
+        () => _readHelperExecResult(session, command),
       );
     } on MonkeyMuxAcpBridgeException {
       rethrow;
@@ -1919,10 +1891,9 @@ final class MonkeyMuxAcpBridgeService {
 
   Future<_HelperExecResult> _readHelperExecResult(
     SshSession session,
-    String command, {
-    Duration timeout = _helperTimeout,
-  }) async {
-    final channel = await openSshExec(session.execute(command), timeout);
+    String command,
+  ) async {
+    final channel = await openSshExec(session.execute(command), _helperTimeout);
     final stdoutBytes = BytesBuilder(copy: false);
     final stderrBytes = BytesBuilder(copy: false);
     final stdoutDone = Completer<void>();
@@ -1976,7 +1947,7 @@ final class MonkeyMuxAcpBridgeService {
         stdoutDone.future,
         stderrDone.future,
         channel.done,
-      ], eagerError: true).timeout(timeout);
+      ], eagerError: true).timeout(_helperTimeout);
       finished = true;
     } on TimeoutException {
       return (
@@ -2082,8 +2053,7 @@ abstract interface class _AcpBridgeChannel {
 
   void write(Uint8List bytes);
 
-  /// Optional fast path for bridge channels that consume UTF-16 JSON text.
-  void writeText(String text) => write(utf8.encode(text));
+  void writeText(String text);
 
   void close();
 }
@@ -2155,14 +2125,7 @@ final class _MonkeyMuxAcpBridgeChannel implements _AcpBridgeChannel {
   void write(Uint8List bytes) => _stream.write(bytes);
 
   @override
-  void writeText(String text) {
-    final stream = _stream;
-    if (stream is MonkeyMuxAcpTextInput) {
-      (stream as MonkeyMuxAcpTextInput).writeText(text);
-    } else {
-      stream.write(utf8.encode(text));
-    }
-  }
+  void writeText(String text) => _stream.writeText(text);
 
   @override
   void close() => _stream.close();
@@ -2180,7 +2143,6 @@ final class MonkeyMuxAcpTransport
     required Future<SshSession> Function() sessionProvider,
     required String bridgeId,
     required String providerHash,
-    required Future<bool?> Function()? orchestratorMcpProvider,
     required OrchestratorMcpHandshakeAcquirer? orchestratorMcpHandshake,
     required DiagnosticsLogger diagnostics,
     required List<Duration> reconnectBackoff,
@@ -2197,7 +2159,6 @@ final class MonkeyMuxAcpTransport
        _sessionProvider = sessionProvider,
        _bridgeId = bridgeId,
        _providerHash = providerHash,
-       _orchestratorMcpProvider = orchestratorMcpProvider,
        _orchestratorMcpHandshake = orchestratorMcpHandshake,
        _diagnostics = diagnostics,
        _reconnectBackoff = List.unmodifiable(reconnectBackoff),
@@ -2228,7 +2189,6 @@ final class MonkeyMuxAcpTransport
   final Future<SshSession> Function() _sessionProvider;
   final String _bridgeId;
   final String _providerHash;
-  final Future<bool?> Function()? _orchestratorMcpProvider;
   final OrchestratorMcpHandshakeAcquirer? _orchestratorMcpHandshake;
   final DiagnosticsLogger _diagnostics;
   final List<Duration> _reconnectBackoff;
@@ -2268,7 +2228,6 @@ final class MonkeyMuxAcpTransport
   ({String sessionId, Map<String, String> childParents, int through})?
   _absorbedHistory;
   var _decodingLargeFrame = false;
-  final _outgoingFrame = BytesBuilder(copy: false);
   static const _maxPendingInputFrames = 32;
   static const _maxPendingInputBytes = monkeyMuxAcpBridgeMaxFrameBytes;
 
@@ -2720,78 +2679,29 @@ final class MonkeyMuxAcpTransport
         'The ACP bridge transport is closed.',
       );
     }
+    // While reconnecting, frames queue like pre-handshake input and flush
+    // once the new channel completes its handshake. Rejecting them would make
+    // the JSON-RPC connection tear down an attachment that is about to resume.
     _enqueuePendingInput(prepared as _InputFrame);
     _flushPendingInput();
   }
 
-  /// Prepares and writes one decoded JSON-RPC message directly.
-  ///
-  /// Returns `false` if [message] exceeds [maxPayloadBytes].
-  Future<bool> writeMessage(
-    AcpJsonMap message, {
-    required int maxPayloadBytes,
-  }) async {
-    final prepared = prepareMessage(message, maxPayloadBytes: maxPayloadBytes);
-    if (prepared == null) return false;
-    await writePreparedMessage(prepared);
-    return true;
-  }
-
+  /// Writes whole NDJSON lines. The JSON-RPC connection hands over decoded
+  /// messages through [writePreparedMessage] instead.
   @override
   Future<void> write(List<int> bytes) async {
-    if (_closed || _terminalFailure) {
-      throw const AcpTransportClosedException(
-        'The ACP bridge transport is closed.',
+    for (final line in const LineSplitter().convert(utf8.decode(bytes))) {
+      final prepared = prepareMessage(
+        jsonDecode(line) as AcpJsonMap,
+        maxPayloadBytes: _maxFrameBytes,
       );
-    }
-    // While reconnecting, frames queue like pre-handshake input and flush
-    // once the new channel completes its handshake. Rejecting them would make
-    // the JSON-RPC connection tear down an attachment that is about to resume.
-    final data = bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
-    var start = 0;
-    while (start < data.length) {
-      final newline = data.indexOf(0x0a, start);
-      if (newline < 0) {
-        final remaining = data.length - start;
-        if (_outgoingFrame.length + remaining > _maxFrameBytes) {
-          _outgoingFrame.clear();
-          throw const MonkeyMuxAcpBridgeException(
-            MonkeyMuxAcpBridgeErrorKind.frameTooLarge,
-            'The ACP input frame exceeded the bridge limit.',
-          );
-        }
-        _outgoingFrame.add(
-          start == 0 ? data : Uint8List.sublistView(data, start),
-        );
-        break;
-      }
-      final segmentLen = newline - start;
-      if (_outgoingFrame.length + segmentLen > _maxFrameBytes) {
-        _outgoingFrame.clear();
+      if (prepared == null) {
         throw const MonkeyMuxAcpBridgeException(
           MonkeyMuxAcpBridgeErrorKind.frameTooLarge,
           'The ACP input frame exceeded the bridge limit.',
         );
       }
-      Uint8List frame;
-      if (_outgoingFrame.isEmpty) {
-        var end = newline;
-        if (end > start && data[end - 1] == 0x0d) end -= 1;
-        frame = Uint8List.sublistView(data, start, end);
-      } else {
-        if (segmentLen > 0) {
-          _outgoingFrame.add(Uint8List.sublistView(data, start, newline));
-        }
-        frame = _outgoingFrame.takeBytes();
-        if (frame.isNotEmpty && frame.last == 0x0d) {
-          frame = Uint8List.sublistView(frame, 0, frame.length - 1);
-        }
-      }
-      start = newline + 1;
-      if (frame.isEmpty) continue;
-      _enqueuePendingInput(
-        _prepareAcpInputFrame(frame, maxBytes: _maxFrameBytes),
-      );
+      _enqueuePendingInput(prepared as _InputFrame);
     }
     _flushPendingInput();
   }
@@ -2811,15 +2721,7 @@ final class MonkeyMuxAcpTransport
         return OrchestratorMcpHandshakeLease.unverified();
       }
     }
-    final provider = _orchestratorMcpProvider;
-    if (provider == null) return null;
-    try {
-      return OrchestratorMcpHandshakeLease(enabled: await provider());
-    } on Object {
-      // Fail closed when reading the per-host workspace orchestrator flag
-      // fails so a reconnect never leaves orchestration enabled unexpectedly.
-      return OrchestratorMcpHandshakeLease.unverified();
-    }
+    return null;
   }
 
   void _completePendingOrchestratorHandshake() {
@@ -3595,15 +3497,6 @@ final class MonkeyMuxAcpTransport
       return;
     }
     final message = prepared.message;
-    if (message['version'] != monkeyMuxAcpBridgeProtocolVersion) {
-      _failTerminal(
-        const MonkeyMuxAcpBridgeException(
-          MonkeyMuxAcpBridgeErrorKind.unsupportedVersion,
-          'The helper uses an unsupported ACP bridge protocol version.',
-        ),
-      );
-      return;
-    }
     final type = message['type'];
     if (type is! String) {
       _failTerminal(
@@ -3644,7 +3537,6 @@ final class MonkeyMuxAcpTransport
             _connected
                 ? MonkeyMuxAcpTransportStatus.connected
                 : MonkeyMuxAcpTransportStatus.connecting,
-            providerState: metadata.state,
           );
           if (_statusRequested) {
             _markReplayComplete();
@@ -3836,10 +3728,7 @@ final class MonkeyMuxAcpTransport
     _replayWindowHighWaterSequence = null;
     if (metadata.state == MonkeyMuxAcpProviderState.exited ||
         metadata.state == MonkeyMuxAcpProviderState.stopped) {
-      _emitState(
-        MonkeyMuxAcpTransportStatus.providerExited,
-        providerState: metadata.state,
-      );
+      _emitState(MonkeyMuxAcpTransportStatus.providerExited);
       _failTerminal(
         const MonkeyMuxAcpBridgeException(
           MonkeyMuxAcpBridgeErrorKind.providerExited,
@@ -3849,10 +3738,7 @@ final class MonkeyMuxAcpTransport
       );
       return;
     }
-    _emitState(
-      MonkeyMuxAcpTransportStatus.connected,
-      providerState: metadata.state,
-    );
+    _emitState(MonkeyMuxAcpTransportStatus.connected);
     if (directReplay) _finishDirectReplayIfComplete();
     if (!pendingOnly && !directReplay) _flushPendingInput();
     _requestStatus();
@@ -4176,11 +4062,7 @@ final class MonkeyMuxAcpTransport
     _sendAck(sequence);
     if (state == MonkeyMuxAcpProviderState.exited ||
         state == MonkeyMuxAcpProviderState.stopped) {
-      _emitState(
-        MonkeyMuxAcpTransportStatus.providerExited,
-        providerState: state,
-        exitCode: exitCode,
-      );
+      _emitState(MonkeyMuxAcpTransportStatus.providerExited);
       _failTerminal(
         const MonkeyMuxAcpBridgeException(
           MonkeyMuxAcpBridgeErrorKind.providerExited,
@@ -4204,8 +4086,6 @@ final class MonkeyMuxAcpTransport
       _connected
           ? MonkeyMuxAcpTransportStatus.connected
           : MonkeyMuxAcpTransportStatus.connecting,
-      providerState: state,
-      exitCode: exitCode,
     );
     _finishDirectReplayIfComplete();
   }
@@ -4257,7 +4137,6 @@ final class MonkeyMuxAcpTransport
       _connected
           ? MonkeyMuxAcpTransportStatus.connected
           : MonkeyMuxAcpTransportStatus.connecting,
-      retainedFrom: retainedFrom,
     );
   }
 
@@ -4633,11 +4512,7 @@ final class MonkeyMuxAcpTransport
     while (_pendingInputFrames.isNotEmpty && _connected) {
       final frame = _removePendingInput();
       try {
-        if (frame.text case final text?) {
-          _channel!.writeText(text);
-        } else {
-          _channel!.write(frame.bytes!);
-        }
+        _channel!.writeText(frame.text);
       } on Object catch (error) {
         _enqueuePendingInput(frame, first: true);
         _handleChannelLoss(_generation, error);
@@ -4724,10 +4599,7 @@ final class MonkeyMuxAcpTransport
         ? Duration.zero
         : _reconnectBackoff[_reconnectAttempt];
     _reconnectAttempt += 1;
-    _emitState(
-      MonkeyMuxAcpTransportStatus.reconnecting,
-      attempt: _reconnectAttempt,
-    );
+    _emitState(MonkeyMuxAcpTransportStatus.reconnecting);
     _diagnostics.warning(
       'acp.transport',
       'reconnect_scheduled',
@@ -4808,7 +4680,6 @@ final class MonkeyMuxAcpTransport
     _channel = null;
     channel?.close();
     _discardWireInput();
-    _outgoingFrame.clear();
     _pendingInputFrames.clear();
     _pendingInputBytes = 0;
     if (!_incoming.isClosed) unawaited(_incoming.close());
@@ -4827,10 +4698,6 @@ final class MonkeyMuxAcpTransport
 
   void _emitState(
     MonkeyMuxAcpTransportStatus status, {
-    int attempt = 0,
-    MonkeyMuxAcpProviderState? providerState,
-    int? exitCode,
-    int? retainedFrom,
     MonkeyMuxAcpRemoteWriter? writer,
   }) {
     if (_states.isClosed) return;
@@ -4839,10 +4706,6 @@ final class MonkeyMuxAcpTransport
         status: status,
         bridgeId: _bridgeId,
         lastDeliveredSequence: _lastDeliveredSequence,
-        attempt: attempt,
-        providerState: providerState,
-        exitCode: exitCode,
-        retainedFrom: retainedFrom,
         writer: writer,
       ),
     );
@@ -5000,8 +4863,7 @@ final class _HistoryLoad implements AcpHistoryLoad {
 /// One input frame for the bridge, with the session and JSON-RPC request id
 /// of the prompt it carries, if any.
 typedef _InputFrame = ({
-  Uint8List? bytes,
-  String? text,
+  String text,
   int byteLength,
   ({String sessionId, Object requestId})? prompt,
 });
@@ -5171,7 +5033,6 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     permissionSessionRef: _readSessionRef(map['permissionSessionRef']),
     inputSessionRef: _readSessionRef(map['inputSessionRef']),
     provider: currentAgentLabel(provider, acpProviderId: providerId),
-    commandHash: commandHash,
     state: _parseProviderState(stateValue),
     clientCount: clientCount,
     pendingRequestCount: pendingCount,
@@ -5399,51 +5260,15 @@ _InputFrame? _prepareAcpInputMessage(
     );
   }
   return (
-    bytes: null,
     text: text,
     byteLength: totalBytes,
     prompt: _extractPromptMetadata(message),
   );
 }
 
-_InputFrame _prepareAcpInputFrame(
-  List<int> frame, {
-  int maxBytes = monkeyMuxAcpBridgeMaxFrameBytes,
-}) {
-  Object? decoded;
-  try {
-    decoded = jsonDecode(utf8.decode(frame, allowMalformed: false));
-  } on FormatException {
-    throw const MonkeyMuxAcpBridgeException(
-      MonkeyMuxAcpBridgeErrorKind.invalidFrame,
-      'ACP input must be valid UTF-8 JSON.',
-    );
-  }
-  if (decoded is! Map) {
-    throw const MonkeyMuxAcpBridgeException(
-      MonkeyMuxAcpBridgeErrorKind.invalidFrame,
-      'ACP input must be a JSON object.',
-    );
-  }
-  final encoded = _encodeWire({
-    'version': monkeyMuxAcpBridgeProtocolVersion,
-    'type': 'input',
-    'data': decoded,
-  }, maxBytes: maxBytes);
-  return (
-    bytes: encoded,
-    text: null,
-    byteLength: encoded.length,
-    prompt: _extractPromptMetadata(decoded),
-  );
-}
-
-Uint8List _encodeWire(
-  Map<String, Object?> message, {
-  int maxBytes = monkeyMuxAcpBridgeMaxFrameBytes,
-}) {
+Uint8List _encodeWire(Map<String, Object?> message) {
   final bytes = utf8.encode('${jsonEncode(message)}\n');
-  if (bytes.length > maxBytes) {
+  if (bytes.length > monkeyMuxAcpBridgeMaxFrameBytes) {
     throw const MonkeyMuxAcpBridgeException(
       MonkeyMuxAcpBridgeErrorKind.frameTooLarge,
       'The bridge frame exceeded the protocol limit.',

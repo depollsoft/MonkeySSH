@@ -1747,7 +1747,6 @@ void registerAcpSubagentPresentationTests() {
               'model': 'claude-haiku-4.5',
             },
           },
-          raw: <String, Object?>{},
         ),
       );
       final update =

@@ -97,10 +97,6 @@ class AgentLaunchPreset {
   /// Whether each launch creates a new git worktree first.
   bool get launchesInNewWorktree => worktree != null;
 
-  /// Whether a native session started from this preset sends a prompt.
-  bool get hasInitialPrompt =>
-      initialPrompt != null && initialPrompt!.trim().isNotEmpty;
-
   /// This preset launching in [directory] without creating a worktree, used
   /// once the worktree for a launch exists.
   AgentLaunchPreset launchingIn(String directory) => AgentLaunchPreset(
@@ -358,11 +354,11 @@ String buildAgentLaunchCommand(
       allowCommandSeparators: false,
     );
     final commandParts = <String>[
-      'tmux new-session -A -s ${_quoteShellArgument(tmuxSessionName)}',
+      'tmux new-session -A -s ${shellEscapePosixArg(tmuxSessionName)}',
       if (workingDirectory != null && workingDirectory.isNotEmpty)
         '-c ${_quoteShellPath(workingDirectory)}',
       ...tmuxExtraFlags.map(_quoteTmuxFlagToken),
-      _quoteShellArgument(baseCommand),
+      shellEscapePosixArg(baseCommand),
       if (preset.tmuxDisableStatusBar) tmuxDisableStatusBarCommand,
       tmuxEnableFocusEventsCommand,
       tmuxEnableAllowPassthroughCommand,
@@ -408,7 +404,7 @@ List<String> buildAgentGlobalLaunchArguments(
       ? profile
       : windows
       ? _quoteWindowsShellArgument(profile)
-      : _quoteShellArgument(profile);
+      : shellEscapePosixArg(profile);
   return <String>[
     if (profileArgument != null &&
         profileArgument.isNotEmpty &&
@@ -429,6 +425,33 @@ String buildAgentToolCommand(
   String? launchProfile,
   bool windows = false,
   String? executable,
+}) => _buildAgentCommand(
+  tool,
+  startInYoloMode: startInYoloMode,
+  launchProfile: launchProfile,
+  windows: windows,
+  executable: executable,
+  trailingArguments: (_) => [
+    if (_normalizeAgentToolArguments(
+          tool: tool,
+          additionalArguments: additionalArguments,
+          startInYoloMode: startInYoloMode,
+        )
+        case final arguments? when arguments.isNotEmpty)
+      arguments,
+  ],
+);
+
+/// Builds [tool]'s launch command, ending with [trailingArguments], which gets
+/// the quoting that the command's shell needs.
+String _buildAgentCommand(
+  AgentLaunchTool tool, {
+  required bool startInYoloMode,
+  required String? launchProfile,
+  required bool windows,
+  required String? executable,
+  required List<String> Function(String Function(String) quoteArg)
+  trailingArguments,
 }) {
   final normalizedExecutable =
       executable == null || executable == tool.commandName ? null : executable;
@@ -444,6 +467,11 @@ String buildAgentToolCommand(
               !_plainWindowsExecutableTokenPattern.hasMatch(
                 effectiveExecutable,
               )));
+  final quoteArg = usesWindowsPowerShellWrapper
+      ? powerShellSingleQuote
+      : windows
+      ? _quoteWindowsShellArgument
+      : shellEscapePosixArg;
   final commandParts = <String>[
     if (!usesWindowsPowerShellWrapper)
       ..._buildAgentToolEnvironmentAssignments(
@@ -457,7 +485,7 @@ String buildAgentToolCommand(
     else if (windows)
       _formatWindowsExecutableToken(effectiveExecutable)
     else
-      _quoteShellArgument(effectiveExecutable),
+      shellEscapePosixArg(effectiveExecutable),
     ...buildAgentGlobalLaunchArguments(
       tool,
       startInYoloMode: startInYoloMode,
@@ -465,15 +493,8 @@ String buildAgentToolCommand(
       windows: windows,
     ),
     ...tool.launchArguments,
+    ...trailingArguments(quoteArg),
   ];
-  final normalizedArguments = _normalizeAgentToolArguments(
-    tool: tool,
-    additionalArguments: additionalArguments,
-    startInYoloMode: startInYoloMode,
-  );
-  if (normalizedArguments != null && normalizedArguments.isNotEmpty) {
-    commandParts.add(normalizedArguments);
-  }
   final command = commandParts.join(' ');
   if (usesWindowsPowerShellWrapper) {
     return _wrapWindowsPowerShellCommand(
@@ -523,7 +544,7 @@ String replaceDefaultAgentExecutable(
       .firstMatch(command.substring(offset));
   if (token == null || executable == tool.commandName) return command;
   return command.substring(0, offset) +
-      _quoteShellArgument(executable) +
+      shellEscapePosixArg(executable) +
       command.substring(offset + token.end);
 }
 
@@ -541,14 +562,7 @@ String? buildAgentRestoreCommand(String? command) {
   final resume = agentDescriptorFor(tool).resume;
   final continueArguments = resume.continueArguments;
   if (continueArguments == null) return null;
-  var agentCommand = trimmed;
-  while (true) {
-    final prefix =
-        _leadingCdCommandPattern.firstMatch(agentCommand) ??
-        _leadingEnvironmentAssignmentPattern.firstMatch(agentCommand);
-    if (prefix == null) break;
-    agentCommand = agentCommand.substring(prefix.end);
-  }
+  final agentCommand = trimmed.substring(_agentExecutableOffset(trimmed));
   if (_chainsOutsideQuotes(agentCommand)) return null;
   final sessionFlags = {...continueArguments, resume.resumeFlag};
   final resumes = agentCommand
@@ -923,60 +937,16 @@ String buildAgentResumeCommand(
   String? launchProfile,
   bool windows = false,
   String? executable,
-}) {
-  final descriptor = agentDescriptorFor(tool);
-  final normalizedExecutable =
-      executable == null || executable == tool.commandName ? null : executable;
-  final effectiveExecutable = normalizedExecutable == null
-      ? null
-      : windows
-      ? _normalizeWindowsExecutablePath(normalizedExecutable)
-      : normalizedExecutable;
-  final usesWindowsPowerShellWrapper =
-      windows &&
-      (tool.yoloEnvironment.isNotEmpty ||
-          (effectiveExecutable != null &&
-              !_plainWindowsExecutableTokenPattern.hasMatch(
-                effectiveExecutable,
-              )));
-  final quoteArg = usesWindowsPowerShellWrapper
-      ? powerShellSingleQuote
-      : windows
-      ? _quoteWindowsShellArgument
-      : _quoteShellArgument;
-  final commandParts = <String>[
-    if (!usesWindowsPowerShellWrapper)
-      ..._buildAgentToolEnvironmentAssignments(
-        tool,
-        startInYoloMode: startInYoloMode,
-      ),
-    if (usesWindowsPowerShellWrapper)
-      '& ${powerShellSingleQuote(effectiveExecutable ?? tool.commandName)}'
-    else if (effectiveExecutable == null)
-      tool.commandName
-    else if (windows)
-      _formatWindowsExecutableToken(effectiveExecutable)
-    else
-      _quoteShellArgument(effectiveExecutable),
-    ...buildAgentGlobalLaunchArguments(
-      tool,
-      startInYoloMode: startInYoloMode,
-      launchProfile: launchProfile,
-      windows: windows,
-    ),
-    ...tool.launchArguments,
-    ...descriptor.resume.buildArguments(sessionId, quoteArg: quoteArg),
-  ];
-  final command = commandParts.join(' ');
-  if (usesWindowsPowerShellWrapper) {
-    return _wrapWindowsPowerShellCommand(
-      tool,
-      command,
-      startInYoloMode: startInYoloMode,
-    );
-  }
-  return command;
-}
+}) => _buildAgentCommand(
+  tool,
+  startInYoloMode: startInYoloMode,
+  launchProfile: launchProfile,
+  windows: windows,
+  executable: executable,
+  trailingArguments: (quoteArg) =>
+      agentDescriptorFor(tool).resume
+          .buildArguments(sessionId, quoteArg: quoteArg),
+);
 
 String _wrapWindowsPowerShellCommand(
   AgentLaunchTool tool,
@@ -1045,7 +1015,7 @@ String? _stripArgumentPatterns(
 String _quoteTmuxFlagToken(String value) =>
     _unquotedTmuxFlagTokenPattern.hasMatch(value)
     ? value
-    : _quoteShellArgument(value);
+    : shellEscapePosixArg(value);
 
 String _quoteShellPath(String value) {
   if (value == '~') {
@@ -1058,10 +1028,8 @@ String _quoteShellPath(String value) {
     }
     return '"\$HOME/${_escapeForDoubleQuotedShellContent(relativePath)}"';
   }
-  return _quoteShellArgument(value);
+  return shellEscapePosixArg(value);
 }
-
-String _quoteShellArgument(String value) => shellEscapePosixArg(value);
 
 String _normalizeWindowsExecutablePath(String value) =>
     RegExp('^[A-Za-z]:/').hasMatch(value) || value.startsWith('//')

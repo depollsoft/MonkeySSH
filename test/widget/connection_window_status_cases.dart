@@ -38,7 +38,6 @@ MonkeyMuxAcpBridgeMetadata _bridge(
   providerId: 'builtin:copilot-cli',
   sessionId: sessionId ?? 'session-$id',
   provider: 'Copilot CLI',
-  commandHash: 'hash',
   state: MonkeyMuxAcpProviderState.running,
   clientCount: 0,
   pendingRequestCount: pending,

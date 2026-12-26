@@ -25,6 +25,13 @@ const _drawComposer = '\x1b[6;1H> composer$_end';
 const _codexFrame =
     '\x1b[?2026h\x1b[15;1H\x1b[J\x1b[15;2H\x1b[0m\x1b[49m\x1b[K\x1b[16;2H\x1b[0m\x1b[49m\x1b[K\x1b[17;27H\x1b[0m\x1b[49m\x1b[K\x1b[18;2H\x1b[0m\x1b[49m\x1b[K\x1b[15;1H \x1b[16;1H \x1b[17;1H\x1b[1m›\x1b[22m \x1b[2mAsk Codex to do anything\x1b[18;1H\x1b[22m \x1b[19;1H  \x1b[38;2;246;226;183;49mgpt-6-astra high\x1b[2m\x1b[39;49m · \x1b[22m\x1b[38;2;171;223;167;49m~/Code/MonkeySSH.worktrees/codex-composer-flick…\x1b[39m\x1b[49m\x1b[0m\x1b[15;1H\x1b[0 q\x1b[15;1H \x1b[39m\x1b[49m\x1b[0m\x1b[17;3H\x1b[?25h\x1b[?2026l';
 
+/// What one slice applies at once and what it withholds.
+({String apply, String hold}) _split(String input) {
+  final buffer = SynchronizedOutputHoldBuffer();
+  final apply = buffer.add(input);
+  return (apply: apply, hold: buffer.takeAll());
+}
+
 String _row(Terminal terminal, int index) =>
     terminal.buffer.lines[index].toString().trimRight();
 
@@ -39,7 +46,7 @@ void registerDomainServicesSynchronizedOutputHoldTests() {
     registerFallbackValue(const SSHPtyConfig());
     registerFallbackValue(Uint8List(0));
 
-    group('splitSynchronizedOutputHold', () {
+    group('SynchronizedOutputHoldBuffer', () {
       test('resuming a hold matches scanning the joined input afresh', () {
         const cases = [
           (
@@ -69,26 +76,24 @@ void registerDomainServicesSynchronizedOutputHoldTests() {
           ),
         ];
         for (final (first, second) in cases) {
-          final held = splitSynchronizedOutputHold(first);
-          expect(held.hold, isNotEmpty, reason: first);
-          final resumed = splitSynchronizedOutputHold(
-            held.hold + second,
-            resume: held.resume,
-          );
-          final fresh = splitSynchronizedOutputHold(held.hold + second);
-          expect(resumed.apply, fresh.apply, reason: '$first | $second');
-          expect(resumed.hold, fresh.hold, reason: '$first | $second');
+          final held = _split(first).hold;
+          expect(held, isNotEmpty, reason: first);
+          final buffer = SynchronizedOutputHoldBuffer()..add(first);
+          final resumed = buffer.add(second);
+          final fresh = _split(held + second);
+          expect(resumed, fresh.apply, reason: '$first | $second');
+          expect(buffer.takeAll(), fresh.hold, reason: '$first | $second');
         }
       });
 
       test('passes plain output straight through', () {
-        final split = splitSynchronizedOutputHold('hello\x1b[?25l');
+        final split = _split('hello\x1b[?25l');
         expect(split.apply, 'hello\x1b[?25l');
         expect(split.hold, isEmpty);
       });
 
       test('withholds an open transaction from its begin marker', () {
-        final split = splitSynchronizedOutputHold('before$_eraseComposer');
+        final split = _split('before$_eraseComposer');
         expect(split.apply, 'before');
         expect(split.hold, _eraseComposer);
       });
@@ -97,27 +102,20 @@ void registerDomainServicesSynchronizedOutputHoldTests() {
         // Codex writes the next frame's begin marker right after the previous
         // end marker; the completed frame must apply now, not wait for the
         // following frame to finish.
-        final split = splitSynchronizedOutputHold(
-          '$_eraseComposer$_drawComposer${_begin}next',
-        );
+        final split = _split('$_eraseComposer$_drawComposer${_begin}next');
         expect(split.apply, '$_eraseComposer$_drawComposer');
         expect(split.hold, '${_begin}next');
       });
 
       test('treats MonkeyMux mode 9002 the same way', () {
-        final split = splitSynchronizedOutputHold('a\x1b[?9002h\x1b[2Jb');
+        final split = _split('a\x1b[?9002h\x1b[2Jb');
         expect(split.apply, 'a');
         expect(split.hold, '\x1b[?9002h\x1b[2Jb');
-        expect(
-          splitSynchronizedOutputHold('\x1b[?9002h\x1b[2Jb\x1b[?9002l').hold,
-          isEmpty,
-        );
+        expect(_split('\x1b[?9002h\x1b[2Jb\x1b[?9002l').hold, isEmpty);
       });
 
       test('keeps an outer 9002 open across an inner closed 2026 frame', () {
-        final split = splitSynchronizedOutputHold(
-          'x\x1b[?9002h$_eraseComposer$_drawComposer',
-        );
+        final split = _split('x\x1b[?9002h$_eraseComposer$_drawComposer');
         expect(split.apply, 'x');
         expect(split.hold, '\x1b[?9002h$_eraseComposer$_drawComposer');
       });
@@ -130,47 +128,40 @@ void registerDomainServicesSynchronizedOutputHoldTests() {
           '\x1b[?2',
           '\x1b[?2026',
         ]) {
-          final split = splitSynchronizedOutputHold('text$fragment');
+          final split = _split('text$fragment');
           expect(split.apply, 'text', reason: 'fragment ${fragment.length}');
           expect(split.hold, fragment, reason: 'fragment ${fragment.length}');
         }
         // A tail that cannot become a marker is not withheld.
-        expect(splitSynchronizedOutputHold('text\x1b[?25').hold, isEmpty);
-        expect(splitSynchronizedOutputHold('text\x1b]0;t').hold, isEmpty);
+        expect(_split('text\x1b[?25').hold, isEmpty);
+        expect(_split('text\x1b]0;t').hold, isEmpty);
       });
 
       test('recognises multi-parameter private-mode sequences', () {
         // The vendored parser applies every parameter of CSI ? Pm h/l, so the
         // runtime must too.
-        final split = splitSynchronizedOutputHold('a\x1b[?25;2026h\x1b[2Jb');
+        final split = _split('a\x1b[?25;2026h\x1b[2Jb');
         expect(split.apply, 'a');
         expect(split.hold, '\x1b[?25;2026h\x1b[2Jb');
-        expect(
-          splitSynchronizedOutputHold('\x1b[?25;2026h\x1b[2Jb\x1b[?2026;25l')
-              .hold,
-          isEmpty,
-        );
+        expect(_split('\x1b[?25;2026h\x1b[2Jb\x1b[?2026;25l').hold, isEmpty);
         // Other private modes never start a hold.
-        expect(splitSynchronizedOutputHold('\x1b[?25;1049h').hold, isEmpty);
+        expect(_split('\x1b[?25;1049h').hold, isEmpty);
         // Not a set/reset at all: CSI ? Ps $ p (DECRQM) and CSI ? Ps ; Ps c.
-        expect(splitSynchronizedOutputHold('\x1b[?2026\$p').hold, isEmpty);
-        expect(splitSynchronizedOutputHold('\x1b[?2026;1c').hold, isEmpty);
+        expect(_split('\x1b[?2026\$p').hold, isEmpty);
+        expect(_split('\x1b[?2026;1c').hold, isEmpty);
       });
 
       test('holds overlapping transactions until both modes are reset', () {
         const overlap = '\x1b[?2026herase\x1b[?9002hdraw\x1b[?2026lmore';
-        final split = splitSynchronizedOutputHold('x$overlap');
+        final split = _split('x$overlap');
         expect(split.apply, 'x');
         expect(split.hold, overlap);
-        expect(
-          splitSynchronizedOutputHold('x$overlap\x1b[?9002l').hold,
-          isEmpty,
-        );
+        expect(_split('x$overlap\x1b[?9002l').hold, isEmpty);
 
         // A hold covers everything from the first opening sequence, including
         // a nested transaction that closed on its own.
         const nested = '\x1b[?9002hA\x1b[?2026hB\x1b[?2026lC';
-        expect(splitSynchronizedOutputHold(nested).hold, nested);
+        expect(_split(nested).hold, nested);
       });
 
       test('withholds an incomplete private-mode sequence that could open', () {
@@ -180,30 +171,28 @@ void registerDomainServicesSynchronizedOutputHoldTests() {
           '\x1b[?9',
           '\x1b[?2026;25',
         ]) {
-          final split = splitSynchronizedOutputHold('text$fragment');
+          final split = _split('text$fragment');
           expect(split.hold, fragment, reason: fragment);
         }
         // Parameters that can no longer name 2026 or 9002 are not withheld.
-        expect(splitSynchronizedOutputHold('text\x1b[?25;1').hold, isEmpty);
-        expect(splitSynchronizedOutputHold('text\x1b[?20261').hold, isEmpty);
+        expect(_split('text\x1b[?25;1').hold, isEmpty);
+        expect(_split('text\x1b[?20261').hold, isEmpty);
       });
 
       test('gives up holding past the size cap', () {
         final body = 'x' * (maxSynchronizedOutputHoldChars + 1);
-        final split = splitSynchronizedOutputHold('$_begin$body');
+        final split = _split('$_begin$body');
         expect(split.hold, isEmpty);
         expect(split.apply.length, _begin.length + body.length);
       });
 
       test('handles empty input', () {
-        final split = splitSynchronizedOutputHold('');
+        final split = _split('');
         expect(split.apply, isEmpty);
         expect(split.hold, isEmpty);
       });
-    });
 
-    group('SynchronizedOutputHoldBuffer', () {
-      test('matches splitSynchronizedOutputHold across chunked streams', () {
+      test('emits a closed stream unchanged however it is chunked', () {
         final inputs = [
           'before$_eraseComposer$_drawComposer${_begin}next${_end}after',
           'x\x1b[?9002h$_eraseComposer$_drawComposer\x1b[?9002ldone',
@@ -221,18 +210,12 @@ void registerDomainServicesSynchronizedOutputHoldTests() {
                   : full.length;
               emitted.write(buffer.add(full.substring(i, end)));
             }
-            final expected = splitSynchronizedOutputHold(full);
             expect(
               emitted.toString(),
-              expected.apply,
+              full,
               reason: 'apply mismatch for chunkSize=$chunkSize',
             );
-            expect(
-              buffer.takeAll(),
-              expected.hold,
-              reason: 'hold mismatch for chunkSize=$chunkSize',
-            );
-            expect(buffer.isEmpty, isTrue);
+            expect(buffer.isEmpty, isTrue, reason: 'chunkSize=$chunkSize');
           }
         }
       });

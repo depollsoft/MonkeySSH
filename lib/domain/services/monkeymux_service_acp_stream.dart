@@ -25,15 +25,12 @@ abstract interface class MonkeyMuxAcpStream {
   /// so the caller can keep the input for its next connection.
   void write(Uint8List bytes);
 
+  /// Sends whole bridge input frames already formatted as UTF-16 text, without
+  /// the `utf8.encode` -> `utf8.decode` round-trip of [write].
+  void writeText(String text);
+
   /// Closes the stream. The bridge sees this client leave.
   void close();
-}
-
-/// A bridge stream that can accept already-encoded UTF-16 JSON frame text
-/// directly, avoiding a `utf8.encode` -> `utf8.decode` round-trip.
-abstract interface class MonkeyMuxAcpTextInput {
-  /// Sends whole bridge input frames already formatted as UTF-16 text.
-  void writeText(String text);
 }
 
 /// A bridge stream that can hand its output over undecoded, for a reader
@@ -161,10 +158,7 @@ final class _UnconsumedAcpOutput {
 }
 
 final class _MonkeyMuxAcpControlStream
-    implements
-        MonkeyMuxAcpStream,
-        MonkeyMuxAcpRawOutput,
-        MonkeyMuxAcpTextInput {
+    implements MonkeyMuxAcpStream, MonkeyMuxAcpRawOutput {
   _MonkeyMuxAcpControlStream(this._observer, this.id) {
     _output = StreamController<Uint8List>(onCancel: close);
   }
@@ -378,6 +372,6 @@ final class _MonkeyMuxAcpControlStream
   void _endOutput() {
     if (_ended) return;
     _ended = true;
-    if (!_output.isClosed) unawaited(_output.close());
+    unawaited(_output.close());
   }
 }

@@ -1,10 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:collection/collection.dart';
 import 'package:dartssh2/dartssh2.dart';
+// The dartssh2 barrel omits its RSA signature and wire-format writer.
+// ignore: implementation_imports
+import 'package:dartssh2/src/hostkey/hostkey_rsa.dart' show SSHRsaSignature;
+// ignore: implementation_imports
+import 'package:dartssh2/src/ssh_message.dart' show SSHMessageWriter;
 import 'package:flutter/foundation.dart';
 import 'package:pointycastle/export.dart' as pc;
 
@@ -461,13 +465,13 @@ class SshAgentForwarding implements SSHAgentHandler {
     }
     final keys = policy.keys;
     _log('identities_requested', {'keyCount': keys.length});
-    final writer = BytesBuilder(copy: false)
-      ..addByte(SSHAgentProtocol.identitiesAnswer)
-      ..add(_uint32(keys.length));
+    final writer = SSHMessageWriter()
+      ..writeUint8(SSHAgentProtocol.identitiesAnswer)
+      ..writeUint32(keys.length);
     for (final key in keys) {
       writer
-        ..add(_sshString(key.publicKeyBlob))
-        ..add(_sshString(utf8.encode(key.label)));
+        ..writeString(key.publicKeyBlob)
+        ..writeUtf8(key.label);
     }
     return writer.takeBytes();
   }
@@ -538,9 +542,9 @@ class SshAgentForwarding implements SSHAgentHandler {
         signatureCount: _status.value.signatureCount + 1,
       );
       _logSignOutcome('signed', keyType: key.keyType);
-      return (BytesBuilder(copy: false)
-            ..addByte(SSHAgentProtocol.signResponse)
-            ..add(_sshString(signature.encode())))
+      return (SSHMessageWriter()
+            ..writeUint8(SSHAgentProtocol.signResponse)
+            ..writeString(signature.encode()))
           .takeBytes();
     }
   }
@@ -665,7 +669,7 @@ class SshAgentForwarding implements SSHAgentHandler {
     if (privateKey != null) {
       final signer = _rsaSignerFor(algorithm)
         ..init(true, pc.PrivateKeyParameter<pc.RSAPrivateKey>(privateKey));
-      return _RsaSignature(algorithm, signer.generateSignature(data).bytes);
+      return SSHRsaSignature(algorithm, signer.generateSignature(data).bytes);
     }
     final signature = await key.identity.sign(data);
     if (readSshHostKeyType(signature.encode()) == algorithm) {
@@ -725,30 +729,6 @@ class SshAgentForwarding implements SSHAgentHandler {
 
   static Uint8List _failure() =>
       Uint8List.fromList(const [SSHAgentProtocol.failure]);
-
-  static Uint8List _uint32(int value) =>
-      Uint8List(4)..buffer.asByteData().setUint32(0, value);
-
-  static Uint8List _sshString(List<int> bytes) =>
-      (BytesBuilder(copy: false)
-            ..add(_uint32(bytes.length))
-            ..add(bytes))
-          .takeBytes();
-}
-
-/// An RSA signature in SSH wire format (RFC 8332).
-class _RsaSignature implements SSHSignature {
-  const _RsaSignature(this.algorithm, this.signature);
-
-  final String algorithm;
-  final Uint8List signature;
-
-  @override
-  Uint8List encode() =>
-      (BytesBuilder(copy: false)
-            ..add(SshAgentForwarding._sshString(utf8.encode(algorithm)))
-            ..add(SshAgentForwarding._sshString(signature)))
-          .takeBytes();
 }
 
 /// An RSA signer that cannot produce the signature algorithm a host asked

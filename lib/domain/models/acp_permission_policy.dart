@@ -191,12 +191,8 @@ abstract final class AcpPermissionPolicyEvaluator {
     AcpToolCallUpdate toolCall, {
     List<String>? trackedPaths,
     bool trackedUnknown = false,
-    AcpToolKind? trackedKind,
     bool isPosix = true,
   }) {
-    // Keep trackedKind accepted in signature for symmetry with callers;
-    // path extraction itself is kind-agnostic and always fail-closed.
-    final _ = trackedKind;
     if (trackedUnknown) return null;
 
     final result = <String>[];
@@ -380,7 +376,6 @@ abstract final class AcpPermissionPolicyEvaluator {
       request.toolCall,
       trackedPaths: tracked?.changedPaths,
       trackedUnknown: tracked?.pathsUnknown ?? false,
-      trackedKind: tracked?.toolKind,
       isPosix: isPosix,
     );
     if (changedPaths == null || changedPaths.isEmpty) {
@@ -461,10 +456,6 @@ final class AcpToolCallPathTracker {
   var _revision = 0;
   var _sessionEvictionRevision = 0;
 
-  /// Number of sessions currently held in the active LRU table.
-  @visibleForTesting
-  int get trackedSessionCount => _sessions.length;
-
   _TrackedSessionCalls _touchSession(String sessionId) {
     final existing = _sessions.remove(sessionId);
     if (existing != null) {
@@ -526,7 +517,6 @@ final class AcpToolCallPathTracker {
       update,
       trackedPaths: previous?.changedPaths,
       trackedUnknown: (previous?.pathsUnknown ?? false) || wasEvictedCall,
-      trackedKind: previous?.toolKind,
       isPosix: isPosix,
     );
     session.calls[update.toolCallId] = _TrackedToolCallRecord(

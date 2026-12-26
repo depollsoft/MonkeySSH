@@ -33,6 +33,7 @@ import '../../domain/models/acp_recent_session.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_session_workspace.dart';
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
@@ -572,7 +573,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
             hostId: hostId,
             preset: preset,
             windowsHost: session.remoteIsWindows,
-            tool: agentLaunchToolForBuiltinAcpProviderId(providerId),
+            tool: agentToolForBuiltinAcpProviderId(providerId),
           );
       if (!mounted) {
         launch.abandon();
@@ -634,7 +635,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     Set<AgentLaunchTool> hidden,
   ) => [
     for (final provider in providers)
-      if (!hidden.contains(agentLaunchToolForBuiltinAcpProviderId(provider.id)))
+      if (!hidden.contains(agentToolForBuiltinAcpProviderId(provider.id)))
         provider,
   ];
 
@@ -1397,9 +1398,7 @@ class _NewSessionSheetState extends ConsumerState<_NewSessionSheet> {
     final selectedHidden =
         hidden == null ||
         (_providerId != null &&
-            hidden.contains(
-              agentLaunchToolForBuiltinAcpProviderId(_providerId!),
-            ));
+            hidden.contains(agentToolForBuiltinAcpProviderId(_providerId)));
     final controlsDisabled = _busy || _loadingDefaults;
     final lockedHostUnavailable =
         widget.lockHost &&

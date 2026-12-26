@@ -13,7 +13,6 @@ final class AcpExtensionNotification {
   const AcpExtensionNotification({
     required this.method,
     required this.params,
-    required this.raw,
     this.isReplay = false,
   });
 
@@ -23,15 +22,12 @@ final class AcpExtensionNotification {
   /// Raw notification parameters.
   final Object? params;
 
-  /// Complete notification frame.
-  final AcpJsonMap raw;
-
   /// Whether this notification was replayed from transport history.
   final bool isReplay;
 }
 
 /// A streamed ACP update associated with a session.
-sealed class AcpSessionUpdate implements AcpExtensible {
+sealed class AcpSessionUpdate {
   const AcpSessionUpdate();
 
   /// Parses a known or extension session update.
@@ -75,10 +71,13 @@ sealed class AcpSessionUpdate implements AcpExtensible {
 
   /// Update discriminator.
   String get kind;
+
+  /// ACP-reserved metadata, treated as opaque.
+  AcpJsonMap get meta;
 }
 
 /// A live advisory. Each delivery is independent, even when the text matches.
-final class AcpNoticeUpdate extends AcpSessionUpdate {
+final class AcpNoticeUpdate extends AcpSessionUpdate implements AcpExtensible {
   /// Creates a live session notice.
   const AcpNoticeUpdate({
     required this.title,
@@ -118,12 +117,11 @@ final class AcpNoticeUpdate extends AcpSessionUpdate {
 }
 
 /// One prompt the agent predicts the user will send next.
-final class AcpPromptSuggestion implements AcpExtensible {
+final class AcpPromptSuggestion {
   /// Creates a prompt suggestion.
   const AcpPromptSuggestion({
     required this.prompt,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a suggestion; returns `null` when it carries no usable content.
@@ -147,7 +145,6 @@ final class AcpPromptSuggestion implements AcpExtensible {
     return AcpPromptSuggestion(
       prompt: List<AcpContentBlock>.unmodifiable(blocks),
       meta: AcpJson.meta(json),
-      extensions: AcpJson.extensions(json, const ['prompt']),
     );
   }
 
@@ -160,11 +157,8 @@ final class AcpPromptSuggestion implements AcpExtensible {
       if (block case AcpTextContent(:final text)) text,
   ].join();
 
-  @override
+  /// ACP-reserved metadata, treated as opaque.
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Replaces the session's prompt suggestions (unstable).
@@ -175,7 +169,6 @@ final class AcpPromptSuggestionsUpdate extends AcpSessionUpdate {
   const AcpPromptSuggestionsUpdate({
     required this.suggestions,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a prompt-suggestions update, ordered most likely first.
@@ -187,10 +180,6 @@ final class AcpPromptSuggestionsUpdate extends AcpSessionUpdate {
               ?AcpPromptSuggestion.tryFromJson(object),
         ]),
         meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const [
-          'sessionUpdate',
-          'suggestions',
-        ]),
       );
 
   /// Current suggestions, most likely first.
@@ -201,9 +190,6 @@ final class AcpPromptSuggestionsUpdate extends AcpSessionUpdate {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Where a session cursor sits relative to a timeline entity (unstable).
@@ -274,7 +260,6 @@ final class AcpCursorUpdate extends AcpSessionUpdate {
     this.canFork = false,
     this.canRewind = false,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a cursor update.
@@ -290,12 +275,6 @@ final class AcpCursorUpdate extends AcpSessionUpdate {
       canFork: fork != null && fork != false,
       canRewind: rewind != null && rewind != false,
       meta: AcpJson.meta(json),
-      extensions: AcpJson.extensions(json, const [
-        'sessionUpdate',
-        'cursorId',
-        'anchor',
-        'capabilities',
-      ]),
     );
   }
 
@@ -319,9 +298,6 @@ final class AcpCursorUpdate extends AcpSessionUpdate {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// The agent removed the history after a cursor (unstable `session_rewound`).
@@ -334,7 +310,6 @@ final class AcpSessionRewoundUpdate extends AcpSessionUpdate {
   const AcpSessionRewoundUpdate({
     required this.cursorId,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a rewind report.
@@ -342,10 +317,6 @@ final class AcpSessionRewoundUpdate extends AcpSessionUpdate {
       AcpSessionRewoundUpdate(
         cursorId: AcpJson.identifier(json, 'cursorId') ?? '',
         meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const [
-          'sessionUpdate',
-          'cursorId',
-        ]),
       );
 
   /// The announced cursor that names the rewind point.
@@ -356,9 +327,6 @@ final class AcpSessionRewoundUpdate extends AcpSessionUpdate {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// An ID-addressed plan, compaction, child announcement or directed message.
@@ -379,12 +347,11 @@ final class AcpActivityUpdate extends AcpSessionUpdate {
   String get kind => fields['sessionUpdate']! as String;
   @override
   AcpJsonMap get meta => AcpJson.meta(fields);
-  @override
-  AcpJsonMap get extensions => const {};
 }
 
 /// A content chunk streamed for a user, agent, or thought message.
-final class AcpContentChunkUpdate extends AcpSessionUpdate {
+final class AcpContentChunkUpdate extends AcpSessionUpdate
+    implements AcpExtensible {
   /// Creates a content chunk update.
   const AcpContentChunkUpdate({
     required this.kind,
@@ -509,7 +476,6 @@ final class AcpPlanUpdate extends AcpSessionUpdate {
   const AcpPlanUpdate({
     this.entries = const <AcpPlanEntry>[],
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a plan update.
@@ -520,7 +486,6 @@ final class AcpPlanUpdate extends AcpSessionUpdate {
       limit: acpMaxPlanEntries,
     ),
     meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const ['sessionUpdate', 'entries']),
   );
 
   @override
@@ -531,9 +496,6 @@ final class AcpPlanUpdate extends AcpSessionUpdate {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Forward-compatible ACP tool kind.
@@ -993,7 +955,8 @@ final class AcpUnknownToolContent extends AcpToolContent {
 }
 
 /// Creation or partial update of an ACP tool call.
-final class AcpToolCallUpdate extends AcpSessionUpdate {
+final class AcpToolCallUpdate extends AcpSessionUpdate
+    implements AcpExtensible {
   /// Creates a tool-call update.
   const AcpToolCallUpdate({
     required this.toolCallId,
@@ -1150,13 +1113,12 @@ extension type const AcpSessionExecutionState(String value) {
 
 /// Reference to active background work reported in an ACP v2 `state_update`.
 @immutable
-final class AcpBackgroundWorkRef implements AcpExtensible {
+final class AcpBackgroundWorkRef {
   /// Creates a background work reference.
   const AcpBackgroundWorkRef({
     required this.type,
     required this.id,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a background work reference.
@@ -1173,18 +1135,7 @@ final class AcpBackgroundWorkRef implements AcpExtensible {
             AcpJson.identifier(json, 'id') ??
             '',
     };
-    return AcpBackgroundWorkRef(
-      type: type,
-      id: id,
-      meta: AcpJson.meta(json),
-      extensions: AcpJson.extensions(json, const [
-        'type',
-        'terminalId',
-        'toolCallId',
-        'sessionId',
-        'id',
-      ]),
-    );
+    return AcpBackgroundWorkRef(type: type, id: id, meta: AcpJson.meta(json));
   }
 
   /// Background work kind (`terminal`, `tool_call`, `subagent`, or future).
@@ -1193,11 +1144,8 @@ final class AcpBackgroundWorkRef implements AcpExtensible {
   /// Referenced entity identifier (`terminalId`, `toolCallId`, or `sessionId`).
   final String id;
 
-  @override
+  /// ACP-reserved metadata, treated as opaque.
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 
   @override
   bool operator ==(Object other) =>
@@ -1205,27 +1153,21 @@ final class AcpBackgroundWorkRef implements AcpExtensible {
       other is AcpBackgroundWorkRef &&
           type == other.type &&
           id == other.id &&
-          const DeepCollectionEquality().equals(meta, other.meta) &&
-          const DeepCollectionEquality().equals(extensions, other.extensions);
+          const DeepCollectionEquality().equals(meta, other.meta);
 
   @override
-  int get hashCode => Object.hash(
-    type,
-    id,
-    const DeepCollectionEquality().hash(meta),
-    const DeepCollectionEquality().hash(extensions),
-  );
+  int get hashCode =>
+      Object.hash(type, id, const DeepCollectionEquality().hash(meta));
 }
 
 /// Structured error reported on an ACP v2 idle `state_update`.
-final class AcpStateError implements AcpExtensible {
+final class AcpStateError {
   /// Creates a state error.
   const AcpStateError({
     required this.code,
     required this.message,
     this.data,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a state error.
@@ -1234,7 +1176,6 @@ final class AcpStateError implements AcpExtensible {
     message: AcpJson.string(json, 'message') ?? '',
     data: json['data'],
     meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const ['code', 'message', 'data']),
   );
 
   /// JSON-RPC error code.
@@ -1246,15 +1187,12 @@ final class AcpStateError implements AcpExtensible {
   /// Optional structured error data.
   final Object? data;
 
-  @override
+  /// ACP-reserved metadata, treated as opaque.
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// ACP v2 `state_update` reporting aggregate session execution state.
-final class AcpStateUpdate extends AcpSessionUpdate {
+final class AcpStateUpdate extends AcpSessionUpdate implements AcpExtensible {
   /// Creates a state update.
   const AcpStateUpdate({
     required this.state,
@@ -1322,7 +1260,7 @@ final class AcpStateUpdate extends AcpSessionUpdate {
 /// existing content is left unchanged; when [hasContent] is `true` and
 /// [content] is empty (`null` or `[]`), accumulated content is cleared;
 /// otherwise [content] replaces the message's content.
-final class AcpMessageUpdate extends AcpSessionUpdate {
+final class AcpMessageUpdate extends AcpSessionUpdate implements AcpExtensible {
   /// Creates a whole-message upsert.
   const AcpMessageUpdate({
     required this.kind,
@@ -1379,7 +1317,6 @@ final class AcpToolCallContentChunkUpdate extends AcpSessionUpdate {
     required this.toolCallId,
     required this.content,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a `tool_call_content_chunk`.
@@ -1391,11 +1328,6 @@ final class AcpToolCallContentChunkUpdate extends AcpSessionUpdate {
       toolCallId: AcpJson.identifier(json, 'toolCallId') ?? '',
       content: AcpToolContent.fromJson(raw),
       meta: AcpJson.meta(json),
-      extensions: AcpJson.extensions(json, const [
-        'sessionUpdate',
-        'toolCallId',
-        'content',
-      ]),
     );
   }
 
@@ -1410,9 +1342,6 @@ final class AcpToolCallContentChunkUpdate extends AcpSessionUpdate {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Dimensions of an ACP v2 agent-owned display terminal.
@@ -1515,7 +1444,6 @@ final class AcpTerminalUpdate extends AcpSessionUpdate {
     this.canCancel = false,
     this.hasCapabilities = false,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a `terminal_update`.
@@ -1544,16 +1472,6 @@ final class AcpTerminalUpdate extends AcpSessionUpdate {
       canCancel: cancel != null && cancel != false,
       hasCapabilities: json.containsKey('capabilities'),
       meta: AcpJson.meta(json),
-      extensions: AcpJson.extensions(json, const [
-        'sessionUpdate',
-        'terminalId',
-        'command',
-        'cwd',
-        'size',
-        'output',
-        'exitStatus',
-        'capabilities',
-      ]),
     );
   }
 
@@ -1601,9 +1519,6 @@ final class AcpTerminalUpdate extends AcpSessionUpdate {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// ACP v2 incremental base64 output append (`terminal_output_chunk`).
@@ -1613,7 +1528,6 @@ final class AcpTerminalOutputChunkUpdate extends AcpSessionUpdate {
     required this.terminalId,
     required this.data,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a `terminal_output_chunk`.
@@ -1622,11 +1536,6 @@ final class AcpTerminalOutputChunkUpdate extends AcpSessionUpdate {
         terminalId: AcpJson.identifier(json, 'terminalId') ?? '',
         data: AcpJson.string(json, 'data') ?? '',
         meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const [
-          'sessionUpdate',
-          'terminalId',
-          'data',
-        ]),
       );
 
   @override
@@ -1640,44 +1549,31 @@ final class AcpTerminalOutputChunkUpdate extends AcpSessionUpdate {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// ACP v2 replay completion marker (`replay_complete`).
 final class AcpReplayCompleteUpdate extends AcpSessionUpdate {
   /// Creates a replay-complete update.
-  const AcpReplayCompleteUpdate({
-    this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
-  });
+  const AcpReplayCompleteUpdate({this.meta = const <String, Object?>{}});
 
   /// Parses a `replay_complete` update.
   factory AcpReplayCompleteUpdate.fromJson(AcpJsonMap json) =>
-      AcpReplayCompleteUpdate(
-        meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const ['sessionUpdate']),
-      );
+      AcpReplayCompleteUpdate(meta: AcpJson.meta(json));
 
   @override
   String get kind => 'replay_complete';
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Input metadata for an available slash command.
-final class AcpCommandInput implements AcpExtensible {
+final class AcpCommandInput {
   /// Creates slash-command input metadata.
   const AcpCommandInput({
     this.type = 'unstructured',
     this.hint,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses slash-command input metadata.
@@ -1685,7 +1581,6 @@ final class AcpCommandInput implements AcpExtensible {
     type: AcpJson.string(json, 'type') ?? 'unstructured',
     hint: AcpJson.string(json, 'hint'),
     meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const ['type', 'hint']),
   );
 
   /// Input discriminator (`unstructured` in v1, `text` in v2).
@@ -1694,22 +1589,18 @@ final class AcpCommandInput implements AcpExtensible {
   /// Placeholder hint.
   final String? hint;
 
-  @override
+  /// ACP-reserved metadata, treated as opaque.
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// An available ACP slash command.
-final class AcpAvailableCommand implements AcpExtensible {
+final class AcpAvailableCommand {
   /// Creates an available command.
   const AcpAvailableCommand({
     required this.name,
     required this.description,
     this.input,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses an available command.
@@ -1720,12 +1611,6 @@ final class AcpAvailableCommand implements AcpExtensible {
       description: AcpJson.string(json, 'description') ?? '',
       input: input == null ? null : AcpCommandInput.fromJson(input),
       meta: AcpJson.meta(json),
-      extensions: AcpJson.extensions(json, const [
-        'type',
-        'name',
-        'description',
-        'input',
-      ]),
     );
   }
 
@@ -1738,11 +1623,8 @@ final class AcpAvailableCommand implements AcpExtensible {
   /// Optional command input metadata.
   final AcpCommandInput? input;
 
-  @override
+  /// ACP-reserved metadata, treated as opaque.
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Complete replacement of available commands.
@@ -1751,7 +1633,6 @@ final class AcpAvailableCommandsUpdate extends AcpSessionUpdate {
   const AcpAvailableCommandsUpdate({
     this.commands = const <AcpAvailableCommand>[],
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses an available-commands update.
@@ -1762,10 +1643,6 @@ final class AcpAvailableCommandsUpdate extends AcpSessionUpdate {
           AcpAvailableCommand.fromJson,
         ),
         meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const [
-          'sessionUpdate',
-          'availableCommands',
-        ]),
       );
 
   @override
@@ -1776,9 +1653,6 @@ final class AcpAvailableCommandsUpdate extends AcpSessionUpdate {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Notification that the legacy session mode changed.
@@ -1787,7 +1661,6 @@ final class AcpCurrentModeUpdate extends AcpSessionUpdate {
   const AcpCurrentModeUpdate({
     required this.modeId,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a mode update.
@@ -1798,11 +1671,6 @@ final class AcpCurrentModeUpdate extends AcpSessionUpdate {
             AcpJson.identifier(json, 'modeId') ??
             '',
         meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const [
-          'sessionUpdate',
-          'currentModeId',
-          'modeId',
-        ]),
       );
 
   @override
@@ -1813,9 +1681,6 @@ final class AcpCurrentModeUpdate extends AcpSessionUpdate {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Provider extension indicating that the legacy model changed.
@@ -1824,7 +1689,6 @@ final class AcpCurrentModelUpdate extends AcpSessionUpdate {
   const AcpCurrentModelUpdate({
     required this.modelId,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a model update.
@@ -1835,11 +1699,6 @@ final class AcpCurrentModelUpdate extends AcpSessionUpdate {
             AcpJson.identifier(json, 'modelId') ??
             '',
         meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const [
-          'sessionUpdate',
-          'currentModelId',
-          'modelId',
-        ]),
       );
 
   @override
@@ -1850,9 +1709,6 @@ final class AcpCurrentModelUpdate extends AcpSessionUpdate {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Complete replacement of generic session configuration.
@@ -1861,7 +1717,6 @@ final class AcpConfigOptionsUpdate extends AcpSessionUpdate {
   const AcpConfigOptionsUpdate({
     this.options = const <AcpSessionConfigOption>[],
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a configuration update.
@@ -1872,10 +1727,6 @@ final class AcpConfigOptionsUpdate extends AcpSessionUpdate {
           AcpSessionConfigOption.fromJson,
         ),
         meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const [
-          'sessionUpdate',
-          'configOptions',
-        ]),
       );
 
   @override
@@ -1900,13 +1751,11 @@ final class AcpConfigOptionsUpdate extends AcpSessionUpdate {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Partial session metadata update.
-final class AcpSessionInfoUpdate extends AcpSessionUpdate {
+final class AcpSessionInfoUpdate extends AcpSessionUpdate
+    implements AcpExtensible {
   /// Creates a session information update.
   const AcpSessionInfoUpdate({
     this.title,
@@ -1957,7 +1806,7 @@ final class AcpSessionInfoUpdate extends AcpSessionUpdate {
 }
 
 /// Context-window update, with optional cumulative cost in [extensions].
-final class AcpUsageUpdate extends AcpSessionUpdate {
+final class AcpUsageUpdate extends AcpSessionUpdate implements AcpExtensible {
   /// Creates a usage update.
   const AcpUsageUpdate({
     required this.used,
@@ -1995,11 +1844,11 @@ final class AcpUsageUpdate extends AcpSessionUpdate {
 }
 
 /// Unknown update retained for future protocol versions.
-final class AcpUnknownSessionUpdate extends AcpSessionUpdate {
+final class AcpUnknownSessionUpdate extends AcpSessionUpdate
+    implements AcpExtensible {
   /// Creates an unknown session update.
   const AcpUnknownSessionUpdate({
     required this.kind,
-    required this.raw,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
@@ -2008,16 +1857,12 @@ final class AcpUnknownSessionUpdate extends AcpSessionUpdate {
   factory AcpUnknownSessionUpdate.fromJson(AcpJsonMap json) =>
       AcpUnknownSessionUpdate(
         kind: AcpJson.string(json, 'sessionUpdate') ?? 'unknown',
-        raw: AcpJson.immutableObject(json),
         meta: AcpJson.meta(json),
         extensions: AcpJson.extensions(json, const ['sessionUpdate']),
       );
 
   @override
   final String kind;
-
-  /// Complete unrecognized update.
-  final AcpJsonMap raw;
 
   @override
   final AcpJsonMap meta;
@@ -2138,14 +1983,13 @@ final class AcpPermissionSecurityWarning {
 }
 
 /// A user-selectable answer to a permission request.
-final class AcpPermissionOption implements AcpExtensible {
+final class AcpPermissionOption {
   /// Creates a permission option.
   const AcpPermissionOption({
     required this.id,
     required this.name,
     required this.kind,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a permission option.
@@ -2156,7 +2000,6 @@ final class AcpPermissionOption implements AcpExtensible {
       AcpJson.string(json, 'kind') ?? 'reject_once',
     ),
     meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const ['optionId', 'name', 'kind']),
   );
 
   /// Option identifier.
@@ -2172,15 +2015,12 @@ final class AcpPermissionOption implements AcpExtensible {
   AcpPermissionSecurityWarning? get securityWarning =>
       AcpPermissionSecurityWarning.tryFromMeta(meta);
 
-  @override
+  /// ACP-reserved metadata, treated as opaque.
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Subject of an ACP v2 `session/request_permission` request.
-sealed class AcpPermissionSubject implements AcpExtensible {
+sealed class AcpPermissionSubject {
   const AcpPermissionSubject();
 
   /// Parses a v2 permission subject (`tool_call`, `command`, or open `other`).
@@ -2193,6 +2033,9 @@ sealed class AcpPermissionSubject implements AcpExtensible {
 
   /// Subject discriminator.
   String get type;
+
+  /// ACP-reserved metadata, treated as opaque.
+  AcpJsonMap get meta;
 }
 
 /// Permission subject targeting a tool call (`type: "tool_call"`).
@@ -2201,7 +2044,6 @@ final class AcpToolCallPermissionSubject extends AcpPermissionSubject {
   const AcpToolCallPermissionSubject({
     required this.toolCall,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a `tool_call` permission subject.
@@ -2212,7 +2054,6 @@ final class AcpToolCallPermissionSubject extends AcpPermissionSubject {
     return AcpToolCallPermissionSubject(
       toolCall: AcpToolCallUpdate.fromJson(rawToolCall),
       meta: AcpJson.meta(json),
-      extensions: AcpJson.extensions(json, const ['type', 'toolCall']),
     );
   }
 
@@ -2224,9 +2065,6 @@ final class AcpToolCallPermissionSubject extends AcpPermissionSubject {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Permission subject targeting a shell command (`type: "command"`).
@@ -2238,7 +2076,6 @@ final class AcpCommandPermissionSubject extends AcpPermissionSubject {
     this.toolCallId,
     this.terminalId,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a `command` permission subject.
@@ -2249,13 +2086,6 @@ final class AcpCommandPermissionSubject extends AcpPermissionSubject {
         toolCallId: AcpJson.identifier(json, 'toolCallId'),
         terminalId: AcpJson.identifier(json, 'terminalId'),
         meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const [
-          'type',
-          'command',
-          'cwd',
-          'toolCallId',
-          'terminalId',
-        ]),
       );
 
   @override
@@ -2275,9 +2105,6 @@ final class AcpCommandPermissionSubject extends AcpPermissionSubject {
 
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Forward-compatible fallback subject for unrecognized v2 permission subjects.
@@ -2285,47 +2112,35 @@ final class AcpOtherPermissionSubject extends AcpPermissionSubject {
   /// Creates an unrecognized permission subject.
   const AcpOtherPermissionSubject({
     required this.type,
-    required this.raw,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses an unrecognized permission subject.
   factory AcpOtherPermissionSubject.fromJson(AcpJsonMap json) =>
       AcpOtherPermissionSubject(
         type: AcpJson.string(json, 'type') ?? 'other',
-        raw: AcpJson.immutableObject(json),
         meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const ['type']),
       );
 
   @override
   final String type;
 
-  /// Complete unrecognized subject object.
-  final AcpJsonMap raw;
-
   @override
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Parameters of `session/request_permission` (v1 `toolCall` or v2 `title` /
 /// `description` / `subject`).
-final class AcpPermissionRequest implements AcpExtensible {
+final class AcpPermissionRequest {
   /// Creates permission-request parameters.
   const AcpPermissionRequest({
     required this.sessionId,
     required this.toolCall,
     this.options = const <AcpPermissionOption>[],
-    this.isV2 = false,
     this.title,
     this.description,
     this.subject,
     this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses permission-request parameters, distinguishing v1 (`toolCall`) from
@@ -2369,18 +2184,10 @@ final class AcpPermissionRequest implements AcpExtensible {
         sessionId: sessionId,
         toolCall: toolCall,
         options: options,
-        isV2: true,
         title: title,
         description: description,
         subject: subject,
         meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const [
-          'sessionId',
-          'title',
-          'description',
-          'subject',
-          'options',
-        ]),
       );
     }
     final toolCall = rawV1ToolCall ?? const <String, Object?>{'toolCallId': ''};
@@ -2389,11 +2196,6 @@ final class AcpPermissionRequest implements AcpExtensible {
       toolCall: AcpToolCallUpdate.fromJson(toolCall),
       options: options,
       meta: AcpJson.meta(json),
-      extensions: AcpJson.extensions(json, const [
-        'sessionId',
-        'toolCall',
-        'options',
-      ]),
     );
   }
 
@@ -2408,9 +2210,6 @@ final class AcpPermissionRequest implements AcpExtensible {
   /// Choices offered to the user.
   final List<AcpPermissionOption> options;
 
-  /// Whether this request used the ACP v2 `title`/`subject` shape.
-  final bool isV2;
-
   /// Prompt-only title on ACP v2 permission requests.
   final String? title;
 
@@ -2420,11 +2219,8 @@ final class AcpPermissionRequest implements AcpExtensible {
   /// Structured subject on ACP v2 permission requests, or `null` when omitted.
   final AcpPermissionSubject? subject;
 
-  @override
+  /// ACP-reserved metadata, treated as opaque.
   final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Outcome returned for an ACP permission request.

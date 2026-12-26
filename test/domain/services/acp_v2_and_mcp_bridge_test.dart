@@ -124,7 +124,7 @@ void main() {
       final init = await client.initialize();
       expect(init.isV2, isTrue);
       expect(client.isV2, isTrue);
-      expect(client.negotiatedProtocolVersion, 2);
+      expect(init.protocolVersion, 2);
 
       // Hybrid initialize request carried both v2 and v1 fields.
       final initParams = transport.sentMessages.first['params']! as Map;
@@ -141,7 +141,7 @@ void main() {
       expect(transport.sentMessages[2]['method'], 'auth/logout');
 
       // newSession encodes mcpServers (explicit stdio, omits sse, preserves acp)
-      // and merges extraMeta.
+      // and sends extraMeta as _meta.
       final created = await client.newSession(
         cwd: '/repo',
         initialConfigOptions: const {'model': 'fast', 'verbose': true},
@@ -150,7 +150,6 @@ void main() {
           {'type': 'sse', 'name': 'legacy-sse', 'url': 'https://example.com'},
           {'type': 'acp', 'name': 'bridge', 'serverId': 'srv-1'},
         ],
-        meta: const {'caller': 'test'},
         extraMeta: const {
           'antigravity': {
             'systemPrompt': {'append': 'Be concise'},
@@ -174,7 +173,6 @@ void main() {
         {'configId': 'verbose', 'type': 'boolean', 'value': true},
       ]);
       expect(newParams['_meta'], {
-        'caller': 'test',
         'antigravity': {
           'systemPrompt': {'append': 'Be concise'},
         },
@@ -186,7 +184,7 @@ void main() {
       expect(loadReq['method'], 'session/resume');
       expect((loadReq['params']! as Map)['replayFrom'], {'type': 'start'});
 
-      // resumeSession omits replayFrom unless explicitly passed.
+      // resumeSession omits replayFrom.
       await client.resumeSession(sessionId: 'sess-v2', cwd: '/repo');
       final resumeReq = transport.sentMessages[5];
       expect(resumeReq['method'], 'session/resume');
@@ -385,7 +383,7 @@ void main() {
       expect(connection.isLoadingSession('sess-load'), isFalse);
       expect(connection.loadRequestId('sess-load'), isNull);
 
-      // 2. v2 resumeSession WITHOUT replayFrom -> NOT tracked as loading.
+      // 2. v2 resumeSession sends no replayFrom -> NOT tracked as loading.
       final resumeFuture = client.resumeSession(
         sessionId: 'sess-plain',
         cwd: '/repo',
@@ -400,24 +398,6 @@ void main() {
         'result': {'sessionId': 'sess-plain'},
       });
       await resumeFuture;
-
-      // 3. v2 resumeSession WITH explicit replayFrom cursor -> tracked as loading.
-      final cursorResumeFuture = client.resumeSession(
-        sessionId: 'sess-cursor',
-        cwd: '/repo',
-        replayFrom: const {'type': 'cursor', 'cursor': 'cur-9'},
-      );
-      expect(connection.isLoadingSession('sess-cursor'), isTrue);
-      final cursorReqId = connection.loadRequestId('sess-cursor');
-      expect(cursorReqId, isNotNull);
-      await Future<void>.delayed(Duration.zero);
-      pendingResponses.remove(cursorReqId)!.complete({
-        'jsonrpc': '2.0',
-        'id': cursorReqId,
-        'result': {'sessionId': 'sess-cursor'},
-      });
-      await cursorResumeFuture;
-      expect(connection.isLoadingSession('sess-cursor'), isFalse);
     });
 
     test('auto-falls back to protocolVersion 1 on -32022 unsupported version error', () async {
@@ -509,7 +489,6 @@ void main() {
       expect(init.protocolVersion, 2);
       expect(init.isV2, isFalse);
       expect(client.isV2, isFalse);
-      expect(client.negotiatedProtocolVersion, 2);
 
       // v1 loadSession still calls session/load (not session/resume).
       await client.loadSession(sessionId: 's1', cwd: '/repo');

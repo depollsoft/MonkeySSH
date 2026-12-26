@@ -73,7 +73,6 @@ final class MonkeyMuxAcpBridgeMetadata {
   const MonkeyMuxAcpBridgeMetadata({
     required this.id,
     required this.provider,
-    required this.commandHash,
     required this.state,
     required this.clientCount,
     required this.pendingRequestCount,
@@ -132,9 +131,6 @@ final class MonkeyMuxAcpBridgeMetadata {
 
   /// Provider display label retained by the helper.
   final String provider;
-
-  /// SHA-256 hash of the approved provider command.
-  final String commandHash;
 
   /// Current provider process state.
   final MonkeyMuxAcpProviderState state;
@@ -316,10 +312,6 @@ final class MonkeyMuxAcpTransportState {
     required this.status,
     required this.bridgeId,
     required this.lastDeliveredSequence,
-    this.attempt = 0,
-    this.providerState,
-    this.exitCode,
-    this.retainedFrom,
     this.writer,
   });
 
@@ -331,18 +323,6 @@ final class MonkeyMuxAcpTransportState {
 
   /// Latest bridge event sequence delivered and acknowledged by the transport.
   final int lastDeliveredSequence;
-
-  /// Consecutive reconnect attempt, when reconnecting.
-  final int attempt;
-
-  /// Current remote provider state, when known.
-  final MonkeyMuxAcpProviderState? providerState;
-
-  /// Provider exit code, when supplied by the helper.
-  final int? exitCode;
-
-  /// Oldest retained sequence after replay overflow.
-  final int? retainedFrom;
 
   /// Client holding the input lease, when [status] is
   /// [MonkeyMuxAcpTransportStatus.heldElsewhere].

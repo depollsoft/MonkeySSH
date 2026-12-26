@@ -145,13 +145,6 @@ final class AcpMcpServerConfig {
   /// until its secrets are re-entered.
   final bool hasUnreadableSecrets;
 
-  /// Number of secret values (env values or header values) on this server.
-  int get secretCount => switch (transport) {
-    AcpMcpServerTransport.stdio => env.length,
-    AcpMcpServerTransport.http || AcpMcpServerTransport.sse => headers.length,
-    AcpMcpServerTransport.acp => 0,
-  };
-
   /// ACP `McpServer` JSON for `session/new`, `load`, `resume`, and `fork`.
   ///
   /// When [isV2] is true, stdio entries include the required `type: "stdio"`

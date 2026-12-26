@@ -86,7 +86,6 @@ class _FakePromoteConnector
   int? lastPromoteConnectionId;
   int _nextBridge = 1;
 
-  String nextPromotedAgentTool = 'claude';
   String nextPromotedSessionId = '11111111-1111-4111-8111-111111111111';
 
   _MinimalAcpTransport? transportFor(String bridgeId) => _transports[bridgeId];
@@ -120,8 +119,6 @@ class _FakePromoteConnector
     lastPromoteConnectionId = connectionId;
     return MonkeyMuxWindowPromoteResult(
       bridgeId: _allocBridgeId(),
-      windowId: windowId,
-      agentTool: nextPromotedAgentTool,
       agentSessionId: nextPromotedSessionId,
     );
   }
@@ -149,7 +146,6 @@ class _FakePromoteConnector
         id: bridgeId,
         providerId: providerId,
         provider: providerId,
-        commandHash: '0' * 64,
         cwd: '/repo',
         state: MonkeyMuxAcpProviderState.running,
         clientCount: 1,
@@ -180,7 +176,6 @@ class _FakePromoteConnector
       id: bridgeId,
       providerId: AcpBuiltinProviderIds.claudeAgent,
       provider: 'Claude Code',
-      commandHash: '0' * 64,
       cwd: '/repo',
       state: MonkeyMuxAcpProviderState.running,
       clientCount: 1,

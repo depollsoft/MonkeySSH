@@ -135,9 +135,6 @@ const notificationProcessGenerationQueryKey = 'processGeneration';
 /// callers.
 const legacyMissingNotificationProcessGeneration = 'legacy-missing-generation';
 
-final String _currentNotificationProcessGeneration =
-    _createNotificationProcessGeneration();
-
 String _createNotificationProcessGeneration() {
   final random = Random.secure();
   final high = random.nextInt(1 << 32).toRadixString(16).padLeft(8, '0');
@@ -148,8 +145,8 @@ String _createNotificationProcessGeneration() {
 
 /// Process-scoped identifier embedded in persisted notification payloads that
 /// reference a process-local SSH `connectionId`.
-String get currentNotificationProcessGeneration =>
-    _currentNotificationProcessGeneration;
+final String currentNotificationProcessGeneration =
+    _createNotificationProcessGeneration();
 
 /// Returns whether [processGeneration] matches this process run, or is `null`
 /// (trusted in-process callers without a persisted generation).
@@ -157,7 +154,7 @@ bool isCurrentNotificationProcessGeneration(String? processGeneration) {
   if (processGeneration == null) return true;
   final trimmed = processGeneration.trim();
   if (trimmed.isEmpty) return false;
-  return trimmed == _currentNotificationProcessGeneration;
+  return trimmed == currentNotificationProcessGeneration;
 }
 
 String _decodePersistedProcessGeneration(Object? raw) {
@@ -546,6 +543,13 @@ List<int> localNotificationSlots(
       slot,
 ];
 
+/// The 32-bit FNV-1a hash of [units], for notification ids that must stay the
+/// same across runs and isolates.
+int fnv1a32(Iterable<int> units) => units.fold(
+  0x811c9dc5,
+  (hash, unit) => ((hash ^ unit) * 0x01000193) & 0xffffffff,
+);
+
 /// A notification slot for one multiplexer window. A window has two, as its
 /// pushes do (see MonkeyMux's collapse key): one for a request its program
 /// waits on ([request], an approval or a question) and one for everything
@@ -565,11 +569,7 @@ int buildWindowNotificationId(
 }) {
   final value =
       'window|$hostId|$tmuxSessionName|$windowKey${request ? '|request' : ''}';
-  var hash = 0x811c9dc5;
-  for (final unit in utf8.encode(value)) {
-    hash = ((hash ^ unit) * 0x01000193) & 0xffffffff;
-  }
-  return 0x20000000 | (hash & 0x1fffffff);
+  return 0x20000000 | (fnv1a32(utf8.encode(value)) & 0x1fffffff);
 }
 
 /// Who posted the notification showing in each window slot (see
@@ -780,12 +780,7 @@ int acpNotificationIdFor(AcpNotificationPayload payload) {
   final value =
       '${payload.kind.name}|${payload.hostId}|${payload.providerId}|'
       '${payload.bridgeId}|${payload.acpSessionId}';
-  var hash = 0x811c9dc5;
-  for (final codeUnit in value.codeUnits) {
-    hash ^= codeUnit;
-    hash = (hash * 0x01000193) & 0xffffffff;
-  }
-  return 0x40000000 | (hash & 0x3fffffff);
+  return 0x40000000 | (fnv1a32(value.codeUnits) & 0x3fffffff);
 }
 
 /// Payload attached to an ACP agent notification.
@@ -1271,10 +1266,6 @@ class LocalNotificationService {
     );
   }
 
-  /// Clears a terminal desktop notification by its local identifier.
-  Future<void> clearTerminalNotification(int notificationId) =>
-      _clearNotification(notificationId);
-
   /// Clears what the app showed in a window's notification slot (see
   /// [buildWindowNotificationId]). On Android a push for the window lands in
   /// the same slot, and this leaves one there: a window bar calls it when the
@@ -1448,7 +1439,8 @@ class LocalNotificationService {
     return result;
   }
 
-  Future<void> _clearNotification(int notificationId) =>
+  /// Clears a terminal desktop notification by its local identifier.
+  Future<void> clearTerminalNotification(int notificationId) =>
       _enqueueNotification(notificationId, () async {
         if (!await initialize()) return;
         try {
@@ -1574,7 +1566,6 @@ class LocalNotificationService {
   });
 
   Future<bool> _initializeInternal() async {
-    if (kIsWeb) return false;
     if (_disableNotificationsForStoreScreenshots) return false;
 
     try {
@@ -1632,9 +1623,8 @@ class LocalNotificationService {
       // Android and iOS ask through the app's permissions channel, which push
       // shares, so one queue holds every Android prompt and a denial counts
       // the same wherever it came from. It asks for sound up front.
-      if (!kIsWeb &&
-          (defaultTargetPlatform == TargetPlatform.android ||
-              defaultTargetPlatform == TargetPlatform.iOS)) {
+      if (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS) {
         final status = await _permissions.request(AppPermission.notifications);
         return status.isGranted;
       }

@@ -238,15 +238,13 @@ final class AcpClientCapabilities implements AcpExtensible {
 }
 
 /// Prompt content capabilities advertised by an ACP agent.
-final class AcpPromptCapabilities implements AcpExtensible {
+final class AcpPromptCapabilities {
   /// Creates prompt capabilities.
   const AcpPromptCapabilities({
     this.image = false,
     this.audio = false,
     this.embeddedContext = false,
     this.skill = false,
-    this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses prompt capabilities (supports both v1 booleans and v2 object markers).
@@ -256,13 +254,6 @@ final class AcpPromptCapabilities implements AcpExtensible {
         audio: _supportsCapability(json, 'audio'),
         embeddedContext: _supportsCapability(json, 'embeddedContext'),
         skill: _supportsCapability(json, 'skill'),
-        meta: AcpJson.meta(json),
-        extensions: AcpJson.extensions(json, const [
-          'image',
-          'audio',
-          'embeddedContext',
-          'skill',
-        ]),
       );
 
   /// Whether image prompts are supported.
@@ -276,12 +267,6 @@ final class AcpPromptCapabilities implements AcpExtensible {
 
   /// Whether skill prompt blocks are supported (ACP v2 unstable).
   final bool skill;
-
-  @override
-  final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Filter controlling whether `session/list` includes archived sessions
@@ -322,7 +307,7 @@ enum AcpSystemPromptMode {
 }
 
 /// Optional session lifecycle operations advertised by an ACP agent.
-final class AcpSessionCapabilities implements AcpExtensible {
+final class AcpSessionCapabilities {
   /// Creates session capabilities.
   const AcpSessionCapabilities({
     this.list = false,
@@ -337,8 +322,6 @@ final class AcpSessionCapabilities implements AcpExtensible {
     this.title = false,
     this.options = false,
     this.status = false,
-    this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses v1 session capabilities using capability-object presence semantics.
@@ -357,20 +340,6 @@ final class AcpSessionCapabilities implements AcpExtensible {
     title: _supportsCapability(json, 'title'),
     options: _supportsCapability(json, 'options'),
     status: _supportsCapability(json, 'status'),
-    meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const [
-      'list',
-      'delete',
-      'archive',
-      'additionalDirectories',
-      'systemPrompt',
-      'fork',
-      'resume',
-      'close',
-      'title',
-      'options',
-      'status',
-    ]),
   );
 
   /// Parses v2 `capabilities.session`. Presence of the session capability
@@ -390,22 +359,6 @@ final class AcpSessionCapabilities implements AcpExtensible {
     title: _supportsCapability(json, 'title'),
     options: _supportsCapability(json, 'options'),
     status: _supportsCapability(json, 'status'),
-    meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const [
-      'prompt',
-      'mcp',
-      'list',
-      'delete',
-      'additionalDirectories',
-      'systemPrompt',
-      'fork',
-      'archive',
-      'resume',
-      'close',
-      'title',
-      'options',
-      'status',
-    ]),
   );
 
   /// Whether `session/list` is supported.
@@ -444,47 +397,16 @@ final class AcpSessionCapabilities implements AcpExtensible {
 
   /// Whether the unstable `session/status` operation is supported.
   final bool status;
-
-  @override
-  final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
-
-  /// Encodes these session capabilities.
-  AcpJsonMap toJson() => <String, Object?>{
-    if (list) 'list': const <String, Object?>{},
-    if (delete) 'delete': const <String, Object?>{},
-    if (archive) 'archive': const <String, Object?>{},
-    if (additionalDirectories)
-      'additionalDirectories': const <String, Object?>{},
-    if (systemPrompt || systemPromptOverride)
-      'systemPrompt': systemPromptOverride
-          ? const <String, Object?>{
-              'mode': <String, Object?>{'override': <String, Object?>{}},
-            }
-          : const <String, Object?>{},
-    if (fork) 'fork': const <String, Object?>{},
-    if (resume) 'resume': const <String, Object?>{},
-    if (close) 'close': const <String, Object?>{},
-    if (title) 'title': const <String, Object?>{},
-    if (options) 'options': const <String, Object?>{},
-    if (status) 'status': const <String, Object?>{},
-    if (meta.isNotEmpty) '_meta': meta,
-    ...extensions,
-  };
 }
 
 /// MCP transport capabilities advertised by an ACP agent.
-final class AcpMcpCapabilities implements AcpExtensible {
+final class AcpMcpCapabilities {
   /// Creates MCP transport capabilities.
   const AcpMcpCapabilities({
     this.stdio = true,
     this.http = false,
     this.sse = false,
     this.acp = false,
-    this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses v1 MCP transport capabilities (`stdio` defaults to `true` in v1).
@@ -493,8 +415,6 @@ final class AcpMcpCapabilities implements AcpExtensible {
     http: _supportsCapability(json, 'http'),
     sse: _supportsCapability(json, 'sse'),
     acp: _supportsCapability(json, 'acp'),
-    meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const ['stdio', 'http', 'sse', 'acp']),
   );
 
   /// Parses v2 `capabilities.session.mcp` (`stdio` is explicit in v2).
@@ -503,8 +423,6 @@ final class AcpMcpCapabilities implements AcpExtensible {
     http: _supportsCapability(json, 'http'),
     sse: _supportsCapability(json, 'sse'),
     acp: _supportsCapability(json, 'acp'),
-    meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const ['stdio', 'http', 'sse', 'acp']),
   );
 
   /// Whether stdio MCP servers are supported.
@@ -518,30 +436,17 @@ final class AcpMcpCapabilities implements AcpExtensible {
 
   /// Whether MCP-over-ACP (`type: "acp"`) servers are supported.
   final bool acp;
-
-  @override
-  final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Authentication capabilities advertised by an ACP agent.
-final class AcpAuthCapabilities implements AcpExtensible {
+final class AcpAuthCapabilities {
   /// Creates authentication capabilities.
-  const AcpAuthCapabilities({
-    this.logout = false,
-    this.status = false,
-    this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
-  });
+  const AcpAuthCapabilities({this.logout = false, this.status = false});
 
   /// Parses authentication capabilities.
   factory AcpAuthCapabilities.fromJson(AcpJsonMap json) => AcpAuthCapabilities(
     logout: _supportsCapability(json, 'logout'),
     status: _supportsCapability(json, 'status'),
-    meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const ['logout', 'status']),
   );
 
   /// Whether `logout` is supported.
@@ -549,12 +454,6 @@ final class AcpAuthCapabilities implements AcpExtensible {
 
   /// Whether the unstable `auth/status` method is supported.
   final bool status;
-
-  @override
-  final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Capabilities advertised by an ACP agent.
@@ -627,8 +526,6 @@ final class AcpAgentCapabilities implements AcpExtensible {
         : AcpAuthCapabilities(
             logout: hasAuthMethods || _supportsCapability(auth, 'logout'),
             status: _supportsCapability(auth, 'status'),
-            meta: AcpJson.meta(auth),
-            extensions: AcpJson.extensions(auth, const ['logout', 'status']),
           );
     return AcpAgentCapabilities(
       loadSession: session != null,
@@ -683,15 +580,13 @@ final class AcpAgentCapabilities implements AcpExtensible {
 }
 
 /// An environment variable descriptor for an `env_var` authentication method.
-final class AcpAuthEnvVar implements AcpExtensible {
+final class AcpAuthEnvVar {
   /// Creates an authentication environment variable descriptor.
   const AcpAuthEnvVar({
     required this.name,
     this.label,
     this.secret = true,
     this.optional = false,
-    this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses an authentication environment variable descriptor.
@@ -700,13 +595,6 @@ final class AcpAuthEnvVar implements AcpExtensible {
     label: AcpJson.string(json, 'label'),
     secret: AcpJson.boolean(json, 'secret') ?? true,
     optional: AcpJson.boolean(json, 'optional') ?? false,
-    meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const [
-      'name',
-      'label',
-      'secret',
-      'optional',
-    ]),
   );
 
   /// Environment variable name (for example `OPENAI_API_KEY`).
@@ -720,16 +608,10 @@ final class AcpAuthEnvVar implements AcpExtensible {
 
   /// Whether the variable is optional (defaults to `false`).
   final bool optional;
-
-  @override
-  final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// An authentication method offered by an ACP agent.
-final class AcpAuthMethod implements AcpExtensible {
+final class AcpAuthMethod {
   /// Creates an authentication method.
   const AcpAuthMethod({
     required this.id,
@@ -740,8 +622,6 @@ final class AcpAuthMethod implements AcpExtensible {
     this.env = const <String, String>{},
     this.vars = const <AcpAuthEnvVar>[],
     this.link,
-    this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses an authentication method (supports both v1 `id` / map `env` and
@@ -772,27 +652,13 @@ final class AcpAuthMethod implements AcpExtensible {
             ])
           : const <AcpAuthEnvVar>[],
       link: type == envVarType ? AcpJson.string(json, 'link') : null,
-      meta: AcpJson.meta(json),
-      extensions: AcpJson.extensions(json, const [
-        'id',
-        'methodId',
-        'name',
-        'type',
-        'description',
-        'args',
-        'env',
-        'vars',
-        'link',
-      ]),
     );
   }
 
   static Map<String, String> _parseAuthEnv(Object? raw) {
     if (raw is Map) {
-      final obj = AcpJson.object(raw);
-      if (obj == null) return const <String, String>{};
       return Map<String, String>.unmodifiable(<String, String>{
-        for (final entry in obj.entries)
+        for (final entry in AcpJson.object(raw)!.entries)
           if (entry.value is String) entry.key: entry.value! as String,
       });
     }
@@ -879,12 +745,6 @@ final class AcpAuthMethod implements AcpExtensible {
   /// Whether the client completes this method by injecting environment
   /// variables on spawn.
   bool get isEnvVar => type == envVarType;
-
-  @override
-  final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Result of ACP initialization.
@@ -952,22 +812,16 @@ final class AcpInitializeResult implements AcpExtensible {
   bool get supportsSteering {
     final steering = meta['steering'] ?? agentCapabilities.meta['steering'];
     if (steering case {'supported': true} || true) {
-      final fallback = AcpJson.objectField(extensions, 'agentInfo');
-      final name =
-          agentInfo?.name ?? AcpJson.string(fallback ?? const {}, 'name');
+      final name = agentInfo?.name;
       final minimum = name == null ? null : kAgentAcpSteeringMinVersions[name];
       if (minimum == null) return true;
-      final version = agentInfo?.version ?? fallback?['version'];
-      return version is String &&
+      final version = agentInfo?.version;
+      return version != null &&
           parseAgentVersion(version) == version &&
           compareAgentVersions(version, minimum) >= 0;
     }
     return false;
   }
-
-  /// Whether this adapter supports native mid-turn steering, either through
-  /// `_session/steering` or ACP v2 concurrent `session/prompt`.
-  bool get supportsNativeSteering => supportsSteering || isV2;
 
   /// Negotiated ACP major version.
   final int protocolVersion;
@@ -1064,43 +918,6 @@ final class AcpSessionInfo implements AcpExtensible {
 
   @override
   final AcpJsonMap extensions;
-
-  /// Encodes this session summary.
-  AcpJsonMap toJson() => <String, Object?>{
-    'sessionId': sessionId,
-    'cwd': cwd,
-    if (additionalDirectories.isNotEmpty)
-      'additionalDirectories': additionalDirectories,
-    if (title != null) 'title': title,
-    if (updatedAt != null) 'updatedAt': updatedAt,
-    if (archived != null) 'archived': archived,
-    if (meta.isNotEmpty) '_meta': meta,
-    ...extensions,
-  };
-
-  /// Returns a copy with selected fields replaced.
-  AcpSessionInfo copyWith({
-    String? sessionId,
-    String? cwd,
-    List<String>? additionalDirectories,
-    String? title,
-    bool clearTitle = false,
-    Object? updatedAt,
-    bool clearUpdatedAt = false,
-    bool? archived,
-    bool clearArchived = false,
-    AcpJsonMap? meta,
-    AcpJsonMap? extensions,
-  }) => AcpSessionInfo(
-    sessionId: sessionId ?? this.sessionId,
-    cwd: cwd ?? this.cwd,
-    additionalDirectories: additionalDirectories ?? this.additionalDirectories,
-    title: clearTitle ? null : (title ?? this.title),
-    updatedAt: clearUpdatedAt ? null : (updatedAt ?? this.updatedAt),
-    archived: clearArchived ? null : (archived ?? this.archived),
-    meta: meta ?? this.meta,
-    extensions: extensions ?? this.extensions,
-  );
 
   @override
   bool operator ==(Object other) =>
@@ -1638,10 +1455,10 @@ final class AcpUnknownConfigOption extends AcpSessionConfigOption {
 }
 
 AcpSessionModeState? _modeStateFromProviderMeta(AcpJsonMap meta) {
-  final config = AcpJson.objectField(meta, 'x.ai/sessionConfig');
-  final rawOptions = config == null
-      ? null
-      : AcpJson.listField(config, 'options');
+  final config =
+      AcpJson.objectField(meta, 'x.ai/sessionConfig') ??
+      const <String, Object?>{};
+  final rawOptions = AcpJson.listField(config, 'options');
   if (rawOptions == null) {
     return null;
   }
@@ -1681,7 +1498,7 @@ AcpSessionModeState? _modeStateFromProviderMeta(AcpJsonMap meta) {
   return AcpSessionModeState(
     currentModeId: selectedId ?? modes.first.id,
     availableModes: List<AcpSessionMode>.unmodifiable(modes),
-    meta: config == null ? const <String, Object?>{} : AcpJson.meta(config),
+    meta: AcpJson.meta(config),
   );
 }
 
@@ -1829,7 +1646,7 @@ extension type const AcpAuthState(String value) {
 /// An account an agent reports for display in `auth/status`.
 ///
 /// Names and email addresses are user data: show them, never log them.
-final class AcpAuthAccount implements AcpExtensible {
+final class AcpAuthAccount {
   /// Creates an account summary.
   const AcpAuthAccount({
     required this.label,
@@ -1838,8 +1655,6 @@ final class AcpAuthAccount implements AcpExtensible {
     this.name,
     this.email,
     this.organization,
-    this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses an account summary.
@@ -1850,15 +1665,6 @@ final class AcpAuthAccount implements AcpExtensible {
     name: AcpJson.string(json, 'name'),
     email: AcpJson.string(json, 'email'),
     organization: AcpJson.string(json, 'organization'),
-    meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const [
-      'label',
-      'description',
-      'active',
-      'name',
-      'email',
-      'organization',
-    ]),
   );
 
   /// Display label, for example the provider or account kind.
@@ -1878,22 +1684,14 @@ final class AcpAuthAccount implements AcpExtensible {
 
   /// Organization the account belongs to.
   final String? organization;
-
-  @override
-  final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Result of `auth/status` and payload of `auth/status_update` (unstable).
-final class AcpAuthStatus implements AcpExtensible {
+final class AcpAuthStatus {
   /// Creates an auth status.
   const AcpAuthStatus({
     required this.state,
     this.accounts = const <AcpAuthAccount>[],
-    this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses an auth status.
@@ -1906,8 +1704,6 @@ final class AcpAuthStatus implements AcpExtensible {
       ))
         if (account.label.isNotEmpty) account,
     ]),
-    meta: AcpJson.meta(json),
-    extensions: AcpJson.extensions(json, const ['state', 'accounts']),
   );
 
   /// Whether sessions can start without signing in.
@@ -1915,12 +1711,6 @@ final class AcpAuthStatus implements AcpExtensible {
 
   /// Configured accounts, for display only.
   final List<AcpAuthAccount> accounts;
-
-  @override
-  final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Whether the agent holds a session in memory (unstable `session/status`).
@@ -1939,13 +1729,11 @@ extension type const AcpSessionStatus(String value) {
 /// Options a session would start with (unstable `session/options`).
 ///
 /// A snapshot: the session setup response is authoritative.
-final class AcpSessionOptions implements AcpExtensible {
+final class AcpSessionOptions {
   /// Creates session options.
   const AcpSessionOptions({
     this.modes,
     this.configOptions = const <AcpSessionConfigOption>[],
-    this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a `session/options` response.
@@ -1960,8 +1748,6 @@ final class AcpSessionOptions implements AcpExtensible {
         json['configOptions'],
         AcpSessionConfigOption.fromJson,
       ),
-      meta: meta,
-      extensions: AcpJson.extensions(json, const ['modes', 'configOptions']),
     );
   }
 
@@ -1970,12 +1756,6 @@ final class AcpSessionOptions implements AcpExtensible {
 
   /// Config options a new session would start with.
   final List<AcpSessionConfigOption> configOptions;
-
-  @override
-  final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// Where an agent currently sends one provider's LLM requests (unstable).
@@ -1993,15 +1773,13 @@ final class AcpProviderConfig {
 /// One configurable LLM provider from `providers/list` (unstable).
 ///
 /// `providers/list` never returns headers, so secrets stay client-side.
-final class AcpProviderInfo implements AcpExtensible {
+final class AcpProviderInfo {
   /// Creates provider information.
   const AcpProviderInfo({
     required this.providerId,
     this.supported = const <String>[],
     this.required = false,
     this.current,
-    this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses provider information.
@@ -2016,13 +1794,6 @@ final class AcpProviderInfo implements AcpExtensible {
       current: apiType == null || baseUrl == null
           ? null
           : AcpProviderConfig(apiType: apiType, baseUrl: baseUrl),
-      meta: AcpJson.meta(json),
-      extensions: AcpJson.extensions(json, const [
-        'providerId',
-        'supported',
-        'required',
-        'current',
-      ]),
     );
   }
 
@@ -2040,12 +1811,6 @@ final class AcpProviderInfo implements AcpExtensible {
 
   /// Whether the provider is turned off.
   bool get disabled => current == null;
-
-  @override
-  final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 /// How the agent handled a mid-turn message.
@@ -2227,15 +1992,13 @@ final class AcpTokenUsage implements AcpExtensible {
 }
 
 /// Result of a prompt turn (blocking in v1, async insertion ack in v2).
-final class AcpPromptResult implements AcpExtensible {
+final class AcpPromptResult {
   /// Creates a prompt result.
   const AcpPromptResult({
     required this.stopReason,
     this.isAsyncAck = false,
     this.messageId,
     this.usage,
-    this.meta = const <String, Object?>{},
-    this.extensions = const <String, Object?>{},
   });
 
   /// Parses a prompt result.
@@ -2258,12 +2021,6 @@ final class AcpPromptResult implements AcpExtensible {
       isAsyncAck: isAsyncAck,
       messageId: AcpJson.identifier(json, 'messageId'),
       usage: AcpTokenUsage.tryFromJson(json['usage']),
-      meta: AcpJson.meta(json),
-      extensions: AcpJson.extensions(json, const [
-        'stopReason',
-        'messageId',
-        'usage',
-      ]),
     );
   }
 
@@ -2280,12 +2037,6 @@ final class AcpPromptResult implements AcpExtensible {
 
   /// Optional per-turn token usage summary reported with the prompt result.
   final AcpTokenUsage? usage;
-
-  @override
-  final AcpJsonMap meta;
-
-  @override
-  final AcpJsonMap extensions;
 }
 
 bool _supportsCapability(AcpJsonMap json, String key) =>

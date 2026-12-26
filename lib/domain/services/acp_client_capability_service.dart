@@ -182,17 +182,13 @@ bool _isCanonicalPathWithinRoot(
 final class AcpSftpRemoteFileSystem implements AcpRemoteFileSystem {
   /// Creates an SFTP-backed filesystem.
   ///
-  /// When [remoteIsWindows] is omitted, Windows path semantics are inferred
-  /// only for input paths matching a Windows drive root (`C:/...` or `/C:/...`).
-  AcpSftpRemoteFileSystem(this._sftp, {this.remoteIsWindows});
+  /// Windows path semantics are inferred only for input paths matching a
+  /// Windows drive root (`C:/...` or `/C:/...`).
+  AcpSftpRemoteFileSystem(this._sftp);
 
   final Future<SftpClient> Function() _sftp;
 
-  /// Optional explicit remote OS path style override.
-  final bool? remoteIsWindows;
-
-  bool _isPosixFor(String inputPath) =>
-      !(remoteIsWindows ?? _isAcpWindowsDrivePath(inputPath));
+  bool _isPosixFor(String inputPath) => !_isAcpWindowsDrivePath(inputPath);
 
   @override
   Future<String> canonicalizeExistingPath(String path) async {
@@ -391,7 +387,6 @@ final class AcpSshTerminalExecutor implements AcpTerminalExecutor {
     this._session, {
     required this.remoteIsWindows,
     required this.openTimeout,
-    this.killGrace = const Duration(seconds: 2),
   });
 
   final Future<SshSession> Function() _session;
@@ -402,16 +397,11 @@ final class AcpSshTerminalExecutor implements AcpTerminalExecutor {
   /// Deadline for opening a terminal command channel.
   final Duration openTimeout;
 
-  /// How long a killed process gets to exit after each signal before the
-  /// next escalation step.
-  final Duration killGrace;
-
   @override
   Future<AcpTerminalProcess> start(String command) async {
     try {
       return _SshAcpTerminalProcess(
         await openSshExec((await _session()).execute(command), openTimeout),
-        killGrace,
       );
     } on TimeoutException {
       throw const AcpClientCapabilityException(
@@ -653,28 +643,14 @@ final class AcpClientCapabilityService {
     required this.terminalExecutor,
     required List<String> allowedRoots,
     required this.registry,
-    AcpPermissionPolicy? permissionPolicy,
-    bool autoApprovePermissions = false,
-    this.remoteIsWindows,
+    this.permissionPolicy = AcpPermissionPolicy.ask,
     AcpMcpOverAcpBridge? mcpBridge,
     this.limits = const AcpClientCapabilityLimits(),
     DiagnosticsLogger? diagnostics,
     this.unpresentedElicitationTimeout = const Duration(seconds: 10),
   }) : allowedRoots = List<String>.unmodifiable(allowedRoots),
-       permissionPolicy =
-           permissionPolicy ??
-           (autoApprovePermissions
-               ? AcpPermissionPolicy.yolo
-               : AcpPermissionPolicy.ask),
        _mcpBridge = mcpBridge,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
-
-  /// Explicit remote host OS path style override, if known.
-  ///
-  /// When `null`, inferred from [terminalExecutor] (if an
-  /// [AcpSshTerminalExecutor]) or from whether all allowed workspace roots for
-  /// the session use Windows drive syntax.
-  final bool? remoteIsWindows;
 
   /// How long a request-scoped elicitation may wait for any session view to
   /// mirror [registry] before it is answered `cancel` instead of hanging.
@@ -698,8 +674,6 @@ final class AcpClientCapabilityService {
   final Map<String, int> _sessionRootRevisions = <String, int>{};
 
   bool _isPosixForSession(String sessionId) {
-    final override = remoteIsWindows;
-    if (override != null) return !override;
     final executor = terminalExecutor;
     if (executor is AcpSshTerminalExecutor) {
       return !executor.remoteIsWindows;
@@ -785,14 +759,6 @@ final class AcpClientCapabilityService {
   /// Default permission policy for sessions sharing this bridge.
   final AcpPermissionPolicy permissionPolicy;
 
-  /// Whether the user explicitly enabled YOLO behavior for this host launch.
-  ///
-  /// Permission requests choose `allow_once` only (never `allow_always`), never
-  /// auto-approve `interaction_*` questions, and file writes still pass all
-  /// normal path and size validation before writing.
-  bool get autoApprovePermissions =>
-      permissionPolicy == AcpPermissionPolicy.yolo;
-
   final Map<String, AcpPermissionPolicy> _sessionPermissionPolicies =
       <String, AcpPermissionPolicy>{};
   final AcpToolCallPathTracker _toolCallPathTracker = AcpToolCallPathTracker();
@@ -807,15 +773,6 @@ final class AcpClientCapabilityService {
     _sessionPermissionPolicies[sessionId] = policy;
     _sessionPolicyRevisions[sessionId] = ++_stateRevision;
   }
-
-  /// Overrides Ask/YOLO behavior for one ACP session sharing this bridge.
-  void setSessionAutoApprovePermissions(
-    String sessionId, {
-    required bool enabled,
-  }) => setSessionPermissionPolicy(
-    sessionId,
-    enabled ? AcpPermissionPolicy.yolo : AcpPermissionPolicy.ask,
-  );
 
   /// Whether other devices may be attached to this bridge at the same time,
   /// each with chats of its own. Set by whoever attaches this service.
@@ -850,17 +807,6 @@ final class AcpClientCapabilityService {
         update,
         isPosix: _isPosixForSession(sessionId),
       );
-
-  /// Records an incremental `tool_call_content_chunk` for fail-closed workspace
-  /// containment evaluation under [AcpPermissionPolicy.autoAcceptEdits].
-  void observeToolCallContentChunk(
-    String sessionId,
-    AcpToolCallContentChunkUpdate update,
-  ) => _toolCallPathTracker.observeContentChunk(
-    sessionId,
-    update,
-    isPosix: _isPosixForSession(sessionId),
-  );
 
   /// Clears tracked tool-call metadata for [sessionId] (such as an ended
   /// child or synthetic `copilot-task:*` session) without cancelling terminals
@@ -1819,11 +1765,6 @@ final class AcpClientCapabilityService {
 
   Future<void> _writeFile(String path, String content) async {
     final bytes = Uint8List.fromList(utf8.encode(content));
-    if (bytes.length > limits.maxWriteBytes) {
-      throw const AcpLimitExceededException(
-        'Write exceeds the configured limit',
-      );
-    }
     await fileSystem!.write(path, bytes).timeout(limits.fileTimeout);
   }
 
@@ -1874,11 +1815,6 @@ final class AcpClientCapabilityService {
     final outputLimit = requestedOutputLimit == null
         ? limits.maxTerminalOutputBytes
         : min(requestedOutputLimit, limits.maxTerminalOutputBytes);
-    if (outputLimit <= 0) {
-      throw const AcpLimitExceededException(
-        'Terminal command exceeds the limit',
-      );
-    }
     final remoteCommand = buildAcpRemoteTerminalCommand(
       command: command,
       arguments: arguments,
@@ -2133,10 +2069,13 @@ String buildAcpRemoteTerminalCommand({
 }
 
 final class _SshAcpTerminalProcess implements AcpTerminalProcess {
-  _SshAcpTerminalProcess(this._session, this._killGrace);
+  _SshAcpTerminalProcess(this._session);
+
+  /// How long a killed process gets to exit after each signal before the
+  /// next escalation step.
+  static const _killGrace = Duration(seconds: 2);
 
   final SSHSession _session;
-  final Duration _killGrace;
   Future<void>? _killing;
 
   @override
@@ -2193,29 +2132,25 @@ final class _ManagedAcpTerminal {
   final Queue<Uint8List> _outputChunks = Queue<Uint8List>();
   late final StreamSubscription<List<int>> _stdoutSubscription;
   late final StreamSubscription<List<int>> _stderrSubscription;
-  Completer<AcpTerminalExitStatus>? _exit;
+  final _exit = Completer<AcpTerminalExitStatus>();
   AcpTerminalExitStatus? _exitStatus;
   Timer? lifetimeTimer;
   var _truncated = false;
   var _outputLength = 0;
   var _headOffset = 0;
-  var _started = false;
   var _released = false;
 
   void start({required void Function() onExit}) {
-    if (_started) return;
-    _started = true;
     _stdoutSubscription = _process.stdout.listen(_append, onError: (_) {});
     _stderrSubscription = _process.stderr.listen(_append, onError: (_) {});
-    _exit = Completer<AcpTerminalExitStatus>();
     unawaited(() async {
       try {
         final status = await _process.waitForExit();
         _exitStatus = status;
-        if (!_exit!.isCompleted) _exit!.complete(status);
+        if (!_exit.isCompleted) _exit.complete(status);
       } on Object {
         _exitStatus = const AcpTerminalExitStatus();
-        if (!_exit!.isCompleted) _exit!.complete(_exitStatus);
+        if (!_exit.isCompleted) _exit.complete(_exitStatus);
       } finally {
         _publishDisplay();
         onExit();
@@ -2265,10 +2200,8 @@ final class _ManagedAcpTerminal {
   AcpJsonMap output() => <String, Object?>{
     'output': _outputText(),
     'truncated': _truncated,
-    if (_exit?.isCompleted ?? false) 'exitStatus': _exitStatusJson(),
+    if (_exit.isCompleted) 'exitStatus': _exitStatus!.toJson(),
   };
-
-  AcpJsonMap _exitStatusJson() => _exitStatus!.toJson();
 
   void _publishDisplay({bool startCooldown = false}) {
     _displayTimer?.cancel();
@@ -2349,14 +2282,14 @@ final class _ManagedAcpTerminal {
         : bytes.length;
   }
 
-  Future<AcpTerminalExitStatus> wait() => _exit!.future;
+  Future<AcpTerminalExitStatus> wait() => _exit.future;
 
   Future<void> kill() async {
-    if (_exit!.isCompleted) return;
+    if (_exit.isCompleted) return;
     await _process.kill();
     // An abandoned process may never report; settle local waiters anyway.
-    if (!_exit!.isCompleted) {
-      _exit!.complete(_exitStatus = const AcpTerminalExitStatus());
+    if (!_exit.isCompleted) {
+      _exit.complete(_exitStatus = const AcpTerminalExitStatus());
       _publishDisplay();
     }
   }

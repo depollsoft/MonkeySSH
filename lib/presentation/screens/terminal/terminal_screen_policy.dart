@@ -49,8 +49,6 @@ String describeTerminalConnectionState(
       return 'Connecting';
     case SshConnectionState.authenticating:
       return 'Authenticating';
-    case SshConnectionState.reconnecting:
-      return 'Reconnecting';
     case SshConnectionState.error:
       return 'Connection error';
     case SshConnectionState.disconnected:

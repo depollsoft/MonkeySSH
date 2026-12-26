@@ -74,18 +74,6 @@ const String kAcpPastedTextMimeType =
 /// Opens a fresh byte stream for a local attachment.
 typedef AcpAttachmentStreamFactory = Stream<List<int>> Function();
 
-/// The source category of an attachment candidate.
-enum AcpAttachmentSourceKind {
-  /// Bytes already held in volatile memory.
-  memory,
-
-  /// A local file that is read only when a prompt is prepared.
-  localFile,
-
-  /// A remote file selected through SFTP.
-  remoteFile,
-}
-
 /// A possible attachment selected by the user.
 @immutable
 sealed class AcpAttachmentCandidate {
@@ -134,9 +122,6 @@ sealed class AcpAttachmentCandidate {
   /// A share approved only for an unsent inline draft cannot be uploaded
   /// through the generic composer retry.
   bool get inlineOnly => false;
-
-  /// Attachment source category.
-  AcpAttachmentSourceKind get sourceKind;
 }
 
 /// An attachment backed by volatile in-memory bytes.
@@ -172,9 +157,6 @@ final class AcpMemoryAttachmentCandidate extends AcpAttachmentCandidate {
 
   /// Read-only attachment bytes.
   Uint8List get bytes => _bytes;
-
-  @override
-  AcpAttachmentSourceKind get sourceKind => AcpAttachmentSourceKind.memory;
 }
 
 /// A lazily read local-file attachment.
@@ -199,9 +181,6 @@ final class AcpLocalFileAttachmentCandidate extends AcpAttachmentCandidate {
   /// A saved composer draft keeps this reference so the attachment can be
   /// offered again after the app restarts. It is never sent to the agent.
   final String? localPath;
-
-  @override
-  AcpAttachmentSourceKind get sourceKind => AcpAttachmentSourceKind.localFile;
 }
 
 /// A remote SFTP file attachment.
@@ -217,9 +196,6 @@ final class AcpRemoteFileAttachmentCandidate extends AcpAttachmentCandidate {
 
   /// Absolute remote path reported by SFTP.
   final String remotePath;
-
-  @override
-  AcpAttachmentSourceKind get sourceKind => AcpAttachmentSourceKind.remoteFile;
 }
 
 /// Explicit fallback selected for a local attachment.

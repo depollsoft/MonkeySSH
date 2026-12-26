@@ -7,7 +7,6 @@
 library;
 
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
@@ -30,6 +29,7 @@ import '../../domain/services/remote_file_service.dart'
 import '../../domain/services/shell_quoting.dart';
 import '../../domain/services/ssh_exec_queue.dart' show closeAbandonedSshExec;
 import '../../domain/services/ssh_service.dart';
+import '../../domain/services/terminal_parse_backlog.dart';
 import '../../domain/services/windows_remote_powershell.dart';
 import '../models/acp_timeline.dart';
 import 'acp_turn_recovery.dart';
@@ -79,7 +79,7 @@ const _trimMarker = '[Earlier output trimmed]\n';
 String _boundedOutput(String output) {
   if (output.length <= _maxTranscriptChars) return output;
   var start = output.length - _maxTranscriptChars + _trimMarker.length;
-  if (AcpInlineTerminalSession._isHighSurrogate(output.codeUnitAt(start - 1))) {
+  if (isHighSurrogate(output.codeUnitAt(start - 1))) {
     start++;
   }
   return '$_trimMarker${output.substring(start)}';
@@ -483,9 +483,7 @@ class AcpInlineTerminalSession extends ChangeNotifier {
   AcpInlineTerminalProcess? _process;
   ByteConversionSink? _decodeSink;
   StreamSubscription<List<int>>? _outputSubscription;
-  final Queue<String> _parseBacklog = Queue<String>();
-  int _parseBacklogChars = 0;
-  int _parseBacklogOffset = 0;
+  final _parseBacklog = TerminalParseBacklog();
   bool _outputPausedForBackpressure = false;
   bool _settledResizeNotifyScheduled = false;
   final _scratchCell = CellData.empty();
@@ -783,7 +781,6 @@ class AcpInlineTerminalSession extends ChangeNotifier {
       _checkpointTimer ??= Timer(const Duration(seconds: 2), _checkpoint);
     }
     _parseBacklog.add(text);
-    _parseBacklogChars += text.length;
     _syncOutputBackpressure();
     if (_parsePumpTimer == null) {
       _pumpParseBacklog();
@@ -799,10 +796,7 @@ class AcpInlineTerminalSession extends ChangeNotifier {
     }
     final stopwatch = Stopwatch()..start();
     while (_parseBacklog.isNotEmpty) {
-      final slice = _takeParseSlice();
-      if (slice.isNotEmpty) {
-        terminal.write(slice);
-      }
+      terminal.write(_parseBacklog.takeSlice(_parseSliceMaxChars));
       if (stopwatch.elapsedMicroseconds >= _parseFrameBudgetMicros) {
         break;
       }
@@ -813,40 +807,11 @@ class AcpInlineTerminalSession extends ChangeNotifier {
     }
   }
 
-  String _takeParseSlice() {
-    final first = _parseBacklog.first;
-    final available = first.length - _parseBacklogOffset;
-    if (available <= _parseSliceMaxChars) {
-      _parseBacklog.removeFirst();
-      final slice = _parseBacklogOffset == 0
-          ? first
-          : first.substring(_parseBacklogOffset);
-      _parseBacklogOffset = 0;
-      _parseBacklogChars -= slice.length;
-      return slice;
-    }
-    var end = _parseBacklogOffset + _parseSliceMaxChars;
-    // Never split a UTF-16 surrogate pair across separate terminal.write calls.
-    if (end < first.length && _isHighSurrogate(first.codeUnitAt(end - 1))) {
-      end -= 1;
-    }
-    final slice = first.substring(_parseBacklogOffset, end);
-    _parseBacklogOffset = end;
-    _parseBacklogChars -= slice.length;
-    return slice;
-  }
-
-  static bool _isHighSurrogate(int codeUnit) =>
-      codeUnit >= 0xD800 && codeUnit <= 0xDBFF;
-
   void _drainParseBacklogSync() {
     _parsePumpTimer?.cancel();
     _parsePumpTimer = null;
     while (_parseBacklog.isNotEmpty && !_disposed) {
-      final slice = _takeParseSlice();
-      if (slice.isNotEmpty) {
-        terminal.write(slice);
-      }
+      terminal.write(_parseBacklog.takeSlice(_parseSliceMaxChars));
     }
     _syncOutputBackpressure();
   }
@@ -855,18 +820,16 @@ class AcpInlineTerminalSession extends ChangeNotifier {
     _parsePumpTimer?.cancel();
     _parsePumpTimer = null;
     _parseBacklog.clear();
-    _parseBacklogChars = 0;
-    _parseBacklogOffset = 0;
     _outputPausedForBackpressure = false;
   }
 
   void _syncOutputBackpressure() {
     if (!_outputPausedForBackpressure &&
-        _parseBacklogChars >= _backpressureHighWaterChars) {
+        _parseBacklog.pendingChars >= _backpressureHighWaterChars) {
       _outputPausedForBackpressure = true;
       _outputSubscription?.pause();
     } else if (_outputPausedForBackpressure &&
-        _parseBacklogChars <= _backpressureLowWaterChars) {
+        _parseBacklog.pendingChars <= _backpressureLowWaterChars) {
       _outputPausedForBackpressure = false;
       _outputSubscription?.resume();
     }
@@ -1055,7 +1018,6 @@ class AcpInlineTerminalRegistry extends ChangeNotifier {
     required String command,
     required AcpInlineTerminalProcessStarter start,
     String? cwd,
-    String? anchorEntryId,
     List<AcpTimelineEntry> entries = const [],
     bool sendToAgent = false,
   }) {
@@ -1077,7 +1039,7 @@ class AcpInlineTerminalRegistry extends ChangeNotifier {
             sendToAgent: sendToAgent,
             command: command,
             cwd: cwd,
-            anchorEntryId: anchorEntryId ?? anchor?.id,
+            anchorEntryId: anchor?.id,
             start: start,
             fallbackStartDelay: fallbackStartDelay,
           )
@@ -1098,7 +1060,7 @@ class AcpInlineTerminalRegistry extends ChangeNotifier {
     if (from.acpSessionId.isNotEmpty ||
         to.acpSessionId.isEmpty ||
         from.bridge != to.bridge ||
-        from.provider != to.provider) {
+        from.providerId != to.providerId) {
       return;
     }
     _opened.remove(from.value);
@@ -1218,13 +1180,6 @@ final acpInlineTerminalsProvider = Provider<AcpInlineTerminalRegistry>((ref) {
   });
   return registry;
 });
-
-/// Finds the conversation entry ID that a newly launched inline terminal
-/// should anchor after, skipping trailing plan/usage/status metadata and
-/// queued prompts so the terminal stays in chronological order as later turns
-/// arrive.
-String? resolveAcpInlineTerminalAnchorId(List<AcpTimelineEntry> entries) =>
-    entries.where(_isConversationEntry).lastOrNull?.id;
 
 bool _isConversationEntry(AcpTimelineEntry entry) => switch (entry) {
   AcpUsageEntry() ||

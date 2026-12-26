@@ -26,14 +26,7 @@ class WifiNetworkService {
   /// `network_info_plus` returns SSIDs on Android, iOS, macOS, Windows
   /// (via Win32 WLAN APIs), and Linux (via NetworkManager over D-Bus). Web
   /// is the only unsupported target and falls through to `null`.
-  static bool get isSupported {
-    if (kIsWeb) return false;
-    return defaultTargetPlatform == TargetPlatform.android ||
-        defaultTargetPlatform == TargetPlatform.iOS ||
-        defaultTargetPlatform == TargetPlatform.macOS ||
-        defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.linux;
-  }
+  static bool get isSupported => !kIsWeb;
 
   /// Whether SSID detection requires a runtime location-permission grant via
   /// [AppPermissionService] on the current platform.
@@ -176,7 +169,7 @@ String? encodeSkipJumpHostSsids(Iterable<String> ssids) {
   final cleaned = <String>[];
   final seen = <String>{};
   for (final ssid in ssids) {
-    final sanitized = _sanitizeSsidForStorage(ssid);
+    final sanitized = sanitizeSsidInput(ssid);
     if (sanitized.isEmpty) continue;
     if (seen.add(sanitized)) {
       cleaned.add(sanitized);
@@ -186,12 +179,9 @@ String? encodeSkipJumpHostSsids(Iterable<String> ssids) {
   return cleaned.join('\n');
 }
 
-String _sanitizeSsidForStorage(String raw) =>
-    _stripInvisibleCharacters(raw).trim();
-
 /// Public helper used by UI code to normalize manual SSID entry to the same
 /// rules the storage layer applies (strip invisibles + trim).
-String sanitizeSsidInput(String raw) => _sanitizeSsidForStorage(raw);
+String sanitizeSsidInput(String raw) => _stripInvisibleCharacters(raw).trim();
 
 /// Decodes the stored SSID list back into a list of unique entries.
 ///
@@ -203,7 +193,7 @@ List<String> decodeSkipJumpHostSsids(String? stored) {
   final result = <String>[];
   final seen = <String>{};
   for (final line in stored.split('\n')) {
-    final sanitized = _sanitizeSsidForStorage(line);
+    final sanitized = sanitizeSsidInput(line);
     if (sanitized.isEmpty) continue;
     if (seen.add(sanitized)) {
       result.add(sanitized);

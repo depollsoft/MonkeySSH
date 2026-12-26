@@ -12,6 +12,9 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 class _MockSshClient extends Mock implements SSHClient {
   @override
+  bool get isClosed => false;
+
+  @override
   Future<void> close() async {}
 }
 

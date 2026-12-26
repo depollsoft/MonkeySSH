@@ -658,10 +658,8 @@ abstract class _AsyncSettingsNotifier<T> extends Notifier<T> {
   bool _disposed = false;
   Future<void>? _initialization;
   var _stateRevision = 0;
-
-  SettingsService get _settingsService => _settings;
-
-  bool get _isDisposed => _disposed;
+  Future<void> _writeChain = Future<void>.value();
+  int _latestWriteToken = 0;
 
   T get _defaultValue;
 
@@ -714,6 +712,24 @@ abstract class _AsyncSettingsNotifier<T> extends Notifier<T> {
     _stateRevision++;
     state = value;
   }
+
+  /// Publishes [value] at once and saves it with [write]. Writes run in
+  /// order, and one that a newer choice overtook is skipped.
+  Future<void> _publishThenPersist(
+    T value,
+    Future<void> Function() write,
+  ) async {
+    _setPersistedState(value);
+    final writeToken = ++_latestWriteToken;
+    final nextWrite = _writeChain.catchError((Object _) {}).then((_) async {
+      if (_disposed || writeToken != _latestWriteToken) {
+        return;
+      }
+      await write();
+    });
+    _writeChain = nextWrite;
+    await nextWrite;
+  }
 }
 
 /// Notifier for a boolean setting backed by [SettingsService].
@@ -738,7 +754,7 @@ class BooleanSettingsNotifier extends _AsyncSettingsNotifier<bool> {
 
   /// Persists whether this setting is enabled.
   Future<void> setEnabled({required bool enabled}) async {
-    await _settingsService.setBool(_key, value: enabled);
+    await _settings.setBool(_key, value: enabled);
     _setPersistedState(enabled);
   }
 }
@@ -784,7 +800,7 @@ class AgentWindowModePreferenceNotifier
 
   /// Persists the default used by ordinary taps on ACP-capable agents.
   Future<void> setPreference(AgentWindowModePreference preference) async {
-    await _settingsService.setString(
+    await _settings.setString(
       SettingKeys.agentWindowModePreference,
       preference.storageValue,
     );
@@ -822,7 +838,7 @@ class ThemeModeNotifier extends _AsyncSettingsNotifier<ThemeMode> {
       ThemeMode.dark => 'dark',
       ThemeMode.system => 'system',
     };
-    await _settingsService.setString(SettingKeys.themeMode, value);
+    await _settings.setString(SettingKeys.themeMode, value);
     _setPersistedState(mode);
   }
 
@@ -837,18 +853,11 @@ class ThemeModeNotifier extends _AsyncSettingsNotifier<ThemeMode> {
 final themeModeNotifierProvider =
     NotifierProvider<ThemeModeNotifier, ThemeMode>(ThemeModeNotifier.new);
 
-/// Notifier for terminal themes applying to app chrome.
-class TerminalThemesApplyToAppNotifier extends BooleanSettingsNotifier {
-  /// Creates the notifier for [SettingKeys.terminalThemesApplyToApp].
-  TerminalThemesApplyToAppNotifier()
-    : super(SettingKeys.terminalThemesApplyToApp, defaultValue: true);
-}
-
 /// Provider for terminal themes applying to app chrome with write capability.
-final terminalThemesApplyToAppNotifierProvider =
-    NotifierProvider<TerminalThemesApplyToAppNotifier, bool>(
-      TerminalThemesApplyToAppNotifier.new,
-    );
+final terminalThemesApplyToAppNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.terminalThemesApplyToApp,
+  defaultValue: true,
+);
 
 /// Smallest terminal and native-chat font size the app supports.
 const minFontSize = 8.0;
@@ -864,9 +873,6 @@ double clampFontSize(num size) => size.isFinite
 
 /// Notifier for font size with write capability.
 class FontSizeNotifier extends _AsyncSettingsNotifier<double> {
-  Future<void> _writeChain = Future<void>.value();
-  int _latestWriteToken = 0;
-
   @override
   double get _defaultValue => 14;
 
@@ -886,16 +892,10 @@ class FontSizeNotifier extends _AsyncSettingsNotifier<double> {
   /// Set the font size, clamped to the supported range.
   Future<void> setFontSize(double requestedSize) async {
     final size = clampFontSize(requestedSize);
-    _setPersistedState(size);
-    final writeToken = ++_latestWriteToken;
-    final nextWrite = _writeChain.catchError((Object _) {}).then((_) async {
-      if (_isDisposed || writeToken != _latestWriteToken) {
-        return;
-      }
-      await _settingsService.setInt(SettingKeys.terminalFontSize, size.round());
-    });
-    _writeChain = nextWrite;
-    await nextWrite;
+    await _publishThenPersist(
+      size,
+      () => _settings.setInt(SettingKeys.terminalFontSize, size.round()),
+    );
   }
 }
 
@@ -920,7 +920,7 @@ class FontFamilyNotifier extends _AsyncSettingsNotifier<String> {
 
   /// Set the font family.
   Future<void> setFontFamily(String family) async {
-    await _settingsService.setString(SettingKeys.terminalFont, family);
+    await _settings.setString(SettingKeys.terminalFont, family);
     _setPersistedState(family);
   }
 }
@@ -946,7 +946,7 @@ class AutoLockTimeoutNotifier extends _AsyncSettingsNotifier<int> {
 
   /// Set the auto-lock timeout in minutes.
   Future<void> setTimeout(int minutes) async {
-    await _settingsService.setInt(SettingKeys.autoLockTimeout, minutes);
+    await _settings.setInt(SettingKeys.autoLockTimeout, minutes);
     _setPersistedState(minutes);
   }
 }
@@ -955,53 +955,24 @@ class AutoLockTimeoutNotifier extends _AsyncSettingsNotifier<int> {
 final autoLockTimeoutNotifierProvider =
     NotifierProvider<AutoLockTimeoutNotifier, int>(AutoLockTimeoutNotifier.new);
 
-/// Notifier for mux window close confirmations.
-class ConfirmMuxWindowCloseNotifier extends BooleanSettingsNotifier {
-  /// Creates the notifier for [SettingKeys.confirmMuxWindowClose].
-  ConfirmMuxWindowCloseNotifier()
-    : super(SettingKeys.confirmMuxWindowClose, defaultValue: true);
-}
-
 /// Provider for mux window close confirmations.
-final confirmMuxWindowCloseNotifierProvider =
-    NotifierProvider<ConfirmMuxWindowCloseNotifier, bool>(
-      ConfirmMuxWindowCloseNotifier.new,
-    );
+final confirmMuxWindowCloseNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.confirmMuxWindowClose,
+  defaultValue: true,
+);
 
 /// Notifier for large-screen mux sidebar expansion with optimistic updates
 /// and serialized persistence.
-class MuxSidebarExpandedNotifier extends _AsyncSettingsNotifier<bool> {
-  Future<void> _writeChain = Future<void>.value();
-  int _latestWriteToken = 0;
-
-  @override
-  bool get _defaultValue => false;
-
-  @override
-  bool? _tryLoadSync(SettingsService settings) => settings.isPreloaded
-      ? settings.peekBool(SettingKeys.muxSidebarExpanded)
-      : null;
-
-  @override
-  Future<bool> _loadValue(SettingsService settings) =>
-      settings.getBool(SettingKeys.muxSidebarExpanded);
+class MuxSidebarExpandedNotifier extends BooleanSettingsNotifier {
+  /// Creates the notifier for the mux sidebar setting.
+  MuxSidebarExpandedNotifier()
+    : super(SettingKeys.muxSidebarExpanded, defaultValue: false);
 
   /// Persists whether the large-screen mux sidebar should stay expanded.
-  Future<void> setExpanded({required bool expanded}) async {
-    _setPersistedState(expanded);
-    final writeToken = ++_latestWriteToken;
-    final nextWrite = _writeChain.catchError((Object _) {}).then((_) async {
-      if (_isDisposed || writeToken != _latestWriteToken) {
-        return;
-      }
-      await _settingsService.setBool(
-        SettingKeys.muxSidebarExpanded,
-        value: expanded,
-      );
-    });
-    _writeChain = nextWrite;
-    await nextWrite;
-  }
+  Future<void> setExpanded({required bool expanded}) => _publishThenPersist(
+    expanded,
+    () => _settings.setBool(_key, value: expanded),
+  );
 }
 
 /// Provider for large-screen mux sidebar expansion with write capability.
@@ -1026,7 +997,7 @@ class CursorStyleNotifier extends _AsyncSettingsNotifier<String> {
 
   /// Set the cursor style.
   Future<void> setCursorStyle(String style) async {
-    await _settingsService.setString(SettingKeys.cursorStyle, style);
+    await _settings.setString(SettingKeys.cursorStyle, style);
     _setPersistedState(style);
   }
 }
@@ -1035,30 +1006,18 @@ class CursorStyleNotifier extends _AsyncSettingsNotifier<String> {
 final cursorStyleNotifierProvider =
     NotifierProvider<CursorStyleNotifier, String>(CursorStyleNotifier.new);
 
-/// Notifier for bell sound with write capability.
-class BellSoundNotifier extends BooleanSettingsNotifier {
-  /// Creates the notifier for [SettingKeys.bellSound].
-  BellSoundNotifier() : super(SettingKeys.bellSound, defaultValue: true);
-}
-
 /// Provider for bell sound with write capability.
-final bellSoundNotifierProvider = NotifierProvider<BellSoundNotifier, bool>(
-  BellSoundNotifier.new,
+final bellSoundNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.bellSound,
+  defaultValue: true,
 );
 
-/// Notifier for terminal desktop notifications (OSC 9/777/99) with write
+/// Provider for terminal desktop notifications (OSC 9/777/99) with write
 /// capability.
-class TerminalNotificationsNotifier extends BooleanSettingsNotifier {
-  /// Creates the notifier for [SettingKeys.terminalNotifications].
-  TerminalNotificationsNotifier()
-    : super(SettingKeys.terminalNotifications, defaultValue: true);
-}
-
-/// Provider for terminal desktop notifications with write capability.
-final terminalNotificationsNotifierProvider =
-    NotifierProvider<TerminalNotificationsNotifier, bool>(
-      TerminalNotificationsNotifier.new,
-    );
+final terminalNotificationsNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.terminalNotifications,
+  defaultValue: true,
+);
 
 /// Provider for coding-agent update indicators.
 final agentUpdateNotificationsNotifierProvider = _booleanSettingsProvider(
@@ -1181,7 +1140,7 @@ class TerminalThemeSettingsNotifier
       customThemeIds: customThemeIds,
     );
     // A user choice published meanwhile owns storage; skip normalization.
-    if (_isDisposed || revision != _stateRevision) return state;
+    if (_disposed || revision != _stateRevision) return state;
     await _persistNormalizedThemeId(
       settings,
       key: SettingKeys.defaultTerminalThemeLight,
@@ -1249,19 +1208,13 @@ class TerminalThemeSettingsNotifier
 
   /// Set the light mode theme.
   Future<void> setLightTheme(String themeId) async {
-    await _settingsService.setString(
-      SettingKeys.defaultTerminalThemeLight,
-      themeId,
-    );
+    await _settings.setString(SettingKeys.defaultTerminalThemeLight, themeId);
     _setPersistedState(state.copyWith(lightThemeId: themeId));
   }
 
   /// Set the dark mode theme.
   Future<void> setDarkTheme(String themeId) async {
-    await _settingsService.setString(
-      SettingKeys.defaultTerminalThemeDark,
-      themeId,
-    );
+    await _settings.setString(SettingKeys.defaultTerminalThemeDark, themeId);
     _setPersistedState(state.copyWith(darkThemeId: themeId));
   }
 }
@@ -1287,16 +1240,12 @@ final showUsageRingsProvider = _initializedBoolProvider(
   showUsageRingsNotifierProvider,
 );
 
-/// Persists the user's choice independently of current Pro entitlement.
-class ShowUsageRingsNotifier extends BooleanSettingsNotifier {
-  /// Defaults on; access is separately guarded by the Pro feature gate.
-  ShowUsageRingsNotifier()
-    : super(SettingKeys.showUsageRings, defaultValue: true);
-}
-
-/// Writable usage-ring preference.
-final showUsageRingsNotifierProvider =
-    NotifierProvider<ShowUsageRingsNotifier, bool>(ShowUsageRingsNotifier.new);
+/// Writable usage-ring preference. It persists the user's choice independently
+/// of current Pro entitlement; the Pro feature gate guards access separately.
+final showUsageRingsNotifierProvider = _booleanSettingsProvider(
+  SettingKeys.showUsageRings,
+  defaultValue: true,
+);
 
 /// Provider for shared clipboard setting with write capability.
 final sharedClipboardNotifierProvider = _booleanSettingsProvider(
@@ -1323,43 +1272,19 @@ bool defaultShowKeyboardToolbar(TargetPlatform platform) =>
 
 /// Notifier for terminal extended keyboard toolbar visibility with optimistic
 /// updates and serialized persistence.
-class ShowKeyboardToolbarNotifier extends _AsyncSettingsNotifier<bool> {
-  Future<void> _writeChain = Future<void>.value();
-  int _latestWriteToken = 0;
-
-  @override
-  bool get _defaultValue => defaultShowKeyboardToolbar(defaultTargetPlatform);
-
-  @override
-  bool? _tryLoadSync(SettingsService settings) => settings.isPreloaded
-      ? settings.peekBool(
-          SettingKeys.showKeyboardToolbar,
-          defaultValue: _defaultValue,
-        )
-      : null;
-
-  @override
-  Future<bool> _loadValue(SettingsService settings) => settings.getBool(
-    SettingKeys.showKeyboardToolbar,
-    defaultValue: _defaultValue,
-  );
+class ShowKeyboardToolbarNotifier extends BooleanSettingsNotifier {
+  /// Creates the notifier for the keyboard toolbar setting.
+  ShowKeyboardToolbarNotifier()
+    : super(
+        SettingKeys.showKeyboardToolbar,
+        defaultValue: defaultShowKeyboardToolbar(defaultTargetPlatform),
+      );
 
   /// Persists whether the terminal extended keyboard toolbar should be shown.
-  Future<void> setVisible({required bool visible}) async {
-    _setPersistedState(visible);
-    final writeToken = ++_latestWriteToken;
-    final nextWrite = _writeChain.catchError((Object _) {}).then((_) async {
-      if (_isDisposed || writeToken != _latestWriteToken) {
-        return;
-      }
-      await _settingsService.setBool(
-        SettingKeys.showKeyboardToolbar,
-        value: visible,
-      );
-    });
-    _writeChain = nextWrite;
-    await nextWrite;
-  }
+  Future<void> setVisible({required bool visible}) => _publishThenPersist(
+    visible,
+    () => _settings.setBool(_key, value: visible),
+  );
 }
 
 /// Provider for terminal extended keyboard toolbar visibility with write
@@ -1438,7 +1363,7 @@ class AppSwitcherPrivacyCoverNotifier
 
   /// Explicitly enables or disables the app-switcher privacy cover.
   Future<void> setEnabled({required bool enabled}) async {
-    await _settingsService.setBool(
+    await _settings.setBool(
       SettingKeys.appSwitcherPrivacyCover,
       value: enabled,
     );

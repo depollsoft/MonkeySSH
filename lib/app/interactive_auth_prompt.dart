@@ -10,8 +10,7 @@ import 'router.dart';
 InteractiveAuthPromptHandler createInteractiveAuthPromptHandler() =>
     (challenge) async {
       final context = appNavigatorKey.currentContext;
-      final navigator = appNavigatorKey.currentState;
-      if (context == null || navigator == null || !navigator.mounted) {
+      if (context == null) {
         return null;
       }
       return showInteractiveAuthDialog(context: context, challenge: challenge);

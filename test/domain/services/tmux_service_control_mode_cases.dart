@@ -1120,7 +1120,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         },
       );
 
-      test('currentPanePath reuses cached active window snapshots', () async {
+      test('currentPaneContext reuses cached window snapshots', () async {
         final client = _MockSshClient();
         final session = _buildSession(client, connectionId: 37);
         const service = TmuxService();
@@ -1136,10 +1136,8 @@ void registerDomainServicesTmuxServiceControlModeTests() {
 
         await service.listWindows(session, 'main');
 
-        final path = await service.currentPanePath(session, 'main');
         final context = await service.currentPaneContext(session, 'main');
 
-        expect(path, '/tmp/project');
         expect(context?.currentPath, '/tmp/project');
         expect(context?.currentCommand, 'copilot');
         expect(executeCalls, 1);
@@ -3194,9 +3192,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             'tmux -u select-window -t work:2',
             'tmux -u display-message -p "#{client_name}"',
             'tmux -u list-windows -t work',
-            'tmux -u has-session -t work',
             'tmux -u refresh-client',
-            'tmux -u show-options -g',
           ]) {
             expect(
               tmuxCommandNeedsLoginProfile(command),
@@ -3254,7 +3250,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           isTrue,
         );
         expect(
-          shouldUseCachedTmuxWindowsAfterListFailure(
+          shouldTreatTmuxExecChannelAsUnavailable(
             SSHChannelOpenError(2, 'open failed'),
           ),
           isTrue,

@@ -512,7 +512,7 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       );
     });
 
-    test('adoptSnapshot restores live commands and watches with remaining '
+    test('replaceSnapshot restores live commands and watches with remaining '
         'expiry timers and skips expired items', () {
       final harness = _Harness();
       final started = harness.now.subtract(const Duration(minutes: 2));
@@ -550,14 +550,13 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
         ],
       })!;
 
-      final changed = harness.tracker.adoptSnapshot(
-        snapshot,
+      expect(harness.tracker.replaceSnapshot(snapshot), isTrue);
+      final restored = harness.tracker.project(
         ownsSession: (id) => id == 'root',
-        scopeFor: (id) => id == 'root' ? null : id,
+        scopeFor: (_) => null,
       );
-      expect(changed, isTrue);
-      expect(harness.tracker.state.commands.keys, ['bg1']);
-      expect(harness.tracker.state.watches.keys, ['mon1']);
+      expect(restored.commands.keys, ['bg1']);
+      expect(restored.watches.keys, ['mon1']);
       expect(harness.pending!.delay, const Duration(minutes: 3));
 
       harness.elapse(const Duration(minutes: 3));
@@ -1137,17 +1136,7 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       expect(changed, isFalse);
       expect(harness.tracker.state.commands, isEmpty);
 
-      // 3. adoptSnapshot honors the same exclusions until reset().
-      expect(
-        harness.tracker.adoptSnapshot(
-          legacySnapshot,
-          ownsSession: (_) => true,
-          scopeFor: (id) => id,
-        ),
-        isFalse,
-      );
-      expect(harness.tracker.state.commands, isEmpty);
-
+      // 3. reset() lifts the exclusions.
       harness.tracker.reset();
       expect(harness.tracker.replaceSnapshot(legacySnapshot), isTrue);
       projA = harness.tracker.project(
@@ -1494,60 +1483,63 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
           },
         ],
       })!;
-      expect(
-        harness.tracker.adoptSnapshot(
-          primed,
-          ownsSession: (_) => true,
-          scopeFor: (_) => null,
-        ),
-        isTrue,
+      expect(harness.tracker.replaceSnapshot(primed), isTrue);
+      AcpBackgroundWork restored() => harness.tracker.project(
+        ownsSession: (_) => true,
+        scopeFor: (_) => null,
       );
-      expect(harness.tracker.state.watches, hasLength(4));
+      expect(restored().watches, hasLength(4));
 
       // Sparse status-only completion clears snap_wait, keeps snap_mon and snap_grp.
-      harness.feed([
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'snap_wait',
-          'status': 'completed',
-        },
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'snap_mon',
-          'status': 'completed',
-        },
-      ], promptOpen: true);
-      expect(harness.tracker.state.watches.containsKey('snap_wait'), isFalse);
-      expect(harness.tracker.state.watches.containsKey('snap_mon'), isTrue);
-      expect(
-        harness.tracker.state.watchForToolCall('snap_grp')?.taskId,
-        'swarm:slice-1',
+      harness.feed(
+        [
+          {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'snap_wait',
+            'status': 'completed',
+          },
+          {
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'snap_mon',
+            'status': 'completed',
+          },
+        ],
+        scope: 'root',
+        promptOpen: true,
       );
+      expect(restored().watches.containsKey('snap_wait'), isFalse);
+      expect(restored().watches.containsKey('snap_mon'), isTrue);
+      expect(restored().watchForToolCall('snap_grp')?.taskId, 'swarm:slice-1');
 
       // Kill one snapshot-primed grouped member, then the rest via group name.
-      harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'kill_slice_1',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'kill', 'name': 'slice-1'},
-        },
-      ], promptOpen: true);
-      expect(
-        harness.tracker.state.watchForToolCall('snap_grp')?.taskId,
-        'swarm:slice-2',
+      harness.feed(
+        [
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'kill_slice_1',
+            'name': 'swarm',
+            'status': 'completed',
+            'rawInput': {'action': 'kill', 'name': 'slice-1'},
+          },
+        ],
+        scope: 'root',
+        promptOpen: true,
       );
-      harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'kill_slice_all',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'kill', 'name': 'slice'},
-        },
-      ], promptOpen: true);
-      expect(harness.tracker.state.watchForToolCall('snap_grp'), isNull);
+      expect(restored().watchForToolCall('snap_grp')?.taskId, 'swarm:slice-2');
+      harness.feed(
+        [
+          {
+            'sessionUpdate': 'tool_call',
+            'toolCallId': 'kill_slice_all',
+            'name': 'swarm',
+            'status': 'completed',
+            'rawInput': {'action': 'kill', 'name': 'slice'},
+          },
+        ],
+        scope: 'root',
+        promptOpen: true,
+      );
+      expect(restored().watchForToolCall('snap_grp'), isNull);
 
       // 2. Opaque tool call IDs ending in `#1` / `#other` never collide with
       // grouped members spawned by call `x`.

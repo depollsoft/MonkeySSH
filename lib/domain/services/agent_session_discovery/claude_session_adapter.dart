@@ -144,23 +144,13 @@ final class _ClaudeSessionDiscoveryAdapter
     AgentSessionDiscoveryService service,
     SshSession session,
     _AgentSessionDiscoveryRequest request,
-  ) => _discoverClaudeSessions(
-    service,
-    session,
-    request.workingDirectory,
-    request.relatedWorkingDirectories,
-    request.max,
-    previewOnly: request.previewOnly,
-  );
-
-  Future<_ToolDiscoveryResult> _discoverClaudeSessions(
-    AgentSessionDiscoveryService service,
-    SshSession session,
-    String? workingDirectory,
-    List<String> relatedWorkingDirectories,
-    int max, {
-    bool previewOnly = false,
-  }) async {
+  ) async {
+    final _AgentSessionDiscoveryRequest(
+      :workingDirectory,
+      :relatedWorkingDirectories,
+      :max,
+      :previewOnly,
+    ) = request;
     try {
       // Read more lines than needed to account for duplicate sessionIds
       // (e.g. multiple history entries for the same active session).
@@ -233,23 +223,11 @@ final class _ClaudeSessionDiscoveryAdapter
       final rows = <_ClaudeHistoryRow>[];
       for (final decoded in relevantHistoryEntries) {
         try {
-          final sessionId = _readStringField(decoded, 'sessionId') ?? '';
-          if (sessionId.isEmpty) continue;
-
-          // timestamp may be int (epoch ms) or String (ISO 8601).
-          DateTime? lastActive;
-          final rawTs = decoded['timestamp'];
-          if (rawTs is int) {
-            lastActive = DateTime.fromMillisecondsSinceEpoch(rawTs);
-          } else if (rawTs is String) {
-            lastActive = DateTime.tryParse(rawTs);
-          }
-
           final display = _readStringField(decoded, 'display');
           rows.add((
-            sessionId: sessionId,
+            sessionId: decoded['sessionId'] as String,
             workingDirectory: readClaudeHistoryWorkingDirectory(decoded),
-            lastActive: lastActive,
+            lastActive: _parseDateTimeValue(decoded['timestamp']),
             summary:
                 _readStringField(decoded, 'title') ??
                 _readStringField(decoded, 'query') ??
@@ -261,9 +239,6 @@ final class _ClaudeSessionDiscoveryAdapter
         }
       }
 
-      final rowById = <String, _ClaudeHistoryRow>{
-        for (final row in rows) row.sessionId: row,
-      };
       final scopedDirectories = <String>[
         if (workingDirectory != null && workingDirectory.isNotEmpty)
           workingDirectory,
@@ -380,7 +355,6 @@ final class _ClaudeSessionDiscoveryAdapter
         );
       }
 
-      final indexed = listed(const {}, hadError: indexHadError);
       // Include enough history rows to fill [max] usable sessions even when
       // leading history rows are slash commands without a summary, plus rows
       // without a timestamp whose transcript mtime may rank them higher.
@@ -409,9 +383,6 @@ final class _ClaudeSessionDiscoveryAdapter
             .take(max)
             .map((row) => row.sessionId),
       );
-      if (titledSessionIds.isEmpty) {
-        titledSessionIds.addAll(indexed.sessions.map((info) => info.sessionId));
-      }
       final projectScanLimit = _sessionMetadataReadLimit(
         max,
         previewOnly: previewOnly,
@@ -427,7 +398,7 @@ final class _ClaudeSessionDiscoveryAdapter
               workingDirectory: workingDirectory,
               relatedWorkingDirectories: relatedWorkingDirectories,
               projectScanLimit: projectScanLimit,
-              knownHistoryIds: rowById.keys.toSet(),
+              knownHistoryIds: {for (final row in rows) row.sessionId},
             ).then(
               (transcripts) => listed(
                 transcripts.titles,
@@ -467,9 +438,9 @@ final class _ClaudeSessionDiscoveryAdapter
     AgentSessionDiscoveryService service,
     SshSession session,
     Iterable<String> sessionIds, {
+    required int projectScanLimit,
     String? workingDirectory,
     List<String> relatedWorkingDirectories = const <String>[],
-    int projectScanLimit = 0,
     Set<String> knownHistoryIds = const <String>{},
   }) async {
     final titles =
@@ -487,29 +458,25 @@ final class _ClaudeSessionDiscoveryAdapter
     try {
       final results = await Future.wait<Map<String, _ListedFile>>([
         _findClaudeSessionFiles(service, session, sessionIds),
-        if (projectScanLimit > 0)
-          _listRecentClaudeProjectFiles(
-            service,
-            session,
-            workingDirectory,
-            relatedWorkingDirectories,
-            scanLimit: projectScanLimit,
-          ),
+        _listRecentClaudeProjectFiles(
+          service,
+          session,
+          workingDirectory,
+          relatedWorkingDirectories,
+          scanLimit: projectScanLimit,
+        ),
       ]);
       final sessionFilesById = <String, _ListedFile>{...results.first};
-      if (results.length > 1) {
-        var addedExtra = 0;
-        for (final MapEntry(key: sessionId, value: file)
-            in results[1].entries) {
-          if (sessionFilesById.containsKey(sessionId)) continue;
-          if (knownHistoryIds.contains(sessionId)) {
-            sessionFilesById[sessionId] = file;
-            continue;
-          }
-          if (addedExtra >= projectScanLimit) continue;
+      var addedExtra = 0;
+      for (final MapEntry(key: sessionId, value: file) in results[1].entries) {
+        if (sessionFilesById.containsKey(sessionId)) continue;
+        if (knownHistoryIds.contains(sessionId)) {
           sessionFilesById[sessionId] = file;
-          addedExtra++;
+          continue;
         }
+        if (addedExtra >= projectScanLimit) continue;
+        sessionFilesById[sessionId] = file;
+        addedExtra++;
       }
       final identity = _AgentSessionDiscoveryScopeKey.fromSession(
         session,

@@ -225,12 +225,6 @@ const _terminalThemeRequiredColorKeys = <String>[
   'brightWhite',
 ];
 
-const _terminalThemeOptionalColorKeys = <String>[
-  'searchHitBackground',
-  'searchHitBackgroundCurrent',
-  'searchHitForeground',
-];
-
 /// Data model for a terminal color theme.
 ///
 /// Contains all 16 ANSI colors plus special colors for cursor, selection,
@@ -263,9 +257,6 @@ class TerminalThemeData {
     required this.brightCyan,
     required this.brightWhite,
     this.isCustom = false,
-    this.searchHitBackground,
-    this.searchHitBackgroundCurrent,
-    this.searchHitForeground,
     this.paletteOverrides = const <int, Color>{},
   });
 
@@ -296,15 +287,6 @@ class TerminalThemeData {
         brightMagenta: Color(json['brightMagenta'] as int),
         brightCyan: Color(json['brightCyan'] as int),
         brightWhite: Color(json['brightWhite'] as int),
-        searchHitBackground: json['searchHitBackground'] != null
-            ? Color(json['searchHitBackground'] as int)
-            : null,
-        searchHitBackgroundCurrent: json['searchHitBackgroundCurrent'] != null
-            ? Color(json['searchHitBackgroundCurrent'] as int)
-            : null,
-        searchHitForeground: json['searchHitForeground'] != null
-            ? Color(json['searchHitForeground'] as int)
-            : null,
       );
 
   /// Safely creates a theme from decoded JSON, or null when invalid.
@@ -327,12 +309,6 @@ class TerminalThemeData {
 
     for (final key in _terminalThemeRequiredColorKeys) {
       if (json[key] is! int) {
-        return null;
-      }
-    }
-    for (final key in _terminalThemeOptionalColorKeys) {
-      final value = json[key];
-      if (value != null && value is! int) {
         return null;
       }
     }
@@ -417,15 +393,6 @@ class TerminalThemeData {
   /// These are intentionally excluded from persisted custom-theme JSON.
   final Map<int, Color> paletteOverrides;
 
-  /// Background color for search hits.
-  final Color? searchHitBackground;
-
-  /// Background color for current search hit.
-  final Color? searchHitBackgroundCurrent;
-
-  /// Foreground color for search hits.
-  final Color? searchHitForeground;
-
   /// Selection highlight adjusted for this app's single selected-text color.
   Color get readableSelection => normalizeTerminalSelectionColor(
     foreground: foreground,
@@ -456,10 +423,9 @@ class TerminalThemeData {
     brightCyan: brightCyan,
     brightWhite: brightWhite,
     paletteOverrides: paletteOverrides,
-    searchHitBackground: searchHitBackground ?? const Color(0xFFFFDF5D),
-    searchHitBackgroundCurrent:
-        searchHitBackgroundCurrent ?? const Color(0xFFFF9632),
-    searchHitForeground: searchHitForeground ?? const Color(0xFF000000),
+    searchHitBackground: const Color(0xFFFFDF5D),
+    searchHitBackgroundCurrent: const Color(0xFFFF9632),
+    searchHitForeground: const Color(0xFF000000),
   );
 
   /// Creates a copy of this theme with the given fields replaced.
@@ -515,9 +481,6 @@ class TerminalThemeData {
     brightCyan: brightCyan ?? this.brightCyan,
     brightWhite: brightWhite ?? this.brightWhite,
     paletteOverrides: paletteOverrides ?? this.paletteOverrides,
-    searchHitBackground: searchHitBackground,
-    searchHitBackgroundCurrent: searchHitBackgroundCurrent,
-    searchHitForeground: searchHitForeground,
   );
 
   /// ANSI colors 0-15 in xterm palette order, as a fresh mutable list.
@@ -589,12 +552,6 @@ class TerminalThemeData {
     'brightMagenta': brightMagenta.toARGB32(),
     'brightCyan': brightCyan.toARGB32(),
     'brightWhite': brightWhite.toARGB32(),
-    if (searchHitBackground != null)
-      'searchHitBackground': searchHitBackground!.toARGB32(),
-    if (searchHitBackgroundCurrent != null)
-      'searchHitBackgroundCurrent': searchHitBackgroundCurrent!.toARGB32(),
-    if (searchHitForeground != null)
-      'searchHitForeground': searchHitForeground!.toARGB32(),
   };
 
   @override
@@ -611,10 +568,7 @@ class TerminalThemeData {
           cursor == other.cursor &&
           selection == other.selection &&
           listEquals(ansiColors, other.ansiColors) &&
-          mapEquals(paletteOverrides, other.paletteOverrides) &&
-          searchHitBackground == other.searchHitBackground &&
-          searchHitBackgroundCurrent == other.searchHitBackgroundCurrent &&
-          searchHitForeground == other.searchHitForeground;
+          mapEquals(paletteOverrides, other.paletteOverrides);
 
   @override
   int get hashCode => Object.hash(
@@ -628,9 +582,6 @@ class TerminalThemeData {
     selection,
     Object.hashAll(ansiColors),
     paletteOverrides.length,
-    searchHitBackground,
-    searchHitBackgroundCurrent,
-    searchHitForeground,
   );
 }
 

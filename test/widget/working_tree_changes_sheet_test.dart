@@ -76,16 +76,12 @@ GitFileDiff twoHunkDiff({bool truncated = false}) => GitFileDiff(
     GitDiffHunk(
       header: '@@ -1,3 +1,4 @@ void main()',
       lines: const [' a', '-b', '+B', ' c', '+d'],
-      oldStart: 1,
-      oldCount: 3,
       newStart: 1,
       newCount: 4,
     ),
     GitDiffHunk(
       header: '@@ -40,2 +41,3 @@',
       lines: const [' x', '+y', ' z'],
-      oldStart: 40,
-      oldCount: 2,
       newStart: 41,
       newCount: 3,
     ),

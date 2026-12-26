@@ -495,7 +495,6 @@ object DeviceDebugChannelHandler {
             if (address != null && serviceInfo.port in 1..65535) {
                 complete(
                     mapOf(
-                        "serviceName" to serviceInfo.serviceName,
                         "host" to address.hostAddress,
                         "port" to serviceInfo.port,
                     ),

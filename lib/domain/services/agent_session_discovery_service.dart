@@ -73,23 +73,17 @@ const _posixSnapshotSegmentMaxBytes = 16 * 1024;
 /// metadata documents.
 const _posixSnapshotWholeFileMaxBytes = 16 * 1024;
 
-/// How a POSIX snapshot read of [fileCount] files is split and bounded.
+/// How many files one POSIX snapshot read command covers.
 ///
 /// [perFileBytes] is the most one file can return across its segments. A
 /// batch holds as many files as fit [_posixSnapshotBatchMaxBytes], and at most
 /// [_remoteFileSnapshotBatchSize].
 @visibleForTesting
-({int batchSize, int batchCount}) posixSnapshotBatches(
-  int fileCount, {
-  required int perFileBytes,
-}) {
-  final batchSize = (_posixSnapshotBatchMaxBytes ~/ math.max(1, perFileBytes))
-      .clamp(1, _remoteFileSnapshotBatchSize);
-  return (
-    batchSize: batchSize,
-    batchCount: (fileCount + batchSize - 1) ~/ batchSize,
-  );
-}
+int posixSnapshotBatchSize(int perFileBytes) =>
+    (_posixSnapshotBatchMaxBytes ~/ math.max(1, perFileBytes)).clamp(
+      1,
+      _remoteFileSnapshotBatchSize,
+    );
 
 /// Decodes the JSON object at the start of [text] when a byte limit cut the
 /// record short.
@@ -191,7 +185,7 @@ Map<String, dynamic>? decodeTruncatedJsonObject(String text) {
 }
 
 /// The most transcript metadata records kept between discoveries.
-const _transcriptMetadataCacheMaxEntries = 1024;
+const _transcriptMetadataCacheMaxEntries = 1536;
 const _sessionJsonMetadataMaxBytes = 64 * 1024;
 
 const _sessionDiscoveryCacheFreshTtl = Duration(seconds: 15);
@@ -666,12 +660,8 @@ String? resolveTmuxAiSessionScopeWorkingDirectory({
   );
   if (liveScope != null) return liveScope;
 
-  final trimmedTmuxWorkingDirectory = _trimWorkingDirectory(
-    tmuxWorkingDirectory,
-  );
-  if (trimmedTmuxWorkingDirectory == null) return null;
   return resolveAgentSessionScopeWorkingDirectory(
-    activeWorkingDirectory: trimmedTmuxWorkingDirectory,
+    activeWorkingDirectory: tmuxWorkingDirectory,
     sessionWorkingDirectory: sessionWorkingDirectory,
   );
 }
@@ -1174,7 +1164,7 @@ class AgentSessionDiscoveryService {
   final Map<_AgentSessionDiscoveryScopeKey, Future<String>>
   _inFlightProfileEnvironments = {};
 
-  /// What discovery read from a Claude or Codex transcript, by remote
+  /// What discovery read from a Claude, Codex or Pi transcript, by remote
   /// identity and path, valid while the transcript keeps its mtime and size.
   /// A reopened picker and "load more" then read only what changed.
   final Map<
@@ -1355,7 +1345,6 @@ class AgentSessionDiscoveryService {
           maxPerTool: maxPerTool,
           toolName: toolName,
           tools: tools,
-          previewOnly: toolName == null,
         );
         final pendingResults = <int, Future<_IndexedToolDiscoveryResult>>{
           for (var index = 0; index < discoveries.length; index++)
@@ -1559,7 +1548,6 @@ class AgentSessionDiscoveryService {
     required List<String> relatedWorkingDirectories,
     required int maxPerTool,
     required String? toolName,
-    required bool previewOnly,
     List<AgentLaunchTool>? tools,
   }) {
     final selectedTools = toolName != null
@@ -1569,8 +1557,8 @@ class AgentSessionDiscoveryService {
     final request = _AgentSessionDiscoveryRequest(
       workingDirectory: workingDirectory,
       relatedWorkingDirectories: relatedWorkingDirectories,
-      max: previewOnly ? 1 : maxPerTool,
-      previewOnly: toolName == null && previewOnly,
+      max: toolName == null ? 1 : maxPerTool,
+      previewOnly: toolName == null,
       allowAcpDiscovery: toolName != null,
     );
     return [
@@ -1855,8 +1843,6 @@ class AgentSessionDiscoveryService {
     );
   }
 
-  // ── Helpers ────────────────────────────────────────────────────────────
-
   /// Runs a POSIX discovery [command] and returns its stdout.
   ///
   /// With [sourceProfile], the command sees the login environment: a CLI on
@@ -1873,9 +1859,13 @@ class AgentSessionDiscoveryService {
     final prefix = sourceProfile
         ? await _profileEnvironmentPrefix(session)
         : remoteFastPathPrefix;
-    final result = await _execPrefixed(session, '$prefix$command');
+    return _reportTimeout(await _execPrefixed(session, '$prefix$command'));
+  }
+
+  /// Returns the output of [result], telling the discovery run when it was
+  /// cut: the rows parsed from a cut listing are real, but more may exist.
+  String _reportTimeout(({String output, bool timedOut}) result) {
     if (result.timedOut) {
-      // The rows parsed from a cut listing are real, but more may exist.
       (Zone.current[_toolDiscoveryRunZoneKey] as _ToolDiscoveryRun?)
               ?.outputTimedOut =
           true;
@@ -1884,23 +1874,28 @@ class AgentSessionDiscoveryService {
   }
 
   /// Runs [command] as given, through the control channel when the backend
-  /// has one.
+  /// has one. [marked] adds the POSIX done marker.
   Future<({String output, bool timedOut})> _execPrefixed(
     SshSession session,
-    String command,
-  ) async {
+    String command, {
+    bool marked = true,
+  }) async {
+    final wireCommand = marked ? _markCommandDone(command) : command;
     final controlChannelBackend = _controlChannelCommandBackend(session);
     if (controlChannelBackend != null) {
       // A control command that runs out of time throws instead.
       final result = await controlChannelBackend.runClientCommand(
-        _markCommandDone(command),
+        wireCommand,
         priority: SshExecPriority.low,
       );
-      return (output: _stripDoneMarker(result.output), timedOut: false);
+      return (
+        output: marked ? _stripDoneMarker(result.output) : result.output,
+        timedOut: false,
+      );
     }
     return session.runQueuedExec(() async {
       final execSession = await openSshExec(
-        session.execute(_markCommandDone(command)),
+        session.execute(wireCommand),
         _execOutputTimeout,
       );
       var finished = false;
@@ -2019,57 +2014,22 @@ class AgentSessionDiscoveryService {
   /// it runs through a plain SSH exec channel or the MonkeyMux control channel.
   /// No POSIX profile prefix or done marker is added: the plain-exec reader
   /// returns on stream EOF and the control channel returns on process exit.
-  Future<String> _execWindowsPowerShell(SshSession session, String script) {
-    final command = buildWindowsPowerShellCommand(script);
-    final controlChannelBackend = _controlChannelCommandBackend(session);
-    if (controlChannelBackend != null) {
-      return controlChannelBackend
-          .runClientCommand(command, priority: SshExecPriority.low)
-          .then((result) => result.output);
-    }
-    final run = Zone.current[_toolDiscoveryRunZoneKey] as _ToolDiscoveryRun?;
-    return session.runQueuedExec(() async {
-      final execSession = await openSshExec(
-        session.execute(command),
-        _execOutputTimeout,
-      );
-      var finished = false;
-      try {
-        execSession.stderr.drain<void>().ignore();
-        final output = await _readStdoutUntilDoneMarker(
-          execSession,
-          onTimeout: () => run?.outputTimedOut = true,
-        );
-        finished = !(run?.outputTimedOut ?? false);
-        return output;
-      } finally {
-        if (finished) {
-          execSession.close();
-        } else {
-          unawaited(
-            closeAbandonedSshExec(execSession, grace: Duration.zero).then<void>(
-              (_) {},
-              onError: (Object _, StackTrace _) {
-                try {
-                  execSession.close();
-                } on Object {
-                  // Best-effort teardown on synthetic mocks or closed peers.
-                }
-              },
-            ),
-          );
-        }
-      }
-    }, priority: SshExecPriority.low);
-  }
+  Future<String> _execWindowsPowerShell(
+    SshSession session,
+    String script,
+  ) async => _reportTimeout(
+    await _execPrefixed(
+      session,
+      buildWindowsPowerShellCommand(script),
+      marked: false,
+    ),
+  );
 
   TerminalConnectionBackend? _controlChannelCommandBackend(SshSession session) {
     final terminalBackendService = _terminalBackendService;
     if (terminalBackendService == null) return null;
     final backend = terminalBackendService.resolve(session);
-    return backend.capabilities.clientCommandsUseControlChannel
-        ? backend
-        : null;
+    return backend.clientCommandsUseControlChannel ? backend : null;
   }
 
   static String _markCommandDone(String command) =>
@@ -2357,10 +2317,7 @@ class AgentSessionDiscoveryService {
         : maxBytes == null
         ? _posixSnapshotWholeFileMaxBytes
         : maxBytes ~/ 2;
-    final batchSize = posixSnapshotBatches(
-      uniquePaths.length,
-      perFileBytes: perFileBytes,
-    ).batchSize;
+    final batchSize = posixSnapshotBatchSize(perFileBytes);
     final batches = await Future.wait([
       for (var start = 0; start < uniquePaths.length; start += batchSize)
         _exec(
@@ -2470,7 +2427,8 @@ class AgentSessionDiscoveryService {
       session,
       workingDirectory: workingDirectory,
     );
-    if (key.workingDirectory == null) {
+    final scopeDirectory = key.workingDirectory;
+    if (scopeDirectory == null) {
       return Future<List<String>>.value(const <String>[]);
     }
 
@@ -2486,7 +2444,7 @@ class AgentSessionDiscoveryService {
     }
 
     late final Future<List<String>> future;
-    future = _resolveRelatedWorkingDirectories(session, key.workingDirectory)
+    future = _resolveRelatedWorkingDirectories(session, scopeDirectory)
         .then((directories) {
           if (identical(_inFlightRelatedWorkingDirectories[key], future)) {
             _relatedWorkingDirectoriesCache[key] =
@@ -2508,34 +2466,31 @@ class AgentSessionDiscoveryService {
 
   Future<List<String>> _resolveRelatedWorkingDirectories(
     SshSession session,
-    String? workingDirectory,
+    String workingDirectory,
   ) async {
-    final trimmedWorkingDirectory = _trimWorkingDirectory(workingDirectory);
-    if (trimmedWorkingDirectory == null) return const <String>[];
-
     if (session.remoteIsWindows) {
       // The related-directory probe uses a POSIX `git ... worktree list`
       // pipeline that Windows shells cannot run. Use the pure-Dart heuristic
       // expansion instead of firing a failing exec on every discovery.
-      return buildRelatedWorkingDirectories(trimmedWorkingDirectory);
+      return buildRelatedWorkingDirectories(workingDirectory);
     }
 
     try {
       final gitOutput = await _exec(
         session,
         r'ROOT=$(git -C '
-        '${shellEscapePosix(trimmedWorkingDirectory)}'
+        '${shellEscapePosix(workingDirectory)}'
         ' rev-parse --show-toplevel 2>/dev/null) && '
         r'[ -n "$ROOT" ] && printf "root=%s\n" "$ROOT" && '
         'git -C '
-        '${shellEscapePosix(trimmedWorkingDirectory)}'
+        '${shellEscapePosix(workingDirectory)}'
         ' worktree list --porcelain 2>/dev/null',
         // Git sits in a stock tool directory; the login environment, which
         // is slow to source, would only delay every tool behind this probe.
         sourceProfile: false,
       );
       if (gitOutput.trim().isEmpty) {
-        return buildRelatedWorkingDirectories(trimmedWorkingDirectory);
+        return buildRelatedWorkingDirectories(workingDirectory);
       }
 
       String? gitRoot;
@@ -2549,12 +2504,12 @@ class AgentSessionDiscoveryService {
       }
 
       return buildRelatedWorkingDirectories(
-        trimmedWorkingDirectory,
+        workingDirectory,
         gitRoot: gitRoot,
         gitWorktreeRoots: parseGitWorktreeRoots(worktreeLines.toString()),
       );
     } on Object {
-      return buildRelatedWorkingDirectories(trimmedWorkingDirectory);
+      return buildRelatedWorkingDirectories(workingDirectory);
     }
   }
 
@@ -2587,13 +2542,10 @@ class AgentSessionDiscoveryService {
 
   static bool _matchesWorkingDirectory(
     String expectedDirectory,
-    String? sessionDirectory,
-  ) {
-    if (sessionDirectory == null || sessionDirectory.isEmpty) return false;
-    return sessionDirectory == expectedDirectory ||
-        _pathLastSegment(sessionDirectory) ==
-            _pathLastSegment(expectedDirectory);
-  }
+    String sessionDirectory,
+  ) =>
+      sessionDirectory == expectedDirectory ||
+      _pathLastSegment(sessionDirectory) == _pathLastSegment(expectedDirectory);
 }
 
 final _safeShellTokenPattern = RegExp(r'^[A-Za-z0-9_./:-]+$');

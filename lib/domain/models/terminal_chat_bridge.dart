@@ -13,41 +13,19 @@ final class MonkeyMuxWindowPromoteResult {
   /// Creates a promote result.
   const MonkeyMuxWindowPromoteResult({
     required this.bridgeId,
-    required this.windowId,
-    required this.agentTool,
     required this.agentSessionId,
-    this.window,
   });
 
   /// Identifier of the newly started persistent ACP bridge.
   final String bridgeId;
 
-  /// Preserved MonkeyMux `@N` window identifier.
-  final String windowId;
-
-  /// Canonical MonkeyMux agent wire id (`claude`, `codex`, `copilot`, ...).
-  final String agentTool;
-
   /// Exact CLI session identifier verified by MonkeyMux before shutdown.
   final String agentSessionId;
-
-  /// Updated window snapshot returned by the server, when included.
-  final TmuxWindow? window;
 }
 
 /// Whether a MonkeyMux terminal window can be promoted in place to Native Chat.
 @immutable
 final class TerminalPromoteEligibility {
-  /// Creates a promote eligibility snapshot.
-  const TerminalPromoteEligibility({
-    required this.canPromote,
-    required this.showAction,
-    this.disabledReason,
-    this.tool,
-    this.sessionId,
-    this.builtinProviderId,
-  });
-
   /// Creates an ineligible result that should stay hidden from menus.
   const TerminalPromoteEligibility.hidden()
     : canPromote = false,
@@ -62,8 +40,8 @@ final class TerminalPromoteEligibility {
     required this.disabledReason,
     this.tool,
     this.builtinProviderId,
-    this.showAction = true,
   }) : canPromote = false,
+       showAction = true,
        sessionId = null;
 
   /// Creates an eligible result ready for promotion.
@@ -99,17 +77,6 @@ final class TerminalPromoteEligibility {
 /// resumed CLI terminal window.
 @immutable
 final class TerminalDemoteEligibility {
-  /// Creates a demote eligibility snapshot.
-  const TerminalDemoteEligibility({
-    required this.canDemote,
-    required this.showAction,
-    this.disabledReason,
-    this.tool,
-    this.wireToolId,
-    this.sessionId,
-    this.acpSessionId,
-  });
-
   /// Creates an ineligible result that should stay hidden.
   const TerminalDemoteEligibility.hidden()
     : canDemote = false,
@@ -125,8 +92,8 @@ final class TerminalDemoteEligibility {
     required this.disabledReason,
     this.tool,
     this.wireToolId,
-    this.showAction = true,
   }) : canDemote = false,
+       showAction = true,
        sessionId = null,
        acpSessionId = null;
 
@@ -163,19 +130,6 @@ final class TerminalDemoteEligibility {
   /// Original ACP session ID owned by the native bridge to pass to MonkeyMux
   /// so the server validates and resolves the backend session.
   final String? acpSessionId;
-}
-
-/// Resolves an [AgentLaunchTool] from a MonkeyMux wire ID or handoff ID.
-AgentLaunchTool? agentLaunchToolForWireOrHandoffId(String? rawId) {
-  final normalized = rawId?.trim().toLowerCase();
-  if (normalized == null || normalized.isEmpty) return null;
-  for (final tool in AgentLaunchTool.values) {
-    final identity = tool.descriptor.identity;
-    if (identity.wireId == normalized || identity.handoffId == normalized) {
-      return tool;
-    }
-  }
-  return null;
 }
 
 /// Evaluates whether a MonkeyMux terminal [window] can be promoted in place
@@ -252,8 +206,7 @@ const Set<AgentLaunchTool> monkeyMuxDemoteResumableTools = <AgentLaunchTool>{
 
 /// Whether [tool] supports in-place Demote ("Drop to Terminal") via MonkeyMux.
 bool agentToolSupportsMonkeyMuxDemote(AgentLaunchTool tool) =>
-    monkeyMuxDemoteResumableTools.contains(tool) &&
-    agentToolSupportsTerminalResume(tool);
+    monkeyMuxDemoteResumableTools.contains(tool);
 
 /// Evaluates whether a MonkeyMux native ACP [window] can be demoted in place
 /// back into a resumed CLI terminal window.
@@ -292,7 +245,7 @@ TerminalDemoteEligibility evaluateTerminalDemoteEligibility({
     session?.key.acpSessionId,
     window.nativeAcpSessionId,
   );
-  final tool = agentLaunchToolForBuiltinAcpProviderId(providerId);
+  final tool = agentToolForBuiltinAcpProviderId(providerId);
   final sessionId = rawSessionId;
 
   if (tool == null) {

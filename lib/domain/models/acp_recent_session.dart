@@ -146,8 +146,6 @@ final class AcpRecentSessionRef {
     String? cwd,
     List<String>? mcpServerIds,
     List<String>? additionalDirectories,
-    DateTime? sessionUpdatedAt,
-    bool clearSessionUpdatedAt = false,
   }) => AcpRecentSessionRef(
     hostId: hostId,
     providerId: providerId,
@@ -159,9 +157,7 @@ final class AcpRecentSessionRef {
     additionalDirectories: additionalDirectories ?? this.additionalDirectories,
     createdAt: createdAt,
     lastActivityAt: lastActivityAt,
-    sessionUpdatedAt: clearSessionUpdatedAt
-        ? null
-        : (sessionUpdatedAt ?? this.sessionUpdatedAt),
+    sessionUpdatedAt: sessionUpdatedAt,
   );
 
   /// Bounds persisted MCP server ids to valid, unique identifiers.
@@ -258,19 +254,6 @@ final class AcpRecentSessionRef {
         : value.substring(0, maxCharacters);
   }
 
-  static DateTime? _readTimestamp(Object? value) {
-    if (value is String) {
-      return DateTime.tryParse(value)?.toUtc();
-    }
-    if (value is int) {
-      // Interpret bare integers as epoch milliseconds, but never let one
-      // corrupted setting prevent every sibling recent from loading.
-      const maxEpochMilliseconds = 8640000000000000;
-      if (value < -maxEpochMilliseconds || value > maxEpochMilliseconds) {
-        return null;
-      }
-      return DateTime.fromMillisecondsSinceEpoch(value, isUtc: true);
-    }
-    return null;
-  }
+  static DateTime? _readTimestamp(Object? value) =>
+      value is String ? DateTime.tryParse(value)?.toUtc() : null;
 }

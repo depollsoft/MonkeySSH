@@ -64,8 +64,9 @@ class Billing extends Fake implements MonetizationService {
   Future<bool> canUseFeature(MonetizationFeature feature) async => pro;
 }
 
-class Preference extends ShowUsageRingsNotifier {
-  Preference(this.enabled);
+class Preference extends BooleanSettingsNotifier {
+  Preference(this.enabled)
+    : super(SettingKeys.showUsageRings, defaultValue: true);
   bool enabled;
   @override
   bool build() => enabled;
