@@ -158,10 +158,32 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Errorf("missing tool %s", name)
 		}
 	}
-	if strings.Contains(descriptions["create_workspace"], "Omit `workspace`") {
-		t.Error("create_workspace tells callers to omit its required argument")
+	for source, guidance := range map[string]string{
+		"initialize":       initResult.Instructions,
+		"create_window":    descriptions["create_window"],
+		"create_workspace": descriptions["create_workspace"],
+	} {
+		if !strings.Contains(guidance, "new session") || !strings.Contains(guidance, "`create_window`") ||
+			!strings.Contains(guidance, "current workspace") {
+			t.Errorf("%s lacks new session guidance: %q", source, guidance)
+		}
+		if source == "create_workspace" {
+			if strings.Contains(guidance, "Omit `workspace`") {
+				t.Error("create_workspace tells callers to omit its required argument")
+			}
+		} else if !strings.Contains(guidance, "explicit request for a new window") {
+			t.Errorf("%s does not distinguish a new session from delegation", source)
+		}
+		first, rest, _ := strings.Cut(guidance, "MonkeySSH Agent Handoff")
+		handoff, last, _ := strings.Cut(rest, "separate MonkeyMux window or workspace")
+		if !strings.Contains(first, "prefer your own subagents") ||
+			!strings.Contains(handoff, "Antigravity (`agy`) for Gemini") ||
+			!strings.Contains(handoff, "Claude Code for Claude") ||
+			!strings.Contains(handoff, "Codex for GPT") ||
+			!strings.Contains(last, "last resort") || !strings.Contains(last, "explicitly requests") {
+			t.Errorf("%s missing or misordered delegation guidance: %q", source, guidance)
+		}
 	}
-
 	// Unknown tool and unknown method return JSON-RPC errors.
 	send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}`)
 	if resp := readResp(); resp["error"] == nil {

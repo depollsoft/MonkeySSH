@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -844,6 +845,18 @@ func exitedProcessID(t *testing.T) int {
 		t.Fatal(err)
 	}
 	return command.Process.Pid
+}
+
+// A smoke call of the platform's own elevation check, which the rest of the
+// suite replaces: it must run without failing. Its answer is logged, not
+// judged: nothing here knows it independently on Windows, and on Unix the
+// comparison below only restates the check.
+func TestProgramResumeNativeElevationCheck(t *testing.T) {
+	elevated := nativeProgramResumeElevated()
+	t.Logf("this process is elevated: %v", elevated)
+	if runtime.GOOS != "windows" && elevated != (os.Geteuid() == 0) {
+		t.Fatalf("elevated = %v with effective uid %d", elevated, os.Geteuid())
+	}
 }
 
 // A time the window has forgotten still bounds what it takes: if the clock

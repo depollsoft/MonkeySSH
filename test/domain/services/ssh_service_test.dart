@@ -11253,6 +11253,59 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(sockets, 1);
     });
 
+    test('connect fails if host key changes after trust prompt', () async {
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final knownHostsRepository = KnownHostsRepository(db);
+      final probeHostKeyBytes = _ed25519HostKeyBlob([1, 2, 3]);
+      final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
+      final sockets = [
+        _FakeHostKeySocket(probeHostKeyBytes),
+        _FakeHostKeySocket(changedHostKeyBytes),
+      ];
+      final client = MockSshClient();
+      var socketIndex = 0;
+
+      when(client.close).thenAnswer((_) async {});
+
+      final service = SshService(
+        knownHostsRepository: knownHostsRepository,
+        hostKeyPromptHandler: (_) async => HostKeyTrustDecision.trust,
+        socketConnector: (host, port, {timeout}) async =>
+            sockets[socketIndex++],
+        clientFactory:
+            (
+              socket, {
+              required username,
+              onVerifyHostKey,
+              onPasswordRequest,
+              onUserInfoRequest,
+              identities,
+              keepAliveInterval,
+            }) {
+              when(() => client.authenticated).thenAnswer((_) async {
+                final bytes = await (socket as HostKeySource).hostKeyBytes;
+                await onVerifyHostKey!(
+                  'ssh-ed25519',
+                  _hostKeyCallbackFingerprint(bytes),
+                );
+              });
+              return client;
+            },
+      );
+
+      const config = SshConnectionConfig(
+        hostname: 'race.example.com',
+        port: 22,
+        username: 'tester',
+      );
+
+      final result = await service.connect(config);
+
+      expect(result.success, isFalse);
+      expect(result.error, contains('changed between verification'));
+    });
+
     test('refused jump-host forward returns a failed connection through cancellation guard', () async {
       final fixture = await _AuthenticationFixture.create(
         hostname: 'jump.example.com',

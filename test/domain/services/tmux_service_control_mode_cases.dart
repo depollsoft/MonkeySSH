@@ -3286,6 +3286,48 @@ void registerDomainServicesTmuxServiceControlModeTests() {
       });
 
       test(
+        'clears tmux path cache so subsequent path probe is re-issued',
+        () async {
+          final client = _MockSshClient();
+          final session = _buildSession(client, connectionId: 61);
+          const service = TmuxService();
+          // foregroundSessionNameOrThrow issues two SSH execs: (1) the path
+          // probe and (2) the list-clients command. A second call skips the
+          // probe.
+          final execQueue = Queue<SSHSession>.of([
+            _buildOpenExecSession(
+              stdout: 'zsh\n/usr/bin/tmux\n${_doneMarker()}',
+            ),
+            _buildOpenExecSession(stdout: '1\n${_doneMarker()}'),
+            // After clearCache a fresh path probe is issued again.
+            _buildOpenExecSession(
+              stdout: 'zsh\n/usr/bin/tmux\n${_doneMarker()}',
+            ),
+            _buildOpenExecSession(stdout: '1\n${_doneMarker()}'),
+          ]);
+          _stubExec(client, (_) async => execQueue.removeFirst());
+
+          // Seed the path cache via a method that calls _cacheTmuxPath.
+          await service.foregroundSessionNameOrThrow(session);
+          expect(TmuxService.hasTmuxPathCacheEntry(61), isTrue);
+
+          // Clear and verify the cache entry is gone.
+          await service.clearCache(61);
+          expect(TmuxService.hasTmuxPathCacheEntry(61), isFalse);
+
+          // A subsequent call must re-probe the tmux binary path.
+          await service.foregroundSessionNameOrThrow(session);
+          expect(TmuxService.hasTmuxPathCacheEntry(61), isTrue);
+          verify(
+            () => client.execute(
+              any(that: contains('command -v tmux')),
+              pty: any(named: 'pty'),
+            ),
+          ).called(2);
+        },
+      );
+
+      test(
         'clearCache for one connection does not affect another connection',
         () async {
           final clientA = _MockSshClient();

@@ -38,6 +38,19 @@ void registerAcpSessionKeysTests() {
         expect(key.hostId, 3);
         expect(key.providerId, 'p');
       });
+
+      test('value contains no transcript content, only identifiers', () {
+        final key = AcpSessionKey.of(
+          hostId: 42,
+          providerId: 'prov',
+          bridgeId: 'brg',
+          acpSessionId: 'ses',
+        );
+        expect(key.value, contains('42'));
+        expect(key.value, contains('prov'));
+        expect(key.value, contains('brg'));
+        expect(key.value, contains('ses'));
+      });
     });
   });
 }

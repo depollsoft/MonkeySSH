@@ -621,6 +621,30 @@ void registerRemoteFileServiceIoTests() {
         verify(() => remoteFile.close()).called(1);
       });
 
+      test('cancels pipelined upload cleanly when onProgress throws', () async {
+        final secondWrite = Completer<void>();
+        when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
+            .thenAnswer((invocation) async {
+              if (invocation.namedArguments[#offset] != 0) {
+                await secondWrite.future;
+              }
+            });
+
+        final upload = service.uploadStream(
+          sftp: sftp,
+          remotePath: '/remote/file',
+          stream: Stream.fromIterable([
+            [1, 2],
+            [3, 4],
+          ]),
+          onProgress: (_) => throw StateError('cancelled by user'),
+        );
+
+        secondWrite.complete();
+        await expectLater(upload, throwsStateError);
+        verify(() => remoteFile.close()).called(1);
+      });
+
       test('bounds outstanding window across >32 chunks when first write is delayed', () async {
         final firstWrite = Completer<void>();
         var writesStarted = 0;

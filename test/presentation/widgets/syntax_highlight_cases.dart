@@ -83,6 +83,58 @@ void registerPresentationWidgetsSyntaxHighlightTests() {
       expect(updatedSpan.toPlainText(), 'final y = 2;');
       expect(updatedSpan.children, isNot(same(smallSpan.children)));
     });
+
+    test('skips highlighting when exceeding size limit, unknown language, or composing', () {
+      final largeText = 'var x = 1;'.padRight(syntaxHighlightSizeLimit + 1);
+      controller = SyntaxHighlightController(
+        theme: const {'keyword': TextStyle(color: Color(0xFFFF00FF))},
+        text: largeText,
+        language: 'dart',
+      );
+      final largeSpan = controller.buildTextSpan(
+        context: _FakeBuildContext(),
+        withComposing: false,
+      );
+      expect(largeSpan.toPlainText(), largeText);
+      expect(largeSpan.children, isNull);
+      controller.dispose();
+
+      controller = SyntaxHighlightController(
+        theme: const {'keyword': TextStyle(color: Color(0xFFFF00FF))},
+        text: 'some text',
+        language: 'not_a_real_language_xyz',
+      );
+      expect(
+        controller
+            .buildTextSpan(context: _FakeBuildContext(), withComposing: false)
+            .toPlainText(),
+        'some text',
+      );
+      controller.dispose();
+
+      controller = SyntaxHighlightController(
+        theme: const {'keyword': TextStyle(color: Color(0xFFFF00FF))},
+        text: 'var x = 1;',
+        language: 'dart',
+      );
+      controller.value = controller.value.copyWith(
+        composing: const TextRange(start: 4, end: 9),
+      );
+      final composingSpan = controller.buildTextSpan(
+        context: _FakeBuildContext(),
+        withComposing: true,
+      );
+      expect(composingSpan.toPlainText(), 'var x = 1;');
+      expect(
+        composingSpan.children!
+            .cast<TextSpan>()
+            .singleWhere(
+              (span) => span.style?.decoration == TextDecoration.underline,
+            )
+            .text,
+        'x = 1',
+      );
+    });
   });
 
   group('detectLanguageFromFilename', () {

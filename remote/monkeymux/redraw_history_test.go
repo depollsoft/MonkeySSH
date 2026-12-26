@@ -215,6 +215,33 @@ func TestSwitchFallbackPreservesUnchangedComposerBeyondShellReplayLimit(t *testi
 	}
 }
 
+func TestForegroundHistoryFallbackRendersDifferentialFrame(t *testing.T) {
+	t.Parallel()
+	server := newMuxServer("test")
+	window := &muxWindow{foregroundCommand: "pi"}
+	window.appendHistoryLocked(differentialComposerHistory())
+	got := server.foregroundHistoryFallbackHistoryLocked(window)
+	screen := newTerminalScreen(defaultColumns, defaultRows)
+	screen.Write(got)
+	rows := screen.TextRows()
+	if rows[0] != "transcript" && !strings.Contains(strings.Join(rows, "\n"), "latest transcript update") {
+		t.Fatalf("fallback lost the transcript: %q", rows)
+	}
+	if rows[19] != "composer top border" || rows[20] != "composer input" ||
+		rows[21] != "composer bottom border" || rows[22] != "status ready" {
+		t.Fatalf("fallback lost the composer rows: %q", rows[19:23])
+	}
+	if row, col := screen.CursorPosition(); row != 20 || col != 0 {
+		t.Fatalf("fallback lost the cursor position: (%d,%d)", row, col)
+	}
+	// The frame is bounded by the screen, however much output preceded it.
+	window.appendHistoryLocked(bytes.Repeat([]byte("x"), 2*windowFullReplayHistoryLimitBytes))
+	got = server.foregroundHistoryFallbackHistoryLocked(window)
+	if len(got) > windowFullReplayHistoryLimitBytes/2 {
+		t.Fatalf("fallback frame is not bounded by the screen: %d bytes", len(got))
+	}
+}
+
 func TestForegroundHistoryFallbackSkipsEvictedControlSequencePrefix(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
