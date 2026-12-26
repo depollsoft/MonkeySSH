@@ -99,13 +99,24 @@ void main() {
     int liveTurns = 6,
     int liveMaxEntries = 2000,
     int maxEntries = 3000,
+    bool slow = false,
     void Function(FakeHistoryHost host)? then,
   }) async {
     host = FakeHistoryHost(turns: turns);
     then?.call(host);
     live = host.live(turns: liveTurns, maxEntries: liveMaxEntries);
     history = AcpChatHistory(
-      request: host.request,
+      request: !slow
+          ? host.request
+          : (request) async {
+              final answer = await host.request(request);
+              // 300 ms there and back, at 1 Mbit/s.
+              await Future<void>.delayed(
+                Duration(milliseconds: 300 + answer.length ~/ 125),
+              );
+              // The connection can be gone by then.
+              return host.fails ? host.request(request) : answer;
+            },
       available: () => true,
       maxEntries: maxEntries,
     );
@@ -342,6 +353,59 @@ void main() {
     await tester.pumpAndSettle();
     expect(onScreen(tester).first, 'Prompt 10');
     expect(promptRailStops(tester).current, 10);
+  });
+
+  testWidgets('a jump ends at its prompt over a slow connection', (
+    tester,
+  ) async {
+    await pumpChat(tester, turns: 400, liveTurns: 60, slow: true);
+    Future<void> wait([int seconds = 4]) async {
+      for (var tick = 0; tick < seconds * 20; tick++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+    }
+
+    void expectAt(int prompt) {
+      expect(onScreen(tester).first, 'Prompt $prompt');
+      expect(topOf(tester, 'Prompt $prompt'), moreOrLessEquals(0, epsilon: 1));
+      expect(promptRailStops(tester).current, prompt);
+    }
+
+    await wait();
+    // Not loaded, loaded and far away, and not loaded with another one after
+    // it that is.
+    selectStop(tester, 100);
+    await wait();
+    expectAt(100);
+    selectStop(tester, 104);
+    await wait(1);
+    expectAt(104);
+    selectStop(tester, 390);
+    await wait();
+    expectAt(390);
+    selectStop(tester, 200);
+    await tester.pump(const Duration(milliseconds: 200));
+    selectStop(tester, 350);
+    await wait();
+    expectAt(350);
+    selectStop(tester, 395);
+    await tester.pump(const Duration(milliseconds: 40));
+    selectStop(tester, 30);
+    await wait();
+    expectAt(30);
+
+    // The connection drops on the way.
+    final before = rows(tester);
+    selectStop(tester, 250);
+    await tester.pump(const Duration(milliseconds: 150));
+    host.fails = true;
+    await wait();
+    expect(rows(tester), before);
+    expect(promptRailStops(tester).current, 30);
+    host.fails = false;
+    selectStop(tester, 250);
+    await wait();
+    expectAt(250);
   });
 
   testWidgets('scrolling on from there reaches the newest message', (

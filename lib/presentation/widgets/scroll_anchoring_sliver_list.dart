@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
@@ -23,8 +25,16 @@ import 'package:flutter/widgets.dart';
 /// it.
 ///
 /// Vertical lists that grow either down or up anchor along their growth
-/// direction. Size changes caused by new constraints, such as a width change,
-/// are left to the scroll physics.
+/// direction. One that grows up keeps the lower end of the viewport that way,
+/// or the upper end while [holdsTop] returns true. Size changes caused by new
+/// constraints, such as a width change, are left to the scroll physics.
+///
+/// A [SliverList] also lays out every child between where it was and where it
+/// is scrolled to, which takes seconds in a long list. This one lets go of its
+/// children when it is scrolled far away from them, and starts anew with the
+/// child that is about there. Offsets are estimates from then on, and become
+/// exact again without moving what is on screen when the start of the list
+/// comes near.
 class ScrollAnchoringSliverList extends SliverList {
   /// Creates a sliver list that anchors the scroll offset.
   ///
@@ -36,6 +46,7 @@ class ScrollAnchoringSliverList extends SliverList {
     required super.delegate,
     this.deferOffscreenReverseLayout = false,
     this.deferLayout = false,
+    this.holdsTop,
     super.key,
   });
 
@@ -47,12 +58,17 @@ class ScrollAnchoringSliverList extends SliverList {
   /// the surrounding scroll position finishes its initial jump.
   final bool deferLayout;
 
+  /// Whether a reverse-growing list keeps what is at the top of the viewport in
+  /// place now, such as the target of a jump. Read at each layout.
+  final ValueGetter<bool>? holdsTop;
+
   @override
   RenderSliverList createRenderObject(BuildContext context) =>
-      _RenderScrollAnchoringSliverList(
+      RenderScrollAnchoringSliverList(
         childManager: context as SliverMultiBoxAdaptorElement,
         deferOffscreenReverseLayout: deferOffscreenReverseLayout,
         deferLayout: deferLayout,
+        holdsTop: holdsTop,
       );
 
   @override
@@ -60,9 +76,10 @@ class ScrollAnchoringSliverList extends SliverList {
     BuildContext context,
     covariant RenderSliverList renderObject,
   ) {
-    (renderObject as _RenderScrollAnchoringSliverList)
+    (renderObject as RenderScrollAnchoringSliverList)
       ..deferOffscreenReverseLayout = deferOffscreenReverseLayout
       ..deferLayout = deferLayout
+      ..holdsTop = holdsTop
       ..noteChildCount(delegate.estimatedChildCount);
   }
 }
@@ -88,12 +105,12 @@ class _RenderScrollAnchoredBox extends RenderProxyBox {
   Size? _laidOutSize;
 
   /// The list this box is registered with while attached.
-  _RenderScrollAnchoringSliverList? _list;
+  RenderScrollAnchoringSliverList? _list;
 
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
-    _list = _RenderScrollAnchoringSliverList._enclosing(this)?.list;
+    _list = RenderScrollAnchoringSliverList._enclosing(this)?.list;
     _list?._boxes.add(this);
   }
 
@@ -114,7 +131,7 @@ class _RenderScrollAnchoredBox extends RenderProxyBox {
     // A width change alone can move what follows: boxes that share a line
     // may now fit on one, or no longer do.
     if (previous == null || !sameConstraints || previous == size) return;
-    _RenderScrollAnchoringSliverList._report(this, previous);
+    RenderScrollAnchoringSliverList._report(this, previous);
   }
 }
 
@@ -139,17 +156,30 @@ final class _Anchor {
   final double edge;
 }
 
-class _RenderScrollAnchoringSliverList extends RenderSliverList {
-  _RenderScrollAnchoringSliverList({
+/// A child to start a layout with, and the offset of its [trailing] or leading
+/// edge.
+typedef _Start = ({int index, double edge, bool trailing});
+
+/// The render object of a [ScrollAnchoringSliverList].
+class RenderScrollAnchoringSliverList extends RenderSliverList {
+  /// Creates the render object of a [ScrollAnchoringSliverList].
+  RenderScrollAnchoringSliverList({
     required super.childManager,
     bool deferOffscreenReverseLayout = false,
     bool deferLayout = false,
+    this.holdsTop,
   }) : _deferOffscreenReverseLayout = deferOffscreenReverseLayout,
        _deferLayout = deferLayout;
 
   static const double _defaultOffscreenChildExtent = 80;
 
+  /// How many children the list lays out on its way to its start, where it
+  /// learns their real offsets, rather than starting anew there.
+  static const _childrenNearStart = 20;
+
   bool _deferOffscreenReverseLayout;
+
+  /// See [ScrollAnchoringSliverList.deferOffscreenReverseLayout].
   bool get deferOffscreenReverseLayout => _deferOffscreenReverseLayout;
   set deferOffscreenReverseLayout(bool value) {
     if (_deferOffscreenReverseLayout == value) return;
@@ -158,12 +188,17 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
   }
 
   bool _deferLayout;
+
+  /// See [ScrollAnchoringSliverList.deferLayout].
   bool get deferLayout => _deferLayout;
   set deferLayout(bool value) {
     if (_deferLayout == value) return;
     _deferLayout = value;
     markNeedsLayout();
   }
+
+  /// See [ScrollAnchoringSliverList.holdsTop].
+  ValueGetter<bool>? holdsTop;
 
   /// How many children the extent of a deferred layout stands for.
   int? _deferredChildCount;
@@ -176,6 +211,286 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     }
   }
 
+  /// The scroll extent of the last layout that had one.
+  double? _extent;
+
+  /// The child to start with if the next layout starts anew.
+  _Start? _landing;
+
+  /// Where the first child of the list was found to start in the layout in
+  /// progress, if that was not at the start of the list.
+  double? _startFoundAt;
+
+  /// Whether offsets are counted anew from the start of the list.
+  bool _startsOver = false;
+
+  /// Has the next layout count offsets from the first child again.
+  ///
+  /// For an owner that starts the list at another child and scrolls to it.
+  /// Where the children were in the list before says nothing about their
+  /// places in this one.
+  void startOver() {
+    _startsOver = true;
+    markNeedsLayout();
+  }
+
+  /// The scroll offset of the viewport that has the top of child [index] at
+  /// its top, which is an estimate unless the child is laid out.
+  ///
+  /// If the next layout is far from the children there are, it puts the child
+  /// right there, whatever the children around it measure.
+  double landOn(int index) {
+    // The top of a list that grows up is where its children end.
+    final edge = _estimateStart(_isReverse ? index + 1 : index);
+    _landing = (index: index, edge: edge, trailing: _isReverse);
+    markNeedsLayout();
+    final offset = constraints.precedingScrollExtent + edge;
+    return _isReverse ? -offset : offset;
+  }
+
+  /// Has the next layout, if it is far from the children there are, start with
+  /// the last child, and keep the end of the list where it is.
+  void landOnLast() {
+    final count = childManager.estimatedChildCount;
+    final extent = _extent;
+    if (count == null || count == 0 || extent == null) return;
+    _landing = (index: count - 1, edge: extent, trailing: true);
+    markNeedsLayout();
+  }
+
+  /// The children that have been laid out, first and last.
+  (RenderBox, RenderBox)? get _laidOut {
+    bool isLaidOut(RenderBox child) =>
+        child.hasSize && childScrollOffset(child) != null;
+    var first = firstChild;
+    while (first != null && !isLaidOut(first)) {
+      first = childAfter(first);
+    }
+    if (first == null) return null;
+    var last = lastChild!;
+    while (!isLaidOut(last)) {
+      last = childBefore(last)!;
+    }
+    return (first, last);
+  }
+
+  double _endOf(RenderBox child) =>
+      childScrollOffset(child)! + paintExtentOf(child);
+
+  /// Where child [index] starts. Children that are not laid out are taken to
+  /// share the room there is for them equally.
+  double _estimateStart(int index) {
+    final count = childManager.estimatedChildCount ?? 0;
+    final extent = _extent ?? count * _defaultOffscreenChildExtent;
+    final laidOut = _laidOut;
+    if (laidOut == null) return count == 0 ? 0 : extent * index / count;
+    final (first, last) = laidOut;
+    final firstIndex = indexOf(first);
+    final lastIndex = indexOf(last);
+    if (index < firstIndex) {
+      return childScrollOffset(first)! * index / firstIndex;
+    }
+    if (index > lastIndex) {
+      final end = _endOf(last);
+      final following = count - lastIndex - 1;
+      if (following <= 0) return end;
+      return end +
+          math.max(0, extent - end) * (index - lastIndex - 1) / following;
+    }
+    for (RenderBox? child = first; child != null; child = childAfter(child)) {
+      if (indexOf(child) >= index) {
+        return childScrollOffset(child) ?? _endOf(last);
+      }
+    }
+    return _endOf(last);
+  }
+
+  /// The last child that starts at or before [offset].
+  int _estimateIndex(double offset) {
+    var low = 0;
+    var high = (childManager.estimatedChildCount ?? 1) - 1;
+    while (low < high) {
+      final middle = (low + high + 1) ~/ 2;
+      if (_estimateStart(middle) <= offset) {
+        low = middle;
+      } else {
+        high = middle - 1;
+      }
+    }
+    return low;
+  }
+
+  /// The child to start anew with, when what is to be laid out is far from the
+  /// children there are.
+  _Start? _startElsewhere(
+    _Start? landing, {
+    required bool wasDeferred,
+    required bool startsOver,
+  }) {
+    final extent = _extent;
+    final count = childManager.estimatedChildCount;
+    // The first layout of all starts where the list does, as every offset it
+    // can be given is counted from there.
+    if (extent == null || count == null || count == 0) return null;
+    final from = constraints.scrollOffset + constraints.cacheOrigin;
+    final to = from + constraints.remainingCacheExtent;
+    final far = math.max(1600, 2 * constraints.viewportMainAxisExtent);
+    final laidOut = _laidOut;
+    if (startsOver) {
+      return laidOut == null || indexOf(laidOut.$1) <= _childrenNearStart
+          ? null
+          : (index: 0, edge: 0, trailing: false);
+    }
+    if (laidOut == null) {
+      if (firstChild != null || from <= far) return null;
+      if (!wasDeferred) {
+        // All there were have been removed, and what came after them too.
+        final end = constraints.scrollOffset + constraints.remainingPaintExtent;
+        return (index: count - 1, edge: end, trailing: true);
+      }
+    } else {
+      final (first, last) = laidOut;
+      final distance = math.max(
+        childScrollOffset(first)! - to,
+        from - _endOf(last),
+      );
+      if (distance <= far &&
+          (!_isAtStart || indexOf(first) <= _childrenNearStart)) {
+        return null;
+      }
+    }
+    if (_isAtStart) return (index: 0, edge: 0, trailing: false);
+    if (landing != null && landing.edge >= from && landing.edge <= to) {
+      return landing;
+    }
+    if (constraints.scrollOffset + constraints.remainingPaintExtent >=
+        extent - 1) {
+      return (index: count - 1, edge: extent, trailing: true);
+    }
+    final index = _estimateIndex(constraints.scrollOffset);
+    return (index: index, edge: _estimateStart(index), trailing: false);
+  }
+
+  /// Whether the viewport starts at or before the start of the list.
+  bool get _isAtStart => constraints.scrollOffset <= precisionErrorTolerance;
+
+  /// Moves the children, or only those after the first one.
+  void _moveChildren(double by, {bool butFirst = false}) {
+    var child = butFirst ? childAfter(firstChild!) : firstChild;
+    while (child != null) {
+      final parentData = child.parentData! as SliverMultiBoxAdaptorParentData;
+      if (parentData.layoutOffset case final offset?) {
+        parentData.layoutOffset = offset + by;
+      }
+      child = childAfter(child);
+    }
+  }
+
+  /// The room to keep for the children before the first one there is.
+  double get _roomBeforeFirst {
+    final first = firstChild!;
+    final (from, to) = _laidOut!;
+    final mean =
+        (_endOf(to) - childScrollOffset(from)!) /
+        (indexOf(to) - indexOf(from) + 1);
+    return indexOf(first) * mean;
+  }
+
+  /// Lets go of the children there are and lays out the one to [start] with,
+  /// and those before it that are on screen or close to it.
+  ///
+  /// Returns whether the offsets had to change, which [geometry] then asks for.
+  bool _startAnew(_Start start) {
+    childManager
+      ..didStartLayout()
+      ..setDidUnderflow(false);
+    collectGarbage(childCount, 0);
+    var index = start.index;
+    while (!addInitialChild(index: index)) {
+      if (index == 0) return false;
+      // There are fewer children than estimated, which is known now.
+      index = math.min(index, childManager.childCount) - 1;
+      childManager.setDidUnderflow(false);
+    }
+    final childConstraints = constraints.asBoxConstraints();
+    final child = firstChild!..layout(childConstraints, parentUsesSize: true);
+    var offset = start.trailing
+        ? start.edge - paintExtentOf(child)
+        : start.edge;
+    void place(RenderBox child) =>
+        (child.parentData! as SliverMultiBoxAdaptorParentData).layoutOffset =
+            offset;
+    place(child);
+    final from = constraints.scrollOffset + constraints.cacheOrigin;
+    while (indexOf(firstChild!) > 0 &&
+        (offset > from || index <= _childrenNearStart)) {
+      final before = insertAndLayoutLeadingChild(
+        childConstraints,
+        parentUsesSize: true,
+      );
+      if (before == null) break;
+      offset -= paintExtentOf(before);
+      place(before);
+    }
+    final double settled;
+    if (indexOf(firstChild!) == 0) {
+      settled = 0;
+    } else if (offset < constraints.viewportMainAxisExtent) {
+      settled = math.max(offset, _roomBeforeFirst);
+    } else {
+      settled = offset;
+    }
+    final moved = settled - offset;
+    if (moved.abs() <= precisionErrorTolerance) return false;
+    _moveChildren(moved);
+    geometry = SliverGeometry(scrollOffsetCorrection: moved);
+    childManager.didFinishLayout();
+    return true;
+  }
+
+  @override
+  RenderBox? insertAndLayoutLeadingChild(
+    BoxConstraints childConstraints, {
+    bool parentUsesSize = false,
+  }) {
+    final offset = childScrollOffset(firstChild!);
+    final child = super.insertAndLayoutLeadingChild(
+      childConstraints,
+      parentUsesSize: parentUsesSize,
+    );
+    if (child == null) _startFoundAt = offset;
+    return child;
+  }
+
+  /// Keeps what is on screen in place when the layout reached the first child
+  /// of the list, or found no room left for the children before those laid out.
+  ///
+  /// The list itself then moves the scroll offset by less than it moves the
+  /// children, or leaves no room for the next one either.
+  void _settleStart() {
+    final first = firstChild;
+    if (first == null) return;
+    final correction = geometry?.scrollOffsetCorrection;
+    final double moved;
+    if (_startFoundAt case final offset?) {
+      moved = -offset;
+      // Without a correction, the children after it follow it already.
+      if (correction != null) _moveChildren(moved, butFirst: true);
+    } else if (indexOf(first) == 0) {
+      if (correction != null) return;
+      moved = -childScrollOffset(first)!;
+      if (moved.abs() <= precisionErrorTolerance) return;
+      _moveChildren(moved);
+    } else {
+      if (correction == null) return;
+      _moveChildren(correction, butFirst: true);
+      final room = _roomBeforeFirst;
+      _moveChildren(room);
+      moved = correction + room;
+    }
+    geometry = SliverGeometry(scrollOffsetCorrection: moved);
+  }
+
   /// Attached [ScrollAnchoredBox]es under this list. Without any, a layout
   /// skips picking an anchor.
   final _boxes = <_RenderScrollAnchoredBox>{};
@@ -185,6 +500,14 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
   /// changed size in this layout.
   bool _resizedAboveEdge = false;
 
+  /// Whether the layout in progress keeps the top of the viewport in place.
+  bool _holdingTop = false;
+
+  /// The scroll offset of the edge of the viewport that is kept in place.
+  double get _edge =>
+      constraints.scrollOffset +
+      (_holdingTop ? constraints.remainingPaintExtent : 0);
+
   /// The anchor of the layout in progress, and how far it moved.
   _Anchor? _anchor;
   double? _anchorShift;
@@ -192,12 +515,12 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
   /// The nearest anchoring list above [box], with the list child that holds
   /// it. A box under a nested scrollable has none: that scrollable may absorb
   /// the change, and its own offset is not this list's to keep.
-  static ({_RenderScrollAnchoringSliverList list, RenderObject item})?
+  static ({RenderScrollAnchoringSliverList list, RenderObject item})?
   _enclosing(RenderObject box) {
     var item = box;
     var node = box.parent;
     while (node != null) {
-      if (node is _RenderScrollAnchoringSliverList) {
+      if (node is RenderScrollAnchoringSliverList) {
         return (list: node, item: item);
       }
       if (node is RenderAbstractViewport) return null;
@@ -224,6 +547,12 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     final itemOffset = childScrollOffset(item);
     final inItem = _offsetWithin(box, item);
     if (itemOffset == null || inItem == null) return;
+    if (_holdingTop) {
+      // One that reaches above the top grows out of the viewport.
+      final top = itemOffset + item.size.height - inItem;
+      if (top <= _edge + 0.5) _resizedAboveEdge = true;
+      return;
+    }
     final leadingEdge = _isReverse
         ? itemOffset + item.size.height - (inItem + previousSize.height)
         : itemOffset + inItem;
@@ -259,7 +588,7 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
   bool get _isReverse => constraints.growthDirection == GrowthDirection.reverse;
 
   bool get _anchors =>
-      constraints.scrollOffset > precisionErrorTolerance &&
+      _edge > precisionErrorTolerance &&
       constraints.axisDirection == AxisDirection.down &&
       (constraints.growthDirection == GrowthDirection.forward ||
           constraints.growthDirection == GrowthDirection.reverse);
@@ -279,13 +608,31 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
       final count = _deferredChildCount = childManager.estimatedChildCount ?? 0;
       final extent = count * _defaultOffscreenChildExtent;
       geometry = SliverGeometry(scrollExtent: extent, maxPaintExtent: extent);
+      _extent = extent;
       childManager.didFinishLayout();
       return;
     }
+    final landing = _landing;
+    _landing = null;
+    final startsOver = _startsOver;
+    _startsOver = false;
+    final wasDeferred = _deferredChildCount != null;
     _deferredChildCount = null;
     _anchor = null;
     _anchorShift = null;
     _resizedAboveEdge = false;
+    _startFoundAt = null;
+    final start = _startElsewhere(
+      landing,
+      wasDeferred: wasDeferred,
+      startsOver: startsOver,
+    );
+    if (start != null && _startAnew(start)) return;
+    _startFoundAt = null;
+    _holdingTop =
+        _isReverse &&
+        constraints.remainingPaintExtent > precisionErrorTolerance &&
+        (holdsTop?.call() ?? false);
     if (_boxes.isNotEmpty && _anchors) {
       // Reading the sizes of descendants is allowed in a layout callback.
       invokeLayoutCallback<SliverConstraints>((_) => _anchor = _findAnchor());
@@ -293,8 +640,20 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     _layingOut = true;
     try {
       super.performLayout();
-      if (constraints.scrollOffset <= precisionErrorTolerance) {
+      if (startsOver) {
+        while (geometry?.scrollOffsetCorrection != null) {
+          super.performLayout();
+        }
+      } else if (_isAtStart) {
         _correctAtStart();
+      } else {
+        _settleStart();
+      }
+      if (geometry case SliverGeometry(
+        scrollOffsetCorrection: null,
+        :final scrollExtent,
+      )) {
+        _extent = scrollExtent;
       }
     } finally {
       _layingOut = false;
@@ -324,6 +683,7 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
       moved += geometry!.scrollOffsetCorrection!;
       super.performLayout();
     }
+    moved -= _startFoundAt ?? 0;
     if (moved.abs() > precisionErrorTolerance &&
         constraints.remainingPaintExtent > precisionErrorTolerance) {
       geometry = SliverGeometry(scrollOffsetCorrection: moved);
@@ -350,7 +710,7 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
   /// The first block that starts at or past the leading edge of the viewport
   /// along the growth direction, in the layout the list has before this one.
   _Anchor? _findAnchor() {
-    final edge = constraints.scrollOffset;
+    final edge = _edge;
     _Anchor? holder;
     for (var item = firstChild; item != null; item = childAfter(item)) {
       final offset = childScrollOffset(item);
@@ -390,7 +750,12 @@ class _RenderScrollAnchoringSliverList extends RenderSliverList {
     // Nothing starts past the edge, as when it falls in the last paragraph
     // of the list: keep the innermost block that holds it, which moves with
     // whatever changes before it.
-    return holder;
+    if (holder != null || !_holdingTop) return holder;
+    // At the end of a list that grows up, nothing is above the viewport.
+    final last = lastChild;
+    return last == null || childScrollOffset(last) == null
+        ? null
+        : _anchorAt(last, last, childScrollOffset(last)!);
   }
 
   _Anchor _anchorAt(RenderBox box, RenderBox item, double edge) => _Anchor(

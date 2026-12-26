@@ -108,6 +108,7 @@ import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_git_working_tree_service.dart';
 import '../support/fake_history_host.dart';
+import '../support/generated_chat.dart';
 import '../support/memory_settings_service.dart';
 
 class _FakeSftpClient extends Fake implements SftpClient {}
@@ -7262,6 +7263,41 @@ void registerAgentChatScreenTests({required int slice}) {
       expect(promptRailStops(tester).count, 12);
     });
 
+    testWidgets('a rewind on another device leaves a jump its prompt', (
+      tester,
+    ) async {
+      for (final wait in [0, 20, 90]) {
+        start();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
+        await tester.pumpAndSettle();
+        // One that has to be loaded, and back from there.
+        for (final (stop, left) in [(20, 80), (70, 75), (30, 60)]) {
+          selectStop(tester, stop);
+          await tester.pump(Duration(milliseconds: wait));
+          await tester.runAsync(() => host.rewindLive(live, turns: left));
+          manager.emit(state());
+          await tester.pumpAndSettle();
+          expect(chatRowsOnScreen(tester).values.first, closeTo(0, 0.5));
+          expect(
+            tester.getTopLeft(row('Prompt $stop')).dy -
+                tester.getTopLeft(find.byType(AcpMessageThread)).dy,
+            inInclusiveRange(0, 30),
+          );
+          expect(promptRailStops(tester), (count: left, current: stop));
+        }
+        // It takes the prompt itself, and the chat goes to its end.
+        selectStop(tester, 55);
+        await tester.pump(Duration(milliseconds: wait));
+        await tester.runAsync(() => host.rewindLive(live, turns: 40));
+        manager.emit(state());
+        await tester.pumpAndSettle();
+        expect(row('Prompt 55'), findsNothing);
+        expect(row('Answer 39').hitTestable(), findsOneWidget);
+        expect(promptRailStops(tester).count, 40);
+      }
+    });
+
     testWidgets('edits and forks from an old message', (tester) async {
       start(hasCursors: true);
       await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
@@ -7536,15 +7572,21 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
+      final scrollable = find.descendant(
+        of: find.byType(AcpMessageThread),
+        matching: find.byType(Scrollable),
+      );
+      double pixels() =>
+          tester.state<ScrollableState>(scrollable.first).position.pixels;
       for (var step = 0; step < 25; step++) {
         await tester.drag(find.byType(AcpMessageThread), const Offset(0, 420));
         await tester.pump();
-        if ((retained?.offset ?? 0) < -200) break;
+        if (pixels() < -200) break;
       }
+      expect(pixels(), lessThan(-200));
       expect(retained?.autoScroll, isFalse);
-      expect(retained?.offset, lessThan(-200));
-      expect(retained?.anchor, isNotNull);
-      final expectedOffset = retained!.offset;
+      final row = find.byKey(ValueKey(retained!.anchor!.childKey));
+      final top = tester.getTopLeft(row).dy;
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
@@ -7559,16 +7601,62 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      final restoredScrollable = find.descendant(
-        of: find.byType(AcpMessageThread),
-        matching: find.byType(Scrollable),
-      );
-      final restoredPosition = tester
-          .state<ScrollableState>(restoredScrollable.first)
-          .position;
-      expect(restoredPosition.pixels, closeTo(expectedOffset, 1));
+      expect(tester.getTopLeft(row).dy, closeTo(top, 0.5));
     },
   );
+
+  testWidgets('opens again far back without building what comes after', (
+    tester,
+  ) async {
+    final manager = FakeAcpSessionManager(
+      sessions: [
+        fakeAcpSession(
+          timeline: AcpTimeline(
+            entries: [
+              for (var index = 0; index < 300; index++)
+                AcpMessageEntry(
+                  order: index,
+                  role: AcpMessageRole.agent,
+                  messageId: 'reply-$index',
+                  content: [AcpTextContent('Reply $index ' * (5 + index % 40))],
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+    AcpChatScrollState? left;
+    Future<void> show() async {
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          embedded: true,
+          initialScrollState: left,
+          onScrollChanged: (_, state) => left = state,
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await show();
+    final list = find.descendant(
+      of: find.byType(AcpMessageThread),
+      matching: find.byType(Scrollable),
+    );
+    double before() =>
+        tester.state<ScrollableState>(list.first).position.extentBefore;
+    for (var drag = 0; drag < 100 && before() > 0; drag++) {
+      await tester.drag(list.first, const Offset(0, 500));
+      await tester.pumpAndSettle();
+    }
+    final rows = chatRowsOnScreen(tester);
+    expect(rows.keys.first, 'msg-0');
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    final built = await countRowsBuilt(show);
+    expect(chatRowsOnScreen(tester), rows);
+    expect(built, lessThan(60));
+  });
 
   testWidgets('embedded native chat restores scroll position after remount', (
     tester,

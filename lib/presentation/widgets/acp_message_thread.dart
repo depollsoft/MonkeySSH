@@ -41,8 +41,8 @@ import 'widget_memo.dart';
 
 export 'acp_thread_projection.dart' show acpUserPromptSummary;
 
-/// Identifies the transcript child at the viewport's scroll origin (`0.0`) so a
-/// remounted thread can restore the same scroll offset without jumping.
+/// Identifies a transcript child. A thread that opens there has it at the
+/// viewport's scroll origin (`0.0`).
 @immutable
 final class AcpThreadScrollAnchor {
   /// Creates an anchor pointing to [childKey] within [entryId].
@@ -51,7 +51,7 @@ final class AcpThreadScrollAnchor {
   /// Stable identifier of the top-level entry owning [childKey].
   final String entryId;
 
-  /// Key of the first child placed in the forward sliver.
+  /// Key of the child.
   final String childKey;
 
   @override
@@ -439,7 +439,7 @@ class AcpMessageThread extends StatefulWidget {
     this.initialTargetAtTop = false,
     this.onTargetAtTopChanged,
     this.initialScrollAnchor,
-    this.onScrollAnchorChanged,
+    this.onReaderMoved,
     this.initialExpandedActivities = const <String>{},
     this.onExpandedActivitiesChanged,
     this.entryActions,
@@ -589,13 +589,15 @@ class AcpMessageThread extends StatefulWidget {
   /// [initialTargetAtTop]. It can be called during a build.
   final ValueChanged<bool>? onTargetAtTopChanged;
 
-  /// Center anchor from an earlier thread for this conversation, so restoring
-  /// a retained scroll offset aligns with the same origin.
+  /// The row an earlier thread for this conversation last told
+  /// [onReaderMoved]. The thread starts its list there, so a [controller] that
+  /// starts at the offset told with it shows the same place, however far that
+  /// is from the messages the earlier thread had started at.
   final AcpThreadScrollAnchor? initialScrollAnchor;
 
-  /// Reports the current center anchor whenever it changes. It can be called
-  /// during a build.
-  final ValueChanged<AcpThreadScrollAnchor?>? onScrollAnchorChanged;
+  /// Tells the topmost row on screen, and the scroll offset that shows the
+  /// same place in a thread with that row as its [initialScrollAnchor].
+  final void Function(AcpThreadScrollAnchor row, double offset)? onReaderMoved;
 
   /// Activity and large-prompt disclosure keys expanded in an earlier thread
   /// for this conversation, so restoring a retained scroll offset lays out the
@@ -704,12 +706,18 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   int _tailAnchorStableFrames = 0;
   double? _lastTailMaxExtent;
   int _searchRevealGeneration = 0;
+
+  /// The [_searchRevealGeneration] of a slide to the latest message. The tail
+  /// is not anchored during that, which would cut it short.
+  int? _latestSlide;
+  bool get _slidingToLatest => _latestSlide == _searchRevealGeneration;
   bool _searchRevealSeeking = false;
 
   /// Whether the last layout had room for the sticky prompt summary.
   bool _stickyPromptFits = true;
   int _handledUnreadJumpSerial = 0;
   (int, String)? _reportedLastVisibleRow;
+  (AcpThreadScrollAnchor, double)? _reportedPlace;
   bool? _reportedStickyPromptVisible;
   AcpUnreadDividerPosition? _reportedUnreadDividerPosition;
   bool _hasReportedUnreadDividerPosition = false;
@@ -868,6 +876,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _scheduleBottomInsetSettle();
     }
     if (!oldWidget.followTail && widget.followTail) {
+      if (!_slidingToLatest) {
+        // Takes over from a jump still seeking its target.
+        _searchRevealGeneration++;
+        _searchRevealSeeking = false;
+      }
       _userOwnsScrollPosition = false;
       _heldPromptStop = null;
       _setTargetAtViewportTop(false);
@@ -982,6 +995,8 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (divider == null) return;
     // Jumping is the user moving through the transcript, so it suspends
     // live-follow like a drag does.
+    final generation = ++_searchRevealGeneration;
+    _searchRevealSeeking = false;
     _userOwnsScrollPosition = true;
     _heldPromptStop = null;
     _letGoOfOpeningPrompt();
@@ -996,8 +1011,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       await _scrollEntryIntoView(
         divider.entryIndex,
         topInset: _unreadDividerTopInset,
+        isCurrent: () => generation == _searchRevealGeneration,
       );
-      if (!mounted || !MediaQuery.supportsAnnounceOf(context)) return;
+      if (!mounted ||
+          generation != _searchRevealGeneration ||
+          !MediaQuery.supportsAnnounceOf(context)) {
+        return;
+      }
       unawaited(
         SemanticsService.sendAnnouncement(
           View.of(context),
@@ -1101,13 +1121,19 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
 
     if (opensPrompt) {
       _handledOpenedSerial = opened.serial;
-      if (_goToOpenedPrompt(opened.entryId)) previousAnchor = _scrollAnchor;
+      if (_goToOpenedPrompt(opened.entryId)) {
+        previousAnchor = _scrollAnchor;
+        _startSliversOver();
+      }
     } else if (previousAnchor != null &&
         previousEntries != null &&
         widget.history != null &&
         !widget.followTail &&
         !widget.entries.any((entry) => entry.id == previousAnchor!.entryId)) {
-      previousAnchor = _anchorAtReader(previousEntries) ?? previousAnchor;
+      if (_anchorAtReader(previousEntries) case final anchor?) {
+        previousAnchor = anchor;
+        _startSliversOver();
+      }
     }
 
     if (previousAnchor != null) {
@@ -1166,6 +1192,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
 
     _initializeAnchor(nextSplit);
     return true;
+  }
+
+  /// Has both slivers count from the anchor, which is at another row now.
+  void _startSliversOver() {
+    _sliverOf(_earlierSliverKey)?.startOver();
+    _sliverOf(_forwardSliverKey)?.startOver();
   }
 
   /// Puts the prompt that was opened at the top of the viewport.
@@ -1574,6 +1606,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       preservedEarlierTopInset ??= minTop;
     }
     _userOwnsScrollPosition = true;
+    // Takes over from a jump still seeking its target.
+    final generation = ++_searchRevealGeneration;
+    _searchRevealSeeking = false;
+    bool isCurrent() => generation == _searchRevealGeneration;
     widget.onStickyPromptTap?.call();
     var collapsed = false;
     setState(() {
@@ -1601,6 +1637,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
               childKey: partChildKey,
               groupedEntryId: entry.queued ? entry.id : null,
               topInset: _stickyPromptFits ? _stickyPromptHeight : 0,
+              isCurrent: isCurrent,
             );
           }
           if (restoreFocus) {
@@ -1643,6 +1680,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                 entryIndex,
                 childKey: partChildKey,
                 topInset: targetTopInset,
+                isCurrent: isCurrent,
               );
             }
           }
@@ -1769,9 +1807,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             entryId: first.entry.id,
             childKey: first.keyValue,
           );
-    if (_scrollAnchor == next) return;
     _scrollAnchor = next;
-    widget.onScrollAnchorChanged?.call(next);
   }
 
   /// What stands below the last entry.
@@ -1854,7 +1890,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   void _scheduleTailAnchor({bool reset = false}) {
-    if (!widget.followTail) return;
+    if (!widget.followTail || _slidingToLatest) return;
     if (reset) {
       _tailAnchorAttempts = 0;
       _tailAnchorStableFrames = 0;
@@ -1867,6 +1903,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       if (!mounted ||
           !widget.followTail ||
           _userOwnsScrollPosition ||
+          _slidingToLatest ||
           !_controller.hasClients) {
         return;
       }
@@ -1984,6 +2021,29 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     );
     _reportLastVisibleEntry();
     _reportVisibleRows();
+    _reportPlace();
+  }
+
+  /// Tells the owner where the reader is.
+  void _reportPlace() {
+    final report = widget.onReaderMoved;
+    if (report == null || widget.shrinkWrap) return;
+    final (row, box) = _rowsOnScreen().firstOrNull ?? (null, null);
+    final viewport = RenderAbstractViewport.maybeOf(box);
+    if (row == null || box == null || viewport == null) return;
+    // In a thread that starts at the first row, the padding is above it.
+    final start = row.entryIndex == 0 && row.isFirstChildOfEntry
+        ? widget.padding.resolve(Directionality.of(context)).top
+        : 0.0;
+    final place = (
+      AcpThreadScrollAnchor(entryId: row.entry.id, childKey: row.keyValue),
+      start +
+          _controller.position.pixels -
+          viewport.getOffsetToReveal(box, 0).offset,
+    );
+    if (place == _reportedPlace) return;
+    _reportedPlace = place;
+    report(place.$1, place.$2);
   }
 
   /// Rows between the reader and an end of the thread from which on more is
@@ -2356,18 +2416,71 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _setTargetAtViewportTop(false);
     // The owner shows the newest messages in place of these.
     if (widget.history?.hasLater ?? false) return;
-    final destination = _controller.position.maxScrollExtent;
-    if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) {
-      _controller.jumpTo(destination);
-      return;
-    }
+    final generation = _latestSlide = ++_searchRevealGeneration;
     unawaited(
-      _controller.animateTo(
-        destination,
-        duration: const Duration(milliseconds: 200),
-        curve: Curves.easeOutCubic,
-      ),
+      _seekEnd(
+        latest: true,
+        isCurrent: () => generation == _searchRevealGeneration,
+      ).whenComplete(() {
+        if (!mounted || generation != _searchRevealGeneration) return;
+        _latestSlide = null;
+        _scheduleTailAnchor(reset: true);
+      }),
     );
+  }
+
+  /// How far a target slides to its place that was too far away to scroll to,
+  /// which shows the reader the way it was in.
+  static const double _slideExtent = 200;
+  static const _slideDuration = Duration(milliseconds: 200);
+
+  /// How many screens there are at most to a target that is scrolled to.
+  static const _nearScreens = 3;
+
+  bool _isFar(double distance) =>
+      distance.abs() > _nearScreens * _controller.position.viewportDimension;
+
+  RenderScrollAnchoringSliverList? _sliverOf(GlobalKey key) =>
+      switch (key.currentContext?.findRenderObject()) {
+        final RenderScrollAnchoringSliverList sliver => sliver,
+        _ => null,
+      };
+
+  /// Scrolls to the [latest] message, or to the first one.
+  Future<void> _seekEnd({
+    required bool latest,
+    required bool Function() isCurrent,
+  }) async {
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    // The end is learned on the way there when it is only estimated.
+    for (var attempt = 0; attempt < 8; attempt++) {
+      if (!mounted || !_controller.hasClients || !isCurrent()) return;
+      final position = _controller.position;
+      final destination = latest
+          ? position.maxScrollExtent
+          : position.minScrollExtent;
+      final distance = destination - position.pixels;
+      if (distance.abs() <= 0.5) return;
+      if (_isFar(distance)) {
+        if (latest || _hasEarlierChildren) {
+          _sliverOf(latest ? _forwardSliverKey : _earlierSliverKey)
+              ?.landOnLast();
+        }
+        if (!reduceMotion) {
+          position.jumpTo(destination - distance.sign * _slideExtent);
+        }
+      }
+      if (reduceMotion) {
+        position.jumpTo(destination);
+      } else {
+        await _controller.animateTo(
+          destination,
+          duration: _slideDuration,
+          curve: Curves.easeOutCubic,
+        );
+      }
+      await WidgetsBinding.instance.endOfFrame;
+    }
   }
 
   void _handlePromptRailActive(bool active) {
@@ -2450,6 +2563,20 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     });
   }
 
+  /// Ends a jump under way when a finger is put on the list, which has stopped
+  /// the list by then. Otherwise the jump would go on under the finger.
+  void _handlePointerDown(PointerDownEvent event) {
+    if (!ScrollConfiguration.of(context).dragDevices.contains(event.kind)) {
+      return;
+    }
+    final wasSlidingToLatest = _slidingToLatest;
+    _searchRevealGeneration++;
+    _searchRevealSeeking = false;
+    // The list takes a finger put on it during the slide, which ends following.
+    // A row can only take it between two steps, and then the end is still due.
+    if (wasSlidingToLatest) _scheduleTailAnchor(reset: true);
+  }
+
   bool _handleThreadScroll(ScrollNotification notification) {
     if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) {
       return false;
@@ -2521,61 +2648,13 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       _heldPromptStop = widget.entries.firstOrNull?.id;
       _letGoOfOpeningPrompt();
     });
-    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-    if (!_hasEarlierChildren) {
-      final destination = _controller.position.minScrollExtent;
-      if (reduceMotion) {
-        _controller.jumpTo(destination);
-      } else {
-        unawaited(
-          _controller.animateTo(
-            destination,
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOutCubic,
-          ),
-        );
-      }
-      return;
-    }
     _materializeEarlierThroughEntry(0);
     unawaited(
-      _seekToTopOfEarlierHistory(
-        reduceMotion: reduceMotion,
+      _seekEnd(
+        latest: false,
         isCurrent: () => generation == _searchRevealGeneration,
       ),
     );
-  }
-
-  Future<void> _seekToTopOfEarlierHistory({
-    required bool reduceMotion,
-    required bool Function() isCurrent,
-  }) async {
-    final topReverseIndex = _earlierChildren.length - 1;
-    for (var attempt = 0; attempt < 16; attempt++) {
-      if (!mounted || !_controller.hasClients || !isCurrent()) return;
-      final position = _controller.position;
-      final destination = position.minScrollExtent;
-      final topMaterialized =
-          topReverseIndex < 0 ||
-          _findMaterializedSliverChild(_earlierSliverKey, topReverseIndex) !=
-              null;
-      if (topMaterialized && (position.pixels - destination).abs() <= 0.5) {
-        return;
-      }
-      if (reduceMotion) {
-        _controller.jumpTo(destination);
-      } else {
-        final screens =
-            ((destination - position.pixels).abs() / position.viewportDimension)
-                .clamp(0, 6);
-        await _controller.animateTo(
-          destination,
-          duration: Duration(milliseconds: 140 + (screens * 20).round()),
-          curve: Curves.easeOutCubic,
-        );
-      }
-      await WidgetsBinding.instance.endOfFrame;
-    }
   }
 
   RenderBox? _findMaterializedSliverChild(
@@ -2857,13 +2936,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// soon as [isCurrent] reports that a newer scroll has superseded it.
   Future<void> _scrollEntryIntoView(
     int entryIndex, {
+    required bool Function() isCurrent,
     String? childKey,
     String? groupedEntryId,
     double topInset = 0,
-    bool Function()? isCurrent,
   }) async {
-    bool superseded() =>
-        !mounted || !_controller.hasClients || !(isCurrent?.call() ?? true);
+    bool superseded() => !mounted || !_controller.hasClients || !isCurrent();
     if (!_controller.hasClients) return;
     bool isEarlier;
     int? targetChildIndex;
@@ -2908,7 +2986,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     final targetRow = isEarlier
         ? _earlierChildren[targetChildIndex]
         : _forwardChildren[targetChildIndex];
-    final targetSliverKey = isEarlier ? _earlierSliverKey : _forwardSliverKey;
     String? targetGroupEntryId;
     var targetGroupKeyPrefix = 'group-tool-';
     int? targetUserPartSourceIndex;
@@ -2939,169 +3016,88 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     widget.onStickyPromptTap?.call();
     _setTargetAtViewportTop(true);
     // A sticky prompt or search match can be many screens away and therefore
-    // have no built element yet. Seek until its SliverList materializes it,
-    // then animate to its exact scroll offset.
+    // have no built element yet. Its row is scrolled to when it is near, and
+    // laid out by itself close to its place when it is not. Then it moves to
+    // its exact scroll offset.
     if (!mounted) return;
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    Future<void> scrollTo(double destination, Duration duration) => reduceMotion
+        ? Future.sync(() => _controller.jumpTo(destination))
+        : _controller.animateTo(
+            destination,
+            duration: duration,
+            curve: Curves.easeOutCubic,
+          );
+    var arrivals = 0;
     for (var attempt = 0; attempt < 16; attempt++) {
       if (superseded()) return;
+      // Rows come and go meanwhile, and move between the slivers.
+      final forwardIndex = _forwardChildIndexByKey[targetRow.keyValue];
+      final targetChildIndex =
+          forwardIndex ?? _earlierChildIndexByKey[targetRow.keyValue];
+      if (targetChildIndex == null) return;
+      final targetSliverKey = forwardIndex == null
+          ? _earlierSliverKey
+          : _forwardSliverKey;
       final position = _controller.position;
-      final targetSliver = targetSliverKey.currentContext?.findRenderObject();
-      if (targetSliver is RenderSliverMultiBoxAdaptor) {
-        var child = targetSliver.firstChild;
-        while (child != null) {
-          if (targetSliver.indexOf(child) == targetChildIndex) {
-            if (targetGroupEntryId != null) {
-              await _revealGroupedItemTarget(
-                sliverKey: targetSliverKey,
-                targetChildIndex: targetChildIndex,
-                groupKeyValue: targetRow.keyValue,
-                entryId: targetGroupEntryId,
-                itemKeyPrefix: targetGroupKeyPrefix,
-                userPartSourceIndex: targetUserPartSourceIndex,
-                topInset: topInset,
-                reduceMotion: reduceMotion,
-                superseded: superseded,
-              );
-              return;
-            }
-            final viewport = RenderAbstractViewport.of(child);
-            final reveal =
-                viewport.getOffsetToReveal(child, 0).offset - topInset;
-            final destination = reveal.clamp(
-              position.minScrollExtent,
-              position.maxScrollExtent,
-            );
-            // A target too near the end to reach the top leaves the view at
-            // the end, where a resize keeps the newest lines.
-            if (reveal > position.maxScrollExtent + 0.5) {
-              _setTargetAtViewportTop(false);
-            }
-            if (reduceMotion) {
-              _controller.jumpTo(destination);
-            } else {
-              await _controller.animateTo(
-                destination,
-                duration: const Duration(milliseconds: 200),
-                curve: Curves.easeOutCubic,
-              );
-            }
-            return;
-          }
-          child = targetSliver.childAfter(child);
+      double inRange(double offset) =>
+          offset.clamp(position.minScrollExtent, position.maxScrollExtent);
+      final child = _findMaterializedSliverChild(
+        targetSliverKey,
+        targetChildIndex,
+      );
+      if (child != null) {
+        if (targetGroupEntryId != null) {
+          await _revealGroupedItemTarget(
+            sliverKey: targetSliverKey,
+            targetChildIndex: targetChildIndex,
+            groupKeyValue: targetRow.keyValue,
+            entryId: targetGroupEntryId,
+            itemKeyPrefix: targetGroupKeyPrefix,
+            userPartSourceIndex: targetUserPartSourceIndex,
+            topInset: topInset,
+            reduceMotion: reduceMotion,
+            superseded: superseded,
+          );
+          return;
         }
-      }
-
-      final estimate = _estimateOffsetForChild(
-        position: position,
-        isEarlier: isEarlier,
-        targetChildIndex: targetChildIndex,
-        topInset: topInset,
-      );
-      if (estimate == null) return;
-      final destination = estimate.clamp(
-        position.minScrollExtent,
-        position.maxScrollExtent,
-      );
-      if ((destination - position.pixels).abs() < 1) return;
-      if (reduceMotion) {
-        _controller.jumpTo(destination);
+        final reveal =
+            RenderAbstractViewport.of(child)
+                .getOffsetToReveal(child, 0)
+                .offset -
+            topInset;
+        final destination = inRange(reveal);
+        // A target too near the end to reach the top leaves the view at the
+        // end, where a resize keeps the newest lines.
+        _setTargetAtViewportTop(reveal <= position.maxScrollExtent + 0.5);
+        // What the rows around it measure can move it a little on the way.
+        if ((destination - position.pixels).abs() <= 0.5 || arrivals == 3) {
+          // An earlier jump can still be on its way from here.
+          if (position.isScrollingNotifier.value) {
+            position.jumpTo(position.pixels);
+          }
+          return;
+        }
+        arrivals++;
+        await scrollTo(destination, _slideDuration);
       } else {
-        final screens =
-            ((destination - position.pixels).abs() / position.viewportDimension)
-                .clamp(0, 6);
-        await _controller.animateTo(
-          destination,
-          duration: Duration(milliseconds: 140 + (screens * 20).round()),
-          curve: Curves.easeInOutCubic,
-        );
+        final sliver = _sliverOf(targetSliverKey);
+        if (sliver == null) return;
+        final estimate = sliver.landOn(targetChildIndex) - topInset;
+        final distance = estimate - position.pixels;
+        if (attempt < 3 && !_isFar(distance)) {
+          final screens = distance.abs() / position.viewportDimension;
+          await scrollTo(
+            inRange(estimate),
+            Duration(milliseconds: 140 + (screens * 20).round()),
+          );
+        } else {
+          final slide = reduceMotion ? 0.0 : distance.sign * _slideExtent;
+          position.jumpTo(inRange(estimate - slide));
+        }
       }
       await WidgetsBinding.instance.endOfFrame;
     }
-  }
-
-  double? _estimateOffsetForChild({
-    required ScrollPosition position,
-    required bool isEarlier,
-    required int targetChildIndex,
-    required double topInset,
-  }) {
-    double averageExtentOf(RenderSliverMultiBoxAdaptor sliver) {
-      final first = sliver.firstChild!;
-      final last = sliver.lastChild!;
-      final firstIndex = sliver.indexOf(first);
-      final lastIndex = sliver.indexOf(last);
-      final firstOffset = sliver.childScrollOffset(first) ?? 0;
-      final lastOffset = sliver.childScrollOffset(last) ?? firstOffset;
-      final visibleSpan = (lastOffset + last.size.height - firstOffset).abs();
-      return (visibleSpan / (lastIndex - firstIndex + 1)).clamp(
-        44.0,
-        position.viewportDimension * 24,
-      );
-    }
-
-    final earlier = _earlierSliverKey.currentContext?.findRenderObject();
-    final forward = _forwardSliverKey.currentContext?.findRenderObject();
-    final earlierSliver =
-        earlier is RenderSliverMultiBoxAdaptor && earlier.firstChild != null
-        ? earlier
-        : null;
-    final forwardSliver =
-        forward is RenderSliverMultiBoxAdaptor && forward.firstChild != null
-        ? forward
-        : null;
-
-    if (isEarlier) {
-      if (earlierSliver != null) {
-        final first = earlierSliver.firstChild!;
-        final last = earlierSliver.lastChild!;
-        final firstIndex = earlierSliver.indexOf(first);
-        final lastIndex = earlierSliver.indexOf(last);
-        final firstOffset = earlierSliver.childScrollOffset(first) ?? 0;
-        final lastOffset = earlierSliver.childScrollOffset(last) ?? firstOffset;
-        final averageExtent = averageExtentOf(earlierSliver);
-        final distanceUp = targetChildIndex > lastIndex
-            ? lastOffset +
-                  last.size.height +
-                  (targetChildIndex - lastIndex) * averageExtent
-            : firstOffset - (firstIndex - targetChildIndex - 1) * averageExtent;
-        return -distanceUp - topInset;
-      }
-      final averageExtent = forwardSliver == null
-          ? 80.0
-          : averageExtentOf(forwardSliver);
-      return -((targetChildIndex + 1) * averageExtent) - topInset;
-    }
-
-    if (forwardSliver != null) {
-      final first = forwardSliver.firstChild!;
-      final last = forwardSliver.lastChild!;
-      final firstIndex = forwardSliver.indexOf(first);
-      final lastIndex = forwardSliver.indexOf(last);
-      final firstOffset = forwardSliver.childScrollOffset(first) ?? 0;
-      final lastOffset = forwardSliver.childScrollOffset(last) ?? firstOffset;
-      // Derive the sliver's viewport origin from a materialized child's reveal
-      // offset rather than `position.pixels - constraints.scrollOffset`, which
-      // collapses to `position.pixels` when the reader is at a negative offset
-      // above the center and the forward sliver's scrollOffset is zero.
-      final viewport = RenderAbstractViewport.maybeOf(first);
-      final sliverOrigin = viewport != null
-          ? viewport.getOffsetToReveal(first, 0).offset - firstOffset
-          : 0.0;
-      final averageExtent = averageExtentOf(forwardSliver);
-      return (targetChildIndex < firstIndex
-              ? sliverOrigin +
-                    firstOffset -
-                    (firstIndex - targetChildIndex) * averageExtent
-              : sliverOrigin +
-                    lastOffset +
-                    last.size.height +
-                    (targetChildIndex - lastIndex - 1) * averageExtent) -
-          topInset;
-    }
-    if (earlierSliver == null) return null;
-    final averageExtent = averageExtentOf(earlierSliver);
-    return targetChildIndex * averageExtent - topInset;
   }
 
   /// The active search focus's serial when [entry] holds the match, so a
@@ -3820,144 +3816,148 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
       child: Stack(
         fit: StackFit.passthrough,
         children: [
-          NotificationListener<ScrollNotification>(
-            onNotification: _handleThreadScroll,
-            child: NotificationListener<ScrollMetricsNotification>(
-              onNotification: (notification) {
-                _scheduleStickyUpdate();
-                return false;
-              },
-              // The gutter follows the thread's width. A box LayoutBuilder
-              // reruns only when that changes; a sliver one would rerun on
-              // every scroll frame and rebuild every visible row with it.
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final gutter = _gutter(constraints.maxWidth);
-                  final resolvedPadding = widget.padding.resolve(direction);
-                  final effectiveBottomPadding =
-                      resolvedPadding.bottom + widget.bottomOverlayInset;
-                  final forwardPadding = hasEarlierSliver
-                      ? EdgeInsets.fromLTRB(
-                          resolvedPadding.left + gutter,
-                          0,
-                          resolvedPadding.right + gutter,
-                          effectiveBottomPadding,
-                        )
-                      : EdgeInsets.fromLTRB(
-                          resolvedPadding.left + gutter,
-                          resolvedPadding.top,
-                          resolvedPadding.right + gutter,
-                          effectiveBottomPadding,
-                        );
-                  return CustomScrollView(
-                    controller: _controller,
-                    shrinkWrap: widget.shrinkWrap,
-                    center: widget.shrinkWrap ? null : _centerKey,
-                    // The keyboard or a panel opening below the thread pushes
-                    // its newest lines up instead of covering them. A
-                    // shrink-wrapped thread's viewport grows with its content,
-                    // so it keeps the plain physics.
-                    physics: widget.shrinkWrap
-                        ? widget.physics
-                        : ViewportEndAnchoredScrollPhysics(
-                            parent: widget.physics,
-                            anchorsEnd: _anchorsViewportEnd,
-                            followsContentEnd: _followsContentEnd,
-                            takeBottomInsetDelta: _takeBottomInsetDelta,
-                            // The keyboard closing pulled the view back to the
-                            // content's end, moving the target down from the
-                            // top: the end is what to keep from then on.
-                            onStartDisplaced: () =>
-                                _setTargetAtViewportTop(false),
-                          ),
-                    semanticChildCount: semanticChildCount,
-                    slivers: [
-                      if (startRow != null)
-                        SliverPadding(
-                          padding: EdgeInsets.fromLTRB(
+          Listener(
+            onPointerDown: _handlePointerDown,
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _handleThreadScroll,
+              child: NotificationListener<ScrollMetricsNotification>(
+                onNotification: (notification) {
+                  _scheduleStickyUpdate();
+                  return false;
+                },
+                // The gutter follows the thread's width. A box LayoutBuilder
+                // reruns only when that changes; a sliver one would rerun on
+                // every scroll frame and rebuild every visible row with it.
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final gutter = _gutter(constraints.maxWidth);
+                    final resolvedPadding = widget.padding.resolve(direction);
+                    final effectiveBottomPadding =
+                        resolvedPadding.bottom + widget.bottomOverlayInset;
+                    final forwardPadding = hasEarlierSliver
+                        ? EdgeInsets.fromLTRB(
+                            resolvedPadding.left + gutter,
+                            0,
+                            resolvedPadding.right + gutter,
+                            effectiveBottomPadding,
+                          )
+                        : EdgeInsets.fromLTRB(
                             resolvedPadding.left + gutter,
                             resolvedPadding.top,
                             resolvedPadding.right + gutter,
-                            0,
+                            effectiveBottomPadding,
+                          );
+                    return CustomScrollView(
+                      controller: _controller,
+                      shrinkWrap: widget.shrinkWrap,
+                      center: widget.shrinkWrap ? null : _centerKey,
+                      // The keyboard or a panel opening below the thread pushes
+                      // its newest lines up instead of covering them. A
+                      // shrink-wrapped thread's viewport grows with its content,
+                      // so it keeps the plain physics.
+                      physics: widget.shrinkWrap
+                          ? widget.physics
+                          : ViewportEndAnchoredScrollPhysics(
+                              parent: widget.physics,
+                              anchorsEnd: _anchorsViewportEnd,
+                              followsContentEnd: _followsContentEnd,
+                              takeBottomInsetDelta: _takeBottomInsetDelta,
+                              // The keyboard closing pulled the view back to the
+                              // content's end, moving the target down from the
+                              // top: the end is what to keep from then on.
+                              onStartDisplaced: () =>
+                                  _setTargetAtViewportTop(false),
+                            ),
+                      semanticChildCount: semanticChildCount,
+                      slivers: [
+                        if (startRow != null)
+                          SliverPadding(
+                            padding: EdgeInsets.fromLTRB(
+                              resolvedPadding.left + gutter,
+                              resolvedPadding.top,
+                              resolvedPadding.right + gutter,
+                              0,
+                            ),
+                            sliver: SliverToBoxAdapter(child: startRow),
                           ),
-                          sliver: SliverToBoxAdapter(child: startRow),
-                        ),
-                      if (hasEarlierSliver)
+                        if (hasEarlierSliver)
+                          SliverPadding(
+                            padding: EdgeInsets.fromLTRB(
+                              resolvedPadding.left + gutter,
+                              resolvedPadding.top,
+                              resolvedPadding.right + gutter,
+                              0,
+                            ),
+                            sliver: _SliverRevealAboveBottomOverlay(
+                              bottomInset: widget.bottomOverlayInset,
+                              sliver: ScrollAnchoringSliverList(
+                                key: _earlierSliverKey,
+                                deferOffscreenReverseLayout: true,
+                                deferLayout: _awaitingInitialTailJump,
+                                holdsTop: () => _targetAtViewportTop,
+                                delegate: _LazyEarlierSliverChildDelegate(
+                                  _buildEarlierListChild,
+                                  estimateChildCount: () =>
+                                      _estimatedEarlierChildCount,
+                                  findChildIndexCallback: (key) =>
+                                      _sliverChildIndex(
+                                        key,
+                                        _earlierChildren,
+                                        _earlierChildIndexByKey,
+                                      ),
+                                  semanticIndexCallback: (_, localIndex) {
+                                    final chronological =
+                                        _estimatedEarlierChildCount -
+                                        1 -
+                                        localIndex;
+                                    return chronological >= 0
+                                        ? chronological
+                                        : null;
+                                  },
+                                ),
+                              ),
+                            ),
+                          ),
                         SliverPadding(
-                          padding: EdgeInsets.fromLTRB(
-                            resolvedPadding.left + gutter,
-                            resolvedPadding.top,
-                            resolvedPadding.right + gutter,
-                            0,
-                          ),
+                          key: widget.shrinkWrap ? null : _centerKey,
+                          padding: forwardPadding,
+                          // An image that loads above the viewport keeps the
+                          // reader's place instead of pushing the lines down.
                           sliver: _SliverRevealAboveBottomOverlay(
                             bottomInset: widget.bottomOverlayInset,
                             sliver: ScrollAnchoringSliverList(
-                              key: _earlierSliverKey,
-                              deferOffscreenReverseLayout: true,
-                              deferLayout: _awaitingInitialTailJump,
-                              delegate: _LazyEarlierSliverChildDelegate(
-                                _buildEarlierListChild,
-                                estimateChildCount: () =>
-                                    _estimatedEarlierChildCount,
-                                findChildIndexCallback: (key) =>
-                                    _sliverChildIndex(
-                                      key,
-                                      _earlierChildren,
-                                      _earlierChildIndexByKey,
-                                    ),
-                                semanticIndexCallback: (_, localIndex) {
-                                  final chronological =
-                                      _estimatedEarlierChildCount -
-                                      1 -
-                                      localIndex;
-                                  return chronological >= 0
-                                      ? chronological
-                                      : null;
+                              key: _forwardSliverKey,
+                              delegate: SliverChildBuilderDelegate(
+                                _buildForwardListChild,
+                                childCount: forwardChildCount,
+                                semanticIndexOffset: earlierSemanticCount,
+                                semanticIndexCallback: (_, localIndex) =>
+                                    localIndex < _forwardChildren.length
+                                    ? localIndex
+                                    : null,
+                                findChildIndexCallback: (key) {
+                                  if (key ==
+                                      const ValueKey<String>(
+                                        'acp-message-thread-footer',
+                                      )) {
+                                    return hasFooterRow
+                                        ? forwardChildCount - 1
+                                        : null;
+                                  }
+                                  return _sliverChildIndex(
+                                    key,
+                                    _forwardChildren,
+                                    _forwardChildIndexByKey,
+                                  );
                                 },
                               ),
                             ),
                           ),
                         ),
-                      SliverPadding(
-                        key: widget.shrinkWrap ? null : _centerKey,
-                        padding: forwardPadding,
-                        // An image that loads above the viewport keeps the
-                        // reader's place instead of pushing the lines down.
-                        sliver: _SliverRevealAboveBottomOverlay(
-                          bottomInset: widget.bottomOverlayInset,
-                          sliver: ScrollAnchoringSliverList(
-                            key: _forwardSliverKey,
-                            delegate: SliverChildBuilderDelegate(
-                              _buildForwardListChild,
-                              childCount: forwardChildCount,
-                              semanticIndexOffset: earlierSemanticCount,
-                              semanticIndexCallback: (_, localIndex) =>
-                                  localIndex < _forwardChildren.length
-                                  ? localIndex
-                                  : null,
-                              findChildIndexCallback: (key) {
-                                if (key ==
-                                    const ValueKey<String>(
-                                      'acp-message-thread-footer',
-                                    )) {
-                                  return hasFooterRow
-                                      ? forwardChildCount - 1
-                                      : null;
-                                }
-                                return _sliverChildIndex(
-                                  key,
-                                  _forwardChildren,
-                                  _forwardChildIndexByKey,
-                                );
-                              },
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  );
-                },
+                      ],
+                    );
+                  },
+                ),
               ),
             ),
           ),
