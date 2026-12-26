@@ -13171,10 +13171,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   ) {
     // Refresh insertion order so the bounded map retains recently visited
     // native windows without coupling UI scroll state to transcript/domain data.
+    // A state is small, and the bound is above how many chats anyone opens.
     _nativeAcpScrollStates
       ..remove(sessionKey.value)
       ..[sessionKey.value] = state;
-    while (_nativeAcpScrollStates.length > 32) {
+    while (_nativeAcpScrollStates.length > 512) {
       _nativeAcpScrollStates.remove(_nativeAcpScrollStates.keys.first);
     }
   }

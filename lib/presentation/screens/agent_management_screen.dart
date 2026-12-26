@@ -11,11 +11,13 @@ import '../../domain/models/agent_usage.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/terminal_themes.dart';
 import '../../domain/models/terminal_transcript.dart';
+import '../../domain/services/agent_changelog_service.dart';
 import '../../domain/services/agent_management_service.dart';
 import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../view_models/agent_management_view_model.dart';
+import '../widgets/agent_changelog_section.dart';
 import '../widgets/agent_tool_icon.dart';
 import '../widgets/agent_usage_summary.dart';
 import '../widgets/monkey_terminal_view.dart';
@@ -338,6 +340,8 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
       resettingKey: _model.resettingUsageKey,
       onAction: _model.runAction,
       onRecheck: _model.recheck,
+      loadChangelog: (runtime) =>
+          ref.read(agentChangelogServiceProvider).load(runtime),
     );
     final cliSection = section(
       AgentRuntimeKind.cli,
@@ -648,6 +652,7 @@ class _RuntimeSection extends StatelessWidget {
     required this.resettingKey,
     required this.onAction,
     required this.onRecheck,
+    required this.loadChangelog,
   });
   final AgentRuntimeKind kind;
   final String title;
@@ -670,6 +675,7 @@ class _RuntimeSection extends StatelessWidget {
   final String? resettingKey;
   final ValueChanged<AgentRuntimeInfo> onAction;
   final ValueChanged<AgentRuntimeInfo> onRecheck;
+  final AgentChangelogLoader loadChangelog;
 
   @override
   Widget build(BuildContext context) {
@@ -740,6 +746,7 @@ class _RuntimeSection extends StatelessWidget {
         resettingKey: resettingKey,
         onAction: () => onAction(runtime),
         onRecheck: () => onRecheck(runtime),
+        loadChangelog: loadChangelog,
       );
     }
 
@@ -1028,6 +1035,7 @@ class _RuntimeRow extends StatefulWidget {
     required this.resettingKey,
     required this.onAction,
     required this.onRecheck,
+    required this.loadChangelog,
     super.key,
   });
   final AgentRuntimeInfo runtime;
@@ -1044,6 +1052,7 @@ class _RuntimeRow extends StatefulWidget {
   final String? resettingKey;
   final VoidCallback onAction;
   final VoidCallback onRecheck;
+  final AgentChangelogLoader loadChangelog;
 
   @override
   State<_RuntimeRow> createState() => _RuntimeRowState();
@@ -1051,6 +1060,7 @@ class _RuntimeRow extends StatefulWidget {
 
 class _RuntimeRowState extends State<_RuntimeRow> {
   bool _expanded = false;
+  bool _changelogOpen = false;
 
   @override
   Widget build(BuildContext context) {
@@ -1242,6 +1252,17 @@ class _RuntimeRowState extends State<_RuntimeRow> {
                         ?.copyWith(color: scheme.onSurfaceVariant),
                   ),
                 ],
+                // What an update changes helps decide whether to take it, so
+                // it does not wait behind the row's details.
+                if (AgentChangelogSection.isAvailable(runtime) &&
+                    (runtime.hasUpdate || _expanded || _changelogOpen))
+                  AgentChangelogSection(
+                    runtime: runtime,
+                    load: widget.loadChangelog,
+                    open: _changelogOpen,
+                    onToggle: () =>
+                        setState(() => _changelogOpen = !_changelogOpen),
+                  ),
                 if (runtime.definition.kind == AgentRuntimeKind.cli &&
                     (runtime.status == AgentRuntimeStatus.installed ||
                         runtime.status ==

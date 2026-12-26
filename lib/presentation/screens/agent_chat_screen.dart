@@ -41,6 +41,7 @@ import '../../domain/models/acp_protocol.dart'
     show AcpAuthState, AcpSteeringOutcome;
 import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_session_activity.dart';
+import '../../domain/models/acp_session_cursors.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_terminal_display.dart';
@@ -518,6 +519,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   List<ui.AcpTimelineEntry>? _lastLiveEntries;
   late final AcpChatHistories _histories;
   late AcpChatHistory _history;
+
+  /// The [AcpChatHistory.lostPlaces] of [_history] that this view knows of.
+  late int _lostPlaces;
   domain.AcpTimeline? _forkPointsTimeline;
   Map<String, List<AcpForkPoint>> _forkPoints = const {};
   domain.AcpTimeline? _rewindCursorsTimeline;
@@ -887,6 +891,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   void _attachHistory() {
     _history = _histories.of(_key);
     if (_autoScroll) _history.showLatest();
+    _lostPlaces = _history.lostPlaces;
     _history.addListener(_onHistoryChanged);
   }
 
@@ -898,7 +903,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// newest messages.
   void _detachHistory() {
     _history.removeListener(_onHistoryChanged);
-    if (_autoScroll) _histories.release(_key);
+    if (_autoScroll) {
+      _histories.release(_key);
+    } else {
+      _histories.leave(_key, anchorRow: _scrollAnchor?.entryId);
+    }
   }
 
   /// Shows [next] in this view from now on, carrying the draft over.
@@ -2895,6 +2904,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       inlineTerminals,
     );
     final history = _history.view(session);
+    if (_lostPlaces != _history.lostPlaces) {
+      _lostPlaces = _history.lostPlaces;
+      _autoScroll = true;
+      _awayFromLatest = false;
+    }
     final entries = _lastEntries = identical(history.entries, baseEntries)
         ? liveEntries
         : history.hasLater
@@ -3784,10 +3798,10 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 onStickyPromptVisibilityChanged:
                     _handleStickyPromptVisibilityChanged,
                 entryActions: AcpEntryActions(
-                  forkPoints: _forkPointsOf(session),
+                  forkPoints: _forkPointsOf(session, history),
                   onCopy: _copyToClipboard,
                   onFork: _handleForkAtPoint,
-                  rewindCursors: _rewindCursorsOf(session),
+                  rewindCursors: _rewindCursorsOf(session, history),
                   onEdit: (edit) => unawaited(_editSentMessage(edit)),
                 ),
               ),
@@ -5397,24 +5411,31 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     }
   }
 
-  /// Where the transcript offers to fork: cursors that grant `fork`, while
-  /// the agent can fork and the session is ready.
-  Map<String, List<AcpForkPoint>> _forkPointsOf(AcpSessionState session) {
+  /// Where the transcript, which shows [history], offers to fork: cursors that
+  /// grant `fork`, while the agent can fork and the session is ready.
+  Map<String, List<AcpForkPoint>> _forkPointsOf(
+    AcpSessionState session,
+    AcpChatHistoryView history,
+  ) {
     if (!session.capabilities.session.fork ||
         session.status != AcpConnectionStatus.ready) {
       return const {};
     }
-    if (!identical(_forkPointsTimeline, session.timeline)) {
-      _forkPointsTimeline = session.timeline;
-      _forkPoints = acpForkPoints(session.timeline);
+    final timeline = history.session.timeline;
+    if (!identical(_forkPointsTimeline, timeline)) {
+      _forkPointsTimeline = timeline;
+      _forkPoints = acpForkPoints(timeline);
     }
     return _forkPoints;
   }
 
-  /// Which sent messages can be edited: those with a cursor before them that
-  /// grants `rewind`, while this device can send and nothing is running or
-  /// waiting.
-  Map<String, String> _rewindCursorsOf(AcpSessionState session) {
+  /// Which sent messages of [history] can be edited: those with a cursor before
+  /// them that grants `rewind`, while this device can send and nothing is
+  /// running or waiting.
+  Map<String, String> _rewindCursorsOf(
+    AcpSessionState session,
+    AcpChatHistoryView history,
+  ) {
     if (_sessionChanging ||
         !session.attached ||
         session.status != AcpConnectionStatus.ready ||
@@ -5423,11 +5444,24 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         session.timeline.queuedPrompts.isNotEmpty) {
       return const {};
     }
-    if (!identical(_rewindCursorsTimeline, session.timeline)) {
-      _rewindCursorsTimeline = session.timeline;
-      _rewindCursors = acpRewindCursors(session.timeline);
+    final timeline = history.session.timeline;
+    if (!identical(_rewindCursorsTimeline, timeline)) {
+      _rewindCursorsTimeline = timeline;
+      _rewindCursors = acpRewindCursors(timeline, goesOn: history.hasLater);
     }
     return _rewindCursors;
+  }
+
+  /// The cursor [id] as the transcript has it, which can show an earlier part
+  /// of the conversation than the session holds.
+  AcpSessionCursor? _shownCursor(String id) {
+    final session = ref
+        .read(acpSessionManagerProvider)
+        .state
+        .byKeyValue(_key.value);
+    return session == null
+        ? null
+        : _history.view(session).session.timeline.cursors[id];
   }
 
   /// Takes the chat back to before a sent message and puts its text in the
@@ -5442,6 +5476,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final key = _key;
     final composer = _composer;
     final manager = ref.read(acpSessionManagerProvider);
+    final cursor = _shownCursor(edit.cursorId);
     final confirmed = await showConfirmationDialog(
       context,
       requestFocus: terminalOverlayRouteRequestFocus(context),
@@ -5464,12 +5499,14 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     composer.sendingPaused = true;
     final AcpRewindResult result;
     try {
-      result = await manager.rewindSession(key, edit.cursorId);
+      result = await manager.rewindSession(key, edit.cursorId, paged: cursor);
     } finally {
       composer.sendingPaused = false;
       if (mounted) setState(() => _rewinding = false);
     }
     if (result.error case final error? when mounted) _showSnack(error.message);
+    // The conversation ends where the message was.
+    if (result.error == null && mounted && _key == key) _handleJumpToLatest();
     if (!result.mayHaveRemoved || edit.text.isEmpty) return;
     final restored =
         mounted &&
@@ -5502,11 +5539,16 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// fork keeps only the history before that session cursor.
   Future<void> _fork({String? cursorId}) async {
     final manager = ref.read(acpSessionManagerProvider);
+    final cursor = cursorId == null ? null : _shownCursor(cursorId);
     final result = await runAcpLaunchWithConcurrencyResolution(
       context,
       ref,
-      launch: (replace) =>
-          manager.forkSession(_key, replace: replace, cursorId: cursorId),
+      launch: (replace) => manager.forkSession(
+        _key,
+        replace: replace,
+        cursorId: cursorId,
+        paged: cursor,
+      ),
       allowStopAndContinue: (decision) =>
           !decision.blockingSessionKeys.contains(_key.value),
     );
