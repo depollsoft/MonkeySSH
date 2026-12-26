@@ -1,11 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -41,6 +39,7 @@ import '../../helpers/mocks.dart';
 import '../../helpers/platform_fakes.dart';
 import '../../helpers/preview_webview.dart';
 import '../../helpers/recording_url_launcher.dart';
+import '../../helpers/sftp_file_picker.dart';
 import '../../helpers/test_directory.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/tooltip_finder.dart';
@@ -92,111 +91,6 @@ class _PopObserver extends NavigatorObserver {
   @override
   void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
     pops++;
-  }
-}
-
-class _SftpFilePicker extends FilePickerPlatform {
-  List<PlatformFile> files = [];
-  Uri? saveDestination;
-  Uint8List? savedBytes;
-  Uint8List? streamSavedBytes;
-  int streamSaveChunkCount = 0;
-  String? savedFileName;
-  String? savedMimeType;
-  bool supportsStreamSave = false;
-  bool failSave = false;
-  Completer<void>? streamOpenGate;
-  Exception? pickError;
-  Exception? saveError;
-
-  @override
-  bool get supportsSaveFileFromStream => supportsStreamSave;
-
-  @override
-  Future<List<PlatformFile>> pickFiles({
-    String? dialogTitle,
-    String? initialDirectory,
-    FileType type = FileType.any,
-    List<String>? allowedExtensions,
-    Function(FilePickerStatus)? onFileLoading,
-    int compressionQuality = 0,
-    AndroidOptions androidOptions = const AndroidOptions(),
-    DarwinOptions darwinOptions = const DarwinOptions(),
-    WindowsOptions windowsOptions = const WindowsOptions(),
-    LinuxOptions linuxOptions = const LinuxOptions(),
-    WebOptions webOptions = const WebOptions(),
-  }) async {
-    if (pickError != null) {
-      throw pickError!;
-    }
-    return files;
-  }
-
-  @override
-  Future<Uri?> saveFile({
-    required String fileName,
-    required Uint8List bytes,
-    required String mimeType,
-    String? dialogTitle,
-    String? initialDirectory,
-    List<String>? allowedExtensions,
-    Function(FilePickerStatus)? onFileSaving,
-    DarwinOptions darwinOptions = const DarwinOptions(),
-    WindowsOptions windowsOptions = const WindowsOptions(),
-    LinuxOptions linuxOptions = const LinuxOptions(),
-    WebOptions webOptions = const WebOptions(),
-  }) async {
-    savedFileName = fileName;
-    savedMimeType = mimeType;
-    savedBytes = bytes;
-    if (saveError != null) {
-      throw saveError!;
-    }
-    if (failSave) {
-      throw const FileSystemException('provider rejected save');
-    }
-    if (saveDestination?.scheme == 'file') {
-      await File.fromUri(saveDestination!).writeAsBytes(bytes);
-    }
-    return saveDestination;
-  }
-
-  @override
-  Future<Uri?> saveFileFromStream({
-    required String fileName,
-    required Stream<Uint8List> data,
-    required String mimeType,
-    String? dialogTitle,
-    String? initialDirectory,
-    Function(FilePickerStatus)? onFileSaving,
-    DarwinOptions darwinOptions = const DarwinOptions(),
-    WindowsOptions windowsOptions = const WindowsOptions(),
-    LinuxOptions linuxOptions = const LinuxOptions(),
-    WebOptions webOptions = const WebOptions(),
-  }) async {
-    savedFileName = fileName;
-    savedMimeType = mimeType;
-    if (saveError != null) {
-      throw saveError!;
-    }
-    if (failSave) {
-      throw const FileSystemException('provider rejected save');
-    }
-    await streamOpenGate?.future;
-    if (saveDestination == null) {
-      return null;
-    }
-    final builder = BytesBuilder(copy: false);
-    await for (final chunk in data) {
-      streamSaveChunkCount++;
-      builder.add(chunk);
-    }
-    final collected = builder.takeBytes();
-    streamSavedBytes = collected;
-    if (saveDestination?.scheme == 'file') {
-      await File.fromUri(saveDestination!).writeAsBytes(collected);
-    }
-    return saveDestination;
   }
 }
 
@@ -1910,7 +1804,7 @@ void main() {
     testWidgets('upload picker platform failure returns with feedback', (
       tester,
     ) async {
-      final picker = _SftpFilePicker()
+      final picker = SftpFilePicker()
         ..pickError = PlatformException(code: 'provider_failed');
       useFilePicker(picker);
       final sftp = await _pumpCrashlyticsBrowser(tester);
@@ -1938,7 +1832,7 @@ void main() {
             '${hasEarlierSuccess ? ' after an earlier success' : ''}', (
           tester,
         ) async {
-          final picker = _SftpFilePicker()
+          final picker = SftpFilePicker()
             ..files = [
               AppPlatformFile(
                 name: 'first.txt',
@@ -2185,7 +2079,7 @@ void main() {
           final remoteFiles = MockRemoteFileService();
           final session = _sftpSession(sshClient);
           addTearDown(session.close);
-          final picker = _SftpFilePicker();
+          final picker = SftpFilePicker();
           useFilePicker(picker);
           final broken = MockXFile();
           when(broken.length).thenAnswer((_) async => 1);
@@ -2516,7 +2410,7 @@ void main() {
             ..closeSync();
         }
         final exportedFile = File('${cacheDirectory.path}/export.mp4');
-        final picker = _SftpFilePicker()
+        final picker = SftpFilePicker()
           ..failSave = destination == 'failure'
           ..saveError = destination == 'picker-platform-failure'
               ? PlatformException(code: 'save_failed')
@@ -2611,7 +2505,7 @@ void main() {
               ..truncateSync(10 * 1024 * 1024 + 1)
               ..closeSync();
           }
-          final picker = _SftpFilePicker()
+          final picker = SftpFilePicker()
             ..supportsStreamSave = true
             ..saveError = scenario == 'failure'
                 ? PlatformException(code: 'Error while saving file')
@@ -2642,7 +2536,7 @@ void main() {
 
           expect(shareCalls, isEmpty);
           expect(picker.savedBytes, isNull);
-          expect(picker.savedFileName, 'cached-preview.mp4');
+          expect(picker.savedNames, ['cached-preview.mp4']);
           expect(picker.savedMimeType, 'video/mp4');
           if (scenario == 'small') {
             expect(picker.streamSavedBytes, [1, 2, 3]);
@@ -2674,7 +2568,7 @@ void main() {
         final cacheDirectory = createTestDirectory('sftp-explicit-share-test-');
         final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
           ..writeAsBytesSync([1, 2, 3]);
-        final picker = _SftpFilePicker()
+        final picker = SftpFilePicker()
           ..supportsStreamSave = true
           ..saveDestination = Uri.parse(
             'content://documents/primary/cached-preview.mp4',
@@ -2716,7 +2610,7 @@ void main() {
         final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
           ..writeAsBytesSync([9, 8, 7, 6]);
         final streamGate = Completer<void>();
-        final picker = _SftpFilePicker()
+        final picker = SftpFilePicker()
           ..supportsStreamSave = true
           ..streamOpenGate = streamGate
           ..saveDestination = Uri.parse(
