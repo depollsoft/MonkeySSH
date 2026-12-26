@@ -2069,20 +2069,23 @@ func (s *muxServer) raisePushAttention(
 		notifier.mu.Unlock()
 		return
 	}
+	// An earlier server may have delivered the approval before this phone
+	// muted the host or changed its preferences. Keep every registered alias
+	// for the clear, but apply today's preferences to any new notification.
+	for _, device := range devices {
+		key := pushAttentionKey{deviceID: device.DeviceID, bridgeID: chat.BridgeID, kind: kind}
+		previous := max(notifier.delivered[key], info.PushDelivered[acpPushDeliveredKey(device.DeviceID, kind)])
+		if previous >= generation {
+			notifier.noteWindowPushedLocked(device.DeviceID, windowID, device.HostRef, now)
+			notifier.delivered[key] = previous
+		}
+	}
 	admitted := make([]admittedDevice, 0, len(devices))
 	var raised []pushAttentionKey
 	for _, device := range pushRecipients(devices, kind, 0, now) {
 		key := pushAttentionKey{deviceID: device.DeviceID, bridgeID: chat.BridgeID, kind: kind}
 		previous := max(notifier.delivered[key], info.PushDelivered[acpPushDeliveredKey(device.DeviceID, kind)])
 		if previous >= generation {
-			// Another server may have sent it, under any host reference of
-			// this device. This one still withdraws it when the window closes.
-			for _, alias := range devices {
-				if alias.DeviceID == device.DeviceID {
-					notifier.noteWindowPushedLocked(alias.DeviceID, windowID, alias.HostRef, now)
-				}
-			}
-			notifier.delivered[key] = previous
 			continue
 		}
 		if notifier.requestRaisedLocked(device.DeviceID, kind, chat.BridgeID, info.OldestPendingIDs[kind]) {

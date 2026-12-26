@@ -1201,6 +1201,7 @@ func (b *acpBridge) publishMcpUiToolEvent(event mcpUiToolEventParams) {
 	if err != nil {
 		return
 	}
+	b.keepAllCardCopies()
 	b.publish("output", notif, "", nil)
 }
 
