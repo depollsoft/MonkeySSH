@@ -535,17 +535,6 @@ const _sftpLanguageDisplayNames = <String, String>{
   'yaml': 'YAML',
 };
 
-/// Formats the snackbar message shown after copying a remote path.
-String sftpCopyPathSnackBarMessage(String remotePath) =>
-    'Copied shell-safe path for "$remotePath"';
-
-/// Formats the snackbar message shown after creating a remote folder.
-String sftpCreatedDirectorySnackBarMessage(String remotePath) =>
-    'Created folder "$remotePath"';
-
-/// Formats the snackbar message shown after creating a remote text file.
-String sftpCreatedFileSnackBarMessage(String fileName) => 'Created "$fileName"';
-
 /// How a file row tap should behave in the SFTP browser.
 enum SftpFileTapIntent {
   /// Navigate into a tapped directory.

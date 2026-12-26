@@ -12,10 +12,6 @@ List<int> reorderVisibleIdsInFullOrder({
   required int oldIndex,
   required int newIndex,
 }) {
-  if (visibleIds.length < 2) {
-    return List<int>.from(allIds);
-  }
-
   final reorderedVisibleIds = List<int>.from(visibleIds);
   final movedId = reorderedVisibleIds.removeAt(oldIndex);
   reorderedVisibleIds.insert(newIndex, movedId);

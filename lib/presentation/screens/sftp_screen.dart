@@ -2473,11 +2473,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       await _sftp!.mkdir(remotePath);
       await _loadDirectory(_currentPath);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(sftpCreatedDirectorySnackBarMessage(remotePath)),
-          ),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Created folder "$remotePath"')));
       }
     } on Object catch (e) {
       if (e is! Exception && !isExpectedSshOperationError(e)) {
@@ -3276,7 +3274,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(sftpCopyPathSnackBarMessage(remotePath))),
+      SnackBar(content: Text('Copied shell-safe path for "$remotePath"')),
     );
   }
 
@@ -3967,7 +3965,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       final savedMessage = result is RemoteEditorSavedCopy
           ? 'Saved your edits as "${result.fileName}"'
           : isNewFile
-          ? sftpCreatedFileSnackBarMessage(fileName)
+          ? 'Created "$fileName"'
           : 'Saved "$fileName"';
       if (showSavedMessage) {
         _showMessage(savedMessage);

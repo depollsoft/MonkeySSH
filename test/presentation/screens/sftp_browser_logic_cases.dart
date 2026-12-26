@@ -525,18 +525,6 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       expect(describeSftpEditorCapabilities(''), isNull);
     });
 
-    test('includes remote paths in copy and create feedback', () {
-      expect(
-        sftpCopyPathSnackBarMessage('/var/www/site config'),
-        'Copied shell-safe path for "/var/www/site config"',
-      );
-      expect(
-        sftpCreatedDirectorySnackBarMessage('/var/www/releases'),
-        'Created folder "/var/www/releases"',
-      );
-      expect(sftpCreatedFileSnackBarMessage('notes.md'), 'Created "notes.md"');
-    });
-
     test('bounds stale SFTP operations with a timeout', () async {
       final completer = Completer<String>();
 

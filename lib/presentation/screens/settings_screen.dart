@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/app_metadata.dart';
 import '../../app/routes.dart';
 import '../../app/theme.dart';
+import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
@@ -686,7 +687,7 @@ class _HubCategories extends ConsumerWidget {
             ),
             buildCategoryTile(
               SettingsCategory.agents,
-              summary: settingsAgentsSummary(windowMode: agentWindowMode),
+              summary: agentWindowMode.label,
             ),
             buildCategoryTile(
               SettingsCategory.notifications,

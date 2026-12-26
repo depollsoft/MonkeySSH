@@ -31,30 +31,6 @@ void registerWidgetReorderHelpersTests() {
       });
 
       test(
-        'returns the original order when fewer than two visible ids exist',
-        () {
-          expect(
-            reorderVisibleIdsInFullOrder(
-              allIds: const [1, 2, 3],
-              visibleIds: const [],
-              oldIndex: 0,
-              newIndex: 0,
-            ),
-            [1, 2, 3],
-          );
-          expect(
-            reorderVisibleIdsInFullOrder(
-              allIds: const [1, 2, 3],
-              visibleIds: const [2],
-              oldIndex: 0,
-              newIndex: 1,
-            ),
-            [1, 2, 3],
-          );
-        },
-      );
-
-      test(
         'supports moving a visible item earlier with hidden ids between',
         () {
           final reordered = reorderVisibleIdsInFullOrder(

@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/app_metadata.dart';
-import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/push/push_messaging_gateway.dart';
@@ -116,10 +115,6 @@ String settingsTerminalSummary({
   ];
   return parts.take(3).join(' · ');
 }
-
-/// Concise summary shown on the Agents row of the Settings hub.
-String settingsAgentsSummary({required AgentWindowModePreference windowMode}) =>
-    windowMode.label;
 
 /// Concise summary shown on the Notifications row of the Settings hub.
 String settingsNotificationsSummary({
