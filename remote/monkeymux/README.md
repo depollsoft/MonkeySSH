@@ -501,12 +501,26 @@ rest with `{"version":1,"type":"history","data":{"ref":N,"sessionId":...,"op":..
 - `"op":"page"` returns the notifications before the position `before`, or
   from the position `from` up to `until`. A page has up to 768 KB or 400
   entries, starts at a prompt where it can, and never splits a message or a
-  tool call from its later updates.
+  tool call from its later updates. The cursors that name its messages come
+  after them, so that a client can fork from and go back to old messages too.
 
 The answer is a `history` frame whose `data` has the `ref` and a `body`, which
 is gzipped JSON in base64. A page request carries the `epoch` of the index. A
 load that replaces the conversation or a rewind that shortens it starts a new
 epoch, and the bridge answers a request of an older one with `stale`.
+
+A bridge whose hello advertises `history_rewinds` helps a client to follow a
+rewind without starting over:
+
+- An index request with `since`, an epoch, is answered with `kept`: positions
+  of that epoch below it still hold. It is absent when the bridge no longer
+  knows.
+- A page request with `rewound`, the cursor that a `session_rewound` named,
+  returns the end of the conversation as that rewind left it, whatever came
+  since. A client asks for it when the rewind went back to before what it has.
+  It needs no `epoch`. `children` lists every subagent that is left, also those
+  that started before the page. The answer is `stale` when the bridge does not
+  have the place that the rewind went back to.
 
 The replay buffer is memory-only. Bridge metadata exposed by `list` and
 `status` contains bounded provider/session IDs, working directory, state,

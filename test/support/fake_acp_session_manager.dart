@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
+import 'package:monkeyssh/domain/models/acp_session_cursors.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
@@ -349,6 +350,10 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   /// Cursor of each [rewindSession] request.
   final List<String> rewindCursorIds = <String>[];
+
+  /// The cursor that each request to fork or rewind had from the page of its
+  /// message.
+  final List<AcpSessionCursor?> pagedCursors = <AcpSessionCursor?>[];
 
   /// Answers [rewindSession]; success when null.
   Future<AcpRewindResult> Function()? onRewind;
@@ -805,9 +810,11 @@ class FakeAcpSessionManager extends AcpSessionManager {
   @override
   Future<AcpRewindResult> rewindSession(
     AcpSessionKey key,
-    String cursorId,
-  ) async {
+    String cursorId, {
+    AcpSessionCursor? paged,
+  }) async {
     rewindCursorIds.add(cursorId);
+    pagedCursors.add(paged);
     return await onRewind?.call() ?? (error: null, mayHaveRemoved: true);
   }
 
@@ -816,9 +823,11 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpSessionKey key, {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     String? cursorId,
+    AcpSessionCursor? paged,
   }) async {
     forkCount++;
     forkCursorIds.add(cursorId);
+    pagedCursors.add(paged);
     forkReplaceKeys.add(List<AcpSessionKey>.unmodifiable(replace));
     stopped.addAll(replace.map((key) => key.value));
     if (forkResults.isNotEmpty) {
