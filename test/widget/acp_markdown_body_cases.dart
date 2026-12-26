@@ -185,6 +185,7 @@ class _Harness extends StatelessWidget {
     required this.data,
     this.paths,
     this.fontSize = 14,
+    this.columns = const FlexColumnWidth(),
     this.keepsBlocks = true,
     this.onTapLink,
     super.key,
@@ -193,6 +194,7 @@ class _Harness extends StatelessWidget {
   final String data;
   final AcpMarkdownPathSyntax? paths;
   final double fontSize;
+  final TableColumnWidth columns;
   final bool keepsBlocks;
   final MarkdownTapLinkCallback? onTapLink;
 
@@ -206,6 +208,7 @@ class _Harness extends StatelessWidget {
       p: TextStyle(fontSize: fontSize),
       blockquote: TextStyle(fontSize: fontSize + 1),
       blockSpacing: 9,
+      tableColumnWidth: columns,
       pPadding: const EdgeInsets.only(left: 2),
       textAlign: WrapAlignment.end,
       unorderedListAlign: WrapAlignment.center,
@@ -235,6 +238,13 @@ class _Harness extends StatelessWidget {
             imageBuilder: _image,
           );
   }
+}
+
+void _useNarrowScreen(WidgetTester tester) {
+  tester.view
+    ..physicalSize = const Size(390, 800)
+    ..devicePixelRatio = 1;
+  addTearDown(tester.view.reset);
 }
 
 Widget _app(Widget child) => MaterialApp(
@@ -320,6 +330,7 @@ Future<void> _expectAsNew(
   AcpMarkdownPathSyntax? paths,
   double fontSize = 14,
   double scale = 1,
+  TableColumnWidth columns = const FlexColumnWidth(),
 }) async {
   const grown = ValueKey('grown');
   const fresh = ValueKey('fresh');
@@ -332,6 +343,7 @@ Future<void> _expectAsNew(
       data: data,
       paths: keepsBlocks ? paths : AcpMarkdownPathSyntax(),
       fontSize: fontSize,
+      columns: columns,
       keepsBlocks: keepsBlocks,
       onTapLink: (text, href, title) => tapped.add('$text $href $title'),
     ),
@@ -439,9 +451,7 @@ void registerWidgetAcpMarkdownBodyTests() {
       tester,
     ) async {
       final semantics = tester.ensureSemantics();
-      tester.view.physicalSize = const Size(390, 800);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      _useNarrowScreen(tester);
       for (var seed = 0; seed < 10; seed++) {
         final random = Random(seed);
         final source = _RandomMarkdown(random)
@@ -477,6 +487,68 @@ void registerWidgetAcpMarkdownBodyTests() {
         }
       }
       semantics.dispose();
+    });
+
+    group('a table wider than the screen', () {
+      const start =
+          '| name | what it does |\n|---|---|\n'
+          '| `a_name_too_long_to_wrap_on_the_screen` | [one](/x) |\n';
+      // Cells that wrap, widen the first column and widen the second.
+      const more =
+          '| b | words that go on until they need more than one line |\n'
+          '| `a_name_that_is_longer_than_the_one_above_it` | c |\n'
+          '| d | `and_another_long_name_in_the_last_column` |';
+
+      for (final columns in const [
+        IntrinsicColumnWidth(),
+        FixedColumnWidth(300),
+      ]) {
+        testWidgets('grows as if it were built anew with $columns', (
+          tester,
+        ) async {
+          _useNarrowScreen(tester);
+          final semantics = tester.ensureSemantics();
+          for (var end = 0; end <= more.length; end += 7) {
+            await _expectAsNew(
+              tester,
+              const ValueKey(0),
+              '$start${more.substring(0, end)}',
+              columns: columns,
+            );
+          }
+          semantics.dispose();
+        });
+
+        testWidgets('stays scrolled while it grows with $columns', (
+          tester,
+        ) async {
+          _useNarrowScreen(tester);
+          Future<void> show(int end) => tester.pumpWidget(
+            _app(
+              _Harness(
+                data: '$start${more.substring(0, end)}',
+                columns: columns,
+              ),
+            ),
+          );
+          await show(0);
+          final position =
+              tester
+                  .stateList<ScrollableState>(find.byType(Scrollable))
+                  .map((state) => state.position)
+                  .singleWhere(
+                    (position) =>
+                        position.axis == Axis.horizontal &&
+                        position.maxScrollExtent > 0,
+                  )
+                ..jumpTo(40);
+          for (var end = 7; end <= more.length; end += 7) {
+            await show(end);
+            expect(position.pixels, 40);
+          }
+          expect(position.maxScrollExtent, greaterThan(40));
+        });
+      }
     });
 
     for (final (what, before, after) in [

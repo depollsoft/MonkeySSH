@@ -227,6 +227,13 @@ class MarkdownBuilder implements md.NodeVisitor {
   final bool reusesBlocks;
 
   late final Expando<_BuiltBlock>? _builtBlocks = reusesBlocks ? Expando<_BuiltBlock>() : null;
+
+  /// Not if a new row can move the columns: Flutter 3.50.1 leaves a cell that
+  /// moves, but is otherwise the same, in its old place for a screen reader.
+  late final bool _reusesRows = switch (styleSheet.tableColumnWidth) {
+    FlexColumnWidth() || FixedColumnWidth() || FractionColumnWidth() => true,
+    _ => false,
+  };
   final List<String> _listIndents = <String>[];
   final List<_BlockElement> _blocks = <_BlockElement>[];
   final List<_TableElement> _tables = <_TableElement>[];
@@ -597,7 +604,7 @@ class MarkdownBuilder implements md.NodeVisitor {
       _addBlockChild(child);
 
       // The rows of a `thead` or `tbody` go into the table, not into a widget.
-      if (tag != 'thead' && tag != 'tbody') {
+      if (tag != 'thead' && tag != 'tbody' && (tag != 'tr' || _reusesRows)) {
         _builtBlocks?[element] = _BuiltBlock(
           context: current.context!,
           result: tag == 'tr' ? _tables.single.rows.last : child,
