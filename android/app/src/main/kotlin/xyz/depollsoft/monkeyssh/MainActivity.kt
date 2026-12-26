@@ -536,7 +536,7 @@ class MainActivity : FlutterFragmentActivity() {
         }
         val bytes =
             contentResolver.openInputStream(uri)
-                ?.use { it.readShare(MAX_CLIPBOARD_CONTENT_URI_BYTES) }
+                ?.use { it.readShare(MAX_CLIPBOARD_CONTENT_URI_BYTES, limitMessage) }
                 ?: throw IllegalStateException("Could not open clipboard URI")
         return mapOf(
             "name" to displayName,
