@@ -290,7 +290,7 @@ func TestAcpCardCopiesStayWholeOnceAnMcpAppIsUsed(t *testing.T) {
 	t.Parallel()
 	c := newCardReplayTest(t)
 	c.publish(c.card(1), c.card(2))
-	event := mcpUiToolEventParams{SessionID: "root", ToolName: "chart"}
+	event := mcpUiToolEventParams{SessionID: "root", ToolName: "chart", TimestampMs: 1}
 	c.bridge.publishMcpUiToolEvent(event)
 	notification, err := buildMcpUiToolEventNotification(event)
 	if err != nil {
