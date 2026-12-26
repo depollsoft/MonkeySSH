@@ -10,7 +10,8 @@ import '_functions_io.dart' if (dart.library.js_interop) '_functions_web.dart';
 import 'style_sheet.dart';
 import 'widget.dart';
 
-final List<String> _kBlockTags = <String>[
+// A set, because each [MarkdownBuilder.build] adds the tags of its block builders.
+final Set<String> _kBlockTags = <String>{
   'p',
   'h1',
   'h2',
@@ -29,7 +30,7 @@ final List<String> _kBlockTags = <String>[
   'tbody',
   'tr',
   'section',
-];
+};
 
 const List<String> _kListTags = <String>['ul', 'ol'];
 
