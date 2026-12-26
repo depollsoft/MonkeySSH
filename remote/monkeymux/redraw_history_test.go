@@ -865,6 +865,8 @@ func TestRedrawPauseEndMarkerStaysOutOfCutEscapeSequence(t *testing.T) {
 		{"OSC inside its terminator", "\x1b]2;build\x1b\\", 10},
 		{"after an aborted APC", "\x1b_Gm=1;AAAA\x1b[38;5;125m", 18},
 		{"after a DCS that a bell ended", "\x1bPq\x07\x1b[38;5;125m", 9},
+		{"PM through a bell", "\x1b^hidden\x07more\x1b\\", 10},
+		{"C1 SOS through a bell", "\x98hidden\x07more\x9c", 9},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			head, tail := tc.complete[:tc.cut], tc.complete[tc.cut:]

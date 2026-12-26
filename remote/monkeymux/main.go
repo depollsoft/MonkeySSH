@@ -7326,10 +7326,19 @@ func incompleteTrailingSequenceStart(data []byte, startUtf8Remaining int) int {
 				if i == len(data) {
 					continue
 				}
-				if data[i] == '\a' {
-					// A bell ends a DCS or APC in the app's terminal.
-					parser.reset()
-					continue
+				if data[i] == '\a' && parser.state == terminalOutputParserString {
+					introducer := data[start]
+					if introducer == '\x1b' {
+						introducer = data[start+1]
+					}
+					switch introducer {
+					case 'X', '^', 0x98, 0x9e:
+						// SOS and PM go on through a bell.
+					default:
+						// A bell ends a DCS or APC in the app's terminal.
+						parser.reset()
+						continue
+					}
 				}
 			case terminalOutputParserOscEscape, terminalOutputParserStringEscape:
 				// The app's terminal ends a string at any ESC, and starts a
