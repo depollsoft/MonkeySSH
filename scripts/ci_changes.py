@@ -158,7 +158,7 @@ def classify(paths):
         ) or path in PAYLOAD_SCRIPTS
         contract = path in AGENT_CONTRACT_INPUTS
         tooling = (
-            path.startswith(('scripts/', 'test/scripts/', '.github/', 'tool/store_'))
+            path.startswith(('scripts/', 'test/scripts/', '.github/', 'tool/store_', 'tool/agent_evals/'))
             # The script tests hold the store scenes and the capture app together.
             or path in {'Gemfile', 'Gemfile.lock', 'store/scenes.json'}
             or '/fastlane/' in path
