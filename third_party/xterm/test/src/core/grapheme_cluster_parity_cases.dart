@@ -29,10 +29,6 @@ List<String> graphemeRow(Terminal terminal, int y) {
 
 void registerGraphemeClusterParityTests() {
   final file = File(fixturePath);
-  if (!file.existsSync()) {
-    test('grapheme cluster parity', () {}, skip: 'fixture unavailable');
-    return;
-  }
   final cases = jsonDecode(file.readAsStringSync()) as List<dynamic>;
   for (final raw in cases) {
     final testCase = raw as Map<String, dynamic>;

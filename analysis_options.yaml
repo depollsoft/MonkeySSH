@@ -8,12 +8,9 @@ analyzer:
     missing_required_param: error
     missing_return: error
     must_be_immutable: error
-    invalid_annotation_target: ignore
     prefer_initializing_formals: ignore
   exclude:
     - "**/*.g.dart"
-    - "**/*.freezed.dart"
-    - "**/*.mocks.dart"
     - "build/**"
     - ".dart_tool/**"
     # Vendored upstream code keeps its own analysis_options.yaml.
@@ -36,19 +33,15 @@ linter:
     # Error prevention
     - always_declare_return_types
     - avoid_dynamic_calls
-    - avoid_empty_else
-    - avoid_print
     - avoid_slow_async_io
     - avoid_type_to_string
     - cancel_subscriptions
     - close_sinks
     - literal_only_boolean_expressions
     - no_adjacent_strings_in_list
-    - no_duplicate_case_values
     - prefer_void_to_null
     - throw_in_finally
     - unnecessary_statements
-    - valid_regexps
 
     # Style
     - always_put_required_named_parameters_first
@@ -80,7 +73,6 @@ linter:
     - parameter_assignments
     - prefer_asserts_in_initializer_lists
     - prefer_const_constructors
-    - prefer_const_constructors_in_immutables
     - prefer_const_declarations
     - prefer_const_literals_to_create_immutables
     - prefer_constructors_over_static_methods
@@ -93,14 +85,11 @@ linter:
     - prefer_null_aware_method_calls
     - prefer_single_quotes
     - require_trailing_commas
-    - sized_box_for_whitespace
-    - sort_child_properties_last
     - sort_constructors_first
     - sort_unnamed_constructors_first
     - type_annotate_public_apis
     - unawaited_futures
     - unnecessary_lambdas
-    - unnecessary_null_aware_assignments
     - unnecessary_null_checks
     - unnecessary_parenthesis
     - unnecessary_raw_strings
@@ -113,7 +102,6 @@ linter:
     - use_raw_strings
     - use_setters_to_change_properties
     - use_string_buffers
-    - use_super_parameters
     - use_to_and_as_if_applicable
 
     # Documentation

@@ -301,18 +301,11 @@ existing allowlisted paywall feature token is registered.
 Cursor's reader follows the credential storage and generated Connect RPC schema
 in the installed 2026.09.08 CLI. Antigravity's local protocol is also cross-checked
 against its CLI and the [CodexBar reader](https://github.com/steipete/CodexBar/blob/main/Sources/CodexBarCore/Providers/Antigravity/AntigravityStatusProbe.swift).
-Contract fixtures cover every agent. Live account checks have succeeded locally
-for Claude, Codex, Copilot, OpenCode, and Pi. Authenticated live checks for the
-remaining providers and Windows hosts still need suitable accounts/hosts.
 
 Claude plans differ in which limits they have. Pro, Max, and Ultra accounts
 awaiting verification have a five-hour session limit and a weekly limit; verified
-Ultra accounts have only weekly limits. The usage response then carries
-`five_hour: null` and no `kind: session` row in `limits`, so no five-hour window is
-reported and the ring shows the weekly allowance alone. Like Claude Code's own
-`/usage` (2.1.316), the reader prefers the `five_hour` and `seven_day` fields and
-falls back to the matching account-wide `limits` row (`session`, `weekly_all`) only
-when a field has no reading.
+Ultra accounts have only weekly limits. The reader follows Claude Code's own
+`/usage` (2.1.316).
 
 Fable weekly usage comes from the OAuth usage response's `limits` entries with
 `kind: weekly_scoped` and `scope.model.display_name: Fable` (also accepts versioned
@@ -321,5 +314,3 @@ is inferred from the overall weekly percentage or plan name. This projection
 matches the installed Claude Code 2.1.268 `/usage` reader. Accounts without a
 reported Fable allowance show no Fable bar. Anthropic describes plan eligibility
 in [Claude Fable models on your plan](https://support.claude.com/en/articles/15424964-claude-fable-models-on-your-plan).
-Authenticated Fable-specific reads still need verification; the parser and native
-preview have fixture coverage.

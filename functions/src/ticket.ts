@@ -142,9 +142,6 @@ export function openTicket(
     return null;
   }
   const [, keyId, body] = parts;
-  if (!keyIdPattern.test(keyId)) {
-    return null;
-  }
   const key = keys.keys.get(keyId);
   const sealed = decodeBase64Url(body);
   if (

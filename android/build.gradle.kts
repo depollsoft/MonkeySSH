@@ -25,9 +25,6 @@ subprojects {
     project.layout.buildDirectory.value(newSubprojectBuildDir)
 }
 subprojects {
-    if (name == "file_picker") {
-        plugins.apply("org.jetbrains.kotlin.android")
-    }
     project.evaluationDependsOn(":app")
 }
 

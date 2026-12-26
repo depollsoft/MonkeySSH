@@ -48,9 +48,7 @@ jobs:
               renderStatusComment: renderComment} =
               require(require('path').join(process.env.GITHUB_WORKSPACE, 'scripts/preview_deploy_comments.cjs'));
             const workflowId = 'preview-deploy.yml';
-            const activeLockTimeoutMs = 4 * 60 * 60 * 1000;
              const allowedRepositoryPermissions = new Set(['admin', 'maintain', 'write']);
-             const activeWorkflowStatuses = new Set(['queued', 'in_progress', 'requested', 'waiting']);
              const buildNamePattern =
                /^[0-9]+(?:\.[0-9]+){2}(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$/;
              const buildNumberPattern = /^[1-9][0-9]{0,9}$/;
@@ -126,10 +124,6 @@ jobs:
                 requestCommentIdValue,
                 {refresh = false} = {},
               ) => {
-                if (!requestCommentIdValue) {
-                  return null;
-                }
-
                 const expectedTitle =
                   `Deploy PR #${issueNumber} from /deploy comment ${requestCommentIdValue}`;
                 const workflowRuns = await listDeployWorkflowRuns({refresh});
@@ -184,17 +178,7 @@ jobs:
                per_page: 100,
              });
              const statusComment = findStatusComment(comments, requestKey);
-             const statusBody = statusComment?.body ?? '';
-             const currentState = readMeta(statusBody, 'preview-deploy-state');
-             const statusUpdatedAt = statusComment
-               ? new Date(statusComment.updated_at ?? statusComment.created_at)
-               : null;
-             const staleLock =
-               (currentState === 'queued' || currentState === 'in_progress') &&
-               statusUpdatedAt &&
-               Date.now() - statusUpdatedAt.getTime() > activeLockTimeoutMs;
-
-             if (statusComment && !staleLock) {
+             if (statusComment) {
                core.info(
                  `PR #${issueNumber}: /deploy comment ${requestCommentId} already handled.`,
                );
@@ -219,7 +203,6 @@ jobs:
              const previewCommentUrl = previewComment?.html_url ?? '';
              const previewCommentBody = previewComment?.body ?? '';
              const previewCommentSha = readMeta(previewCommentBody, 'preview-build-source-sha');
-             const previousDeploySha = readMeta(statusBody, 'preview-deploy-source-sha');
               const activeStatusComments = [...comments].filter((comment) => {
                 if (
                   !isTrustedWorkflowComment(comment) ||
@@ -239,50 +222,21 @@ jobs:
 
                 return true;
               });
-             let buildName =
+             const buildName =
                previewCommentSha === previewSha
                  ? readMeta(previewCommentBody, 'preview-build-name')
                  : '';
-            let buildNumber =
+            const buildNumber =
               previewCommentSha === previewSha
                 ? readMeta(previewCommentBody, 'preview-build-number')
                 : '';
-
-            if ((!buildName || !buildNumber) && previousDeploySha === previewSha) {
-              buildName = buildName || readMeta(statusBody, 'preview-deploy-build-name');
-              buildNumber = buildNumber || readMeta(statusBody, 'preview-deploy-build-number');
-            }
-
-            if (!buildName || !buildNumber) {
-              const {data: pubspec} = await github.rest.repos.getContent({
-                owner,
-                repo,
-                path: 'pubspec.yaml',
-                ref: previewSha,
-              });
-              if (!('content' in pubspec) || typeof pubspec.content !== 'string') {
-                core.setFailed(`Unable to read pubspec.yaml for ${previewSha}.`);
-                return;
-              }
-
-              const pubspecBody = Buffer.from(pubspec.content, 'base64').toString('utf8');
-              const versionLine = pubspecBody
-                .split('\n')
-                .find((line) => line.startsWith('version:'));
-              if (!versionLine) {
-                core.setFailed(`Unable to determine version from pubspec.yaml for ${previewSha}.`);
-                return;
-              }
-
-               buildName = versionLine.replace(/^version:\s*/, '').split('+')[0].trim();
-               buildNumber = String(Math.floor(Date.now() / 1000 / 10));
-             }
 
              const validBuildName = buildNamePattern.test(buildName);
              const validBuildNumber =
                buildNumberPattern.test(buildNumber) &&
                Number(buildNumber) <= 2147483647;
-             if (!validBuildName || !validBuildNumber) {
+             // Without both, the deploy run takes the version of the source it builds.
+             if (buildName && buildNumber && (!validBuildName || !validBuildNumber)) {
                const body = renderStatusComment({
                  status: '❌ Invalid preview build metadata',
                  workflow: 'Dispatch skipped',
@@ -354,13 +308,11 @@ jobs:
                     return;
                   }
 
-                  if (activeWorkflowStatuses.has(workflowRun.status)) {
-                    await github.rest.actions.cancelWorkflowRun({
-                      owner,
-                      repo,
-                      run_id: previousRunId,
-                    });
-                  }
+                  await github.rest.actions.cancelWorkflowRun({
+                    owner,
+                    repo,
+                    run_id: previousRunId,
+                  });
                 }
 
                 const body = renderStatusComment({

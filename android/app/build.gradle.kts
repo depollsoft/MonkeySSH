@@ -172,7 +172,6 @@ kotlin {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
-    implementation("eu.simonbinder:sqlite3-native-library:3.52.0")
     // SOCKS routing and per-host WebView profiles for the in-app browser.
     implementation("androidx.webkit:webkit:1.18.0")
     testImplementation("junit:junit:4.13.2")

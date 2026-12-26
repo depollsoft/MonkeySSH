@@ -20,6 +20,7 @@ from store_media import (
     reject_private_content,
 )
 
+MIN_DURATION = 15
 SAMPLES_PER_SECOND = 2
 MAX_OCR_WORKERS = 4
 MIN_FRAMES_FOR_PARALLEL_OCR = 8
@@ -27,7 +28,6 @@ MIN_FRAMES_FOR_PARALLEL_OCR = 8
 
 @dataclass(frozen=True)
 class VideoTarget:
-    name: str
     platform: str
     rel_path: str
     size: tuple[int, int]
@@ -47,7 +47,6 @@ _LANDSCAPE_CROP = 'crop=iw*0.24:ih*0.60:iw*0.67:ih*0.30'
 
 TARGETS = [
     VideoTarget(
-        name='iphone_app_preview',
         platform='ios',
         rel_path='ios/fastlane/app-previews/en-US/iphone_67_1.mov',
         size=(886, 1920),
@@ -57,7 +56,6 @@ TARGETS = [
         signs_off=False,
     ),
     VideoTarget(
-        name='ipad_app_preview',
         platform='ios',
         rel_path='ios/fastlane/app-previews/en-US/ipad_pro_3gen_129_1.mov',
         size=(1200, 1600),
@@ -67,7 +65,6 @@ TARGETS = [
         signs_off=False,
     ),
     VideoTarget(
-        name='google_play_promo',
         platform='android',
         rel_path='store/demo-videos/google-play/monkeyssh-google-play-promo.mp4',
         size=(1920, 1080),
@@ -75,7 +72,6 @@ TARGETS = [
         slot='Google Play landscape promo (YouTube)',
     ),
     VideoTarget(
-        name='ios_ads',
         platform='ios',
         rel_path='store/demo-videos/ads/monkeyssh-ios-ads.mp4',
         size=(1320, 2868),
@@ -83,7 +79,6 @@ TARGETS = [
         slot='iOS portrait ad/marketing',
     ),
     VideoTarget(
-        name='android_ads',
         platform='android',
         rel_path='store/demo-videos/ads/monkeyssh-android-ads.mp4',
         size=(1440, 2560),
@@ -118,7 +113,6 @@ def main() -> None:
         _validate_video(
             path=path,
             expected_size=target.size,
-            min_duration=args.min_duration,
             max_duration=target.max_duration,
             info=infos[path],
         )
@@ -142,12 +136,6 @@ def _parse_args() -> argparse.Namespace:
         default='all',
         help='Which slots to validate (default: all store + ads outputs).',
     )
-    parser.add_argument(
-        '--min-duration',
-        type=float,
-        default=15,
-        help='Minimum acceptable duration in seconds.',
-    )
     return parser.parse_args()
 
 
@@ -161,7 +149,6 @@ def _validate_video(
     *,
     path: Path,
     expected_size: tuple[int, int],
-    min_duration: float,
     max_duration: float,
     info: VideoInfo,
 ) -> None:
@@ -173,10 +160,10 @@ def _validate_video(
             f'{display_path(path)} is {info.width}x{info.height}; '
             f'expected {expected_size[0]}x{expected_size[1]}',
         )
-    if info.duration < min_duration or info.duration > max_duration:
+    if info.duration < MIN_DURATION or info.duration > max_duration:
         raise ValueError(
             f'{display_path(path)} is {info.duration:.1f}s; '
-            f'expected {min_duration:.1f}-{max_duration:.1f}s',
+            f'expected {MIN_DURATION:.1f}-{max_duration:.1f}s',
         )
     print(
         f'Validated {display_path(path)} '

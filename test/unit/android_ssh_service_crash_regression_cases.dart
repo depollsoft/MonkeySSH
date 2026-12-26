@@ -44,7 +44,7 @@ void registerAndroidSshServiceCrashRegressionTests() {
         expect(promote, isNot(contains('hasNotificationPermission')));
         expect(
           start.indexOf('promoteImmediately()'),
-          lessThan(start.indexOf('ACTION_STOP')),
+          lessThan(start.indexOf('ACTION_RESHOW_NOTIFICATION')),
         );
         expect(_body(service, 'onCreate'), contains('promoteImmediately()'));
       },
@@ -167,18 +167,11 @@ void registerAndroidSshServiceCrashRegressionTests() {
       final callbacks = RegExp(
         r'override fun onTimeout\([^{}]*\)\s*\{([^{}]*)\}',
       ).allMatches(service);
-      expect(callbacks, hasLength(2));
-      for (final callback in callbacks) {
-        expect(
-          callback.group(1),
-          contains('stopAfterForegroundServiceTimeout()'),
-        );
-      }
+      expect(callbacks, hasLength(1));
       expect(
-        _body(service, 'onMain'),
-        contains('Looper.myLooper() == Looper.getMainLooper()'),
+        callbacks.single.group(1),
+        contains('stopAfterForegroundServiceTimeout()'),
       );
-      expect(_body(service, 'onMain'), contains('mainHandler.post'));
     });
 
     test('d6046c28/7487bf9a: optional notification work cannot delay service callbacks', () {
@@ -208,7 +201,7 @@ void registerAndroidSshServiceCrashRegressionTests() {
         final transfer = _body(activity, 'handleTransferIntent');
         expect(
           transfer.indexOf('transferExecutor.execute'),
-          lessThan(transfer.indexOf('readBoundedContent(')),
+          lessThan(transfer.indexOf('readShare(')),
         );
         expect(
           transfer,

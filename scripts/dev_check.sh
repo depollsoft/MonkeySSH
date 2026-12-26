@@ -172,16 +172,13 @@ collect_changed_files() {
   } | awk 'NF && !seen[$0]++'
 }
 
-changed_files=()
 changed_dart=()
 changed_go=false
 changed_scripts=()
 
 if [[ "$mode" == "changed" ]]; then
   while IFS= read -r f; do
-    [ -z "$f" ] && continue
     [ -f "$f" ] || continue
-    changed_files+=("$f")
     case "$f" in
     third_party/* | build/* | .dart_tool/*) ;;
     *.dart) changed_dart+=("$f") ;;
@@ -317,7 +314,6 @@ run_tests() {
   if [[ "${#changed_dart[@]}" -gt 0 ]]; then
     local test_targets=()
     while IFS= read -r t; do
-      [ -z "$t" ] && continue
       test_targets+=("$t")
     done < <(map_dart_targets_to_tests "${changed_dart[@]}")
 

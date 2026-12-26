@@ -18,7 +18,6 @@ import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMethodCodec
-import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -84,20 +83,6 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun shouldDestroyEngineWithHost(): Boolean = false
-
-    override fun getInitialRoute(): String? {
-        if (isTransferIntent(intent)) {
-            return "/"
-        }
-        return super.getInitialRoute()
-    }
-
-    override fun shouldHandleDeeplinking(): Boolean {
-        if (isTransferIntent(intent)) {
-            return false
-        }
-        return super.shouldHandleDeeplinking()
-    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         pairingPrivacyChannel = MethodChannel(
@@ -429,11 +414,9 @@ class MainActivity : FlutterFragmentActivity() {
         transferExecutor.execute {
             val payload = try {
                 if (hasTransferExtension(sourceUri)) {
-                    readBoundedContent(
-                        sourceUri,
-                        maxTransferPayloadBytes,
-                        "Transfer payload exceeds ${maxTransferPayloadBytes / 1024} KB limit",
-                    )?.toString(Charsets.UTF_8)
+                    contentResolver.openInputStream(sourceUri)
+                        ?.use { it.readShare(maxTransferPayloadBytes) }
+                        ?.toString(Charsets.UTF_8)
                 } else {
                     null
                 }
@@ -449,30 +432,6 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
     }
-
-    /**
-     * Reads a content URI fully, or null when it cannot be opened. Throws
-     * [IllegalStateException] with [limitMessage] once [maxBytes] is exceeded.
-     */
-    private fun readBoundedContent(
-        uri: Uri,
-        maxBytes: Int,
-        limitMessage: String,
-    ): ByteArray? =
-        contentResolver.openInputStream(uri)?.use { stream ->
-            val buffer = ByteArray(8192)
-            val output = ByteArrayOutputStream()
-            var bytesRead: Int
-            var totalBytes = 0
-            while (stream.read(buffer).also { bytesRead = it } != -1) {
-                totalBytes += bytesRead
-                if (totalBytes > maxBytes) {
-                    throw IllegalStateException(limitMessage)
-                }
-                output.write(buffer, 0, bytesRead)
-            }
-            output.toByteArray()
-        }
 
     // Last state delivered to Dart. The engine outlives this activity, so a new
     // activity starts unknown and its first inset dispatch always reports,
@@ -576,7 +535,8 @@ class MainActivity : FlutterFragmentActivity() {
             throw IllegalStateException(limitMessage)
         }
         val bytes =
-            readBoundedContent(uri, MAX_CLIPBOARD_CONTENT_URI_BYTES, limitMessage)
+            contentResolver.openInputStream(uri)
+                ?.use { it.readShare(MAX_CLIPBOARD_CONTENT_URI_BYTES, limitMessage) }
                 ?: throw IllegalStateException("Could not open clipboard URI")
         return mapOf(
             "name" to displayName,

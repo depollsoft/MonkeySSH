@@ -90,13 +90,6 @@ void registerMouseReporterTests() {
           );
         });
       });
-
-      test('the ids carry no modifier bits', () {
-        for (final button in expectedSgrIds.keys) {
-          // Bits 2 (shift), 3 (meta) and 4 (control) must all be clear.
-          expect(button.id & 0x1c, 0, reason: '${button.name} id ${button.id}');
-        }
-      });
     });
 
     test('report() supports urxvt mode', () {

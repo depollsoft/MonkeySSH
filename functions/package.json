@@ -8,8 +8,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test lib/test/*.test.js",
-    "deploy": "firebase deploy --only functions"
+    "test": "npm run build && node --test lib/test/*.test.js"
   },
   "dependencies": {
     "firebase-admin": "^14.5.0",

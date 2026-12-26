@@ -31,8 +31,7 @@ jobs:
   #   * pull_request — opt-in via the `ready-for-ci` label (`types: [labeled]`)
   #     so intermediate agent/review pushes do not burn runners. Apple/Windows
   #     builds run only when that platform's own native sources moved
-  #     (`<platform>_native`). `clear-ready-label` consumes `ready-for-ci` as
-  #     soon as a run starts so cancellations never leave the label stuck.
+  #     (`<platform>_native`).
   #   * merge_group  — the gating run. Everything an affected change needs.
   #   * push (main)  — cache warming only; see the per-job `!= 'push'` guards.
   # ---------------------------------------------------------------------------
@@ -358,11 +357,8 @@ jobs:
   # Formatting and analyzer checks for Flutter-relevant changes. Tests run in a
   # separate sharded matrix so the largest per-commit step can fan out.
   #
-  # Setup steps that only touch disjoint paths run as `background:` steps and
-  # are joined with `wait:` before the first step that needs them. The payload
-  # fetch is not one of them: download-artifact parses the event file, which the
-  # runner rewrites at every step start, so it runs in the foreground before any
-  # background composite starts (see "Background steps in ci.yml" in AGENTS.md).
+  # "Background steps in ci.yml" in AGENTS.md says why the payload is fetched in
+  # the foreground.
   # ---------------------------------------------------------------------------
   check:
     name: Analyze & Format
@@ -810,17 +806,7 @@ jobs:
         run: npm test
 
   # ---------------------------------------------------------------------------
-  # Platform builds — conditional on detected changes.
-  #
-  # * merge_group: the gating run. Build every platform whose native code or
-  #   shared dependencies changed, so concurrent PRs touching the same native
-  #   code are validated against the tree that actually lands.
-  # * pull_request: Android and Linux build as before — they run on ubicloud /
-  #   ubuntu-latest and queue in under 25s. iOS, macOS and Windows additionally
-  #   require their own native directory to have changed, because the Team plan
-  #   caps concurrent macOS jobs at 5 and a shared-dependency bump would
-  #   otherwise queue three of them behind the preview build.
-  # * push (main): cache warming only — see the `!= 'push'` guards below.
+  # Platform builds, by the event policy above the clear-ready-label job.
   # ---------------------------------------------------------------------------
   build-android:
     name: Build Android
@@ -1113,7 +1099,6 @@ jobs:
           phase: build
           platform: ios
           compilation-limit-kib: 3145728
-          workspace-limit-kib: 2097152
           compilation-key: ${{ steps.apple-cache.outputs.compilation-key }}
           compilation-hit: ${{ steps.apple-cache.outputs.compilation-hit }}
           workspace-key: ${{ steps.apple-cache.outputs.workspace-key }}
@@ -1215,7 +1200,6 @@ jobs:
           phase: build
           platform: macos
           compilation-limit-kib: 5242880
-          workspace-limit-kib: 2097152
           compilation-key: ${{ steps.apple-cache.outputs.compilation-key }}
           compilation-hit: ${{ steps.apple-cache.outputs.compilation-hit }}
           workspace-key: ${{ steps.apple-cache.outputs.workspace-key }}

@@ -85,11 +85,6 @@ final class AppPermissionsPlugin: NSObject, FlutterPlugin, CLLocationManagerDele
       result(status)
       return
     }
-    guard hasLocationPurposeString() else {
-      NSLog("Missing a location usage description in Info.plist; not prompting.")
-      result(Status.denied.rawValue)
-      return
-    }
     // With Location Services off the request shows nothing and the status
     // never changes, so the caller would wait out its timeout. Only System
     // Settings can turn them on. Apple warns that this check can block the
@@ -144,12 +139,6 @@ final class AppPermissionsPlugin: NSObject, FlutterPlugin, CLLocationManagerDele
     waitingForLocation.removeAll()
     for reply in replies {
       reply(status)
-    }
-  }
-
-  private func hasLocationPurposeString() -> Bool {
-    ["NSLocationWhenInUseUsageDescription", "NSLocationUsageDescription"].contains {
-      Bundle.main.object(forInfoDictionaryKey: $0) != nil
     }
   }
 

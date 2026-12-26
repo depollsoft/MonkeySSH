@@ -25,14 +25,18 @@ private const val LIFETIME_MS = 60 * 60 * 1000L
 private const val READ_TIMEOUT_MS = 30_000L
 
 // Never trust a provider's reported length, including "unknown".
-internal fun InputStream.readShare(limit: Int = SHARE_FILE_LIMIT): ByteArray {
+internal fun InputStream.readShare(
+    limit: Int = SHARE_FILE_LIMIT,
+    limitMessage: String = "Shared content exceeds ${limit / 1024} KB limit",
+): ByteArray {
     val output = ByteArrayOutputStream()
     val buffer = ByteArray(32 * 1024)
     while (true) {
         check(!Thread.currentThread().isInterrupted)
         val count = read(buffer)
         if (count == -1) break
-        require(count > 0 && count <= limit - output.size())
+        check(count > 0)
+        require(count <= limit - output.size()) { limitMessage }
         output.write(buffer, 0, count)
     }
     return output.toByteArray()

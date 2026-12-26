@@ -1,11 +1,8 @@
 package xyz.depollsoft.monkeyssh
 
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Handler
-import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
@@ -19,7 +16,6 @@ object SshServiceChannelHandler {
     private const val CHANNEL = "xyz.depollsoft.monkeyssh/ssh_service"
     private const val TAG = "SshServiceChannel"
 
-    private val mainHandler = Handler(Looper.getMainLooper())
     private var currentActivityRef = WeakReference<MainActivity>(null)
     private var methodChannel: MethodChannel? = null
 
@@ -51,14 +47,7 @@ object SshServiceChannelHandler {
     }
 
     fun notifyExplicitAppClose() {
-        val dispatch = {
-            methodChannel?.invokeMethod("onExplicitAppClose", null)
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            dispatch()
-        } else {
-            mainHandler.post { dispatch() }
-        }
+        methodChannel?.invokeMethod("onExplicitAppClose", null)
     }
 
     /** Asks Dart to check its connections; [onDone] runs once they answered. */
@@ -157,12 +146,6 @@ object SshServiceChannelHandler {
         return try {
             context.startActivity(launchIntent)
             true
-        } catch (error: SecurityException) {
-            Log.w(TAG, "Battery optimization settings launch denied", error)
-            false
-        } catch (error: ActivityNotFoundException) {
-            Log.w(TAG, "Battery optimization settings activity missing", error)
-            false
         } catch (error: RuntimeException) {
             Log.w(TAG, "Battery optimization settings launch failed", error)
             false

@@ -494,18 +494,6 @@ if __name__ == '__main__':
 PY
 }
 
-install_extracted_tree() {
-  local source="$1"
-  local dest="$2"
-  local tmp_archive
-  tmp_archive="$(mktemp -t store-assets-repack.XXXXXX.tar.gz)"
-  # shellcheck disable=SC2064
-  trap "rm -f $(printf %q "$tmp_archive")" RETURN
-  require_command tar
-  tar -C "$source" -czf "$tmp_archive" . || return
-  extract_archive "$tmp_archive" "$dest"
-}
-
 cmd_download() {
   local dest="$ROOT_DIR"
   local repo=""
@@ -576,15 +564,9 @@ cmd_download() {
       --repo "$repo" \
       --name store-assets \
       --dir "$tmp" || return
-    if [ -f "$tmp/$ASSET_NAME" ]; then
-      extract_archive "$tmp/$ASSET_NAME" "$dest" || return
-    elif [ -f "$tmp/store-assets/$ASSET_NAME" ]; then
-      extract_archive "$tmp/store-assets/$ASSET_NAME" "$dest" || return
-    elif [ -d "$tmp/ios" ] || [ -d "$tmp/store" ] || [ -d "$tmp/android" ]; then
-      install_extracted_tree "$tmp" "$dest" || return
-    else
+    [ -f "$tmp/$ASSET_NAME" ] ||
       fail "Could not find store assets inside workflow artifact for run $run_id"
-    fi
+    extract_archive "$tmp/$ASSET_NAME" "$dest" || return
     echo "Restored store assets from workflow run $run_id into $dest"
     return 0
   fi

@@ -76,10 +76,6 @@ Terminal runSemanticParityCase(Map<String, dynamic> testCase) {
 
 void registerSemanticPromptParityTests() {
   final file = File(fixturePath);
-  if (!file.existsSync()) {
-    test('semantic prompt parity', () {}, skip: 'fixture unavailable');
-    return;
-  }
   final cases = jsonDecode(file.readAsStringSync()) as List<dynamic>;
   for (final raw in cases) {
     final testCase = raw as Map<String, dynamic>;

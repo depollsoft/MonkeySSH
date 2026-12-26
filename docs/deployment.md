@@ -41,11 +41,11 @@ Both variants install side-by-side on the same device.
 
 ### Firebase App Distribution
 
-Every push to a same-repository pull request, plus app changes pushed to
-`main`, distributes the **private** flavor to Firebase App Distribution testers
-(see the Firebase Distribution workflow below). Pull requests build unsigned
-artifacts without deployment credentials; a trusted `workflow_run` validates
-and distributes the immutable artifacts. Fork pull requests are skipped. One-time
+Preview builds of same-repository pull requests, plus app changes pushed to
+`main`, are distributed to Firebase App Distribution testers in the **private**
+flavor (see the Firebase Distribution workflow below). Pull requests build
+unsigned artifacts without deployment credentials; a trusted `workflow_run`
+validates and distributes them. Fork pull requests are skipped. One-time
 setup in the [Firebase console](https://console.firebase.google.com/) for
 project `monkeyssh`:
 
@@ -169,7 +169,7 @@ secret) to override the default `testers` group alias.
 
 Triggered automatically on PRs to `main` and `develop`. Builds the **private** flavor and:
 
-- **iOS**: Builds an unsigned release IPA for `/deploy` promotion to TestFlight
+- **iOS** (`preview-ios.yml`): Builds an unsigned release IPA for `/deploy` promotion to TestFlight
 - **Android**: Builds an unsigned release AAB plus a debug-signed APK for direct download in the PR comment
 
 When `/deploy` promotes a PR preview, it reuses the existing unsigned preview artifacts when their build number is still ahead of the latest private deploy. If a newer private build has already been deployed, the workflow automatically rebuilds with a fresh build number before uploading to TestFlight and Play internal.
@@ -185,9 +185,9 @@ This ensures TestFlight and Play Store internal testing always reflect the lates
 
 ### Firebase Distribution (`firebase-distribution.yml`)
 
-Triggered after each successful **PR Preview** and **PR Preview iOS** run, and
-whenever a push to `main` touches app code. PR code runs only in the
-unprivileged preview workflows. The trusted default-branch workflow verifies
+Triggered after each successful **PR Preview** and **PR Preview iOS** run. App
+changes on `main` are distributed by Deploy Private instead. PR code runs only in
+the unprivileged preview workflows. The trusted default-branch workflow verifies
 that the artifact SHA is still the PR head, checks out trusted deployment code,
 then signs and uploads the immutable artifact using the **private** flavor:
 
@@ -355,8 +355,8 @@ android/fastlane/
 │       ├── title.txt        # "MonkeySSH β"
 │       ├── short_description.txt
 │       ├── full_description.txt
-│       ├── icon.png         # 512x512 (private banner icon)
 │       ├── images/
+│       │   ├── icon.png             # 512x512 (private banner icon)
 │       │   ├── featureGraphic.png   # in git
 │       │   ├── phoneScreenshots/    # NOT in git — store-assets release
 │       │   ├── sevenInchScreenshots/
@@ -379,30 +379,6 @@ For a screenshot-only refresh, download the current archive first to keep the vi
 
 `scripts/validate_store_screenshots.py` and `scripts/validate_store_demo_videos.py` check sizes, duration, audio and movement, and read the text on macOS to confirm that every scene shows its own headline and app content and nothing private.
 
-After generation, **do not commit the binaries**. Publish them instead:
-
-```bash
-./scripts/store_assets.sh publish --sync
-```
-
-That uploads a rolling `store-assets` GitHub Release archive. CI downloads it during Sync Metadata / production releases and also exposes the media as Actions artifacts. Restore into a checkout with `./scripts/store_assets.sh download`.
-
-### Agent slash command
-
-For an end-to-end guided release (copy review, media publish, optional ship),
-invoke the repo skill:
-
-```text
-/prepare-release
-/prepare-release --ship
-/prepare-release --media-only --sync
-/prepare-release v1.2.3 --skip-media --skip-copy --ship
-```
-
-Skill source: `.agents/skills/prepare-release/SKILL.md`.
-
-The future refresh prompt lives in `docs/store-assets-prompt.md`.
-
 > **Note:** Apple and Google require unique app names per account. The private app uses "MonkeySSH β" to distinguish it from the production "MonkeySSH" listing.
 
 ## Building Flavors Locally
@@ -417,8 +393,6 @@ flutter build ios --flavor production --release --no-codesign
 ```
 
 Do not validate releases with a side-by-side Xcode beta or point release unless its selected SDK has a matching installed iOS runtime. For example, Xcode 26.4.1 fails when only the iOS 26.2 simulator runtime is installed.
-
-Flutter 3.41 also warns that UIScene lifecycle support will soon be required. MonkeySSH has a custom `AppDelegate` for native method channels, document pickers, Live Activities, and foreground/background state, so the automatic Flutter migration is not safe. Track the manual migration as release work: add `UIApplicationSceneManifest`, introduce a `SceneDelegate`/`FlutterSceneDelegate`, switch plugin registration to `FlutterImplicitEngineDelegate`, and move scene foreground/background handling out of `AppDelegate` together.
 
 ```bash
 # Private flavor

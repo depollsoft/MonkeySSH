@@ -90,8 +90,9 @@ class IncomingSharesTest {
     fun streamLimitIncludesEveryChunk() {
         val data = ByteArray(65537) { it.toByte() }
         assertArrayEquals(data, data.inputStream().readShare(data.size))
-        assertThrows(IllegalArgumentException::class.java) {
-            data.inputStream().readShare(data.size - 1)
+        val error = assertThrows(IllegalArgumentException::class.java) {
+            data.inputStream().readShare(data.size - 1, "too big")
         }
+        assertEquals("too big", error.message)
     }
 }

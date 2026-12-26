@@ -8,8 +8,13 @@
 MonkeySSH lets a host use the phone's keys through agent forwarding. Upstream
 4.3.0 lets a process on that host stall the app and exhaust its memory through
 `$SSH_AUTH_SOCK`, and makes every session after the first on an OpenSSH
-connection fail once forwarding is on. The patch fixes both and should go
-upstream; replace this directory with the released package once it does.
+connection fail once forwarding is on. The patch below fixes both and should go
+upstream.
+
+A released package cannot replace this directory yet: the fork also carries
+hardware AES-GCM (`FastAesGcm` and Windows CNG), zlib@openssh.com compression
+and SFTP additions that the app calls (`renameNoReplace`,
+`listdirWithPageTimeout`, `isClosed`).
 
 ## Patch
 

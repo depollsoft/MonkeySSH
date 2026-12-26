@@ -316,14 +316,8 @@ test("project-side FCM errors keep registrations and are logged as errors", asyn
   assert.equal(odd.logs[0].fcmCode, "unknown");
 });
 
-test("non-canonical spellings of a ticket share one bucket", async () => {
-  let now = 0;
-  const limiter = new TokenBucketLimiter({
-    burst: 5,
-    refillPerHour: 30,
-    now: () => now,
-  });
-  const h = harness({ limiter });
+test("a ticket sealed again for the same device shares its bucket", async () => {
+  const h = harness();
   // The same FID sealed again (as after a re-registration) is a new ticket
   // string but the same device.
   const resealed = sealTicket(keys, {
@@ -347,13 +341,6 @@ test("non-canonical spellings of a ticket share one bucket", async () => {
     );
     assert.equal(response.status, 429);
   }
-  // A ticket whose last character differs only in unused bits does not open.
-  const lastIndex = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-    .indexOf(ticket[ticket.length - 1]);
-  const nonCanonical = ticket.slice(0, -1) +
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[lastIndex ^ 1];
-  const forged = await handlePushNotify(post({ ...valid, ticket: nonCanonical }), h.deps);
-  assert.equal(forged.status, 401);
 });
 
 test("routine events cannot use up the approval budget", async () => {

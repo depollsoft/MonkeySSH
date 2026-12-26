@@ -35,6 +35,7 @@ class SSHKeepAlive {
 
   final int maxMissed;
 
+  /// Sends a probe, or returns the one the peer has not answered yet.
   final Future Function() ping;
 
   /// Optional monotonic counter of authenticated inbound transport packets.
@@ -58,8 +59,6 @@ class SSHKeepAlive {
   int _missedCount = 0;
 
   int? _lastObservedInboundPackets;
-
-  Future<dynamic>? _inFlightPing;
 
   SSHKeepAlive({
     required this.ping,
@@ -141,28 +140,7 @@ class SSHKeepAlive {
     _isChecking = true;
     final packetsBefore = readPackets?.call();
     try {
-      var pingFuture = _inFlightPing;
-      if (pingFuture == null) {
-        final started = Future<dynamic>.sync(ping);
-        _inFlightPing = started;
-        // Keep at most one underlying probe outstanding until it actually
-        // settles, and consume late errors so a timed-out probe never escapes
-        // as an unhandled async exception.
-        started.then<void>(
-          (_) {
-            if (identical(_inFlightPing, started)) {
-              _inFlightPing = null;
-            }
-          },
-          onError: (Object _, StackTrace __) {
-            if (identical(_inFlightPing, started)) {
-              _inFlightPing = null;
-            }
-          },
-        );
-        pingFuture = started;
-      }
-
+      final pingFuture = Future<dynamic>.sync(ping);
       final replyTimeout = timeout;
       if (replyTimeout == null) {
         await pingFuture;

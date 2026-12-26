@@ -132,7 +132,6 @@ class _UsageRingsFeaturePreviewState extends State<UsageRingsFeaturePreview> {
           final bar = Material(
             color: scheme.surfaceContainerHighest,
             child: InkWell(
-              key: const ValueKey('feature-bar'),
               onTap: () => setState(() => expanded = !expanded),
               child: SizedBox(
                 height: wide ? 56 : 44,

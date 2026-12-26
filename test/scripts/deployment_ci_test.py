@@ -218,22 +218,23 @@ class DeploymentContractsTest(unittest.TestCase):
 
     def test_main_builds_once_per_platform_and_reuses_identical_binary(self):
         jobs = self.workflows['deploy-private.yml']['jobs']
-        for platform, artifact in [('android', 'aab'), ('ios', 'ipa')]:
+        for platform, artifact, store in [('android', 'aab', 'internal'), ('ios', 'ipa', 'testflight')]:
             producer = jobs[f'build-{platform}']['with']
-            self.assertTrue(producer[f'build-{platform}-unsigned-{artifact}'])
             self.assertNotIn(f'{platform}-reuse-run-id', producer)
-            consumers = [jobs[f'distribute-{platform}-{channel}'] for channel in ['store', 'firebase']]
-            for consumer in consumers:
-                self.assertEqual(consumer['needs'], ['compute-version', f'build-{platform}'])
-                inputs = consumer['with']
-                for field in ['source-ref', 'build-name', 'build-number', 'build-codename',
-                              'pr-number', 'pr-title', 'enable-diagnostics', 'flavor']:
-                    self.assertEqual(inputs[field], producer[field])
-                self.assertEqual(inputs[f'{platform}-reuse-run-id'], '${{ github.run_id }}')
-                self.assertEqual(inputs[f'{platform}-reuse-source-sha'], '${{ github.sha }}')
-                self.assertTrue(inputs[f'{platform}-reuse-{artifact}-is-unsigned'])
-            self.assertEqual(consumers[0]['with'][f'{platform}-reuse-{artifact}-artifact-name'],
-                             consumers[1]['with'][f'{platform}-reuse-{artifact}-artifact-name'])
+            consumer = jobs[f'distribute-{platform}']
+            self.assertEqual(consumer['needs'], ['compute-version', f'build-{platform}'])
+            # The store and Firebase uploads neither cancel nor wait for each other.
+            self.assertEqual(consumer['strategy'],
+                             {'fail-fast': False, 'matrix': {'target': [store, 'firebase']}})
+            inputs = consumer['with']
+            self.assertEqual(inputs[f'deploy-{platform}-to'], '${{ matrix.target }}')
+            self.assertIn('${{ matrix.target }}', inputs['deployment-concurrency-group'])
+            for field in ['source-ref', 'build-name', 'build-number', 'build-codename',
+                          'pr-number', 'pr-title', 'enable-diagnostics', 'flavor']:
+                self.assertEqual(inputs[field], producer[field])
+            self.assertEqual(inputs[f'{platform}-reuse-run-id'], '${{ github.run_id }}')
+            self.assertEqual(inputs[f'{platform}-reuse-source-sha'], '${{ github.sha }}')
+            self.assertTrue(inputs[f'{platform}-reuse-{artifact}-is-unsigned'])
         firebase = self.workflows['firebase-distribution.yml']
         self.assertNotIn('push', firebase.get('on', firebase.get('true')))
         groups = [job['with']['deployment-concurrency-group'] for job in jobs.values()

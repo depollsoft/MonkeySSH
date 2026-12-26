@@ -45,9 +45,8 @@ device and the servers the user configures.
 
 ## Operating Context
 
-- Store releases target iPhone, iPad and Android. The repository carries
-  desktop and web targets, but the release pipeline and store metadata cover
-  only the mobile apps.
+- Store releases target iPhone, iPad, Android and macOS. The repository also
+  carries Windows and Linux targets, which are not released.
 - Beyond the phone, the app supports iPhone Duo, iPad and a hardware keyboard.
 - Every session runs against a host the user reaches over SSH, usually with a
   persistent MonkeyMux or tmux workspace on it.

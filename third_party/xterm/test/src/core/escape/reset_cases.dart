@@ -3,11 +3,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xterm/xterm.dart';
 
-/// RIS (`ESC c`) and DECSTR (`CSI ! p`).
-///
-/// Both were silently dropped by the parser, so `reset` (which writes RIS then
-/// DECSTR) left the screen, the modes and the tab stops exactly as the crashed
-/// program had left them.
+/// RIS (`ESC c`) and DECSTR (`CSI ! p`), which the `reset` command writes in turn.
 void registerEscapeResetTests() {
   Terminal newTerminal() => Terminal(inputHandler: null);
 

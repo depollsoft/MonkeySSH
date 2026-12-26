@@ -285,9 +285,9 @@ void registerTerminalStateRegressionTests() {
 
     test('cursor moves, erases and line edits end a pending wrap', () {
       // xterm resets its deferred wrap (ResetWrap) in CursorUp/Down, IND, RI,
-      // every EL and ED, ECH, DCH, IL and DL; the MonkeyMux screen model does the
-      // same. Keeping it put the next glyph on the following row in the app
-      // where the model overwrote the last column.
+      // every EL and ED, ECH, DCH, ICH, IL and DL; the MonkeyMux screen model
+      // does the same. Keeping it put the next glyph on the following row in the
+      // app where the model overwrote the last column.
       const sequences = {
         'CUU': '\x1b[A',
         'CUD': '\x1b[B',
@@ -302,6 +302,7 @@ void registerTerminalStateRegressionTests() {
         'ED 2': '\x1b[2J',
         'ECH': '\x1b[X',
         'DCH': '\x1b[P',
+        'ICH': '\x1b[@',
         'IL': '\x1b[L',
         'DL': '\x1b[M',
       };
@@ -433,13 +434,6 @@ void registerTerminalStateRegressionTests() {
         terminal.write('\x1b[4h${reset}abc\rX');
         expect(terminal.lines[0].getText(), 'Xbc', reason: reset);
       }
-    });
-
-    test('ICH drops a pending wrap', () {
-      final terminal = Terminal()..resize(5, 3);
-      terminal.write('abcde\x1b[@f');
-      expect(terminal.lines[0].getText(), 'abcdf');
-      expect(terminal.buffer.cursorY, 0);
     });
   });
 }

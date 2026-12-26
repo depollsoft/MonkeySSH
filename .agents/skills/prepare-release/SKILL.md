@@ -333,34 +333,6 @@ Always tell the user:
 
 If `--dry-run`, print the exact commands for the chosen path and stop without generating, publishing, committing, or shipping.
 
-## Common paths (shortcuts)
-
-### Full production release
-
-```text
-/prepare-release --ship
-```
-
-Agent recommends a version from the changes, then runs copy review → media regen/publish → merge prep PR if needed → `gh release create vX.Y.Z`.
-
-### Media refresh only
-
-```text
-/prepare-release --media-only --platform both --sync
-```
-
-### Copy only
-
-```text
-/prepare-release --copy-only
-```
-
-### Ship using already-published media
-
-```text
-/prepare-release v1.2.3 --skip-media --skip-copy --ship
-```
-
 ## Failure handling
 
 - Missing `copilot` / `claude` / simulator / emulator / Pillow: stop with install/start instructions; do not fake assets.

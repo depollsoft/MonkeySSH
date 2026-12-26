@@ -74,7 +74,6 @@ jobs:
       build-name: ${{ steps.version.outputs.build-name }}
       build-number: ${{ steps.version.outputs.build-number }}
       build-codename: ${{ steps.version.outputs.build-codename }}
-      build-display: ${{ steps.version.outputs.build-display }}
     steps:
       # The workflow commit supplies the version action and its helpers; the PR
       # head supplies the version being built.
@@ -137,7 +136,6 @@ jobs:
       deploy-android-to: none
       build-ios: true
       build-android: false
-      build-ios-unsigned-ipa: true
     secrets:
       FIREBASE_IOS_PRIVATE_GOOGLE_SERVICE_INFO_PLIST: ${{ secrets.FIREBASE_IOS_PRIVATE_GOOGLE_SERVICE_INFO_PLIST }}
 

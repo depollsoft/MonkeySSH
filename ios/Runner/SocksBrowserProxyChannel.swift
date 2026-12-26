@@ -22,7 +22,6 @@ import webview_flutter_wkwebview
 final class SocksBrowserProxyChannel {
   private static let channelName = "xyz.depollsoft.monkeyssh/socks_browser_proxy"
 
-  private let channel: FlutterMethodChannel
   private let registrar: FlutterPluginRegistrar
   /// The forward (or sink) port the browser routes through, or nil after a
   /// loopback browser cleared the proxy.
@@ -31,22 +30,20 @@ final class SocksBrowserProxyChannel {
   /// deletes a store once nothing holds it.
   private let liveStores = NSHashTable<WKWebsiteDataStore>.weakObjects()
 
-  private init(channel: FlutterMethodChannel, registrar: FlutterPluginRegistrar) {
-    self.channel = channel
+  private init(registrar: FlutterPluginRegistrar) {
     self.registrar = registrar
   }
 
-  static func register(with registrar: FlutterPluginRegistrar) -> SocksBrowserProxyChannel {
+  static func register(with registrar: FlutterPluginRegistrar) {
     let channel = FlutterMethodChannel(
       name: channelName,
       binaryMessenger: registrar.messenger()
     )
-    let handler = SocksBrowserProxyChannel(channel: channel, registrar: registrar)
+    let handler = SocksBrowserProxyChannel(registrar: registrar)
     // Flutter delivers platform channel calls on the main thread.
     channel.setMethodCallHandler { call, result in
       handler.handle(call, result: result)
     }
-    return handler
   }
 
   private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {

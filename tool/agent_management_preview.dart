@@ -110,9 +110,6 @@ class _PreviewManagement extends Fake implements AgentManagementService {
           : null,
       detectionSource: installed ? 'Homebrew' : null,
       managedByPackageManager: installed,
-      message: status == AgentRuntimeStatus.needsRepair
-          ? 'Required setup scripts did not run.'
-          : null,
     );
   }
 

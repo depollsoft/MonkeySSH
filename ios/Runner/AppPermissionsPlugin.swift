@@ -192,10 +192,9 @@ final class AppPermissionsPlugin: NSObject, FlutterPlugin, CLLocationManagerDele
 
   // MARK: - Notifications
 
-  /// Asks for alerts, sounds and badges, the set Firebase Messaging asked for
-  /// before push and local notifications shared this request. Unlike the
-  /// capture prompts this needs no purpose string, and a request made in the
-  /// background waits for the app to come forward, as it did before.
+  /// Asks for alerts, sounds and badges. Unlike the capture prompts this needs
+  /// no purpose string, and a request made in the background waits for the app
+  /// to come forward.
   private func requestNotifications(result: @escaping FlutterResult) {
     let center = UNUserNotificationCenter.current()
     let reply: (UNAuthorizationStatus) -> Void = { status in

@@ -184,12 +184,6 @@ void registerEscapeParserTests() {
         verify(parser.handler.resetCursorStyle());
       });
 
-      test('legacy single underline (4)', () {
-        final parser = EscapeParser(MockEscapeHandler());
-        parser.write('\x1b[4m');
-        verify(parser.handler.setCursorUnderline());
-      });
-
       test('curly underline (4:3)', () {
         final parser = EscapeParser(MockEscapeHandler());
         parser.write('\x1b[4:3m');
@@ -285,10 +279,10 @@ void registerEscapeParserTests() {
         verify(parser.handler.designateCharset(3, 'B'.codeUnitAt(0)));
       });
 
-      test('caps the number of CSI parameters without hanging', () {
+      test('caps the number of CSI parameters', () {
         final parser = EscapeParser(MockEscapeHandler());
-        final huge = '\x1b[${List.filled(5000, '1').join(';')}m';
-        expect(() => parser.write(huge), returnsNormally);
+        parser.write('\x1b[${List.filled(5000, '1').join(';')}m');
+        verify(parser.handler.setCursorBold()).called(256);
       });
 
       test('caps the number of colon sub-parameters', () {

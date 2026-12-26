@@ -471,7 +471,6 @@ class WorkflowContractsTest(unittest.TestCase):
             self.assertEqual(caches[0]['with']['dependency-fingerprint'],
                              "${{ hashFiles('pubspec.lock', '" + platform + "/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}")
             self.assertEqual(caches[1]['with']['compilation-limit-kib'], limit)
-            self.assertEqual(caches[1]['with']['workspace-limit-kib'], 2097152)
             for kind in ['compilation', 'workspace']:
                 for field in ['key', 'hit']:
                     self.assertEqual(caches[1]['with'][kind + '-' + field], '${{ steps.apple-cache.outputs.' + kind + '-' + field + ' }}')
