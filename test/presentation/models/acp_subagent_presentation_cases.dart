@@ -356,6 +356,12 @@ void registerAcpSubagentPresentationTests() {
           childSessionId: 'inner',
         )
         ..apply(
+          AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'agent_message_chunk',
+            'content': {'type': 'text', 'text': 'Main reply'},
+          }),
+        )
+        ..apply(
           AcpActivityUpdate({
             'sessionUpdate': 'subagent_update',
             'sessionId': 'inner',
@@ -364,7 +370,13 @@ void registerAcpSubagentPresentationTests() {
           childSessionId: 'outer',
         );
       final rows = mapAcpSessionTimeline(_session(builder.snapshot()));
-      final outer = rows.single as p.AcpSubagentTranscriptEntry;
+      expect(rows, hasLength(2));
+      expect(rows.last, isA<p.AcpAssistantMessageEntry>());
+      final outer = rows.first as p.AcpSubagentTranscriptEntry;
+      expect(
+        outer.anchorEntryId,
+        acpPresentationEntryId(builder.snapshot().entries.first),
+      );
       expect(outer.sessionId, 'outer');
       final worker = outer.entries.single as p.AcpSubagentTranscriptEntry;
       expect(worker.title, 'Worker');

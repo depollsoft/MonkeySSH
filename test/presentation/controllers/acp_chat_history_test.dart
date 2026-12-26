@@ -1387,6 +1387,64 @@ void main() {
       },
     );
 
+    test(
+      'loading history keeps child output before the first live prompt',
+      () async {
+        start(
+          turns: 20,
+          liveTurns: 6,
+          liveMaxEntries: 16,
+          then: (host) {
+            host.addSubagentAnswer(title: 'Scout', answer: 'Visible');
+            for (var i = 0; i < 5; i++) {
+              host.addTurn();
+            }
+          },
+        );
+        expect(describe(subagents().single.entries.single), 'Visible');
+        await settle();
+        reads('Prompt 20', nearStart: true);
+        await settle();
+        expect(describe(subagents().single.entries.single), 'Visible');
+        expect(rowsOf(view()).where((row) => row == 'Prompt 20'), hasLength(1));
+      },
+    );
+
+    test('history inside a nested worker holds its launch in place', () async {
+      const launch = {
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'nested',
+        'title': 'Nested worker',
+        '_meta': {'parentToolCallId': 'outer', 'subagent': true},
+      };
+      start(
+        turns: 8,
+        then: (host) {
+          host
+            ..complete = false
+            ..replaceUpdate(3, launch)
+            ..replaceUpdate(4, {
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'child',
+              'content': {'type': 'text', 'text': 'In history'},
+              '_meta': {'parentToolCallId': 'nested'},
+            });
+        },
+      );
+      view();
+      await settle();
+      comes([
+        {...launch, 'status': 'completed'},
+      ]);
+      reads('Prompt 3', nearStart: true);
+      await settle();
+      expect(view().needsAgent, isTrue);
+      final outer = subagents().single;
+      expect(view().entries.indexOf(outer), 3);
+      final worker = outer.entries.single as AcpSubagentTranscriptEntry;
+      expect(describe(worker.entries.single), 'In history');
+    });
+
     test('is shown where it started, with all of its work', () async {
       startLongSubagent();
       view();

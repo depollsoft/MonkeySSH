@@ -981,10 +981,15 @@ class AcpChatHistory extends ChangeNotifier {
         0,
         live.entries.indexWhere((entry) => entry.order == _liveFrom),
       );
+      // The join point belongs to the main conversation. A child update
+      // before it may still be visible even if its launch isn't on a page.
+      final prefix = live.entries
+          .take(start)
+          .where((entry) => domain.acpTimelineEntryOwner(entry) != null);
       entries = _goneOn(
         _paged,
         _pagedPlaces,
-        _dropped.followedBy(live.entries.skip(start)),
+        prefix.followedBy(_dropped).followedBy(live.entries.skip(start)),
         livePlaces: livePlaces,
       );
     }
@@ -1179,16 +1184,20 @@ class AcpChatHistory extends ChangeNotifier {
     // The oldest page may itself start midway through a conversation.
     // Keep groups with page-only history there, in their original order.
     // Groups consisting solely of live continuations keep their live slots.
-    final pageOnly = <String>{
-      if (_atStart)
-        for (var i = 0; i < _paged.length; i++)
-          if (!livePlaces.contains(i))
-            ?domain.acpTimelineEntryOwner(entries[i]),
-    };
+    final pageOnly = <String>{};
+    if (_atStart) {
+      for (var i = 0; i < _paged.length; i++) {
+        if (livePlaces.contains(i)) continue;
+        var owner = domain.acpTimelineEntryOwner(entries[i]);
+        while (owner != null && pageOnly.add(owner)) {
+          owner = owners[owner];
+        }
+      }
+    }
     bool isHere(domain.AcpTimelineEntry entry) {
       var owner = domain.acpTimelineEntryOwner(entry);
-      if (pageOnly.contains(owner)) return true;
       for (var depth = 0; owner != null && depth < 32; depth++) {
+        if (pageOnly.contains(owner)) return true;
         if (!owners.containsKey(owner)) return false;
         owner = owners[owner];
       }

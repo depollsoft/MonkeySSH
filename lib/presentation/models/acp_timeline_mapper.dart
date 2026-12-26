@@ -1802,6 +1802,11 @@ List<AcpTimelineEntry> _nestSubagentEntries(
             when childrenByParent.containsKey(id))
           id,
   };
+  // Map iteration follows the first appearance of each group in source.
+  final firstUpdates = {
+    for (final (index, group) in childrenByParent.entries.indexed)
+      group.key: (index: index, id: group.value.first.id),
+  };
   final orphans = <String, AcpSubagentTranscriptEntry>{};
   for (final parent in [
     for (final id in childrenByParent.keys)
@@ -1844,10 +1849,18 @@ List<AcpTimelineEntry> _nestSubagentEntries(
         owner: null,
         entries: nestedEntries,
       );
-      orphans[parent] = AcpSubagentTranscriptEntry(
+      // A nested tool may be the earliest visible part of this group.
+      var first = firstUpdates.remove(parent)!;
+      for (final agent in acpSubagents(nestedEntries)) {
+        final group = agent.launchToolCallId;
+        if (childrenByParent.containsKey(group)) continue;
+        final update = firstUpdates.remove(group);
+        if (update != null && update.index < first.index) first = update;
+      }
+      orphans[first.id] = AcpSubagentTranscriptEntry(
         id: 'subagent-orphan-$parent',
         launchToolCallId: parent,
-        anchorEntryId: orphaned.first.id,
+        anchorEntryId: first.id,
         sessionId: childId,
         toolActivity: liveActivity[parent],
         agentLabel: runtime.agentLabel,
@@ -1876,7 +1889,7 @@ List<AcpTimelineEntry> _nestSubagentEntries(
       if (entry.parentToolCallId?.isNotEmpty != true)
         grouped[nextRoot++]
       else
-        ?orphans.remove(entry.parentToolCallId),
+        ?orphans.remove(entry.id),
   ];
 }
 
