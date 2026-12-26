@@ -9,6 +9,12 @@ import '../../../domain/services/ssh_service.dart';
 import 'terminal_screen_policy.dart';
 
 const _maxVerifiedTerminalPathCacheEntries = 128;
+
+/// Paths a batch checks at once. Each check waits for a round trip or more.
+const _terminalPathVerificationConcurrency = 8;
+
+/// Links confirmed within this time of each other appear in one repaint.
+const _terminalPathVerificationRevealDelay = Duration(milliseconds: 50);
 const _terminalPathVerificationTimeout = Duration(seconds: 5);
 const _terminalPathVerificationChannelBackoff = Duration(seconds: 10);
 const _terminalPathVerificationBatchDelay = Duration(milliseconds: 50);
@@ -18,7 +24,8 @@ typedef _VerifiedTerminalPath = ({
   bool exists,
 });
 
-/// Verifies terminal paths with bounded caches, serialized batches and backoff.
+/// Verifies terminal paths with bounded caches, one batch at a time, and
+/// backoff.
 class TerminalPathVerifier {
   /// Callbacks supply the owning connection's current scope and lifecycle.
   TerminalPathVerifier({
@@ -59,21 +66,33 @@ class TerminalPathVerifier {
   final Map<String, _VerifiedTerminalPath> _verifiedTerminalPathCache =
       <String, _VerifiedTerminalPath>{};
 
+  /// What the running batch, or the last one, pushed out of the cache.
+  final Set<String> _evictedTerminalPathKeys = {};
+
   /// `stat` results keyed by resolved remote path, so paths sharing a
   /// directory prefix probe it once and a shrunken link is a hit on tap.
   final Map<String, bool> _resolvedPathExists = <String, bool>{};
+
+  /// The `stat` requests under way, which checks of paths that share a
+  /// directory prefix share too.
+  final Map<(SftpClient, String scope, String path), Future<void>>
+  _statsInFlight = {};
 
   /// Memo of the pure ambiguity analysis behind
   /// [shouldActivateTerminalFilePath]; it runs per path per row refresh while
   /// verification is pending.
   final Map<String, bool> _optimisticTerminalFilePaths = <String, bool>{};
-  String? _activeTerminalPathVerificationKey;
+
+  /// Paths of the running batch, finished ones included, so that a repaint
+  /// does not queue them again.
+  final Set<String> _activeTerminalPathVerificationKeys = {};
   String? _terminalPathCacheScope;
   SshSession? _terminalPathVerificationSession;
   Future<SftpClient?>? _terminalPathVerificationSftpFuture;
   SftpClient? _terminalPathVerificationSftp;
   String? _terminalPathVerificationHomeDirectory;
   DateTime? _terminalPathVerificationBackoffUntil;
+  DateTime? _lastTerminalPathVerificationAnswer;
   final Map<String, String> _pendingTerminalPathVerifications = {};
   bool _isTerminalPathVerificationBatchScheduled = false;
   Timer? _terminalPathVerificationBatchTimer;
@@ -96,7 +115,7 @@ class TerminalPathVerifier {
   void resetVerifiedTerminalPathCache() {
     _verifiedTerminalPathCache.clear();
     _resolvedPathExists.clear();
-    _activeTerminalPathVerificationKey = null;
+    _activeTerminalPathVerificationKeys.clear();
     _pendingTerminalPathVerifications.clear();
   }
 
@@ -129,7 +148,9 @@ class TerminalPathVerifier {
     _verifiedTerminalPathCache[cacheKey] = verifiedPath;
     while (_verifiedTerminalPathCache.length >
         _maxVerifiedTerminalPathCacheEntries) {
-      _verifiedTerminalPathCache.remove(_verifiedTerminalPathCache.keys.first);
+      final oldestKey = _verifiedTerminalPathCache.keys.first;
+      _verifiedTerminalPathCache.remove(oldestKey);
+      _evictedTerminalPathKeys.add(oldestKey);
     }
   }
 
@@ -142,7 +163,7 @@ class TerminalPathVerifier {
     _terminalPathVerificationHomeDirectory = null;
     _terminalPathVerificationBackoffUntil = null;
     _pendingTerminalPathVerifications.clear();
-    _activeTerminalPathVerificationKey = null;
+    _activeTerminalPathVerificationKeys.clear();
   }
 
   Future<SftpClient> _openTerminalPathVerificationSftp(
@@ -308,13 +329,36 @@ class TerminalPathVerifier {
     return homeDirectory;
   }
 
+  /// Waits for [request] until the server has answered nothing for the timeout.
+  ///
+  /// A server that works on one request after the other gets to the last of
+  /// several only after the rest.
+  Future<T> _awaitTerminalPathVerificationAnswer<T>(Future<T> request) async {
+    var isAnswered = false;
+    request.whenComplete(() {
+      isAnswered = true;
+      _lastTerminalPathVerificationAnswer = now();
+    }).ignore();
+    var limit = _terminalPathVerificationTimeout;
+    while (true) {
+      try {
+        return await request.timeout(limit);
+      } on TimeoutException {
+        final lastAnswer = _lastTerminalPathVerificationAnswer;
+        if (isAnswered || lastAnswer == null) rethrow;
+        limit = _terminalPathVerificationTimeout - now().difference(lastAnswer);
+        if (limit <= Duration.zero) rethrow;
+      }
+    }
+  }
+
   Future<T> _resolveTerminalPathVerificationSftpOperation<T>(
     SftpClient sftp,
     Future<T> Function() operation, {
     required String scope,
   }) async {
     try {
-      return await operation().timeout(_terminalPathVerificationTimeout);
+      return await _awaitTerminalPathVerificationAnswer(operation());
     } on Object catch (error) {
       if (mounted &&
           scope == _currentTerminalPathCacheScope() &&
@@ -383,7 +427,7 @@ class TerminalPathVerifier {
     syncVerifiedTerminalPathCacheScope();
     final cacheKey = _terminalPathCacheKey(terminalPath);
     if (_verifiedTerminalPathCache.containsKey(cacheKey) ||
-        _activeTerminalPathVerificationKey == cacheKey ||
+        _activeTerminalPathVerificationKeys.contains(cacheKey) ||
         _pendingTerminalPathVerifications.containsKey(cacheKey)) {
       return;
     }
@@ -417,7 +461,7 @@ class TerminalPathVerifier {
       try {
         if (!mounted) {
           _pendingTerminalPathVerifications.clear();
-          _activeTerminalPathVerificationKey = null;
+          _activeTerminalPathVerificationKeys.clear();
           return;
         }
         nextDelay = await _verifyPendingTerminalFilePaths();
@@ -451,7 +495,7 @@ class TerminalPathVerifier {
     final session = _activeSession();
     if (session == null) {
       _pendingTerminalPathVerifications.clear();
-      _activeTerminalPathVerificationKey = null;
+      _activeTerminalPathVerificationKeys.clear();
       return null;
     }
 
@@ -462,23 +506,29 @@ class TerminalPathVerifier {
         scope == _currentTerminalPathCacheScope() &&
         identical(session, _activeSession());
     var cacheChanged = false;
-    try {
-      final sftp = await _resolveTerminalPathVerificationSftp(
-        session,
-        allowBackoff: true,
-      );
-      if (sftp == null || !ownsScope()) {
-        return null;
-      }
+    var isRepeat = false;
+    Timer? reveal;
+    void revealSoon() =>
+        reveal ??= Timer(_terminalPathVerificationRevealDelay, () {
+          reveal = null;
+          if (!ownsScope()) return;
+          cacheChanged = false;
+          onCacheChanged();
+        });
 
-      while (_pendingTerminalPathVerifications.isNotEmpty) {
-        if (!ownsScope()) return null;
-        final entry = _pendingTerminalPathVerifications.entries.first;
-        _pendingTerminalPathVerifications.remove(entry.key);
-        _activeTerminalPathVerificationKey = entry.key;
+    Future<void> verifyPaths(
+      SftpClient sftp,
+      Iterator<MapEntry<String, String>> entries,
+    ) async {
+      // A failure discards the client, which also stops the other checks.
+      bool ownsBatch() =>
+          ownsScope() && identical(sftp, _terminalPathVerificationSftp);
+      while (ownsBatch() && entries.moveNext()) {
+        final entry = entries.current;
         if (_verifiedTerminalPathCache.containsKey(entry.key)) {
           continue;
         }
+        final shownPath = interactiveTerminalFilePathCandidate(entry.value);
         try {
           await _resolveVerifiedTerminalFilePathWithSftp(
             sftp,
@@ -487,9 +537,14 @@ class TerminalPathVerifier {
             scope: scope,
             workingDirectory: workingDirectory,
           );
+          if (!ownsBatch()) return;
           // A positive or negative result was cached: refresh underlines so an
           // optimistic link shrinks to (or drops below) the verified extent.
           cacheChanged = true;
+          if (!isRepeat &&
+              interactiveTerminalFilePathCandidate(entry.value) != shownPath) {
+            revealSoon();
+          }
         } on TimeoutException {
           rethrow;
         } on SftpStatusError {
@@ -510,6 +565,30 @@ class TerminalPathVerifier {
           }
         }
       }
+    }
+
+    try {
+      final sftp = await _resolveTerminalPathVerificationSftp(
+        session,
+        allowBackoff: true,
+      );
+      if (sftp == null || !ownsScope()) {
+        return null;
+      }
+
+      // Paths queued from here on are for the next batch.
+      final batch = Map.of(_pendingTerminalPathVerifications);
+      _pendingTerminalPathVerifications.clear();
+      _activeTerminalPathVerificationKeys.addAll(batch.keys);
+      // A screen with more paths than the cache holds asks for the ones that
+      // just fell out at every repaint, so don't hurry with those.
+      isRepeat = batch.keys.any(_evictedTerminalPathKeys.contains);
+      _evictedTerminalPathKeys.clear();
+      final concurrency = isRepeat ? 1 : _terminalPathVerificationConcurrency;
+      final entries = batch.entries.iterator;
+      await Future.wait([
+        for (var i = 0; i < concurrency; i++) verifyPaths(sftp, entries),
+      ], eagerError: true);
     } on Object catch (error, stackTrace) {
       if (!ownsScope()) return null;
       // Background verification is opportunistic. Abandon this batch on a
@@ -530,7 +609,8 @@ class TerminalPathVerifier {
         debugPrint('$stackTrace');
       }
     } finally {
-      _activeTerminalPathVerificationKey = null;
+      reveal?.cancel();
+      _activeTerminalPathVerificationKeys.clear();
     }
 
     if (cacheChanged && ownsScope()) {
@@ -591,12 +671,14 @@ class TerminalPathVerifier {
         continue;
       }
       if (knownToExist == null) {
+        final statKey = (sftp, scope, resolvedPath);
         try {
-          await _resolveTerminalPathVerificationSftpOperation(
-            sftp,
-            () => sftp.stat(resolvedPath),
-            scope: scope,
-          );
+          await (_statsInFlight[statKey] ??=
+              _resolveTerminalPathVerificationSftpOperation(
+                sftp,
+                () => sftp.stat(resolvedPath),
+                scope: scope,
+              ));
         } on SftpStatusError catch (error) {
           if (!ownsScope()) return null;
           if (error.code == SftpStatusCode.noSuchFile) {
@@ -604,6 +686,8 @@ class TerminalPathVerifier {
             continue;
           }
           rethrow;
+        } finally {
+          unawaited(_statsInFlight.remove(statKey));
         }
         if (!ownsScope()) return null;
         _storeBounded(_resolvedPathExists, resolvedPath, true);

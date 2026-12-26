@@ -267,32 +267,34 @@ void registerTerminalPathVerifierTests() {
 
           try {
             final sftp = _MockSftpClient();
-            final stat = Completer<SftpFileAttrs>();
+            final stats = <String, Completer<SftpFileAttrs>>{};
             when(sshClient.sftp).thenAnswer((_) async => sftp);
-            when(() => sftp.stat('/project/lib/first.txt'))
-                .thenAnswer((_) => stat.future);
-            when(() => sftp.stat('/project/lib/second.txt'))
-                .thenAnswer((_) async => SftpFileAttrs());
+            when(() => sftp.stat(any())).thenAnswer((invocation) {
+              final path = invocation.positionalArguments.single as String;
+              return (stats[path] = Completer()).future;
+            });
             directory = '/project';
             async
               ..flushMicrotasks()
               ..elapse(const Duration(milliseconds: 100));
-            verifier
-              ..primeTerminalFilePathVerification('lib/first.txt')
-              ..primeTerminalFilePathVerification('lib/second.txt');
+            for (var index = 0; index < 9; index++) {
+              verifier.primeTerminalFilePathVerification('lib/file$index.txt');
+            }
             async
               ..flushMicrotasks()
               ..elapse(const Duration(milliseconds: 75));
-            verify(() => sftp.stat('/project/lib/first.txt')).called(1);
+            expect(stats, hasLength(8));
             session = SshSession(
               connectionId: session.connectionId,
               hostId: 1,
               client: _MockSshClient(),
               config: session.config,
             )..getOrCreateTerminal();
-            stat.complete(SftpFileAttrs());
+            for (final stat in stats.values) {
+              stat.complete(SftpFileAttrs());
+            }
             async.flushMicrotasks();
-            verifyNever(() => sftp.stat('/project/lib/second.txt'));
+            expect(stats, hasLength(8));
             mounted = false;
             verifier
               ..cancelPendingBatch()
@@ -484,7 +486,7 @@ void registerTerminalPathVerifierTests() {
               complete(
                 firstStatStarted.future.timeout(const Duration(seconds: 1)),
               );
-              expect(secondStatCalls, 0);
+              expect(secondStatCalls, 1);
               if (overflow) {
                 for (var index = 0; index < 160; index++) {
                   verifier.primeTerminalFilePathVerification(
@@ -502,7 +504,6 @@ void registerTerminalPathVerifierTests() {
                 ..elapse(const Duration(milliseconds: 100));
               verify(() => sftp.stat('$workingDirectory/$firstPath')).called(1);
               if (overflow) {
-                expect(secondStatCalls, 0);
                 expect(recentStats, hasLength(128));
                 expect(recentStats.first, '$workingDirectory/lib/recent32.txt');
                 expect(recentStats.last, '$workingDirectory/lib/recent159.txt');
@@ -591,12 +592,12 @@ void registerTerminalPathVerifierTests() {
                     ..flushMicrotasks()
                     ..elapse(const Duration(milliseconds: 75));
                   expect(openCalls, 1);
-                  expect(statCalls, failure == 'recoverable stat' ? 1 : 0);
+                  expect(statCalls, failure == 'recoverable stat' ? 2 : 0);
                   for (var tick = 0; tick < 4; tick++) {
                     async.elapse(const Duration(seconds: 11));
                   }
                   expect(openCalls, 1);
-                  expect(statCalls, failure == 'recoverable stat' ? 1 : 0);
+                  expect(statCalls, failure == 'recoverable stat' ? 2 : 0);
                   expect(
                     timers.where((timer) => timer.isActive),
                     isEmpty,
@@ -820,6 +821,215 @@ void registerTerminalPathVerifierTests() {
             ..cancelPendingBatch()
             ..disposeTerminalPathVerificationSftp();
         }
+      });
+    });
+
+    group('several paths at once', () {
+      /// Checks [paths] on a fake clock, on a server that takes 100 ms per
+      /// answer. Every change of the cache asks for all paths again, like a
+      /// repaint of the screen that shows them.
+      void checking(
+        List<String> paths,
+        void Function(
+          FakeAsync async,
+          TerminalPathVerifier verifier,
+          List<Duration> repaints,
+        )
+        body, {
+        required Future<SftpFileAttrs> Function(String remotePath) stat,
+      }) {
+        fakeAsync((async) {
+          final sshClient = _MockSshClient();
+          final sftp = _MockSftpClient();
+          final session = SshSession(
+            connectionId: 7,
+            hostId: 1,
+            client: sshClient,
+            config: const SshConnectionConfig(
+              hostname: 'terminal.example.com',
+              port: 22,
+              username: 'root',
+            ),
+          );
+          final repaints = <Duration>[];
+          void Function()? paint;
+          final verifier = TerminalPathVerifier(
+            currentScope: () => '1:7:/project',
+            workingDirectory: () => '/project',
+            activeSession: () => session,
+            isMounted: () => true,
+            onCacheChanged: () {
+              repaints.add(async.elapsed);
+              paint!();
+            },
+            showMessage: (_) {},
+            now: () => DateTime(2026).add(async.elapsed),
+          );
+          paint = () =>
+              paths.forEach(verifier.primeTerminalFilePathVerification);
+          when(sshClient.sftp).thenAnswer((_) async => sftp);
+          when(() => sftp.stat(any())).thenAnswer((invocation) async {
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+            return stat(invocation.positionalArguments.single as String);
+          });
+          paint();
+          // The batch starts after a pause that collects paths.
+          async.elapse(const Duration(milliseconds: 50));
+          body(async, verifier, repaints);
+          verifier
+            ..cancelPendingBatch()
+            ..disposeTerminalPathVerificationSftp();
+          async.elapse(const Duration(seconds: 11));
+        });
+      }
+
+      Never missing() {
+        // ignore: only_throw_errors
+        throw SftpStatusError(SftpStatusCode.noSuchFile, 'missing');
+      }
+
+      List<String> linked(TerminalPathVerifier verifier, List<String> paths) =>
+          paths.where(verifier.isInteractiveTerminalFilePath).toList();
+
+      test(
+        'checks eight paths per round trip and shows links as they are found',
+        () {
+          final paths = [for (var i = 0; i < 40; i++) 'src/file$i.txt'];
+          final asked = <String>[];
+          checking(
+            paths,
+            (async, verifier, repaints) {
+              async.elapse(const Duration(milliseconds: 160));
+              expect(linked(verifier, paths), paths.take(8));
+              expect(repaints, hasLength(1));
+
+              async.elapse(const Duration(milliseconds: 340));
+              expect(linked(verifier, paths), paths);
+              expect(repaints, hasLength(5));
+
+              async.elapse(const Duration(minutes: 1));
+              expect(asked, [for (final path in paths) '/project/$path']);
+              expect(repaints, hasLength(5));
+            },
+            stat: (path) async {
+              asked.add(path);
+              return SftpFileAttrs();
+            },
+          );
+        },
+      );
+
+      test('repaints once for paths that turn out not to exist', () {
+        final paths = [for (var i = 0; i < 40; i++) 'src/file$i.txt'];
+        checking(paths, (async, verifier, repaints) {
+          async.elapse(const Duration(minutes: 1));
+          expect(linked(verifier, paths), isEmpty);
+          expect(repaints, hasLength(1));
+        }, stat: (_) async => missing());
+      });
+
+      test('does not ask again for a refused path at every repaint', () {
+        final paths = [for (var i = 0; i < 40; i++) 'src/file$i.txt'];
+        var refused = 0;
+        checking(
+          paths,
+          (async, verifier, repaints) {
+            async.elapse(const Duration(minutes: 1));
+            expect(linked(verifier, paths), paths.skip(1));
+            // Once in the batch and once after its last repaint.
+            expect(refused, 2);
+          },
+          stat: (path) async {
+            if (path != '/project/${paths.first}') return SftpFileAttrs();
+            refused++;
+            // ignore: only_throw_errors
+            throw SftpStatusError(SftpStatusCode.permissionDenied, 'denied');
+          },
+        );
+      });
+
+      test('does not hurry when the screen holds more paths than the cache', () {
+        final paths = [for (var i = 0; i < 140; i++) 'src/file$i.txt'];
+        var asked = 0;
+        checking(
+          paths,
+          (async, verifier, repaints) {
+            async.elapse(const Duration(minutes: 1));
+            asked = 0;
+            repaints.clear();
+            async.elapse(const Duration(minutes: 1));
+            // Every repaint asks for the 12 paths that fell out. One at a time
+            // they take 1.2 s, and the next batch starts 50 ms later.
+            expect(asked, lessThanOrEqualTo(60 / 1.25 * 12 + 1));
+            expect(repaints.length, lessThanOrEqualTo(60 / 1.25 + 1));
+          },
+          stat: (_) async {
+            asked++;
+            return SftpFileAttrs();
+          },
+        );
+      });
+
+      test('gives a server that answers slowly, one by one, its time', () {
+        final paths = [for (var i = 0; i < 40; i++) 'src/file$i.txt'];
+        Future<void>? previous;
+        var asked = 0;
+        checking(
+          paths,
+          (async, verifier, repaints) {
+            async.elapse(const Duration(seconds: 61));
+            expect(linked(verifier, paths), paths);
+            expect(asked, 40);
+
+            // It still has five seconds for its next answer, and no more.
+            verifier.primeTerminalFilePathVerification('src/silent.txt');
+            async.elapse(const Duration(seconds: 6));
+            verifier.primeTerminalFilePathVerification('src/silent.txt');
+            async.elapse(const Duration(seconds: 9));
+            expect(asked, 41);
+            async.elapse(const Duration(seconds: 2));
+            expect(asked, 42);
+          },
+          stat: (path) {
+            asked++;
+            if (path.contains('silent')) return Completer<Never>().future;
+            Future<SftpFileAttrs> answer(Future<void>? turn) async {
+              await turn;
+              await Future<void>.delayed(const Duration(milliseconds: 1500));
+              return SftpFileAttrs();
+            }
+
+            final attributes = answer(previous);
+            previous = attributes;
+            return attributes;
+          },
+        );
+      });
+
+      test('stops every check when the connection fails and then pauses', () {
+        final paths = [for (var i = 0; i < 40; i++) 'src/file$i.txt'];
+        var asked = 0;
+        checking(
+          paths,
+          (async, verifier, repaints) {
+            async.elapse(const Duration(seconds: 9));
+            expect(linked(verifier, paths), paths.take(8));
+            expect(asked, 16);
+
+            // Fresh output waits for the pause to end.
+            paths.forEach(verifier.primeTerminalFilePathVerification);
+            async.elapse(const Duration(seconds: 1));
+            expect(asked, 16);
+            async.elapse(const Duration(seconds: 2));
+            expect(linked(verifier, paths), paths);
+          },
+          stat: (_) {
+            asked++;
+            return asked > 8 && asked <= 16
+                ? Future.error(SSHStateError('Connection closed'))
+                : Future.value(SftpFileAttrs());
+          },
+        );
       });
     });
   });
