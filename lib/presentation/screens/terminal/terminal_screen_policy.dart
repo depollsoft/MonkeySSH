@@ -2753,10 +2753,13 @@ bool _hasCompleteTerminalContinuationContext(String text) {
       );
 }
 
+/// A character that no path contains.
+final _terminalFilePathEndPattern = RegExp(r'''[\s<>"'$#&|;]''');
+
 /// Whether the first word of [text], after any border, ends within it.
 bool _hasCompleteFirstTerminalWord(String text) =>
     _trimTerminalPathContinuationPrefix(text)
-        .contains(_singleWhitespacePattern);
+        .contains(_terminalFilePathEndPattern);
 
 /// The rows of a wrapped file-path or URL group, and the rows it depends on.
 ///
@@ -2846,6 +2849,7 @@ TerminalPathSnapshotRowRange resolveTerminalPathSnapshotRowRange({
   // in linear time without quadratic chain re-checks.
   final backwardLines = <({int start, int end, String text})>[currentLine];
   var startIsKnown =
+      currentLine.start == 0 ||
       !goesOnAfter(currentLine) ||
       _hasCompleteFirstTerminalWord(currentLine.text);
 

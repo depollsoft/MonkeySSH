@@ -3223,7 +3223,7 @@ void registerTerminalScreenSelectionTests() {
       ///
       /// Reads the line in [row] from [firstRow], the lines before it from
       /// [firstContextRow], and nothing after [lastRow].
-      ({Set<String> found, int startRow, int endRow}) read(
+      ({Set<String> found, int startRow, int endRow, bool isWhole}) read(
         Terminal terminal,
         int row, {
         int firstRow = 0,
@@ -3267,6 +3267,7 @@ void registerTerminalScreenSelectionTests() {
         return (
           startRow: range.startRow,
           endRow: range.endRow,
+          isWhole: !range.cutStart && !range.cutEnd,
           found: {
             for (final match in detectTerminalFilePathMatches(
               normalizeTerminalFilePathDetectionText(snapshot.text),
@@ -3377,6 +3378,20 @@ void registerTerminalScreenSelectionTests() {
         }
       });
 
+      test('keeps a path at the start of a line without spaces', () {
+        // The line goes on after what is read, but its first word does not.
+        final line = '/srv/app/main.dart;${'c0ffee' * 100}';
+        for (final (row, lines) in [
+          (0, [line]),
+          (1, ['done', line]),
+        ]) {
+          final terminal = show(lines, width: 20);
+          final found = {'/srv/app/main.dart $row:0 $row:17'};
+          expect(read(terminal, row).found, found);
+          expect(read(terminal, row, lastRow: 9).found, found);
+        }
+      });
+
       test('does not decide on a next line that is read in part', () {
         // `ccc/a.b` looks like a path of its own, and the whole line does not.
         final terminal = show(['lib/b.dart', 'ccc/a.b/ddd/eee'], width: 7);
@@ -3452,21 +3467,31 @@ void registerTerminalScreenSelectionTests() {
             final firstRow = max(0, row - random.nextInt(pick([3, 30])));
             final context = max(0, firstRow - random.nextInt(pick([1, 40])));
             final lastRow = min(rows - 1, row + random.nextInt(pick([3, 30])));
-            final whole = read(terminal, row).found;
+            final whole = read(terminal, row);
             final early = read(
               terminal,
               row,
               firstRow: firstRow,
               firstContextRow: context,
               lastRow: lastRow,
-            ).found;
-            expect(
-              early.difference(whole),
-              isEmpty,
-              reason: 'screen $i row $row from $context/$firstRow to $lastRow',
             );
-            foundWhole += whole.length;
-            foundEarly += early.length;
+            final reason =
+                'screen $i row $row from $context/$firstRow to $lastRow';
+            expect(
+              early.found.difference(whole.found),
+              isEmpty,
+              reason: reason,
+            );
+            if (early.isWhole) {
+              // This is kept for other limits, too.
+              expect(
+                (early.startRow, early.endRow, early.found.length),
+                (whole.startRow, whole.endRow, whole.found.length),
+                reason: reason,
+              );
+            }
+            foundWhole += whole.found.length;
+            foundEarly += early.found.length;
           }
         }
         // Some reads stop within a path or link and some don't.

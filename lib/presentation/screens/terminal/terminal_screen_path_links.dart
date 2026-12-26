@@ -291,7 +291,6 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     while (groupStart > scan.first && buffer.lines[groupStart].isWrapped) {
       groupStart--;
     }
-    final cacheKey = (groupStart, scan.first, scan.last);
 
     // Local resizes reflow the buffer without notifying content listeners.
     // Include geometry so hit tests cannot reuse offsets from the old grid.
@@ -306,17 +305,20 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       _terminalPathSnapshotCache.clear();
     }
 
-    final cached = _terminalPathSnapshotCache[cacheKey];
-    if (cached != null &&
-        cached.rowSignature ==
-            _terminalPathSnapshotRowSignature(
-              buffer,
-              cached.signatureStartRow,
-              cached.signatureEndRow,
-              cached.startRow,
-              cached.endRow,
-            )) {
-      return cached.snapshot;
+    // Scrolling moves the rows to read. What was found whole stays the same.
+    for (final readRows in [null, scan]) {
+      final cached = _terminalPathSnapshotCache[(groupStart, readRows)];
+      if (cached != null &&
+          cached.rowSignature ==
+              _terminalPathSnapshotRowSignature(
+                buffer,
+                cached.signatureStartRow,
+                cached.signatureEndRow,
+                cached.startRow,
+                cached.endRow,
+              )) {
+        return cached.snapshot;
+      }
     }
 
     final lineSnapshots = <int, ({String text, List<int> columnOffsets})>{};
@@ -356,7 +358,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       lineSnapshotAt: lineSnapshotAt,
     );
     _terminalPathSnapshotCache.add(
-      cacheKey,
+      (groupStart, snapshot.cutStart || snapshot.cutEnd ? scan : null),
       (
         startRow: startRow,
         endRow: endRow,

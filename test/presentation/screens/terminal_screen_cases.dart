@@ -32287,6 +32287,35 @@ void registerTerminalScreenTests({
           expect(targetAt(tester, cellOf(longer, offset: longerEnd)), isNull);
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+        testWidgets('scrolling reads only the paths that come into view', (
+          tester,
+        ) async {
+          await pumpScreen(tester);
+          final terminal = session.terminal!
+            ..write([for (var i = 0; i < 500; i++) 'lib/$i.dart'].join('\r\n'));
+          await _settle(tester);
+          final lines = terminal.buffer.lines;
+          for (var i = 0; i < lines.length; i++) {
+            lines[i] = _TextCountingLine(lines[i]);
+          }
+          final scroll = view(tester).scrollController!;
+          Future<int> rowsReadAfterScrolling(int rows) async {
+            final render = tester
+                .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
+                .renderTerminal;
+            _TextCountingLine.read.clear();
+            scroll.jumpTo(scroll.offset - rows * render.lineHeight);
+            await _settle(tester);
+            return _TextCountingLine.read.length;
+          }
+
+          await rowsReadAfterScrolling(64);
+          for (var i = 0; i < 70; i++) {
+            // One path, and up to 128 lines before it that it could go on from.
+            expect(await rowsReadAfterScrolling(1), lessThanOrEqualTo(131));
+          }
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
         testWidgets('opens no part of a path or link over many lines', (
           tester,
         ) async {

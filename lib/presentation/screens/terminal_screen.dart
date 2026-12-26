@@ -1275,10 +1275,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   static const _maxTerminalPathCacheCharacters = 256 * 1024;
 
   /// Cache of [TerminalPathTapSnapshot] objects keyed by the canonical start
-  /// row of each wrapped-line group and the rows read around it, and validated
-  /// against per-row revisions.
+  /// row of each wrapped-line group, and validated against per-row revisions.
+  /// The key of one that was cut also holds the rows read around the screen.
   final TerminalScanCache<
-    (int, int, int),
+    (int, ({int first, int last})?),
     ({
       int startRow,
       int endRow,
