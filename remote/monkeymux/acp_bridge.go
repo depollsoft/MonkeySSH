@@ -375,6 +375,9 @@ type acpBridge struct {
 	replayBytes         int
 	pendingReplayEvents int
 	pendingReplayBytes  int
+	// cardRuns follows the tool cards sent whole again and again; see
+	// acp_replay_cards.go.
+	cardRuns map[acpCardCall]acpCardRun
 	// pendingReplayMaxBytes overrides acpPendingReplayMaxBytes when positive (used by tests).
 	pendingReplayMaxBytes int
 	// ackedReplayKeepBytes overrides acpAckedReplayKeepBytes when positive (used by tests).
@@ -2687,6 +2690,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 			b.loadingSessions = make(map[string]string)
 		}
 		b.loadingSessions[id] = session
+		clear(b.cardRuns)
 		if client := b.clients[clientID]; client != nil && client.shared && !ambiguous {
 			if b.loadClients == nil {
 				b.loadClients = make(map[string]string)
@@ -3245,6 +3249,7 @@ func (b *acpBridge) publishRouted(
 		unkeptSession = acpUnkeptEventSession(data)
 	}
 	stateUpdate, isStateUpdate := parseAcpStateUpdate(envelope)
+	card := parseAcpCardCopy(transcriptKind, envelope.Params, data)
 	messageBytes := len(data) + acpReplayEventOverheadBytes
 	if providerResponseID != "" && len(envelope.Error) == 0 {
 		// A load is about to end: what it could not replay goes first.
@@ -3560,6 +3565,7 @@ func (b *acpBridge) publishRouted(
 		State:             state,
 		ExitCode:          exitCode,
 	}
+	b.supersedeCardCopyLocked(message, card, transcriptKind, route)
 	b.appendReplayLocked(message, pendingID, route)
 	if isStateUpdate && !b.childInLoadLocked(stateUpdate.SessionID) {
 		if !b.childSessionLocked(stateUpdate.SessionID) {
