@@ -678,6 +678,55 @@ class RemoteFileService {
     }
   }
 
+  /// Ensures the upload folder [directory] and its [parent] exist, both with
+  /// [mode] when one is given, before anything is written to them.
+  ///
+  /// Folders that exist are checked in one round trip and restricted in
+  /// another. Anything else takes [ensureDirectoryExists] for each in turn.
+  Future<void> ensureUploadDirectories(
+    SftpClient sftp, {
+    required String parent,
+    required String directory,
+    SftpFileMode? mode,
+  }) async {
+    if (await _restrictTogether(sftp, parent, directory, mode)) return;
+    await ensureDirectoryExists(sftp, parent, mode: mode);
+    await ensureDirectoryExists(sftp, directory, mode: mode);
+  }
+
+  /// Restricts [parent] and [directory] together if both are folders, or
+  /// returns false when they must be handled in order.
+  ///
+  /// Whoever else can write to [parent], its owner included, could swap
+  /// [directory] between its check and its restriction. [parent] must
+  /// therefore be private already: then only its owner (or root) can enter
+  /// it, so the check of [directory] succeeds only for a [parent] of our own.
+  Future<bool> _restrictTogether(
+    SftpClient sftp,
+    String parent,
+    String directory,
+    SftpFileMode? mode,
+  ) async {
+    try {
+      final [parentStat, directoryStat] = await Future.wait([
+        sftp.stat(parent),
+        sftp.stat(directory),
+      ]);
+      if (!parentStat.isDirectory || !directoryStat.isDirectory) return false;
+      if (mode == null) return true;
+      const groupAndOther = 0x3F;
+      if (parentStat.mode!.value & groupAndOther != 0) return false;
+      await Future.wait([
+        sftp.setStat(parent, SftpFileAttrs(mode: mode)),
+        sftp.setStat(directory, SftpFileAttrs(mode: mode)),
+      ]);
+      return true;
+    } on SftpStatusError {
+      // A folder is missing, was removed in between, or refuses the change.
+      return false;
+    }
+  }
+
   /// Downloads a remote file to a local path.
   ///
   /// Progress reports bytes written to disk. The caller owns partial-file
