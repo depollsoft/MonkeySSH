@@ -26,8 +26,8 @@ import 'package:flutter/widgets.dart';
 ///
 /// Vertical lists that grow either down or up anchor along their growth
 /// direction. One that grows up keeps the lower end of the viewport that way,
-/// or the upper end while [holdsTop] returns true. Size changes caused by new constraints, such as a width change,
-/// are left to the scroll physics.
+/// or the upper end while [holdsTop] returns true. Size changes caused by new
+/// constraints, such as a width change, are left to the scroll physics.
 ///
 /// A [SliverList] also lays out every child between where it was and where it
 /// is scrolled to, which takes seconds in a long list. This one lets go of its
