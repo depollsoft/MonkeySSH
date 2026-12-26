@@ -98,10 +98,6 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		CursorVisibilityKnown:      window.cursorVisibilityKnown,
 		PrivateModes:               copyPrivateModes(window.privateModes),
 		TerminalProgress:           copyTerminalProgressSnapshot(window.terminalProgress),
-		InsertModeEnabled:          window.insertModeEnabled,
-		InsertModeKnown:            window.insertModeKnown,
-		ApplicationKeypadEnabled:   window.applicationKeypadEnabled,
-		ApplicationKeypadKnown:     window.applicationKeypadKnown,
 		Active:                     s.activeID == window.id,
 	}
 	s.snapshotAgentIdentityLocked(window, &state)
