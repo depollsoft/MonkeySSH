@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
@@ -2397,6 +2398,38 @@ void registerTmuxWindowNavigatorTests() {
         await tester.pump();
       }
 
+      /// Shows the workspace bar that [buildBar] makes.
+      Future<void> pumpBarHost(
+        WidgetTester tester,
+        Widget Function(WidgetRef ref) buildBar, {
+        LocalNotificationService? notifications,
+        HostNotificationPrefs prefs = const HostNotificationPrefs(),
+        Stream<HostNotificationPrefs>? preferenceUpdates,
+        List<Override> overrides = const [],
+      }) async {
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              tmuxServiceProvider.overrideWithValue(tmuxService),
+              agentLaunchPresetServiceProvider.overrideWithValue(presetService),
+              localNotificationServiceProvider.overrideWithValue(
+                notifications ?? RecordingLocalNotificationService(),
+              ),
+              hostNotificationPrefsProvider.overrideWith(
+                (ref, hostId) => preferenceUpdates ?? Stream.value(prefs),
+              ),
+              ...overrides,
+            ],
+            child: MaterialApp(
+              home: Scaffold(
+                body: Consumer(builder: (context, ref, _) => buildBar(ref)),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
       setUp(() {
         tmuxService = MockTmuxService();
         presetService = _MockAgentLaunchPresetService();
@@ -2420,38 +2453,18 @@ void registerTmuxWindowNavigatorTests() {
         when(() => tmuxService.prefetchInstalledAgentTools(session))
             .thenAnswer((_) async {});
         const barKey = ValueKey('bar-paint');
-        final database = openTestDatabase();
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(database),
-              tmuxServiceProvider.overrideWithValue(tmuxService),
-              localNotificationServiceProvider.overrideWithValue(
-                RecordingLocalNotificationService(),
-              ),
-              hostNotificationPrefsProvider.overrideWith(
-                (ref, hostId) => Stream.value(const HostNotificationPrefs()),
-              ),
-              agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-            ],
-            child: MaterialApp(
-              home: Scaffold(
-                body: RepaintBoundary(
-                  key: barKey,
-                  child: Consumer(
-                    builder: (context, ref, _) =>
-                        buildTmuxExpandableBarTestHost(
-                          ref: ref,
-                          session: session,
-                          remoteMultiplexerService: tmuxService,
-                        ),
-                  ),
-                ),
-              ),
+        await pumpBarHost(
+          tester,
+          overrides: [databaseProvider.overrideWithValue(openTestDatabase())],
+          (ref) => RepaintBoundary(
+            key: barKey,
+            child: buildTmuxExpandableBarTestHost(
+              ref: ref,
+              session: session,
+              remoteMultiplexerService: tmuxService,
             ),
           ),
         );
-        await tester.pumpAndSettle();
 
         final bar = find.byKey(barKey);
         final viewport = find.byKey(const ValueKey('tmux-window-list'));
@@ -2508,34 +2521,15 @@ void registerTmuxWindowNavigatorTests() {
             .thenAnswer((_) => events.stream);
         when(() => tmuxService.prefetchInstalledAgentTools(session))
             .thenAnswer((_) async {});
-        final database = openTestDatabase();
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(database),
-              tmuxServiceProvider.overrideWithValue(tmuxService),
-              localNotificationServiceProvider.overrideWithValue(
-                RecordingLocalNotificationService(),
-              ),
-              hostNotificationPrefsProvider.overrideWith(
-                (ref, hostId) => Stream.value(const HostNotificationPrefs()),
-              ),
-              agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-            ],
-            child: MaterialApp(
-              home: Scaffold(
-                body: Consumer(
-                  builder: (context, ref, _) => buildTmuxExpandableBarTestHost(
-                    ref: ref,
-                    session: session,
-                    remoteMultiplexerService: tmuxService,
-                  ),
-                ),
-              ),
-            ),
+        await pumpBarHost(
+          tester,
+          overrides: [databaseProvider.overrideWithValue(openTestDatabase())],
+          (ref) => buildTmuxExpandableBarTestHost(
+            ref: ref,
+            session: session,
+            remoteMultiplexerService: tmuxService,
           ),
         );
-        await tester.pumpAndSettle();
         expect(find.byType(MuxWindowRow), findsNWidgets(3));
 
         events.add(staleBuildSnapshot);
@@ -2669,33 +2663,15 @@ void registerTmuxWindowNavigatorTests() {
                   .thenAnswer((_) => events.stream);
               when(() => tmuxService.prefetchInstalledAgentTools(session))
                   .thenAnswer((_) async {});
-              final mux = tmuxService;
-              await tester.pumpWidget(
-                ProviderScope(
-                  overrides: [
-                    tmuxServiceProvider.overrideWithValue(tmuxService),
-                    agentLaunchPresetServiceProvider.overrideWithValue(
-                      presetService,
-                    ),
-                    localNotificationServiceProvider.overrideWithValue(
-                      notifications,
-                    ),
-                  ],
-                  child: MaterialApp(
-                    home: Scaffold(
-                      body: Consumer(
-                        builder: (context, ref, _) =>
-                            buildTmuxExpandableBarTestHost(
-                              ref: ref,
-                              session: session,
-                              remoteMultiplexerService: mux,
-                            ),
-                      ),
-                    ),
-                  ),
+              await pumpBarHost(
+                tester,
+                notifications: notifications,
+                (ref) => buildTmuxExpandableBarTestHost(
+                  ref: ref,
+                  session: session,
+                  remoteMultiplexerService: tmuxService,
                 ),
               );
-              await tester.pumpAndSettle();
               events.add(const TmuxWindowListEvent([shell, alert]));
               await tester.pumpAndSettle();
               expect(started, isTrue);
@@ -2799,40 +2775,16 @@ void registerTmuxWindowNavigatorTests() {
               .thenAnswer((_) async {});
 
           final activeChanges = <bool>[];
-          await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                agentLaunchPresetServiceProvider.overrideWithValue(
-                  presetService,
-                ),
-                localNotificationServiceProvider.overrideWithValue(
-                  RecordingLocalNotificationService(),
-                ),
-                hostNotificationPrefsProvider.overrideWith(
-                  (ref, hostId) => Stream.value(const HostNotificationPrefs()),
-                ),
-              ],
-              child: MaterialApp(
-                home: Scaffold(
-                  body: Consumer(
-                    builder: (context, ref, _) =>
-                        buildTmuxExpandableBarTestHost(
-                          ref: ref,
-                          session: session,
-                          remoteMultiplexerService: tmuxService,
-                          onWindowStateChanged: (
-                            _,
-                            _, {
-                            required activeWindowChanged,
-                          }) => activeChanges.add(activeWindowChanged),
-                        ),
-                  ),
-                ),
-              ),
+          await pumpBarHost(
+            tester,
+            (ref) => buildTmuxExpandableBarTestHost(
+              ref: ref,
+              session: session,
+              remoteMultiplexerService: tmuxService,
+              onWindowStateChanged: (_, _, {required activeWindowChanged}) =>
+                  activeChanges.add(activeWindowChanged),
             ),
           );
-          await tester.pumpAndSettle();
           expect(activeChanges, isEmpty);
 
           // Reload with unchanged active window reports only the initial
@@ -2944,51 +2896,36 @@ void registerTmuxWindowNavigatorTests() {
               .thenAnswer((_) => events.stream);
           when(() => tmuxService.prefetchInstalledAgentTools(session))
               .thenAnswer((_) async {});
-          await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                if (acpManager != null)
-                  acpSessionManagerProvider.overrideWithValue(acpManager),
-                if (usageRings != null)
-                  agentUsageRingsProvider.overrideWith(
-                    (ref, request) => usageRings,
-                  ),
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                agentLaunchPresetServiceProvider.overrideWithValue(
-                  presetService,
+          await pumpBarHost(
+            tester,
+            notifications: notifications,
+            prefs: prefs,
+            preferenceUpdates: preferenceUpdates,
+            overrides: [
+              if (acpManager != null)
+                acpSessionManagerProvider.overrideWithValue(acpManager),
+              if (usageRings != null)
+                agentUsageRingsProvider.overrideWith(
+                  (ref, request) => usageRings,
                 ),
-                localNotificationServiceProvider.overrideWithValue(
-                  notifications,
-                ),
-                hostNotificationPrefsProvider.overrideWith(
-                  (ref, hostId) => preferenceUpdates ?? Stream.value(prefs),
-                ),
-              ],
-              child: MaterialApp(
-                home: Scaffold(
-                  body: Consumer(
-                    builder: (context, ref, _) {
-                      final bar = buildTmuxExpandableBarTestHost(
-                        ref: ref,
-                        session: session,
-                        remoteMultiplexerService: tmuxService,
-                        activeMuxBackend: activeMuxBackend,
-                        activeNativeAcpSessionKey: activeNativeAcpSessionKey,
-                        nativeChatActions: nativeChatActions,
-                        initiallyExpanded: initiallyExpanded,
-                      );
-                      if (aboveBar == null) return bar;
-                      return Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [aboveBar, bar],
-                      );
-                    },
-                  ),
-                ),
-              ),
-            ),
+            ],
+            (ref) {
+              final bar = buildTmuxExpandableBarTestHost(
+                ref: ref,
+                session: session,
+                remoteMultiplexerService: tmuxService,
+                activeMuxBackend: activeMuxBackend,
+                activeNativeAcpSessionKey: activeNativeAcpSessionKey,
+                nativeChatActions: nativeChatActions,
+                initiallyExpanded: initiallyExpanded,
+              );
+              if (aboveBar == null) return bar;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [aboveBar, bar],
+              );
+            },
           );
-          await tester.pumpAndSettle();
         }
 
         // A window that rang and posted a notification in one snapshot is one
