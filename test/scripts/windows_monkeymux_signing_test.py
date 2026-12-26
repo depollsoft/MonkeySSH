@@ -1,7 +1,5 @@
 """Exercise unpacking, content checks and packaging of signed Windows helpers."""
 
-import gzip
-import hashlib
 import json
 from pathlib import Path
 import struct
@@ -11,7 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from verify_monkeymux_assets import PLATFORMS, verify
+from verify_monkeymux_assets import PLATFORMS, verify, write_helpers
 from windows_monkeymux_signing import check, check_contents, package, unpack
 
 CHECKSUM = 0x80 + 24 + 64
@@ -43,14 +41,7 @@ class WindowsMonkeyMuxSigningTest(unittest.TestCase):
         self.assets = self.root / 'assets/monkeymux'
         self.unsigned, self.signed = self.root / 'unsigned', self.root / 'signed'
         self.payloads = {p: pe(p.encode()) for p in PLATFORMS}
-        entries = []
-        for platform, data in sorted(self.payloads.items()):
-            payload = self.assets / f'bin/{platform}/monkeymux.gz'
-            payload.parent.mkdir(parents=True)
-            payload.write_bytes(gzip.compress(data))
-            entries.append({'platform': platform, 'asset': f'assets/monkeymux/bin/{platform}/monkeymux.gz',
-                            'encoding': 'gzip', 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
-        (self.assets / 'manifest.json').write_text(json.dumps({'version': '1.2.3', 'entries': entries}))
+        write_helpers(self.assets, '1.2.3', self.payloads)
         self.stamp = self.assets / '.build-inputs.sha256'
         self.stamp.write_text('fingerprint')
         unpack(self.assets, '1.2.3', self.unsigned)
@@ -66,11 +57,11 @@ class WindowsMonkeyMuxSigningTest(unittest.TestCase):
         before = {e['platform']: e for e in self.manifest()['entries']}
         check(self.unsigned, self.signed)
         package(self.assets, '1.2.3', self.signed)
-        verify(self.assets, '1.2.3')
+        _, helpers = verify(self.assets, '1.2.3')
         self.assertFalse(self.stamp.exists())
         for entry in self.manifest()['entries']:
             platform = entry['platform']
-            data = gzip.decompress((self.assets / f'bin/{platform}/monkeymux.gz').read_bytes())
+            data = helpers[platform]
             if platform.startswith('windows-'):
                 self.assertEqual(data, sign(self.payloads[platform]))
                 self.assertNotEqual(entry, before[platform])

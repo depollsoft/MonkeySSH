@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from verify_monkeymux_assets import PLATFORMS, verify
+from verify_monkeymux_assets import PLATFORMS, read_helpers, verify, write_helpers
 from sign_monkeymux_assets import IDENTIFIER, TEAM, sign_assets
 
 
@@ -24,8 +24,7 @@ class MonkeyMuxCacheTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         (self.root / 'scripts').mkdir()
-        for name in ['build_monkeymux_assets.sh', 'verify_monkeymux_assets.py',
-                     'deterministic_gzip.go']:
+        for name in ['build_monkeymux_assets.sh', 'verify_monkeymux_assets.py']:
             shutil.copyfile(ROOT / 'scripts' / name, self.root / 'scripts' / name)
         self.remote = self.root / 'remote/monkeymux'
         (self.remote / 'conpty').mkdir(parents=True)
@@ -35,19 +34,12 @@ class MonkeyMuxCacheTest(unittest.TestCase):
         (self.remote / 'monkeymux-version.sh').write_text('echo 1.2.3\n')
         (self.remote / 'conpty/payload.dll').write_bytes(b'fixture DLL')
         self.assets = self.root / 'assets/monkeymux'
-        entries = []
-        for platform in sorted(PLATFORMS):
-            payload = f'payload for {platform}'.encode()
-            dest = self.assets / f'bin/{platform}/monkeymux.gz'
-            dest.parent.mkdir(parents=True)
-            dest.write_bytes(gzip.compress(payload))
-            entries.append({'platform': platform, 'asset': f'assets/monkeymux/bin/{platform}/monkeymux.gz',
-                            'encoding': 'gzip', 'size': len(payload),
-                            'sha256': hashlib.sha256(payload).hexdigest()})
-        self.manifest = {'version': '1.2.3', 'entries': entries}
-        self.write_manifest()
+        self.helpers = {p: f'payload for {p}'.encode() * 100 for p in PLATFORMS}
+        write_helpers(self.assets, '1.2.3', self.helpers)
+        self.manifest = json.loads((self.assets / 'manifest.json').read_text())
         self.payloads = {path.relative_to(self.assets): path.read_bytes()
-                         for path in self.assets.glob('bin/*/monkeymux.gz')}
+                         for path in self.assets.glob('bin/*.xz')}
+        self.assertEqual(len(self.payloads), 2)
         # Any attempt to compile is observable, without requiring a Go install
         # or cross-compiling six binaries for every cache regression case.
         bindir = self.root / 'bin'
@@ -112,16 +104,79 @@ class MonkeyMuxCacheTest(unittest.TestCase):
             self.assertEqual(sum('--verify' in cmd for cmd in commands), 2)
             verify(self.assets, '1.2.3')
             self.assertFalse(self.stamp.exists())
-            entries = json.loads((self.assets / 'manifest.json').read_text())['entries']
-            for old, new in zip(self.manifest['entries'], entries):
-                relative = Path(f"bin/{new['platform']}/monkeymux.gz")
-                data = (self.assets / relative).read_bytes()
-                if new['platform'].startswith('darwin-'):
+            manifest = json.loads((self.assets / 'manifest.json').read_text())
+            helpers = read_helpers(self.assets, manifest)
+            for old, new in zip(self.manifest['entries'], manifest['entries']):
+                platform = new['platform']
+                if platform.startswith('darwin-'):
                     self.assertEqual(new['macosSigningIdentifier'], IDENTIFIER)
-                    self.assertEqual(gzip.decompress(data), gzip.decompress(self.payloads[relative]) + b' signed')
+                    self.assertEqual(helpers[platform], self.helpers[platform] + b' signed')
                 else:
-                    self.assertEqual(old, new)
-                    self.assertEqual(data, self.payloads[relative])
+                    self.assertEqual(old['sha256'], new['sha256'])
+                    self.assertNotIn('macosSigningIdentifier', new)
+                    self.assertEqual(helpers[platform], self.helpers[platform])
+                # Every helper after the grown one moves.
+                moved = len(b' signed') if platform.startswith('windows-') else 0
+                self.assertEqual(new['offset'], old['offset'] + moved)
+
+    def test_packing_is_deterministic(self):
+        write_helpers(self.assets, '1.2.3', dict(reversed(self.helpers.items())))
+        for relative, data in self.payloads.items():
+            self.assertEqual((self.assets / relative).read_bytes(), data)
+        self.assertEqual(json.loads((self.assets / 'manifest.json').read_text()), self.manifest)
+
+    def test_one_replaced_helper_keeps_the_others_and_their_fields(self):
+        self.manifest['entries'][0]['macosSigningIdentifier'] = IDENTIFIER
+        first = self.manifest['entries'][0]['platform']
+        self.helpers['darwin-arm64'] = b'other'
+        write_helpers(self.assets, '1.2.3', self.helpers, self.manifest['entries'])
+        manifest, helpers = verify(self.assets, '1.2.3')
+        self.assertEqual(helpers, self.helpers)
+        self.assertEqual([e['platform'] for e in manifest['entries']
+                          if 'macosSigningIdentifier' in e], [first])
+
+    def test_the_layout_with_one_gzip_file_per_helper_is_still_readable(self):
+        old = self.root / 'old/assets/monkeymux'
+        entries = []
+        for platform, data in self.helpers.items():
+            payload = old / f'bin/{platform}/monkeymux.gz'
+            payload.parent.mkdir(parents=True)
+            payload.write_bytes(gzip.compress(data))
+            entries.append({'platform': platform, 'asset': f'assets/monkeymux/bin/{platform}/monkeymux.gz',
+                            'encoding': 'gzip', 'size': len(data),
+                            'sha256': hashlib.sha256(data).hexdigest()})
+        (old / 'manifest.json').write_text(json.dumps({'version': '1.2.3', 'entries': entries}))
+        self.assertEqual(verify(old, '1.2.3')[1], self.helpers)
+        # Signing reads it, but a build must not reuse it: the app would not
+        # find the archives it bundles.
+        script = Path(__file__).resolve().parents[2] / 'scripts/verify_monkeymux_assets.py'
+        for assets, code in [(old, 1), (self.assets, 0)]:
+            result = subprocess.run([sys.executable, script, assets, '1.2.3'], capture_output=True)
+            self.assertEqual(result.returncode, code)
+        payload.write_bytes(gzip.compress(b'other'))
+        with self.assertRaises(ValueError):
+            verify(old, '1.2.3')
+
+    def test_helpers_that_swapped_names_are_rejected(self):
+        entries = {e['platform']: e for e in self.manifest['entries']}
+        entries['linux-amd64']['platform'] = 'darwin-amd64'
+        entries['darwin-amd64']['platform'] = 'linux-amd64'
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, 'order'):
+            verify(self.assets, '1.2.3')
+
+    def test_damaged_archives_are_rejected(self):
+        archive = self.assets / 'bin/helpers-amd64.xz'
+        data = archive.read_bytes()
+        flipped = bytearray(data)
+        flipped[len(data) // 2] ^= 0xFF
+        for name, damaged in [('truncated', data[:-20]), ('flipped', bytes(flipped)),
+                              ('trailing data', data + data), ('empty', b''),
+                              ('other CPU', self.payloads[Path('bin/helpers-arm64.xz')])]:
+            with self.subTest(name):
+                archive.write_bytes(damaged)
+                with self.assertRaises(ValueError):
+                    verify(self.assets, '1.2.3')
 
     def test_invalid_signature_aborts_before_publishing_either_architecture(self):
         original = (self.assets / 'manifest.json').read_bytes()
@@ -143,8 +198,7 @@ class MonkeyMuxCacheTest(unittest.TestCase):
         paths = ['remote/monkeymux/main.go', 'remote/monkeymux/go.sum',
                  'remote/monkeymux/go.mod', 'remote/monkeymux/conpty/payload.dll',
                  'remote/monkeymux/monkeymux-version.sh',
-                 'scripts/build_monkeymux_assets.sh', 'scripts/deterministic_gzip.go',
-                 'scripts/verify_monkeymux_assets.py']
+                 'scripts/build_monkeymux_assets.sh', 'scripts/verify_monkeymux_assets.py']
         for path in paths:
             with self.subTest(path=path):
                 target = self.root / path
@@ -197,7 +251,7 @@ class MonkeyMuxCacheTest(unittest.TestCase):
         self.assertEqual(before, result.strip())
 
     def test_missing_stamp_missing_payload_and_corruption_request_a_rebuild(self):
-        payload = self.assets / 'bin/linux-amd64/monkeymux.gz'
+        payload = self.assets / 'bin/helpers-amd64.xz'
         for scenario in ['stamp', 'missing', 'corrupt']:
             with self.subTest(scenario=scenario):
                 self.stamp.write_text(self.base_fingerprint + '\n')
@@ -249,13 +303,13 @@ class MonkeyMuxCacheTest(unittest.TestCase):
         self.assertIn('compile requested', ci_res.stderr)
 
         # Corrupt local cache entry must be rejected and fall back to compile.
-        (cached / 'bin/linux-amd64/monkeymux.gz').write_bytes(b'corrupt')
+        (cached / 'bin/helpers-amd64.xz').write_bytes(b'corrupt')
         corrupt_res = self.builder(env=env_enabled)
         self.assertNotEqual(corrupt_res.returncode, 0)
         self.assertIn('compile requested', corrupt_res.stderr)
 
     def test_manifest_version_hash_size_and_target_set_are_checked(self):
-        for scenario in ['version', 'hash', 'size', 'duplicate', 'path']:
+        for scenario in ['version', 'hash', 'size', 'offset', 'duplicate', 'encoding', 'path']:
             with self.subTest(scenario=scenario):
                 original = json.loads(json.dumps(self.manifest))
                 if scenario == 'version':
@@ -264,6 +318,10 @@ class MonkeyMuxCacheTest(unittest.TestCase):
                     self.manifest['entries'][0]['sha256'] = '0' * 64
                 elif scenario == 'size':
                     self.manifest['entries'][0]['size'] += 1
+                elif scenario == 'offset':
+                    self.manifest['entries'][1]['offset'] -= 1
+                elif scenario == 'encoding':
+                    self.manifest['entries'][0]['encoding'] = 'none'
                 elif scenario == 'duplicate':
                     self.manifest['entries'][0] = self.manifest['entries'][1]
                 else:

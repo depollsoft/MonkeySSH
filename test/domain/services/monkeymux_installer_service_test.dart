@@ -4,6 +4,7 @@ import 'dart:io';
 
 // ignore_for_file: public_member_api_docs
 
+import 'package:archive/archive.dart' show XZEncoder;
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart';
@@ -903,25 +904,18 @@ void main() {
     expect(notifications, 0);
   });
 
-  for (final encoding in ['gzip', 'invalid-gzip', 'gzip-mismatch', 'unknown']) {
+  for (final encoding in ['xz', 'invalid-xz', 'xz-mismatch', 'unknown']) {
     test('verifies bundled bytes in worker: $encoding', () async {
       final harness = _InstallHarness(encoding: encoding);
       final install = harness.installer.ensureInstalled(
         harness.session,
         confirmInstall: (_) async => true,
       );
-      if (encoding == 'gzip') {
+      if (encoding == 'xz') {
         await install;
         expect(harness.remote.uploadedBytes, harness.binary);
       } else {
-        await expectLater(
-          install,
-          throwsA(
-            encoding == 'invalid-gzip'
-                ? isA<FormatException>()
-                : isA<MonkeyMuxInstallException>(),
-          ),
-        );
+        await expectLater(install, throwsA(isA<MonkeyMuxInstallException>()));
         expect(harness.remote.uploadCount, 0);
       }
     });
@@ -1643,11 +1637,12 @@ class _InstallHarness {
       assets ??
           {
             'assets/test/monkeymux': switch (encoding) {
-              'gzip' => Uint8List.fromList(gzip.encode(binary)),
-              'gzip-mismatch' => Uint8List.fromList(gzip.encode([0])),
-              // A single byte can decode to an empty buffer without a format error.
-              'invalid-gzip' => Uint8List.fromList(
-                utf8.encode('not a gzip archive'),
+              'xz' => XZEncoder().encodeBytes(binary),
+              'xz-mismatch' => XZEncoder().encodeBytes(
+                Uint8List(binary.length),
+              ),
+              'invalid-xz' => Uint8List.fromList(
+                utf8.encode('not an xz archive'),
               ),
               _ => binary,
             },
@@ -1661,9 +1656,7 @@ class _InstallHarness {
             {
               'platform': windows ? 'windows-amd64' : 'darwin-$darwinArch',
               'asset': 'assets/test/monkeymux',
-              'encoding': (encoding?.contains('gzip') ?? false)
-                  ? 'gzip'
-                  : encoding,
+              'encoding': (encoding?.contains('xz') ?? false) ? 'xz' : encoding,
               'sha256': digest,
               'size': binary.length,
               if (signed)
