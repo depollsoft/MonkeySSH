@@ -789,67 +789,6 @@ func unsetenvForTest(t *testing.T, key string) {
 	t.Cleanup(func() { _ = os.Setenv(key, value) })
 }
 
-func TestCopilotAgentLaunchFallbackExecutableSearchOrder(t *testing.T) {
-	wantOrder := []string{"copilot", "github-copilot"}
-	if got := agentRegistry["copilot"].launch.executableSearchOrder; !reflect.DeepEqual(got, wantOrder) {
-		t.Fatalf("copilot executableSearchOrder = %q, want %q", got, wantOrder)
-	}
-
-	bin := t.TempDir()
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	t.Setenv("PATH", bin)
-
-	aliasName := "github-copilot"
-	primaryName := "copilot"
-	if runtime.GOOS == "windows" {
-		aliasName += ".bat"
-		primaryName += ".bat"
-	}
-	stub := "#!/bin/sh\nprintf 'ran:%s:%s\\n' \"$0\" \"$*\"\n"
-	if runtime.GOOS == "windows" {
-		stub = "@echo off\r\necho ran\r\n"
-	}
-	aliasPath := filepath.Join(bin, aliasName)
-	if err := os.WriteFile(aliasPath, []byte(stub), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	// Only github-copilot installed -> resolves github-copilot.
-	name, resolved, err := resolveAgentExecutableFromOrder(agentRegistry["copilot"].launch.executableSearchOrder, "copilot")
-	if err != nil {
-		t.Fatalf("resolveAgentExecutableFromOrder(github-copilot-only): %v", err)
-	}
-	if name != "github-copilot" || resolved != aliasPath {
-		t.Fatalf("resolved = (%q, %q), want (github-copilot, %q)", name, resolved, aliasPath)
-	}
-
-	if runtime.GOOS != "windows" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		cmd := exec.CommandContext(ctx, os.Args[0], "agent-launch", "copilot", "--resume", "abc")
-		output, runErr := cmd.CombinedOutput()
-		cancel()
-		if runErr != nil {
-			t.Fatalf("agent-launch copilot on github-copilot-only host failed: %v\noutput: %s", runErr, output)
-		}
-		if !strings.Contains(string(output), "ran:"+aliasPath+":") || !strings.Contains(string(output), "--resume abc") {
-			t.Fatalf("unexpected github-copilot output: %q", output)
-		}
-	}
-
-	// When copilot is also installed, copilot takes precedence.
-	primaryPath := filepath.Join(bin, primaryName)
-	if err := os.WriteFile(primaryPath, []byte(stub), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	name, resolved, err = resolveAgentExecutableFromOrder(agentRegistry["copilot"].launch.executableSearchOrder, "copilot")
-	if err != nil {
-		t.Fatalf("resolveAgentExecutableFromOrder(both): %v", err)
-	}
-	if name != "copilot" || resolved != primaryPath {
-		t.Fatalf("resolved with both = (%q, %q), want (copilot, %q)", name, resolved, primaryPath)
-	}
-}
-
 func TestCreateWindowWithStarterAppliesOptionsEnv(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("options-env-test")
@@ -871,7 +810,7 @@ func TestCreateWindowWithStarterAppliesOptionsEnv(t *testing.T) {
 	}
 }
 
-func TestAgentLaunchFallbackExecutableSearchOrderForCodexCliAndClaudeCode(t *testing.T) {
+func TestAgentLaunchFallbackExecutableSearchOrder(t *testing.T) {
 	cases := []struct {
 		tool       string
 		primary    string
@@ -892,6 +831,13 @@ func TestAgentLaunchFallbackExecutableSearchOrderForCodexCliAndClaudeCode(t *tes
 			alias:      "claude-code",
 			resumeArgs: []string{"--resume", "sess-claude"},
 			wantOrder:  []string{"claude", "claude-code"},
+		},
+		{
+			tool:       "copilot",
+			primary:    "copilot",
+			alias:      "github-copilot",
+			resumeArgs: []string{"--resume", "sess-copilot"},
+			wantOrder:  []string{"copilot", "github-copilot"},
 		},
 	}
 
@@ -957,7 +903,7 @@ func TestAgentLaunchFallbackExecutableSearchOrderForCodexCliAndClaudeCode(t *tes
 				if runErr != nil {
 					t.Fatalf("agent-launch %s on %s-only host failed: %v\noutput: %s", tc.tool, tc.alias, runErr, output)
 				}
-				if !strings.Contains(string(output), "ran:"+aliasPath+":") || !strings.Contains(string(output), tc.resumeArgs[1]) {
+				if !strings.Contains(string(output), "ran:"+aliasPath+":") || !strings.Contains(string(output), strings.Join(tc.resumeArgs, " ")) {
 					t.Fatalf("unexpected %s output: %q", tc.alias, output)
 				}
 			}
