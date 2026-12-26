@@ -246,7 +246,9 @@ Claude Code and the extension still enforce their usual permissions.
 relayed as `output` frames with a monotonically increasing `sequence`; clients
 reply with `ack` frames and may reconnect using `lastAck`. The bridge retains a
 bounded in-memory replay window. If a requested sequence was evicted, it sends
-an `overflow` frame with `retainedFrom` before the retained events. State changes
+an `overflow` frame with `retainedFrom` before the retained events. When a tool
+sends its whole card again with every step, the window keeps the first and the
+newest copy, and replays the ones between with only their `toolCallId`. State changes
 are sequenced `state` frames. Client-to-provider ACP messages use
 `{"version":1,"type":"input","data":{...}}`.
 
