@@ -508,7 +508,11 @@ func (b *acpBridge) handleHandoffConnection(
 		case !needAck:
 			delivered = true
 		default:
-			_ = conn.SetReadDeadline(time.Now().Add(handoffAckTimeout))
+			// Wait for the caller to either confirm emission with handoff_ack
+			// or disconnect (EOF on peerDone). Do not impose a short deadline
+			// here: if the caller is temporarily blocked writing its MCP reply
+			// to stdout, timing out early would schedule a duplicate fallback
+			// wake while that reply can still complete.
 			select {
 			case delivered = <-peerDone:
 			case <-state.ctx.Done():

@@ -1784,10 +1784,66 @@ func TestHandoffMcpCancellationCoordinatesWithDeliveryAck(t *testing.T) {
 		send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}`)
 		close(releaseBridge)
 
+		waitUntil(t, 5*time.Second, 5*time.Millisecond, func() bool {
+			return rig.parent.snapshot().ActiveChildren == 0
+		}, func() {
+			t.Fatalf("active children = %d after acked MCP call", rig.parent.snapshot().ActiveChildren)
+		})
 		rig.noWake(150 * time.Millisecond)
-		if info := rig.parent.snapshot(); info.ActiveChildren != 0 {
-			t.Fatalf("active children = %d after acked MCP call", info.ActiveChildren)
+	})
+
+	t.Run("slow MCP stdout does not trigger a duplicate wake before emission finishes", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		inReader, inWriter := io.Pipe()
+		outReader, outWriter := io.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = runHandoffMcpServer(inReader, outWriter, func(
+				ctx context.Context,
+				request handoffCallRequest,
+				emit func(text string, isError bool) bool,
+			) handoffCallOutcome {
+				return callHandoffBridgeWithEmit(ctx, rig.sockPath, handoffTestScope, request, emit)
+			})
+			_ = outWriter.Close()
+		}()
+		t.Cleanup(func() {
+			_ = inWriter.Close()
+			_ = outReader.Close()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("handoff MCP server did not stop")
+			}
+		})
+
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"x","wait_seconds":30}}}`+"\n"); err != nil {
+			t.Fatal(err)
 		}
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Delayed stdout answer."}
+
+		// Keep outReader unread so emit blocks on outWriter.Write; the bridge
+		// must wait for emission or disconnect rather than time out and
+		// schedule a duplicate fallback wake.
+		rig.noWake(200 * time.Millisecond)
+
+		line, err := bufio.NewReader(outReader).ReadString('\n')
+		if err != nil {
+			t.Fatalf("read MCP reply: %v", err)
+		}
+		if !strings.Contains(line, "Delayed stdout answer.") {
+			t.Fatalf("MCP reply = %q", line)
+		}
+		waitUntil(t, 5*time.Second, 5*time.Millisecond, func() bool {
+			return rig.parent.snapshot().ActiveChildren == 0
+		}, func() {
+			t.Fatalf("active children = %d after delayed stdout ack", rig.parent.snapshot().ActiveChildren)
+		})
+		rig.noWake(150 * time.Millisecond)
 	})
 
 	t.Run("broken MCP stdout prevents ack and falls back to wake", func(t *testing.T) {
