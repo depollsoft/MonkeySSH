@@ -8,8 +8,12 @@ import 'app_link_navigation_cases.dart';
 import 'connections_waiting_section_cases.dart';
 import 'host_setup_checklist_cases.dart';
 import 'message_of_the_day_cases.dart';
-import 'monkey_terminal_gestures_cases.dart';
+import 'monkey_terminal_gesture_handler_cases.dart';
+import 'monkey_terminal_scroll_gesture_handler_cases.dart';
+import 'monkey_terminal_view_touch_scroll_cases.dart';
 import 'port_forwards_screen_cases.dart';
+import 'terminal_pinch_zoom_gesture_handler_cases.dart';
+import 'xterm_infinite_scroll_view_cases.dart';
 
 void main() {
   registerWidgetAcpComposerTests();
@@ -22,6 +26,10 @@ void main() {
   registerWidgetConnectionsWaitingSectionTests();
   registerWidgetHostSetupChecklistTests();
   registerWidgetMessageOfTheDayTests();
-  registerWidgetMonkeyTerminalGesturesTests();
+  registerMonkeyTerminalGestureHandlerTests();
+  registerMonkeyTerminalScrollGestureHandlerTests();
+  registerMonkeyTerminalViewTouchScrollTests();
+  registerTerminalPinchZoomGestureHandlerTests();
+  registerXtermInfiniteScrollViewTests();
   registerWidgetPortForwardsScreenTests();
 }
