@@ -778,12 +778,6 @@ void registerDomainServicesSettingsServiceTests() {
         );
       });
 
-      // Note: most NotifierProvider tests (themeModeNotifierProvider,
-      // fontSizeNotifierProvider, etc.) are skipped because they have async _init()
-      // methods that can race with test teardown and cause "database closed"
-      // errors.
-      // The FutureProvider tests above provide coverage for the provider initialization.
-
       group('preload cache', () {
         ProviderContainer containerFor(SettingsService service) {
           final container = ProviderContainer(

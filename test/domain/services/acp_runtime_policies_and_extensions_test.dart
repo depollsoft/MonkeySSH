@@ -57,7 +57,7 @@ FakeAcpBridgeConnector _connectorTo(
 );
 
 void main() {
-  group('Item 1 — Granular Permission Policy', () {
+  group('Granular Permission Policy', () {
     test('classifies read and mutation kinds fail-closed', () {
       expect(AcpPermissionPolicyEvaluator.isReadKind(AcpToolKind.read), isTrue);
       expect(
@@ -513,7 +513,7 @@ void main() {
     });
   });
 
-  group('Item 2 — Copilot CLI github.com/copilot/sessionEvent', () {
+  group('Copilot CLI github.com/copilot/sessionEvent', () {
     test('correlates subagents, deltas, tool hints, compaction, and foreground signals', () {
       final bridge = AcpCopilotEventBridge();
 
@@ -963,134 +963,131 @@ void main() {
     });
   });
 
-  group(
-    'Item 3 — Provider Quirks (Elicitation, Antigravity, Mistral Vibe)',
-    () {
-      test('links generic __other/_other, OpenCode qN_custom, Antigravity qN_other, and sorts q1..q10', () {
-        final generic = AcpElicitationSchema.parse(const {
-          'type': 'object',
-          'properties': {
-            'runtime': {
-              'type': 'string',
-              'enum': ['node', 'deno'],
-            },
-            'runtime__other': {'type': 'string'},
-            'db': {
-              'type': 'string',
-              'enum': ['pg', 'sqlite'],
-            },
-            'db_other': {'type': 'string'},
-            'requiredChoice': {
-              'type': 'string',
-              'enum': ['a', 'b'],
-            },
-            'requiredChoice_other': {'type': 'string'},
+  group('Provider Quirks (Elicitation, Antigravity, Mistral Vibe)', () {
+    test('links generic __other/_other, OpenCode qN_custom, Antigravity qN_other, and sorts q1..q10', () {
+      final generic = AcpElicitationSchema.parse(const {
+        'type': 'object',
+        'properties': {
+          'runtime': {
+            'type': 'string',
+            'enum': ['node', 'deno'],
           },
-          'required': ['requiredChoice'],
-        });
-        final byName = {for (final f in generic.fields) f.name: f};
-        expect(
-          (byName['runtime__other']! as AcpStringElicitationField).companionOf,
-          'runtime',
-        );
-        expect(
-          (byName['db_other']! as AcpStringElicitationField).companionOf,
-          'db',
-        );
-        expect(
-          (byName['requiredChoice_other']! as AcpStringElicitationField)
-              .companionOf,
-          isNull,
-        );
-
-        final opencode = AcpElicitationSchema.parse(const {
-          'type': 'object',
-          'properties': {
-            'q10': {
-              'type': 'string',
-              'oneOf': [
-                {'const': 'yes', 'title': 'Yes'},
-              ],
-            },
-            'q10_custom': {
-              'type': 'string',
-              'description': 'Add your own answer',
-            },
-            'q2': {
-              'type': 'string',
-              'oneOf': [
-                {'const': 'fast', 'title': 'Fast'},
-              ],
-            },
-            'q2_custom': {
-              'type': 'string',
-              'description': 'Type your own answer',
-            },
-            'q1': {
-              'type': 'string',
-              'oneOf': [
-                {'const': 'a', 'title': 'A'},
-              ],
-            },
+          'runtime__other': {'type': 'string'},
+          'db': {
+            'type': 'string',
+            'enum': ['pg', 'sqlite'],
           },
-          'required': ['q1', 'q2'],
-        });
-        expect(opencode.fields.map((f) => f.name), [
-          'q1',
-          'q2',
-          'q2_custom',
-          'q10',
-          'q10_custom',
-        ]);
-        expect(
-          (opencode.fields[2] as AcpStringElicitationField).companionOf,
-          'q2',
-        );
-        expect(
-          (opencode.fields[4] as AcpStringElicitationField).companionOf,
-          'q10',
-        );
-
-        final antigravity = AcpElicitationSchema.parse(const {
-          'type': 'object',
-          'properties': {
-            'q2': {
-              'type': 'array',
-              'items': {
-                'type': 'string',
-                'enum': ['ios', 'android'],
-              },
-            },
-            'q2_other': {'type': 'string', 'title': 'Other'},
-            'q1': {
-              'type': 'array',
-              'items': {
-                'type': 'string',
-                'enum': ['unit', 'widget'],
-              },
-            },
-            'q1_other': {'type': 'string', 'title': 'Other'},
+          'db_other': {'type': 'string'},
+          'requiredChoice': {
+            'type': 'string',
+            'enum': ['a', 'b'],
           },
-        });
-        expect(antigravity.fields.map((f) => f.name), [
-          'q1',
-          'q1_other',
-          'q2',
-          'q2_other',
-        ]);
-        expect(
-          (antigravity.fields[1] as AcpStringElicitationField).companionOf,
-          'q1',
-        );
-        expect(
-          (antigravity.fields[3] as AcpStringElicitationField).companionOf,
-          'q2',
-        );
+          'requiredChoice_other': {'type': 'string'},
+        },
+        'required': ['requiredChoice'],
       });
-    },
-  );
+      final byName = {for (final f in generic.fields) f.name: f};
+      expect(
+        (byName['runtime__other']! as AcpStringElicitationField).companionOf,
+        'runtime',
+      );
+      expect(
+        (byName['db_other']! as AcpStringElicitationField).companionOf,
+        'db',
+      );
+      expect(
+        (byName['requiredChoice_other']! as AcpStringElicitationField)
+            .companionOf,
+        isNull,
+      );
 
-  group('Item 4 — Post-Settle Continuations (BackgroundWorkTracker)', () {
+      final opencode = AcpElicitationSchema.parse(const {
+        'type': 'object',
+        'properties': {
+          'q10': {
+            'type': 'string',
+            'oneOf': [
+              {'const': 'yes', 'title': 'Yes'},
+            ],
+          },
+          'q10_custom': {
+            'type': 'string',
+            'description': 'Add your own answer',
+          },
+          'q2': {
+            'type': 'string',
+            'oneOf': [
+              {'const': 'fast', 'title': 'Fast'},
+            ],
+          },
+          'q2_custom': {
+            'type': 'string',
+            'description': 'Type your own answer',
+          },
+          'q1': {
+            'type': 'string',
+            'oneOf': [
+              {'const': 'a', 'title': 'A'},
+            ],
+          },
+        },
+        'required': ['q1', 'q2'],
+      });
+      expect(opencode.fields.map((f) => f.name), [
+        'q1',
+        'q2',
+        'q2_custom',
+        'q10',
+        'q10_custom',
+      ]);
+      expect(
+        (opencode.fields[2] as AcpStringElicitationField).companionOf,
+        'q2',
+      );
+      expect(
+        (opencode.fields[4] as AcpStringElicitationField).companionOf,
+        'q10',
+      );
+
+      final antigravity = AcpElicitationSchema.parse(const {
+        'type': 'object',
+        'properties': {
+          'q2': {
+            'type': 'array',
+            'items': {
+              'type': 'string',
+              'enum': ['ios', 'android'],
+            },
+          },
+          'q2_other': {'type': 'string', 'title': 'Other'},
+          'q1': {
+            'type': 'array',
+            'items': {
+              'type': 'string',
+              'enum': ['unit', 'widget'],
+            },
+          },
+          'q1_other': {'type': 'string', 'title': 'Other'},
+        },
+      });
+      expect(antigravity.fields.map((f) => f.name), [
+        'q1',
+        'q1_other',
+        'q2',
+        'q2_other',
+      ]);
+      expect(
+        (antigravity.fields[1] as AcpStringElicitationField).companionOf,
+        'q1',
+      );
+      expect(
+        (antigravity.fields[3] as AcpStringElicitationField).companionOf,
+        'q2',
+      );
+    });
+  });
+
+  group('Post-Settle Continuations (BackgroundWorkTracker)', () {
     test('keeps agentTurn alive on tool_call_update, plan_update, pending requests, Copilot signals, and v2 state_update', () {
       var now = DateTime(2026, 12, 1, 12);
       final timers = <ManualTimer>[];
@@ -1193,7 +1190,7 @@ void main() {
     });
   });
 
-  group('Item 6c & 6d — Session Page Cache and env_var Auth', () {
+  group('Session Page Cache and env_var Auth', () {
     test('AcpSessionPageCache slices >256 pages, validates cwd/TTL, avoids prefix collisions, and forgets deleted sessions', () async {
       var now = DateTime(2026, 12, 1, 12);
       var tokenSeq = 0;
@@ -1318,7 +1315,7 @@ void main() {
     });
   });
 
-  group('Item 8 — MCP-over-ACP Wiring in AcpClientCapabilityService', () {
+  group('MCP-over-ACP Wiring in AcpClientCapabilityService', () {
     test('routes mcp/message (Rev 1 & Rev 2), mcp/connect, mcp/disconnect, and notifications; omits from unattendedCapabilities', () async {
       final transport = FakeAcpTransport(sync: false);
       final client = AcpClient(AcpJsonRpcConnection(transport: transport));
@@ -1762,75 +1759,78 @@ void main() {
       await manager.dispose();
     });
 
-    test('Item 6b — v1 session/load replay-idle readiness fallback settles before hung RPC', () async {
-      Object? hungLoadId;
-      final connector = _connectorTo((server, id, method, params) {
-        switch (method) {
-          case 'initialize':
-            return {
-              'protocolVersion': 1,
-              'agentCapabilities': {'loadSession': true},
-            };
-          case 'session/load':
-            hungLoadId = id;
-            scheduleMicrotask(() {
-              server.notify('session/update', {
-                'sessionId': 'stored-1',
-                'update': {
-                  'sessionUpdate': 'agent_message_chunk',
-                  'content': {'type': 'text', 'text': 'Replayed history'},
-                },
+    test(
+      'v1 session/load replay-idle readiness fallback settles before hung RPC',
+      () async {
+        Object? hungLoadId;
+        final connector = _connectorTo((server, id, method, params) {
+          switch (method) {
+            case 'initialize':
+              return {
+                'protocolVersion': 1,
+                'agentCapabilities': {'loadSession': true},
+              };
+            case 'session/load':
+              hungLoadId = id;
+              scheduleMicrotask(() {
+                server.notify('session/update', {
+                  'sessionId': 'stored-1',
+                  'update': {
+                    'sessionUpdate': 'agent_message_chunk',
+                    'content': {'type': 'text', 'text': 'Replayed history'},
+                  },
+                });
               });
-            });
-            return FakeAcpTransport.unanswered;
-          default:
-            return {};
-        }
-      });
+              return FakeAcpTransport.unanswered;
+            default:
+              return {};
+          }
+        });
 
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: MemoryAcpRecentSessions(),
-        isProUnlocked: () => true,
-        sessionLoadReplayIdleGap: const Duration(milliseconds: 40),
-      );
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: MemoryAcpRecentSessions(),
+          isProUnlocked: () => true,
+          sessionLoadReplayIdleGap: const Duration(milliseconds: 40),
+        );
 
-      final res = await manager.resumeProviderSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        acpSessionId: 'stored-1',
-        cwd: '/workspace',
-      );
-      expect(res, isA<AcpSessionLaunchStarted>());
-      final key = (res as AcpSessionLaunchStarted).key;
-      final agent = connector.transportList.last;
-      final state = manager.state.byKeyValue(key.value)!;
-      expect(state.status, AcpConnectionStatus.ready);
-      expect(state.timeline.entries, hasLength(1));
+        final res = await manager.resumeProviderSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          acpSessionId: 'stored-1',
+          cwd: '/workspace',
+        );
+        expect(res, isA<AcpSessionLaunchStarted>());
+        final key = (res as AcpSessionLaunchStarted).key;
+        final agent = connector.transportList.last;
+        final state = manager.state.byKeyValue(key.value)!;
+        expect(state.status, AcpConnectionStatus.ready);
+        expect(state.timeline.entries, hasLength(1));
 
-      agent.reply(hungLoadId, {
-        'configOptions': [
-          {
-            'id': 'model',
-            'name': 'Model',
-            'type': 'select',
-            'currentValue': 'sonnet',
-            'options': [
-              {'value': 'sonnet', 'name': 'Sonnet'},
-            ],
-          },
-        ],
-      });
-      await _settle();
-      expect(
-        manager.state.byKeyValue(key.value)!.configOptions.map((c) => c.id),
-        ['model'],
-      );
+        agent.reply(hungLoadId, {
+          'configOptions': [
+            {
+              'id': 'model',
+              'name': 'Model',
+              'type': 'select',
+              'currentValue': 'sonnet',
+              'options': [
+                {'value': 'sonnet', 'name': 'Sonnet'},
+              ],
+            },
+          ],
+        });
+        await _settle();
+        expect(
+          manager.state.byKeyValue(key.value)!.configOptions.map((c) => c.id),
+          ['model'],
+        );
 
-      await manager.dispose();
-    });
+        await manager.dispose();
+      },
+    );
 
-    test('Item 7 — ACP v2 async session/prompt, state_update, v2 timeline updates, cancelToolCall, and cancelTerminal', () async {
+    test('ACP v2 async session/prompt, state_update, v2 timeline updates, cancelToolCall, and cancelTerminal', () async {
       final connector = _connectorTo((server, id, method, params) {
         switch (method) {
           case 'initialize':
@@ -2040,7 +2040,7 @@ void main() {
       );
     });
 
-    test('Review fixes — UUID idempotency keys, sanitized retry diagnostics, and preserved permissionPolicy on start/resume/reconnect', () async {
+    test('UUID idempotency keys, sanitized retry diagnostics, and preserved permissionPolicy on start/resume/reconnect', () async {
       final diagnostics = RecordingDiagnosticsLogger();
       final promptIdempotencyKeys = <String>[];
 
@@ -2167,7 +2167,7 @@ void main() {
       await managerB.dispose();
     });
 
-    test('Review fixes — v2 unrelated idle guard, early error without uncaught zone error, messageId correlation, and scoped unprompted cancel', () async {
+    test('v2 unrelated idle guard, early error without uncaught zone error, messageId correlation, and scoped unprompted cancel', () async {
       final uncaughtErrors = <Object>[];
       await runZonedGuarded(() async {
         Object? pendingPromptId;
@@ -2404,7 +2404,7 @@ void main() {
       expect(uncaughtErrors, isEmpty);
     });
 
-    test('Review fixes — v1 session/load replay-idle keeps late replay historical and holds prompts until load RPC settles', () async {
+    test('v1 session/load replay-idle keeps late replay historical and holds prompts until load RPC settles', () async {
       Object? hungLoadId;
       var promptRequests = 0;
 

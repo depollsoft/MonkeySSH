@@ -351,7 +351,6 @@ void main() {
       expect(launch, isA<AcpSessionLaunchStarted>());
       final key = (launch as AcpSessionLaunchStarted).key;
 
-      // Verify initialize advertised io.modelcontextprotocol/ui.
       final clientCaps =
           transport.paramsFor('initialize').single['clientCapabilities']!
               as Map;
@@ -362,7 +361,6 @@ void main() {
         },
       );
 
-      // Push a monkeyssh/mcp_ui/tool_event notification -> reflected in timeline.
       transport.push(const {
         'jsonrpc': '2.0',
         'method': kMcpUiToolEventMethod,
@@ -387,7 +385,6 @@ void main() {
       final entry = sessionState.timeline.entries.single as AcpToolCallEntry;
       expect(entry.mcpUiAttachments.single.resourceUri, 'ui://weather/card');
 
-      // Proxy resources_read & tools_call through AcpSessionManager.
       final resource = await manager.readMcpUiResource(
         key,
         serverId: 'srv-weather',
@@ -403,7 +400,6 @@ void main() {
       );
       expect(callResult['structuredContent'], const {'tempF': 72});
 
-      // Bounded per-app model context storage.
       manager.updateMcpUiModelContext(key, 'app-1', const [
         AcpTextContent('selectedRow=3'),
       ], title: 'Data Grid');

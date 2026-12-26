@@ -1302,9 +1302,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('lifetime purchase clears any stale activeOfferId carried over from a prior subscription', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-          // Simulate a user who previously had a subscription: pre-seed
-          // the cached entitlement settings with an active subscription
-          // product and offer.
           await cacheUnlock(
             MonetizationProductIds.iosMonthly,
             offerId: 'monthly-base-offer',
@@ -1317,7 +1314,6 @@ void registerDomainServicesMonetizationServiceTests() {
           );
 
           await service.initialize();
-          // Sanity check: the prior subscription offer was loaded from settings.
           expect(service.currentState.activeOfferId, 'monthly-base-offer');
 
           purchaseController.add([purchase]);
@@ -1328,8 +1324,6 @@ void registerDomainServicesMonetizationServiceTests() {
             service.currentState.activeProductId,
             MonetizationProductIds.iosProLifetimeProd,
           );
-          // The stale subscription offer must be cleared from both the
-          // in-memory state and the persisted settings.
           expect(service.currentState.activeOfferId, isNull);
           expect(
             await settings.getString(SettingKeys.monetizationActiveOfferId),
@@ -1373,7 +1367,6 @@ void registerDomainServicesMonetizationServiceTests() {
 
         test('Android reconcile promotes lifetime when a previously cached subscription has lapsed', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.android;
-          // Pre-seed cached entitlement as the now-defunct subscription.
           await cacheUnlock(
             MonetizationProductIds.androidPro,
             offerId: 'monthly-base',

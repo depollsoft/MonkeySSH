@@ -3015,9 +3015,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
     });
 
     group('clearCache lifecycle', () {
-      // Connection IDs 60-69 reserved for this group to avoid static-cache
-      // collisions with other groups in the same test run.
-
       for (final pathProbe in [true, false]) {
         for (final openingPending in [true, false]) {
           for (final fails in [true, false]) {
@@ -3173,11 +3170,9 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           await service.foregroundSessionNameOrThrow(session);
           expect(TmuxService.hasTmuxPathCacheEntry(61), isTrue);
 
-          // Clear and verify the cache entry is gone.
           await service.clearCache(61);
           expect(TmuxService.hasTmuxPathCacheEntry(61), isFalse);
 
-          // A subsequent call must re-probe the tmux binary path.
           await service.foregroundSessionNameOrThrow(session);
           expect(TmuxService.hasTmuxPathCacheEntry(61), isTrue);
           verify(
@@ -3383,24 +3378,20 @@ List<String> _tmuxControlArgs(String line) {
 
 void _ignoreInvocation(Invocation _) {}
 
-SSHSession _buildOpenExecSession({
-  String stdout = '',
-  String stderr = '',
-  Future<void>? done,
-}) {
+SSHSession _buildOpenExecSession({String stdout = '', Future<void>? done}) {
   final session = MockSSHSession();
   final doneFuture = done ?? Completer<void>().future;
   when(() => session.stdout).thenAnswer((_) => _openUtf8Stream(stdout));
-  when(() => session.stderr).thenAnswer((_) => _openUtf8Stream(stderr));
+  when(() => session.stderr).thenAnswer((_) => _openUtf8Stream(''));
   when(() => session.done).thenAnswer((_) => doneFuture);
   when(session.close).thenAnswer(_ignoreInvocation);
   return session;
 }
 
-SSHSession _buildClosedExecSession({String stdout = '', String stderr = ''}) {
+SSHSession _buildClosedExecSession({String stdout = ''}) {
   final session = MockSSHSession();
   when(() => session.stdout).thenAnswer((_) => _closedUtf8Stream(stdout));
-  when(() => session.stderr).thenAnswer((_) => _closedUtf8Stream(stderr));
+  when(() => session.stderr).thenAnswer((_) => const Stream.empty());
   when(() => session.done).thenAnswer((_) => Future<void>.value());
   when(session.close).thenAnswer(_ignoreInvocation);
   return session;
@@ -3424,7 +3415,6 @@ void _reply(
 SSHSession _buildInteractiveExecSession({
   required StreamController<Uint8List> stdoutController,
   void Function(String)? onWrite,
-  String stderr = '',
   Future<void>? done,
   Future<void>? stdinClose,
 }) {
@@ -3435,7 +3425,7 @@ SSHSession _buildInteractiveExecSession({
   final stdinSink = _MockByteSink();
   when(stdinSink.close).thenAnswer((_) => stdinClose ?? Future<void>.value());
   when(() => session.stdout).thenAnswer((_) => stdoutController.stream);
-  when(() => session.stderr).thenAnswer((_) => _openUtf8Stream(stderr));
+  when(() => session.stderr).thenAnswer((_) => _openUtf8Stream(''));
   when(() => session.done).thenAnswer((_) => doneFuture);
   when(() => session.stdin).thenAnswer((_) => stdinSink);
   when(session.close).thenAnswer(_ignoreInvocation);

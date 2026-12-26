@@ -14,7 +14,6 @@ const _route = AcpModelProviderOverride.route(
   headers: [AcpMcpNameValue(name: 'Authorization', value: 'Bearer s3cret')],
 );
 
-/// Registers tests for saved model provider settings and their validation.
 void registerDomainServicesAcpModelProviderStoreTests() {
   group('AcpModelProviderValidation.baseUrl', () {
     test('accepts https anywhere', () {

@@ -239,11 +239,7 @@ void registerDomainServicesTerminalConnectionBackendServiceTests() {
 SshSession _buildSession(SSHClient client) =>
     testSshSession(client, connectionId: 42, hostId: 7);
 
-SSHSession _buildExecSession({
-  String stdout = '',
-  String stderr = '',
-  int? exitCode,
-}) {
+SSHSession _buildExecSession({String stdout = '', int? exitCode}) {
   final exec = MockSessionWithChannel();
   when(() => exec.exitCode).thenReturn(exitCode);
   when(() => exec.stdout).thenAnswer(
@@ -251,11 +247,7 @@ SSHSession _buildExecSession({
       Uint8List.fromList(utf8.encode(stdout)),
     ]),
   );
-  when(() => exec.stderr).thenAnswer(
-    (_) => Stream<Uint8List>.fromIterable([
-      Uint8List.fromList(utf8.encode(stderr)),
-    ]),
-  );
+  when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
   when(() => exec.done).thenAnswer((_) => Future<void>.value());
   return exec;
 }

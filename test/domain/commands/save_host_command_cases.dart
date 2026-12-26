@@ -14,10 +14,6 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 
 import 'duplicate_host_command_cases.dart';
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 SaveHostInput _minimalInput({
   String label = 'Test Host',
   String hostname = 'example.com',
@@ -33,10 +29,6 @@ SaveHostInput _minimalInput({
   autoConnectRequiresConfirmation: false,
   isFavorite: false,
 );
-
-// ---------------------------------------------------------------------------
-// Test suite
-// ---------------------------------------------------------------------------
 
 void registerDomainCommandsSaveHostCommandTests() {
   group('save_host_command', () {
@@ -175,7 +167,6 @@ void registerDomainCommandsSaveHostCommandTests() {
         test(
           'deletes previously-stored preset when action is DeleteAgentPreset',
           () async {
-            // Pre-seed a preset directly.
             const preset = AgentLaunchPreset(tool: AgentLaunchTool.codex);
             final id = await command.execute(
               input: _minimalInput(),
@@ -183,7 +174,6 @@ void registerDomainCommandsSaveHostCommandTests() {
             );
             expect(await presetService.getPresetForHost(id), isNotNull);
 
-            // Run the command again with DeleteAgentPreset.
             await command.execute(
               input: _minimalInput(),
               existingHostId: id,
@@ -208,7 +198,6 @@ void registerDomainCommandsSaveHostCommandTests() {
         });
 
         test('leaves CLI preferences untouched when null', () async {
-          // Insert host without CLI prefs first.
           final id = await command.execute(input: _minimalInput());
 
           // Manually set a CLI preference that the second execute should not touch.
@@ -217,7 +206,6 @@ void registerDomainCommandsSaveHostCommandTests() {
             const HostCliLaunchPreferences(startInYoloMode: true),
           );
 
-          // Re-run with cliPreferences == null.
           await command.execute(
             input: _minimalInput(),
             existingHostId: id,

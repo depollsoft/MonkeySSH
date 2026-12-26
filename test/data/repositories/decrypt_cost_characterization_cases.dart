@@ -151,23 +151,13 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
             );
             expect(hosts.debugDecryptionCacheSize, greaterThan(0));
           } else {
-            expect(
-              (await keys.getById(id))!.privateKey,
-              operation == 'update' ? 'new secret' : 'secret',
-            );
+            expect((await keys.getById(id))!.privateKey, 'secret');
             expect(keys.debugDecryptionCacheSize, greaterThan(0));
           }
         });
       }
     }
 
-    // ---------------------------------------------------------------------------
-    // Cache correctness tests
-    //
-    // Verify that the ciphertext-diff cache does not corrupt decrypted values
-    // across repeated calls, and that updated fields (new ciphertext) are still
-    // correctly decrypted after the cache warms up.
-    // ---------------------------------------------------------------------------
     group('Cache correctness – HostRepository', () {
       test('cache does not serve stale value after password update', () async {
         final db = openTestDatabase();

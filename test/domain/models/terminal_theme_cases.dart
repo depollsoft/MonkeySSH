@@ -3,9 +3,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 
-Color _compositeOver(Color foreground, Color background) =>
-    Color.alphaBlend(foreground, background);
-
 void registerDomainModelsTerminalThemeTests() {
   group('terminal_theme', () {
     group('TerminalThemeData', () {
@@ -296,7 +293,7 @@ void registerDomainModelsTerminalThemeTests() {
           expect(
             contrastRatio(
               theme.foreground,
-              _compositeOver(xtermTheme.selection, theme.background),
+              Color.alphaBlend(xtermTheme.selection, theme.background),
             ),
             greaterThanOrEqualTo(3.5),
           );
@@ -455,7 +452,7 @@ void registerDomainModelsTerminalThemeTests() {
       for (final theme in TerminalThemes.all) {
         expect(
           contrastRatio(
-            _compositeOver(theme.readableSelection, theme.background),
+            Color.alphaBlend(theme.readableSelection, theme.background),
             theme.background,
           ),
           greaterThanOrEqualTo(1.04),
@@ -471,7 +468,7 @@ void registerDomainModelsTerminalThemeTests() {
         expect(
           contrastRatio(
             theme.foreground,
-            _compositeOver(theme.readableSelection, theme.background),
+            Color.alphaBlend(theme.readableSelection, theme.background),
           ),
           greaterThanOrEqualTo(3.5),
           reason:

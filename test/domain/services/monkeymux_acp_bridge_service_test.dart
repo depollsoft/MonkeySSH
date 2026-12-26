@@ -4339,7 +4339,6 @@ touch "$HOME/installed"
     await waitUntil(() => hellos.length == 1);
     expect(hellos[0]['orchestratorMcp'], isTrue);
 
-    // Simulate policy toggled off before reconnect.
     readFlag = () async => false;
     await channels.last.stdout.close();
     await waitUntil(() => hellos.length == 2);
@@ -4686,7 +4685,6 @@ touch "$HOME/installed"
     );
     addTearDown(sub.cancel);
 
-    // Deliver sequenced frame #1.
     channel.addText(
       _historyOutput(1, const {
         'jsonrpc': '2.0',
@@ -4722,7 +4720,6 @@ touch "$HOME/installed"
     await waitUntil(() => received.length == 3);
     expect(received[1]['id'], 'mcp-read-1');
     expect(received[2]['id'], 'mcp-call-2');
-    // Sequence cursor stayed at 1!
     expect(transport.lastDeliveredSequence, 1);
 
     // Next sequenced frame #2 is accepted cleanly without a sequence gap.

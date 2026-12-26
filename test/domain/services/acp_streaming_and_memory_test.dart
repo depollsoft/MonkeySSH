@@ -220,12 +220,7 @@ void main() {
         isProUnlocked: () => true,
         streamCoalesceInterval: const Duration(milliseconds: 500),
       );
-      var disposed = false;
-      addTearDown(() async {
-        if (!disposed) {
-          await manager.dispose();
-        }
-      });
+      addTearDown(manager.dispose);
 
       final launch = await manager.startNewSession(
         hostId: 1,
@@ -252,7 +247,6 @@ void main() {
         manager.dispose().timeout(const Duration(seconds: 2)),
         completes,
       );
-      disposed = true;
     },
   );
 

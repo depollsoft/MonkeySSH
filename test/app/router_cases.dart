@@ -120,8 +120,6 @@ void registerRouterTests() {
       });
     });
 
-    // Additional characterization tests for auth-setup route access control.
-    // These cover states not handled by the basic group above.
     group('redirectForAuthState - auth-setup access control', () {
       test('blocks auth-setup while auth is still initializing', () {
         // auth-setup is not exempt from the fail-closed rule; only /lock is.

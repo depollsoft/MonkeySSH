@@ -237,7 +237,7 @@ void registerDomainModelsSnippetKeyTokensTests() {
       );
     });
 
-    group('round 2', () {
+    group('literal text and warnings', () {
       test(
         'literal text undoes the upgrade escapes but keeps key snippets',
         () {
@@ -282,7 +282,7 @@ void registerDomainModelsSnippetKeyTokensTests() {
       });
     });
 
-    group('round 3', () {
+    group('review text and escape notes', () {
       test('review text shows keys the way the snippet wrote them', () {
         expect(
           parseSnippetKeySequence(

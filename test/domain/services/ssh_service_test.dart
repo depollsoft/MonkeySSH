@@ -7,9 +7,6 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/message/msg_channel.dart';
 import 'package:dartssh2/src/ssh_channel.dart';
 import 'package:dartssh2/src/ssh_message.dart';
-// SSHUserInfoRequest/SSHUserInfoPrompt are not exported from the public API,
-// but are needed to exercise the keyboard-interactive auth handler.
-// ignore: implementation_imports
 import 'package:drift/drift.dart' hide isNull, isNotNull;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -5865,8 +5862,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 1,
         hostId: 42,
         client: MockSshClient(),
-        name: 'link',
-        configurationLog: <String>[],
       );
       final sessions = <SshSession>[];
       final connectionStates = <int, SshConnectionState>{};
@@ -5897,8 +5892,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 1,
         hostId: 42,
         client: MockSshClient(),
-        name: 'existing',
-        configurationLog: <String>[],
       );
       final localContainer = _sessionsContainer(sessions: [session]);
       final notifier = localContainer.read(activeSessionsProvider.notifier)
@@ -9869,7 +9862,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final clients = _VerifyingClients([jumpClient, MockSshClient()]);
 
       when(() => jumpClient.forwardLocal('target.example.com', 22))
-          .thenAnswer(_returnTargetSocket(targetSocket));
+          .thenAnswer((_) async => targetSocket);
 
       final service = SshService(
         knownHostsRepository: knownHostsRepository,
@@ -11292,11 +11285,6 @@ Uint8List _sshBinaryPacket(Uint8List payload) {
 
 Uint8List _oversizedPacketHeader() =>
     Uint8List.fromList([0x00, 0x04, 0x00, 0x01, 0x04]);
-
-Answer<Future<SSHForwardChannel>> _returnTargetSocket(
-  SSHForwardChannel socket,
-) =>
-    (_) async => socket;
 
 class _RecordingAppReviewPromptService implements AppReviewPromptService {
   int recordedConnections = 0;

@@ -1150,9 +1150,6 @@ void registerHostRepositoryTests() {
         );
       });
 
-      // Wildcard-safety tests: % and _ in the query must be treated as
-      // literal characters, not as SQL LIKE metacharacters.
-
       test('updateLastConnected updates timestamp', () async {
         final id = await repository.insert(
           HostsCompanion.insert(

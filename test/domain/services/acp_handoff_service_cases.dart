@@ -93,7 +93,6 @@ class _Agents implements AcpHandoffAgents {
 
 Future<void> _pump() => pumpAcpEventLoop();
 
-/// Registers tests for the agent handoff service.
 void registerDomainServicesAcpHandoffServiceTests() {
   group('acp_handoff_service', () {
     late AppDatabase database;

@@ -1049,7 +1049,7 @@ void registerDomainServicesTelemetryServiceTests() {
           final db = openTestDatabase();
           final settings = _DelayedTelemetryWriteSettingsService(
             db,
-            failEnable: true,
+            failWrite: true,
           );
           final service = TelemetryService(
             status: TelemetryServiceStatus.disabledByBuild,
@@ -1292,12 +1292,10 @@ class _DelayedTelemetryReadSettingsService extends SettingsService {
 class _DelayedTelemetryWriteSettingsService extends SettingsService {
   _DelayedTelemetryWriteSettingsService(
     super.db, {
-    this.failEnable = false,
     this.delayedValue = true,
     this.failWrite = false,
   });
 
-  final bool failEnable;
   final bool delayedValue;
   final bool failWrite;
 
@@ -1311,7 +1309,7 @@ class _DelayedTelemetryWriteSettingsService extends SettingsService {
         !writeStarted.isCompleted) {
       writeStarted.complete();
       await finishWrite.future;
-      if (failWrite || (value && failEnable)) {
+      if (failWrite) {
         throw StateError('preference write failed');
       }
     }

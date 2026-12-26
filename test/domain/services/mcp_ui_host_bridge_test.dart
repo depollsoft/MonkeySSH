@@ -22,7 +22,6 @@ void main() {
                 onCallTool: (_, _) => const <String, Object?>{},
                 onReadResource: (_) => const <String, Object?>{},
               )
-              // Queue notifications BEFORE ui/initialize.
               ..sendToolInputPartial(const {'partial': true})
               ..sendToolInput(const {'city': 'Seattle'})
               ..sendToolResult(const {
@@ -36,7 +35,6 @@ void main() {
         expect(bridge.isInitialized, isFalse);
         expect(bridge.pendingNotificationCount, 4);
 
-        // Step 1: View sends ui/initialize -> Host replies, STILL buffers!
         await bridge.handleIncomingMessage(
           jsonEncode(const {
             'jsonrpc': '2.0',
@@ -78,10 +76,8 @@ void main() {
         expect(hostCaps.containsKey('serverResources'), isTrue);
         expect(hostCaps.containsKey('message'), isTrue);
         expect(hostCaps.containsKey('updateModelContext'), isTrue);
-        // Buffered notifications have NOT leaked before initialized!
         expect(bridge.pendingNotificationCount, 4);
 
-        // Step 2: View sends ui/notifications/initialized -> flush in order!
         await bridge.handleIncomingObject(const {
           'jsonrpc': '2.0',
           'method': 'ui/notifications/initialized',
@@ -96,7 +92,6 @@ void main() {
         expect(sent[3]['method'], 'ui/notifications/tool-result');
         expect(sent[4]['method'], 'ui/notifications/host-context-changed');
 
-        // Subsequent notifications emit immediately.
         bridge.sendToolCancelled(reason: 'user');
         expect(sent, hasLength(6));
         expect(sent.last['method'], 'ui/notifications/tool-cancelled');
@@ -119,7 +114,6 @@ void main() {
               ],
             });
 
-      // Premature initialized notification before ui/initialize must be ignored.
       await bridge.handleIncomingObject(const {
         'jsonrpc': '2.0',
         'method': 'ui/notifications/initialized',
@@ -298,7 +292,6 @@ void main() {
       expect(openedUri, isNull);
       expect((sent.last['error']! as Map<String, Object?>)['code'], -32602);
 
-      // ui/message
       await bridge.handleIncomingObject(const {
         'jsonrpc': '2.0',
         'id': 'msg-1',
@@ -317,7 +310,6 @@ void main() {
       );
       expect(sent.last['result'], const <String, Object?>{});
 
-      // ui/update-model-context
       await bridge.handleIncomingObject(const {
         'jsonrpc': '2.0',
         'id': 'ctx-1',

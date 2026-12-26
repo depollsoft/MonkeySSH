@@ -321,7 +321,7 @@ void registerDomainServicesRemoteFileEditSessionTests() {
       });
     });
 
-    group('review round 1 regressions', () {
+    group('change checks and recreate', () {
       late InMemorySftpClient server;
 
       setUp(() {
@@ -481,7 +481,7 @@ void registerDomainServicesRemoteFileEditSessionTests() {
       );
     });
 
-    group('review round 2 regressions', () {
+    group('copy and recreate safety', () {
       const copy = '/home/demo/notes (copy).txt';
       late InMemorySftpClient server;
 
@@ -600,16 +600,6 @@ void registerDomainServicesRemoteFileEditSessionTests() {
           throwsA(isA<RemoteFileChangedDuringSaveException>()),
         );
         expect(_text(server, _path), 'agent again\n');
-      });
-    });
-
-    group('pre-merge review regressions', () {
-      const copy = '/home/demo/notes (copy).txt';
-      late InMemorySftpClient server;
-
-      setUp(() {
-        server = InMemorySftpClient()
-          ..writeFile(_path, _bytes('host version\n'), mode: 0x180);
       });
 
       Iterable<String> scratchFolders() =>

@@ -221,28 +221,12 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
     _inFlightHostIds.add(hostId);
     _emit(ActiveSessionAttemptStartedEvent(hostId: hostId, owner: owner));
     try {
-      final result = onConnect != null
+      return onConnect != null
           ? await onConnect!(hostId, cancellationToken)
           : SshConnectionResult(
               success: true,
               connectionId: simulateConnect(hostId),
             );
-      if (result.success &&
-          result.connectionId != null &&
-          !state.containsKey(result.connectionId)) {
-        _connectionsByHost
-            .putIfAbsent(hostId, () => <int>{})
-            .add(result.connectionId!);
-        state = {...state, result.connectionId!: SshConnectionState.connected};
-        _emit(
-          ActiveSessionConnectedEvent(
-            hostId: hostId,
-            connectionId: result.connectionId!,
-            isDemo: false,
-          ),
-        );
-      }
-      return result;
     } finally {
       _inFlightHostIds.remove(hostId);
     }

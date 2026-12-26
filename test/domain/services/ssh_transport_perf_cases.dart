@@ -88,7 +88,6 @@ class _SilentSshSocket implements SSHSocket {
   final _done = Completer<void>();
   final List<Uint8List> sentChunks = <Uint8List>[];
   bool destroyed = false;
-  bool closed = false;
   int keepAliveRequestsSent = 0;
 
   /// Returns SSH message type bytes from plaintext packets sent on [_sink].
@@ -157,7 +156,6 @@ class _SilentSshSocket implements SSHSocket {
 
   @override
   Future<void> close() async {
-    closed = true;
     if (!_done.isCompleted) _done.complete();
     await _sink.close();
     await _stream.close();
@@ -791,7 +789,6 @@ void registerDomainServicesSshTransportPerfTests() {
       });
 
       test('SftpClient.listdirWithPageTimeout closes handle on stalled readdir and late opendir reply', () async {
-        final sentPayloads = <Uint8List>[];
         late final SSHChannelController controller;
 
         void sendSftpPacket(SftpPacket packet) {
@@ -824,7 +821,6 @@ void registerDomainServicesSshTransportPerfTests() {
             while (!reader.isDone) {
               final len = reader.readUint32();
               final payload = reader.readBytes(len);
-              sentPayloads.add(payload);
               switch (payload[0]) {
                 case SftpInitPacket.packetType:
                   sendSftpPacket(SftpVersionPacket(3));

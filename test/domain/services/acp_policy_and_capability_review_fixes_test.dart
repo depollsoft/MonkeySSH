@@ -34,7 +34,7 @@ _autoEditService(AcpRemoteFileSystem files, {String root = '/workspace'}) {
 }
 
 void main() {
-  group('Finding 1 — Drop allow_always fallback', () {
+  group('Drop allow_always fallback', () {
     test('selectAutoApproveOption selects allow_once only and returns null when absent', () {
       const alwaysOnly = [
         AcpPermissionOption(
@@ -104,7 +104,7 @@ void main() {
     });
   });
 
-  group('Finding 2 — Bounded evicted-ID LRU, session cap, and incremental content chunks', () {
+  group('Bounded evicted-ID LRU, session cap, and incremental content chunks', () {
     test('fresh calls after maxTrackedCalls still work while evicted IDs stay fail-closed until evicted LRU overflows', () {
       final tracker =
           AcpToolCallPathTracker(maxTrackedCalls: 2, maxEvictedToolCallIds: 3)
@@ -329,7 +329,7 @@ void main() {
     });
   });
 
-  group('Finding 3 — SFTP literal-backslash realpath containment bypass & Windows path style', () {
+  group('SFTP literal-backslash realpath containment bypass & Windows path style', () {
     test('rejects clean POSIX input whose SFTP realpath target or resolvedParent contains a literal backslash', () async {
       final sftp = FakeRealpathSftp(
         existingRealpaths: const {
@@ -419,7 +419,7 @@ void main() {
     });
   });
 
-  group('Finding 4 — TOCTOU revision check during async SFTP validation', () {
+  group('TOCTOU revision check during async SFTP validation', () {
     test('prompts instead of auto-approving when policy changes mid-validation', () async {
       final gate = Completer<void>();
       final files = MemoryAcpFileSystem()..writeCanonicalGate = gate.future;

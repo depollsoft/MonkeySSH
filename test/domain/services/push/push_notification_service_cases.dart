@@ -3364,7 +3364,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
       },
     );
 
-    group('review round 1', () {
+    group('registration, tickets and presence', () {
       test('an offline opt-out still turns auto-init off and retries the '
           'FCM unregistration', () async {
         final link = _FakeLink(connectionId: 10, hostId: 1);
@@ -3771,9 +3771,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         await h.controller.setHostEnabled(1, enabled: false);
         expect(await h.controller.sendTest(), PushTestOutcome.noEnabledHost);
       });
-    });
 
-    group('review round 2', () {
       test('background presence claims only what the app will raise', () async {
         final mounted = _FakeLink(connectionId: 10, hostId: 1);
         final unmounted = _FakeLink(connectionId: 11, hostId: 2);
@@ -4289,9 +4287,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect(regenerated.hostRefKey, hasLength(32));
         expect(regenerated.hostRefKey, isNot(created.hostRefKey));
       });
-    });
 
-    group('review round 2 follow-up', () {
       test('a failed auto-init disable is persisted and retried', () async {
         await h.start();
         await h.controller.enable();

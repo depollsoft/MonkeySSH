@@ -378,7 +378,6 @@ class _FakeExec extends Fake implements SSHSession {
   _FakeExec({this.output = ''});
 
   final String output;
-  int closeCalls = 0;
   int destroyCalls = 0;
   SSHError? closeError;
 
@@ -398,7 +397,6 @@ class _FakeExec extends Fake implements SSHSession {
 
   @override
   void close() {
-    closeCalls++;
     final error = closeError;
     if (error != null) Error.throwWithStackTrace(error, StackTrace.current);
   }
