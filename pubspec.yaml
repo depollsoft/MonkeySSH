@@ -18,11 +18,11 @@ dependencies:
   flutter_riverpod: ^3.4.3
 
   # Navigation
-  go_router: ^18.0.1
+  go_router: ^18.2.1
 
   # Database
-  drift: ^2.35.0
-  path_provider: ^2.1.6
+  drift: ^2.36.0
+  path_provider: ^2.1.7
   path: ^1.9.1
 
   # SSH
@@ -42,7 +42,7 @@ dependencies:
   flutter_secure_storage: ^11.2.0
 
   # Biometrics
-  local_auth: ^3.0.2
+  local_auth: ^3.0.4
 
   # File handling
   file_picker: ^13.6.3
@@ -63,17 +63,17 @@ dependencies:
   # markdown parser is a direct dependency because custom code-block builders
   # reference its AST types.
   flutter_markdown_plus: ^1.0.12
-  markdown: ^7.3.1
+  markdown: ^7.4.0
   # Parses the HTML that READMEs mix into Markdown (<img>, <p align>,
   # <details>) so the SFTP document view renders it instead of dropping it.
-  html: ^0.15.7
-  flutter_local_notifications: ^23.0.4
+  html: ^0.15.8
+  flutter_local_notifications: ^23.2.0
   webview_flutter: ^4.14.1
   webview_flutter_android: ^4.14.1
   webview_flutter_wkwebview: ^3.27.2
 
   # Utilities
-  uuid: ^4.6.0
+  uuid: ^4.7.0
   clock: ^1.1.3
   collection: ^1.19.1
   cross_file: ^0.3.5+5
@@ -81,13 +81,13 @@ dependencies:
   pasteboard: ^0.6.2
   url_launcher: ^6.3.2
   package_info_plus: ^10.2.1
-  in_app_purchase: ^3.3.0
+  in_app_purchase: ^3.3.2
   in_app_purchase_android: ^0.5.5
   in_app_purchase_storekit: ^0.4.17
   in_app_review: ^2.0.12
   quick_actions: ^1.1.1
   video_player: ^2.14.0
-  http: ^1.6.0
+  http: ^1.7.0
   xml: ^7.0.1
   yaml: ^3.1.4
 
@@ -95,17 +95,17 @@ dependencies:
   network_info_plus: ^8.2.1
   wakelock_plus: ^1.8.0
   sqlite3: ^3.6.0
-  firebase_core: ^5.0.0
-  firebase_analytics: ^13.0.0
-  firebase_crashlytics: ^6.0.0
-  firebase_messaging: ^17.0.0
-  firebase_app_check: ^0.5.0
+  firebase_core: ^5.3.0
+  firebase_analytics: ^13.2.0
+  firebase_crashlytics: ^6.2.0
+  firebase_messaging: ^17.2.0
+  firebase_app_check: ^0.5.3
   # Deleting the installation on opt-out retires the FID that push sends to.
-  firebase_app_installations: ^0.5.0
+  firebase_app_installations: ^0.5.3
   mime: ^2.1.0
   qr: ^4.0.0
-  material_ui: ^1.11.1
-  cupertino_ui: ^1.1.7
+  material_ui: ^1.14.0
+  cupertino_ui: ^1.1.8
   bonsoir: ^7.1.6
   mobile_scanner: ^7.5.1
   async: ^2.13.1
@@ -136,7 +136,7 @@ dev_dependencies:
   flutter_lints: ^6.0.0
 
   # Code generation
-  build_runner: ^2.16.1
+  build_runner: ^2.17.2
   drift_dev: ^2.35.0
 
   # Testing
