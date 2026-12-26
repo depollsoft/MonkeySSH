@@ -316,6 +316,13 @@ class _RestoreLab {
 
   final _servers = <String, _ServerBehavior>{};
   final openings = <String, Duration>{};
+
+  /// Connections a server drops once it has the password.
+  final drops = <String, int>{};
+
+  /// Sockets to each server on which nobody has signed in yet.
+  final logins = <String, int>{};
+  final mostLogins = <String, int>{};
   final sockets = <_LabSocket>[];
   final handshakes = <String, Duration>{};
   final connected = <String, Duration>{};
@@ -340,6 +347,7 @@ class _RestoreLab {
     String name, {
     _ServerBehavior server = _reachableServer,
     int? jumpHostId,
+    String? password,
   }) {
     final hostname = '$name.example.com';
     _servers[hostname] = server;
@@ -360,6 +368,7 @@ class _RestoreLab {
           hostname: hostname,
           username: 'alice',
           jumpHostId: Value(jumpHostId),
+          password: Value(password),
         ),
       ),
     );
@@ -368,6 +377,10 @@ class _RestoreLab {
 
   Future<_LabSocket> _open(String hostname) async {
     openings[hostname] = async.elapsed;
+    final unfinished = logins[hostname] = (logins[hostname] ?? 0) + 1;
+    if (unfinished > (mostLogins[hostname] ?? 0)) {
+      mostLogins[hostname] = unfinished;
+    }
     final opensAfter = _servers[hostname]!.opensAfter;
     await (opensAfter == null
         ? Completer<void>().future
@@ -397,8 +410,15 @@ class _RestoreLab {
         (handshake == null
                 ? Completer<void>().future
                 : Future<void>.delayed(handshake))
-            .then((_) {
+            .then((_) async {
               _handshaking--;
+              logins[hostname] = logins[hostname]! - 1;
+              final dropsLeft = drops[hostname] ?? 0;
+              if (dropsLeft > 0) {
+                drops[hostname] = dropsLeft - 1;
+                await onPasswordRequest!();
+                return Future.error(SSHAuthAbortError('Connection closed'));
+              }
               connected[hostname] = async.elapsed;
             });
     final client = MockSshClient();
@@ -1379,30 +1399,41 @@ void registerOpenHostsRestoreControllerTests() {
         );
       });
 
-      test('keeps at most eight logins under way at one jump host', () {
+      test('signs in at most eight times at once to the same first server', () {
+        const outer = 'outer.example.com';
         restoring(
           (lab) {
-            final jump = lab.addHost(
-              'jump',
-              server: (
-                opensAfter: const Duration(seconds: 10),
-                handshake: const Duration(milliseconds: 250),
-              ),
-            );
+            final outerId = lab
+                .addHost(
+                  'outer',
+                  server: (
+                    opensAfter: const Duration(seconds: 10),
+                    handshake: const Duration(milliseconds: 250),
+                  ),
+                  password: 'secret',
+                )
+                .id;
+            lab.drops[outer] = 8;
+            final inner = [
+              for (final name in ['inner1', 'inner2'])
+                lab.addHost(name, jumpHostId: outerId).id,
+            ];
             return [
               for (var i = 0; i < 15; i++)
-                lab.addHost('behind$i', jumpHostId: jump.id),
+                lab.addHost('behind$i', jumpHostId: inner[i % 2]),
               lab.addHost('reachable'),
             ];
           },
           (lab, hosts, run) {
-            // The rest of them do not hold back a host elsewhere.
+            // Those that wait for their turn do not hold back a host elsewhere.
             lab.async.elapse(const Duration(milliseconds: 2400));
             expect(lab.connected.keys, ['reachable.example.com']);
-            lab.async.elapse(const Duration(seconds: 7));
-            expect(run.sessions.connectCalls, hasLength(9));
+            expect(lab.logins[outer], 8);
 
-            lab.async.elapse(const Duration(seconds: 25));
+            // The server drops these eight, and they sign in again.
+            lab.async.elapse(const Duration(minutes: 3));
+            expect(lab.drops[outer], 0);
+            expect(lab.mostLogins[outer], 8);
             expect(
               lab.connected.keys,
               containsAll([for (final host in hosts) host.hostname]),

@@ -26,8 +26,8 @@ const _maxConcurrentStartupReconnects = 4;
 /// would otherwise hold back the reachable ones until they time out.
 const _startupReconnectSocketAllowance = Duration(seconds: 1);
 
-/// Maximum number of startup auto-reconnect attempts that may be signing in to
-/// one server, stalled ones included. OpenSSH starts to refuse them at 10.
+/// Maximum number of startup auto-reconnect attempts that sign in to one server
+/// at a time, stalled ones included. OpenSSH starts to refuse them at 10.
 const _maxStartupLoginsPerServer = 8;
 
 /// Coordinates persisting currently open hosts and reconnecting them on launch
@@ -618,7 +618,7 @@ class OpenHostsRestoreController {
 
     final hostRepository = _ref.read(hostRepositoryProvider);
     final sessions = _ref.read(activeSessionsProvider.notifier);
-    final entriesToReconnect = <(_StoredOpenHost, Object firstServer)>[];
+    final entriesToReconnect = <_StoredOpenHost>[];
     for (final entry in stored) {
       if (!_isStartupRestoreActive(generation)) return;
       if (_supersededRestoreHostIds.contains(entry.hostId) ||
@@ -631,7 +631,7 @@ class OpenHostsRestoreController {
           computeOpenHostRestoreIdentity(host) != entry.identity) {
         continue;
       }
-      entriesToReconnect.add((entry, host.jumpHostId ?? host.hostname));
+      entriesToReconnect.add(entry);
     }
 
     if (entriesToReconnect.isEmpty || !_isStartupRestoreActive(generation)) {
@@ -651,16 +651,15 @@ class OpenHostsRestoreController {
       MonetizationFeature.hostSpecificThemes,
     );
 
-    final pacer = _RestorePacer();
+    final queue = _RestoreQueue();
     await Future.wait([
-      for (final (entry, firstServer) in entriesToReconnect)
-        pacer.run(
-          firstServer,
-          (paceHandshake) => _reconnectHost(
+      for (final entry in entriesToReconnect)
+        queue.run(
+          (pacer) => _reconnectHost(
             entry,
             generation: generation,
             useHostThemeOverrides: useHostThemeOverrides,
-            paceHandshake: paceHandshake,
+            pacer: pacer,
           ),
         ),
     ]);
@@ -670,7 +669,7 @@ class OpenHostsRestoreController {
     _StoredOpenHost entry, {
     required int generation,
     required bool useHostThemeOverrides,
-    required SshHandshakePacer paceHandshake,
+    required SshConnectionPacer pacer,
   }) async {
     if (!_isStartupRestoreActive(generation)) return;
     final hostId = entry.hostId;
@@ -694,7 +693,7 @@ class OpenHostsRestoreController {
 
     final token = SshConnectionCancellationToken.forAutoRestore(
       expectedHostIdentity: entry.identity,
-      paceHandshake: paceHandshake,
+      pacer: pacer,
     );
     final restore = _InFlightRestore(token: token);
     _inFlightRestores[hostId] = restore;
@@ -772,7 +771,8 @@ enum _RestorePhase {
   /// Preparing, or opening a socket.
   starting,
 
-  /// Has waited for its socket longer than [_startupReconnectSocketAllowance].
+  /// Has waited for its socket longer than [_startupReconnectSocketAllowance],
+  /// or waits for others that sign in to the same server.
   stalled,
 
   /// Has a socket and waits to start the handshake on it.
@@ -786,47 +786,74 @@ enum _RestorePhase {
 /// A stalled attempt does not count. The handshakes, which cost CPU time, have
 /// the same limit of their own, so sockets that open late on a slow link do
 /// not all start one at once.
-class _RestorePacer {
+class _RestoreQueue {
   /// The running attempts, in the order they started.
-  final _phases = <Object, _RestorePhase>{};
-
-  /// The first server of each attempt that has not signed in to it yet.
-  final _firstLogins = <Object, Object>{};
+  final _attempts = <_RestoreAttempt>[];
   var _changed = Completer<void>();
 
-  /// Runs [reconnect] when it is its turn. It calls `paceHandshake` for each
-  /// socket, see [SshConnectionCancellationToken.paceHandshake]. The first of
-  /// them goes to [firstServer].
+  /// Runs [reconnect] when it is its turn.
   Future<void> run(
-    Object firstServer,
-    Future<void> Function(SshHandshakePacer paceHandshake) reconnect,
+    Future<void> Function(SshConnectionPacer pacer) reconnect,
   ) async {
-    final attempt = Object();
-    while (_count((phase) => phase != _RestorePhase.stalled) >=
-            _maxConcurrentStartupReconnects ||
-        _firstLogins.values.where((server) => server == firstServer).length >=
-            _maxStartupLoginsPerServer) {
+    while (_isFull) {
       await _changed.future;
     }
-    _firstLogins[attempt] = firstServer;
-    _setPhase(attempt, _RestorePhase.starting);
+    final attempt = _RestoreAttempt(this);
+    _attempts.add(attempt);
     try {
-      await reconnect((opening) => _paceHandshake(attempt, opening));
+      await reconnect(attempt);
     } finally {
-      _firstLogins.remove(attempt);
-      _setPhase(attempt, null);
+      _attempts.remove(attempt);
+      _notify();
     }
   }
 
-  Future<void> _paceHandshake(Object attempt, Future<void> opening) async {
-    // Behind a jump host, the tunnel opens after a first handshake.
-    if (_phases[attempt] == _RestorePhase.handshaking) {
-      _firstLogins.remove(attempt);
+  bool get _isFull =>
+      _count((attempt) => attempt._phase != _RestorePhase.stalled) >=
+      _maxConcurrentStartupReconnects;
+
+  int _count(bool Function(_RestoreAttempt attempt) test) =>
+      _attempts.where(test).length;
+
+  void _notify() {
+    final changed = _changed;
+    _changed = Completer<void>();
+    changed.complete();
+  }
+}
+
+class _RestoreAttempt implements SshConnectionPacer {
+  _RestoreAttempt(this._queue);
+
+  final _RestoreQueue _queue;
+  var _phase = _RestorePhase.starting;
+
+  /// The server this attempt is signing in to.
+  String? _server;
+
+  @override
+  Future<void> beforeSocket(String? server) async {
+    // A second try gives up its first login. A tunnel follows a finished one.
+    _server = null;
+    bool isServerFull() =>
+        server != null &&
+        _queue._count((attempt) => attempt._server == server) >=
+            _maxStartupLoginsPerServer;
+    if (isServerFull()) {
+      _enter(_RestorePhase.stalled);
+      do {
+        await _queue._changed.future;
+      } while (isServerFull() || _queue._isFull);
     }
-    _setPhase(attempt, _RestorePhase.starting);
+    _server = server;
+    _enter(_RestorePhase.starting);
+  }
+
+  @override
+  Future<void> beforeHandshake(Future<void> opening) async {
     final allowance = Timer(
       _startupReconnectSocketAllowance,
-      () => _setPhase(attempt, _RestorePhase.stalled),
+      () => _enter(_RestorePhase.stalled),
     );
     try {
       await opening;
@@ -835,30 +862,23 @@ class _RestorePacer {
     } finally {
       allowance.cancel();
     }
-    _setPhase(attempt, _RestorePhase.waiting);
-    while (_count((phase) => phase == _RestorePhase.handshaking) >=
-            _maxConcurrentStartupReconnects ||
-        _phases.keys.firstWhere(
-              (other) => _phases[other] == _RestorePhase.waiting,
-            ) !=
-            attempt) {
-      await _changed.future;
-      if (!_phases.containsKey(attempt)) return; // Cancelled meanwhile.
+    _enter(_RestorePhase.waiting);
+    while (_queue._attempts.contains(this) && !_isNextToShakeHands) {
+      await _queue._changed.future;
     }
-    _setPhase(attempt, _RestorePhase.handshaking);
+    _enter(_RestorePhase.handshaking);
   }
 
-  int _count(bool Function(_RestorePhase phase) test) =>
-      _phases.values.where(test).length;
+  bool get _isNextToShakeHands =>
+      _queue._count((attempt) => attempt._phase == _RestorePhase.handshaking) <
+          _maxConcurrentStartupReconnects &&
+      _queue._attempts.firstWhere(
+            (attempt) => attempt._phase == _RestorePhase.waiting,
+          ) ==
+          this;
 
-  void _setPhase(Object attempt, _RestorePhase? phase) {
-    if (phase == null) {
-      _phases.remove(attempt);
-    } else {
-      _phases[attempt] = phase;
-    }
-    final changed = _changed;
-    _changed = Completer<void>();
-    changed.complete();
+  void _enter(_RestorePhase phase) {
+    _phase = phase;
+    _queue._notify();
   }
 }
