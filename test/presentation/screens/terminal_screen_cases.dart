@@ -33039,6 +33039,57 @@ void registerTerminalScreenTests({
           expect(textBeforeCursor().length, lessThan(3 * 16 * 1024));
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+        testWidgets('reviews inserted text with the whole command', (
+          tester,
+        ) async {
+          const inserted = r' $(printf probe)';
+          const pasteboard = MethodChannel('pasteboard');
+          tester.binding.defaultBinaryMessenger
+            ..setMockMethodCallHandler(
+              SystemChannels.platform,
+              (call) async => switch (call.method) {
+                'Clipboard.getData' => {'text': inserted},
+                'Clipboard.hasStrings' => {'value': true},
+                _ => null,
+              },
+            )
+            ..setMockMethodCallHandler(
+              pasteboard,
+              (call) async => call.method == 'files' ? <String>[] : null,
+            );
+          addTearDown(() {
+            tester.binding.defaultBinaryMessenger
+              ..setMockMethodCallHandler(SystemChannels.platform, null)
+              ..setMockMethodCallHandler(pasteboard, null);
+          });
+          await pumpScreen(tester);
+
+          // Without the opening quote, the closing one would seem to open a
+          // quote around the inserted text.
+          final command = "dev@host:~\$ echo '${'0123456789' * 6000}'";
+          session.terminal!.write(command);
+          await _settle(tester);
+
+          expect(
+            tester
+                .widget<TerminalTextInputHandler>(
+                  find.byType(TerminalTextInputHandler),
+                )
+                .buildReviewTextForInsertedText!((
+              deletedCount: 0,
+              appendedText: inserted,
+            ), inserted),
+            '$command$inserted',
+          );
+
+          shellWrites.clear();
+          await tester.ensureVisible(findTooltip('Paste'));
+          await tester.tap(findTooltip('Paste'));
+          await _settle(tester);
+          expect(find.text('Review clipboard paste'), findsOneWidget);
+          expect(shellWrites, isEmpty);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
         testWidgets('survives losing the connection with a refresh pending', (
           tester,
         ) async {

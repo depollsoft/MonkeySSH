@@ -1180,18 +1180,35 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     return segments;
   }
 
-  ({String text, int cursorOffset})? _buildWrappedTerminalCommandSnapshot() {
+  /// Reads the soft-wrapped line that the cursor is on.
+  ///
+  /// It can fill the scrollback, so only the part around the cursor is read,
+  /// unless [wholeLine] is set. A review of inserted text needs the whole line,
+  /// because a quote anywhere before the cursor changes what the shell runs.
+  ({String text, int cursorOffset})? _buildWrappedTerminalCommandSnapshot({
+    bool wholeLine = false,
+  }) {
     final buffer = _terminal.buffer;
     final row = buffer.absoluteCursorY;
     if (row < 0 || row >= buffer.height) {
       return null;
     }
 
-    final maxRows = resolveTerminalCommandScanRows(buffer.viewWidth);
-    final (row: startRow, column: startColumn) = _resolveTerminalCommandStart(
-      row,
-      maxRows,
-    );
+    final maxRows = wholeLine
+        ? buffer.height
+        : resolveTerminalCommandScanRows(buffer.viewWidth);
+    var startRow = row;
+    var startColumn = 0;
+    if (wholeLine) {
+      while (startRow > 0 && buffer.lines[startRow].isWrapped) {
+        startRow--;
+      }
+    } else {
+      (row: startRow, column: startColumn) = _resolveTerminalCommandStart(
+        row,
+        maxRows,
+      );
+    }
     var endRow = row;
     while (endRow + 1 < buffer.height &&
         endRow - row < maxRows &&

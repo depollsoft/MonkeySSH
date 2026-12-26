@@ -2332,7 +2332,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _shouldReviewTerminalCommandInsertion && !_isAgentToolActive;
 
   String _terminalCommandAfterInsertion(String insertedText) {
-    final snapshot = _buildWrappedTerminalCommandSnapshot();
+    final snapshot = _buildWrappedTerminalCommandSnapshot(wholeLine: true);
     if (snapshot == null) {
       return insertedText;
     }
@@ -2347,7 +2347,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ({int deletedCount, String appendedText}) delta,
     String fallbackText,
   ) {
-    final snapshot = _buildWrappedTerminalCommandSnapshot();
+    final snapshot = _buildWrappedTerminalCommandSnapshot(wholeLine: true);
     if (snapshot == null) {
       return fallbackText;
     }
