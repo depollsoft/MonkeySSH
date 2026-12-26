@@ -30,7 +30,6 @@ class TerminalThemePicker extends ConsumerStatefulWidget {
     required this.onThemeSelected,
     this.currentSelectionLabel,
     this.onThemePreviewed,
-    this.previewOnTap = false,
     this.scrollController,
     super.key,
   });
@@ -45,10 +44,9 @@ class TerminalThemePicker extends ConsumerStatefulWidget {
   final String? currentSelectionLabel;
 
   /// Called when a theme should be previewed without closing the picker.
+  ///
+  /// When null, tapping an installed theme selects it.
   final ValueChanged<TerminalThemeData>? onThemePreviewed;
-
-  /// Whether tapping an installed theme previews it instead of selecting it.
-  final bool previewOnTap;
 
   /// Optional scroll controller supplied by a surrounding draggable sheet.
   final ScrollController? scrollController;
@@ -365,11 +363,7 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
   void _handleThemeActivated(TerminalThemeData theme) {
     _livePreviewGeneration++;
     setState(() => _previewingScheme = null);
-    if (!widget.previewOnTap) {
-      widget.onThemeSelected(theme);
-      return;
-    }
-    widget.onThemePreviewed?.call(theme);
+    (widget.onThemePreviewed ?? widget.onThemeSelected)(theme);
   }
 
   static const _searchingMessage = _LiveThemeMessage(
@@ -437,7 +431,7 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
     final previewGeneration = _livePreviewGeneration + 1;
     _livePreviewGeneration = previewGeneration;
     setState(() => _previewingScheme = scheme);
-    if (!widget.previewOnTap || widget.onThemePreviewed == null) {
+    if (widget.onThemePreviewed == null) {
       return;
     }
     unawaited(_loadLiveThemePreview(scheme, previewGeneration));
@@ -1213,8 +1207,9 @@ class _TerminalThemePickerBottomSheetState
                           ? 'Currently Selected'
                           : 'Previewing',
                       onThemeSelected: _selectTheme,
-                      onThemePreviewed: _previewThemeInTerminal,
-                      previewOnTap: _usesLivePreview,
+                      onThemePreviewed: _usesLivePreview
+                          ? _previewThemeInTerminal
+                          : null,
                       scrollController: scrollController,
                     ),
                   ),

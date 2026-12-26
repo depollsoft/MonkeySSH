@@ -44,7 +44,6 @@ void registerPresentationWidgetsTerminalThemePickerTests() {
             tester,
             onThemeSelected: selectedThemes.add,
             onThemePreviewed: previewedThemes.add,
-            previewOnTap: true,
           );
 
           await tester.tap(find.text(TerminalThemes.dracula.name));
@@ -59,19 +58,13 @@ void registerPresentationWidgetsTerminalThemePickerTests() {
         tester,
       ) async {
         final selectedThemes = <TerminalThemeData>[];
-        final previewedThemes = <TerminalThemeData>[];
 
-        await _pumpPicker(
-          tester,
-          onThemeSelected: selectedThemes.add,
-          onThemePreviewed: previewedThemes.add,
-        );
+        await _pumpPicker(tester, onThemeSelected: selectedThemes.add);
 
         await tester.tap(find.text(TerminalThemes.dracula.name));
         await tester.pump();
 
         expect(selectedThemes.single.id, TerminalThemes.dracula.id);
-        expect(previewedThemes, isEmpty);
       });
 
       testWidgets('matches installed themes ignoring surrounding whitespace', (
@@ -110,7 +103,6 @@ void registerPresentationWidgetsTerminalThemePickerTests() {
           tester,
           onThemeSelected: (_) {},
           onThemePreviewed: previewedThemes.add,
-          previewOnTap: true,
           liveSchemeService: liveSchemeService,
         );
 
@@ -134,7 +126,6 @@ void registerPresentationWidgetsTerminalThemePickerTests() {
           tester,
           onThemeSelected: (_) {},
           onThemePreviewed: previewedThemes.add,
-          previewOnTap: true,
           liveSchemeService: _FakeItermColorSchemeService(pendingTheme.future),
         );
         await tester.enterText(find.byType(TextField), 'dracula');
@@ -378,7 +369,6 @@ Future<void> _pumpPicker(
   ItermColorSchemeService? liveSchemeService,
   TerminalThemeService? themeService,
   List<TerminalThemeData> themes = _testThemes,
-  bool previewOnTap = false,
 }) async {
   await tester.pumpWidget(
     ProviderScope(
@@ -400,7 +390,6 @@ Future<void> _pumpPicker(
               selectedThemeId: TerminalThemes.defaultDarkTheme.id,
               onThemeSelected: onThemeSelected,
               onThemePreviewed: onThemePreviewed,
-              previewOnTap: previewOnTap,
             ),
           ),
         ),
