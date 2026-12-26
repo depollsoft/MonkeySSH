@@ -1284,9 +1284,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   /// Cache of [TerminalPathTapSnapshot] objects keyed by the canonical start
   /// row of each wrapped-line group, and validated against per-row revisions.
-  /// The key of one that was cut also holds the rows read around the screen.
+  /// The key of one that was cut is a record of that row and the rows read
+  /// around the screen.
   final TerminalScanCache<
-    (int, ({int first, int last})?),
+    Object,
     ({
       int startRow,
       int endRow,
@@ -1303,11 +1304,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   (Buffer, int, int, int)? _terminalPathSnapshotCacheGeometry;
 
-  /// Cache of [_TerminalPathSnapshotAnalysis] keyed by snapshot text and
-  /// whether it was cut at its start and end. The regex-heavy analysis is
-  /// deterministic on those, so it can be shared across rows and across
-  /// updates that touch other rows.
-  final TerminalScanCache<(String, bool, bool), _TerminalPathSnapshotAnalysis>
+  /// Cache of [_TerminalPathSnapshotAnalysis] keyed by snapshot text, or by a
+  /// record of that and whether its start and end were cut. The regex-heavy
+  /// analysis is deterministic on those, so it can be shared across rows and
+  /// across updates that touch other rows.
+  final TerminalScanCache<Object, _TerminalPathSnapshotAnalysis>
   _terminalPathAnalysisCache = TerminalScanCache(
     maxEntries: _maxTerminalPathCacheEntries,
     maxSize: _maxTerminalPathCacheCharacters,

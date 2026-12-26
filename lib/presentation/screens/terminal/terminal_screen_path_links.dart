@@ -345,8 +345,9 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     }
 
     // Scrolling moves the rows to read. What was found whole stays the same.
-    for (final readRows in [null, rows]) {
-      final cached = _terminalPathSnapshotCache[(groupStart, readRows)];
+    for (final isCut in const [false, true]) {
+      final cached =
+          _terminalPathSnapshotCache[isCut ? (groupStart, rows) : groupStart];
       if (cached != null &&
           cached.rowSignature ==
               _terminalPathSnapshotRowSignature(
@@ -377,7 +378,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       lineSnapshotAt: lineSnapshotAt,
     );
     _terminalPathSnapshotCache.add(
-      (groupStart, snapshot.cutStart || snapshot.cutEnd ? rows : null),
+      snapshot.cutStart || snapshot.cutEnd ? (groupStart, rows) : groupStart,
       (
         startRow: startRow,
         endRow: endRow,
@@ -1055,11 +1056,9 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   _TerminalPathSnapshotAnalysis _analyzeTerminalPathSnapshot(
     TerminalPathTapSnapshot pathSnapshot,
   ) {
-    final cacheKey = (
-      pathSnapshot.text,
-      pathSnapshot.cutStart,
-      pathSnapshot.cutEnd,
-    );
+    final cacheKey = pathSnapshot.cutStart || pathSnapshot.cutEnd
+        ? (pathSnapshot.text, pathSnapshot.cutStart, pathSnapshot.cutEnd)
+        : pathSnapshot.text;
     final cached = _terminalPathAnalysisCache[cacheKey];
     if (cached != null) return cached;
     final normalizedSnapshot = normalizeTerminalFilePathDetectionText(
