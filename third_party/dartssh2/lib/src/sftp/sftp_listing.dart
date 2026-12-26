@@ -78,8 +78,9 @@ extension on SftpClient {
         if (names == null) return result;
         result.addAll(names);
         // A server that starts over instead of ending would fill the memory.
-        if (_countRepeated(names, seen) == names.length &&
-            ++stalePages > _kReaddirMaxStalePages) {
+        if (_countRepeated(names, seen) < names.length) {
+          stalePages = 0;
+        } else if (++stalePages > _kReaddirMaxStalePages) {
           throw SftpError('The server keeps repeating the names in the folder');
         }
       }

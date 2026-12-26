@@ -195,6 +195,15 @@ void registerDomainServicesSftpListingTests() {
       });
     }
 
+    test('bears with repeated batches as long as new names come', () {
+      fakeAsync((async) {
+        final server = SftpFolderServer([
+          for (final name in sftpFolder(150)) ...[name, name],
+        ], pageSize: () => 1);
+        expect(_list(async, server).names, _oneByOne(async, server));
+      });
+    });
+
     test('gives up on a server that starts over instead of ending', () {
       fakeAsync((async) {
         final server = SftpFolderServer(
