@@ -35,8 +35,13 @@ class _Player extends ValueNotifier<VideoPlayerValue>
   @override
   int get playerId => VideoPlayerController.kUninitializedPlayerId;
 
+  /// Holds the start of the player while set.
+  Completer<void>? holdInitialize;
+
   @override
   Future<void> initialize() async {
+    await holdInitialize?.future;
+    if (disposed) return;
     if (fails) throw Exception('codec');
     value = value.copyWith(
       duration: const Duration(minutes: 2),
@@ -287,6 +292,50 @@ void main() {
     AppLifecycleState.inactive,
     AppLifecycleState.resumed,
   ];
+
+  for (final phase in ['initialize', 'seek']) {
+    for (final leaves in [true, false]) {
+      testWidgets('a player held in $phase goes away at once when '
+          '${leaves ? 'the page closes' : 'the connection breaks'}', (
+        tester,
+      ) async {
+        final hold = Completer<void>();
+        final seeks = phase == 'seek';
+        if (!seeks) onPlayer = (player) => player.holdInitialize = hold;
+        await pump(tester, pushed: true);
+        if (seeks) {
+          // Only a video that starts again seeks while it starts.
+          players.single.value = players.single.value.copyWith(
+            position: const Duration(seconds: 40),
+          );
+          source.failure.value = const SocketException('gone');
+          await tester.pump();
+          onPlayer = (player) => player.holdSeek = hold;
+          await tester.tap(find.text('Try again'));
+          await tester.pump();
+          await tester.pump();
+          expect(players.last.seeks, [const Duration(seconds: 40)]);
+        }
+        final player = players.last;
+        expect(player.disposed, isFalse);
+        if (leaves) {
+          await tester.binding.handlePopRoute();
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+          expect(find.text('Browser'), findsOneWidget);
+        } else {
+          source.failure.value = const SocketException('gone again');
+          await tester.pump();
+          expect(find.text('Try again'), findsOneWidget);
+        }
+        expect(player.disposed, isTrue);
+        hold.complete();
+        await tester.pump();
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
 
   testWidgets('a lost connection keeps the video and offers to go on', (
     tester,

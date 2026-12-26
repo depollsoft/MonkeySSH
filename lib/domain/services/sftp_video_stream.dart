@@ -459,7 +459,8 @@ class SftpVideoStream implements RemoteVideoSource {
     await _onDisk(_disk.flush);
     // The parts may have come minutes apart, so make sure that they belong to
     // one file. The host reports whole seconds, so a video rewritten with the
-    // same size within the second it was last changed goes unnoticed.
+    // same size within the second it was last changed goes unnoticed. So does
+    // any rewrite with the same size on a host that reports no time at all.
     if (_failure.value case final failure?) {
       // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw failure;

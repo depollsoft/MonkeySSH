@@ -4772,10 +4772,14 @@ sealed class _VideoStage {}
 /// that two repairs never run at once.
 class _Opening extends _VideoStage {}
 
-/// The source is ready and a player opens the video.
-class _Starting extends _VideoStage {}
+/// The source is ready and [controller] opens the video.
+class _Starting extends _VideoStage {
+  _Starting(this.controller);
 
-/// The video shows. The only stages with a player.
+  final VideoPlayerController controller;
+}
+
+/// The video shows.
 sealed class _Showing extends _VideoStage {
   _Showing(this.controller);
 
@@ -4864,20 +4868,23 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
   static VideoPlayerController? _controllerOf(_VideoStage stage) =>
       stage is _Showing ? stage.controller : null;
 
-  /// Moves on to [stage]. A player that [stage] does not keep goes away.
+  /// Moves on to [stage]. A player that [stage] does not keep goes away, also
+  /// one that is still starting.
   void _enter(_VideoStage stage) {
     final last = _stage;
-    final old = _controllerOf(last);
-    final controller = _controllerOf(stage);
+    final old = last is _Starting ? last.controller : _controllerOf(last);
+    final controller = stage is _Starting
+        ? stage.controller
+        : _controllerOf(stage);
     _stage = stage;
     if (stage is _Failed) _source?.stopLoadingAhead();
-    if (!identical(old, controller)) {
-      if (old != null) {
-        _leaveFullScreen();
-        old.removeListener(_handleVideoValueChanged);
-        old.dispose().ignore();
-      }
-      controller?.addListener(_handleVideoValueChanged);
+    if (old != null && !identical(old, controller)) {
+      _leaveFullScreen();
+      old.removeListener(_handleVideoValueChanged);
+      old.dispose().ignore();
+    }
+    if (stage is _Showing && last is! _Showing) {
+      stage.controller.addListener(_handleVideoValueChanged);
     }
     _watchBuffering();
     setState(() {});
@@ -4907,7 +4914,9 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
   void dispose() {
     _close();
     WidgetsBinding.instance.removeObserver(this);
-    if (_stage case _Closed(last: _Showing(:final controller))) {
+    if (_stage case _Closed(
+      last: _Showing(:final controller) || _Starting(:final controller),
+    )) {
       controller.removeListener(_handleVideoValueChanged);
       // Where the platform cannot play video, this never completes.
       controller.dispose().ignore();
@@ -5016,16 +5025,14 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
     if (_lost case final failure?) {
       return _enter(_Failed(_openMessage(failure)));
     }
-    final starting = _Starting();
-    _enter(starting);
     final controller = widget.controllerFactory(source.uri);
-    var used = false;
+    final starting = _Starting(controller);
+    _enter(starting);
     try {
       await controller.initialize();
       if (!identical(_stage, starting)) return;
       if (_position > Duration.zero) await controller.seekTo(_position);
       if (!identical(_stage, starting)) return;
-      used = true;
       _enter(_Ready(controller));
       _handleVideoValueChanged();
     } on Object catch (error, stackTrace) {
@@ -5042,8 +5049,6 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
         ),
       );
       _enter(_Failed(_playbackErrorMessage, player: true));
-    } finally {
-      if (!used) controller.dispose().ignore();
     }
   }
 
