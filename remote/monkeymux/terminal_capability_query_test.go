@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -666,12 +667,14 @@ func TestCapabilityHintResponseMapParsesRecords(t *testing.T) {
 
 // stubForegroundResize replaces the foreground-resize hooks with no-ops so tests
 // that drive the redraw path do not issue real syscalls, returning a restore
-// function.
+// function. It leaves deliverForegroundGeometry working and restores it as well,
+// for tests that replace it.
 func stubForegroundResize(t *testing.T) func() {
 	t.Helper()
 	originalSignal := signalForegroundResize
 	originalSimulate := simulateForegroundResize
 	originalProcessGroup := foregroundProcessGroupForWindow
+	originalDeliver := deliverForegroundGeometry
 	signalForegroundResize = func(int) {}
 	simulateForegroundResize = func(*muxWindow, int, int) {}
 	foregroundProcessGroupForWindow = func(*muxWindow) int { return 0 }
@@ -679,6 +682,34 @@ func stubForegroundResize(t *testing.T) func() {
 		signalForegroundResize = originalSignal
 		simulateForegroundResize = originalSimulate
 		foregroundProcessGroupForWindow = originalProcessGroup
+		deliverForegroundGeometry = originalDeliver
+	}
+}
+
+// recordResizes returns a resize hook that adds each request to resizes, as
+// "@1:80x24".
+func recordResizes(resizes *[]string) func(*muxWindow, int, int) {
+	return func(window *muxWindow, width int, height int) {
+		*resizes = append(*resizes, fmt.Sprintf("%s:%dx%d", window.id, width, height))
+	}
+}
+
+// recordSignals returns a signalForegroundResize that adds each process group to
+// processGroups.
+func recordSignals(processGroups *[]int) func(int) {
+	return func(processGroup int) {
+		*processGroups = append(*processGroups, processGroup)
+	}
+}
+
+// processGroupOnlyFor returns a foregroundProcessGroupForWindow that knows a
+// process group for one window only.
+func processGroupOnlyFor(window *muxWindow, processGroup int) func(*muxWindow) int {
+	return func(candidate *muxWindow) int {
+		if candidate == window {
+			return processGroup
+		}
+		return 0
 	}
 }
 

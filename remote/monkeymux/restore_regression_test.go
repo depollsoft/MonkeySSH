@@ -3,7 +3,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -216,12 +215,7 @@ func TestRestoreRedrawUsesCurrentPrimaryClientSize(t *testing.T) {
 	withStubbedRestoreRedraw(t)
 
 	var simulated []string
-	simulateForegroundResize = func(window *muxWindow, width int, height int) {
-		simulated = append(
-			simulated,
-			fmt.Sprintf("%s:%dx%d", window.id, width, height),
-		)
-	}
+	simulateForegroundResize = recordResizes(&simulated)
 	server := newMuxServerWithSize("restore-primary-size", 80, 24)
 	window := &muxWindow{
 		id:           "@1",

@@ -158,6 +158,19 @@ func awaitSignal[T any](
 	}
 }
 
+// assertAttachLockFree fails with message when something holds the server-wide
+// attach lock for 100 ms.
+func assertAttachLockFree(t testing.TB, server *muxServer, message string) {
+	t.Helper()
+	acquired := make(chan struct{})
+	go func() {
+		server.attachMu.Lock()
+		server.attachMu.Unlock()
+		close(acquired)
+	}()
+	awaitSignal(t, acquired, 100*time.Millisecond, message)
+}
+
 // writeTestFile writes content to path and creates its missing directories.
 func writeTestFile(t testing.TB, path, content string) {
 	t.Helper()
