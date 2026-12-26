@@ -320,7 +320,13 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
         widget.styleSheet == oldWidget.styleSheet &&
         widget.blockInputs == oldWidget.blockInputs;
     if (!keepsBlocks || widget.data != oldWidget.data) {
-      _update(keepsBlocks: keepsBlocks);
+      // A late reference can change the layout of an earlier table. Reusing
+      // widgets below it can leave link focus rectangles at their old offsets.
+      final referencesInTable =
+          widget.data.contains('|') &&
+          (_mayContainReferenceDefinition(widget.data) ||
+              _mayContainReferenceDefinition(oldWidget.data));
+      _update(keepsBlocks: keepsBlocks && !referencesInTable);
     }
   }
 

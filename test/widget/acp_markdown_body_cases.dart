@@ -276,24 +276,29 @@ final _identities = RegExp('#[0-9a-f]+| NEEDS-PAINT');
 (List<String>, List<String>) _shown(WidgetTester tester, Key key) {
   final shown = tester.renderObject(find.byKey(key));
   final semantics = StringBuffer();
-  void read(SemanticsNode node, int depth) {
+  void read(SemanticsNode node, int depth, Matrix4 above) {
+    final at = depth == 0
+        ? above
+        : above.multiplied(node.transform ?? Matrix4.identity());
     if (depth > 0) {
       final data = node.getSemanticsData();
-      // Not node.transform: when a second block follows the only one of a
-      // reply, Flutter can leave it stale on a text with a link.
+      // Include the accumulated transform. A correct local rectangle can
+      // still put the screen reader on the wrong row after a table changes.
       semantics
-        ..write('$depth ${node.rect} ${data.label} ${data.value} ')
+        ..write(
+          '$depth ${MatrixUtils.transformRect(at, node.rect)} ${node.rect} ${data.label} ${data.value} ',
+        )
         ..write('${data.flagsCollection.toStrings()} ${data.actions} ')
         ..writeln('${data.role} ${data.linkUrl}');
     }
     for (final child in node.debugListChildrenInOrder(
       DebugSemanticsDumpOrder.traversalOrder,
     )) {
-      read(child, depth + 1);
+      read(child, depth + 1, at);
     }
   }
 
-  read(shown.debugSemantics!, 0);
+  read(shown.debugSemantics!, 0, Matrix4.identity());
   final painted = StringBuffer();
   void describe(DiagnosticsNode node, int depth) {
     painted.writeln('$depth ${node.toDescription()}');
@@ -452,7 +457,7 @@ void registerWidgetAcpMarkdownBodyTests() {
     ) async {
       final semantics = tester.ensureSemantics();
       _useNarrowScreen(tester);
-      for (var seed = 0; seed < 10; seed++) {
+      for (final seed in [...List.generate(10, (i) => i), 154, 167]) {
         final random = Random(seed);
         final source = _RandomMarkdown(random)
             .document()
