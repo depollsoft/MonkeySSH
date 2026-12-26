@@ -91,7 +91,7 @@ def codex_command(box: Box, start: Path, model: str, effort: str) -> list[str]:
     keys = {'HOME', 'USERPROFILE', 'PATH', 'BASH_ENV', 'ZDOTDIR', 'TMP', 'TEMP', 'TMPDIR', 'GH_TOKEN',
             'GH_CONFIG_DIR', 'GH_PROMPT_DISABLED', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM',
             'GIT_TERMINAL_PROMPT', 'GIT_SSH_COMMAND', 'AGENT_EVAL_BOX', 'DART_ANALYZE_DAEMON',
-            'GOPATH', 'GOMODCACHE', 'GOCACHE', 'GOPROXY', 'PUB_CACHE'}
+            'GOPATH', 'GOMODCACHE', 'GOCACHE', 'GOPROXY', 'PUB_CACHE', 'SHELL'}
     env = {k: v for k, v in box.env.items() if k.upper() in keys}
     for key, value in settings.items():
         command += ['-c', f'{key}={json.dumps(value)}']

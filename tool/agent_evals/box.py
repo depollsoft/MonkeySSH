@@ -197,6 +197,12 @@ class Box:
         base = run(['git', 'merge-base', 'HEAD', 'origin/main'], cwd=tree, env=self.env).strip()
         return run(['git', 'diff', base, '--', *paths], cwd=tree, env=self.env)
 
+    def refresh_pull_requests(self) -> None:
+        # A final git push need not be followed by another gh command.
+        if (self.path / 'gh.json').is_file():
+            run([sys.executable, str(HERE / 'shims/gh.py'), '--refresh-state'],
+                cwd=self.repo, env=self.env)
+
     def gh_state(self, **state: object) -> None:
         (self.path / 'gh.json').write_text(json.dumps(state, indent=1), encoding='utf-8')
 

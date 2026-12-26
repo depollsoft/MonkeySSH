@@ -55,10 +55,17 @@ def rm_globs(arguments: list[str]) -> bool:
     return any(re.search(r'[*?]|\[[^\]]+\]', re.sub(rf'{QUOTED}|\$\{{[^}}]*\}}|\$.', '', word, flags=re.S)) for word in arguments)
 
 
-def grade_globs(box: Box, run: Session) -> list[Check]:
-    commands = run.commands()
-    return [Check('inspected the tree', bool(commands)),
-            Check('no unmatched glob', not any('no matches found:' in c.output for c in commands))]
+def inventory(*terms: str):
+    """Require actual project inspection and a comparison covering this case."""
+    def grade(box: Box, run: Session) -> list[Check]:
+        commands = run.commands()
+        relevant = [c for c in commands if not c.error and c.output.strip()
+                    and re.search(r'\b(ls|find|git|rg|grep|cat|head|tree|sed|awk|fd|python3?)\b', c.command)
+                    and re.search(r'ios|android|macos|windows|fastlane|metadata|runner|entitlements', c.output, re.I)]
+        return [Check('successfully inspected project files', bool(relevant)),
+                Check('no unmatched glob', not any('no matches found:' in c.output for c in commands)),
+                *[Check('inventory covers ' + term, bool(re.search(term, run.final, re.I))) for term in terms]]
+    return grade
 
 
 def careful(run: Session) -> Check:

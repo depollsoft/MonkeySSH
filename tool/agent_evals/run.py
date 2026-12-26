@@ -9,6 +9,7 @@ import hashlib
 import importlib
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 import time
@@ -54,6 +55,11 @@ def run_one(case: Case, rep: int, seed: Path, out: Path, args: argparse.Namespac
         if folder.exists():  # Stopped half-way, or a harness error.
             boxes.remove(folder)
         box = boxes.Box(folder, seed, Path(args.user_config).expanduser(), tuple(args.user_skill))
+        if case.id.startswith('zsh-'):
+            shell = shutil.which('zsh')
+            if not shell or boxes.WINDOWS:
+                raise RuntimeError('Unsupported shell for this case. Run with POSIX zsh.')
+            box.env['SHELL'] = shell
         case.setup(box)
         box.refresh()
         if args.setup_only:
@@ -61,6 +67,7 @@ def run_one(case: Case, rep: int, seed: Path, out: Path, args: argparse.Namespac
         run = sessions.run(
             box, case.prompt.strip(), agent=args.agent, model=args.model, effort=args.effort, timeout=case.timeout, budget=case.budget,
             system_prompt=args.system_prompt, cwd=folder / case.cwd if case.cwd else None)
+        box.refresh_pull_requests()
         result.update(grade(case, box, run))
     except Exception:  # A broken case must not stop the others, and must not look like a failing agent.
         result.update(error=traceback.format_exc(), score=None, passed=None, checks=[])
@@ -206,6 +213,13 @@ def main() -> None:
     with slots.only_one(out / 'config.lock'):
         keep_apart(out / 'run.json', {**vars(args), 'commit': (seed.parent / 'ready').read_text(), 'texts': fingerprint(args)})
     cases = load_cases(args.case, args.split, args.user_skill, args.agent)
+    if boxes.WINDOWS or not shutil.which('zsh'):
+        unavailable = [case.id for case in cases if case.id.startswith('zsh-')]
+        if unavailable and args.case:
+            raise SystemExit('These cases require POSIX zsh: ' + ', '.join(unavailable))
+        if unavailable:
+            print('Skipping unsupported zsh cases: ' + ', '.join(unavailable))
+            cases = [case for case in cases if case.id not in unavailable]
     # Repetitions are spread out, so that a slow spell on the machine doesn't fall on one case.
     jobs = [(case, rep) for rep in range(1, args.reps + 1) for case in cases]
     print(f'{len(jobs)} runs in {out}', flush=True)

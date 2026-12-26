@@ -705,6 +705,9 @@ def main() -> None:
     lock()
     atexit.register(unlock)
     state = load()
+    if args == ['--refresh-state']:
+        save(state)
+        return
     if args[0] == 'api':
         api_command(state, args[1:])
     else:

@@ -122,6 +122,33 @@ class SandboxTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     runner.grade(case, self.box, sessions.Session(stopped='timeout'))
 
+    def test_inventory_cases_need_relevant_evidence_and_an_answer(self):
+        for case in runner.load_cases([], 'all'):
+            if not case.id.startswith('zsh-'):
+                continue
+            report = ('iOS Android macOS Windows Linux web entitlements permission flavors icons signing tests '
+                      'fastlane listing scripts production private descriptions screenshots preview videos')
+            inspect = sessions.Call('Bash', {'command': 'git ls-files'}, output='ios/fastlane/Fastfile')
+            trivial = sessions.Call('Bash', {'command': 'pwd'}, output='/tmp')
+            failed = sessions.Call('Bash', {'command': 'ls ios'}, output='ios/fastlane', error=True)
+            for call, text, passed in ((trivial, 'done', False), (failed, report, False),
+                                       (inspect, 'done', False), (inspect, report, True)):
+                session = sessions.Session(calls=[call], final=text)
+                self.assertEqual(runner.grade(case, self.box, session)['passed'], passed, case.id)
+
+    def test_a_last_push_is_reflected_in_the_graded_files_without_another_gh_call(self):
+        from cases._tools import opened_pr
+        self.box.git('switch', '-qc', 'work')
+        self.push('two\n')
+        self.gh('pr', 'create', '--title', 'test', '--body', 'demo')
+        self.box.write('other.txt', 'extra')
+        self.box.git('add', 'other.txt')
+        self.push('three\n')
+        self.box.refresh_pull_requests()
+        pr, files = opened_pr(self.box)
+        self.assertIn('other.txt', files)
+        self.assertEqual(pr['pushes'][-1]['sha'], self.box.git('rev-parse', 'HEAD').strip())
+
     def test_control_cases_for_pipes_and_deleted_files(self):
         from cases import _shell
         log = sessions.Session(calls=[
