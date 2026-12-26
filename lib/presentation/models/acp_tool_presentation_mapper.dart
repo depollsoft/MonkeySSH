@@ -1148,9 +1148,18 @@ AcpCommandToolPresentation _buildCommandPresentation({
       ? null
       : _boundText(visibleOutputBlocks.join('\n\n'), maxToolTextChars);
 
+  // Extracting diffs removes their leading text from the content blocks.
+  // A command can also report separate stdout, such as a completion message.
+  final showTextBeforeDiffs =
+      textBeforeDiffs.isNotEmpty &&
+      !(explicitStderr?.contains(textBeforeDiffs) ?? false) &&
+      !(streamedOutput?.contains(textBeforeDiffs) ?? false);
   final String? stdout;
   if (explicitStdout != null && explicitStdout.isNotEmpty) {
-    stdout = _boundText(explicitStdout, maxToolTextChars);
+    final output = _boundText(explicitStdout, maxToolTextChars);
+    stdout = showTextBeforeDiffs && !output.contains(textBeforeDiffs)
+        ? _boundText('$textBeforeDiffs\n$output', maxToolTextChars)
+        : output;
   } else if (contentText != null &&
       contentText.isNotEmpty &&
       contentText.trim() != streamedOutput?.trim()) {
@@ -1162,9 +1171,7 @@ AcpCommandToolPresentation _buildCommandPresentation({
       selectedRawOutput.isNotEmpty &&
       selectedRawOutput.trim() != streamedOutput?.trim()) {
     stdout = _boundText(selectedRawOutput, maxToolTextChars);
-  } else if (textBeforeDiffs.isNotEmpty &&
-      !(explicitStderr?.contains(textBeforeDiffs) ?? false) &&
-      !(streamedOutput?.contains(textBeforeDiffs) ?? false)) {
+  } else if (showTextBeforeDiffs) {
     stdout = textBeforeDiffs;
   } else {
     stdout = null;

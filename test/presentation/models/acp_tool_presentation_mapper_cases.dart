@@ -266,6 +266,34 @@ void registerAcpToolPresentationMapperTests() {
 
     for (final (name, before, rawOutput, streamed, stdout) in [
       ('exit code', 'On branch main', {'exitCode': 1}, null, 'On branch main'),
+      (
+        'distinct stdout',
+        'On branch main',
+        {'exitCode': 1, 'stdout': 'Done'},
+        null,
+        'On branch main\nDone',
+      ),
+      (
+        'stdout already contains the text',
+        'On branch main',
+        {'exitCode': 1, 'stdout': 'On branch main\nDone'},
+        null,
+        'On branch main\nDone',
+      ),
+      (
+        'stream already contains the text',
+        'On branch main',
+        {'exitCode': 1, 'stdout': 'Done'},
+        'On branch main\n--- a',
+        'Done',
+      ),
+      (
+        'stderr already contains the text',
+        'denied',
+        {'exitCode': 1, 'stdout': 'Done', 'stderr': 'denied'},
+        null,
+        'Done',
+      ),
       ('same error', 'denied', {'exitCode': 1, 'stderr': 'denied'}, null, null),
       ('same stream', 'On main', {'exitCode': 1}, 'On main\n--- a', null),
       (
