@@ -169,7 +169,9 @@ func TestSupersededCheckNeedsTheSameNewerServer(t *testing.T) {
 		{0, false, false}, // It went away again, so this server takes over.
 		{200, false, false},
 		{200, true, false},
-		{200, true, true},
+		{300, true, false}, // A second upgrade must not resume notifications.
+		{300, true, false}, // Cleanup needs its own confirmation for the new PID.
+		{300, true, true},
 	} {
 		answers <- step.pid
 		// The loop takes the next tick only once it has acted on the answer.
