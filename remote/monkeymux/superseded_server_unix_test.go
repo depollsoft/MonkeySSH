@@ -31,6 +31,7 @@ func supersededTestServer(t *testing.T, bridgeIDs ...string) *muxServer {
 			t.Fatal(err)
 		}
 	}
+	s.pushNotifier().setSuperseded(hostedTestBridges(bridgeIDs...)())
 	return s
 }
 
@@ -150,10 +151,11 @@ func TestSupersededServerStopsReleasingWhenSomeoneArrives(t *testing.T) {
 func TestSupersededCheckNeedsTheSameNewerServer(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
 	s := supersededTestServer(t, foreignTestBridgeID)
+	s.pushNotifier().setSuperseded(nil)
 	ticks, answers, done := make(chan time.Time), make(chan int), make(chan struct{})
 	go func() {
 		defer close(done)
-		s.runSupersededChecks(ticks, func() int { return <-answers })
+		s.runSupersededChecks(ticks, func() int { return <-answers }, func(int) map[string]bool { return map[string]bool{foreignTestBridgeID: true} })
 	}()
 	ticks <- time.Time{}
 	for _, step := range []struct {
@@ -176,8 +178,8 @@ func TestSupersededCheckNeedsTheSameNewerServer(t *testing.T) {
 		answers <- step.pid
 		// The loop takes the next tick only once it has acted on the answer.
 		ticks <- time.Time{}
-		if s.pushNotifier().isSuperseded() != step.superseded || s.isClosed() != step.closed {
-			t.Fatalf("after %+v: superseded %t, closed %t", step, s.pushNotifier().isSuperseded(), s.isClosed())
+		if s.pushNotifier().isSuperseded(foreignTestBridgeID) != step.superseded || s.isClosed() != step.closed {
+			t.Fatalf("after %+v: superseded %t, closed %t", step, s.pushNotifier().isSuperseded(foreignTestBridgeID), s.isClosed())
 		}
 	}
 	select {
@@ -210,6 +212,7 @@ func TestSupersededServerKeepsPhoneNotifications(t *testing.T) {
 	}
 	h.server.raisePush("@2", pushKindFinished, pushNativeChat{}, 0)
 	<-retrying
+	h.notifier.setSuperseded(map[string]bool{foreignTestBridgeID: true})
 	h.server.releaseForeignNativeWindows(hostedTestBridges(hosted))
 	open := openTestWindowBridges(h.server)
 	close(resume)
@@ -255,12 +258,12 @@ func TestSupersededServerLeavesChatNotificationsToTheNewerOne(t *testing.T) {
 		t.Fatalf("requests while covered by the app = %q, want none", got)
 	}
 	h.clock.Advance(pushLocalTTL + time.Second)
-	h.server.pushNotifier().setSuperseded(true)
+	h.server.pushNotifier().setSuperseded(map[string]bool{foreignTestBridgeID: true})
 	if got := finishTurn(); got != "" {
 		t.Fatalf("requests while superseded = %q, want none", got)
 	}
 	// The newer server failed. What it already reported stays unreported here.
-	h.server.pushNotifier().setSuperseded(false)
+	h.server.pushNotifier().setSuperseded(nil)
 	if got := finishTurn(); got != "" {
 		t.Fatalf("requests on the first poll after taking over = %q, want none", got)
 	}
@@ -299,12 +302,64 @@ func TestSupersededServerDropsStatusReadAcrossUpgrade(t *testing.T) {
 		<-done
 		t.Fatal("no status request")
 	}
-	h.server.pushNotifier().setSuperseded(true)
+	h.server.pushNotifier().setSuperseded(map[string]bool{foreignTestBridgeID: true})
 	close(release)
 	<-done
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "" {
 		t.Fatalf("notifications admitted after replacement: %q", got)
+	}
+}
+
+func TestSupersededServerKeepsUnrestoredChats(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	s := supersededTestServer(t, foreignTestBridgeID, acpTestLateBridgeID)
+	replacement, _ := startOrchestratorTestServer(t, s.session)
+	if _, err := replacement.createWindow(createWindowOptions{
+		args: []string{"/bin/sleep", "60"}, nativeAcpBridgeID: foreignTestBridgeID, nativeAcpProviderID: "test:agent",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if replacement.readReplacementBridges() != nil {
+		t.Fatal("a server mistook its own snapshot for a replacement")
+	}
+	restored := s.readReplacementBridges()
+	if len(restored) != 1 || !restored[foreignTestBridgeID] {
+		t.Fatalf("replacement snapshot = %v, want only the restored chat", restored)
+	}
+	if s.replacementBridges(12345) != nil {
+		t.Fatal("accepted a snapshot after losing confirmation of the owner")
+	}
+	s.pushNotifier().setSuperseded(restored)
+	s.releaseForeignNativeWindows(hostedTestBridges())
+	if got := openTestWindowBridges(s); !slices.Equal(got, []string{acpTestLateBridgeID}) {
+		t.Fatalf("remaining windows = %v, want the unrestored chat", got)
+	}
+
+	h := newPushTestHarness(t)
+	h.register(t, newPushTestDevice(t, 1))
+	h.server.mu.Lock()
+	h.server.windows = append(h.server.windows,
+		&muxWindow{id: "@7", nativeAcpBridgeID: foreignTestBridgeID},
+		&muxWindow{id: "@8", nativeAcpBridgeID: acpTestLateBridgeID})
+	h.server.mu.Unlock()
+	previous := pushBridgeStatus
+	t.Cleanup(func() { pushBridgeStatus = previous })
+	status := acpBridgeInfo{StartedAt: 100}
+	var polled []string
+	pushBridgeStatus = func(id string) (acpBridgeInfo, error) {
+		polled = append(polled, id)
+		status.ID = id
+		return status, nil
+	}
+	h.server.pollPushBridges()
+	h.notifier.setSuperseded(restored)
+	polled = nil
+	status.CompletedTurns++
+	h.server.pollPushBridges()
+	h.notifier.inflight.Wait()
+	if !slices.Equal(polled, []string{acpTestLateBridgeID}) || h.kinds() != "finished" {
+		t.Fatalf("polled %v, notifications %q, want the unrestored chat only", polled, h.kinds())
 	}
 }
 
