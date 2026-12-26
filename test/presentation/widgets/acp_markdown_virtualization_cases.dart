@@ -3,6 +3,9 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:markdown/markdown.dart' as md;
+import 'package:material_ui/material_ui.dart';
+import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_data_images.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_virtualization.dart';
 
@@ -16,6 +19,132 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
 
       expect(chunks, [source]);
     });
+
+    testWidgets('the last row of a long reply is still a table cell', (
+      tester,
+    ) async {
+      const header = '| Name | Result |\n| :--- | ---: |\n';
+      final rows = List.generate(510, (i) => '| task $i | passed |\n').join();
+      final split = splitAcpMarkdownForVirtualizationIncremental(
+        '$header$rows',
+      );
+      expect(split.chunks.length, greaterThan(1));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: AcpMarkdown(data: split.chunks.last, isStreaming: true),
+            ),
+          ),
+        ),
+      );
+      expect(find.byType(Table), findsOneWidget);
+      final cells = tester
+          .widgetList<EditableText>(
+            find.descendant(
+              of: find.byType(Table),
+              matching: find.byType(EditableText),
+            ),
+          )
+          .map((e) => e.controller.text);
+      expect(cells, containsAll(['Name', 'Result', 'task 509']));
+    });
+
+    for (final eol in ['\n', '\r\n']) {
+      test(
+        'preserves the table header and offsets with ${eol.length}-unit newlines',
+        () {
+          final header = 'name | a\\|b$eol:--- | ---:$eol';
+          final rows = List.generate(90, (i) => 'row $i | ok$eol');
+          final intro = '${'intro ' * 11}$eol$eol';
+          final start = '$intro$header';
+          final text = start + rows.join();
+          AcpMarkdownVirtualSplitState? previous;
+          for (var end = start.length; end < text.length; end += 37) {
+            final source = text.substring(0, end);
+            final split = splitAcpMarkdownForVirtualizationIncremental(
+              source,
+              targetChars: 80,
+              previous: previous,
+            );
+            final fresh = splitAcpMarkdownForVirtualizationIncremental(
+              source,
+              targetChars: 80,
+            );
+            expect(split.chunks, fresh.chunks);
+            expect(split.sourceStarts, fresh.sourceStarts);
+            previous = split;
+          }
+          final split = splitAcpMarkdownForVirtualizationIncremental(
+            text,
+            targetChars: 80,
+            previous: previous,
+          );
+          expect(split.safeChunkCount, greaterThan(2));
+          for (final (i, chunk) in split.chunks.indexed) {
+            final from = split.sourceStarts[i];
+            final to = i + 1 == split.chunks.length
+                ? text.length
+                : split.sourceStarts[i + 1];
+            final raw = text.substring(from, to);
+            expect(chunk, from < start.length ? raw : '$header$raw');
+            expect(split.fencePartAt(i), isNull);
+            if (!raw.contains('row ')) continue;
+            final doc = md.Document(
+              extensionSet: md.ExtensionSet.gitHubFlavored,
+            );
+            final table = doc
+                .parseLines(const LineSplitter().convert(chunk))
+                .whereType<md.Element>()
+                .last;
+            expect(table.tag, 'table');
+            expect(table.textContent, contains('a|b'));
+            expect(chunk.length, lessThanOrEqualTo(80));
+          }
+        },
+      );
+    }
+
+    test('a table ends before other blocks and never starts in a fence', () {
+      const header = '| Source | Result |\n|---|---|\n';
+      final rows = '| a | b |\n' * 18;
+      for (final end in ['\nNext', '# After', '- next', '~~~\nother\n~~~']) {
+        final text = '$header$rows$end';
+        final chunks = splitAcpMarkdownForVirtualization(text, targetChars: 60);
+        expect(chunks.last, endsWith(end));
+        expect(
+          chunks.where((c) => c.contains('| a |')),
+          everyElement(startsWith(header)),
+        );
+      }
+      final code = '~~~md\n$header$rows~~~';
+      final split = splitAcpMarkdownForVirtualizationIncremental(
+        code,
+        targetChars: 64,
+      );
+      expect(split.fencePartAt(0)!.fullCode!(), '$header$rows'.trimRight());
+      expect(
+        split.chunks.where((chunk) => chunk.contains('Source')),
+        hasLength(1),
+      );
+      final invalid = '| Source | Result |\n|---|\n$rows';
+      expect(
+        splitAcpMarkdownForVirtualization(invalid, targetChars: 60).join(),
+        invalid,
+      );
+    });
+
+    test(
+      'wide headings stay bounded and a giant row does not end the table',
+      () {
+        final header = '| ${'x' * 47} |\n|---|\n';
+        final text = '$header${'| x |\n' * 120}${'y' * 200}\n| last |\n';
+        final chunks = splitAcpMarkdownForVirtualization(text, targetChars: 64);
+        expect(chunks.length, lessThan(40));
+        expect(chunks.every((c) => c.length <= 128), isTrue);
+        expect(chunks.last, '$header| last |\n');
+      },
+    );
 
     test('bounds long prose without dropping or reordering content', () {
       final source = List.generate(

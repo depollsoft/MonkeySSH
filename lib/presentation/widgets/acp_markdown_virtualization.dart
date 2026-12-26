@@ -187,11 +187,13 @@ final class AcpMarkdownVirtualSplitState {
     required this.safeResumeOffset,
     required String? safeFenceMarker,
     required String? safeFenceOpening,
+    required String? safeTableHeader,
     required Map<int, int> continuations,
     required Object sourceVersion,
   }) : _sourceVersion = sourceVersion,
        _safeFenceMarker = safeFenceMarker,
        _safeFenceOpening = safeFenceOpening,
+       _safeTableHeader = safeTableHeader,
        _continuations = continuations;
 
   /// Original unnormalized Markdown source used to produce [chunks].
@@ -220,6 +222,7 @@ final class AcpMarkdownVirtualSplitState {
   final Object _sourceVersion;
   final String? _safeFenceMarker;
   final String? _safeFenceOpening;
+  final String? _safeTableHeader;
 
   // Index of each synthetic reopening -> index of its real opening fence.
   final Map<int, int> _continuations;
@@ -286,7 +289,7 @@ int? acpOpenFenceStart(String segment, int offset) {
 ///
 /// When [sourceStarts] is given, it receives, for each segment, the offset in
 /// [normalizeAcpMarkdownDataImages]`(source)` where the segment's own text
-/// begins, ignoring the fence lines added to keep segments valid.
+/// begins, ignoring synthetic fence delimiters and repeated table headers.
 List<String> splitAcpMarkdownForVirtualization(
   String source, {
   int targetChars = kAcpMarkdownVirtualChunkChars,
@@ -355,6 +358,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
         safeResumeOffset: 0,
         safeFenceMarker: null,
         safeFenceOpening: null,
+        safeTableHeader: null,
         sourceVersion: sourceVersion,
         continuations: const {},
       );
@@ -369,6 +373,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
       startOffset: 0,
       initialFenceMarker: null,
       initialFenceOpening: null,
+      initialTableHeader: null,
       sourceVersion: sourceVersion,
       continuations: {},
     );
@@ -389,12 +394,48 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
     startOffset: previous.safeResumeOffset,
     initialFenceMarker: previous._safeFenceMarker,
     initialFenceOpening: previous._safeFenceOpening,
+    initialTableHeader: previous._safeTableHeader,
     sourceVersion: sourceVersion,
     continuations: {
       for (final entry in previous._continuations.entries)
         if (entry.key <= previous.safeChunkCount) entry.key: entry.value,
     },
   );
+}
+
+/// A table can start with or without outer pipes. Only the Markdown parser
+/// knows whether the number of unescaped columns agrees with the divider.
+String? _tableOpening(String source, String line, int next, int budget) {
+  if (next >= source.length || line.length >= budget || line.trim().isEmpty) {
+    return null;
+  }
+  final end = source.indexOf('\n', next);
+  final after = end < 0 ? source.length : end + 1;
+  if (line.length + after - next > budget) return null;
+  final divider = source.substring(next, after);
+  if (!divider.contains('|') ||
+      !divider.contains('-') ||
+      !_tableDivider.hasMatch(divider)) {
+    return null;
+  }
+  final nodes = md.Document(extensionSet: md.ExtensionSet.gitHubFlavored)
+      .parseLines([line.trimRight(), divider.trimRight()]);
+  if (nodes.length != 1 ||
+      nodes.single is! md.Element ||
+      (nodes.single as md.Element).tag != 'table') {
+    return null;
+  }
+  return '$line$divider';
+}
+
+final _tableDivider = RegExp(r'^[ |:\t\r\n-]+$');
+
+bool _endsTable(String line) {
+  if (line.startsWith('|')) return false;
+  final parser = md.BlockParser([
+    md.Line(line.trimRight()),
+  ], md.Document(extensionSet: md.ExtensionSet.gitHubFlavored));
+  return md.BlockSyntax.isAtBlockEnd(parser);
 }
 
 AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
@@ -408,6 +449,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   required int startOffset,
   required String? initialFenceMarker,
   required String? initialFenceOpening,
+  required String? initialTableHeader,
   required Map<int, int> continuations,
 }) {
   final chunks = <String>[...prefixChunks];
@@ -429,6 +471,8 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   var safeFenceMarker = initialFenceMarker;
   var safeFenceOpening = initialFenceOpening;
   var fenceStart = startOffset;
+  var tableHeader = initialTableHeader;
+  var safeTableHeader = initialTableHeader;
 
   void writeSource(String text) {
     currentStart ??= consumed;
@@ -467,6 +511,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       safeResumeOffset = consumed;
       safeFenceMarker = fenceMarker;
       safeFenceOpening = fenceOpening;
+      safeTableHeader = tableHeader;
     }
   }
 
@@ -486,6 +531,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
 
     final nextFence = acpMarkdownFenceAfterLine(originalLine, fenceMarker);
     if (nextFence != fenceMarker) {
+      tableHeader = null;
       if (nextFence != null &&
           current.length + originalLine.length > targetChars) {
         flush();
@@ -505,6 +551,50 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         flush();
       }
       continue;
+    }
+    var oversizedTableRow = false;
+    if (fenceMarker == null) {
+      final header = _tableOpening(
+        normalizedSource,
+        originalLine,
+        pos,
+        targetChars,
+      );
+      if (header != null) {
+        // Keep both opening lines together, even at an exact chunk boundary.
+        tableHeader = null;
+        if (current.length + header.length > targetChars) flush();
+        writeSource(header);
+        pos = consumed;
+        tableHeader = header;
+        continue;
+      }
+      final active = tableHeader;
+      if (active != null) {
+        if (_endsTable(originalLine)) {
+          tableHeader = null;
+        } else if (originalLine.length <= targetChars) {
+          // On a continuation reserve at least half a budget for actual
+          // rows. An unusually wide heading must not be copied for every
+          // tiny row. Like a fence opener it can add to the display budget.
+          final sourceLength = consumed - (currentStart ?? consumed);
+          if (current.length + originalLine.length > targetChars &&
+              (current.length == sourceLength ||
+                  sourceLength + originalLine.length > targetChars ~/ 2)) {
+            flush();
+          }
+          // The prefix only exists for the renderer. Search positions still
+          // refer to the first real row, not to the repeated heading.
+          if (current.isEmpty) current.write(active);
+          writeSource(originalLine);
+          continue;
+        } else {
+          // Split this one line normally, then resume the table with the
+          // next complete row.
+          flush();
+          oversizedTableRow = true;
+        }
+      }
     }
     var line = originalLine;
     while (line.isNotEmpty) {
@@ -566,6 +656,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         flush();
       }
     }
+    if (oversizedTableRow) flush();
   }
   flush(recordCheckpoint: false);
   return AcpMarkdownVirtualSplitState._(
@@ -579,6 +670,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     safeResumeOffset: safeResumeOffset,
     safeFenceMarker: safeFenceMarker,
     safeFenceOpening: safeFenceOpening,
+    safeTableHeader: safeTableHeader,
     continuations: continuations,
   );
 }
