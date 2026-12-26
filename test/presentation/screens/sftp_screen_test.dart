@@ -210,6 +210,21 @@ class _ReconnectingSessions extends TestActiveSessionsNotifier {
     return lost ? null : super.getSession(connectionId);
   }
 
+  /// Answers [connect]; counts and keeps the tokens it was given.
+  Future<SshConnectionResult> Function()? onConnect;
+  final tokens = <SshConnectionCancellationToken?>[];
+
+  @override
+  Future<SshConnectionResult> connect(
+    int hostId, {
+    SshConnectionCancellationToken? cancellationToken,
+    bool forceNew = false,
+    bool useHostThemeOverrides = true,
+  }) {
+    tokens.add(cancellationToken);
+    return onConnect!();
+  }
+
   void drop() {
     lost = true;
     state = {};
@@ -2103,6 +2118,148 @@ void main() {
       expect(used, [same(later)]);
       await tester.pumpAndSettle();
       await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    group('Try again on a video whose SSH connection is gone', () {
+      late _ReconnectingSessions active;
+      late SshSession next;
+      late _MockSftpClient later;
+
+      Future<void> pumpLostVideo(
+        WidgetTester tester, {
+        bool share = false,
+      }) async {
+        const channel = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger = tester.binding.defaultBinaryMessenger
+          ..setMockMethodCallHandler(
+            channel,
+            (_) async => Directory.systemTemp.path,
+          );
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final client = ClosableMockSshClient();
+        final session = _sftpSession(client);
+        final sftp = _MockSftpClient();
+        final nextClient = ClosableMockSshClient();
+        later = _MockSftpClient();
+        next = SshSession(
+          connectionId: 8,
+          hostId: 1,
+          client: nextClient,
+          config: session.config,
+        );
+        addTearDown(session.close);
+        addTearDown(next.close);
+        when(client.sftp).thenAnswer((_) async => sftp);
+        when(nextClient.sftp).thenAnswer((_) async => later);
+        when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
+        when(() => sftp.listdir('/home/demo'))
+            .thenAnswer((_) async => [_fileEntry('movie.mp4', size: 10)]);
+        for (final each in [sftp, later]) {
+          when(() => each.open('/home/demo/movie.mp4'))
+              .thenAnswer((_) => Future.error(SftpAbortError('closed')));
+        }
+        final files = MockRemoteFileService();
+        when(() => files.resolveInitialDirectory(sftp))
+            .thenAnswer((_) async => '/home/demo');
+        active = _ReconnectingSessions(session);
+        final browser = SftpScreen(
+          hostId: 1,
+          connectionId: 7,
+          shareId: share ? 'warm' : null,
+        );
+        await tester.pumpWidget(
+          _buildSftpTestApp(
+            session: session,
+            active: active,
+            remoteFileService: files,
+            overrides: [
+              if (share) authStateProvider.overrideWith(_UnlockedForShare.new),
+            ],
+            child: share
+                ? IncomingShareScope(
+                    item: IncomingShare.decode({
+                      'name': 'shot.png',
+                      'bytes': Uint8List(3),
+                    }),
+                    destination: const ShareDestination.host(1, upload: true),
+                    shareId: 'warm',
+                    isCurrent: () => true,
+                    finish: () => true,
+                    chooseAgain: () {},
+                    connect: ({
+                      required cancellationToken,
+                      required forceNew,
+                      required useHostThemeOverrides,
+                    }) => fail('the upload did not ask'),
+                    child: browser,
+                  )
+                : browser,
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('movie.mp4'));
+        await tester.pumpAndSettle();
+        active.drop();
+      }
+
+      testWidgets('connects again and reads through the new connection', (
+        tester,
+      ) async {
+        await pumpLostVideo(tester);
+        active.onConnect = () async =>
+            const SshConnectionResult(success: false, error: 'unreachable');
+        await tester.tap(find.text('Try again'));
+        await tester.pumpAndSettle();
+        expect(active.tokens, hasLength(1));
+        verifyNever(() => later.open(any()));
+        expect(find.text('Try again'), findsOneWidget);
+
+        active.onConnect = () async {
+          active.reconnected(next);
+          return const SshConnectionResult(success: true, connectionId: 8);
+        };
+        await tester.tap(find.text('Try again'));
+        await tester.pumpAndSettle();
+        expect(active.tokens, hasLength(2));
+        verify(() => later.open('/home/demo/movie.mp4')).called(1);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      testWidgets('stops connecting when the user leaves', (tester) async {
+        await pumpLostVideo(tester);
+        final result = Completer<SshConnectionResult>();
+        active.onConnect = () => result.future;
+        await tester.tap(find.text('Try again'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(find.text('Preparing video playback…'), findsOneWidget);
+        expect(active.tokens.single!.isCancelled, isFalse);
+        await tester.binding.handlePopRoute();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(active.tokens.single!.isCancelled, isTrue);
+        active.reconnected(next);
+        result.complete(
+          const SshConnectionResult(success: true, connectionId: 8),
+        );
+        await tester.pumpAndSettle();
+        verifyNever(() => later.open(any()));
+        expect(find.text('movie.mp4'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+
+      testWidgets('leaves the connection of a shared upload alone', (
+        tester,
+      ) async {
+        await pumpLostVideo(tester, share: true);
+        await tester.tap(find.text('Try again'));
+        await tester.pumpAndSettle();
+        expect(active.tokens, isEmpty);
+        expect(find.text('Try again'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
     });
 
     testWidgets(

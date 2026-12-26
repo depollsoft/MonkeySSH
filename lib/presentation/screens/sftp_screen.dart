@@ -373,6 +373,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   bool _isRefreshingInPlace = false;
   bool _isConnectingSession = false;
   SshConnectionCancellationToken? _connectionAttempt;
+
+  /// The attempt to connect again that a video preview waits for.
+  SshConnectionCancellationToken? _videoConnectionAttempt;
   String? _error;
   final List<String> _pathHistory = ['/'];
   String? _hostLabel;
@@ -493,6 +496,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     // Work started here stops with the browser rather than running on with
     // no progress, Cancel or results.
     _connectionAttempt?.cancel();
+    _videoConnectionAttempt?.cancel();
     _shareReceipt?.dispose();
     _batchProgress?.cancel();
     _flushPendingFilterSave();
@@ -3613,6 +3617,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         ),
       ),
     );
+    // Nobody waits for it any more.
+    _videoConnectionAttempt?.cancel();
   }
 
   void _showVideoPreviewFallbackSnackBar(
@@ -3661,10 +3667,16 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   SftpClient? _videoSftp;
 
   /// The browser's SFTP client, or a new one in its place when it has closed
-  /// or [failure] says that it stopped answering.
+  /// or [failure] says that it stopped answering. Connects again when SSH
+  /// itself is gone.
   Future<SftpClient> _sftpForVideo(Object? failure) async {
     final current = _sftp;
+    final connectionId = _connectionId ?? widget.connectionId;
+    var session = connectionId == null
+        ? null
+        : ref.read(activeSessionsProvider.notifier).getSession(connectionId);
     if (current != null &&
+        session != null &&
         !SftpClient.isClientClosed(current) &&
         // The browser may have replaced the client that failed.
         (failure == null ||
@@ -3672,15 +3684,54 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             !_shouldReconnectSftpAfterDirectoryError(failure))) {
       return _videoSftp = current;
     }
-    final connectionId = _connectionId ?? widget.connectionId;
-    final session = connectionId == null
-        ? null
-        : ref.read(activeSessionsProvider.notifier).getSession(connectionId);
-    if (session == null) throw const SocketException('Not connected');
-    session.discardSftpClient(current);
+    if (session == null) {
+      session = await _connectForVideo();
+    } else {
+      session.discardSftpClient(current);
+    }
     final sftp = await _openSftpClient(session);
     if (mounted && identical(_sftp, current)) setState(() => _sftp = sftp);
     return _videoSftp = sftp;
+  }
+
+  /// Replaces a lost SSH connection, or takes the one that something else,
+  /// such as the terminal, has made since.
+  Future<SshSession> _connectForVideo() async {
+    const notConnected = SocketException('Not connected');
+    final share = IncomingShareScope.forHost(
+      context,
+      widget.hostId,
+      upload: true,
+      shareId: _claimedUploadId ?? widget.shareId,
+    );
+    // Only its own Reconnect may replace the connection of a shared upload.
+    if (share != null) throw notConnected;
+    final sessions = ref.read(activeSessionsProvider.notifier);
+    final plan =
+        ref.read(monetizationStateProvider).asData?.value ??
+        ref.read(monetizationServiceProvider).currentState;
+    final token = _videoConnectionAttempt = SshConnectionCancellationToken();
+    try {
+      final result = await sessions.connect(
+        widget.hostId,
+        cancellationToken: token,
+        useHostThemeOverrides: plan.allowsFeature(
+          MonetizationFeature.hostSpecificThemes,
+        ),
+      );
+      final connectionId = result.connectionId;
+      final session = result.success && connectionId != null
+          ? sessions.getSession(connectionId)
+          : null;
+      if (!mounted || token.isCancelled || session == null) throw notConnected;
+      _connectionId = connectionId;
+      await sessions.syncBackgroundStatus();
+      return session;
+    } finally {
+      if (identical(_videoConnectionAttempt, token)) {
+        _videoConnectionAttempt = null;
+      }
+    }
   }
 
   String _sanitizeVideoCacheFileName(String filename) {
