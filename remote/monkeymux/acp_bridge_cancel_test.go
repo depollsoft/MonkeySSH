@@ -92,16 +92,19 @@ func assertCancelResponse(t *testing.T, line string, wantID string) {
 	}
 }
 
-func sendTestClientInput(t *testing.T, conn net.Conn, data string) {
+// sendTestClientFrame sends message to a bridge as its client.
+func sendTestClientFrame(t testing.TB, conn net.Conn, message acpWireMessage) {
 	t.Helper()
+	message.Version = acpBridgeProtocolVersion
 	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "input",
-		Data:    json.RawMessage(data),
-	}); err != nil {
+	if err := writeAcpWireFrame(conn, message); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func sendTestClientInput(t *testing.T, conn net.Conn, data string) {
+	t.Helper()
+	sendTestClientFrame(t, conn, acpWireMessage{Type: "input", Data: json.RawMessage(data)})
 }
 
 const testPermissionRequest = `{"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{"sessionId":"s"}}`
