@@ -177,6 +177,29 @@ void main() {
     );
   }
 
+  test(
+    'replacing all data forgets the keys that were kept in memory',
+    () async {
+      final id = await keyRepository.insert(
+        SshKeysCompanion.insert(
+          name: 'Old',
+          keyType: 'ed25519',
+          publicKey: '',
+          privateKey: 'made-up key',
+          passphrase: const Value('made-up passphrase'),
+        ),
+      );
+      await keyRepository.getById(id);
+      expect(keyRepository.debugDecryptionCacheSize, 2);
+      await transferService.importMigrationData(
+        data: {},
+        mode: MigrationImportMode.replace,
+      );
+      expect(await keyRepository.getAll(), isEmpty);
+      expect(keyRepository.debugDecryptionCacheSize, 0);
+    },
+  );
+
   for (final table in ['groups', 'snippetFolders']) {
     for (final cycle in [false, true]) {
       test('rolls back invalid $table hierarchy, cycle=$cycle', () async {
