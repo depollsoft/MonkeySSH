@@ -522,7 +522,8 @@ int _countTexts(Iterable<md.Node> nodes, {required bool countsCode}) {
       ):
         count += _countTexts(children ?? const [], countsCode: countsCode);
       case md.Element(tag: 'p' || 'h1' || 'h2' || 'h3' || 'h4' || 'h5' || 'h6'):
-        count++;
+        // A heading is empty until the text after its # arrives.
+        if (node.textContent.trim().isNotEmpty) count++;
       default:
         hasInlineText = hasInlineText || node.textContent.trim().isNotEmpty;
     }

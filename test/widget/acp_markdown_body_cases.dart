@@ -510,6 +510,7 @@ void registerWidgetAcpMarkdownBodyTests() {
       ('nested item', '- > - see [a](/x) now', '\n  > - more'),
       ('paragraph in an item', '- see [a](/x) now\n\n  b', '\n\n  more'),
       ('paragraph in a quote', '> see [a](/x) now', '\n>\n> more'),
+      ('text above a heading', '> see [a](/x) now', '\n>\n> # more'),
     ]) {
       testWidgets('leaves the only $what in place for a screen reader when '
           'more streams in', (tester) async {
