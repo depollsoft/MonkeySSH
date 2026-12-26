@@ -142,7 +142,12 @@ class AcpElicitationSheetFooter extends StatelessWidget {
               AcpElicitationNotice(icon: Icons.info_outline, text: text),
               const SizedBox(height: FluttyTheme.spacingSm),
             ],
-            Row(children: [secondary, const Spacer(), primary]),
+            OverflowBar(
+              alignment: MainAxisAlignment.spaceBetween,
+              overflowAlignment: OverflowBarAlignment.end,
+              overflowSpacing: FluttyTheme.spacingXs,
+              children: [secondary, primary],
+            ),
           ],
         ),
       ),

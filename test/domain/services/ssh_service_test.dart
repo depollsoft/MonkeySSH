@@ -1360,9 +1360,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       );
 
       final command = session.buildAutomaticPortForwardWatcherCommand();
-      final syntaxCheck = await Process.run('/bin/sh', ['-n', '-c', command]);
-
-      expect(syntaxCheck.exitCode, 0, reason: '${syntaxCheck.stderr}');
+      if (!Platform.isWindows) {
+        final syntaxCheck = await Process.run('/bin/sh', ['-n', '-c', command]);
+        expect(syntaxCheck.exitCode, 0, reason: '${syntaxCheck.stderr}');
+      }
       expect(command, startsWith('/bin/sh -c '));
       expect(command, contains('sleep 0.5'));
       expect(command, contains('cat >/dev/null'));

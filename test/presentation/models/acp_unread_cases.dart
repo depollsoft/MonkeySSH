@@ -80,6 +80,33 @@ void registerAcpUnreadTests() {
       expect(_unread(AcpLastSeenMarker.of(timeline), timeline), isNull);
     });
 
+    test('counts each file of a change that covers several', () {
+      final marker = AcpLastSeenMarker.of(_timeline(seen, source: source));
+      d.AcpToolCallEntry call(int order, List<String> paths) =>
+          d.AcpToolCallEntry(
+            toolCallId: 'call-$order',
+            order: order,
+            toolKind: d.AcpToolKind.edit,
+            status: d.AcpToolStatus.completed,
+            content: [
+              d.AcpToolDiff(
+                path: paths.first,
+                newText: '',
+                changes: [
+                  for (final path in paths)
+                    d.AcpDiffChange(operation: 'modify', path: path),
+                ],
+              ),
+            ],
+          );
+      final timeline = _timeline([
+        ...seen,
+        call(2, ['a.dart', 'b.dart']),
+        call(3, ['b.dart', 'c.dart']),
+      ], source: source);
+      expect(_unread(marker, timeline)!.digest!.reportedFileChanges, 3);
+    });
+
     test('marks the first new entry and digests what arrived', () {
       final marker = AcpLastSeenMarker.of(_timeline(seen, source: source));
       final timeline = _timeline([

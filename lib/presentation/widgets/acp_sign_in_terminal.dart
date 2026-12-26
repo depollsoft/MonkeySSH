@@ -1752,7 +1752,6 @@ class _SignInStatusBanner extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      label: message,
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: scheme.surfaceContainerHigh,

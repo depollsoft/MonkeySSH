@@ -264,6 +264,31 @@ void registerAcpToolPresentationMapperTests() {
       },
     );
 
+    test('drops the time stamps of plain diff output from its paths', () {
+      String path(String oldFile, String newFile) => _mapOne(
+        AcpToolCallEntry(
+          toolCallId: 'plain-diff',
+          order: 0,
+          toolKind: AcpToolKind.edit,
+          status: AcpToolStatus.completed,
+          content: [
+            AcpToolContentBlock(
+              content: AcpTextContent(
+                '--- $oldFile\t2026-01-01 12:00:00.000000000 +0000\n'
+                '+++ $newFile\t2026-01-02 12:00:00.000000000 +0000\n'
+                '@@ -1 +1 @@\n'
+                '-one\n'
+                '+two',
+              ),
+            ),
+          ],
+        ),
+      ).diffs.single.path;
+
+      expect(path('old.txt', 'new file.txt'), 'new file.txt');
+      expect(path('old.txt', '/dev/null'), 'old.txt');
+    });
+
     for (final (name, before, rawOutput, streamed, stdout) in [
       ('exit code', 'On branch main', {'exitCode': 1}, null, 'On branch main'),
       (
@@ -958,6 +983,12 @@ void registerAcpToolPresentationMapperTests() {
         stdout: 'All tests passed!',
       );
       expect(ansiDuplicate.primaryOutput, '\x1B[32mAll tests passed!\x1B[0m\n');
+
+      const charsetDuplicate = p.AcpCommandToolPresentation(
+        streamedOutput: '\x1B[1mdone\x1B(B\x1B[m now\n',
+        stdout: 'done now',
+      );
+      expect(charsetDuplicate.primaryOutput, '\x1B[1mdone\x1B(B\x1B[m now\n');
 
       const supersetPlain = p.AcpCommandToolPresentation(
         streamedOutput: 'step 1\n',

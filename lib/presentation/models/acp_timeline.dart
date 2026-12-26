@@ -1184,7 +1184,7 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
   static final RegExp _ansiEscape = RegExp(
     '\x1B\\[[0-?]*[ -/]*[@-~]'
     '|\x1B\\][^\x07\x1B]*(?:\x07|\x1B\\\\)'
-    '|\x1B[@-Z\\\\-_]',
+    '|\x1B[ -/]*[0-Z\\\\-~]',
   );
 
   /// Plain text for comparing command output without changing its display.

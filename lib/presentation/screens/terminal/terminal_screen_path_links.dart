@@ -62,6 +62,9 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
             shownRows: _terminalViewKey.currentState?.renderTerminal.shownRows,
           )
         : <CellOffset>[offset];
+    // Nearby cells mostly share one text, so look for its links once.
+    String? searchedText;
+    TerminalLinkMatches? linkMatches;
     for (final candidateOffset in candidateOffsets) {
       final trackedHyperlink = _terminalHyperlinkTracker?.resolveLinkAt(
         candidateOffset,
@@ -80,7 +83,10 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       // Use the cross-rendered-line snapshot (the same one that reconstructs
       // wrapped file paths) so a URL split across a program's bordered TUI
       // lines is rejoined before detection.
-      final linkSnapshot = _buildTerminalPathTapSnapshot(row);
+      final linkSnapshot = _buildTerminalPathTapSnapshot(
+        row,
+        margin: resolveTerminalLineScanRows(_terminal.buffer.viewWidth),
+      );
       if (linkSnapshot == null) {
         continue;
       }
@@ -95,8 +101,16 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       }
       final textOffset =
           linkSnapshot.rowStarts[rowIndex] + rowColumnOffsets[column];
-      final detectedLink = detectTerminalLinkAtTextOffset(
-        linkSnapshot.text,
+      if (linkMatches == null || !identical(searchedText, linkSnapshot.text)) {
+        searchedText = linkSnapshot.text;
+        linkMatches = detectTerminalLinkMatches(
+          linkSnapshot.text,
+          cutStart: linkSnapshot.cutStart,
+          cutEnd: linkSnapshot.cutEnd,
+        );
+      }
+      final detectedLink = resolveTerminalLinkAtTextOffset(
+        linkMatches,
         textOffset,
       );
       if (detectedLink != null) {
@@ -190,7 +204,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   }
 
   String? _detectTerminalFilePathInSnapshotAtCell(
-    _TerminalPathTapSnapshot pathSnapshot,
+    TerminalPathTapSnapshot pathSnapshot,
     CellOffset offset,
   ) {
     final row = offset.y.clamp(0, _terminal.buffer.height - 1);
@@ -234,8 +248,6 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     return null;
   }
 
-  static const _maxTerminalPathCacheEntries = 256;
-
   int _terminalPathSnapshotRowSignature(
     Buffer buffer,
     int signatureStartRow,
@@ -261,9 +273,27 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     return hash;
   }
 
-  /// Starts a scan that several [_buildTerminalPathTapSnapshot] calls can share
-  /// for as long as the buffer does not change.
-  _TerminalPathScan _startTerminalPathScan() {
+  /// The rows to read around [row] for the paths or links in it.
+  ///
+  /// These are the shown rows, at least [margin] rows and a few more. Every
+  /// shown row gets the same ones, so they agree on what is in a long line.
+  ({int first, int last}) _terminalPathRowsToRead(int row, {int? margin}) {
+    final shownRows = _terminalViewKey.currentState?.renderTerminal.shownRows;
+    return resolveTerminalScanRange(
+      firstRow: min(row, shownRows?.first ?? row),
+      lastRow: max(row, shownRows?.last ?? row),
+      lineCount: _terminal.buffer.height,
+      margin: margin ?? maxTerminalPathContinuationLines,
+    );
+  }
+
+  /// Starts a scan of [rows] that several [_buildTerminalPathTapSnapshot] calls
+  /// can share for as long as the buffer does not change.
+  ///
+  /// A soft-wrapped line can be as long as the scrollback, so this limits how
+  /// much of it is read. The start of a path over several lines can be further
+  /// back.
+  _TerminalPathScan _startTerminalPathScan(({int first, int last}) rows) {
     final buffer = _terminal.buffer;
     final lineSnapshots = <int, ({String text, List<int> columnOffsets})>{};
     ({String text, List<int> columnOffsets}) lineSnapshotAt(int lineIndex) =>
@@ -275,29 +305,41 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
           ),
         );
     return (
+      rows: rows,
       lineSnapshotAt: lineSnapshotAt,
       rowRanges: TerminalPathRowRangeScan(
         lineCount: buffer.height,
+        firstRow: rows.first,
+        firstContextRow: max(
+          0,
+          rows.first - resolveTerminalLineScanRows(buffer.viewWidth),
+        ),
+        lastRow: rows.last,
         isWrappedAt: (lineIndex) => buffer.lines[lineIndex].isWrapped,
         lineTextAt: (lineIndex) => lineSnapshotAt(lineIndex).text,
       ),
     );
   }
 
-  _TerminalPathTapSnapshot? _buildTerminalPathTapSnapshot(
+  /// Reads the text that a path or link in [row] can span, from [scan] or from
+  /// a new one with [margin] rows around the screen.
+  TerminalPathTapSnapshot? _buildTerminalPathTapSnapshot(
     int row, {
     _TerminalPathScan? scan,
+    int? margin,
   }) {
     final buffer = _terminal.buffer;
     if (row < 0 || row >= buffer.height) {
       return null;
     }
 
+    final rows = scan?.rows ?? _terminalPathRowsToRead(row, margin: margin);
+
     // Locate the canonical start of the wrapped-line group so that all rows
     // in the group share the same cache key.
-    var cacheKey = row;
-    while (cacheKey > 0 && buffer.lines[cacheKey].isWrapped) {
-      cacheKey--;
+    var groupStart = row;
+    while (groupStart > rows.first && buffer.lines[groupStart].isWrapped) {
+      groupStart--;
     }
 
     // Local resizes reflow the buffer without notifying content listeners.
@@ -313,61 +355,59 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       _terminalPathSnapshotCache.clear();
     }
 
-    final cached = _terminalPathSnapshotCache[cacheKey];
-    if (cached != null &&
-        cached.rowSignature ==
-            _terminalPathSnapshotRowSignature(
-              buffer,
-              cached.signatureStartRow,
-              cached.signatureEndRow,
-              cached.startRow,
-              cached.endRow,
-            )) {
-      return cached.snapshot;
+    // Scrolling moves the rows to read. What was found whole stays the same.
+    for (final isCut in const [false, true]) {
+      final cached =
+          _terminalPathSnapshotCache[isCut ? (groupStart, rows) : groupStart];
+      if (cached != null &&
+          cached.rowSignature ==
+              _terminalPathSnapshotRowSignature(
+                buffer,
+                cached.signatureStartRow,
+                cached.signatureEndRow,
+                cached.startRow,
+                cached.endRow,
+              )) {
+        return cached.snapshot;
+      }
     }
 
-    final (:lineSnapshotAt, :rowRanges) = scan ?? _startTerminalPathScan();
+    final (:lineSnapshotAt, :rowRanges, rows: _) =
+        scan ?? _startTerminalPathScan(rows);
     final rowRange = rowRanges.resolve(row);
     final startRow = rowRange.startRow;
     final endRow = rowRange.endRow;
     final signatureStartRow = rowRange.signatureStartRow;
     final signatureEndRow = rowRange.signatureEndRow;
 
-    final builder = StringBuffer();
-    final rowStarts = <int>[];
-    final columnOffsets = <List<int>>[];
-    for (var lineIndex = startRow; lineIndex <= endRow; lineIndex++) {
-      rowStarts.add(builder.length);
-      final lineSnapshot = lineSnapshotAt(lineIndex);
-      builder.write(lineSnapshot.text);
-      columnOffsets.add(lineSnapshot.columnOffsets);
-      if (lineIndex < endRow && !buffer.lines[lineIndex + 1].isWrapped) {
-        builder.write('\n');
-      }
-    }
-
-    final snapshot = (
-      text: builder.toString(),
-      startRow: startRow,
-      rowStarts: rowStarts,
-      columnOffsets: columnOffsets,
-    );
-    if (_terminalPathSnapshotCache.length >= _maxTerminalPathCacheEntries) {
-      _terminalPathSnapshotCache.remove(_terminalPathSnapshotCache.keys.first);
-    }
-    _terminalPathSnapshotCache[cacheKey] = (
+    final snapshot = buildTerminalPathTapSnapshot(
       startRow: startRow,
       endRow: endRow,
-      signatureStartRow: signatureStartRow,
-      signatureEndRow: signatureEndRow,
-      rowSignature: _terminalPathSnapshotRowSignature(
-        buffer,
-        signatureStartRow,
-        signatureEndRow,
-        startRow,
-        endRow,
+      cutStart: rowRange.cutStart,
+      cutEnd: rowRange.cutEnd,
+      isWrappedAt: (lineIndex) => buffer.lines[lineIndex].isWrapped,
+      lineSnapshotAt: lineSnapshotAt,
+    );
+    _terminalPathSnapshotCache.add(
+      snapshot.cutStart || snapshot.cutEnd ? (groupStart, rows) : groupStart,
+      (
+        startRow: startRow,
+        endRow: endRow,
+        signatureStartRow: signatureStartRow,
+        signatureEndRow: signatureEndRow,
+        rowSignature: _terminalPathSnapshotRowSignature(
+          buffer,
+          signatureStartRow,
+          signatureEndRow,
+          startRow,
+          endRow,
+        ),
+        snapshot: snapshot,
       ),
-      snapshot: snapshot,
+      size: max(
+        snapshot.text.length,
+        snapshot.columnOffsets.length * buffer.viewWidth,
+      ),
     );
     return snapshot;
   }
@@ -901,7 +941,9 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     final underlines =
         <({String path, TerminalTextUnderline underline, Rect touchRect})>[];
     final buffer = _terminal.buffer;
-    final scan = _startTerminalPathScan();
+    final scan = _startTerminalPathScan(
+      _terminalPathRowsToRead(rowRange.first),
+    );
     var row = rowRange.first;
     while (row <= rowRange.last) {
       // Skip single, non-wrapped rows that contain no path-like characters.
@@ -1026,21 +1068,29 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   }
 
   _TerminalPathSnapshotAnalysis _analyzeTerminalPathSnapshot(
-    _TerminalPathTapSnapshot pathSnapshot,
+    TerminalPathTapSnapshot pathSnapshot,
   ) {
-    final cached = _terminalPathAnalysisCache[pathSnapshot.text];
+    final cacheKey = pathSnapshot.cutStart || pathSnapshot.cutEnd
+        ? (pathSnapshot.text, pathSnapshot.cutStart, pathSnapshot.cutEnd)
+        : pathSnapshot.text;
+    final cached = _terminalPathAnalysisCache[cacheKey];
     if (cached != null) return cached;
     final normalizedSnapshot = normalizeTerminalFilePathDetectionText(
       pathSnapshot.text,
     );
     final analysis = (
-      detectedPaths: detectTerminalFilePathMatches(normalizedSnapshot),
+      detectedPaths: detectTerminalFilePathMatches(
+        normalizedSnapshot,
+        cutStart: pathSnapshot.cutStart,
+        cutEnd: pathSnapshot.cutEnd,
+      ),
       normalizedSnapshot: normalizedSnapshot,
     );
-    if (_terminalPathAnalysisCache.length >= _maxTerminalPathCacheEntries) {
-      _terminalPathAnalysisCache.remove(_terminalPathAnalysisCache.keys.first);
-    }
-    _terminalPathAnalysisCache[pathSnapshot.text] = analysis;
+    _terminalPathAnalysisCache.add(
+      cacheKey,
+      analysis,
+      size: pathSnapshot.text.length,
+    );
     return analysis;
   }
 
@@ -1064,7 +1114,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   List<({String path, String text, int startColumn, int endColumn})>
   _resolveInteractiveTerminalPathSegmentsInSnapshotRow(
     int row, {
-    required _TerminalPathTapSnapshot pathSnapshot,
+    required TerminalPathTapSnapshot pathSnapshot,
     required _TerminalPathSnapshotAnalysis snapshotAnalysis,
   }) {
     final rowIndex = row - pathSnapshot.startRow;
@@ -1143,26 +1193,46 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     return segments;
   }
 
-  ({String text, int cursorOffset})? _buildWrappedTerminalCommandSnapshot() {
+  /// Reads the soft-wrapped line that the cursor is on.
+  ///
+  /// It can fill the scrollback, so only the part around the cursor is read,
+  /// unless [wholeLine] is set. A review of inserted text needs the whole line,
+  /// because a quote anywhere before the cursor changes what the shell runs.
+  ({String text, int cursorOffset})? _buildWrappedTerminalCommandSnapshot({
+    bool wholeLine = false,
+  }) {
     final buffer = _terminal.buffer;
     final row = buffer.absoluteCursorY;
     if (row < 0 || row >= buffer.height) {
       return null;
     }
 
+    final maxRows = wholeLine
+        ? buffer.height
+        : resolveTerminalCommandScanRows(buffer.viewWidth);
     var startRow = row;
-    while (startRow > 0 && buffer.lines[startRow].isWrapped) {
-      startRow--;
+    var startColumn = 0;
+    if (wholeLine) {
+      while (startRow > 0 && buffer.lines[startRow].isWrapped) {
+        startRow--;
+      }
+    } else {
+      (row: startRow, column: startColumn) = _resolveTerminalCommandStart(
+        row,
+        maxRows,
+      );
     }
-
     var endRow = row;
-    while (endRow + 1 < buffer.height && buffer.lines[endRow + 1].isWrapped) {
+    while (endRow + 1 < buffer.height &&
+        endRow - row < maxRows &&
+        buffer.lines[endRow + 1].isWrapped) {
       endRow++;
     }
 
     final builder = StringBuffer();
     final cursorColumn = buffer.cursorX.clamp(0, buffer.viewWidth);
     var cursorOffset = 0;
+    var skipped = 0;
     for (var lineIndex = startRow; lineIndex <= endRow; lineIndex++) {
       final lineSnapshot = _buildTerminalLineSnapshot(
         buffer.lines[lineIndex],
@@ -1170,6 +1240,9 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
         preserveTrailingPadding: lineIndex < endRow,
         preserveOffset: lineIndex == row ? cursorColumn : 0,
       );
+      if (lineIndex == startRow) {
+        skipped = lineSnapshot.columnOffsets[startColumn];
+      }
       if (lineIndex == row) {
         cursorOffset =
             builder.length + lineSnapshot.columnOffsets[cursorColumn];
@@ -1177,7 +1250,50 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
       builder.write(lineSnapshot.text);
     }
 
-    return (text: builder.toString(), cursorOffset: cursorOffset);
+    return (
+      text: builder.toString().substring(skipped),
+      cursorOffset: cursorOffset - skipped,
+    );
+  }
+
+  /// Resolves where to start reading the line that the cursor in [cursorRow]
+  /// is on.
+  ///
+  /// The prompt can follow output that did not end its line, and that line can
+  /// fill the scrollback. Only the end of one that long is read. Completions
+  /// recognize the prompt by all the text before the typed command, so the
+  /// start must not move while someone types or turns the screen: it is held by
+  /// an anchor, which follows its cell when the lines wrap anew. That can put
+  /// it in the middle of a row.
+  ({int row, int column}) _resolveTerminalCommandStart(
+    int cursorRow,
+    int maxRows,
+  ) {
+    final buffer = _terminal.buffer;
+    final anchor = _terminalCommandStartAnchor;
+    var row = cursorRow;
+    var isLineStart = false;
+    while (cursorRow - row <= maxRows * 3) {
+      final line = buffer.lines[row];
+      if (cursorRow - row >= maxRows ~/ 2 && identical(line, anchor?.line)) {
+        return (row: row, column: min(anchor!.x, buffer.viewWidth));
+      }
+      isLineStart = row == 0 || !line.isWrapped;
+      if (isLineStart) {
+        break;
+      }
+      row--;
+    }
+
+    if (!isLineStart || cursorRow - row > maxRows * 2) {
+      row = cursorRow - maxRows;
+    }
+    // A nearer line start stays within reach while a command is typed.
+    if (cursorRow - row >= maxRows) {
+      anchor?.dispose();
+      _terminalCommandStartAnchor = buffer.createAnchor(0, row);
+    }
+    return (row: row, column: 0);
   }
 
   String? _terminalTextBeforeCursor() {

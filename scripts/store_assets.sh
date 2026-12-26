@@ -612,14 +612,20 @@ ensure_canonical_output_name() {
 
 restore_current_release_if_present() {
   local repo="$1"
-  if gh release view "$RELEASE_TAG" --repo "$repo" >/dev/null 2>&1; then
-    echo "Restoring current $RELEASE_TAG release before partial generation..."
-    if ! cmd_download --repo "$repo"; then
-      echo "warning: could not restore current $RELEASE_TAG release; continuing with local media only" >&2
-    fi
-  else
-    echo "No existing $RELEASE_TAG release found; packaging whatever media is local."
+  local assets
+  if ! assets="$(gh release view "$RELEASE_TAG" --repo "$repo" --json assets --jq '.assets[].name' 2>&1)"; then
+    [ "$assets" = 'release not found' ] || fail "Could not look up the $RELEASE_TAG release: $assets"
+    assets=''
   fi
+  # An upload that stops halfway leaves the release without its archive.
+  if ! grep -Fxq "$ASSET_NAME" <<<"$assets"; then
+    echo "No archive in the $RELEASE_TAG release; packaging whatever media is local."
+    return 0
+  fi
+  echo "Restoring current $RELEASE_TAG release before partial generation..."
+  # Going on without it would replace the release with an incomplete archive.
+  cmd_download --repo "$repo" ||
+    fail "Could not restore the current $RELEASE_TAG release. To replace it, publish with --generate all --platform both"
 }
 
 cmd_publish() {

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:monkeyssh/data/database/database.dart';
@@ -23,8 +24,10 @@ import 'package:monkeyssh/domain/services/host_setup_checklist_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_offer_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/recording_diagnostics_logger.dart';
+import '../../helpers/test_fixtures.dart';
 
 const _publicKeyA =
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK a';
@@ -1575,6 +1578,69 @@ void main() {
       expect(importedPreferences.startInYoloMode, isTrue);
     });
 
+    group('CLI launch preferences in the running app', () {
+      late ProviderContainer container;
+
+      Future<Host> importHost(HostRepository hosts) async {
+        final settings = SettingsService(db);
+        await settings.preload();
+        container = ProviderContainer(
+          overrides: [
+            databaseProvider.overrideWithValue(db),
+            settingsServiceProvider.overrideWithValue(settings),
+            keyRepositoryProvider.overrideWithValue(keyRepository),
+            hostRepositoryProvider.overrideWithValue(hosts),
+            activeSessionsProvider.overrideWith(TestActiveSessionsNotifier.new),
+          ],
+        );
+        addTearDown(container.dispose);
+        return container
+            .read(secureTransferServiceProvider)
+            .importHostPayload(
+              TransferPayload(
+                type: TransferPayloadType.host,
+                schemaVersion: 1,
+                createdAt: DateTime.utc(2026),
+                data: {
+                  'host': {
+                    'label': 'Imported Host',
+                    'hostname': 'imported.example.com',
+                    'port': 22,
+                    'username': 'root',
+                  },
+                  'hostCliLaunchPreferences': const HostCliLaunchPreferences(
+                    startInYoloMode: true,
+                  ).toJson(),
+                },
+              ),
+            );
+      }
+
+      test('are those of the imported host', () async {
+        final imported = await importHost(hostRepository);
+
+        final preferences = await container
+            .read(hostCliLaunchPreferencesServiceProvider)
+            .getPreferencesForHost(imported.id);
+        expect(preferences.startInYoloMode, isTrue);
+      });
+
+      test('are unchanged by an import that fails', () async {
+        // The import fails after it has written the preferences.
+        await expectLater(
+          importHost(_ForgetfulHostRepository(db, encryptionService)),
+          throwsFormatException,
+        );
+
+        // The next host may get the ID the import had used.
+        expect(await hostRepository.getAll(), isEmpty);
+        final preferences = await container
+            .read(hostCliLaunchPreferencesServiceProvider)
+            .getPreferencesForHost(1);
+        expect(preferences.isEmpty, isTrue);
+      });
+    });
+
     test(
       'marks imported auto-connect commands for review before first run',
       () async {
@@ -3087,4 +3153,12 @@ class _KnownHostFixture {
     'firstSeen': firstSeen.toIso8601String(),
     'lastSeen': lastSeen.toIso8601String(),
   };
+}
+
+/// Stores hosts but never finds them again.
+class _ForgetfulHostRepository extends HostRepository {
+  _ForgetfulHostRepository(super.db, super.encryptionService);
+
+  @override
+  Future<Host?> getById(int id) async => null;
 }

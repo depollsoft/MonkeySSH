@@ -4,7 +4,7 @@ import 'package:test/test.dart';
 import 'package:xterm/xterm.dart';
 
 @GenerateNiceMocks([MockSpec<EscapeHandler>()])
-import 'parser_test.mocks.dart';
+import 'parser_cases.mocks.dart';
 
 void registerEscapeParserTests() {
   group('EscapeParser', () {
@@ -79,6 +79,38 @@ void registerEscapeParserTests() {
           verifyNever(parser.handler.sendPrimaryDeviceAttributes());
           verify(parser.handler.unknownCSI('c'.codeUnitAt(0)));
         }
+      });
+
+      test('a private or intermediate form does not run the plain sequence',
+          () {
+        for (final sequence in [
+          '\x1b[?2;1;0S', // XTSMGRAPHICS, not SU
+          '\x1b[>1T', // XTRMTITLE, not SD
+          '\x1b[?7r', // XTRESTORE, not DECSTBM
+          '\x1b[>4;1f', // XTFMTKEYS, not HVP
+          '\x1b[>4g', // XTQFMTKEYS, not TBC
+          '\x1b[2 @', // SL, not ICH
+          '\x1b[2 A', // SR, not CUU
+          '\x1b[1#P', // XTPUSHCOLORS, not DCH
+          '\x1b[18;1;20;9;7\$t', // DECRARA, not a window operation
+          '\x1b[?18t', // not a request for the terminal size
+          '\x1b[>4h',
+          '\x1b[1 c',
+        ]) {
+          final handler = MockEscapeHandler();
+          EscapeParser(handler).write(sequence);
+          verify(
+            handler.unknownCSI(sequence.codeUnitAt(sequence.length - 1)),
+          ).called(1);
+          verifyNoMoreInteractions(handler);
+        }
+      });
+
+      test('DECSED and DECSEL erase like ED and EL', () {
+        final parser = EscapeParser(MockEscapeHandler());
+        parser.write('\x1b[?2J\x1b[?1K');
+        verify(parser.handler.eraseDisplay());
+        verify(parser.handler.eraseLineLeft());
       });
     });
 

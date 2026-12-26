@@ -3049,6 +3049,615 @@ void registerTerminalScreenSelectionTests() {
       });
     });
 
+    group('lines wrapped over thousands of rows', () {
+      // One line of minified JSON that fills the scrollback.
+      const columns = 40;
+      const lineCount = 10000;
+      final json =
+          '{"name":"pkg","path":"lib/src/index.js","v":"1.2.3"},' * 8000;
+      String rowText(int row) =>
+          json.substring(row * columns, (row + 1) * columns);
+
+      for (final firstShown in [0, 5000, lineCount - 40]) {
+        test('reads only the rows around row $firstShown', () {
+          final lastShown = firstShown + 39;
+          final scan = resolveTerminalScanRange(
+            firstRow: firstShown,
+            lastRow: lastShown,
+            lineCount: lineCount,
+          );
+          final readRows = <int>{};
+          var wrapChecks = 0;
+          for (final row in [firstShown, firstShown + 20, lastShown]) {
+            final range = resolveTerminalPathSnapshotRowRange(
+              firstRow: scan.first,
+              lastRow: scan.last,
+              lineCount: lineCount,
+              row: row,
+              isWrappedAt: (i) {
+                wrapChecks++;
+                return i > 0;
+              },
+              lineTextAt: (i) {
+                readRows.add(i);
+                return rowText(i);
+              },
+            );
+            expect((range.startRow, range.endRow), (scan.first, scan.last));
+          }
+          expect(scan.first, lessThanOrEqualTo(max(0, firstShown - 128)));
+          expect(
+            scan.last,
+            greaterThanOrEqualTo(min(lineCount - 1, lastShown + 128)),
+          );
+          // 40 shown rows, 128 either side, and up to 64 for the step.
+          expect(readRows.length, lessThanOrEqualTo(40 + 2 * (128 + 64)));
+          expect(wrapChecks, lessThanOrEqualTo(3 * 2 * (40 + 2 * (128 + 64))));
+        });
+      }
+
+      test('keeps the rows to read while scrolling a little', () {
+        final ranges = {
+          for (var row = 5000; row < 5064; row++)
+            resolveTerminalScanRange(
+              firstRow: row,
+              lastRow: row + 39,
+              lineCount: lineCount,
+            ),
+        };
+        expect(ranges.length, lessThanOrEqualTo(3));
+      });
+
+      List<({String path, int start, int end})> detectInCut(
+        String text,
+        int start,
+        int end,
+      ) => [
+        for (final match in detectTerminalFilePathMatches(
+          normalizeTerminalFilePathDetectionText(text.substring(start, end)),
+          cutStart: start > 0,
+          cutEnd: end < text.length,
+        ))
+          (
+            path: match.path,
+            start: match.start + start,
+            end: match.end + start,
+          ),
+      ];
+
+      test('finds the same paths in a cut text, and never a part of one', () {
+        final random = Random(7);
+        final text = StringBuffer();
+        const separators = [' ', '"', "'", ' - ', ',', ': ', '":"', '=', ';'];
+        while (text.length < 12000) {
+          final names = [
+            for (var i = 0; i <= random.nextInt(5); i++)
+              'n${random.nextInt(9999)}',
+          ];
+          text
+            ..write(const ['', '/', './', '~/', 'C:/'][random.nextInt(5)])
+            ..write(names.join('/'))
+            ..write(random.nextBool() ? '.dart' : '')
+            ..write(separators[random.nextInt(separators.length)]);
+        }
+        final full = text.toString();
+        final all = detectInCut(full, 0, full.length);
+        expect(all.length, greaterThan(300));
+        for (var i = 0; i < 400; i++) {
+          final start = random.nextInt(full.length - 4000);
+          final end = start + 2500 + random.nextInt(1500);
+          final found = detectInCut(full, start, end);
+          expect(all.toSet().containsAll(found), isTrue, reason: '$start $end');
+          expect(
+            found,
+            containsAll(
+              all.where((m) => m.start > start + 1024 && m.end < end - 1024),
+            ),
+            reason: '$start $end',
+          );
+        }
+      });
+
+      test('finds no path that touches a cut', () {
+        const text = 'open /srv/app/config/main.yaml now';
+        final start = text.indexOf('config');
+        expect(detectInCut(text, start - 1, text.length), isEmpty);
+        expect(detectInCut(text, 0, start), isEmpty);
+        expect(detectInCut(text, 0, start + 9), isEmpty);
+        expect(
+          detectInCut(text, 2, text.length - 1).single.path,
+          '/srv/app/config/main.yaml',
+        );
+      });
+
+      test('finds the same paths in cut text with wide characters', () {
+        const names = ['日本語', '写真', 'über', '👩‍💻', '🎉', 'plain', 'e\u0301t'];
+        final random = Random(11);
+        final text = StringBuffer();
+        while (text.length < 9000) {
+          text
+            ..write(const ['/', '~/', './'][random.nextInt(3)])
+            ..write(
+              [
+                for (var i = 0; i <= random.nextInt(4); i++)
+                  names[random.nextInt(names.length)],
+              ].join('/'),
+            )
+            ..write(random.nextBool() ? '.dart ' : ' 🎉 ');
+        }
+        final full = text.toString();
+        final all = detectInCut(full, 0, full.length);
+        expect(all.length, greaterThan(200));
+        for (var i = 0; i < 100; i++) {
+          // Also between the two halves of an emoji.
+          final start = random.nextInt(4000);
+          final end = start + 3000 + random.nextInt(1500);
+          final found = detectInCut(full, start, end);
+          expect(all.toSet().containsAll(found), isTrue, reason: '$start $end');
+          expect(
+            found,
+            containsAll(
+              all.where((m) => m.start > start + 1024 && m.end < end - 1024),
+            ),
+            reason: '$start $end',
+          );
+        }
+      });
+
+      test('finds no link that touches a cut', () {
+        const url =
+            'https://id.example.com/login?next=https://app.example.com/';
+        const text = 'open $url now';
+        final nested = text.indexOf('https://app');
+        String? linkAt(int offset, int start, int end) =>
+            resolveTerminalLinkAtTextOffset(
+              detectTerminalLinkMatches(
+                text.substring(start, end),
+                cutStart: start > 0,
+                cutEnd: end < text.length,
+              ),
+              offset - start,
+            )?.uri.toString();
+
+        expect(linkAt(nested + 5, 0, text.length), url);
+        expect(linkAt(nested + 5, 2, text.length - 1), url);
+        // The rest of the link alone reads as another complete one.
+        expect(linkAt(nested + 5, nested, text.length), isNull);
+        expect(linkAt(nested + 5, nested - 4, text.length), isNull);
+        expect(linkAt(nested - 2, 0, nested), isNull);
+      });
+
+      test('finds paths and links between other kinds of spaces', () {
+        // The patterns end a path and a link at any of these.
+        for (final space in ['\u00a0', '\u2003', '\u202f', '\u3000', '\t']) {
+          final paths = detectTerminalFilePathMatches(
+            normalizeTerminalFilePathDetectionText(
+              'left${space}lib/main.dart${space}right',
+            ),
+            cutStart: true,
+            cutEnd: true,
+          );
+          expect(paths.map((match) => match.path), ['lib/main.dart']);
+          final (
+            :links,
+            originalToNormalizedOffsets: _,
+          ) = detectTerminalLinkMatches(
+            'left${space}https://example.com/a${space}right',
+            cutStart: true,
+            cutEnd: true,
+          );
+          expect(links.single.uri.toString(), 'https://example.com/a');
+        }
+      });
+
+      test('looks behind a border for the rest of a word', () {
+        for (final (text, paths) in [
+          ('│ /q/end.dart │', <String>[]),
+          ('  | /q/end.dart  █', <String>[]),
+          ('│ /q/end.dart /srv/a.txt /p/q │', ['/srv/a.txt']),
+        ]) {
+          expect(
+            detectTerminalFilePathMatches(
+              normalizeTerminalFilePathDetectionText(text),
+              cutStart: true,
+              cutEnd: true,
+            ).map((match) => match.path),
+            paths,
+            reason: text,
+          );
+        }
+      });
+
+      test('a leading border separates a URL at a clipped start', () {
+        const url = 'https://example.com/a';
+        for (final border in ['\u2502', '\u2588']) {
+          final text = '$border$url$border';
+          final matches = detectTerminalLinkMatches(text, cutStart: true);
+          expect(
+            resolveTerminalLinkAtTextOffset(matches, 1)?.uri.toString(),
+            url,
+          );
+          expect(
+            resolveTerminalLinkAtTextOffset(
+              matches,
+              url.length,
+            )?.uri.toString(),
+            url,
+          );
+          expect(resolveTerminalLinkAtTextOffset(matches, 0), isNull);
+          expect(
+            resolveTerminalLinkAtTextOffset(matches, url.length + 1),
+            isNull,
+          );
+        }
+      });
+
+      test('finds links between borders and blocks', () {
+        for (final border in ['│', '█']) {
+          final (
+            :links,
+            originalToNormalizedOffsets: _,
+          ) = detectTerminalLinkMatches(
+            'left${border}https://example.com/a${border}right',
+            cutStart: true,
+            cutEnd: true,
+          );
+          expect(links.single.uri.toString(), 'https://example.com/a');
+        }
+      });
+    });
+
+    group('a read that stops early', () {
+      /// The paths and links in the text around [row], and the cells of each.
+      ///
+      /// Reads the line in [row] from [firstRow], the lines before it from
+      /// [firstContextRow], and nothing after [lastRow], or uses [range].
+      ({Set<String> found, int startRow, int endRow, bool isWhole}) read(
+        Terminal terminal,
+        int row, {
+        int firstRow = 0,
+        int firstContextRow = 0,
+        int? lastRow,
+        TerminalPathSnapshotRowRange? range,
+      }) {
+        final lines = terminal.buffer.lines;
+        ({String text, List<int> columnOffsets}) lineSnapshotAt(int i) {
+          expect(i, inInclusiveRange(firstContextRow, lastRow ?? i));
+          return buildTerminalLineSnapshot(
+            lines[i],
+            terminal.viewWidth,
+            preserveTrailingPadding: false,
+          );
+        }
+
+        bool isWrappedAt(int i) => lines[i].isWrapped;
+        range ??= resolveTerminalPathSnapshotRowRange(
+          row: row,
+          lineCount: lines.length,
+          firstRow: firstRow,
+          firstContextRow: firstContextRow,
+          lastRow: lastRow,
+          isWrappedAt: isWrappedAt,
+          lineTextAt: (i) => lineSnapshotAt(i).text,
+        );
+        final snapshot = buildTerminalPathTapSnapshot(
+          startRow: range.startRow,
+          endRow: range.endRow,
+          cutStart: range.cutStart,
+          cutEnd: range.cutEnd,
+          isWrappedAt: isWrappedAt,
+          lineSnapshotAt: lineSnapshotAt,
+        );
+        String cell(int offset) {
+          final row = snapshot.rowStarts.lastIndexWhere((s) => s <= offset);
+          return '${snapshot.startRow + row}:'
+              '${offset - snapshot.rowStarts[row]}';
+        }
+
+        return (
+          startRow: range.startRow,
+          endRow: range.endRow,
+          isWhole: !range.cutStart && !range.cutEnd,
+          found: {
+            for (final match in detectTerminalFilePathMatches(
+              normalizeTerminalFilePathDetectionText(snapshot.text),
+              cutStart: snapshot.cutStart,
+              cutEnd: snapshot.cutEnd,
+            ))
+              '${match.path} ${cell(match.start)} ${cell(match.end - 1)}',
+            for (final link in detectTerminalLinkMatches(
+              snapshot.text,
+              cutStart: snapshot.cutStart,
+              cutEnd: snapshot.cutEnd,
+            ).links)
+              '${link.uri} ${cell(link.start)} ${cell(link.end - 1)}',
+          },
+        );
+      }
+
+      Terminal show(Iterable<String> lines, {required int width}) =>
+          Terminal(maxLines: 5000)
+            ..resize(width, 10)
+            ..write(lines.join('\r\n'));
+
+      test('does not take the rest of a link for a path', () {
+        // The link starts at row 63 and is joined up to its 128th line. The
+        // rows after that stand alone.
+        final terminal = show([
+          for (var i = 0; i < 63; i++) '',
+          '│ https://example.com/oauth?state=seed00 │',
+          for (var i = 1; i < 100; i++)
+            '│ frag${i.toString().padLeft(3, '0')}abcdef │',
+          for (var i = 100; i < 140; i++) '│ /seg/part │',
+        ], width: 60);
+        const row = 202;
+        final whole = read(terminal, row);
+        expect((whole.startRow, whole.endRow), (row, row));
+        expect(whole.found, {'/seg/part $row:2 $row:10'});
+
+        // These are the rows that the terminal reads around row 202.
+        final scan = resolveTerminalScanRange(
+          firstRow: row,
+          lastRow: row,
+          lineCount: terminal.buffer.height,
+        );
+        expect(scan.first, 64);
+        final context = scan.first - resolveTerminalLineScanRows(60);
+        expect(
+          read(
+            terminal,
+            row,
+            firstRow: scan.first,
+            firstContextRow: max(0, context),
+            lastRow: scan.last,
+          ).found,
+          whole.found,
+        );
+        // And none of the context before them.
+        for (final row in [163, 190, 191, 202]) {
+          expect(
+            read(terminal, row, firstRow: 64, firstContextRow: 64).found,
+            isEmpty,
+            reason: 'row $row',
+          );
+        }
+      });
+
+      test('a soft wrap can start the scan on a URL border', () {
+        const url = 'https://example.com/a';
+        final blocks = '\u2588' * 40;
+        final terminal = show(['$blocks\u2502$url\u2502'], width: 40);
+        final clipped = read(terminal, 1, firstRow: 1, firstContextRow: 1);
+        expect(clipped.isWhole, isFalse);
+        expect(clipped.found, contains('$url 1:1 1:${url.length}'));
+      });
+
+      test('does not take the rest of a path in a wide box for a path', () {
+        // Each line of the box is wrapped over four rows.
+        const width = 20;
+        final terminal = show([
+          '│ ${'/root/base'.padRight(70)} │',
+          for (var i = 1; i < 79; i++) '│ ${'/p$i/q'.padRight(70)} │',
+          '│ ${'/file/end.dart'.padRight(70)} │',
+        ], width: width);
+        final path = [
+          '/root/base',
+          for (var i = 1; i < 79; i++) '/p$i/q',
+          '/file/end.dart',
+        ].join();
+        expect(path.length, lessThan(1024));
+        expect(terminal.buffer.height, 320);
+
+        const row = 316;
+        final whole = read(terminal, row).found;
+        expect(whole, {'$path 0:2 316:15'});
+        final scan = resolveTerminalScanRange(
+          firstRow: 310,
+          lastRow: 319,
+          lineCount: 320,
+        );
+        expect(scan.first, greaterThan(64));
+        for (final (context, found) in [
+          (max(0, scan.first - resolveTerminalLineScanRows(width)), whole),
+          (scan.first, isEmpty),
+          (4, isEmpty),
+          (1, isEmpty),
+        ]) {
+          expect(
+            read(
+              terminal,
+              row,
+              firstRow: scan.first,
+              firstContextRow: context,
+              lastRow: scan.last,
+            ).found,
+            found,
+            reason: 'from row $context',
+          );
+        }
+      });
+
+      test('keeps a path at the start of a line without spaces', () {
+        // The line goes on after what is read, but its first word does not.
+        final line = '/srv/app/main.dart;${'c0ffee' * 100}';
+        for (final (row, lines) in [
+          (0, [line]),
+          (1, ['done', line]),
+        ]) {
+          final terminal = show(lines, width: 20);
+          final found = {'/srv/app/main.dart $row:0 $row:17'};
+          expect(read(terminal, row).found, found);
+          expect(read(terminal, row, lastRow: 9).found, found);
+        }
+      });
+
+      test('does not decide on a next line that is read in part', () {
+        // `ccc/a.b` looks like a path of its own, and the whole line does not.
+        final terminal = show(['lib/b.dart', 'ccc/a.b/ddd/eee'], width: 7);
+        expect(terminal.buffer.lines[2].getText().trim(), 'ccc/a.b');
+        expect(read(terminal, 0).found, isEmpty);
+        expect(read(terminal, 0, lastRow: 2).found, isEmpty);
+      });
+
+      test('finds nothing that a whole read does not find', () {
+        final random = Random(29);
+        T pick<T>(List<T> values) => values[random.nextInt(values.length)];
+        String times(int count, String Function() part, [String gap = '']) =>
+            [for (var i = 0; i < count; i++) part()].join(gap);
+        String name() => pick([
+          ...['lib', 'src', 'n1', 'a', '..', '日本', '写真.png', 'über'],
+          ...['main.dart', 'end.dart', 'x.txt', '.git'],
+        ]);
+        String path() =>
+            pick(['', '', '/', '/', './', '~/', 'C:/']) +
+            times(1 + random.nextInt(pick([3, 12])), name, '/') +
+            pick(['', '', '', '/', ':12:5', ',']);
+        String link() =>
+            pick(['https://example.com', 'www.example.com/x?y=/z', 'file://']) +
+            times(random.nextInt(8), () => '/${name()}');
+        String word() => pick([
+          path,
+          path,
+          link,
+          () => 'c0ffee' * random.nextInt(9),
+          () => pick(['error', 'in', 'see', '-', r'$', '❯', '日本', '│', '|']),
+        ])();
+        String long() => pick([
+          () => path() + times(random.nextInt(30), () => pick(['/p/q', 'abc'])),
+          () => link() + times(random.nextInt(30), () => pick(['/p/q', 'abc'])),
+          () =>
+              times(random.nextInt(20), word, pick([' ', ' ', ',', ';', '"'])),
+        ])();
+
+        /// Text on its own, in a box that may be wider than the screen, or as a
+        /// list with one word to a line.
+        Iterable<String> block(int width) sync* {
+          switch (random.nextInt(3)) {
+            case 0:
+              yield pick(['', '❯ ', '- ', '│ ']) + long();
+            case 1:
+              final text = long();
+              final inner = pick([6, width - 4, width - 4, 2 * width + 5]);
+              final left = pick(['│ ', '│ ', '│', '| ', '']);
+              final right = pick([' │', ' │', ' █', '']);
+              for (var i = 0; i < text.length; i += inner) {
+                final end = min(text.length, i + inner);
+                yield '$left${text.substring(i, end).padRight(inner)}$right';
+              }
+            case 2:
+              final left = pick(['', '', '│ ', '  ']);
+              final entry = pick([path, () => '/seg/part', () => 'c0ffee']);
+              for (var i = random.nextInt(25); i > 0; i--) {
+                yield '$left${entry()}';
+              }
+          }
+        }
+
+        var foundWhole = 0;
+        var foundEarly = 0;
+        for (var i = 0; i < 150; i++) {
+          final width = pick([10, 20, 27, 40]);
+          final terminal = show([
+            for (var j = 0; j < 12; j++) ...block(width),
+          ], width: width);
+          final lines = terminal.buffer.lines;
+          for (var j = 0; j < 4; j++) {
+            final middle = random.nextInt(lines.length);
+            final firstRow = max(0, middle - random.nextInt(pick([3, 30])));
+            final context = max(0, firstRow - random.nextInt(pick([1, 40])));
+            final lastRow = min(
+              lines.length - 1,
+              middle + random.nextInt(pick([3, 30])),
+            );
+            // As in a refresh, where all shown rows share a scan.
+            final scan = TerminalPathRowRangeScan(
+              lineCount: lines.length,
+              firstRow: firstRow,
+              firstContextRow: context,
+              lastRow: lastRow,
+              isWrappedAt: (row) => lines[row].isWrapped,
+              lineTextAt: (row) => buildTerminalLineSnapshot(
+                lines[row],
+                width,
+                preserveTrailingPadding: false,
+              ).text,
+            );
+            for (var k = 0; k < 4; k++) {
+              final row = firstRow + random.nextInt(lastRow - firstRow + 1);
+              final reason =
+                  'screen $i row $row from $context/$firstRow to $lastRow';
+              final range = scan.resolve(row);
+              final whole = read(terminal, row);
+              final early = read(
+                terminal,
+                row,
+                firstContextRow: context,
+                lastRow: lastRow,
+                range: range,
+              );
+              expect(
+                early.found.difference(whole.found),
+                isEmpty,
+                reason: reason,
+              );
+              if (early.isWhole) {
+                // This is kept for other limits, too.
+                expect(
+                  (early.startRow, early.endRow, early.found.length),
+                  (whole.startRow, whole.endRow, whole.found.length),
+                  reason: reason,
+                );
+              }
+              expect(
+                range,
+                resolveTerminalPathSnapshotRowRange(
+                  row: row,
+                  lineCount: lines.length,
+                  firstRow: firstRow,
+                  firstContextRow: context,
+                  lastRow: lastRow,
+                  isWrappedAt: scan.isWrappedAt,
+                  lineTextAt: scan.lineTextAt,
+                ),
+                reason: reason,
+              );
+              foundWhole += whole.found.length;
+              foundEarly += early.found.length;
+            }
+          }
+        }
+        // Some reads stop within a path or link and some don't.
+        expect(foundEarly, greaterThan(500));
+        expect(foundWhole, greaterThan(foundEarly * 3 ~/ 2));
+      });
+    });
+
+    group('TerminalScanCache', () {
+      test('drops the oldest entries over its count or size', () {
+        final cache = TerminalScanCache<String, int>(maxEntries: 3, maxSize: 10)
+          ..add('a', 1, size: 2)
+          ..add('b', 2, size: 2)
+          ..add('c', 3, size: 2)
+          ..add('d', 4, size: 2);
+        expect([cache['a'], cache['b'], cache['d']], [null, 2, 4]);
+        expect((cache.length, cache.totalSize), (3, 6));
+
+        cache.add('e', 5, size: 7);
+        expect([cache['c'], cache['d'], cache['e']], [null, 4, 5]);
+        expect((cache.length, cache.totalSize), (2, 9));
+
+        // The newest entry stays even when it is over the limit alone.
+        cache.add('f', 6, size: 50);
+        expect((cache.length, cache.totalSize, cache['f']), (1, 50, 6));
+
+        cache.add('f', 7, size: 1);
+        expect((cache.length, cache.totalSize, cache['f']), (1, 1, 7));
+
+        cache.clear();
+        expect((cache.length, cache.totalSize, cache['f']), (0, 0, null));
+      });
+    });
+
     group('terminalRowMayContainPath', () {
       BufferLine buildLineWithText(String text) {
         final t = Terminal()..write(text);
