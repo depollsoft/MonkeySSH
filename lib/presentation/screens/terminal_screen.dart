@@ -4010,6 +4010,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
 
+      // Output can push a selection out of the scrollback without a word from
+      // the controller, which would leave the view paused.
+      _syncTerminalLiveOutputAutoScroll();
       final position = _terminalScrollController.position;
       if (shouldFollowTerminalOutput(
         hasScrollClients: true,

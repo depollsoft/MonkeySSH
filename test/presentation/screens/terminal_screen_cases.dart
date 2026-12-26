@@ -5862,6 +5862,21 @@ void registerTerminalScreenTests({
             await _settle(tester);
             expect(scroll().offset, scroll().position.maxScrollExtent);
             expect(scroll().offset, greaterThan(top));
+
+            // Gone because output pushed it out of the scrollback.
+            expect(render().liveOutputAutoScroll, isTrue);
+            final last = terminal.buffer.absoluteCursorY - 1;
+            controller().setSelection(
+              terminal.buffer.createAnchor(0, last),
+              terminal.buffer.createAnchor(4, last),
+            );
+            await _settle(tester);
+            expect(render().liveOutputAutoScroll, isFalse);
+            terminal.write('\r\n' * terminal.maxLines);
+            await _settle(tester);
+            expect(controller().selection, isNull);
+            expect(render().liveOutputAutoScroll, isTrue);
+            expect(scroll().offset, scroll().position.maxScrollExtent);
           }, variant: variant);
 
           testWidgets(
