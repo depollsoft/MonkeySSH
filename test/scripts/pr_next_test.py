@@ -1,5 +1,7 @@
 """Tests for the order of steps in scripts/pr_next.py."""
 
+from __future__ import annotations
+
 from datetime import datetime, timezone
 import io
 import json
