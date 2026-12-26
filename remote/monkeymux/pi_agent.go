@@ -12,9 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -256,21 +254,14 @@ func applyPiRestoreSessions(restore *serverRestore, sessions map[int]piRestoreSe
 	}
 }
 
-// discoverPiSessions first correlates each pane with its live Pi process. A
-// named Pi session is matched to the exact terminal title Pi publishes. Pi
-// writes JSONL entries with short-lived append calls, so an open-file match is
-// only a best-effort shortcut. When neither is available, a unique session
-// header creation time is matched against the process start. File mtime is used
-// only to reject a match after later unowned activity, never to infer ownership.
-// Plain cwd fallback remains limited to one unambiguous unused primary session.
-func discoverPiSessions(
-	restore *serverRestore,
-	processes map[int]processInfo,
-	panePids map[int]struct{},
-) map[int]piRestoreSession {
-	return discoverPiSessionsWithCache(restore, processes, panePids, &restoreOverrideCache{})
-}
-
+// discoverPiSessionsWithCache first correlates each pane with its live Pi
+// process. A named Pi session is matched to the exact terminal title Pi
+// publishes. Pi writes JSONL entries with short-lived append calls, so an
+// open-file match is only a best-effort shortcut. When neither is available, a
+// unique session header creation time is matched against the process start. File
+// mtime is used only to reject a match after later unowned activity, never to
+// infer ownership. Plain cwd fallback remains limited to one unambiguous unused
+// primary session.
 func discoverPiSessionsWithCache(
 	restore *serverRestore,
 	processes map[int]processInfo,
@@ -645,8 +636,7 @@ func discoverPiSessionsWithCache(
 				!livePiWindows[index] {
 				if candidate, ok := uniqueLatestPiSession(remainingCandidates); ok {
 					activity := time.Unix(restore.Windows[index].LastActivityEpochSeconds, 0)
-					if !activity.IsZero() &&
-						!candidate.modTime.After(activity.Add(piSessionActivityMatchTolerance)) {
+					if !candidate.modTime.After(activity.Add(piSessionActivityMatchTolerance)) {
 						sessions[index] = piRestoreSession{
 							sessionID:   candidate.sessionID,
 							sessionDir:  filepath.Dir(candidate.path),
@@ -692,9 +682,6 @@ func uniqueLatestPiSession(candidates []piSessionEntry) (piSessionEntry, bool) {
 	found := false
 	tied := false
 	for _, candidate := range candidates {
-		if candidate.modTime.IsZero() {
-			continue
-		}
 		if !found || candidate.modTime.After(latest.modTime) {
 			latest = candidate
 			found = true
@@ -936,14 +923,6 @@ func piSessionWasSuperseded(
 		}
 	}
 	return false
-}
-
-func piProcessesByPane(
-	processes map[int]processInfo,
-	panePids map[int]struct{},
-	knownPiPanePids map[int]struct{},
-) map[int]processInfo {
-	return piProcessesByPaneForRestore(processes, panePids, knownPiPanePids, nil, nil)
 }
 
 func piProcessesByPaneForRestore(
@@ -1244,35 +1223,16 @@ func piEncodedSessionDirName(cwd string) string {
 	return "--" + replaced + "--"
 }
 
-// piSessionFileTimestampPattern matches Pi's session file name prefix
-// (an RFC3339 timestamp with ":" and "." replaced by "-").
-var piSessionFileTimestampPattern = regexp.MustCompile(
-	`^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z_`,
-)
-
+// piSessionCreatedAtFromFileName reads the time that starts Pi's session file
+// names, an ISO 8601 timestamp with ":" and "." replaced by "-".
 func piSessionCreatedAtFromFileName(name string) time.Time {
-	match := piSessionFileTimestampPattern.FindStringSubmatch(name)
-	if match == nil {
+	stamp, _, found := strings.Cut(name, "_")
+	millis := strings.LastIndexByte(stamp, '-')
+	if !found || millis < 0 {
 		return time.Time{}
 	}
-	fields := make([]int, 0, 7)
-	for _, group := range match[1:] {
-		value, err := strconv.Atoi(group)
-		if err != nil {
-			return time.Time{}
-		}
-		fields = append(fields, value)
-	}
-	return time.Date(
-		fields[0],
-		time.Month(fields[1]),
-		fields[2],
-		fields[3],
-		fields[4],
-		fields[5],
-		fields[6]*int(time.Millisecond),
-		time.UTC,
-	)
+	created, _ := time.Parse("2006-01-02T15-04-05.000Z", stamp[:millis]+"."+stamp[millis+1:])
+	return created
 }
 
 // annotatePiSessionOrigins resolves each entry's parentSession chain to its

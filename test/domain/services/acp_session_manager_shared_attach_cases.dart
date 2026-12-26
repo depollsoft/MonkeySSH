@@ -27,6 +27,14 @@ import '../../helpers/acp_test_fakes.dart';
 
 Future<void> _pump() => pumpAcpEventLoop();
 
+/// Waits for [condition], which a status poll meets in its own time.
+Future<void> _until(bool Function() condition) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 10));
+  while (!condition() && DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
 final class _GatedRemoteFileSystem implements AcpRemoteFileSystem {
   final Completer<void> canonicalizeStarted = Completer<void>();
   final Completer<void> canonicalizeGate = Completer<void>();
@@ -326,7 +334,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
       turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await _until(() => stateOf(key).promptStatus == AcpPromptStatus.idle);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 
@@ -462,7 +470,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
       turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await _until(() => stateOf(key).promptStatus == AcpPromptStatus.idle);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 

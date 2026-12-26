@@ -262,7 +262,7 @@ func TestAcpProviderExitClearsSubagentsAndCountsHeldTurns(t *testing.T) {
 		t.Fatalf("before exit: %+v", info)
 	}
 
-	cmd := newAcpProviderCommand("exit 0")
+	cmd := newRunCommand("exit 0")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -275,11 +275,7 @@ func TestAcpProviderExitClearsSubagentsAndCountsHeldTurns(t *testing.T) {
 		bridge.waitForProvider()
 		close(done)
 	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("provider exit was not handled")
-	}
+	awaitSignal(t, done, 10*time.Second, "provider exit was not handled")
 
 	info := bridge.snapshot()
 	if info.State != "exited" || info.ActiveChildren != 0 || info.CompletedTurns != 1 {

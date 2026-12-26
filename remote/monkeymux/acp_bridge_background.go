@@ -256,14 +256,6 @@ func (b *acpBridge) observeBackgroundUpdateLocked(envelope acpEnvelope, now time
 	)
 }
 
-func (b *acpBridge) forgetBackgroundWorkLocked() {
-	b.background.reset()
-}
-
-func (b *acpBridge) primedBackgroundWorkLocked(now time.Time) (acpWireMessage, bool) {
-	return b.backgroundWorkSnapshotFrameLocked(now, false)
-}
-
 func (b *acpBridge) backgroundWorkSnapshotFrameLocked(now time.Time, includeEmpty bool) (acpWireMessage, bool) {
 	commands, watches := b.background.snapshot(now)
 	if !includeEmpty && len(commands) == 0 && len(watches) == 0 {
@@ -377,28 +369,13 @@ func (t *acpBackgroundTracker) showsExitedTerminal(sessionID string, view *acpBa
 // sessionID exited, keeping the most recent exits.
 func (t *acpBackgroundTracker) recordTerminalExit(sessionID, terminalID string) {
 	key := acpBackgroundKey{sessionID: sessionID, toolCallID: terminalID}
-	if t.exitedTerminals == nil {
-		t.exitedTerminals = make(map[acpBackgroundKey]struct{})
-	}
-	if _, exists := t.exitedTerminals[key]; exists {
-		t.exitedTerminalOrder = slices.DeleteFunc(t.exitedTerminalOrder, func(k acpBackgroundKey) bool { return k == key })
-	}
-	t.exitedTerminals[key] = struct{}{}
-	t.exitedTerminalOrder = append(t.exitedTerminalOrder, key)
-	for len(t.exitedTerminalOrder) > acpBackgroundMaxTrackedCalls {
-		delete(t.exitedTerminals, t.exitedTerminalOrder[0])
-		t.exitedTerminalOrder = t.exitedTerminalOrder[1:]
-	}
+	putNewest(&t.exitedTerminals, &t.exitedTerminalOrder, key, struct{}{}, acpBackgroundMaxTrackedCalls)
 }
 
 // forgetTerminalExit drops a recorded exit of the display terminal
 // terminalID of sessionID, whose exit status was cleared.
 func (t *acpBackgroundTracker) forgetTerminalExit(sessionID, terminalID string) {
-	key := acpBackgroundKey{sessionID: sessionID, toolCallID: terminalID}
-	if _, exists := t.exitedTerminals[key]; exists {
-		delete(t.exitedTerminals, key)
-		t.exitedTerminalOrder = slices.DeleteFunc(t.exitedTerminalOrder, func(k acpBackgroundKey) bool { return k == key })
-	}
+	removeOrdered(t.exitedTerminals, &t.exitedTerminalOrder, acpBackgroundKey{sessionID: sessionID, toolCallID: terminalID})
 }
 
 // observeTerminalExit ends the background commands of sessionID whose call
@@ -640,113 +617,64 @@ func (t *acpBackgroundTracker) pruneExpired(now time.Time) bool {
 	return pruned
 }
 
+// putNewest stores value under key as the newest entry of items, whose keys
+// order lists oldest first, and drops the oldest entries over limit.
+func putNewest[K comparable, V any](items *map[K]V, order *[]K, key K, value V, limit int) {
+	if *items == nil {
+		*items = make(map[K]V)
+	}
+	removeOrdered(*items, order, key)
+	(*items)[key] = value
+	*order = append(*order, key)
+	for len(*order) > limit {
+		delete(*items, (*order)[0])
+		*order = (*order)[1:]
+	}
+}
+
+// removeOrdered drops key from items and order, and reports whether it was
+// there.
+func removeOrdered[K comparable, V any](items map[K]V, order *[]K, key K) bool {
+	if _, exists := items[key]; !exists {
+		return false
+	}
+	delete(items, key)
+	if i := slices.Index(*order, key); i >= 0 {
+		*order = slices.Delete(*order, i, i+1)
+	}
+	return true
+}
+
 func (t *acpBackgroundTracker) putCall(key acpBackgroundKey, view *acpBackgroundToolView) {
-	if t.calls == nil {
-		t.calls = make(map[acpBackgroundKey]*acpBackgroundToolView)
-	}
-	if _, exists := t.calls[key]; exists {
-		t.removeCallOrder(key)
-	}
-	t.calls[key] = view
-	t.callOrder = append(t.callOrder, key)
-	for len(t.callOrder) > acpBackgroundMaxTrackedCalls {
-		oldest := t.callOrder[0]
-		t.callOrder = t.callOrder[1:]
-		delete(t.calls, oldest)
-	}
+	putNewest(&t.calls, &t.callOrder, key, view, acpBackgroundMaxTrackedCalls)
 }
 
 func (t *acpBackgroundTracker) removeCall(key acpBackgroundKey) {
-	if _, exists := t.calls[key]; !exists {
-		return
-	}
-	delete(t.calls, key)
-	t.removeCallOrder(key)
-}
-
-func (t *acpBackgroundTracker) removeCallOrder(key acpBackgroundKey) {
-	for i, k := range t.callOrder {
-		if k == key {
-			t.callOrder = append(t.callOrder[:i], t.callOrder[i+1:]...)
-			return
-		}
-	}
+	removeOrdered(t.calls, &t.callOrder, key)
 }
 
 func (t *acpBackgroundTracker) putCommand(key acpBackgroundKey, item acpBackgroundCommandItem) bool {
-	if t.commands == nil {
-		t.commands = make(map[acpBackgroundKey]acpBackgroundCommandItem)
+	if prev, exists := t.commands[key]; exists && prev == item {
+		return false
 	}
-	if prev, exists := t.commands[key]; exists {
-		if prev == item {
-			return false
-		}
-		t.removeCommandOrder(key)
-	}
-	t.commands[key] = item
-	t.commandOrder = append(t.commandOrder, key)
-	for len(t.commandOrder) > acpBackgroundMaxLiveItems {
-		oldest := t.commandOrder[0]
-		t.commandOrder = t.commandOrder[1:]
-		delete(t.commands, oldest)
-	}
+	putNewest(&t.commands, &t.commandOrder, key, item, acpBackgroundMaxLiveItems)
 	return true
 }
 
 func (t *acpBackgroundTracker) removeCommand(key acpBackgroundKey) bool {
-	if _, exists := t.commands[key]; !exists {
-		return false
-	}
-	delete(t.commands, key)
-	t.removeCommandOrder(key)
-	return true
-}
-
-func (t *acpBackgroundTracker) removeCommandOrder(key acpBackgroundKey) {
-	for i, k := range t.commandOrder {
-		if k == key {
-			t.commandOrder = append(t.commandOrder[:i], t.commandOrder[i+1:]...)
-			return
-		}
-	}
+	return removeOrdered(t.commands, &t.commandOrder, key)
 }
 
 func (t *acpBackgroundTracker) putWatch(key acpBackgroundWatchKey, item acpBackgroundWatchItem) bool {
-	if t.watches == nil {
-		t.watches = make(map[acpBackgroundWatchKey]acpBackgroundWatchItem)
+	if prev, exists := t.watches[key]; exists && prev == item {
+		return false
 	}
-	if prev, exists := t.watches[key]; exists {
-		if prev == item {
-			return false
-		}
-		t.removeWatchOrder(key)
-	}
-	t.watches[key] = item
-	t.watchOrder = append(t.watchOrder, key)
-	for len(t.watchOrder) > acpBackgroundMaxLiveItems {
-		oldest := t.watchOrder[0]
-		t.watchOrder = t.watchOrder[1:]
-		delete(t.watches, oldest)
-	}
+	putNewest(&t.watches, &t.watchOrder, key, item, acpBackgroundMaxLiveItems)
 	return true
 }
 
 func (t *acpBackgroundTracker) removeWatch(key acpBackgroundWatchKey) bool {
-	if _, exists := t.watches[key]; !exists {
-		return false
-	}
-	delete(t.watches, key)
-	t.removeWatchOrder(key)
-	return true
-}
-
-func (t *acpBackgroundTracker) removeWatchOrder(key acpBackgroundWatchKey) {
-	for i, k := range t.watchOrder {
-		if k == key {
-			t.watchOrder = append(t.watchOrder[:i], t.watchOrder[i+1:]...)
-			return
-		}
-	}
+	return removeOrdered(t.watches, &t.watchOrder, key)
 }
 
 func (t *acpBackgroundTracker) removeCommandByTaskID(taskID string, sameScope func(itemSessionID string) bool) bool {
@@ -806,24 +734,7 @@ func (t *acpBackgroundTracker) isExcludedWatch(key acpBackgroundWatchKey) bool {
 }
 
 func (t *acpBackgroundTracker) recordExcludedWatch(key acpBackgroundWatchKey) {
-	if t.excludedWatches == nil {
-		t.excludedWatches = make(map[acpBackgroundWatchKey]struct{})
-	}
-	if _, exists := t.excludedWatches[key]; exists {
-		for i, k := range t.excludedWatchOrder {
-			if k == key {
-				t.excludedWatchOrder = append(t.excludedWatchOrder[:i], t.excludedWatchOrder[i+1:]...)
-				break
-			}
-		}
-	}
-	t.excludedWatches[key] = struct{}{}
-	t.excludedWatchOrder = append(t.excludedWatchOrder, key)
-	for len(t.excludedWatchOrder) > acpBackgroundMaxTrackedCalls {
-		oldest := t.excludedWatchOrder[0]
-		t.excludedWatchOrder = t.excludedWatchOrder[1:]
-		delete(t.excludedWatches, oldest)
-	}
+	putNewest(&t.excludedWatches, &t.excludedWatchOrder, key, struct{}{}, acpBackgroundMaxTrackedCalls)
 }
 
 func (t *acpBackgroundTracker) isStoppedSpawnCall(key acpBackgroundKey) bool {
@@ -832,24 +743,7 @@ func (t *acpBackgroundTracker) isStoppedSpawnCall(key acpBackgroundKey) bool {
 }
 
 func (t *acpBackgroundTracker) recordStoppedSpawnCall(key acpBackgroundKey) {
-	if t.stoppedSpawnCalls == nil {
-		t.stoppedSpawnCalls = make(map[acpBackgroundKey]struct{})
-	}
-	if _, exists := t.stoppedSpawnCalls[key]; exists {
-		for i, k := range t.stoppedSpawnCallOrder {
-			if k == key {
-				t.stoppedSpawnCallOrder = append(t.stoppedSpawnCallOrder[:i], t.stoppedSpawnCallOrder[i+1:]...)
-				break
-			}
-		}
-	}
-	t.stoppedSpawnCalls[key] = struct{}{}
-	t.stoppedSpawnCallOrder = append(t.stoppedSpawnCallOrder, key)
-	for len(t.stoppedSpawnCallOrder) > acpBackgroundMaxTrackedCalls {
-		oldest := t.stoppedSpawnCallOrder[0]
-		t.stoppedSpawnCallOrder = t.stoppedSpawnCallOrder[1:]
-		delete(t.stoppedSpawnCalls, oldest)
-	}
+	putNewest(&t.stoppedSpawnCalls, &t.stoppedSpawnCallOrder, key, struct{}{}, acpBackgroundMaxTrackedCalls)
 }
 
 func (t *acpBackgroundTracker) isAppliedStopCall(key acpBackgroundStopKey) bool {
@@ -858,24 +752,7 @@ func (t *acpBackgroundTracker) isAppliedStopCall(key acpBackgroundStopKey) bool 
 }
 
 func (t *acpBackgroundTracker) recordAppliedStopCall(key acpBackgroundStopKey) {
-	if t.appliedStopCalls == nil {
-		t.appliedStopCalls = make(map[acpBackgroundStopKey]struct{})
-	}
-	if _, exists := t.appliedStopCalls[key]; exists {
-		for i, k := range t.appliedStopCallOrder {
-			if k == key {
-				t.appliedStopCallOrder = append(t.appliedStopCallOrder[:i], t.appliedStopCallOrder[i+1:]...)
-				break
-			}
-		}
-	}
-	t.appliedStopCalls[key] = struct{}{}
-	t.appliedStopCallOrder = append(t.appliedStopCallOrder, key)
-	for len(t.appliedStopCallOrder) > acpBackgroundMaxTrackedCalls {
-		oldest := t.appliedStopCallOrder[0]
-		t.appliedStopCallOrder = t.appliedStopCallOrder[1:]
-		delete(t.appliedStopCalls, oldest)
-	}
+	putNewest(&t.appliedStopCalls, &t.appliedStopCallOrder, key, struct{}{}, acpBackgroundMaxTrackedCalls)
 }
 
 func (t *acpBackgroundTracker) removeByTaskID(taskID string, sameScope func(itemSessionID string) bool) bool {
@@ -1139,7 +1016,7 @@ func (v *acpBackgroundToolView) backgroundCommand() (acpBackgroundCommandFacts, 
 	if !v.isCommand() || v.isDisqualifiedCommand() {
 		return acpBackgroundCommandFacts{}, false
 	}
-	if _, isWatch := v.watch(); isWatch {
+	if len(v.watches()) > 0 {
 		return acpBackgroundCommandFacts{}, false
 	}
 	mode := strings.ToLower(strings.TrimSpace(acpMapString(v.input, "mode")))
@@ -1194,14 +1071,6 @@ func (v *acpBackgroundToolView) watches() []acpBackgroundWatchFacts {
 		return []acpBackgroundWatchFacts{w}
 	}
 	return nil
-}
-
-func (v *acpBackgroundToolView) watch() (acpBackgroundWatchFacts, bool) {
-	items := v.watches()
-	if len(items) == 0 {
-		return acpBackgroundWatchFacts{}, false
-	}
-	return items[0], true
 }
 
 func (v *acpBackgroundToolView) monitorWatch() (acpBackgroundWatchFacts, bool) {
@@ -1894,11 +1763,21 @@ func acpSlimInputMap(input map[string]any) map[string]any {
 		"delaySeconds", "delay_seconds", "DurationSeconds", "durationSeconds",
 		"reason", "prompt", "Prompt",
 		"cron", "CronExpression", "cronExpression", "recurring", "durable",
-		"IsDaemon", "isDaemon", "TimerCondition", "timerCondition",
+		"IsDaemon", "isDaemon",
 		"workflow_name", "workflowName", "Description", "ScriptPath",
 		"Action", "action", "name", "n", "mentions_only", "mentionsOnly",
 	} {
-		if value, ok := acpSlimValue(input[key]); ok {
+		value, ok := acpSlimValue(input[key])
+		if !ok {
+			switch key {
+			case "description", "Description", "command", "reason", "prompt", "Prompt":
+				// Clients are shown the start of these, however long they are.
+				if text, isText := input[key].(string); isText {
+					value, ok = acpBoundedOptionalText(text), true
+				}
+			}
+		}
+		if ok {
 			slim[key] = value
 		}
 	}
@@ -2059,9 +1938,6 @@ func acpParseExpiresIn(text string) time.Duration {
 }
 
 func acpMapString(m map[string]any, key string) string {
-	if m == nil {
-		return ""
-	}
 	s, _ := m[key].(string)
 	return s
 }
@@ -2093,17 +1969,11 @@ func acpFirstIdentifier(m map[string]any, keys ...string) string {
 }
 
 func acpMapBool(m map[string]any, key string) bool {
-	if m == nil {
-		return false
-	}
 	b, _ := m[key].(bool)
 	return b
 }
 
 func acpFirstInt64(m map[string]any, keys ...string) int64 {
-	if m == nil {
-		return 0
-	}
 	for _, key := range keys {
 		if f, ok := m[key].(float64); ok && f > 0 {
 			return int64(f + 0.5)

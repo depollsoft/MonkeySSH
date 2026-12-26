@@ -3,7 +3,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -84,24 +83,14 @@ func withStubbedRestoreRedraw(t *testing.T) *[]func() {
 	var mu sync.Mutex
 	actions := &[]func(){}
 	originalSchedule := scheduleRestoreRedraw
-	originalSimulate := simulateForegroundResize
-	originalSignal := signalForegroundResize
-	originalPgrp := foregroundProcessGroupForWindow
-	t.Cleanup(func() {
-		scheduleRestoreRedraw = originalSchedule
-		simulateForegroundResize = originalSimulate
-		signalForegroundResize = originalSignal
-		foregroundProcessGroupForWindow = originalPgrp
-	})
+	t.Cleanup(func() { scheduleRestoreRedraw = originalSchedule })
 	scheduleRestoreRedraw = func(_ time.Duration, action func()) {
 		mu.Lock()
 		*actions = append(*actions, action)
 		mu.Unlock()
 	}
 	// Keep redraw side effects inert and off real PTYs/process groups.
-	simulateForegroundResize = func(*muxWindow, int, int) {}
-	signalForegroundResize = func(int) {}
-	foregroundProcessGroupForWindow = func(*muxWindow) int { return 0 }
+	t.Cleanup(stubForegroundResize(t))
 	return actions
 }
 
@@ -126,11 +115,7 @@ func TestRestoreArmsForegroundRedrawFollowUps(t *testing.T) {
 		agentTool:    "claude",
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		window,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, window)
 	attach := &recordingConn{}
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 	server.markRestoreRedrawPending([]string{"@2"})
@@ -216,12 +201,7 @@ func TestRestoreRedrawUsesCurrentPrimaryClientSize(t *testing.T) {
 	withStubbedRestoreRedraw(t)
 
 	var simulated []string
-	simulateForegroundResize = func(window *muxWindow, width int, height int) {
-		simulated = append(
-			simulated,
-			fmt.Sprintf("%s:%dx%d", window.id, width, height),
-		)
-	}
+	simulateForegroundResize = recordResizes(&simulated)
 	server := newMuxServerWithSize("restore-primary-size", 80, 24)
 	window := &muxWindow{
 		id:           "@1",

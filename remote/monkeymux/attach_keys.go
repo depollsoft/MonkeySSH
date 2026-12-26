@@ -160,9 +160,6 @@ func parseModifyOtherKeysParams(params []string) (attachKeyEvent, bool) {
 }
 
 func parseAttachKeyNumber(value string) (int, bool) {
-	if value == "" || strings.ContainsAny(value, ":;") {
-		return 0, false
-	}
 	number, err := strconv.Atoi(value)
 	if err != nil || number < 0 || number > 0x10ffff {
 		return 0, false

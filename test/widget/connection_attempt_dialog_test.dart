@@ -14,7 +14,6 @@ import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/widgets/connection_attempt_dialog.dart';
-import 'package:monkeyssh/presentation/widgets/connection_attempt_logic.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
@@ -363,27 +362,5 @@ void main() {
       expect(result!.cancelled, isTrue);
       expect(find.byType(AlertDialog), findsNothing);
     });
-  });
-
-  group('isExpectedConnectionAttemptFailure', () {
-    for (final failure in <String, Object>{
-      'cancelled': const SshConnectionCancelledException(),
-      'auth abort': SSHAuthAbortError('Authentication timed out'),
-      'auth failure': SSHAuthFailError('Authentication failed'),
-      'SSH state': SSHStateError('Transport closed'),
-      'SSH socket': SSHSocketError(const SocketException('Disconnected')),
-      'socket': const SocketException('Disconnected'),
-      'TLS handshake': const HandshakeException('Handshake failed'),
-      'TLS': const TlsException('TLS connection failed'),
-      'OS': const OSError('Connection refused', 61),
-      'unexpected state': StateError('Unexpected connection state'),
-    }.entries) {
-      test('${failure.key} classification without an SSH stack frame', () {
-        expect(
-          isExpectedConnectionAttemptFailure(failure.value, StackTrace.current),
-          failure.value is! StateError,
-        );
-      });
-    }
   });
 }

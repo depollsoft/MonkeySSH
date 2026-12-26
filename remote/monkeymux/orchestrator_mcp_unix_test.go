@@ -49,7 +49,12 @@ func startOrchestratorTestServer(t *testing.T, session string) (*muxServer, stri
 	server.height = 30
 	server.publishedWidth = 100
 	server.publishedHeight = 30
-	server.socketPath = sock
+	serveOrchestratorTestServer(t, server, sock)
+	return server, sock
+}
+
+func serveOrchestratorTestServer(t testing.TB, server *muxServer, sock string) {
+	t.Helper()
 	listener, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatalf("listen %s: %v", sock, err)
@@ -58,10 +63,9 @@ func startOrchestratorTestServer(t *testing.T, session string) (*muxServer, stri
 		_ = listener.Close()
 		t.Fatalf("chmod socket: %v", err)
 	}
+	server.socketPath = sock
 	server.listener = listener
-	t.Cleanup(func() {
-		server.close()
-	})
+	t.Cleanup(server.close)
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -71,7 +75,6 @@ func startOrchestratorTestServer(t *testing.T, session string) (*muxServer, stri
 			go server.handleConnection(conn)
 		}
 	}()
-	return server, sock
 }
 
 func callOrchestratorToolJSON(t *testing.T, client *orchestratorClient, tool string, args any) map[string]any {
@@ -757,28 +760,8 @@ func TestOrchestratorLiveToggleDisablesAndReenablesSession(t *testing.T) {
 	// Start a second detached server in the same socket directory to verify
 	// host-wide policy toggles immediately reach sessions the app is not
 	// directly attached to.
-	detachedSocket := filepath.Join(filepath.Dir(socket), "monkeymux-detached.sock")
 	detachedServer := newMuxServerWithSize("detached-worker", 80, 24)
-	detachedListener, err := net.Listen("unix", detachedSocket)
-	if err != nil {
-		t.Fatalf("listen detached: %v", err)
-	}
-	detachedServer.listener = detachedListener
-	detachedServer.socketPath = detachedSocket
-	go func() {
-		for {
-			conn, acceptErr := detachedServer.acceptConnection()
-			if acceptErr != nil {
-				return
-			}
-			go detachedServer.handleConnection(conn)
-		}
-	}()
-	t.Cleanup(func() {
-		detachedServer.close()
-		_ = detachedListener.Close()
-		_ = os.Remove(detachedSocket)
-	})
+	serveOrchestratorTestServer(t, detachedServer, filepath.Join(filepath.Dir(socket), "monkeymux-detached.sock"))
 	detachedWin, err := detachedServer.createWindow(createWindowOptions{
 		name:    "worker-shell",
 		command: "sleep 30",
@@ -824,7 +807,7 @@ func TestOrchestratorLiveToggleDisablesAndReenablesSession(t *testing.T) {
 	// Already-running orchestrator MCP clients (both home and detached worker)
 	// must be rejected while disabled, including create_window(create_workspace:true).
 	client := newOrchestratorClient(socket, "toggle-orch", win.id, win.envToken)
-	detachedClient := newOrchestratorClient(detachedSocket, "detached-worker", detachedWin.id, detachedWin.envToken)
+	detachedClient := newOrchestratorClient(detachedServer.socketPath, "detached-worker", detachedWin.id, detachedWin.envToken)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, tc := range []struct {
@@ -919,7 +902,7 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 				if os.Geteuid() == 0 {
 					t.Skip("requires an unwritable directory")
 				}
-				if err := writeOrchestratorMcpPolicy(dir, true); err != nil {
+				if err := persistOrchestratorPolicy(dir, true, false); err != nil {
 					t.Fatal(err)
 				}
 				if tc.corrupt {
@@ -942,7 +925,7 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 					if err := os.Chmod(dir, 0o700); err != nil {
 						t.Fatal(err)
 					}
-				} else if got, ok := readOrchestratorMcpPolicy(dir); !ok || got == enabled {
+				} else if got, err := loadOrchestratorMcpPolicy(dir); err != nil || got.Enabled == enabled {
 					t.Fatal("expected the earlier policy to have been persisted")
 				}
 				conn, reader := attachTestClient(t, bridge, acpWireMessage{
@@ -959,7 +942,7 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 				}
 				return list()
 			}
-			if err := setHostOrchestratorMcpPolicy(!enabled); (err != nil) != tc.failedRevoke {
+			if err := syncHostOrchestratorPolicy(!enabled, false); (err != nil) != tc.failedRevoke {
 				t.Fatalf("unexpected sync result: %v", err)
 			}
 			if got, err := loadOrchestratorMcpPolicy(dir); err != nil || got != confirmed {
@@ -976,7 +959,7 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 				}
 			}
 			setup := json.RawMessage(`{"method":"session/resume","params":{"sessionId":"test","mcpServers":[]}}`)
-			if got := bridge.injectOrchestratorMcpServer(setup); strings.Contains(string(got), `"name":"monkeymux"`) != enabled {
+			if got := bridge.injectOrchestratorMcpServerForRequest(setup, "", ""); strings.Contains(string(got), `"name":"monkeymux"`) != enabled {
 				t.Error("session resume lost the accepted attach policy")
 			}
 			bridge.setDisableChildOrchestratorMcp(true)
@@ -1073,7 +1056,7 @@ func TestOrchestratorHostEnableAfterFailedRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(bridge.stop)
-	if err := setHostOrchestratorMcpPolicy(true); err != nil {
+	if err := syncHostOrchestratorPolicy(true, false); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Dir(sock)
@@ -1081,7 +1064,7 @@ func TestOrchestratorHostEnableAfterFailedRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	if err := setHostOrchestratorMcpPolicy(false); err == nil {
+	if err := syncHostOrchestratorPolicy(false, false); err == nil {
 		t.Fatal("expected failed revoke")
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
@@ -1096,7 +1079,7 @@ func TestOrchestratorHostEnableAfterFailedRevoke(t *testing.T) {
 	if got := client.callTool(t.Context(), "list_windows", nil); !got.IsError || got.Text != "Couldn’t verify workspace access. Try again." {
 		t.Fatalf("failed revoke: %q", got.Text)
 	}
-	if err := setHostOrchestratorMcpPolicy(true); err != nil {
+	if err := syncHostOrchestratorPolicy(true, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := client.callTool(t.Context(), "list_windows", nil); got.IsError {
@@ -1116,7 +1099,7 @@ func TestOrchestratorLateDenyCannotReplaceAnotherRevoke(t *testing.T) {
 	file := filepath.Join(dir, orchestratorMcpPolicyFileName)
 	grant := func() *orchestratorMcpDeny {
 		t.Helper()
-		if err := writeOrchestratorMcpPolicy(dir, true); err != nil {
+		if err := persistOrchestratorPolicy(dir, true, false); err != nil {
 			t.Fatal(err)
 		}
 		return denyOrchestratorMcp(dir)
@@ -1192,14 +1175,14 @@ func TestOrchestratorLegacyBridgeRevoke(t *testing.T) {
 	var replace atomic.Bool
 	serveLegacyOrchestratorBridge(t, sock, func() {
 		if replace.Load() {
-			if err := writeOrchestratorMcpPolicy(filepath.Dir(sock), true); err != nil {
+			if err := persistOrchestratorPolicy(filepath.Dir(sock), true, false); err != nil {
 				t.Error(err)
 			}
 		}
 	}, func() { revokes.Add(1) })
 	for _, newerGrant := range []bool{false, true} {
 		replace.Store(newerGrant)
-		if err := setHostOrchestratorMcpPolicy(false); err != nil {
+		if err := syncHostOrchestratorPolicy(false, false); err != nil {
 			t.Fatal(err)
 		}
 		if revokes.Load() != 1 {
@@ -1291,7 +1274,7 @@ func TestOrchestratorReloadRequiresValidGrant(t *testing.T) {
 	if b.offersOrchestratorMcp() {
 		t.Fatal("invalid policy granted access")
 	}
-	if err := writeOrchestratorMcpPolicy(dir, true); err != nil {
+	if err := persistOrchestratorPolicy(dir, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if !b.offersOrchestratorMcp() {
@@ -1324,44 +1307,52 @@ func TestOrchestratorReloadRequiresValidGrant(t *testing.T) {
 	}
 }
 
-func TestOrchestratorRejectsLegacyDaemonWithoutCapability(t *testing.T) {
-	sock := filepath.Join(shortTempDir(t), "legacy.sock")
+// serveHelloOnlyDaemon runs a daemon that answers each client's role with a
+// hello and then calls afterHello. It returns the daemon's socket.
+func serveHelloOnlyDaemon(t *testing.T, session, version, capability string, afterHello func(*json.Decoder)) string {
+	t.Helper()
+	sock := filepath.Join(shortTempDir(t), session+".sock")
 	listener, err := net.Listen("unix", sock)
 	if err != nil {
-		t.Fatalf("listen legacy: %v", err)
+		t.Fatalf("listen %s: %v", session, err)
 	}
-	defer listener.Close()
-
-	receivedExtra := make(chan controlMessage, 4)
+	t.Cleanup(func() { _ = listener.Close() })
 	go func() {
 		for {
-			conn, acceptErr := listener.Accept()
-			if acceptErr != nil {
+			conn, err := listener.Accept()
+			if err != nil {
 				return
 			}
-			go func(c net.Conn) {
-				defer c.Close()
-				dec := json.NewDecoder(c)
-				enc := json.NewEncoder(c)
+			go func() {
+				defer conn.Close()
+				dec := json.NewDecoder(conn)
 				var role controlMessage
 				if err := dec.Decode(&role); err != nil {
 					return
 				}
-				// Legacy daemon omits orchestrator-mcp-v1 capability.
-				_ = enc.Encode(controlResponse{
+				_ = json.NewEncoder(conn).Encode(controlResponse{
 					Type:         "hello",
 					Status:       "ok",
-					Version:      "0.1.290",
-					Session:      "legacy",
-					Capabilities: []string{"upgrade-restore-v1"},
+					Version:      version,
+					Session:      session,
+					Capabilities: []string{capability},
 				})
-				var extra controlMessage
-				if err := dec.Decode(&extra); err == nil {
-					receivedExtra <- extra
-				}
-			}(conn)
+				afterHello(dec)
+			}()
 		}
 	}()
+	return sock
+}
+
+func TestOrchestratorRejectsLegacyDaemonWithoutCapability(t *testing.T) {
+	receivedExtra := make(chan controlMessage, 4)
+	// Legacy daemon omits orchestrator-mcp-v1 capability.
+	sock := serveHelloOnlyDaemon(t, "legacy", "0.1.290", "upgrade-restore-v1", func(dec *json.Decoder) {
+		var extra controlMessage
+		if err := dec.Decode(&extra); err == nil {
+			receivedExtra <- extra
+		}
+	})
 
 	client := newOrchestratorClient(sock, "legacy", "@1", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1385,16 +1376,6 @@ func TestOrchestratorWaitForWindowsSessionExitReturnsClosed(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("createWindow: %v", err)
-	}
-
-	// Simulate a home session that stays alive while watching ephemeral-worker.
-	homeServer, homeSocket := startOrchestratorTestServer(t, "home-orch")
-	homeWin, err := homeServer.createWindow(createWindowOptions{
-		name: "controller",
-		args: []string{"/bin/sh", "-c", "sleep 30"},
-	})
-	if err != nil {
-		t.Fatalf("create home window: %v", err)
 	}
 
 	// Close the watched server's socket once its only window closes (mimicking
@@ -1423,44 +1404,13 @@ func TestOrchestratorWaitForWindowsSessionExitReturnsClosed(t *testing.T) {
 	if len(res.Windows) != 1 || !res.Windows[0].Matched || res.Windows[0].Reason != "closed" {
 		t.Fatalf("unexpected wait result on session exit: %+v", res)
 	}
-	_ = homeSocket
-	_ = homeWin
 }
 
 func TestOrchestratorWaitForWindowsRespectsTimeoutBudget(t *testing.T) {
-	sock := filepath.Join(shortTempDir(t), "stalled.sock")
-	listener, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatalf("listen stalled: %v", err)
-	}
-	defer listener.Close()
-
 	// Accept connections, send hello, then stall forever without answering list_windows.
-	go func() {
-		for {
-			conn, acceptErr := listener.Accept()
-			if acceptErr != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				dec := json.NewDecoder(c)
-				enc := json.NewEncoder(c)
-				var role controlMessage
-				if err := dec.Decode(&role); err != nil {
-					return
-				}
-				_ = enc.Encode(controlResponse{
-					Type:         "hello",
-					Status:       "ok",
-					Version:      monkeyMuxVersion,
-					Session:      "stalled",
-					Capabilities: []string{orchestratorMcpCapability},
-				})
-				time.Sleep(30 * time.Second)
-			}(conn)
-		}
-	}()
+	sock := serveHelloOnlyDaemon(t, "stalled", monkeyMuxVersion, orchestratorMcpCapability, func(*json.Decoder) {
+		time.Sleep(30 * time.Second)
+	})
 
 	client := newOrchestratorClient(sock, "stalled", "", "")
 	start := time.Now()
@@ -1550,17 +1500,13 @@ func TestOrchestratorDeliverInitialPromptAbortsOnAgentFallbackShell(t *testing.T
 		t.Fatalf("createWindow: %v", err)
 	}
 
-	origBootMax := orchestratorBootWaitMax
-	orchestratorBootWaitMax = 3 * time.Second
-	defer func() { orchestratorBootWaitMax = origBootMax }()
-
 	client := newOrchestratorClient(socket, "fallback-guard", "", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	marker := filepath.Join(t.TempDir(), "should-not-exist")
-	err = client.deliverInitialPrompt(ctx, "", win.id, "claude", fmt.Sprintf("touch %q", marker))
+	err = client.deliverInitialPromptWithTimeout(ctx, "", win.id, "claude", fmt.Sprintf("touch %q", marker), 3*time.Second)
 	if err == nil {
-		t.Fatal("expected deliverInitialPrompt to abort instead of executing in fallback shell")
+		t.Fatal("expected deliverInitialPromptWithTimeout to abort instead of executing in fallback shell")
 	}
 	time.Sleep(250 * time.Millisecond)
 	if _, statErr := os.Stat(marker); statErr == nil {
@@ -1568,13 +1514,32 @@ func TestOrchestratorDeliverInitialPromptAbortsOnAgentFallbackShell(t *testing.T
 	}
 }
 
-func TestOrchestratorAcpPromptSerializationAndRevocation(t *testing.T) {
+// startOrchestratorMockBridge runs script, a Python ACP agent, behind a bridge
+// for session "s1" with orchestration on. It returns the directory that holds
+// the policy file.
+func startOrchestratorMockBridge(t *testing.T, script string) (context.Context, string, *acpBridge) {
+	t.Helper()
 	sockDir := shortTempDir(t)
-	sock := filepath.Join(sockDir, "mux.sock")
-	if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
-		t.Fatalf("writeOrchestratorMcpPolicy(true): %v", err)
+	if err := persistOrchestratorPolicy(sockDir, true, false); err != nil {
+		t.Fatalf("persistOrchestratorPolicy(true): %v", err)
 	}
+	t.Setenv("XDG_RUNTIME_DIR", sockDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	bridge, err := startAcpBridgeInProcess(ctx, "mock", "Mock", "python3 -u -c "+shellQuote(script), t.TempDir(), func(b *acpBridge) {
+		b.setOrchestratorContext("sess", filepath.Join(sockDir, "mux.sock"), "@1")
+	})
+	if err != nil {
+		t.Fatalf("startAcpBridgeInProcess: %v", err)
+	}
+	t.Cleanup(bridge.stop)
+	bridge.mu.Lock()
+	bridge.sessionID = "s1"
+	bridge.mu.Unlock()
+	return ctx, sockDir, bridge
+}
 
+func TestOrchestratorAcpPromptSerializationAndRevocation(t *testing.T) {
 	// Start a mock ACP v1 provider whose first turn waits until released, and
 	// whose second turn returns an RPC error so we verify serialization,
 	// revocation, and bridge error propagation.
@@ -1600,19 +1565,7 @@ for line in sys.stdin:
             sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
             sys.stdout.flush()
 `
-	t.Setenv("XDG_RUNTIME_DIR", sockDir)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	bridge, err := startAcpBridgeInProcess(ctx, "mock", "Mock", "python3 -u -c "+shellQuote(script), t.TempDir(), func(b *acpBridge) {
-		b.setOrchestratorContext("sess", sock, "@1")
-	})
-	if err != nil {
-		t.Fatalf("startAcpBridgeInProcess: %v", err)
-	}
-	defer bridge.stop()
-	bridge.mu.Lock()
-	bridge.sessionID = "s1"
-	bridge.mu.Unlock()
+	ctx, sockDir, bridge := startOrchestratorMockBridge(t, script)
 
 	// 1. Concurrent prompts to the same session serialize cleanly and each gets
 	// its own reply without overwriting hostTurns.
@@ -1660,8 +1613,8 @@ for line in sys.stdin:
 		rQueuedCh <- resPair{r, e}
 	}()
 	time.Sleep(50 * time.Millisecond)
-	if err := writeOrchestratorMcpPolicy(sockDir, false); err != nil {
-		t.Fatalf("writeOrchestratorMcpPolicy(false): %v", err)
+	if err := persistOrchestratorPolicy(sockDir, false, false); err != nil {
+		t.Fatalf("persistOrchestratorPolicy(false): %v", err)
 	}
 	<-rFirstCh
 	rQueued := <-rQueuedCh
@@ -1766,11 +1719,6 @@ func TestServeSessionOffDoesNotPinInitialWindowEnv(t *testing.T) {
 }
 
 func TestOrchestratorAcpPeerCancellationDropsQueuedPrompt(t *testing.T) {
-	sockDir := shortTempDir(t)
-	sock := filepath.Join(sockDir, "mux.sock")
-	if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
-		t.Fatalf("writeOrchestratorMcpPolicy(true): %v", err)
-	}
 	logFile := filepath.Join(t.TempDir(), "prompts.log")
 	script := fmt.Sprintf(`import sys, json, time
 log_path = %q
@@ -1788,19 +1736,7 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
         sys.stdout.flush()
 `, logFile)
-	t.Setenv("XDG_RUNTIME_DIR", sockDir)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	bridge, err := startAcpBridgeInProcess(ctx, "mock", "Mock", "python3 -u -c "+shellQuote(script), t.TempDir(), func(b *acpBridge) {
-		b.setOrchestratorContext("sess", sock, "@1")
-	})
-	if err != nil {
-		t.Fatalf("startAcpBridgeInProcess: %v", err)
-	}
-	defer bridge.stop()
-	bridge.mu.Lock()
-	bridge.sessionID = "s1"
-	bridge.mu.Unlock()
+	ctx, _, bridge := startOrchestratorMockBridge(t, script)
 
 	firstDone := make(chan error, 1)
 	go func() {
@@ -2109,7 +2045,7 @@ for line in sys.stdin:
 		time.Sleep(50 * time.Millisecond)
 	}
 	if !woke {
-		t.Fatal("expected watch_windows to wake the caller native ACP chat via hostPromptInternal")
+		t.Fatal("expected watch_windows to wake the caller native ACP chat")
 	}
 
 	// 4. Direct bridge attach hello with orchestratorMcp=false syncs the host
@@ -2133,8 +2069,8 @@ for line in sys.stdin:
 		t.Fatalf("read hello reply: %v", err)
 	}
 	_ = conn.Close()
-	if enabled, ok := readOrchestratorMcpPolicy(sockDir); !ok || enabled {
-		t.Fatalf("expected bridge hello orchestratorMcp=false to update host policy file, got enabled=%v ok=%v", enabled, ok)
+	if policy, err := loadOrchestratorMcpPolicy(sockDir); err != nil || policy.Enabled {
+		t.Fatalf("expected bridge hello orchestratorMcp=false to update host policy file, got enabled=%v err=%v", policy.Enabled, err)
 	}
 }
 
@@ -2152,20 +2088,7 @@ func TestOrchestratorNotifyUserRecentSessionsResizeAndIncrementalRead(t *testing
 	server.push = notifier
 	t.Cleanup(notifier.inflight.Wait)
 
-	device := newPushTestDevice(t, 1)
-	regResp := server.pushControlResponse(controlMessage{
-		ID:   "reg-1",
-		Type: "push_register",
-		Push: &pushControlRequest{
-			DeviceID:  device.record.DeviceID,
-			Ticket:    device.record.Ticket,
-			PublicKey: device.record.PublicKey,
-			HostRef:   device.record.HostRef,
-		},
-	})
-	if regResp.Status != "ok" || regResp.Type != "push_registered" {
-		t.Fatalf("push_register failed: %+v", regResp)
-	}
+	(&pushTestHarness{server: server}).register(t, newPushTestDevice(t, 1))
 
 	client := newOrchestratorClient(socket, "orch-extras", "", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -2273,41 +2196,15 @@ func TestOrchestratorNotifyUserCountsDeliveryRateLimit(t *testing.T) {
 	server.push = notifier
 	t.Cleanup(notifier.inflight.Wait)
 
-	device := newPushTestDevice(t, 1)
-	regResp := server.pushControlResponse(controlMessage{
-		ID:   "reg-429",
-		Type: "push_register",
-		Push: &pushControlRequest{
-			DeviceID:  device.record.DeviceID,
-			Ticket:    device.record.Ticket,
-			PublicKey: device.record.PublicKey,
-			HostRef:   device.record.HostRef,
-		},
-	})
-	if regResp.Status != "ok" || regResp.Type != "push_registered" {
-		t.Fatalf("push_register failed: %+v", regResp)
-	}
+	(&pushTestHarness{server: server}).register(t, newPushTestDevice(t, 1))
 
 	client := newOrchestratorClient(socket, "orch-429", "", "")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 
 	// Delivery-time HTTP 429 must be reported as rate_limited with rateLimited=1,
 	// not failed with rateLimited=0.
-	firstOut := client.callTool(ctx, "notify_user", json.RawMessage(`{"message":"Rate limited delivery","kind":"finished"}`))
-	if firstOut.IsError {
-		t.Fatalf("notify_user failed: %s", firstOut.Text)
-	}
-	var parsed struct {
-		Status           string `json:"status"`
-		DeliveredDevices int    `json:"deliveredDevices"`
-		RateLimited      int    `json:"rateLimited"`
-	}
-	if err := json.Unmarshal([]byte(firstOut.Text), &parsed); err != nil {
-		t.Fatalf("unmarshal notify_user response: %v (%s)", err, firstOut.Text)
-	}
-	if parsed.Status != pushResultRateLimited || parsed.DeliveredDevices != 0 || parsed.RateLimited != 1 {
-		t.Fatalf("expected delivery-time rate_limited (delivered=0, rateLimited=1), got %+v (%s)", parsed, firstOut.Text)
+	first := callOrchestratorToolJSON(t, client, "notify_user", map[string]any{"message": "Rate limited delivery", "kind": "finished"})
+	if first["status"] != pushResultRateLimited || first["deliveredDevices"] != 0.0 || first["rateLimited"] != 1.0 {
+		t.Fatalf("expected delivery-time rate_limited (delivered=0, rateLimited=1), got %+v", first)
 	}
 	if got := len(endpoint.received()); got != 1 {
 		t.Fatalf("expected 1 push delivery attempt, got %d", got)
@@ -2315,24 +2212,35 @@ func TestOrchestratorNotifyUserCountsDeliveryRateLimit(t *testing.T) {
 
 	// The HTTP 429 activated backoff, so an immediate follow-up is also rate-limited
 	// locally without sending another request to the endpoint.
-	secondOut := client.callTool(ctx, "notify_user", json.RawMessage(`{"message":"Blocked by backoff","kind":"finished"}`))
-	if secondOut.IsError {
-		t.Fatalf("second notify_user failed: %s", secondOut.Text)
-	}
-	parsed = struct {
-		Status           string `json:"status"`
-		DeliveredDevices int    `json:"deliveredDevices"`
-		RateLimited      int    `json:"rateLimited"`
-	}{}
-	if err := json.Unmarshal([]byte(secondOut.Text), &parsed); err != nil {
-		t.Fatalf("unmarshal second notify_user response: %v (%s)", err, secondOut.Text)
-	}
-	if parsed.Status != pushResultRateLimited || parsed.DeliveredDevices != 0 || parsed.RateLimited != 1 {
-		t.Fatalf("expected backoff rate_limited, got %+v (%s)", parsed, secondOut.Text)
+	second := callOrchestratorToolJSON(t, client, "notify_user", map[string]any{"message": "Blocked by backoff", "kind": "finished"})
+	if second["status"] != pushResultRateLimited || second["deliveredDevices"] != 0.0 || second["rateLimited"] != 1.0 {
+		t.Fatalf("expected backoff rate_limited, got %+v", second)
 	}
 	if got := len(endpoint.received()); got != 1 {
 		t.Fatalf("expected backoff to suppress second HTTP request, got %d requests", got)
 	}
+}
+
+// startNotifyTestSession starts a session whose pushes go to handler, with
+// devices registered for them, and returns a client of it.
+func startNotifyTestSession(t *testing.T, session string, timeout time.Duration, devices int, handler http.HandlerFunc) *orchestratorClient {
+	t.Helper()
+	previous := pushOrchestratorNotifyTimeout
+	pushOrchestratorNotifyTimeout = timeout
+	t.Cleanup(func() { pushOrchestratorNotifyTimeout = previous })
+	setTestHomeDir(t, t.TempDir())
+	server, socket := startOrchestratorTestServer(t, session)
+	notifier := newPushNotifier()
+	t.Cleanup(notifier.inflight.Wait)
+	httpSrv := httptest.NewServer(handler)
+	t.Cleanup(httpSrv.Close)
+	t.Cleanup(httpSrv.CloseClientConnections)
+	notifier.endpoint = httpSrv.URL
+	server.push = notifier
+	for index := 1; index <= devices; index++ {
+		(&pushTestHarness{server: server}).register(t, newPushTestDevice(t, index))
+	}
+	return newOrchestratorClient(socket, session, "", "")
 }
 
 func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
@@ -2350,42 +2258,14 @@ func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
 			pushOrchestratorNotifyTimeout, pushRequestTimeout)
 	}
 
-	registerDevices := func(t *testing.T, server *muxServer, count int) {
-		t.Helper()
-		for i := 1; i <= count; i++ {
-			device := newPushTestDevice(t, i)
-			regResp := server.pushControlResponse(controlMessage{
-				ID:   fmt.Sprintf("reg-%d", i),
-				Type: "push_register",
-				Push: &pushControlRequest{
-					DeviceID:  device.record.DeviceID,
-					Ticket:    device.record.Ticket,
-					PublicKey: device.record.PublicKey,
-					HostRef:   device.record.HostRef,
-				},
-			})
-			if regResp.Status != "ok" || regResp.Type != "push_registered" {
-				t.Fatalf("push_register device %d failed: %+v", i, regResp)
-			}
-		}
-	}
-
 	t.Run("parallel_multi_device_delivery_beats_serial_timeout", func(t *testing.T) {
-		prevTimeout := pushOrchestratorNotifyTimeout
-		pushOrchestratorNotifyTimeout = 2 * time.Second
-		t.Cleanup(func() { pushOrchestratorNotifyTimeout = prevTimeout })
-
-		home := t.TempDir()
-		setTestHomeDir(t, home)
-		server, socket := startOrchestratorTestServer(t, "orch-par")
-
 		var inFlight atomic.Int32
 		var maxInFlight atomic.Int32
 		bothArrived := make(chan struct{})
 		var closeOnce sync.Once
 		var arrived atomic.Int32
 
-		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client := startNotifyTestSession(t, "orch-par", 2*time.Second, 2, func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
 			cur := inFlight.Add(1)
 			defer inFlight.Add(-1)
@@ -2405,34 +2285,11 @@ func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
 				w.WriteHeader(http.StatusAccepted)
 			case <-r.Context().Done():
 			}
-		}))
-		defer httpSrv.Close()
-		defer httpSrv.CloseClientConnections()
+		})
 
-		notifier := newPushNotifier()
-		notifier.endpoint = httpSrv.URL
-		server.push = notifier
-		t.Cleanup(notifier.inflight.Wait)
-
-		registerDevices(t, server, 2)
-
-		client := newOrchestratorClient(socket, "orch-par", "", "")
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		out := client.callTool(ctx, "notify_user", json.RawMessage(`{"message":"Parallel delivery","kind":"finished"}`))
-		if out.IsError {
-			t.Fatalf("notify_user failed: %s", out.Text)
-		}
-		var parsed struct {
-			Status           string `json:"status"`
-			DeliveredDevices int    `json:"deliveredDevices"`
-		}
-		if err := json.Unmarshal([]byte(out.Text), &parsed); err != nil {
-			t.Fatalf("unmarshal notify_user response: %v (%s)", err, out.Text)
-		}
-		if parsed.Status != pushResultSent || parsed.DeliveredDevices != 2 {
-			t.Fatalf("expected parallel delivery to both devices, got %+v (%s)", parsed, out.Text)
+		sent := callOrchestratorToolJSON(t, client, "notify_user", map[string]any{"message": "Parallel delivery", "kind": "finished"})
+		if sent["status"] != pushResultSent || sent["deliveredDevices"] != 2.0 {
+			t.Fatalf("expected parallel delivery to both devices, got %+v", sent)
 		}
 		if got := maxInFlight.Load(); got != 2 {
 			t.Fatalf("expected max concurrent posts == 2, got %d", got)
@@ -2440,14 +2297,6 @@ func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
 	})
 
 	t.Run("bounded_concurrency_and_overall_deadline_cancels_remaining", func(t *testing.T) {
-		prevTimeout := pushOrchestratorNotifyTimeout
-		pushOrchestratorNotifyTimeout = 400 * time.Millisecond
-		t.Cleanup(func() { pushOrchestratorNotifyTimeout = prevTimeout })
-
-		home := t.TempDir()
-		setTestHomeDir(t, home)
-		server, socket := startOrchestratorTestServer(t, "orch-bound")
-
 		totalDevices := pushMaxConcurrentPosts + 2
 		var inFlight atomic.Int32
 		var maxInFlight atomic.Int32
@@ -2457,7 +2306,7 @@ func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
 		wave1Full := make(chan struct{})
 		var wave1Once sync.Once
 
-		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client := startNotifyTestSession(t, "orch-bound", 400*time.Millisecond, totalDevices, func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
 			cur := inFlight.Add(1)
 			defer inFlight.Add(-1)
@@ -2483,18 +2332,7 @@ func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
 			wave2Started.Add(1)
 			<-r.Context().Done()
 			wave2Canceled.Add(1)
-		}))
-		defer httpSrv.Close()
-		defer httpSrv.CloseClientConnections()
-
-		notifier := newPushNotifier()
-		notifier.endpoint = httpSrv.URL
-		server.push = notifier
-		t.Cleanup(notifier.inflight.Wait)
-
-		registerDevices(t, server, totalDevices)
-
-		client := newOrchestratorClient(socket, "orch-bound", "", "")
+		})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
@@ -2531,33 +2369,14 @@ func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
 	})
 
 	t.Run("overall_deadline_cancels_all_hung_devices_without_rpc_timeout", func(t *testing.T) {
-		prevTimeout := pushOrchestratorNotifyTimeout
-		pushOrchestratorNotifyTimeout = 150 * time.Millisecond
-		t.Cleanup(func() { pushOrchestratorNotifyTimeout = prevTimeout })
-
-		home := t.TempDir()
-		setTestHomeDir(t, home)
-		server, socket := startOrchestratorTestServer(t, "orch-hung")
-
 		var started atomic.Int32
 		var canceled atomic.Int32
-		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client := startNotifyTestSession(t, "orch-hung", 150*time.Millisecond, 2, func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
 			started.Add(1)
 			<-r.Context().Done()
 			canceled.Add(1)
-		}))
-		defer httpSrv.Close()
-		defer httpSrv.CloseClientConnections()
-
-		notifier := newPushNotifier()
-		notifier.endpoint = httpSrv.URL
-		server.push = notifier
-		t.Cleanup(notifier.inflight.Wait)
-
-		registerDevices(t, server, 2)
-
-		client := newOrchestratorClient(socket, "orch-hung", "", "")
+		})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
@@ -2588,14 +2407,6 @@ func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
 	})
 
 	t.Run("client_disconnect_cancels_inflight_delivery", func(t *testing.T) {
-		prevTimeout := pushOrchestratorNotifyTimeout
-		pushOrchestratorNotifyTimeout = 5 * time.Second
-		t.Cleanup(func() { pushOrchestratorNotifyTimeout = prevTimeout })
-
-		home := t.TempDir()
-		setTestHomeDir(t, home)
-		server, socket := startOrchestratorTestServer(t, "orch-cancel")
-
 		var started atomic.Int32
 		var canceled atomic.Int32
 		bothStarted := make(chan struct{})
@@ -2603,7 +2414,7 @@ func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
 		var startOnce sync.Once
 		var cancelOnce sync.Once
 
-		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client := startNotifyTestSession(t, "orch-cancel", 5*time.Second, 2, func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
 			if started.Add(1) == 2 {
 				startOnce.Do(func() { close(bothStarted) })
@@ -2612,18 +2423,7 @@ func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
 			if canceled.Add(1) == 2 {
 				cancelOnce.Do(func() { close(bothCanceled) })
 			}
-		}))
-		defer httpSrv.Close()
-		defer httpSrv.CloseClientConnections()
-
-		notifier := newPushNotifier()
-		notifier.endpoint = httpSrv.URL
-		server.push = notifier
-		t.Cleanup(notifier.inflight.Wait)
-
-		registerDevices(t, server, 2)
-
-		client := newOrchestratorClient(socket, "orch-cancel", "", "")
+		})
 		callCtx, cancelCall := context.WithCancel(context.Background())
 		done := make(chan orchestratorToolOutcome, 1)
 		go func() {
@@ -2650,7 +2450,6 @@ func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
 func TestOrchestratorReviewFixesPolicyPersistenceQueueOrderAndRestore(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 
-	// Thread 1: set_orchestrator_mcp propagates policy write failure and fails closed.
 	t.Run("policy_write_failure_propagates_and_fails_closed", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("cannot test unwritable directory as root")
@@ -2708,8 +2507,7 @@ func TestOrchestratorReviewFixesPolicyPersistenceQueueOrderAndRestore(t *testing
 		}
 	})
 
-	// Thread 2: queued orchestrator terminal prompts recheck policy before payload
-	// and before delayed submit, while ordinary user input stays unaffected.
+	// Ordinary user input stays unaffected.
 	t.Run("queued_orchestrator_input_rechecks_policy_before_submit", func(t *testing.T) {
 		server, _ := startOrchestratorTestServer(t, "orch-q")
 		if err := server.setOrchestratorMcpEnabled(true); err != nil {
@@ -2778,8 +2576,7 @@ func TestOrchestratorReviewFixesPolicyPersistenceQueueOrderAndRestore(t *testing
 		}
 	})
 
-	// Thread 3: start_acp_bridge applies orchestratorMcp synchronously so a
-	// subsequent set_orchestrator_mcp(false) on the same control connection wins.
+	// A later set_orchestrator_mcp(false) on the same control connection wins.
 	t.Run("start_acp_bridge_applies_policy_synchronously", func(t *testing.T) {
 		server, _ := startOrchestratorTestServer(t, "orch-sync")
 		conn, enc, dec, _, err := dialControlClient("orch-sync")
@@ -2832,8 +2629,7 @@ func TestOrchestratorReviewFixesPolicyPersistenceQueueOrderAndRestore(t *testing
 		}
 	})
 
-	// Thread 7: per-window orchestrator_mcp=false opt-out persists in restore
-	// metadata and survives both standard and ProgramResume restoration.
+	// Both standard and ProgramResume restoration keep it.
 	t.Run("restore_preserves_window_orchestrator_opt_out", func(t *testing.T) {
 		server, _ := startOrchestratorTestServer(t, "orch-rest")
 		off := false
@@ -2899,37 +2695,21 @@ func TestOrchestratorNotifyUserDeduplicatesAfterPreferenceFilter(t *testing.T) {
 	noNotices := []string{pushEventAttention, pushEventFinished, pushEventBell}
 
 	// Older saved host enables notices; newer saved host for the same device disables notices.
-	resp1 := server.pushControlResponse(controlMessage{
-		ID:   "reg-a",
-		Type: "push_register",
-		Push: &pushControlRequest{
-			DeviceID:  device.record.DeviceID,
-			Ticket:    device.record.Ticket,
-			PublicKey: device.record.PublicKey,
-			HostRef:   "host-a",
-			Events:    &allowAll,
-		},
-	})
+	hostA := pushTestRegisterRequest(device)
+	hostA.Push.HostRef, hostA.Push.Events = "host-a", &allowAll
+	resp1 := server.pushControlResponse(hostA)
 	if resp1.Status != "ok" {
 		t.Fatalf("reg-a failed: %+v", resp1)
 	}
 	now = now.Add(10 * time.Second)
-	resp2 := server.pushControlResponse(controlMessage{
-		ID:   "reg-b",
-		Type: "push_register",
-		Push: &pushControlRequest{
-			DeviceID:  device.record.DeviceID,
-			Ticket:    device.record.Ticket,
-			PublicKey: device.record.PublicKey,
-			HostRef:   "host-b",
-			Events:    &noNotices,
-		},
-	})
+	hostB := pushTestRegisterRequest(device)
+	hostB.Push.HostRef, hostB.Push.Events = "host-b", &noNotices
+	resp2 := server.pushControlResponse(hostB)
 	if resp2.Status != "ok" {
 		t.Fatalf("reg-b failed: %+v", resp2)
 	}
 
-	notifyResp := server.pushControlResponse(controlMessage{
+	notifyResp := server.sendOrchestratorPushNotifyContext(t.Context(), controlMessage{
 		ID:   "notify-alert",
 		Type: "push_orchestrator_notify",
 		Push: &pushControlRequest{
@@ -2949,8 +2729,6 @@ func TestOrchestratorNotifyUserDeduplicatesAfterPreferenceFilter(t *testing.T) {
 }
 
 func TestOrchestratorAcpBridgeLeaseProbePolicyFailAndForkWatchScope(t *testing.T) {
-	// Threads 5 & 6: rejected lease probe must not change policy; failed policy
-	// persistence on attach must fail handshake and fail closed.
 	t.Run("rejected_lease_probe_and_failed_policy_write", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("cannot test unwritable directory as root")
@@ -2958,7 +2736,7 @@ func TestOrchestratorAcpBridgeLeaseProbePolicyFailAndForkWatchScope(t *testing.T
 		sockDir := shortTempDir(t)
 		t.Setenv("XDG_RUNTIME_DIR", sockDir)
 		fakeSock := filepath.Join(sockDir, "mux.sock")
-		if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
+		if err := persistOrchestratorPolicy(sockDir, true, false); err != nil {
 			t.Fatalf("write initial policy: %v", err)
 		}
 
@@ -3024,8 +2802,8 @@ func TestOrchestratorAcpBridgeLeaseProbePolicyFailAndForkWatchScope(t *testing.T
 		if err != nil || helloB.Type != "hello" || helloB.CanSend {
 			t.Fatalf("expected rejected probe for B, got %+v err=%v", helloB, err)
 		}
-		if enabled, ok := readOrchestratorMcpPolicy(sockDir); !ok || !enabled {
-			t.Fatalf("rejected lease probe modified host policy: enabled=%v ok=%v", enabled, ok)
+		if policy, err := loadOrchestratorMcpPolicy(sockDir); err != nil || !policy.Enabled {
+			t.Fatalf("rejected lease probe modified host policy: enabled=%v err=%v", policy.Enabled, err)
 		}
 		if !bridge.isOrchestratorMcpEnabled() {
 			t.Fatal("rejected lease probe disabled bridge policy")
@@ -3065,13 +2843,12 @@ func TestOrchestratorAcpBridgeLeaseProbePolicyFailAndForkWatchScope(t *testing.T
 		}
 	})
 
-	// Thread 8: session-scoped orchestrator watches wake the originating session
-	// after a fork and isolate list/cancel across sessions.
+	// Listing and cancelling stay within one session.
 	t.Run("watch_wakes_originating_session_after_fork", func(t *testing.T) {
 		t.Setenv("SHELL", "/bin/sh")
 		server, sock := startOrchestratorTestServer(t, "orch-fork-watch")
 		sockDir := filepath.Dir(sock)
-		if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
+		if err := persistOrchestratorPolicy(sockDir, true, false); err != nil {
 			t.Fatalf("write policy: %v", err)
 		}
 
@@ -3244,8 +3021,6 @@ done
 		}
 	})
 
-	// Thread 10 (Go CLI): setHostOrchestratorMcpPolicy updates policy file, live
-	// MonkeyMux servers, and live ACP bridges without requiring an attached workspace.
 	t.Run("set_host_orchestrator_policy_updates_file_server_and_bridge", func(t *testing.T) {
 		t.Setenv("SHELL", "/bin/sh")
 		server, sock := startOrchestratorTestServer(t, "orch-cli-sync")
@@ -3277,14 +3052,14 @@ done
 		state.watches["test"] = &orchestratorActiveWatch{cancel: stopWatch}
 		state.mu.Unlock()
 
-		if err := setHostOrchestratorMcpPolicy(false); err != nil {
-			t.Fatalf("setHostOrchestratorMcpPolicy(false): %v", err)
+		if err := syncHostOrchestratorPolicy(false, false); err != nil {
+			t.Fatalf("syncHostOrchestratorPolicy(false): %v", err)
 		}
 		if watchCtx.Err() == nil {
 			t.Fatal("the bridge did not stop the active watch on reload")
 		}
-		if enabled, ok := readOrchestratorMcpPolicy(sockDir); !ok || enabled {
-			t.Fatalf("expected policy file disabled, got enabled=%v ok=%v", enabled, ok)
+		if policy, err := loadOrchestratorMcpPolicy(sockDir); err != nil || policy.Enabled {
+			t.Fatalf("expected policy file disabled, got enabled=%v err=%v", policy.Enabled, err)
 		}
 		if server.isOrchestratorMcpEnabled() {
 			t.Fatal("expected live server to be disabled")
@@ -3293,4 +3068,12 @@ done
 			t.Fatal("expected live ACP bridge to be disabled")
 		}
 	})
+}
+
+func (s *muxServer) isOrchestratorMcpEnabled() bool {
+	return s.orchestratorAccess() == nil
+}
+
+func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) error {
+	return s.setOrchestratorPolicy(enabled, false)
 }

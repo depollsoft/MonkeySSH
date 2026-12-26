@@ -131,13 +131,7 @@ while [ ! -s "$1" ]; do sleep 0.01; done`, "sh", ready)
 				window.proc = &unixProcess{cmd: cmd}
 			}
 			killSurvivingWindowProcesses([]*muxWindow{window}, map[*muxWindow]int{window: group}, 20*time.Millisecond)
-			deadline := time.Now().Add(2 * time.Second)
-			for processGroupAlive(group) && time.Now().Before(deadline) {
-				time.Sleep(20 * time.Millisecond)
-			}
-			if processGroupAlive(group) {
-				t.Fatalf("group %d survived shutdown after its leader exited", group)
-			}
+			waitRejectedCondition(t, "the group to end after its leader exited", func() bool { return !processGroupAlive(group) })
 		})
 	}
 }

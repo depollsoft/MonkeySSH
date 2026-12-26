@@ -355,6 +355,71 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
 
+  # Write the caches that let test shards skip a full compile and Ubuntu's
+  # package mirror. The kernel is built once a day: a day's changes compile
+  # again in a few seconds, and a new file per merge would push other caches out.
+  warm-linux-tests:
+    name: Warm Linux Test Caches
+    needs: changes
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.changes.outputs.run_check == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the date
+        id: today
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Look up zsh packages
+        id: zsh-packages
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/zsh-packages
+          key: zsh-packages-v1-${{ runner.os }}
+          lookup-only: true
+
+      - name: Look up today's test kernel
+        id: test-kernel
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: build/test_cache/build
+          key: flutter-test-kernel-v1-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock', 'third_party/*/pubspec.yaml') }}-${{ steps.today.outputs.date }}
+          lookup-only: true
+
+      - name: Download zsh packages
+        if: steps.zsh-packages.outputs.cache-hit != 'true'
+        run: scripts/ci_install_zsh.sh --download-only ~/zsh-packages
+
+      - name: Save zsh packages
+        if: steps.zsh-packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ~/zsh-packages
+          key: ${{ steps.zsh-packages.outputs.cache-primary-key }}
+
+      - uses: $/.github/actions/flutter-setup
+        if: steps.test-kernel.outputs.cache-hit != 'true'
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          sqlite-targets: linux-x64
+
+      - name: Compile every test suite
+        if: steps.test-kernel.outputs.cache-hit != 'true'
+        run: python3 scripts/ci_test_kernel.py
+
+      - name: Save test kernel
+        if: steps.test-kernel.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: build/test_cache/build
+          key: ${{ steps.test-kernel.outputs.cache-primary-key }}
+
   # Formatting and analyzer checks for Flutter-relevant changes. Tests run in a
   # separate sharded matrix so the largest per-commit step can fan out.
   #
@@ -523,20 +588,32 @@ jobs:
           sudo sysctl -w vm.dirty_background_ratio=50 vm.dirty_ratio=80 \
             vm.dirty_expire_centisecs=60000 vm.dirty_writeback_centisecs=60000
 
+      - name: Restore zsh packages
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/zsh-packages
+          key: zsh-packages-v1-${{ runner.os }}
+
       - name: Install zsh for shell tests
         id: install-zsh
         background: true
-        run: |
-          apt_options=(-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3)
-          # Skip translations and desktop/search indexes in this update only.
-          sudo apt-get "${apt_options[@]}" update -qq \
-            -o Acquire::Languages=none -o Acquire::PDiffs=false \
-            -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
-            -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
-          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends zsh
+        run: scripts/ci_install_zsh.sh ~/zsh-packages
 
-      # Downloads while zsh installs. A background shell step rewrites the
-      # event file only when it starts, so foreground download-artifact is safe.
+      # Flutter compiles the app from this file instead of from nothing, and
+      # compiles again whatever differs from it (see ci_test_kernel.py). The
+      # newest one comes from main's warm-linux-tests; a miss only costs time.
+      - name: Restore test kernel
+        id: test-kernel
+        background: true
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: build/test_cache/build
+          key: flutter-test-kernel-v1-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock', 'third_party/*/pubspec.yaml') }}-${{ github.run_id }}
+          restore-keys: flutter-test-kernel-v1-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock', 'third_party/*/pubspec.yaml') }}-
+
+      # Downloads while zsh installs. A background shell step or single action
+      # rewrites the event file only when it starts, so foreground
+      # download-artifact is safe.
       - name: Fetch MonkeyMux assets
         uses: $/.github/actions/fetch-monkeymux-assets
         with:
@@ -548,8 +625,8 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           sqlite-targets: linux-x64
 
-      - name: Wait for zsh
-        wait: install-zsh
+      - name: Wait for zsh and the test kernel
+        wait: [install-zsh, test-kernel]
 
       - name: Run tests
         # package:test defaults to numberOfProcessors ~/ 2; use all 4 vCPUs.
@@ -1504,7 +1581,10 @@ jobs:
         # A mirror connection can stall mid-download, and apt then waits until
         # the job times out. Give up on a stalled transfer after 30 s and retry.
         run: |
-          apt_options=(-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3)
+          # Read Ubuntu's own archive only. The image also lists vendor
+          # archives, and one that is down would fail the update.
+          apt_options=(-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3
+            -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
           # Skip translations and desktop/search indexes in this update only.
           sudo apt-get "${apt_options[@]}" update -qq \
             -o Acquire::Languages=none -o Acquire::PDiffs=false \
@@ -1542,7 +1622,7 @@ jobs:
   ci:
     name: CI
     if: ${{ always() && !cancelled() }}
-    needs: [changes, cache-probe, monkeymux-assets, warm-linux-flutter, check, tooling, test, terminal-test, esctest, go-test, functions-test, build-android, build-ios, build-macos, warm-windows-pub, warm-windows-go, build-windows, build-linux]
+    needs: [changes, cache-probe, monkeymux-assets, warm-linux-flutter, warm-linux-tests, check, tooling, test, terminal-test, esctest, go-test, functions-test, build-android, build-ios, build-macos, warm-windows-pub, warm-windows-go, build-windows, build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -1561,6 +1641,7 @@ jobs:
           CACHE_PROBE_RESULT: ${{ needs.cache-probe.result }}
           MONKEYMUX_ASSETS_RESULT: ${{ needs.monkeymux-assets.result }}
           WARM_LINUX_FLUTTER_RESULT: ${{ needs.warm-linux-flutter.result }}
+          WARM_LINUX_TESTS_RESULT: ${{ needs.warm-linux-tests.result }}
           CHECK_RESULT: ${{ needs.check.result }}
           TOOLING_RESULT: ${{ needs.tooling.result }}
           TEST_RESULT: ${{ needs.test.result }}
@@ -1665,6 +1746,7 @@ jobs:
             "cache-probe:$CACHE_PROBE_RESULT" \
             "monkeymux-assets:$MONKEYMUX_ASSETS_RESULT" \
             "warm-linux-flutter:$WARM_LINUX_FLUTTER_RESULT" \
+            "warm-linux-tests:$WARM_LINUX_TESTS_RESULT" \
             "check:$CHECK_RESULT" \
             "tooling:$TOOLING_RESULT" \
             "test:$TEST_RESULT" \

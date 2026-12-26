@@ -33,10 +33,10 @@ type windowVisibility struct {
 	// once.
 	reported int
 	// potentiallyVisible is the window's visibility while its output is
-	// observed; handleWindowOutput sets it before each read.
+	// observed; handleWindowOutputForWindow sets it before each read.
 	potentiallyVisible bool
 	// replies holds the reports and DECRQM answers the observed output asked
-	// for, in order, until handleWindowOutput queues them.
+	// for, in order, until handleWindowOutputForWindow queues them.
 	replies []byte
 }
 

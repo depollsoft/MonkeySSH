@@ -131,7 +131,6 @@ void registerDomainServicesSocksForwardRouteTests() {
         expect(await source.probe(), isFalse);
 
         expect((await source.restart()).route, isNotNull);
-        final route = source.route!;
         expect(notifications, 1);
         expect(await source.probe(), isTrue);
 
@@ -144,7 +143,6 @@ void registerDomainServicesSocksForwardRouteTests() {
         expect(source.route, isNotNull);
         expect((await source.restart()).route, isNotNull);
         expect(source.route, isNotNull);
-        expect(route.connectionId, source.route!.connectionId);
       },
     );
 

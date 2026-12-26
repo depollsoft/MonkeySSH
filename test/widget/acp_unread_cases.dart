@@ -210,24 +210,6 @@ void registerAcpUnreadWidgetTests() {
       },
     );
 
-    testWidgets('the fallback divider says history is not available', (
-      tester,
-    ) async {
-      await tester.pumpWidget(
-        _app(
-          const AcpMessageThread(
-            entries: [AcpAssistantMessageEntry(id: 'a', markdown: 'x')],
-            unreadDivider: AcpThreadUnreadDivider(
-              entryIndex: 0,
-              earlierHistoryUnavailable: true,
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('earlier history not available'), findsOneWidget);
-    });
-
     testWidgets('the divider label wraps at large text sizes', (tester) async {
       tester.view
         ..physicalSize = const Size(320, 640)

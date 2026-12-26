@@ -9,10 +9,7 @@ import (
 )
 
 func rewindTestMessage(kind, id, text string) string {
-	return fmt.Sprintf(
-		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":%q,"messageId":%q,"content":{"type":"text","text":%q}}}}`,
-		kind, id, text,
-	)
+	return transcriptTestSessionUpdate("root", kind, id, text)
 }
 
 func rewindTestCursor(id, anchor string) string {
@@ -396,10 +393,7 @@ const (
 // shown to everyone and then removed with the messages being rewound.
 func TestAcpRewindKeepsPromptsOfOtherDevicesOut(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	clock := newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, clock, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 
 	refused := func(id string) {
 		t.Helper()
@@ -573,24 +567,14 @@ func TestHandoffTaskOfARewoundCallIsForgotten(t *testing.T) {
 	_ = rig.frame(func(data string) bool { return strings.Contains(data, shown) })
 
 	publish(`{"sessionUpdate":"session_rewound","cursorId":"c1"}`)
-	select {
-	case <-child.cancels:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the task was not stopped")
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	awaitSignal(t, child.cancels, 5*time.Second, "the task was not stopped")
+	waitUntil(t, 5*time.Second, time.Millisecond, func() bool {
 		rig.parent.mu.Lock()
-		busy := rig.parent.handoffBusy["parent-1"]
-		rig.parent.mu.Unlock()
-		if !busy {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the chat still counts the task as running")
-		}
-		time.Sleep(time.Millisecond)
-	}
+		defer rig.parent.mu.Unlock()
+		return !rig.parent.handoffBusy["parent-1"]
+	}, func() {
+		t.Fatal("the chat still counts the task as running")
+	})
 	rig.noWake(200 * time.Millisecond)
 	if text, _ := rig.call("list_agents", `{}`); strings.Contains(text, "t1") {
 		t.Fatalf("list_agents = %q", text)
@@ -620,19 +604,13 @@ func TestHandoffRequestShownAfterItsTaskWasForgottenIsWithdrawn(t *testing.T) {
 	rig.parent.mu.Unlock()
 	// This waits for the load.
 	go child.publish(`{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"child-1","toolCall":{"toolCallId":"tc-1","title":"Run"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"}]}}`)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	waitUntil(t, 5*time.Second, time.Millisecond, func() bool {
 		state.mu.Lock()
-		waiting := len(task.relayed)
-		state.mu.Unlock()
-		if waiting == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the request was not taken")
-		}
-		time.Sleep(time.Millisecond)
-	}
+		defer state.mu.Unlock()
+		return len(task.relayed) == 1
+	}, func() {
+		t.Fatal("the request was not taken")
+	})
 	state.forgetRewound(rig.parent, map[string]bool{shown: true})
 	select {
 	case <-child.answers:

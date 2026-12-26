@@ -13,6 +13,20 @@ import (
 	"time"
 )
 
+// reapWindowCommand waits for cmd and closes the returned channel when it has
+// exited. When the test ends it kills cmd and closes its pty.
+func reapWindowCommand(t testing.TB, cmd *exec.Cmd, windowPty muxPty) <-chan struct{} {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-done
+		_ = windowPty.Close()
+	})
+	return done
+}
+
 func TestReapReplacementPaneGroupsKillsWrapperBeforeFallback(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -26,13 +40,7 @@ func TestReapReplacementPaneGroupsKillsWrapperBeforeFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		<-done
-		_ = windowPty.Close()
-	})
+	done := reapWindowCommand(t, cmd, windowPty)
 	var panePID int
 	waitRejectedCondition(t, "foreground job readiness", func() bool {
 		data, err := os.ReadFile(ready)
@@ -52,11 +60,7 @@ func TestReapReplacementPaneGroupsKillsWrapperBeforeFallback(t *testing.T) {
 		t.Fatalf("captured groups = %v, want wrapper %d then foreground %d", groups, proc.Pid(), panePID)
 	}
 	reapReplacementPaneGroups(groups)
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("wrapper survived group reaping")
-	}
+	awaitSignal(t, done, 3*time.Second, "wrapper survived group reaping")
 	status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)
 	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
 		t.Fatalf("wrapper exit = %v, want SIGKILL", cmd.ProcessState)

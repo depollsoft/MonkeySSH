@@ -60,10 +60,7 @@ func acpSubagentStatePatch(raw json.RawMessage) json.RawMessage {
 	if json.Unmarshal(snapshot.StopReason, &stopReason) == nil && len(stopReason) <= acpSubagentFieldMaxBytes {
 		reduced.StopReason = stopReason
 	}
-	encoded, err := json.Marshal(reduced)
-	if err != nil {
-		return json.RawMessage(`null`)
-	}
+	encoded, _ := json.Marshal(reduced)
 	return encoded
 }
 

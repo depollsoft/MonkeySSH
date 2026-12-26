@@ -511,9 +511,6 @@ func appendVTCharsets(out []byte, g0Graphics, g1Graphics, shiftOut bool) []byte 
 	return append(out, 0x0f)
 }
 
-// renderVTCells appends a row's cells. Trailing default blanks are omitted
-// when trimTrailing is set. Attributes are tracked from "default" at the start
-// of the row, so the caller must reset the rendition before each row.
 // renderVTCells serialises one row onto a destination row that is still
 // blank: a cleared screen, a fresh scrollback line, or a scratch row. Cells
 // nothing was written to are skipped with CUF, or erased with ECH when they
@@ -523,6 +520,8 @@ func appendVTCharsets(out []byte, g0Graphics, g1Graphics, shiftOut bool) []byte 
 // alike, so a repainted or restored row has to keep it. Never-written default
 // cells at the end of the row are left out. Each glyph is printed for a client
 // that clusters graphemes (planVTGlyph), as a frame paints a stored line.
+// Attributes are tracked from "default" at the start of the row, so the caller
+// must reset the rendition before each row.
 func renderVTCells(out []byte, row []vtCell) []byte {
 	return renderVTCellsMarked(out, row, nil, true)
 }

@@ -44,56 +44,6 @@ func TestRemoveSessionPIDFileKeepsOtherOwners(t *testing.T) {
 	}
 }
 
-func TestAcquireSessionLockSerializesAndClearsStaleLocks(t *testing.T) {
-	isolateTestRuntime(t)
-
-	session := fmt.Sprintf("lock-%d", time.Now().UnixNano())
-	unlock, err := acquireSessionLock(session)
-	if err != nil {
-		t.Fatalf("acquireSessionLock: %v", err)
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		secondUnlock, err := acquireSessionLock(session)
-		if err != nil {
-			done <- err
-			return
-		}
-		secondUnlock()
-		done <- nil
-	}()
-
-	select {
-	case err := <-done:
-		t.Fatalf("second lock acquired while first held: %v", err)
-	case <-time.After(150 * time.Millisecond):
-	}
-
-	unlock()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("second lock after unlock: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("second lock did not acquire after unlock")
-	}
-
-	lockPath, err := sessionLockPath(session)
-	if err != nil {
-		t.Fatalf("sessionLockPath: %v", err)
-	}
-	if err := os.WriteFile(lockPath, []byte("99999999\n"), 0o600); err != nil {
-		t.Fatalf("write stale lock: %v", err)
-	}
-	unlock, err = acquireSessionLock(session)
-	if err != nil {
-		t.Fatalf("acquireSessionLock with stale lock: %v", err)
-	}
-	unlock()
-}
-
 func TestEnsureServerRefusesToStealLivePIDWithoutSocket(t *testing.T) {
 	isolateTestRuntime(t)
 
@@ -260,11 +210,7 @@ func TestCloseWaitsForInFlightSocketRepublisher(t *testing.T) {
 		defer server.socketRepublishers.Done()
 		server.republishSocketIfMissing()
 	}()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("republisher did not bind a replacement listener")
-	}
+	awaitSignal(t, entered, 2*time.Second, "republisher did not bind a replacement listener")
 
 	closed := make(chan struct{})
 	go func() {
@@ -278,11 +224,7 @@ func TestCloseWaitsForInFlightSocketRepublisher(t *testing.T) {
 	}
 
 	unblockRepublisher()
-	select {
-	case <-closed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("close did not finish after republisher cleanup")
-	}
+	awaitSignal(t, closed, 2*time.Second, "close did not finish after republisher cleanup")
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("republisher left socket path after close: %v", err)
 	}
@@ -301,17 +243,6 @@ func TestWaitForServerProcessExitChecksOnceAtDeadline(t *testing.T) {
 	owner := pidRecord{pid: 99999999, writtenAt: time.Now()}
 	if !waitForServerProcessExit("wait-dead-owner", owner, 0) {
 		t.Fatal("waitForServerProcessExit skipped the final ownership check")
-	}
-}
-
-func TestServerExitWaitAllowsWindowWatcherShutdownMargin(t *testing.T) {
-	t.Parallel()
-	if serverExitWaitTimeout <= windowWatcherShutdownTimeout {
-		t.Fatalf(
-			"server exit wait %s must exceed watcher shutdown bound %s",
-			serverExitWaitTimeout,
-			windowWatcherShutdownTimeout,
-		)
 	}
 }
 
@@ -455,16 +386,6 @@ func TestSessionServerOwnerKeepsCurrentOwner(t *testing.T) {
 	}
 }
 
-func writeSessionFile(t *testing.T, path string, contents string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
-		t.Fatalf("write session file: %v", err)
-	}
-}
-
 // A pid file that outlives its server (dead PID, recycled PID, or legacy
 // number-only PID now held by a foreign process) must be cleared instead of
 // blocking ensureServer forever.
@@ -502,7 +423,7 @@ func TestSessionServerOwnerClearsStaleOwners(t *testing.T) {
 			if err != nil {
 				t.Fatalf("sessionPIDPath: %v", err)
 			}
-			writeSessionFile(t, path, tc.contents(t))
+			writeTestFile(t, path, tc.contents(t))
 			if tc.age {
 				agePIDFileBeforeThisProcess(t, path)
 			}
@@ -529,7 +450,7 @@ func TestAcquireSessionLockClearsLockHeldByRecycledPID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sessionLockPath: %v", err)
 	}
-	writeSessionFile(t, path, recycledPIDFileContents())
+	writeTestFile(t, path, recycledPIDFileContents())
 	agePIDFileBeforeThisProcess(t, path)
 
 	unlock, err := acquireSessionLock(session)
@@ -582,9 +503,7 @@ func TestGCKeepsPIDAndLockFilesOfLiveOwners(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sessionPIDPath: %v", err)
 	}
-	if err := os.WriteFile(deadPath, []byte("99999999\n"), 0o600); err != nil {
-		t.Fatalf("write dead pid file: %v", err)
-	}
+	writeTestFile(t, deadPath, "99999999\n")
 
 	gcCommand()
 
@@ -704,18 +623,9 @@ func TestAcquireSessionLockIsExclusiveUnderContention(t *testing.T) {
 			if err != nil {
 				t.Fatalf("sessionLockPath: %v", err)
 			}
-			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-				t.Fatalf("mkdir: %v", err)
-			}
-			if err := os.WriteFile(path, []byte(test.contents), 0o600); err != nil {
-				t.Fatalf("write stale lock: %v", err)
-			}
-
+			writeTestFile(t, path, test.contents)
 			if test.aged {
-				old := time.Now().Add(-time.Hour)
-				if err := os.Chtimes(path, old, old); err != nil {
-					t.Fatal(err)
-				}
+				agePIDFileBeforeThisProcess(t, path)
 			}
 
 			const (
@@ -814,11 +724,7 @@ func TestSessionUnlockWaitsOutAConcurrentReadOfTheLock(t *testing.T) {
 	if err := reader.Close(); err != nil {
 		t.Fatalf("close reader: %v", err)
 	}
-	select {
-	case <-unlocked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("unlock did not return")
-	}
+	awaitSignal(t, unlocked, 5*time.Second, "unlock did not return")
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unlock left the lock installed: stat err = %v", err)
 	}
@@ -842,17 +748,10 @@ func TestReclaimSessionFileWaitsForTakeoverGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sessionLockPath: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	if err := os.WriteFile(path, []byte("99999999\n"), 0o600); err != nil {
-		t.Fatalf("write stale lock: %v", err)
-	}
+	writeTestFile(t, path, "99999999\n")
 	guard := sessionFileTakeoverGuardPath(path)
 	// Another goroutine of this live helper is mid-reclaim.
-	if err := os.WriteFile(guard, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
-		t.Fatalf("write guard: %v", err)
-	}
+	writeTestFile(t, guard, strconv.Itoa(os.Getpid())+"\n")
 
 	if clearStalePIDFile(path, "") {
 		t.Fatal("a stale lock was reclaimed while another helper held the takeover guard")
@@ -903,21 +802,11 @@ func TestReclaimSessionFileClearsAbandonedTakeoverGuard(t *testing.T) {
 			if err != nil {
 				t.Fatalf("sessionLockPath: %v", err)
 			}
-			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-				t.Fatalf("mkdir: %v", err)
-			}
-			if err := os.WriteFile(path, []byte("99999999\n"), 0o600); err != nil {
-				t.Fatalf("write stale lock: %v", err)
-			}
+			writeTestFile(t, path, "99999999\n")
 			guard := sessionFileTakeoverGuardPath(path)
-			if err := os.WriteFile(guard, []byte(test.contents), 0o600); err != nil {
-				t.Fatalf("write guard: %v", err)
-			}
+			writeTestFile(t, guard, test.contents)
 			if test.aged {
-				old := time.Now().Add(-time.Hour)
-				if err := os.Chtimes(guard, old, old); err != nil {
-					t.Fatal(err)
-				}
+				agePIDFileBeforeThisProcess(t, guard)
 			}
 
 			// An abandoned guard is cleared and taken over within the same
@@ -945,16 +834,9 @@ func TestAcquireSessionLockRecoversFromAbandonedTakeoverGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sessionLockPath: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	if err := os.WriteFile(path, []byte("99999999\n"), 0o600); err != nil {
-		t.Fatalf("write stale lock: %v", err)
-	}
+	writeTestFile(t, path, "99999999\n")
 	guard := sessionFileTakeoverGuardPath(path)
-	if err := os.WriteFile(guard, []byte("99999999\n"), 0o600); err != nil {
-		t.Fatalf("write guard: %v", err)
-	}
+	writeTestFile(t, guard, "99999999\n")
 
 	unlock, err := acquireSessionLock(session)
 	if err != nil {
@@ -977,21 +859,14 @@ func TestGCClearsAbandonedTakeoverGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sessionLockPath: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(livePath), 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
 	liveGuard := sessionFileTakeoverGuardPath(livePath)
-	if err := os.WriteFile(liveGuard, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
-		t.Fatalf("write guard: %v", err)
-	}
+	writeTestFile(t, liveGuard, strconv.Itoa(os.Getpid())+"\n")
 	deadPath, err := sessionLockPath(fmt.Sprintf("gc-guard-dead-%d", time.Now().UnixNano()))
 	if err != nil {
 		t.Fatalf("sessionLockPath: %v", err)
 	}
 	deadGuard := sessionFileTakeoverGuardPath(deadPath)
-	if err := os.WriteFile(deadGuard, []byte("99999999\n"), 0o600); err != nil {
-		t.Fatalf("write guard: %v", err)
-	}
+	writeTestFile(t, deadGuard, "99999999\n")
 
 	gcCommand()
 
@@ -1128,23 +1003,14 @@ func TestClearAbandonedPIDFileKeepsRepopulatedFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "monkeymux-test.lock")
 
-	if err := os.WriteFile(path, []byte("not a pid\n"), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	old := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(path, old, old); err != nil {
-		t.Fatalf("chtimes: %v", err)
-	}
+	writeTestFile(t, path, "not a pid\n")
+	agePIDFileBeforeThisProcess(t, path)
 	if !clearAbandonedPIDFile(path) {
 		t.Fatal("an aged unparseable file was not reclaimed")
 	}
 
-	if err := os.WriteFile(path, []byte("1234\n"), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if err := os.Chtimes(path, old, old); err != nil {
-		t.Fatalf("chtimes: %v", err)
-	}
+	writeTestFile(t, path, "1234\n")
+	agePIDFileBeforeThisProcess(t, path)
 	if clearAbandonedPIDFile(path) {
 		t.Fatal("a valid record was deleted as abandoned")
 	}

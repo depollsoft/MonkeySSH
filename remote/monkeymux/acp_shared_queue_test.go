@@ -75,7 +75,8 @@ type testQueueNotice struct {
 }
 
 // attachQueueClient attaches a sharing client that queues in the bridge,
-// with sessions open, and reads its hello and the queue of each session.
+// with sessions open, and reads its hello. The queue of each session follows,
+// for expectQueue to read.
 func attachQueueClient(
 	t *testing.T,
 	bridge *acpBridge,
@@ -172,14 +173,7 @@ func (c *queueTestClient) op(name string, session string, id string, text string
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	_ = c.conn.SetWriteDeadline(time.Now().Add(time.Second))
-	if err := writeAcpWireFrame(c.conn, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "queue",
-		Data:    data,
-	}); err != nil {
-		c.t.Fatal(err)
-	}
+	sendTestClientFrame(c.t, c.conn, acpWireMessage{Type: "queue", Data: data})
 	for {
 		message := c.direct()
 		var reply testQueueNotice
@@ -207,13 +201,7 @@ func (c *queueTestClient) add(session string, id string, text string) string {
 // read the request.
 func (c *queueTestClient) expectQueueThenStatus(session string, want string) {
 	c.t.Helper()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(time.Second))
-	if err := writeAcpWireFrame(c.conn, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "status",
-	}); err != nil {
-		c.t.Fatal(err)
-	}
+	sendTestClientFrame(c.t, c.conn, acpWireMessage{Type: "status"})
 	c.expectQueue(session, want)
 	if message := c.direct(); message.Type != "status" {
 		c.t.Fatalf("frame = %#v (data %s), want the status", message, message.Data)
@@ -224,16 +212,23 @@ func (c *queueTestClient) expectQueueThenStatus(session string, want string) {
 // the sequence, which must be the answer: no queue was sent first.
 func (c *queueTestClient) status() {
 	c.t.Helper()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(time.Second))
-	if err := writeAcpWireFrame(c.conn, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "status",
-	}); err != nil {
-		c.t.Fatal(err)
-	}
+	sendTestClientFrame(c.t, c.conn, acpWireMessage{Type: "status"})
 	if message := c.direct(); message.Type != "status" {
 		c.t.Fatalf("frame = %#v (data %s), want the status alone", message, message.Data)
 	}
+}
+
+// startQueueTestTurn attaches an iPhone that has session s open, and starts a
+// turn there with its prompt.
+func startQueueTestTurn(t *testing.T) (*acpBridge, <-chan string, *queueTestClient) {
+	t.Helper()
+	bridge, lines := newCancelTestBridge(t)
+	newTestLeaseClock(bridge)
+	iphone := attachQueueClient(t, bridge, "iPhone", testTokenIPhone, "s")
+	iphone.expectQueue("s", "")
+	sendTestClientInput(t, iphone.conn, testPhonePrompt)
+	nextProviderLine(t, lines)
+	return bridge, lines, iphone
 }
 
 type testQueuedSend struct {
@@ -321,12 +316,7 @@ func TestAcpSharedQueueSendsAQueuedPromptWhenTheTurnEnds(t *testing.T) {
 
 func TestAcpSharedQueueSendsWithNoDeviceAttached(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	iphone := attachQueueClient(t, bridge, "iPhone", testTokenIPhone, "s")
-	iphone.expectQueue("s", "")
-	sendTestClientInput(t, iphone.conn, testPhonePrompt)
-	nextProviderLine(t, lines)
+	bridge, lines, iphone := startQueueTestTurn(t)
 	iphone.add("s", "q1", "run the tests")
 	iphone.add("s", "q2", "then push")
 
@@ -517,12 +507,7 @@ func TestAcpSharedQueueWaitsForAPromptTheBridgeSendsForAHandoff(t *testing.T) {
 
 func TestAcpSharedQueueTellsADeviceThatOpensTheChatLater(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	iphone := attachQueueClient(t, bridge, "iPhone", testTokenIPhone, "s")
-	iphone.expectQueue("s", "")
-	sendTestClientInput(t, iphone.conn, testPhonePrompt)
-	nextProviderLine(t, lines)
+	bridge, _, iphone := startQueueTestTurn(t)
 	iphone.add("s", "q1", "run the tests")
 	iphone.expectQueue("s", "q1")
 
@@ -551,14 +536,10 @@ func TestAcpSharedQueueTellsADeviceThatOpensTheChatLater(t *testing.T) {
 	ipad.status()
 	watch, watchReader, _ := attachSharedClient(t, bridge, "Watch", testTokenWatch, 0)
 	declareSharedSessions(t, bridge, watch, testTokenWatch, "s")
-	_ = watch.SetWriteDeadline(time.Now().Add(time.Second))
-	if err := writeAcpWireFrame(watch, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "queue",
-		Data:    json.RawMessage(`{"op":"remove","ref":"r","sessionId":"s","id":"q1"}`),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	sendTestClientFrame(t, watch, acpWireMessage{
+		Type: "queue",
+		Data: json.RawMessage(`{"op":"remove","ref":"r","sessionId":"s","id":"q1"}`),
+	})
 	old := &queueTestClient{t: t, conn: watch, reader: watchReader}
 	old.status()
 	iphone.add("s", "q2", "then push")
@@ -590,12 +571,7 @@ func TestAcpSharedQueueLetsAnOlderClientsOwnQueueGoFirst(t *testing.T) {
 
 func TestAcpSharedQueueGoesOnAfterAPromptTheAgentRefused(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	iphone := attachQueueClient(t, bridge, "iPhone", testTokenIPhone, "s")
-	iphone.expectQueue("s", "")
-	sendTestClientInput(t, iphone.conn, testPhonePrompt)
-	nextProviderLine(t, lines)
+	bridge, lines, iphone := startQueueTestTurn(t)
 	iphone.add("s", "q1", "one")
 	iphone.add("s", "q2", "two")
 
@@ -660,12 +636,7 @@ func TestAcpSharedQueueForgetsTheHoldOfADeviceThatLeft(t *testing.T) {
 
 func TestAcpSharedQueueKeepsAPromptTheAgentDidNotGet(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	iphone := attachQueueClient(t, bridge, "iPhone", testTokenIPhone, "s")
-	iphone.expectQueue("s", "")
-	sendTestClientInput(t, iphone.conn, testPhonePrompt)
-	nextProviderLine(t, lines)
+	bridge, _, iphone := startQueueTestTurn(t)
 	iphone.add("s", "q1", "run the tests")
 	iphone.expectQueue("s", "q1")
 
@@ -732,12 +703,7 @@ func TestAcpSharedQueueReportsTheEndOfAV2Turn(t *testing.T) {
 
 func TestAcpSharedQueueBoundsWhatWaits(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	iphone := attachQueueClient(t, bridge, "iPhone", testTokenIPhone, "s")
-	iphone.expectQueue("s", "")
-	sendTestClientInput(t, iphone.conn, testPhonePrompt)
-	nextProviderLine(t, lines)
+	bridge, _, iphone := startQueueTestTurn(t)
 
 	for index := range acpQueuePromptsMax {
 		if reason := iphone.add("s", fmt.Sprintf("q%d", index), "text"); reason != "" {

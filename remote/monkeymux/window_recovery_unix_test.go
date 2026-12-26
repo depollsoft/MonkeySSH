@@ -494,11 +494,7 @@ func TestWindowRecoveryAbortRetainsClaimUntilReaped(t *testing.T) {
 	default:
 	}
 	bridge.providerReapMu.Unlock()
-	select {
-	case <-released:
-	case <-time.After(5 * time.Second):
-		t.Fatal("claim not released on exit")
-	}
+	awaitSignal(t, released, 5*time.Second, "claim not released on exit")
 }
 
 func TestWindowRecoveryMuseOverridePrecedesPath(t *testing.T) {

@@ -53,16 +53,8 @@ func TestServeAcpBridgeStartupFailureStopsProvider(t *testing.T) {
 			default:
 				t.Fatal("startup failure left the provider running")
 			}
-			select {
-			case <-bridge.providerDone:
-			case <-time.After(3 * time.Second):
-				t.Fatal("failed startup did not reap the provider")
-			}
-			select {
-			case <-bridge.providerOutputDone:
-			case <-time.After(time.Second):
-				t.Fatal("failed startup left the provider output reader running")
-			}
+			awaitSignal(t, bridge.providerDone, 3*time.Second, "failed startup did not reap the provider")
+			awaitSignal(t, bridge.providerOutputDone, time.Second, "failed startup left the provider output reader running")
 			if state := bridge.snapshot().State; state != "stopped" {
 				t.Fatalf("bridge state = %q, want stopped", state)
 			}

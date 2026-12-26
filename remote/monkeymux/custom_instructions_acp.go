@@ -34,7 +34,6 @@ const (
 type acpCustomInstructionsState struct {
 	mode            acpCustomInstructionsMode
 	cwd             string
-	text            string
 	promptRequestID string
 }
 
@@ -112,30 +111,6 @@ func acpInitializeSupportsAntigravitySystemPrompt(raw json.RawMessage) bool {
 		}
 	}
 	return false
-}
-
-// acpSystemPromptText extracts the joined text content from an ACP
-// `systemPrompt` object, returning "" when absent or empty.
-func acpSystemPromptText(raw json.RawMessage) string {
-	if !acpHasNonEmptyJSON(raw) {
-		return ""
-	}
-	var sp struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if json.Unmarshal(raw, &sp) != nil {
-		return ""
-	}
-	parts := make([]string, 0, len(sp.Content))
-	for _, block := range sp.Content {
-		if block.Type == "text" && strings.TrimSpace(block.Text) != "" {
-			parts = append(parts, block.Text)
-		}
-	}
-	return strings.TrimSpace(strings.Join(parts, "\n\n"))
 }
 
 // mergeAcpSystemPromptParam adds text as an appended text block to an ACP
@@ -408,7 +383,6 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 			ci.pendingSetup[requestID] = acpCustomInstructionsState{
 				mode: acpCustomInstructionsSessionSetup,
 				cwd:  cwd,
-				text: bundle.Combined,
 			}
 			b.mu.Unlock()
 		}
@@ -433,7 +407,6 @@ func (b *acpBridge) injectCustomInstructionsForSessionSetup(
 			ci.pendingSetup[requestID] = acpCustomInstructionsState{
 				mode: acpCustomInstructionsSessionSetup,
 				cwd:  cwd,
-				text: bundle.Combined,
 			}
 			b.mu.Unlock()
 		}
@@ -601,7 +574,6 @@ func (b *acpBridge) injectCustomInstructionsForPrompt(
 	if cur, exists := b.customInstructions.sessions[sessionID]; exists && cur.mode == acpCustomInstructionsPromptPending {
 		cur.mode = acpCustomInstructionsPromptInFlight
 		cur.promptRequestID = requestID
-		cur.text = bundle.Combined
 		b.customInstructions.sessions[sessionID] = cur
 		if requestID != "" {
 			if b.customInstructions.promptSession == nil {
@@ -805,20 +777,12 @@ type acpCustomInstructionsOutputFilter struct {
 	order   []string
 }
 
-func newAcpCustomInstructionsOutputFilter() *acpCustomInstructionsOutputFilter {
-	return &acpCustomInstructionsOutputFilter{}
-}
-
 func (f *acpCustomInstructionsOutputFilter) flushAll() []json.RawMessage {
 	if f == nil {
 		return nil
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.flushAllLocked()
-}
-
-func (f *acpCustomInstructionsOutputFilter) flushAllLocked() []json.RawMessage {
 	if len(f.streams) == 0 {
 		return nil
 	}
@@ -834,9 +798,6 @@ func (f *acpCustomInstructionsOutputFilter) flushAllLocked() []json.RawMessage {
 }
 
 func (f *acpCustomInstructionsOutputFilter) flushSessionLocked(sessionID string) []json.RawMessage {
-	if len(f.streams) == 0 {
-		return nil
-	}
 	stream, ok := f.streams[sessionID]
 	if !ok {
 		return nil
@@ -845,16 +806,13 @@ func (f *acpCustomInstructionsOutputFilter) flushSessionLocked(sessionID string)
 	if idx := slices.Index(f.order, sessionID); idx >= 0 {
 		f.order = slices.Delete(f.order, idx, idx+1)
 	}
-	if stream == nil || len(stream.bufferedFrames) == 0 {
-		return nil
-	}
 	return stream.bufferedFrames
 }
 
 func (f *acpCustomInstructionsOutputFilter) getOrCreateStreamLocked(sessionID, messageID string) (*acpCustomInstructionsStream, []json.RawMessage) {
 	var flushed []json.RawMessage
 	if existing, ok := f.streams[sessionID]; ok {
-		if existing.messageID == messageID || (existing.messageID == "" && messageID == "") {
+		if existing.messageID == messageID {
 			return existing, nil
 		}
 		flushed = append(flushed, f.flushSessionLocked(sessionID)...)
@@ -875,20 +833,6 @@ func (f *acpCustomInstructionsOutputFilter) getOrCreateStreamLocked(sessionID, m
 	return stream, flushed
 }
 
-// filter processes one provider output frame. It returns any previously held
-// frames that must be emitted before this frame, an optional rewritten copy of
-// data, and whether the current frame should be dropped.
-func (f *acpCustomInstructionsOutputFilter) filter(
-	envelope acpEnvelope,
-	data json.RawMessage,
-) (flushed []json.RawMessage, rewritten json.RawMessage, drop bool) {
-	return f.filterForResponseSession(envelope, data, "")
-}
-
-// filterForResponseSession behaves like filter, and when data is a JSON-RPC
-// response correlated with responseSessionID (such as a `session/load` or
-// `session/prompt` reply), flushes only that session's active stream while
-// preserving streams belonging to other sessions or unrelated requests.
 // acpUpdateEndsUserMessageStream reports whether a `session/update` kind marks
 // the end of a streamed user message rather than an interleaved metadata or
 // status update.
@@ -906,15 +850,18 @@ func acpUpdateEndsUserMessageStream(kind string) bool {
 	}
 }
 
+// filterForResponseSession processes one provider output frame. It returns any
+// previously held frames that must be emitted before this frame, an optional
+// rewritten copy of data, and whether the current frame should be dropped.
+// When data is a JSON-RPC response correlated with responseSessionID (such as
+// a `session/load` or `session/prompt` reply), it flushes only that session's
+// active stream while preserving streams belonging to other sessions or
+// unrelated requests.
 func (f *acpCustomInstructionsOutputFilter) filterForResponseSession(
 	envelope acpEnvelope,
 	data json.RawMessage,
 	responseSessionID string,
 ) (flushed []json.RawMessage, rewritten json.RawMessage, drop bool) {
-	if f == nil {
-		rewritten, drop = filterCustomInstructionsProviderOutput(envelope, data)
-		return nil, rewritten, drop
-	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -981,62 +928,12 @@ func (f *acpCustomInstructionsOutputFilter) filterForResponseSession(
 		return flushed, nil, false
 	}
 
-	if rawContent[0] == '{' {
-		var block map[string]json.RawMessage
-		if json.Unmarshal(rawContent, &block) != nil || block == nil {
-			return flushed, nil, false
-		}
-		var blockType string
-		if json.Unmarshal(block["type"], &blockType) != nil || blockType != "text" {
-			if stream.state == ciStreamPendingHeader {
-				flushed = append(flushed, stream.bufferedFrames...)
-				stream.bufferedFrames = nil
-				stream.headerBuf = ""
-			}
-			stream.state = ciStreamPassthrough
-			return flushed, nil, false
-		}
-		var text string
-		if json.Unmarshal(block["text"], &text) != nil {
-			return flushed, nil, false
-		}
-		outText, emit, stillPending, mismatch := stream.consumeText(text)
-		if stillPending {
-			stream.bufferedFrames = append(stream.bufferedFrames, slices.Clone(data))
-			return flushed, nil, true
-		}
-		if mismatch {
-			flushed = append(flushed, stream.bufferedFrames...)
-			stream.bufferedFrames = nil
-			stream.headerBuf = ""
-			return flushed, nil, false
-		}
-		if !emit {
-			return flushed, nil, true
-		}
-		if outText == text {
-			return flushed, nil, false
-		}
-		encodedText, err := json.Marshal(outText)
-		if err != nil {
-			return flushed, nil, false
-		}
-		block["text"] = encodedText
-		encodedBlock, err := json.Marshal(block)
-		if err != nil {
-			return flushed, nil, false
-		}
-		update["content"] = encodedBlock
-		encoded, ok := marshalUpdatedSessionUpdate(msg, params, update)
-		if !ok {
-			return flushed, nil, false
-		}
-		return flushed, encoded, false
-	}
-
-	if rawContent[0] == '[' {
+	single := rawContent[0] == '{'
+	if single || rawContent[0] == '[' {
 		var blocks []json.RawMessage
-		if json.Unmarshal(rawContent, &blocks) != nil {
+		if single {
+			blocks = []json.RawMessage{rawContent}
+		} else if json.Unmarshal(rawContent, &blocks) != nil {
 			return flushed, nil, false
 		}
 		changed := false
@@ -1071,6 +968,9 @@ func (f *acpCustomInstructionsOutputFilter) filterForResponseSession(
 			}
 			var text string
 			if json.Unmarshal(block["text"], &text) != nil {
+				if single {
+					return flushed, nil, false
+				}
 				if stream.state == ciStreamPendingHeader {
 					mismatchedFromPending = true
 					stream.state = ciStreamPassthrough
@@ -1127,11 +1027,15 @@ func (f *acpCustomInstructionsOutputFilter) filterForResponseSession(
 		if len(kept) == 0 {
 			return flushed, nil, true
 		}
-		encodedBlocks, err := json.Marshal(kept)
-		if err != nil {
-			return flushed, nil, false
+		if single {
+			update["content"] = kept[0]
+		} else {
+			encodedBlocks, err := json.Marshal(kept)
+			if err != nil {
+				return flushed, nil, false
+			}
+			update["content"] = encodedBlocks
 		}
-		update["content"] = encodedBlocks
 		encoded, ok := marshalUpdatedSessionUpdate(msg, params, update)
 		if !ok {
 			return flushed, nil, false
@@ -1150,7 +1054,7 @@ func (b *acpBridge) filterCustomInstructionsOutput(
 	b.mu.Lock()
 	ci := b.ensureCustomInstructionsLocked()
 	if ci.outputFilter == nil {
-		ci.outputFilter = newAcpCustomInstructionsOutputFilter()
+		ci.outputFilter = &acpCustomInstructionsOutputFilter{}
 	}
 	filter := ci.outputFilter
 	if len(envelope.ID) > 0 && len(envelope.Method) == 0 {
@@ -1175,14 +1079,6 @@ func (b *acpBridge) flushCustomInstructionsOutput() []json.RawMessage {
 	}
 	b.mu.Unlock()
 	return filter.flushAll()
-}
-
-func rawMessagesToBytes(frames []json.RawMessage) [][]byte {
-	out := make([][]byte, 0, len(frames))
-	for _, frame := range frames {
-		out = append(out, []byte(frame))
-	}
-	return out
 }
 
 func marshalUpdatedSessionUpdate(
@@ -1264,35 +1160,6 @@ func filterSingleCustomInstructionsUserMessage(
 		return nil, false
 	}
 	return encoded, false
-}
-
-// filterCustomInstructionsProviderOutput drops or strips MonkeyMux custom
-// instructions prompt blocks if a provider echoes them back or replays them
-// in a single frame.
-func filterCustomInstructionsProviderOutput(envelope acpEnvelope, data json.RawMessage) (rewritten json.RawMessage, drop bool) {
-	if envelope.method != "session/update" || len(envelope.ID) > 0 || !bytes.Contains(data, []byte(customInstructionsPromptHeader)) {
-		return nil, false
-	}
-	var msg map[string]json.RawMessage
-	if json.Unmarshal(data, &msg) != nil {
-		return nil, false
-	}
-	var params map[string]json.RawMessage
-	if json.Unmarshal(msg["params"], &params) != nil || params == nil {
-		return nil, false
-	}
-	var update map[string]json.RawMessage
-	if json.Unmarshal(params["update"], &update) != nil || update == nil {
-		return nil, false
-	}
-	var kind string
-	if json.Unmarshal(update["sessionUpdate"], &kind) != nil {
-		return nil, false
-	}
-	if kind != "user_message_chunk" && kind != "user_message" {
-		return nil, false
-	}
-	return filterSingleCustomInstructionsUserMessage(msg, params, update)
 }
 
 func stripCustomInstructionsFromContentBlock(raw json.RawMessage) (rewritten json.RawMessage, changed bool, drop bool) {

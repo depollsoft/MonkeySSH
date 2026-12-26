@@ -69,7 +69,11 @@ func TestMcpUiA2UIVisibility(t *testing.T) {
 	if len(visible.Tools) != 2 || visible.Tools[0].Name != "agent" || visible.Tools[1].Name != "both" {
 		t.Errorf("unexpected model tools: %s", list)
 	}
-	if cache.canAppCall("agent") || !cache.canAppCall("on_select") || !cache.canAppCall("a2ui_error") {
+	canAppCall := func(name string) bool {
+		tool, ok := cache.lookup(name)
+		return ok && tool.visibleToApp()
+	}
+	if canAppCall("agent") || !canAppCall("on_select") || !canAppCall("a2ui_error") {
 		t.Error("wrong callback visibility")
 	}
 	if tool, _ := cache.lookup("both"); tool.ResourceURI != "ui://fallback" {

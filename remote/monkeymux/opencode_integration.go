@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -53,10 +54,6 @@ export default {
 };
 `
 
-func resolveOpenCodeExecutable() (string, string, error) {
-	return resolveAgentExecutableFromOrder(agentRegistry["opencode"].launch.executableSearchOrder, "opencode")
-}
-
 func openCodePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	directory, err := ctx.runtimeDir()
 	if err != nil {
@@ -82,20 +79,7 @@ func openCodePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) 
 			break
 		}
 	}
-	var plugins []json.RawMessage
-	_ = json.Unmarshal(config["plugin"], &plugins)
-	found := false
-	for _, plugin := range plugins {
-		var value string
-		if json.Unmarshal(plugin, &value) == nil && value == pluginURL {
-			found = true
-		}
-	}
-	if !found {
-		plugin, _ := json.Marshal(pluginURL)
-		plugins = append(plugins, plugin)
-	}
-	config["plugin"], _ = json.Marshal(plugins)
+	config["plugin"] = withOpenCodePlugin(config["plugin"], pluginURL)
 	// Same reasoning as the Claude settings: the client already converts
 	// finger travel into wheel reports, so TUI-side acceleration always
 	// overshoots a fast drag. Acceleration is forced off; the per-report
@@ -140,7 +124,6 @@ func openCodePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) 
 			break
 		}
 	}
-	var v2Plugins []json.RawMessage
 	pluginConfig, ok := v2Config["plugins"]
 	if !ok {
 		pluginConfig, err = openCodeGlobalCLIPlugins(ctx.env)
@@ -148,20 +131,8 @@ func openCodePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) 
 			return nil, nil, err
 		}
 	}
-	_ = json.Unmarshal(pluginConfig, &v2Plugins)
 	v2URL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(v2Directory)}).String()
-	found = false
-	for _, plugin := range v2Plugins {
-		var value string
-		if json.Unmarshal(plugin, &value) == nil && value == v2URL {
-			found = true
-		}
-	}
-	if !found {
-		plugin, _ := json.Marshal(v2URL)
-		v2Plugins = append(v2Plugins, plugin)
-	}
-	v2Config["plugins"], _ = json.Marshal(v2Plugins)
+	v2Config["plugins"] = withOpenCodePlugin(pluginConfig, v2URL)
 	scroll := map[string]json.RawMessage{}
 	_ = json.Unmarshal(v2Config["scroll"], &scroll)
 	if scroll == nil {
@@ -183,6 +154,22 @@ func openCodePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) 
 		env = mergedEnv
 	}
 	return nil, env, nil
+}
+
+// withOpenCodePlugin returns the plugin list declared in raw with pluginURL in
+// it.
+func withOpenCodePlugin(raw json.RawMessage, pluginURL string) json.RawMessage {
+	var plugins []json.RawMessage
+	_ = json.Unmarshal(raw, &plugins)
+	if !slices.ContainsFunc(plugins, func(plugin json.RawMessage) bool {
+		var value string
+		return json.Unmarshal(plugin, &value) == nil && value == pluginURL
+	}) {
+		plugin, _ := json.Marshal(pluginURL)
+		plugins = append(plugins, plugin)
+	}
+	merged, _ := json.Marshal(plugins)
+	return merged
 }
 
 // V2 replaces arrays when merging the inline config. Copy the global plugin
@@ -306,10 +293,6 @@ type openCodeSessionEntry struct {
 // lookup can be stubbed without a live OpenCode database.
 var openCodeSessionEntriesReader = defaultOpenCodeSessionEntries
 
-func readOpenCodeSessionEntries() []openCodeSessionEntry {
-	return openCodeSessionEntriesReader()
-}
-
 func openCodeSessionDBPath(home string) string {
 	dbName := os.Getenv("OPENCODE_DB")
 	if dbName == "" {
@@ -337,11 +320,7 @@ func openCodeSessionDBPath(home string) string {
 // so the lookup shells out to sqlite3 (which the app already requires for
 // OpenCode session discovery) instead of parsing the database file directly.
 func defaultOpenCodeSessionEntries() []openCodeSessionEntry {
-	home, err := os.UserHomeDir()
-	if err != nil && os.Getenv("XDG_DATA_HOME") == "" && !filepath.IsAbs(os.Getenv("OPENCODE_DB")) {
-		return nil
-	}
-	dbPath := openCodeSessionDBPath(home)
+	dbPath := openCodeSessionDBPath("")
 	if dbPath == "" {
 		return nil
 	}
@@ -412,7 +391,7 @@ func defaultOpenCodeSessionEntries() []openCodeSessionEntry {
 }
 
 func readOpenCodeSessionCandidates(_ string) []agentSessionCandidate {
-	entries := readOpenCodeSessionEntries()
+	entries := openCodeSessionEntriesReader()
 	candidates := make([]agentSessionCandidate, 0, len(entries))
 	for _, entry := range entries {
 		candidates = append(candidates, agentSessionCandidate{
@@ -426,7 +405,7 @@ func readOpenCodeSessionCandidates(_ string) []agentSessionCandidate {
 }
 
 func openCodeRecentSessions() []recentAgentSession {
-	entries := readOpenCodeSessionEntries()
+	entries := openCodeSessionEntriesReader()
 	sessions := make([]recentAgentSession, 0, len(entries))
 	for _, entry := range entries {
 		sessions = append(sessions, recentAgentSession{entry.sessionID, entry.directory, entry.updatedAt})

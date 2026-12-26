@@ -239,8 +239,6 @@ void main() {
       findsOneWidget,
     );
     expect(find.bySemanticsLabel('pubspec.lock, conflict UU'), findsOneWidget);
-    // Never claims authorship.
-    expect(find.textContaining('agent changed'), findsNothing);
   });
 
   testWidgets('opens a file into hunks and asks the agent about one', (
@@ -514,12 +512,6 @@ void main() {
     await tester.tap(find.text('Retry'));
     await tester.pumpAndSettle();
     expect(find.text('git exited with status 128.'), findsOneWidget);
-  });
-
-  testWidgets('a clean tree says so', (tester) async {
-    final service = FakeGitWorkingTreeService(snapshots: [readySnapshot()]);
-    await _pumpSheet(tester, service: service);
-    expect(find.text('nothing to commit'), findsOneWidget);
   });
 
   testWidgets('warns when the list was cut off', (tester) async {

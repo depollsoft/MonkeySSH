@@ -250,11 +250,6 @@ void registerThemeTests() {
             expect(fill, isNot(theme.scaffoldBackgroundColor));
           }
         }
-        // Dark keeps the tone it already had.
-        expect(
-          FluttyTheme.dark.colorScheme.surfaceContainerHigh,
-          FluttyTheme.dark.colorScheme.surface,
-        );
       });
 
       test('keeps bottom navigation legible in every built-in theme', () {

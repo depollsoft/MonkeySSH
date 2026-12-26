@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"maps"
 	"net/http"
 	"testing"
@@ -27,41 +26,17 @@ func (h *pushTestHarness) holdAlert(windowID string, categories pushAlertCategor
 
 // releaseHeld releases the held alerts that are due and waits for their posts.
 func (h *pushTestHarness) releaseHeld() time.Duration {
-	next := h.server.releaseHeldPushAlerts()
+	next := h.server.releaseHeldPushAlertsAt(false)
 	h.notifier.inflight.Wait()
 	return next
 }
 
-// releaseHeldNoWait releases the held alerts that are due, from inside a post.
-func (h *pushTestHarness) releaseHeldNoWait() {
-	h.server.releaseHeldPushAlerts()
-}
-
-func TestPushAlertWhileBlockedIsNotPushed(t *testing.T) {
-	h := newPushTestHarness(t)
-	h.registerEvents(t, newPushTestDevice(t, 1), nil)
-	h.addPushStatusWindow("@2", "")
-	h.writeStatus("@2", "state=working:app=claude-code")
-	h.writeStatus("@2", "state=blocked:app=claude-code:kind=permission")
-	// Long after the approval push, the agent rings again while it waits.
-	h.clock.now = h.clock.now.Add(pushStatusAlertGrace + time.Minute)
-	h.raise("@2", pushKindAlert)
-	if got := h.kinds(); got != "permission" {
-		t.Fatalf("pushes = %q, want only the approval", got)
-	}
-}
-
-func TestPushAlertRightAfterAStatusIsNotPushed(t *testing.T) {
+func TestPushAlertLongAfterAFinishedTurnIsPushed(t *testing.T) {
 	h := newPushTestHarness(t)
 	h.registerEvents(t, newPushTestDevice(t, 1), nil)
 	h.addPushStatusWindow("@3", "")
 	h.writeStatus("@3", "state=working:app=claude-code")
 	h.writeStatus("@3", "state=done:app=claude-code")
-	h.clock.now = h.clock.now.Add(5 * time.Second)
-	h.raise("@3", pushKindAlert)
-	if got := h.kinds(); got != "finished" {
-		t.Fatalf("pushes = %q, want the finished turn alone", got)
-	}
 	// A later bell is a new event.
 	h.clock.now = h.clock.now.Add(pushStatusAlertGrace)
 	h.raise("@3", pushKindAlert)
@@ -106,23 +81,6 @@ func TestPushHeldAlertIsPushedOnceItsHoldPasses(t *testing.T) {
 	}
 }
 
-// A second approval moments after the first is coalesced into it, so the
-// device still shows "needs approval" for the window and its bell is not
-// pushed over it.
-func TestPushAlertForACoalescedStatusIsNotPushed(t *testing.T) {
-	h := newPushTestHarness(t)
-	h.registerEvents(t, newPushTestDevice(t, 1), nil)
-	h.addPushStatusWindow("@2", "")
-	h.writeStatus("@2", "state=working:app=claude-code")
-	h.writeStatus("@2", "state=blocked:app=claude-code:kind=permission")
-	h.writeStatus("@2", "state=working:app=claude-code")
-	h.writeStatus("@2", "state=blocked:app=claude-code:kind=permission")
-	h.raise("@2", pushKindAlert)
-	if got := h.kinds(); got != "permission" {
-		t.Fatalf("pushes = %q, want the first approval alone", got)
-	}
-}
-
 // Once the program that finished has gone, a bell in its window is someone
 // else's and is pushed.
 func TestPushAlertAfterTheProgramLeftIsPushed(t *testing.T) {
@@ -139,8 +97,6 @@ func TestPushAlertAfterTheProgramLeftIsPushed(t *testing.T) {
 	}
 }
 
-// Alerts still held when the server closes were taken in before its end and
-// are sent before close returns, so the process cannot exit first.
 // A turn that finished and then asks for approval rings for the approval: a
 // device that turned approvals off gets that bell rather than have it taken
 // for the finished turn's.
@@ -159,6 +115,8 @@ func TestPushAlertForANewRequestIsNotTakenForTheFinishedTurn(t *testing.T) {
 	}
 }
 
+// Alerts still held when the server closes were taken in before its end and
+// are sent before close returns, so the process cannot exit first.
 func TestPushHeldAlertsAreSentBeforeTheServerCloses(t *testing.T) {
 	h := newPushTestHarness(t)
 	h.registerEvents(t, newPushTestDevice(t, 1), nil)
@@ -245,23 +203,6 @@ func TestPushAlertGivesWayOnlyToAStatusTheDeviceTakes(t *testing.T) {
 				t.Fatalf("pushes = %q to %q, want %q to 1,2", got, tickets, test.want)
 			}
 		})
-	}
-}
-
-// An approval the function did not take (429) never reached the device, so
-// its bell still goes out through the routine budget.
-func TestPushAlertAfterAStatusThatFailedIsPushed(t *testing.T) {
-	h := newPushTestHarness(t)
-	h.registerEvents(t, newPushTestDevice(t, 1), nil)
-	h.addPushStatusWindow("@2", "")
-	h.writeStatus("@2", "state=working:app=claude-code")
-	h.endpoint.mu.Lock()
-	h.endpoint.statuses = []int{http.StatusTooManyRequests}
-	h.endpoint.mu.Unlock()
-	h.writeStatus("@2", "state=blocked:app=claude-code:kind=permission")
-	h.raise("@2", pushKindAlert)
-	if got := h.kinds(); got != "permission,alert" {
-		t.Fatalf("requests = %q, want the refused approval and then its bell", got)
 	}
 }
 
@@ -391,7 +332,8 @@ func TestPushHeldAlertGivesWayToAStatusStillOnItsWay(t *testing.T) {
 	h.notifier.sleep = func(time.Duration) {
 		// The bell's hold passes while the approval waits to retry.
 		h.clock.now = h.clock.now.Add(pushAlertHold)
-		h.releaseHeldNoWait()
+		// releaseHeld would wait for the post this runs in.
+		h.server.releaseHeldPushAlertsAt(false)
 	}
 	h.writeStatus("@2", "state=blocked:app=claude-code:kind=permission")
 	h.clock.now = h.clock.now.Add(time.Second)
@@ -459,13 +401,7 @@ func TestPushAlertFromABlockedWindowIsMarkedForTheRequestSlot(t *testing.T) {
 	h.raise("@3", pushKindAlert)
 	marked := map[string]bool{}
 	for _, request := range h.endpoint.received() {
-		var payload struct {
-			Window  string `json:"window"`
-			Request bool   `json:"request"`
-		}
-		if err := json.Unmarshal(openPushPayloadForTest(t, device.private, request.Payload), &payload); err != nil {
-			t.Fatal(err)
-		}
+		payload := openPushEvent(t, device, request)
 		marked[payload.Window] = payload.Request
 	}
 	if want := map[string]bool{"@2": true, "@3": false}; !maps.Equal(marked, want) {

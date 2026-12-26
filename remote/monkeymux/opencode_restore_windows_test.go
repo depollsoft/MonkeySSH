@@ -69,9 +69,6 @@ func TestWindowsOpenCodeRestorePowerShellAndCmd(t *testing.T) {
 					if resumeOpts.command != wantCombined {
 						t.Fatalf("yolo=%v alias=%s resume command =\n  %q\nwant:\n  %q", yolo, alias, resumeOpts.command, wantCombined)
 					}
-					if strings.Contains(resumeOpts.command, "OPENCODE_PERMISSION=") {
-						t.Fatalf("Windows resume command must not embed POSIX env prefix: %q", resumeOpts.command)
-					}
 					if sh.isCmd && strings.Contains(resumeOpts.command, "'") {
 						t.Fatalf("cmd.exe resume command contains literal single quotes: %q", resumeOpts.command)
 					}

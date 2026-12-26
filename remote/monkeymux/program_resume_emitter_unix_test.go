@@ -154,7 +154,6 @@ func runProgramResumeEmitter(args []string) {
 				emit(fmt.Sprintf("pid=%d:time=%d:clear=1", os.Getpid(), time.Now().Unix()), token)
 			}
 			if line == "quit" {
-				record(emitterRecord{Event: "quit"})
 				return
 			}
 		}
@@ -209,13 +208,9 @@ func emitterStarts(records []emitterRecord) []emitterRecord {
 
 func waitForEmitter(t *testing.T, what string, check func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for !check() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitUntil(t, 20*time.Second, 20*time.Millisecond, check, func() {
+		t.Fatalf("timed out waiting for %s", what)
+	})
 }
 
 // waitForEmitterStarts waits for the emitter's count-th start and returns it.

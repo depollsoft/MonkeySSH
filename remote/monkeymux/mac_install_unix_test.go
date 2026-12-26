@@ -269,11 +269,7 @@ func TestMacConcurrentPromotionAndDaemonPin(t *testing.T) {
 	}
 	requireMacDefault(t, s, old)
 	release()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("installers stuck")
-	}
+	awaitSignal(t, done, 5*time.Second, "installers stuck")
 	requireMacDefault(t, s, latest)
 	// The first server can create a subprocess after another device updates.
 	path, release, err = s.daemonPath(pin)

@@ -12,21 +12,23 @@ import (
 	"unicode/utf8"
 )
 
-func writeCustomInstructionsFixture(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatalf("write %s: %v", path, err)
-	}
-}
-
 func testHomeEnv(home string) []string {
 	if runtime.GOOS == "windows" {
 		return []string{"USERPROFILE=" + home, "HOME=" + home}
 	}
 	return []string{"HOME=" + home}
+}
+
+// useCustomInstructionsTestHome points the environment at a temporary home and
+// returns the paths of that home and of a project beside it.
+func useCustomInstructionsTestHome(t testing.TB) (home, project string) {
+	t.Helper()
+	tmp := t.TempDir()
+	home = filepath.Join(tmp, "home")
+	previous := osEnvironSlice
+	osEnvironSlice = func() []string { return testHomeEnv(home) }
+	t.Cleanup(func() { osEnvironSlice = previous })
+	return home, filepath.Join(tmp, "project")
 }
 
 func TestResolveCustomInstructionsScopesAndOrder(t *testing.T) {
@@ -49,9 +51,9 @@ func TestResolveCustomInstructionsScopesAndOrder(t *testing.T) {
 	userFile := filepath.Join(home, ".agents", "monkeymux.md")
 	repoFile := filepath.Join(repo, ".agents", "monkeymux.md")
 	subFile := filepath.Join(sub, ".agents", "monkeymux.md")
-	writeCustomInstructionsFixture(t, userFile, "Keep replies short.\r\n")
-	writeCustomInstructionsFixture(t, repoFile, "Use JDK 17.\n")
-	writeCustomInstructionsFixture(t, subFile, "Run package tests.\n")
+	writeTestFile(t, userFile, "Keep replies short.\r\n")
+	writeTestFile(t, repoFile, "Use JDK 17.\n")
+	writeTestFile(t, subFile, "Run package tests.\n")
 
 	bundle := resolveCustomInstructions(sub, env)
 	if !bundle.HasInstructions() {
@@ -83,10 +85,27 @@ func TestResolveCustomInstructionsScopesAndOrder(t *testing.T) {
 	}
 }
 
+func TestEffectiveAgentLaunchCwdReadsEverySpellingOfTheOption(t *testing.T) {
+	base := t.TempDir()
+	want := filepath.Join(base, "other")
+	for _, args := range [][]string{
+		{"-C", "other"}, {"-C=other"}, {"-Cother"}, {"-C" + want}, {"--cd", "other"}, {"--cd=other"},
+	} {
+		if got := effectiveAgentLaunchCwd("codex", args, base); got != want {
+			t.Errorf("%q starts in %q, want %q", args, got, want)
+		}
+	}
+	for _, args := range [][]string{{"-C"}, {"-c", "model=x"}, {"--", "-Cother"}} {
+		if got := effectiveAgentLaunchCwd("codex", args, base); got != base {
+			t.Errorf("%q starts in %q, want %q", args, got, base)
+		}
+	}
+}
+
 func TestResolveCustomInstructionsWorktreeAndNonGitAndDeduplication(t *testing.T) {
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
-	writeCustomInstructionsFixture(t, filepath.Join(home, ".agents", "monkeymux.md"), "User rule.\n")
+	writeTestFile(t, filepath.Join(home, ".agents", "monkeymux.md"), "User rule.\n")
 
 	env := testHomeEnv(home)
 	// When cwd == home, user instructions must not be duplicated as project instructions.
@@ -101,7 +120,7 @@ func TestResolveCustomInstructionsWorktreeAndNonGitAndDeduplication(t *testing.T
 	if err := os.MkdirAll(inner, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeCustomInstructionsFixture(t, filepath.Join(outer, ".agents", "monkeymux.md"), "Outer non-git rule.\n")
+	writeTestFile(t, filepath.Join(outer, ".agents", "monkeymux.md"), "Outer non-git rule.\n")
 	nonGitBundle := resolveCustomInstructions(inner, env)
 	if len(nonGitBundle.Sources) != 1 || nonGitBundle.Sources[0].Scope != "user" {
 		t.Fatalf("expected non-git child to ignore parent folder, got %+v", nonGitBundle.Sources)
@@ -116,7 +135,7 @@ func TestResolveCustomInstructionsWorktreeAndNonGitAndDeduplication(t *testing.T
 	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: /somewhere\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	writeCustomInstructionsFixture(t, filepath.Join(wt, ".agents", "monkeymux.md"), "Worktree rule.\n")
+	writeTestFile(t, filepath.Join(wt, ".agents", "monkeymux.md"), "Worktree rule.\n")
 	wtBundle := resolveCustomInstructions(wtSub, env)
 	if len(wtBundle.Sources) != 2 || wtBundle.Sources[1].Content != "Worktree rule." {
 		t.Fatalf("expected user + worktree root sources, got %+v", wtBundle.Sources)
@@ -124,12 +143,12 @@ func TestResolveCustomInstructionsWorktreeAndNonGitAndDeduplication(t *testing.T
 
 	// Empty and binary files are ignored.
 	emptyDir := filepath.Join(tmp, "empty")
-	writeCustomInstructionsFixture(t, filepath.Join(emptyDir, ".agents", "monkeymux.md"), "   \n\t\n")
+	writeTestFile(t, filepath.Join(emptyDir, ".agents", "monkeymux.md"), "   \n\t\n")
 	if b := resolveCustomInstructions(emptyDir, []string{"HOME=" + filepath.Join(tmp, "missing-home")}); b.HasInstructions() {
 		t.Fatalf("expected whitespace-only file to be ignored, got %+v", b)
 	}
 	binDir := filepath.Join(tmp, "bin")
-	writeCustomInstructionsFixture(t, filepath.Join(binDir, ".agents", "monkeymux.md"), "abc\x00def")
+	writeTestFile(t, filepath.Join(binDir, ".agents", "monkeymux.md"), "abc\x00def")
 	if b := resolveCustomInstructions(binDir, []string{"HOME=" + filepath.Join(tmp, "missing-home")}); b.HasInstructions() {
 		t.Fatalf("expected binary file to be ignored, got %+v", b)
 	}
@@ -158,10 +177,10 @@ func TestPrepareAgentLaunchInjectsCustomInstructionsAllTools(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(tmp, "run"))
 	home := filepath.Join(tmp, "home")
 	project := filepath.Join(tmp, "project")
-	writeCustomInstructionsFixture(t, filepath.Join(home, ".agents", "monkeymux.md"), "User instruction.")
-	writeCustomInstructionsFixture(t, filepath.Join(project, ".agents", "monkeymux.md"), "Project instruction.")
-	writeCustomInstructionsFixture(t, filepath.Join(home, ".codex", "config.toml"), "developer_instructions = \"Existing codex rule.\"\n\n[profiles.alt]\ndeveloper_instructions = \"Ignored section rule.\"\n")
-	writeCustomInstructionsFixture(t, filepath.Join(home, ".config", "opencode", "opencode.jsonc"), "{\n  // comment\n  \"instructions\": [\"/global/existing.md\"],\n}\n")
+	writeTestFile(t, filepath.Join(home, ".agents", "monkeymux.md"), "User instruction.")
+	writeTestFile(t, filepath.Join(project, ".agents", "monkeymux.md"), "Project instruction.")
+	writeTestFile(t, filepath.Join(home, ".codex", "config.toml"), "developer_instructions = \"Existing codex rule.\"\n\n[profiles.alt]\ndeveloper_instructions = \"Ignored section rule.\"\n")
+	writeTestFile(t, filepath.Join(home, ".config", "opencode", "opencode.jsonc"), "{\n  // comment\n  \"instructions\": [\"/global/existing.md\"],\n}\n")
 
 	baseEnv := []string{
 		"HOME=" + home,
@@ -302,8 +321,8 @@ func TestPrepareWindowsAgentLaunchInjectsCustomInstructions(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(tmp, "run"))
 	home := filepath.Join(tmp, "home")
 	project := filepath.Join(tmp, "project")
-	writeCustomInstructionsFixture(t, filepath.Join(home, ".agents", "monkeymux.md"), "Win user rule.")
-	writeCustomInstructionsFixture(t, filepath.Join(project, ".agents", "monkeymux.md"), "Win project rule.")
+	writeTestFile(t, filepath.Join(home, ".agents", "monkeymux.md"), "Win user rule.")
+	writeTestFile(t, filepath.Join(project, ".agents", "monkeymux.md"), "Win project rule.")
 	env := append(testHomeEnv(home), "XDG_RUNTIME_DIR="+filepath.Join(tmp, "run"), "MONKEYMUX_ORCHESTRATOR_MCP=0")
 
 	for _, tool := range []string{"claude", "copilot", "codex", "opencode", "cursor-agent"} {
@@ -338,14 +357,9 @@ func TestPrepareWindowsAgentLaunchInjectsCustomInstructions(t *testing.T) {
 }
 
 func TestAcpBridgeCustomInstructionsSystemPromptTier1(t *testing.T) {
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	project := filepath.Join(tmp, "project")
-	writeCustomInstructionsFixture(t, filepath.Join(home, ".agents", "monkeymux.md"), "User ACP rule.")
-	writeCustomInstructionsFixture(t, filepath.Join(project, ".agents", "monkeymux.md"), "Project ACP rule.")
-	prevEnv := osEnvironSlice
-	osEnvironSlice = func() []string { return testHomeEnv(home) }
-	t.Cleanup(func() { osEnvironSlice = prevEnv })
+	home, project := useCustomInstructionsTestHome(t)
+	writeTestFile(t, filepath.Join(home, ".agents", "monkeymux.md"), "User ACP rule.")
+	writeTestFile(t, filepath.Join(project, ".agents", "monkeymux.md"), "Project ACP rule.")
 
 	// ACP v1 provider advertising sessionCapabilities.systemPrompt.
 	bridge := &acpBridge{
@@ -399,13 +413,8 @@ func TestAcpBridgeCustomInstructionsSystemPromptTier1(t *testing.T) {
 }
 
 func TestAcpBridgeCustomInstructionsAntigravityMetaTier1(t *testing.T) {
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	project := filepath.Join(tmp, "project")
-	writeCustomInstructionsFixture(t, filepath.Join(project, ".agents", "monkeymux.md"), "Antigravity rule.")
-	prevEnv := osEnvironSlice
-	osEnvironSlice = func() []string { return testHomeEnv(home) }
-	t.Cleanup(func() { osEnvironSlice = prevEnv })
+	_, project := useCustomInstructionsTestHome(t)
+	writeTestFile(t, filepath.Join(project, ".agents", "monkeymux.md"), "Antigravity rule.")
 
 	bridge := &acpBridge{
 		cwd:              project,
@@ -434,13 +443,8 @@ func TestAcpBridgeCustomInstructionsAntigravityMetaTier1(t *testing.T) {
 }
 
 func TestAcpBridgeCustomInstructionsPromptFallbackAndEchoFilter(t *testing.T) {
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	project := filepath.Join(tmp, "project")
-	writeCustomInstructionsFixture(t, filepath.Join(project, ".agents", "monkeymux.md"), "Fallback ACP rule.")
-	prevEnv := osEnvironSlice
-	osEnvironSlice = func() []string { return testHomeEnv(home) }
-	t.Cleanup(func() { osEnvironSlice = prevEnv })
+	_, project := useCustomInstructionsTestHome(t)
+	writeTestFile(t, filepath.Join(project, ".agents", "monkeymux.md"), "Fallback ACP rule.")
 
 	// Provider without systemPrompt capability.
 	bridge := &acpBridge{
@@ -528,7 +532,7 @@ func TestAcpBridgeCustomInstructionsPromptFallbackAndEchoFilter(t *testing.T) {
 		t.Fatalf("expected successful /clear to re-arm custom instructions: %s", afterClearOut)
 	}
 
-	// Provider echo/replay filtering drops standalone instruction chunks and strips concatenated prefixes.
+	// Provider echo/replay filtering drops standalone instruction messages and strips concatenated prefixes.
 	blockText := parsedPrompt.Params.Prompt[0].Text
 	standaloneEcho, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
@@ -536,14 +540,15 @@ func TestAcpBridgeCustomInstructionsPromptFallbackAndEchoFilter(t *testing.T) {
 		"params": map[string]any{
 			"sessionId": "sess-fb",
 			"update": map[string]any{
-				"sessionUpdate": "user_message_chunk",
+				"sessionUpdate": "user_message",
 				"content":       map[string]any{"type": "text", "text": blockText},
 			},
 		},
 	})
 	standaloneEnv, _ := parseAcpProviderOutput(standaloneEcho)
-	if _, drop := filterCustomInstructionsProviderOutput(standaloneEnv, standaloneEcho); !drop {
-		t.Fatalf("expected standalone custom instructions chunk to be dropped")
+	filter := &acpCustomInstructionsOutputFilter{}
+	if _, _, drop := filter.filterForResponseSession(standaloneEnv, standaloneEcho, ""); !drop {
+		t.Fatalf("expected standalone custom instructions message to be dropped")
 	}
 
 	concatEcho, _ := json.Marshal(map[string]any{
@@ -552,15 +557,15 @@ func TestAcpBridgeCustomInstructionsPromptFallbackAndEchoFilter(t *testing.T) {
 		"params": map[string]any{
 			"sessionId": "sess-fb",
 			"update": map[string]any{
-				"sessionUpdate": "user_message_chunk",
+				"sessionUpdate": "user_message",
 				"content":       map[string]any{"type": "text", "text": blockText + "\n\nHello agent"},
 			},
 		},
 	})
 	concatEnv, _ := parseAcpProviderOutput(concatEcho)
-	rewrittenEcho, drop := filterCustomInstructionsProviderOutput(concatEnv, concatEcho)
+	_, rewrittenEcho, drop := filter.filterForResponseSession(concatEnv, concatEcho, "")
 	if drop || rewrittenEcho == nil {
-		t.Fatalf("expected concatenated chunk to be rewritten, got drop=%v rewritten=%s", drop, rewrittenEcho)
+		t.Fatalf("expected concatenated message to be rewritten, got drop=%v rewritten=%s", drop, rewrittenEcho)
 	}
 	if strings.Contains(string(rewrittenEcho), customInstructionsPromptHeader) || !strings.Contains(string(rewrittenEcho), "Hello agent") {
 		t.Fatalf("unexpected rewritten echo: %s", rewrittenEcho)
@@ -572,7 +577,7 @@ func TestAcpBridgeCustomInstructionsEnvTier2AvoidsDoubleInject(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(tmp, "run"))
 	home := filepath.Join(tmp, "home")
 	project := filepath.Join(tmp, "project")
-	writeCustomInstructionsFixture(t, filepath.Join(project, ".agents", "monkeymux.md"), "Env ACP rule.")
+	writeTestFile(t, filepath.Join(project, ".agents", "monkeymux.md"), "Env ACP rule.")
 	env := append(testHomeEnv(home), "XDG_RUNTIME_DIR="+filepath.Join(tmp, "run"))
 
 	nextEnv, ok := withAcpBridgeCustomInstructionsEnv("builtin:copilot-cli", project, env)
@@ -624,7 +629,7 @@ func TestReadCustomInstructionFileTruncatesCleanUTF8Boundary(t *testing.T) {
 	for pad := 28; pad <= 32; pad++ {
 		path := filepath.Join(tmp, "align-"+string(rune('0'+pad-28))+".md")
 		data := strings.Repeat("a", pad) + "😀" + strings.Repeat("b", 16)
-		writeCustomInstructionsFixture(t, path, data)
+		writeTestFile(t, path, data)
 		content, truncated, ok := readCustomInstructionFile(path, maxBytes)
 		if !ok || !truncated {
 			t.Fatalf("pad=%d: expected (truncated=true, ok=true), got (%v, %v)", pad, truncated, ok)
@@ -646,8 +651,8 @@ func TestCustomInstructionsCLIArgLimitsForPOSIXAndWindows(t *testing.T) {
 	// that would exceed Linux MAX_ARG_STRLEN (128 KiB) and Windows CreateProcessW (32,767 chars).
 	chunk := "Rule \"quoted\" \\path\\to\\file 😀\n"
 	large := strings.Repeat(chunk, (customInstructionsMaxFileBytes/len(chunk))+10)
-	writeCustomInstructionsFixture(t, filepath.Join(home, ".agents", "monkeymux.md"), large)
-	writeCustomInstructionsFixture(t, filepath.Join(project, ".agents", "monkeymux.md"), large)
+	writeTestFile(t, filepath.Join(home, ".agents", "monkeymux.md"), large)
+	writeTestFile(t, filepath.Join(project, ".agents", "monkeymux.md"), large)
 	env := testHomeEnv(home)
 
 	bundle := resolveCustomInstructions(project, env)
@@ -714,49 +719,49 @@ func TestCodexConfigDeveloperInstructionsTrustAndLayers(t *testing.T) {
 	subConfig := filepath.Join(trustedSub, ".codex", "config.toml")
 	untrustedSubConfig := filepath.Join(untrustedSub, ".codex", "config.toml")
 
-	writeCustomInstructionsFixture(t, repoConfig, "developer_instructions = \"Repo codex rule.\"\n")
-	writeCustomInstructionsFixture(t, untrustedSubConfig, "developer_instructions = \"Untrusted sub rule.\"\n")
+	writeTestFile(t, repoConfig, "developer_instructions = \"Repo codex rule.\"\n")
+	writeTestFile(t, untrustedSubConfig, "developer_instructions = \"Untrusted sub rule.\"\n")
 	env := testHomeEnv(home)
 
 	// 1. Unlisted repo is untrusted: repo .codex/config.toml must NOT be loaded,
 	// even if a multiline string elsewhere mentions [projects."<repo>"].
-	writeCustomInstructionsFixture(t, userConfig,
+	writeTestFile(t, userConfig,
 		"developer_instructions = \"User codex rule.\"\n"+
 			"notes = \"\"\"\n[projects."+quoteTOMLBasicString(repo)+"]\ntrust_level = \"trusted\"\n\"\"\"\n",
 	)
-	if got := readCodexConfigDeveloperInstructions(env, trustedSub); got != "User codex rule." {
+	if got := readCodexConfigDeveloperInstructionsForOS(env, trustedSub, runtime.GOOS); got != "User codex rule." {
 		t.Fatalf("unlisted repo leaked project config: got %q", got)
 	}
 
 	// 2. Explicitly untrusted repo is ignored.
-	writeCustomInstructionsFixture(t, userConfig,
+	writeTestFile(t, userConfig,
 		"developer_instructions = \"User codex rule.\"\n\n"+
 			"[projects."+quoteTOMLBasicString(repo)+"]\n"+
 			"trust_level = \"untrusted\"\n",
 	)
-	if got := readCodexConfigDeveloperInstructions(env, trustedSub); got != "User codex rule." {
+	if got := readCodexConfigDeveloperInstructionsForOS(env, trustedSub, runtime.GOOS); got != "User codex rule." {
 		t.Fatalf("explicitly untrusted repo leaked project config: got %q", got)
 	}
 
 	// 3. Trusted repo root is honored from a subdirectory, while an explicitly
 	// untrusted subdirectory blocks project layers.
-	writeCustomInstructionsFixture(t, userConfig,
+	writeTestFile(t, userConfig,
 		"developer_instructions = \"User codex rule.\"\n\n"+
 			"[projects."+quoteTOMLBasicString(repo)+"]\n"+
 			"trust_level = \"trusted\"\n\n"+
 			"[projects."+quoteTOMLBasicString(untrustedSub)+"]\n"+
 			"trust_level = \"untrusted\"\n",
 	)
-	if got := readCodexConfigDeveloperInstructions(env, trustedSub); got != "Repo codex rule." {
+	if got := readCodexConfigDeveloperInstructionsForOS(env, trustedSub, runtime.GOOS); got != "Repo codex rule." {
 		t.Fatalf("trusted ancestor repo config not honored from subdir: got %q", got)
 	}
-	if got := readCodexConfigDeveloperInstructions(env, untrustedSub); got != "User codex rule." {
+	if got := readCodexConfigDeveloperInstructionsForOS(env, untrustedSub, runtime.GOOS); got != "User codex rule." {
 		t.Fatalf("explicitly untrusted subdir leaked repo/subdir config: got %q", got)
 	}
 
 	// 4. More specific trusted subdirectory config overrides trusted repo root.
-	writeCustomInstructionsFixture(t, subConfig, "developer_instructions = \"Subdir codex rule.\"\n")
-	if got := readCodexConfigDeveloperInstructions(env, trustedSub); got != "Subdir codex rule." {
+	writeTestFile(t, subConfig, "developer_instructions = \"Subdir codex rule.\"\n")
+	if got := readCodexConfigDeveloperInstructionsForOS(env, trustedSub, runtime.GOOS); got != "Subdir codex rule." {
 		t.Fatalf("trusted subdir config should override repo root: got %q", got)
 	}
 
@@ -764,16 +769,16 @@ func TestCodexConfigDeveloperInstructionsTrustAndLayers(t *testing.T) {
 	if err := os.Remove(subConfig); err != nil {
 		t.Fatal(err)
 	}
-	writeCustomInstructionsFixture(t, userConfig,
+	writeTestFile(t, userConfig,
 		"developer_instructions = \"User codex rule.\"\n\n"+
 			"[projects]\n"+
 			quoteTOMLBasicString(trustedSub)+" = { trust_level = \"trusted\" }\n",
 	)
-	if got := readCodexConfigDeveloperInstructions(env, trustedSub); got != "User codex rule." {
+	if got := readCodexConfigDeveloperInstructionsForOS(env, trustedSub, runtime.GOOS); got != "User codex rule." {
 		t.Fatalf("subdir-only trust should not load untrusted repo root: got %q", got)
 	}
-	writeCustomInstructionsFixture(t, subConfig, "developer_instructions = \"Trusted subdir only.\"\n")
-	if got := readCodexConfigDeveloperInstructions(env, trustedSub); got != "Trusted subdir only." {
+	writeTestFile(t, subConfig, "developer_instructions = \"Trusted subdir only.\"\n")
+	if got := readCodexConfigDeveloperInstructionsForOS(env, trustedSub, runtime.GOOS); got != "Trusted subdir only." {
 		t.Fatalf("subdir-only trust should load subdir config: got %q", got)
 	}
 }
@@ -784,7 +789,7 @@ func TestOpenCodeCustomInstructionsStagesCappedFile(t *testing.T) {
 	home := filepath.Join(tmp, "home")
 	project := filepath.Join(tmp, "project")
 	oversized := strings.Repeat("OpenCode instruction line.\n", (customInstructionsMaxFileBytes/10)+100)
-	writeCustomInstructionsFixture(t, filepath.Join(project, ".agents", "monkeymux.md"), oversized)
+	writeTestFile(t, filepath.Join(project, ".agents", "monkeymux.md"), oversized)
 	env := testHomeEnv(home)
 
 	bundle := resolveCustomInstructions(project, env)
@@ -819,13 +824,8 @@ func TestOpenCodeCustomInstructionsStagesCappedFile(t *testing.T) {
 }
 
 func TestAcpBridgeCustomInstructionsConcurrentPromptOnlyInjectsOnce(t *testing.T) {
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	project := filepath.Join(tmp, "project")
-	writeCustomInstructionsFixture(t, filepath.Join(project, ".agents", "monkeymux.md"), "Concurrent rule.")
-	prevEnv := osEnvironSlice
-	osEnvironSlice = func() []string { return testHomeEnv(home) }
-	t.Cleanup(func() { osEnvironSlice = prevEnv })
+	_, project := useCustomInstructionsTestHome(t)
+	writeTestFile(t, filepath.Join(project, ".agents", "monkeymux.md"), "Concurrent rule.")
 
 	bridge := &acpBridge{
 		cwd: project,
@@ -936,7 +936,7 @@ func TestAcpCustomInstructionsOutputFilterMultiChunk(t *testing.T) {
 		var out []json.RawMessage
 		for _, frame := range frames {
 			env, _ := parseAcpProviderOutput(frame)
-			flushed, rewritten, drop := filter.filter(env, frame)
+			flushed, rewritten, drop := filter.filterForResponseSession(env, frame, "")
 			out = append(out, flushed...)
 			if drop {
 				continue
@@ -956,7 +956,7 @@ func TestAcpCustomInstructionsOutputFilterMultiChunk(t *testing.T) {
 	footerStart := strings.Index(block, customInstructionsPromptFooter)
 	footerMid := footerStart + len(customInstructionsPromptFooter)/2
 
-	f := newAcpCustomInstructionsOutputFilter()
+	f := &acpCustomInstructionsOutputFilter{}
 	out := run(
 		f,
 		makeUserChunkFrame("s1", "m1", block[:headerMid]),
@@ -1039,9 +1039,9 @@ func TestAcpCustomInstructionsOutputFilterMultiChunk(t *testing.T) {
 	// while unrelated responses or responses for other sessions preserve active streams.
 	loadResp := json.RawMessage(`{"jsonrpc":"2.0","id":"load-1","result":{}}`)
 	otherResp := json.RawMessage(`{"jsonrpc":"2.0","id":"cfg-1","result":{}}`)
-	f5 := newAcpCustomInstructionsOutputFilter()
+	f5 := &acpCustomInstructionsOutputFilter{}
 	envChunk1, _ := parseAcpProviderOutput(makeUserChunkFrame("s4", "", block[:headerMid]))
-	if _, _, drop := f5.filter(envChunk1, makeUserChunkFrame("s4", "", block[:headerMid])); !drop {
+	if _, _, drop := f5.filterForResponseSession(envChunk1, makeUserChunkFrame("s4", "", block[:headerMid]), ""); !drop {
 		t.Fatal("expected partial header chunk to be held")
 	}
 	envOther, _ := parseAcpProviderOutput(otherResp)
@@ -1054,7 +1054,7 @@ func TestAcpCustomInstructionsOutputFilterMultiChunk(t *testing.T) {
 	// Remainder of block on s4 must still be stripped after unrelated responses.
 	restFrame := makeUserChunkFrame("s4", "", block[headerMid:]+"\n\nAfter response")
 	envRest, _ := parseAcpProviderOutput(restFrame)
-	flushedRest, rewrittenRest, dropRest := f5.filter(envRest, restFrame)
+	flushedRest, rewrittenRest, dropRest := f5.filterForResponseSession(envRest, restFrame, "")
 	if len(flushedRest) != 0 || dropRest || rewrittenRest == nil {
 		t.Fatalf("expected s4 stream to survive unrelated response: flushed=%d drop=%v rewritten=%s", len(flushedRest), dropRest, rewrittenRest)
 	}
@@ -1065,7 +1065,7 @@ func TestAcpCustomInstructionsOutputFilterMultiChunk(t *testing.T) {
 	// Correlated session/load response flushes a held false-positive prefix for that session only.
 	prefixFrame := makeUserChunkFrame("s5", "", "[MonkeySSH:")
 	envPrefix, _ := parseAcpProviderOutput(prefixFrame)
-	if _, _, drop := f5.filter(envPrefix, prefixFrame); !drop {
+	if _, _, drop := f5.filterForResponseSession(envPrefix, prefixFrame, ""); !drop {
 		t.Fatal("expected short prefix to be held")
 	}
 	envLoad, _ := parseAcpProviderOutput(loadResp)
@@ -1130,7 +1130,7 @@ func TestCustomInstructionsWindowsEnvCaseInsensitiveAndSymlinkRepoWalk(t *testin
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeCustomInstructionsFixture(t, filepath.Join(repo, ".agents", "monkeymux.md"), "Repo root via symlink.")
+	writeTestFile(t, filepath.Join(repo, ".agents", "monkeymux.md"), "Repo root via symlink.")
 	alias := filepath.Join(tmp, "alias-sub")
 	if err := os.Symlink(sub, alias); err != nil {
 		t.Fatalf("symlink: %v", err)

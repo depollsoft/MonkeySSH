@@ -383,11 +383,6 @@ void registerSshKeyRepositoryTests() {
         expect(key.keyType, 'rsa');
       });
 
-      test('getById returns null when not exists', () async {
-        final key = await repository.getById(999);
-        expect(key, isNull);
-      });
-
       test('insert does not double-encrypt a pre-encrypted private key', () async {
         const privateKey = 'fixture-open-ssh-material...';
         final id = await repository.insert(

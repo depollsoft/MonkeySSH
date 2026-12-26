@@ -1376,6 +1376,7 @@ void registerDomainServicesShellCompletionServiceTests() {
       const file = ShellCompletionSuggestionKind.file;
       const directory = ShellCompletionSuggestionKind.directory;
       const argument = ShellCompletionSuggestionKind.command;
+      final probes = <Future<void>>[];
       // The suffix is what follows the inserted word: a space, nothing after a
       // completer's own suffix, or the slash a directory already ends in.
       for (final (line, token, replacements, kind, suffix) in [
@@ -1431,31 +1432,38 @@ void registerDomainServicesShellCompletionServiceTests() {
           workingDirectory: home.path,
         );
 
-        final result = await Process.run(python, [
-          '-c',
-          _ptyRunner,
-          buildInteractiveZshCompletionRemoteCommand(invocation),
-          buildInteractiveZshCompletionInput(invocation),
-          home.path,
-        ]).timeout(const Duration(seconds: 30));
+        Future<void> probe() async {
+          final result = await Process.run(python, [
+            '-c',
+            _ptyRunner,
+            buildInteractiveZshCompletionRemoteCommand(invocation),
+            buildInteractiveZshCompletionInput(invocation),
+            home.path,
+          ]).timeout(const Duration(seconds: 30));
 
-        final output = result.stdout.toString();
-        expect(result.exitCode, 0, reason: '$line: $output');
-        expect(output, contains('__FLUTTY_ZSH_NATIVE_DONE__'), reason: line);
-        final suggestions = parseShellCompletionOutput(
-          output.substring(output.indexOf('__FLUTTY_ZSH_NATIVE_START__')),
-          invocation,
-        );
-        expect(
-          suggestions.map((s) => s.replacement).toList()..sort(),
-          replacements,
-          reason: line,
-        );
-        expect(suggestions.map((s) => s.kind).toSet(), {kind}, reason: line);
-        expect(suggestions.map((s) => s.commitSuffix).toSet(), {
-          suffix,
-        }, reason: line);
+          final output = result.stdout.toString();
+          expect(result.exitCode, 0, reason: '$line: $output');
+          expect(output, contains('__FLUTTY_ZSH_NATIVE_DONE__'), reason: line);
+          final suggestions = parseShellCompletionOutput(
+            output.substring(output.indexOf('__FLUTTY_ZSH_NATIVE_START__')),
+            invocation,
+          );
+          expect(
+            suggestions.map((s) => s.replacement).toList()..sort(),
+            replacements,
+            reason: line,
+          );
+          expect(suggestions.map((s) => s.kind).toSet(), {kind}, reason: line);
+          expect(suggestions.map((s) => s.commitSuffix).toSet(), {
+            suffix,
+          }, reason: line);
+        }
+
+        probes.add(probe());
+        // The first shell writes the completion dump that the others load.
+        if (probes.length == 1) await probes.first;
       }
+      await Future.wait(probes);
       expect(
         home.listSync().map((entry) => entry.uri.pathSegments.last),
         isNot(contains(startsWith('flutty-zsh-completion.'))),

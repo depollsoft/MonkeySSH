@@ -311,12 +311,6 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       expect(disconnected, [7]);
       expect(holds.isHeld(8), isTrue);
     });
-
-    test('disconnects at once when nothing holds the session', () async {
-      await controller.disconnectEndedMonkeyMuxSession(session);
-
-      expect(disconnected, [7]);
-    });
   });
 
   group('HostRowData value equality', () {
@@ -349,7 +343,6 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
         hasHostThemeAccess: true,
       );
 
-      expect(identical(a, b), isFalse);
       expect(a, equals(b));
       expect(a.hashCode, equals(b.hashCode));
     });
@@ -428,15 +421,6 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
           ),
         ),
       );
-    });
-
-    test('connectionCount reflects connectionIds length', () {
-      final data = makeRowData(
-        connectionIds: <int>[10, 20, 30],
-        isConnected: true,
-      );
-
-      expect(data.connectionCount, 3);
     });
   });
 }

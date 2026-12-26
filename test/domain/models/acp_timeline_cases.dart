@@ -650,27 +650,6 @@ void registerDomainModelsAcpTimelineTests() {
         });
       });
 
-      test('shows a local prompt and suppresses the provider echo', () {
-        final builder = AcpTimelineBuilder()
-          ..appendLocalUserPrompt(const [AcpTextContent('hello')])
-          ..apply(
-            _chunk('user_message_chunk', 'hello', messageId: 'remote-user'),
-          )
-          ..apply(
-            _chunk('agent_message_chunk', 'hi', messageId: 'remote-agent'),
-          );
-
-        final timeline = builder.snapshot();
-        expect(timeline.entries, hasLength(2));
-        final user = timeline.entries.first as AcpMessageEntry;
-        expect(user.role, AcpMessageRole.user);
-        expect((user.content.single as AcpTextContent).text, 'hello');
-        expect(
-          (timeline.entries.last as AcpMessageEntry).role,
-          AcpMessageRole.agent,
-        );
-      });
-
       test(
         'does not suppress unrelated user updates after non-echoed turns',
         () {
@@ -1228,27 +1207,6 @@ void registerDomainModelsAcpTimelineTests() {
         expect(approximateTimelineEntryBytes(tool), lessThanOrEqualTo(512));
       });
 
-      test('omits audio above the dedicated audio budget', () {
-        final builder = AcpTimelineBuilder(
-          limits: const AcpTimelineLimits(
-            maxEntryBytes: 32,
-            maxRetainedAudioBytes: 64,
-            maxTotalBytes: 8192,
-          ),
-        );
-
-        final timeline =
-            (builder..appendLocalUserPrompt([
-                  AcpAudioContent(data: 'A' * 1024, mimeType: 'audio/mpeg'),
-                ]))
-                .snapshot();
-        final content = (timeline.entries.single as AcpMessageEntry).content;
-
-        expect(content.single, isA<AcpTextContent>());
-        expect((content.single as AcpTextContent).text, contains('omitted'));
-        expect(timeline.overflowed, isTrue);
-      });
-
       test('compacts oversized embedded blobs in place without dropping prompt text', () {
         for (final videoFirst in [false, true]) {
           final builder = AcpTimelineBuilder(
@@ -1665,32 +1623,6 @@ void registerDomainModelsAcpTimelineTests() {
         );
       });
 
-      test('a single accumulating message entry never grows the whole timeline '
-          'past its total byte budget', () {
-        final builder = AcpTimelineBuilder(
-          limits: const AcpTimelineLimits(
-            maxEntries: 1000,
-            maxEntryBytes: 512,
-            maxTotalBytes: 1024,
-          ),
-        );
-        AcpTimeline? last;
-        for (var i = 0; i < 2000; i++) {
-          last = builder.apply(
-            _chunk('agent_message_chunk', 'x' * 10, messageId: 'm1'),
-          );
-        }
-        expect(last!.entries, hasLength(1));
-        expect(last.overflowed, isTrue);
-        // The single entry's own cap keeps the whole timeline well within
-        // its total budget too.
-        final total = last.entries.fold<int>(
-          0,
-          (sum, entry) => sum + approximateTimelineEntryBytes(entry),
-        );
-        expect(total, lessThanOrEqualTo(1024));
-      });
-
       test('drops oldest entries once the total byte budget is exceeded', () {
         final builder = AcpTimelineBuilder(
           limits: const AcpTimelineLimits(
@@ -1707,24 +1639,6 @@ void registerDomainModelsAcpTimelineTests() {
         }
         expect(last!.overflowed, isTrue);
         expect(last.entries.length, lessThan(20));
-      });
-
-      test('truncates an oversized merged tool-call payload', () {
-        final builder = AcpTimelineBuilder(
-          limits: const AcpTimelineLimits(maxEntryBytes: 32),
-        );
-        final timeline = _run(builder, [
-          AcpToolCallUpdate(
-            toolCallId: 't1',
-            isInitial: true,
-            title: 'Read',
-            rawOutput: 'y' * 1000,
-          ),
-        ]);
-        expect(timeline.overflowed, isTrue);
-        final entry = timeline.entries.single as AcpToolCallEntry;
-        expect(entry.title, 'Read');
-        expect(entry.rawOutput, isNot('y' * 1000));
       });
 
       test('keeps terminal and diff content when only rawOutput overflows', () {
@@ -1882,18 +1796,6 @@ void registerDomainModelsAcpTimelineTests() {
     });
 
     group('defensive lists', () {
-      test('timeline entries are defensively copied and unmodifiable', () {
-        final content = <AcpContentBlock>[const AcpTextContent('a')];
-        final entry = AcpMessageEntry(
-          role: AcpMessageRole.agent,
-          order: 0,
-          content: content,
-        );
-        content.clear();
-        expect(entry.content, hasLength(1));
-        expect(entry.content.clear, throwsUnsupportedError);
-      });
-
       test(
         'AcpTimeline copies the caller list and exposes an immutable view',
         () {

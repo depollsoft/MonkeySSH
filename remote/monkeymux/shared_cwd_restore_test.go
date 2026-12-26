@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -37,15 +38,7 @@ func TestEnrichRestoreSharedCwdSessions(t *testing.T) {
 					// fallback, even when its process is visited last in the map.
 					p := processes[200]
 					if evidence == "argv" {
-						flag := " --resume "
-						switch tool {
-						case "codex":
-							flag = " resume "
-						case "opencode":
-							flag = " --session "
-						case "antigravity":
-							flag = " --conversation "
-						}
+						flag := sharedCwdResumeFlag(tool)
 						p.args += flag + ids[2]
 						processes[200] = p
 						p = processes[201]
@@ -133,15 +126,7 @@ func TestEnrichRestoreSharedCwdDuplicateArgv(t *testing.T) {
 			otherID := sharedCwdSessionID(2)
 			writeSharedCwdSession(t, tool, home, cwd, id, now)
 			writeSharedCwdSession(t, tool, home, cwd, otherID, now.Add(-time.Minute))
-			flag := " --resume "
-			switch tool {
-			case "codex":
-				flag = " resume "
-			case "opencode":
-				flag = " --session "
-			case "antigravity":
-				flag = " --conversation "
-			}
+			flag := sharedCwdResumeFlag(tool)
 			for _, pid := range []int{200, 201} {
 				p := processes[pid]
 				p.args += flag + id
@@ -247,6 +232,20 @@ func TestEnrichRestoreSharedCwdActivityDoesNotProveOwnership(t *testing.T) {
 
 func sharedCwdSessionID(index int) string { return fmt.Sprintf("123e4567-e89b-12d3-a456-%012d", index) }
 
+// sharedCwdResumeFlag is what a tool's command line has before the id of the
+// session it resumes.
+func sharedCwdResumeFlag(tool string) string {
+	switch tool {
+	case "codex":
+		return " resume "
+	case "opencode":
+		return " --session "
+	case "antigravity":
+		return " --conversation "
+	}
+	return " --resume "
+}
+
 func sharedCwdRestoreFixture(t *testing.T, tool string) (string, string, time.Time, map[int]processInfo, *serverRestore) {
 	t.Helper()
 	home := t.TempDir()
@@ -280,6 +279,30 @@ func sharedCwdRestoreFixture(t *testing.T, tool string) (string, string, time.Ti
 	return home, cwd, now, processes, restore
 }
 
+// codexPaneFixture creates a Codex session in a new directory, open in the
+// processes owners, and returns the directory.
+func codexPaneFixture(t *testing.T, id string, owners ...int) string {
+	t.Helper()
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	cwd := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rolloutPath := writeSharedCwdSession(t, "codex", home, cwd, id, time.Now())
+	started := time.Now().Add(-2 * time.Second)
+	stubProcessMetadata(t)
+	processStartedAtForMetadata = func(int) time.Time { return started }
+	processWorkingDirectoryForMetadata = func(int) string { return cwd }
+	processOpenFilePathsForMetadata = func(pid int) []string {
+		if slices.Contains(owners, pid) {
+			return []string{rolloutPath}
+		}
+		return nil
+	}
+	return cwd
+}
+
 func writeSharedCwdSession(t *testing.T, tool, home, cwd, id string, updated time.Time) string {
 	t.Helper()
 	var path string
@@ -302,7 +325,7 @@ func writeSharedCwdSession(t *testing.T, tool, home, cwd, id string, updated tim
 		if err != nil {
 			// Discovery itself must remain covered on Windows and other hosts
 			// where the optional SQLite CLI is absent.
-			entries := append(readOpenCodeSessionEntries(), openCodeSessionEntry{
+			entries := append(openCodeSessionEntriesReader(), openCodeSessionEntry{
 				sessionID: id, directory: normalizedMetadataPath(cwd), updatedAt: updated,
 			})
 			openCodeSessionEntriesReader = func() []openCodeSessionEntry { return entries }

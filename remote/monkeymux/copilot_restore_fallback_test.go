@@ -74,25 +74,27 @@ func stubRestoreProcesses(t *testing.T, processes map[int]processInfo) {
 	processWorkingDirectoryForMetadata = func(int) string { return "" }
 }
 
+// stubProcessStarts serves starts as the process start times. A pid that is
+// not in it has an unknown start.
+func stubProcessStarts(t *testing.T, starts map[int]time.Time) {
+	t.Helper()
+	original := processStartedAtForMetadata
+	t.Cleanup(func() { processStartedAtForMetadata = original })
+	processStartedAtForMetadata = func(pid int) time.Time { return starts[pid] }
+}
+
 // TestDiscoverCopilotSessionIDsPrefersFreshSessionOnStaleLock reproduces the
 // stale-lock overwrite: a stale inuse lock whose PID was reused by a live
 // copilot must not shadow the live session just because its dir name sorts
 // later. Discovery keeps the freshest (most recently locked) session for a
 // pane.
 func TestDiscoverCopilotSessionIDsPrefersFreshSessionOnStaleLock(t *testing.T) {
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() { processStartedAtForMetadata = originalProcessStart })
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	stateDir := filepath.Join(home, ".copilot", "session-state")
 
 	now := time.Now()
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 201 {
-			return now.Add(-time.Minute)
-		}
-		return time.Time{}
-	}
+	stubProcessStarts(t, map[int]time.Time{201: now.Add(-time.Minute)})
 	// The live session was locked seconds ago; the stale dir (whose lock PID
 	// 201 was reused) was locked long ago but sorts AFTER the live one.
 	writeCopilotSession(t, stateDir, "aaa-live", "/work", 201, now)
@@ -115,8 +117,6 @@ func TestDiscoverCopilotSessionIDsPrefersFreshSessionOnStaleLock(t *testing.T) {
 // window still resumes the most recent copilot session recorded for its cwd
 // instead of relaunching blank.
 func TestEnrichRestoreCopilotFallsBackToCwd(t *testing.T) {
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() { processStartedAtForMetadata = originalProcessStart })
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	stateDir := filepath.Join(home, ".copilot", "session-state")
@@ -126,12 +126,7 @@ func TestEnrichRestoreCopilotFallsBackToCwd(t *testing.T) {
 	}
 
 	now := time.Now()
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 201 {
-			return now.Add(-time.Minute)
-		}
-		return time.Time{}
-	}
+	stubProcessStarts(t, map[int]time.Time{201: now.Add(-time.Minute)})
 	stubRestoreProcesses(t, map[int]processInfo{
 		200: {pid: 200, ppid: 1, comm: "cmd.exe", args: "cmd.exe"},
 		201: {pid: 201, ppid: 200, comm: "copilot", args: "copilot"},
@@ -164,8 +159,6 @@ func TestEnrichRestoreCopilotFallsBackToCwd(t *testing.T) {
 // sharing a directory are told apart by their last terminal activity and that
 // a session exactly owned elsewhere is never reused.
 func TestEnrichRestoreCopilotSharedDirectoryDedups(t *testing.T) {
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() { processStartedAtForMetadata = originalProcessStart })
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	stateDir := filepath.Join(home, ".copilot", "session-state")
@@ -175,16 +168,10 @@ func TestEnrichRestoreCopilotSharedDirectoryDedups(t *testing.T) {
 	}
 
 	now := time.Now()
-	processStartedAtForMetadata = func(pid int) time.Time {
-		switch pid {
-		case 201:
-			return now.Add(-10 * time.Minute)
-		case 202:
-			return now.Add(-3 * time.Hour)
-		default:
-			return time.Time{}
-		}
-	}
+	stubProcessStarts(t, map[int]time.Time{
+		201: now.Add(-10 * time.Minute),
+		202: now.Add(-3 * time.Hour),
+	})
 	writeCopilotSession(t, stateDir, "sess-newest", project, 0, now)
 	writeCopilotSession(t, stateDir, "sess-middle", project, 0, now.Add(-time.Hour))
 	writeCopilotSession(t, stateDir, "sess-oldest", project, 0, now.Add(-2*time.Hour))
@@ -231,20 +218,13 @@ func TestUniqueAssignmentsRejectPartialOverlap(t *testing.T) {
 }
 
 func TestCopilotCwdFallbackDoesNotResumeSessionFromBeforeFreshProcess(t *testing.T) {
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() { processStartedAtForMetadata = originalProcessStart })
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	project := filepath.Join(home, "project")
 	stateDir := filepath.Join(home, ".copilot", "session-state")
 	processStarted := time.Now().UTC().Truncate(time.Second)
 	writeCopilotSession(t, stateDir, "stale-session", project, 0, processStarted.Add(-time.Hour))
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return processStarted
-		}
-		return time.Time{}
-	}
+	stubProcessStarts(t, map[int]time.Time{200: processStarted})
 	restore := &serverRestore{Windows: []restoreWindowState{{
 		Name: "Copilot CLI", AgentTool: "copilot", Cwd: project, PanePid: 200,
 	}}}
@@ -260,14 +240,7 @@ func TestCopilotCwdFallbackDoesNotResumeSessionFromBeforeFreshProcess(t *testing
 // TestEnrichRestoreCopilotNormalizesPaths confirms a window cwd and a session
 // cwd match through ~ expansion and symlink resolution.
 func TestEnrichRestoreCopilotNormalizesPaths(t *testing.T) {
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() { processStartedAtForMetadata = originalProcessStart })
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return time.Now().Add(-time.Minute)
-		}
-		return time.Time{}
-	}
+	stubProcessStarts(t, map[int]time.Time{200: time.Now().Add(-time.Minute)})
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	stateDir := filepath.Join(home, ".copilot", "session-state")

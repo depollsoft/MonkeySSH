@@ -280,12 +280,11 @@ func (s *acpControlStream) fail(err error) {
 	s.client.send(response)
 }
 
-// close reports whether this call closed the stream.
-func (s *acpControlStream) close() bool {
+func (s *acpControlStream) close() {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return false
+		return
 	}
 	s.closed = true
 	conn := s.conn
@@ -298,7 +297,6 @@ func (s *acpControlStream) close() bool {
 	if conn != nil {
 		_ = conn.Close()
 	}
-	return true
 }
 
 // utf8CompletePrefix returns how much of data ends on a rune boundary, so a

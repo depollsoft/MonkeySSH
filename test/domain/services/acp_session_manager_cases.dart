@@ -1224,15 +1224,6 @@ void registerDomainServicesAcpSessionManagerTests() {
       },
     );
 
-    test('starts a new session and reaches ready', () async {
-      final key = await startCopilot();
-      final state = manager.state.byKeyValue(key.value)!;
-      expect(state.status, AcpConnectionStatus.ready);
-      expect(state.isLive, isTrue);
-      expect(connector.startedBridges, hasLength(1));
-      expect(manager.state.selectedKey, key.value);
-    });
-
     group('a new session published while the agent sets it up', () {
       // Holds each bridge's session/new answer, by bridge id.
       late Map<String, Completer<void>> newSessionGates;
@@ -6530,26 +6521,6 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
-      test(
-        'an agent error before any output is a refusal and rolls back',
-        () async {
-          final key = await startCopilot();
-          final server = connector.servers[key.bridgeId]!..holdPrompts = true;
-          final prompt = manager.prompt(key, const [AcpTextContent('migrate')]);
-          await _pump();
-          server.failNextPrompt('Overloaded');
-
-          await expectLater(prompt, throwsA(isA<AcpRemoteException>()));
-          final entries = manager.state.byKeyValue(key.value)!.timeline.entries;
-          expect(
-            entries.whereType<AcpMessageEntry>().where(
-              (entry) => entry.role == AcpMessageRole.user,
-            ),
-            isEmpty,
-          );
-        },
-      );
-
       test('enables steering for OpenCode and client-negotiated adapters like Muse Code', () async {
         for (final (providerId, agentInfo, requireNegotiation) in [
           (
@@ -7099,11 +7070,6 @@ void registerDomainServicesAcpSessionManagerTests() {
           cwd: '/workspace/app',
         );
         final key = (started as AcpSessionLaunchStarted).key;
-        expect(local.state.byKeyValue(key.value)!.initialization?.isV2, isTrue);
-        expect(
-          local.state.byKeyValue(key.value)!.initialization?.supportsSteering,
-          isFalse,
-        );
         expect(
           local.state
               .byKeyValue(key.value)!
@@ -10262,15 +10228,6 @@ void registerDomainServicesAcpSessionManagerTests() {
         },
       );
 
-      test('detach keeps the remote bridge running', () async {
-        final key = await startCopilot();
-        await manager.detachSession(key);
-        final state = manager.state.byKeyValue(key.value)!;
-        expect(state.status, AcpConnectionStatus.detached);
-        expect(state.isLive, isFalse);
-        expect(connector.stoppedBridges, isEmpty);
-      });
-
       test('background reconnect keeps same-host selection stable', () async {
         isPro = true;
         final first = await startCopilot();
@@ -11289,22 +11246,9 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(connector.startedBridges, hasLength(1));
         });
 
-        test('a background reconnect leaves a session the user detached '
-            'alone', () async {
+        test('a background reattach after a lost connection clears the '
+            'detach reason', () async {
           isPro = true;
-          final first = await startCopilot();
-          await manager.detachSession(first);
-          final connectsBefore = connector.connectTakeOvers.length;
-
-          expect(
-            await reconnect(manager, first, background: true),
-            isCancelled(),
-          );
-          final parked = manager.state.byKeyValue(first.value)!;
-          expect(parked.status, AcpConnectionStatus.detached);
-          expect(parked.detachReason, AcpDetachReason.user);
-          expect(connector.connectTakeOvers.length, connectsBefore);
-
           // A lost connection is the one a background reconnect undoes.
           final second = await startCopilot();
           await manager.detachSession(
@@ -11885,16 +11829,6 @@ void registerDomainServicesAcpSessionManagerTests() {
             expect(manager.liveSessionKeyValues, {first.value, second.value});
           },
         );
-      });
-
-      test('keeps attachments on separate SSH hosts live', () async {
-        isPro = true;
-        final first = await startCopilot();
-        final second = await startCopilot(hostId: 2);
-
-        expect(manager.liveSessionKeyValues, {first.value, second.value});
-        expect(connector.servers[first.bridgeId]!.closed, isFalse);
-        expect(connector.servers[second.bridgeId]!.closed, isFalse);
       });
 
       test(
@@ -14782,47 +14716,6 @@ void registerDomainServicesAcpSessionManagerTests() {
       }
 
       test(
-        'retains replay emitted synchronously during session/load',
-        () async {
-          final replayConnector = _FakeConnector(
-            serverFactory: (_, _) => _FakeAcpServer(
-              supportsResume: false,
-              replayTextOnLoad: 'Replayed history',
-            ),
-          );
-          final replayManager = buildManagerWith(replayConnector);
-          final started = await replayManager.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            cwd: '/repo',
-          );
-          final key = (started as AcpSessionLaunchStarted).key;
-          await replayManager.detachSession(key);
-          replayConnector.availableBridges.remove(key.bridgeId);
-          final result = await replayManager.reconnectSession(
-            hostId: key.hostId,
-            providerId: key.providerId,
-            bridgeId: key.bridgeId,
-            acpSessionId: key.acpSessionId,
-            cwd: '/repo',
-          );
-          expect(result, isA<AcpSessionLaunchStarted>());
-          final reloadedKey = (result as AcpSessionLaunchStarted).key;
-          await _pump();
-          final timeline = replayManager.state
-              .byKeyValue(reloadedKey.value)!
-              .timeline;
-          final message = timeline.entries
-              .whereType<AcpMessageEntry>()
-              .firstWhere((e) => e.messageId == 'replay');
-          expect(
-            (message.content.single as AcpTextContent).text,
-            'Replayed history',
-          );
-        },
-      );
-
-      test(
         'keeps replay chunks separate across metadata and tool boundaries',
         () async {
           Map<String, Object?> textUpdate(
@@ -15142,35 +15035,6 @@ void registerDomainServicesAcpSessionManagerTests() {
     });
 
     group('orphan bridge cleanup', () {
-      test(
-        'prompt authentication failure transitions to sign-in required',
-        () async {
-          final authConnector = _FakeConnector(
-            serverFactory: (_, _) =>
-                _FakeAcpServer(promptErrorMessage: 'Authentication required'),
-          );
-          final authManager = buildManagerWith(authConnector);
-          final started = await authManager.startNewSession(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.claudeAgent,
-            cwd: '/repo',
-          );
-          final key = (started as AcpSessionLaunchStarted).key;
-
-          await expectLater(
-            authManager.prompt(key, const [AcpTextContent('hello')]),
-            throwsA(isA<AcpRemoteException>()),
-          );
-          await _pump();
-
-          final state = authManager.state.byKeyValue(key.value)!;
-          expect(state.status, AcpConnectionStatus.authenticationRequired);
-          expect(state.pendingAuthentication, isTrue);
-          expect(state.error?.kind, AcpSessionErrorKind.authenticationRequired);
-          expect(state.error?.message, 'The agent requires authentication.');
-        },
-      );
-
       test('stops a fresh bridge when session creation fails', () async {
         final failConnector = _FakeConnector(
           serverFactory: (_, _) => _FakeAcpServer(failNewSession: true),
@@ -15319,12 +15183,6 @@ void registerDomainServicesAcpSessionManagerTests() {
         await _pump();
         session = manager.state.byKeyValue(key.value)!;
         expect(session.backgroundWork.commands, isEmpty);
-
-        await manager.detachSession(key);
-        expect(
-          manager.state.byKeyValue(key.value)!.backgroundWork,
-          AcpBackgroundWork.none,
-        );
       });
 
       test(

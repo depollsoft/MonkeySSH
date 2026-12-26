@@ -74,6 +74,25 @@ func readSharedOutput(
 	return frame
 }
 
+// attachSharedPair starts a bridge with a lease clock and attaches an iPad,
+// which becomes the primary, and then an iPhone.
+func attachSharedPair(t *testing.T) (
+	bridge *acpBridge,
+	lines <-chan string,
+	clock *testLeaseClock,
+	ipad net.Conn,
+	ipadReader *bufio.Reader,
+	iphone net.Conn,
+	iphoneReader *bufio.Reader,
+) {
+	t.Helper()
+	bridge, lines = newCancelTestBridge(t)
+	clock = newTestLeaseClock(bridge)
+	ipad, ipadReader, _ = attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
+	iphone, iphoneReader, _ = attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	return bridge, lines, clock, ipad, ipadReader, iphone, iphoneReader
+}
+
 // readSharedPassive reads the next frame, which must carry sequence and
 // nothing else.
 func readSharedPassive(t *testing.T, reader *bufio.Reader, conn net.Conn, sequence uint64) {
@@ -89,55 +108,28 @@ func readSharedPassive(t *testing.T, reader *bufio.Reader, conn net.Conn, sequen
 // the bridge to record it.
 func ackShared(t *testing.T, bridge *acpBridge, conn net.Conn, token string, sequence uint64) {
 	t.Helper()
-	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "ack",
-		Ack:     sequence,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(time.Second)
-	for {
+	sendTestClientFrame(t, conn, acpWireMessage{Type: "ack", Ack: sequence})
+	waitUntil(t, time.Second, time.Millisecond, func() bool {
 		bridge.mu.Lock()
-		recorded := false
+		defer bridge.mu.Unlock()
 		for _, client := range bridge.clients {
-			recorded = recorded || (client.token == token && client.ackedSequence >= sequence)
+			if client.token == token && client.ackedSequence >= sequence {
+				return true
+			}
 		}
-		bridge.mu.Unlock()
-		if recorded {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the bridge did not record the ack of %d", sequence)
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
-// sharedTestClient returns the attached client of the app process with token.
-func sharedTestClient(t *testing.T, bridge *acpBridge, token string) *acpBridgeClient {
-	t.Helper()
-	bridge.mu.Lock()
-	defer bridge.mu.Unlock()
-	for _, client := range bridge.clients {
-		if client.token == token {
-			return client
-		}
-	}
-	t.Fatalf("no client attached with token %s", token)
-	return nil
+		return false
+	}, func() {
+		t.Fatalf("the bridge did not record the ack of %d", sequence)
+	})
 }
 
 func waitForSharedClients(t *testing.T, bridge *acpBridge, want int) {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for bridge.snapshot().ClientCount != want {
-		if time.Now().After(deadline) {
-			t.Fatalf("client count = %d, want %d", bridge.snapshot().ClientCount, want)
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitUntil(t, time.Second, time.Millisecond, func() bool {
+		return bridge.snapshot().ClientCount == want
+	}, func() {
+		t.Fatalf("client count = %d, want %d", bridge.snapshot().ClientCount, want)
+	})
 }
 
 // assertProviderError reads the next line written to the provider, which
@@ -290,9 +282,8 @@ func TestAcpSharedAttachLetsEveryDeviceSendAndReceive(t *testing.T) {
 	assertPrimary(t, bridge, "iPhone")
 
 	// So is a steer of the turn that prompt started.
-	const steer = `{"jsonrpc":"2.0","id":"steer-pad","method":"_session/steering","params":{"sessionId":"s","prompt":[{"type":"text","text":"and the pad"}]}}`
-	sendTestClientInput(t, ipad, steer)
-	if line := nextProviderLine(t, lines); line != steer {
+	sendTestClientInput(t, ipad, testPadSteer)
+	if line := nextProviderLine(t, lines); line != testPadSteer {
 		t.Fatalf("provider input = %s, want the iPad's steer", line)
 	}
 	if notice := readSharedOutput(t, iphoneReader, iphone, 3); notice.Method != acpPeerPromptMethod ||
@@ -305,10 +296,7 @@ func TestAcpSharedAttachLetsEveryDeviceSendAndReceive(t *testing.T) {
 
 func TestAcpSharedAttachSendsTheFirstAnswerToARequestForEveryDevice(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, _, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 
 	publishTestProviderFrame(t, bridge, testPermissionRequest)
 	for _, frame := range []testSharedFrame{
@@ -339,10 +327,7 @@ func TestAcpSharedAttachSendsTheFirstAnswerToARequestForEveryDevice(t *testing.T
 
 func TestAcpSharedAttachGivesAFileRequestToThePrimaryAlone(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, _, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 
 	publishTestProviderFrame(t, bridge, testReadRequest)
 	if frame := readSharedOutput(t, ipadReader, ipad, 1); frame.Method != "fs/read_text_file" {
@@ -364,10 +349,7 @@ func TestAcpSharedAttachGivesAFileRequestToThePrimaryAlone(t *testing.T) {
 
 func TestAcpSharedAttachRoutesATerminalRequestToTheDeviceThatMadeIt(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, _, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 
 	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","id":"create-1","method":"terminal/create","params":{"sessionId":"s","command":"ls"}}`)
 	readSharedOutput(t, ipadReader, ipad, 1)
@@ -444,10 +426,7 @@ func TestAcpSharedAttachKeepsADroppedDevicesPlaceUntilItReturns(t *testing.T) {
 
 func TestAcpSharedAttachFailsWhatALostDeviceWasServing(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	clock := newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, clock, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 
 	publishTestProviderFrame(t, bridge, testReadRequest)
 	readSharedOutput(t, ipadReader, ipad, 1)
@@ -537,10 +516,7 @@ func TestAcpSharedAttachGivesARequestToADeviceWithItsChatWhileThePrimaryIsAway(t
 
 func TestAcpSharedAttachFailsALostDevicesTerminalAndMcpRequests(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	clock := newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, clock, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 
 	publishTestProviderFrame(t, bridge,
 		`{"jsonrpc":"2.0","id":"term-1","method":"terminal/create","params":{"sessionId":"s","command":"make"}}`)
@@ -583,10 +559,7 @@ func TestAcpSharedAttachFailsALostDevicesTerminalAndMcpRequests(t *testing.T) {
 
 func TestAcpSharedAttachResumeLeavesOutWhatOtherDevicesHandled(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, _, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 	publishTestProviderFrame(t, bridge, testAgentUpdate)
 	readSharedOutput(t, ipadReader, ipad, 1)
 	readSharedOutput(t, iphoneReader, iphone, 1)
@@ -679,10 +652,7 @@ func TestAcpSharedAttachRestartedAppTakesWhatItsOldProcessWasAsked(t *testing.T)
 
 func TestAcpSharedAttachFailsARequestTheOnlyDeviceLeftHasPassed(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, _, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 	publishTestProviderFrame(t, bridge, testReadRequest)
 	readSharedOutput(t, ipadReader, ipad, 1)
 	readSharedPassive(t, iphoneReader, iphone, 1)
@@ -703,10 +673,7 @@ func TestAcpSharedAttachFailsARequestTheOnlyDeviceLeftHasPassed(t *testing.T) {
 
 func TestAcpSharedAttachSendsALoadsHistoryToTheDeviceThatAsked(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, _, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 
 	sendTestClientInput(t, iphone, testLoadInput)
 	nextProviderLine(t, lines)
@@ -729,10 +696,7 @@ func TestAcpSharedAttachSendsALoadsHistoryToTheDeviceThatAsked(t *testing.T) {
 
 func TestAcpSharedAttachSendsEveryDeviceTwoLoadsThatOverlap(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, _, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 
 	sendTestClientInput(t, iphone, testLoadInput)
 	nextProviderLine(t, lines)
@@ -748,10 +712,7 @@ func TestAcpSharedAttachSendsEveryDeviceTwoLoadsThatOverlap(t *testing.T) {
 
 func TestAcpSharedAttachSendsEveryDeviceWhatArrivesWhenALoadCrossesAPrompt(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, _, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 
 	sendTestClientInput(t, ipad, testPromptInput)
 	nextProviderLine(t, lines)
@@ -793,10 +754,7 @@ func TestAcpSharedAttachFailsMcpRequestsWhenAProbeReapsTheLastDevice(t *testing.
 
 func TestAcpSharedAttachReapsADeviceThatWentSilent(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	clock := newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, clock, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 	publishTestProviderFrame(t, bridge, testReadRequest)
 	readSharedOutput(t, ipadReader, ipad, 1)
 	readSharedPassive(t, iphoneReader, iphone, 1)
@@ -804,14 +762,7 @@ func TestAcpSharedAttachReapsADeviceThatWentSilent(t *testing.T) {
 
 	clock.Advance(acpWriterStaleAfter)
 	// A heartbeat from the iPhone is when the bridge notices.
-	_ = iphone.SetWriteDeadline(time.Now().Add(time.Second))
-	if err := writeAcpWireFrame(iphone, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "ack",
-		Ack:     1,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	ackShared(t, bridge, iphone, testTokenIPhone, 1)
 	// Its request is answered at once: a device that is asleep is not
 	// coming back within moments.
 	assertProviderError(t, lines, `"read-1"`, acpDeviceLostErrorCode)
@@ -826,10 +777,7 @@ func TestAcpSharedAttachReapsADeviceThatWentSilent(t *testing.T) {
 
 func TestAcpSharedAttachYieldsToAClientThatDoesNotShare(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, _, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 	publishTestProviderFrame(t, bridge, testAgentUpdate)
 	readSharedOutput(t, ipadReader, ipad, 1)
 	readSharedOutput(t, iphoneReader, iphone, 1)
@@ -881,10 +829,7 @@ func TestAcpSharedAttachYieldsToAClientThatDoesNotShare(t *testing.T) {
 
 func TestAcpSharedAttachWithdrawsASteerTheAgentDeclined(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, _, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 	steer := func(id string) string {
 		return `{"jsonrpc":"2.0","id":"` + id + `","method":"_session/steering","params":{"sessionId":"s","prompt":[{"type":"text","text":"also this"}]}}`
 	}
@@ -920,10 +865,7 @@ func TestAcpSharedAttachWithdrawsASteerTheAgentDeclined(t *testing.T) {
 
 func TestAcpSharedAttachTellsTheOtherDevicesOfAConfigurationChange(t *testing.T) {
 	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, lines, _, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 	const options = `[{"type":"select","id":"model","name":"Model","currentValue":"sonnet","options":[{"value":"sonnet","name":"Sonnet"}]}]`
 	changeTo := func(id string, value string) string {
 		return `{"jsonrpc":"2.0","id":"` + id + `","method":"session/set_config_option","params":{"sessionId":"s","configId":"model","value":` + value + `}}`
@@ -1040,19 +982,13 @@ func TestAcpSharedAttachFailsAProviderThatCannotBeToldItsRequestFailed(t *testin
 	if err := bridge.queueProviderInput(json.RawMessage(`{}`), nil); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(time.Second)
-	for {
+	waitUntil(t, time.Second, time.Millisecond, func() bool {
 		bridge.mu.Lock()
-		taken := len(bridge.providerInput) == 0
-		bridge.mu.Unlock()
-		if taken {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the provider input writer did not start")
-		}
-		time.Sleep(time.Millisecond)
-	}
+		defer bridge.mu.Unlock()
+		return len(bridge.providerInput) == 0
+	}, func() {
+		t.Fatal("the provider input writer did not start")
+	})
 	for bridge.queueProviderInput(json.RawMessage(`{}`), nil) == nil {
 	}
 
@@ -1203,8 +1139,6 @@ func TestAcpSharedAttachForgetsAPromptTheProviderDidNotGet(t *testing.T) {
 
 const testCommandRequest = `{"jsonrpc":"2.0","id":"term-1","method":"terminal/create","params":{"sessionId":"s","command":"make"}}`
 
-const testSessionCancel = `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}`
-
 const (
 	testForkPrompt = `{"jsonrpc":"2.0","id":"prompt-fork","method":"session/prompt","params":{"sessionId":"fork","prompt":[{"type":"text","text":"in the fork"}]}}`
 	testWriteInS   = `{"jsonrpc":"2.0","id":"write-s","method":"fs/write_text_file","params":{"sessionId":"s","path":"/notes","content":"new"}}`
@@ -1213,10 +1147,7 @@ const (
 
 func TestAcpSharedAttachGivesAChatsRequestToADeviceThatHasItOpen(t *testing.T) {
 	t.Parallel()
-	bridge, _ := newCancelTestBridge(t)
-	newTestLeaseClock(bridge)
-	ipad, ipadReader, _ := attachSharedClient(t, bridge, "iPad", testTokenIPad, 0)
-	iphone, iphoneReader, _ := attachSharedClient(t, bridge, "iPhone", testTokenIPhone, 0)
+	bridge, _, _, ipad, ipadReader, iphone, iphoneReader := attachSharedPair(t)
 	// Both devices have one chat open, and the iPhone a fork of it too, on
 	// the same provider.
 	declareSharedSessions(t, bridge, ipad, testTokenIPad, "s")
@@ -1245,33 +1176,22 @@ func TestAcpSharedAttachGivesAChatsRequestToADeviceThatHasItOpen(t *testing.T) {
 // and waits for the bridge to record them.
 func declareSharedSessions(t *testing.T, bridge *acpBridge, conn net.Conn, token string, sessions ...string) {
 	t.Helper()
-	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version:  acpBridgeProtocolVersion,
-		Type:     "sessions",
-		Sessions: sessions,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(time.Second)
-	for {
+	sendTestClientFrame(t, conn, acpWireMessage{Type: "sessions", Sessions: sessions})
+	var open []string
+	want := slices.Sorted(slices.Values(sessions))
+	waitUntil(t, time.Second, time.Millisecond, func() bool {
 		bridge.mu.Lock()
-		var open []string
+		defer bridge.mu.Unlock()
+		open = nil
 		for _, client := range bridge.clients {
 			if client.token == token {
 				open = slices.Sorted(slices.Values(client.sessions))
 			}
 		}
-		bridge.mu.Unlock()
-		want := slices.Sorted(slices.Values(sessions))
-		if slices.Equal(open, want) {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the bridge has %v open for the client, want %v", open, want)
-		}
-		time.Sleep(time.Millisecond)
-	}
+		return slices.Equal(open, want)
+	}, func() {
+		t.Fatalf("the bridge has %v open for the client, want %v", open, want)
+	})
 }
 
 func TestAcpSharedAttachGivesAChatsRequestToADeviceThatSaysItHasItOpen(t *testing.T) {

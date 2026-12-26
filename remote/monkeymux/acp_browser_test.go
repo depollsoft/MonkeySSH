@@ -106,36 +106,65 @@ func TestWithAcpBrowserEnvironment(t *testing.T) {
 	t.Parallel()
 	env := []string{"HOME=/tmp/home", "PATH=/usr/bin:/bin", "BROWSER=/usr/bin/old-browser"}
 	updated := withAcpBrowserEnvironment(env, "/run/shim", "/run/shim/monkeymux-browser")
-	if got := envLookup(updated, "BROWSER"); got != "/run/shim/monkeymux-browser" {
+	if got, _ := envLookupValueForOS(updated, "BROWSER", runtime.GOOS); got != "/run/shim/monkeymux-browser" {
 		t.Fatalf("BROWSER = %q, want shim binary", got)
 	}
-	if got := envLookup(updated, acpBrowserDirEnv); got != "/run/shim" {
+	if got, _ := envLookupValueForOS(updated, acpBrowserDirEnv, runtime.GOOS); got != "/run/shim" {
 		t.Fatalf("%s = %q, want /run/shim", acpBrowserDirEnv, got)
 	}
-	if got := envLookup(updated, acpBrowserBinEnv); got != "/run/shim/monkeymux-browser" {
+	if got, _ := envLookupValueForOS(updated, acpBrowserBinEnv, runtime.GOOS); got != "/run/shim/monkeymux-browser" {
 		t.Fatalf("%s = %q, want shim binary", acpBrowserBinEnv, got)
 	}
 	wantPath := "/run/shim" + string(os.PathListSeparator) + "/usr/bin:/bin"
-	if got := envLookup(updated, "PATH"); got != wantPath {
+	if got, _ := envLookupValueForOS(updated, "PATH", runtime.GOOS); got != wantPath {
 		t.Fatalf("PATH = %q, want %q", got, wantPath)
 	}
+}
+
+// serveGrokTestBridge serves a Grok bridge that runs command until the test
+// ends. The returned channel closes once serving ends.
+func serveGrokTestBridge(t *testing.T, command string) (*acpBridge, <-chan struct{}) {
+	t.Helper()
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	id, err := newAcpBridgeID()
+	if err != nil {
+		t.Fatalf("newAcpBridgeID: %v", err)
+	}
+	bridge, err := newAcpBridge(id, "builtin:grok-build", "Grok", command, ".")
+	if err != nil {
+		t.Fatalf("newAcpBridge: %v", err)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = serveAcpBridge(bridge)
+	}()
+	t.Cleanup(func() {
+		bridge.stop()
+		<-serveDone
+	})
+	return bridge, serveDone
+}
+
+func dialGrokTestBridge(t testing.TB, id string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	var conn net.Conn
+	var err error
+	waitUntil(t, 3*time.Second, 20*time.Millisecond, func() bool {
+		conn, err = dialAcpBridge(id)
+		return err == nil
+	}, func() {
+		t.Fatalf("dialAcpBridge: %v", err)
+	})
+	return conn, bufio.NewReader(conn)
 }
 
 func TestAcpBridgeOpenURLInterception(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix domain socket bridge flow runs on !windows")
 	}
-	runDir := shortUnixSocketDir(t)
-	t.Setenv("XDG_RUNTIME_DIR", runDir)
-
-	id, err := newAcpBridgeID()
-	if err != nil {
-		t.Fatalf("newAcpBridgeID: %v", err)
-	}
-	bridge, err := newAcpBridge(id, "builtin:grok-build", "Grok", "cat", ".")
-	if err != nil {
-		t.Fatalf("newAcpBridge: %v", err)
-	}
+	bridge, serveDone := serveGrokTestBridge(t, "cat")
+	id := bridge.id
 	shimDir := bridge.browserShimDir
 	token := bridge.browserToken
 	if shimDir == "" || token == "" {
@@ -147,35 +176,13 @@ func TestAcpBridgeOpenURLInterception(t *testing.T) {
 		t.Fatalf("monkeymux-browser shim missing: %v", err)
 	}
 
-	serveDone := make(chan struct{})
-	go func() {
-		defer close(serveDone)
-		_ = serveAcpBridge(bridge)
-	}()
-	t.Cleanup(func() {
-		bridge.stop()
-		<-serveDone
-	})
-
 	socketPath, err := acpSocketPath(id)
 	if err != nil {
 		t.Fatalf("acpSocketPath: %v", err)
 	}
-	var conn net.Conn
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err = dialAcpBridge(id)
-		if err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if err != nil {
-		t.Fatalf("dialAcpBridge: %v", err)
-	}
+	conn, reader := dialGrokTestBridge(t, id)
 	defer conn.Close()
 
-	reader := bufio.NewReader(conn)
 	if err := writeAcpWireFrame(conn, acpWireMessage{
 		Version:      acpBridgeProtocolVersion,
 		Type:         "hello",
@@ -268,44 +275,14 @@ func TestAcpBridgeOpenURLRequiresClientCapability(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix domain socket bridge flow runs on !windows")
 	}
-	runDir := shortUnixSocketDir(t)
-	t.Setenv("XDG_RUNTIME_DIR", runDir)
-
-	id, err := newAcpBridgeID()
-	if err != nil {
-		t.Fatalf("newAcpBridgeID: %v", err)
-	}
-	bridge, err := newAcpBridge(id, "builtin:grok-build", "Grok", "cat", ".")
-	if err != nil {
-		t.Fatalf("newAcpBridge: %v", err)
-	}
+	bridge, _ := serveGrokTestBridge(t, "cat")
+	id := bridge.id
 	token := bridge.browserToken
-	serveDone := make(chan struct{})
-	go func() {
-		defer close(serveDone)
-		_ = serveAcpBridge(bridge)
-	}()
-	t.Cleanup(func() {
-		bridge.stop()
-		<-serveDone
-	})
 
 	socketPath, _ := acpSocketPath(id)
-	var conn net.Conn
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err = dialAcpBridge(id)
-		if err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if err != nil {
-		t.Fatalf("dialAcpBridge: %v", err)
-	}
+	conn, reader := dialGrokTestBridge(t, id)
 	defer conn.Close()
 
-	reader := bufio.NewReader(conn)
 	// Legacy client without acpOpenURLCapability.
 	if err := writeAcpWireFrame(conn, acpWireMessage{
 		Version:      acpBridgeProtocolVersion,
@@ -340,13 +317,6 @@ func TestAcpBridgePrivateAuthPollResponseStaysOutOfReplayAndOtherClients(t *test
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix domain socket bridge flow runs on !windows")
 	}
-	runDir := shortUnixSocketDir(t)
-	t.Setenv("XDG_RUNTIME_DIR", runDir)
-
-	id, err := newAcpBridgeID()
-	if err != nil {
-		t.Fatalf("newAcpBridgeID: %v", err)
-	}
 	// Reply to `_x.ai/auth/get_url` with a sensitive auth_url/short_code, and
 	// reply normally to every other JSON-RPC request.
 	providerCmd := `sh -c 'while IFS= read -r line; do
@@ -359,36 +329,11 @@ func TestAcpBridgePrivateAuthPollResponseStaysOutOfReplayAndOtherClients(t *test
 				;;
 		esac
 	done'`
-	bridge, err := newAcpBridge(id, "builtin:grok-build", "Grok", providerCmd, ".")
-	if err != nil {
-		t.Fatalf("newAcpBridge: %v", err)
-	}
-	serveDone := make(chan struct{})
-	go func() {
-		defer close(serveDone)
-		_ = serveAcpBridge(bridge)
-	}()
-	t.Cleanup(func() {
-		bridge.stop()
-		<-serveDone
-	})
-
-	dial := func() (net.Conn, *bufio.Reader) {
-		var conn net.Conn
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			conn, err = dialAcpBridge(id)
-			if err == nil {
-				return conn, bufio.NewReader(conn)
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		t.Fatalf("dialAcpBridge: %v", err)
-		return nil, nil
-	}
+	bridge, _ := serveGrokTestBridge(t, providerCmd)
+	id := bridge.id
 
 	// Client A: writer that polls `_x.ai/auth/get_url`.
-	connA, readerA := dial()
+	connA, readerA := dialGrokTestBridge(t, id)
 	defer connA.Close()
 	if err := writeAcpWireFrame(connA, acpWireMessage{
 		Version:      acpBridgeProtocolVersion,
@@ -405,7 +350,7 @@ func TestAcpBridgePrivateAuthPollResponseStaysOutOfReplayAndOtherClients(t *test
 	}
 
 	// Client B: second attached observer (legacy non-lease attach).
-	connB, readerB := dial()
+	connB, readerB := dialGrokTestBridge(t, id)
 	defer connB.Close()
 	if err := writeAcpWireFrame(connB, acpWireMessage{
 		Version:  acpBridgeProtocolVersion,
@@ -489,7 +434,7 @@ func TestAcpBridgePrivateAuthPollResponseStaysOutOfReplayAndOtherClients(t *test
 	bridge.mu.Unlock()
 
 	// Client C attaching later must only replay the normal response.
-	connC, readerC := dial()
+	connC, readerC := dialGrokTestBridge(t, id)
 	defer connC.Close()
 	if err := writeAcpWireFrame(connC, acpWireMessage{
 		Version:  acpBridgeProtocolVersion,

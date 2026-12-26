@@ -1103,9 +1103,6 @@ func (s *terminalScreen) trimScrollback() {
 // HasVisibleContent reports whether the active grid paints anything: a glyph
 // or a coloured background.
 func (s *terminalScreen) HasVisibleContent() bool {
-	if s == nil {
-		return false
-	}
 	for _, row := range s.grid().rows {
 		for _, cell := range row {
 			if !cell.blank() || cell.attrs.bg.kind != vtColorDefault ||
@@ -1130,9 +1127,6 @@ func (s *terminalScreen) TextRows() []string {
 // PlainTextLines returns plain text rows for the active grid, optionally
 // preceded by main-screen scrollback lines when not on the alternate screen.
 func (s *terminalScreen) PlainTextLines(includeScrollback bool) []string {
-	if s == nil {
-		return nil
-	}
 	var out []string
 	if includeScrollback && !s.altActive && s.scrollback.len() > 0 {
 		out = make([]string, 0, s.scrollback.len()+s.height)
@@ -1285,9 +1279,6 @@ func (s *terminalScreen) Write(data []byte) {
 // Written is how many bytes of output the model has read: the offset just
 // past the last one, in the terms vtKittyCommand gives offsets in.
 func (s *terminalScreen) Written() int64 {
-	if s == nil {
-		return 0
-	}
 	return s.written
 }
 
@@ -2296,9 +2287,6 @@ func (s *terminalScreen) recordKittyPlaceholderID(id string) {
 // scrollback a rendered frame reproduces; it is bounded by
 // vtKittyPlaceholderIDLimit instead.
 func (s *terminalScreen) PlaceholderImageIDs() []string {
-	if s == nil {
-		return nil
-	}
 	s.flushKittyPlaceholder()
 	if len(s.kittyPlaceholderOrder) == 0 {
 		return nil
@@ -2910,9 +2898,6 @@ func parseExtendedColor(groups [][]int, index int) (vtColor, int) {
 // designation and shift that is active.
 func (s *terminalScreen) CharsetSequence() []byte {
 	out := []byte("\x0f\x1b(B\x1b)B")
-	if s == nil {
-		return out
-	}
 	if s.g0Graphics {
 		out = append(out, "\x1b(0"...)
 	}

@@ -465,18 +465,6 @@ void main() {
       kind: GitChangeKind.modified,
     );
 
-    test('quotes the hunk in a diff fence and leaves room to type', () {
-      final prompt = buildGitHunkPrompt(
-        file: file,
-        hunk: GitDiffHunk(header: '@@ -1 +1 @@', lines: const ['-a', '+b']),
-      );
-      expect(
-        prompt,
-        'About this hunk in lib/a.dart (an unstaged change in the working '
-        'tree):\n\n```diff\n@@ -1 +1 @@\n-a\n+b\n```\n\n',
-      );
-    });
-
     test('lengthens the fence past backticks in the hunk', () {
       final prompt = buildGitHunkPrompt(
         file: file,

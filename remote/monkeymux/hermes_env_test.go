@@ -96,16 +96,6 @@ func TestResolveHermesDotenvKeepsLastBinding(t *testing.T) {
 	}
 }
 
-func writeHermesTestFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // hermesTestAccount makes an empty account home, with the base environment
 // a process started in it has and no managed scope.
 func hermesTestAccount(t *testing.T) (string, string, map[string]string) {
@@ -144,12 +134,12 @@ func TestHermesLaunchEnvironmentLayers(t *testing.T) {
 	}
 	// A last line that assigns nothing drops the name's earlier lines, and
 	// the inherited value stands.
-	writeHermesTestFile(t, filepath.Join(defaultHome, ".env"), "HERMES_TUI_SCROLL_SPEED=3\nHERMES_TUI_SCROLL_SPEED\n")
+	writeTestFile(t, filepath.Join(defaultHome, ".env"), "HERMES_TUI_SCROLL_SPEED=3\nHERMES_TUI_SCROLL_SPEED\n")
 	if got := speed(); got != 2 {
 		t.Fatalf("with a bare last line: base %v, want the shell's 2", got)
 	}
 	// The profile's .env overrides a shell export, and its last line wins.
-	writeHermesTestFile(t, filepath.Join(defaultHome, ".env"),
+	writeTestFile(t, filepath.Join(defaultHome, ".env"),
 		"HERMES_TUI_SCROLL_SPEED=4\nexport HERMES_TUI_SCROLL_SPEED=3 # faster\n")
 	if got := speed(); got != 3 {
 		t.Fatalf("with a .env: base %v, want 3", got)
@@ -157,7 +147,7 @@ func TestHermesLaunchEnvironmentLayers(t *testing.T) {
 	// The administrator-managed .env overrides both, and expands against
 	// what the profile's .env set.
 	managed := filepath.Join(account, "managed")
-	writeHermesTestFile(t, filepath.Join(managed, ".env"), "HERMES_TUI_SCROLL_SPEED=${HERMES_TUI_SCROLL_SPEED}.5\n")
+	writeTestFile(t, filepath.Join(managed, ".env"), "HERMES_TUI_SCROLL_SPEED=${HERMES_TUI_SCROLL_SPEED}.5\n")
 	environment["HERMES_MANAGED_DIR"] = managed
 	base = environmentSlice(environment)
 	if got := speed(); got != 3.5 {
@@ -169,7 +159,7 @@ func TestHermesLaunchEnvironmentEmptyValueShadowsFallback(t *testing.T) {
 	t.Parallel()
 	_, defaultHome, environment := hermesTestAccount(t)
 	environment["CLAUDE_CODE_SCROLL_SPEED"] = "3"
-	writeHermesTestFile(t, filepath.Join(defaultHome, ".env"), "HERMES_TUI_SCROLL_SPEED=\n")
+	writeTestFile(t, filepath.Join(defaultHome, ".env"), "HERMES_TUI_SCROLL_SPEED=\n")
 	if got := hermesScrollSpeedBase(hermesLaunchEnvironment(environmentSlice(environment), nil)); got != 1 {
 		t.Fatalf("base %v, want 1: an empty HERMES_TUI_SCROLL_SPEED still shadows CLAUDE_CODE_SCROLL_SPEED", got)
 	}
@@ -179,16 +169,16 @@ func TestHermesHomeForLaunch(t *testing.T) {
 	t.Parallel()
 	account, defaultHome, environment := hermesTestAccount(t)
 	work := filepath.Join(defaultHome, "profiles", "work")
-	writeHermesTestFile(t, filepath.Join(work, "config.yaml"), "")
+	writeTestFile(t, filepath.Join(work, "config.yaml"), "")
 	gone := filepath.Join(defaultHome, "profiles", "gone")
-	writeHermesTestFile(t, filepath.Join(gone, "config.yaml"), "")
-	writeHermesTestFile(t, filepath.Join(defaultHome, "profiles", ".deleted", "gone"), "deleted\n")
+	writeTestFile(t, filepath.Join(gone, "config.yaml"), "")
+	writeTestFile(t, filepath.Join(defaultHome, "profiles", ".deleted", "gone"), "deleted\n")
 	// A directory without a file that identifies a profile is not one.
 	if err := os.MkdirAll(filepath.Join(defaultHome, "profiles", "ghost"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	custom := filepath.Join(account, "custom")
-	writeHermesTestFile(t, filepath.Join(custom, "profiles", "work", ".env"), "")
+	writeTestFile(t, filepath.Join(custom, "profiles", "work", ".env"), "")
 	hermes := []string{"/venv/bin/python3", "/venv/bin/hermes"}
 	with := func(arguments ...string) []string { return append(append([]string(nil), hermes...), arguments...) }
 
@@ -223,7 +213,7 @@ func TestHermesHomeForLaunch(t *testing.T) {
 			activePath := filepath.Join(defaultHome, "active_profile")
 			_ = os.Remove(activePath)
 			if test.active != "" {
-				writeHermesTestFile(t, activePath, test.active)
+				writeTestFile(t, activePath, test.active)
 			}
 			lookup := map[string]string{}
 			for name, value := range environment {

@@ -70,11 +70,7 @@ func TestWriteWindowInputDoesNotHoldServerLockDuringWrite(t *testing.T) {
 		server.mu.Unlock()
 		close(locked)
 	}()
-	select {
-	case <-locked:
-	case <-time.After(time.Second):
-		t.Fatal("blocked PTY write prevented window shutdown from taking the server lock")
-	}
+	awaitSignal(t, locked, time.Second, "blocked PTY write prevented window shutdown from taking the server lock")
 	// Release the write without closing release twice in the deferred cleanup.
 	release <- struct{}{}
 	if err := <-writeDone; !errors.Is(err, io.ErrClosedPipe) {

@@ -27,7 +27,7 @@ func TestThemeRefreshProactivelyNotifiesAndAnswersNewPalette(t *testing.T) {
 			} {
 				// The app has not issued a new color query. The terminal initiates
 				// the update with the notifications the app requested.
-				if !server.sendThemeHint(theme.mode + theme.foreground + theme.background) {
+				if _, ok := server.sendThemeHintToActiveWindow(theme.mode + theme.foreground + theme.background); !ok {
 					t.Fatal("theme update did not notify the foreground app")
 				}
 				got := readPipeUntil(t, inputReader, func(output string) bool {

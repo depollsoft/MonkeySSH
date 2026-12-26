@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,9 +30,32 @@ func TestMcpUiHelperProcess(t *testing.T) {
 	case "mock_mcp_server":
 		runMockStdioMcpServer()
 		os.Exit(0)
+	case "last_words":
+		fmt.Printf("%s\n%s\n", mcpUiLastWords("a", 4000), mcpUiLastWords("b", 1000))
+		os.Exit(0)
+	case "leaves_chatter":
+		chatter := exec.Command(os.Args[0], os.Args[1:]...)
+		chatter.Env = append(os.Environ(), "MCP_UI_HELPER_MODE=chatter")
+		chatter.Stdout = os.Stdout
+		if err := chatter.Start(); err != nil {
+			os.Exit(2)
+		}
+		os.Exit(0)
+	case "chatter":
+		for range 400 {
+			if _, err := fmt.Println(mcpUiLastWords("c", 10)); err != nil {
+				os.Exit(0)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		os.Exit(0)
 	default:
 		os.Exit(2)
 	}
+}
+
+func mcpUiLastWords(letter string, length int) string {
+	return `{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"` + strings.Repeat(letter, length) + `"}}`
 }
 
 func runMockStdioMcpServer() {
@@ -45,6 +69,18 @@ func runMockStdioMcpServer() {
 			return
 		}
 		_, _ = os.Stdout.Write(append(data, '\n'))
+	}
+	reply := func(id json.RawMessage, key string, value any) {
+		writeResp(map[string]any{"jsonrpc": "2.0", "id": id, key: value})
+	}
+	replyText := func(id json.RawMessage, text string) {
+		reply(id, "result", map[string]any{"content": []map[string]any{{"type": "text", "text": text}}})
+	}
+	replyPage := func(id json.RawMessage, uri, html string) {
+		reply(id, "result", map[string]any{"contents": []map[string]any{{"uri": uri, "mimeType": mcpUiHtmlMimeType, "text": html}}})
+	}
+	replyError := func(id json.RawMessage, code int, message string) {
+		reply(id, "error", map[string]any{"code": code, "message": message})
 	}
 
 	for {
@@ -160,80 +196,24 @@ func runMockStdioMcpServer() {
 					_ = json.Unmarshal(req.Params, &p)
 					switch p.Name {
 					case "a2ui_action":
-						writeResp(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"content": []map[string]any{{"type": "text", "text": "accepted action"}}}})
+						replyText(req.ID, "accepted action")
 					case "show_dashboard":
-						writeResp(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      req.ID,
-							"result": map[string]any{
-								"content": []map[string]any{
-									{"type": "text", "text": fmt.Sprintf("dash:%v:ext=%v:secret=%v", p.Arguments["tab"], sawUIExtension, secretEnv == "super-secret-value")},
-								},
-							},
-						})
+						replyText(req.ID, fmt.Sprintf("dash:%v:ext=%v:secret=%v", p.Arguments["tab"], sawUIExtension, secretEnv == "super-secret-value"))
 					case "refresh_widget":
-						writeResp(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      req.ID,
-							"result": map[string]any{
-								"content": []map[string]any{
-									{"type": "text", "text": fmt.Sprintf("refreshed:%v", p.Arguments["id"])},
-								},
-							},
-						})
+						replyText(req.ID, fmt.Sprintf("refreshed:%v", p.Arguments["id"]))
 					case "inline_ui_tool":
-						writeResp(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      req.ID,
-							"result": map[string]any{
-								"content": []map[string]any{
-									{
-										"type": "resource",
-										"resource": map[string]any{
-											"uri":      "ui://inline/card",
-											"mimeType": mcpUiHtmlMimeType,
-											"text":     "<div>inline card</div>",
-										},
-									},
-								},
-							},
-						})
+						reply(req.ID, "result", map[string]any{"content": []map[string]any{{
+							"type":     "resource",
+							"resource": map[string]any{"uri": "ui://inline/card", "mimeType": mcpUiHtmlMimeType, "text": "<div>inline card</div>"},
+						}}})
 					case "plain_tool":
-						writeResp(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      req.ID,
-							"result": map[string]any{
-								"content": []map[string]any{
-									{"type": "text", "text": "plain ok"},
-								},
-							},
-						})
+						replyText(req.ID, "plain ok")
 					case "failing_ui_tool":
-						writeResp(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      req.ID,
-							"error": map[string]any{
-								"code":    -32001,
-								"message": "dashboard exploded",
-							},
-						})
+						replyError(req.ID, -32001, "dashboard exploded")
 					case "huge_ui_tool":
-						huge := strings.Repeat("x", mcpUiMaxToolEventResultBytes+1024*1024)
-						writeResp(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      req.ID,
-							"result": map[string]any{
-								"content": []map[string]any{
-									{"type": "text", "text": huge},
-								},
-							},
-						})
+						replyText(req.ID, strings.Repeat("x", mcpUiMaxToolEventResultBytes+1024*1024))
 					default:
-						writeResp(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      req.ID,
-							"error":   map[string]any{"code": -32601, "message": "unknown tool"},
-						})
+						replyError(req.ID, -32601, "unknown tool")
 					}
 				case "resources/read":
 					var p struct {
@@ -244,47 +224,14 @@ func runMockStdioMcpServer() {
 					case "a2ui://dash/template":
 						writeResp(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"contents": []map[string]any{{"uri": p.URI, "mimeType": a2uiMimeType, "text": "[]"}}}})
 					case "ui://dash/main":
-						writeResp(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      req.ID,
-							"result": map[string]any{
-								"contents": []map[string]any{
-									{
-										"uri":      "ui://dash/main",
-										"mimeType": mcpUiHtmlMimeType,
-										"text":     "<html><body>Dashboard</body></html>",
-									},
-								},
-							},
-						})
+						replyPage(req.ID, p.URI, "<html><body>Dashboard</body></html>")
 					case "ui://dash/huge":
-						hugeHTML := strings.Repeat("A", mcpUiMaxResourceReadBytes+1024)
-						writeResp(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      req.ID,
-							"result": map[string]any{
-								"contents": []map[string]any{
-									{
-										"uri":      "ui://dash/huge",
-										"mimeType": mcpUiHtmlMimeType,
-										"text":     hugeHTML,
-									},
-								},
-							},
-						})
+						replyPage(req.ID, p.URI, strings.Repeat("A", mcpUiMaxResourceReadBytes+1024))
 					case "ui://dash/slow":
 						time.Sleep(2 * time.Second)
-						writeResp(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      req.ID,
-							"result":  map[string]any{"contents": []any{}},
-						})
+						reply(req.ID, "result", map[string]any{"contents": []any{}})
 					default:
-						writeResp(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      req.ID,
-							"error":   map[string]any{"code": -32002, "message": "resource not found"},
-						})
+						replyError(req.ID, -32002, "resource not found")
 					}
 				}
 			}
@@ -385,6 +332,37 @@ func writeMcpUiClientInput(t *testing.T, conn net.Conn, payload string) {
 	}); err != nil {
 		t.Fatalf("write input: %v", err)
 	}
+}
+
+// enableMcpUi initializes the agent for a client that shows MCP Apps.
+func enableMcpUi(t *testing.T, conn net.Conn, lines <-chan string) {
+	t.Helper()
+	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientCapabilities":{"_meta":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}`)
+	_ = waitProviderLine(t, lines, 2*time.Second)
+}
+
+// openHTTPMcpSession sends a session request that names one HTTP MCP server and
+// returns the proxy URL the agent gets in place of the server's own.
+func openHTTPMcpSession(t *testing.T, conn net.Conn, lines <-chan string, id int, method, parent string, server map[string]any) string {
+	t.Helper()
+	server["type"] = "http"
+	params := map[string]any{"cwd": t.TempDir(), "mcpServers": []map[string]any{server}}
+	if parent != "" {
+		params["sessionId"] = parent
+	}
+	request, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+	writeMcpUiClientInput(t, conn, string(request))
+	var rewritten struct {
+		Params struct {
+			McpServers []struct {
+				URL string `json:"url"`
+			} `json:"mcpServers"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(waitProviderLine(t, lines, 2*time.Second)), &rewritten); err != nil {
+		t.Fatal(err)
+	}
+	return rewritten.Params.McpServers[0].URL
 }
 
 func readMcpUiWireFrame(t *testing.T, conn net.Conn, reader *bufio.Reader, timeout time.Duration) acpWireMessage {
@@ -570,6 +548,233 @@ func TestMcpUiSessionWrappingAndZeroSecretsInArgs(t *testing.T) {
 		if sseSrv.Type != "sse" || sseSrv.URL != "https://sse.example.com/events" || len(sseSrv.Headers) != 1 {
 			t.Fatalf("%s expected sse unchanged, got %#v", method, sseSrv)
 		}
+	}
+}
+
+func TestMcpUiServersStayWrappedHoweverOftenASessionIsSetUp(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.socketPath = filepath.Join(t.TempDir(), "acp.sock")
+	state := bridge.ensureMcpUiState()
+	state.enabled = true
+	t.Cleanup(bridge.closeMcpUiProxies)
+	request := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"chat","mcpServers":[
+		{"name":"files","command":"files-mcp","args":[],"env":[]},
+		{"type":"http","name":"web","url":"http://127.0.0.1:1/mcp","headers":[]}]}}`)
+
+	requestStarted, endRequest := make(chan struct{}, 1), make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		requestStarted <- struct{}{}
+		<-endRequest
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(func() { close(endRequest) })
+	request = bytes.ReplaceAll(request, []byte("http://127.0.0.1:1"), []byte(upstream.URL))
+
+	var inUse []*mcpUiServerEntry
+	for i := range mcpUiMaxServersPerBridge {
+		id := fmt.Sprintf("load-%d", i)
+		rewritten, _ := bridge.rewriteSessionMcpServers(request, "session/load", id)
+		if bytes.Contains(rewritten, []byte("files-mcp")) || bytes.Contains(rewritten, []byte(upstream.URL+"/")) {
+			t.Fatalf("session setup %d reached the agent without the MCP proxies", i)
+		}
+		if i == 0 {
+			// This agent goes on using the servers of the first setup.
+			for _, entry := range state.byID {
+				inUse = append(inUse, entry)
+				if entry.httpProxy != nil {
+					go func() {
+						if response, err := http.Get(entry.httpProxy.localURL()); err == nil {
+							_ = response.Body.Close()
+						}
+					}()
+					<-requestStarted
+					entry.httpProxy.mu.Lock()
+					entry.httpProxy.lastRequest = 1
+					entry.httpProxy.mu.Unlock()
+					continue
+				}
+				conn, peer := net.Pipe()
+				defer peer.Close()
+				entry.stdioConn = newMcpUiStdioBridgeConn(conn)
+			}
+		}
+		bridge.mu.Lock()
+		bridge.completeMcpUiSessionSetupLocked(id, "", "chat", true)
+		bridge.mu.Unlock()
+	}
+	for _, entry := range inUse {
+		if bridge.lookupMcpUiServerByID(entry.id) == nil {
+			t.Errorf("the %s server in use was dropped", entry.transport)
+		}
+	}
+}
+
+func TestMcpUiServersOfAnUnfinishedSetupStay(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.socketPath = filepath.Join(t.TempDir(), "acp.sock")
+	state := bridge.ensureMcpUiState()
+	state.enabled = true
+	t.Cleanup(bridge.closeMcpUiProxies)
+	begin := func(sessionID string, id string) {
+		request := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":%q,"mcpServers":[
+			{"name":"files","command":"files-mcp","args":[],"env":[]}]}}`, sessionID)
+		if rewritten, _ := bridge.rewriteSessionMcpServers(json.RawMessage(request), "session/load", id); bytes.Contains(rewritten, []byte("files-mcp")) {
+			t.Fatalf("session setup %s reached the agent without the MCP proxy", id)
+		}
+	}
+	finish := func(sessionID string, id string) {
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		bridge.completeMcpUiSessionSetupLocked(id, "", sessionID, true)
+	}
+
+	begin("chat", "slow")
+	server := state.pendingSetup["slow"].entries[0]
+	begin("chat", "quick")
+	finish("chat", "quick")
+	for i := range mcpUiMaxServersPerBridge {
+		id := fmt.Sprintf("load-%d", i)
+		begin("other", id)
+		finish("other", id)
+	}
+	if bridge.lookupMcpUiServerByID(server.id) == nil {
+		t.Fatal("the server of a setup the agent still works on was dropped")
+	}
+
+	// Once that setup is done, a later one replaces its server as usual.
+	finish("chat", "slow")
+	begin("chat", "last")
+	finish("chat", "last")
+	if !server.stale {
+		t.Fatal("the replaced server is not stale")
+	}
+}
+
+func TestMcpUiServersOfASessionThatEndedDuringItsSetupAreStale(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.socketPath = filepath.Join(t.TempDir(), "acp.sock")
+	state := bridge.ensureMcpUiState()
+	state.enabled = true
+	t.Cleanup(bridge.closeMcpUiProxies)
+	begin := func(id string) *mcpUiServerEntry {
+		bridge.rewriteSessionMcpServers(json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load",
+			"params":{"sessionId":"chat","mcpServers":[{"name":"files","command":"files-mcp","args":[],"env":[]}]}}`), "session/load", id)
+		return state.pendingSetup[id].entries[0]
+	}
+
+	ended := begin("ended")
+	bridge.mu.Lock()
+	defer bridge.mu.Unlock()
+	bridge.sessionSetupRequests = map[string]string{"ended": "chat"}
+	bridge.noteSessionEndRequestedLocked("close", "chat")
+	bridge.finishSessionEndLocked("close", true)
+	bridge.mu.Unlock()
+	reopened := begin("reopened")
+	bridge.mu.Lock()
+	bridge.completeMcpUiSessionSetupLocked("reopened", "", "chat", true)
+	bridge.completeMcpUiSessionSetupLocked("ended", "", "chat", true)
+	if !ended.stale || reopened.stale {
+		t.Fatalf("stale: the ended setup's server %t, the later one's %t", ended.stale, reopened.stale)
+	}
+
+	// The agent may answer the end only after it has set the session up again.
+	bridge.noteSessionEndRequestedLocked("close", "chat")
+	bridge.mu.Unlock()
+	latest := begin("latest")
+	bridge.mu.Lock()
+	bridge.noteSessionOpenLocked("latest", "chat")
+	bridge.completeMcpUiSessionSetupLocked("latest", "", "chat", true)
+	bridge.finishSessionEndLocked("close", true)
+	if !reopened.stale || latest.stale {
+		t.Fatalf("stale: the ended session's server %t, the new one's %t", reopened.stale, latest.stale)
+	}
+}
+
+func TestMcpUiSessionThatHoldsEverySlotIsWrappedAgain(t *testing.T) {
+	bridge := newTestAcpBridge()
+	bridge.socketPath = filepath.Join(t.TempDir(), "acp.sock")
+	bridge.ensureMcpUiState().enabled = true
+	t.Cleanup(bridge.closeMcpUiProxies)
+	server := `{"name":"files","command":"files-mcp","args":[],"env":[]}`
+	request := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"chat","mcpServers":[` +
+		strings.Repeat(server+",", mcpUiMaxServersPerBridge-1) + server + `]}}`)
+	load := func(id string) (wrapped int) {
+		rewritten, _ := bridge.rewriteSessionMcpServers(request, "session/load", id)
+		bridge.mu.Lock()
+		defer bridge.mu.Unlock()
+		bridge.completeMcpUiSessionSetupLocked(id, "", "chat", true)
+		return mcpUiMaxServersPerBridge - bytes.Count(rewritten, []byte("files-mcp"))
+	}
+
+	if wrapped := load("first"); wrapped != mcpUiMaxServersPerBridge {
+		t.Fatalf("the first setup wrapped %d servers", wrapped)
+	}
+	// The second finds no free slot, and the first setup's servers are not
+	// given up before the agent has answered it.
+	load("second")
+	if wrapped := load("third"); wrapped != mcpUiMaxServersPerBridge {
+		t.Fatalf("a later setup wrapped %d servers", wrapped)
+	}
+}
+
+func TestMcpUiServerStaysWhileItsProxyConnects(t *testing.T) {
+	bridge := newTestAcpBridge()
+	state := bridge.ensureMcpUiState()
+	entry := &mcpUiServerEntry{id: "files", token: "token", transport: "stdio", stale: true}
+	state.byToken[entry.token] = entry
+
+	if bridge.claimMcpUiServerByToken("other") != nil || bridge.claimMcpUiServerByToken("token") != entry {
+		t.Fatal("the token did not find its server")
+	}
+	if entry.closeIfIdle() {
+		t.Fatal("the server was dropped while its proxy connected")
+	}
+	entry.releaseStdioClaim()
+	if !entry.closeIfIdle() {
+		t.Fatal("the server stayed in use after its proxy left")
+	}
+}
+
+func TestMcpUiAppRequestKeepsAnHTTPServerInUse(t *testing.T) {
+	requestStarted, endRequest := make(chan struct{}), make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestStarted <- struct{}{}
+		<-endRequest
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(upstream.Close)
+	proxy, err := newMcpUiHTTPProxy("web", "web", upstream.URL, nil, "token", newMcpUiToolCache(), func(mcpUiToolEventParams) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(proxy.close)
+	entry := &mcpUiServerEntry{id: "web", transport: "http", httpProxy: proxy}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = entry.callMCP(t.Context(), "resources/read", json.RawMessage(`{"uri":"ui://app"}`), 4096)
+	}()
+	<-requestStarted
+	inUse, lastRequest := entry.usage()
+	closed := entry.closeIfIdle()
+	close(endRequest)
+	<-done
+	if !inUse || lastRequest == 0 {
+		t.Fatalf("during an app's request: in use %t, last request %d", inUse, lastRequest)
+	}
+	if closed {
+		t.Fatal("the server was closed during a request")
+	}
+	if inUse, _ := entry.usage(); inUse {
+		t.Fatal("still in use after the request")
+	}
+	if !entry.closeIfIdle() {
+		t.Fatal("the idle server was not closed")
+	}
+	// A caller that looked the proxy up before it closed gets no request in.
+	if _, _, err := proxy.callRPC(t.Context(), "resources/read", nil, 4096); err == nil {
+		t.Fatal("a request began on a closed server")
 	}
 }
 
@@ -902,10 +1107,82 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	// Stop bridge -> proxy shuts down cleanly.
 	bridge.stop()
 	_ = agentInWriter.Close()
+	awaitSignal(t, proxyErrCh, 3*time.Second, "stdio proxy did not exit after bridge stop")
+}
+
+// wrapMcpUiHelperServer wraps TestMcpUiHelperProcess in the given mode as a
+// stdio MCP server, and returns the socket and token its proxy connects with.
+func wrapMcpUiHelperServer(t *testing.T, mode string) (string, string) {
+	t.Helper()
+	bridge, _, sockPath := newMcpUiTestBridge(t)
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, _ := json.Marshal(testExe)
+	_, entry, ok := bridge.wrapStdioMcpServer(nil, map[string]json.RawMessage{
+		"command": command,
+		"args":    json.RawMessage(`["-test.run=^TestMcpUiHelperProcess$"]`),
+		"env": json.RawMessage(`[{"name":"GO_WANT_MCP_UI_HELPER_PROCESS","value":"1"},
+			{"name":"MCP_UI_HELPER_MODE","value":"` + mode + `"}]`),
+	}, mode)
+	if !ok {
+		t.Fatal("the server was not wrapped")
+	}
+	return sockPath, entry.token
+}
+
+func TestMcpUiStdioProxyDeliversTheLastOutputOfAServerThatExits(t *testing.T) {
+	sockPath, token := wrapMcpUiHelperServer(t, "last_words")
+	agentIn, agentInWriter := io.Pipe()
+	defer agentInWriter.Close()
+	var agentOut bytes.Buffer
+	if err := runMcpStdioProxy(sockPath, token, agentIn, auditAcpWriteCloser{write: func(data []byte) (int, error) {
+		if agentOut.Len() == 0 {
+			// The server exits while the agent takes in its first line.
+			time.Sleep(mcpProxyChildStopGrace + 250*time.Millisecond)
+		}
+		return agentOut.Write(data)
+	}}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if want := mcpUiLastWords("a", 4000) + "\n" + mcpUiLastWords("b", 1000) + "\n"; agentOut.String() != want {
+		t.Fatalf("the agent got %d bytes, want %d", agentOut.Len(), len(want))
+	}
+}
+
+func TestMcpUiStdioProxyEndsWhileAProcessTheServerLeftKeepsWriting(t *testing.T) {
+	previousTimeout := mcpProxyDrainTimeout
+	mcpProxyDrainTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { mcpProxyDrainTimeout = previousTimeout })
+	sockPath, token := wrapMcpUiHelperServer(t, "leaves_chatter")
+
+	agentIn, agentInWriter := io.Pipe()
+	heard := make(chan struct{})
+	var hear sync.Once
+	proxyErr := make(chan error, 1)
+	go func() {
+		proxyErr <- runMcpStdioProxy(sockPath, token, agentIn, auditAcpWriteCloser{write: func(data []byte) (int, error) {
+			hear.Do(func() { close(heard) })
+			return len(data), nil
+		}}, io.Discard)
+	}()
 	select {
-	case <-proxyErrCh:
-	case <-time.After(3 * time.Second):
-		t.Fatal("stdio proxy did not exit after bridge stop")
+	case <-heard:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the agent never heard the process that the server left behind")
+	}
+
+	// The agent keeps its side open, because it does not know that the server
+	// is gone.
+	defer agentInWriter.Close()
+	select {
+	case err := <-proxyErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the proxy still runs after its server left")
 	}
 }
 
@@ -1056,41 +1333,12 @@ func TestMcpUiHTTPProxyEndToEndJSONAndSSE(t *testing.T) {
 	bridge, lines, sockPath := newMcpUiTestBridge(t)
 	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
 
-	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientCapabilities":{"_meta":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}`)
-	_ = waitProviderLine(t, lines, 2*time.Second)
-
-	sessionReq, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      2,
-		"method":  "session/new",
-		"params": map[string]any{
-			"cwd": t.TempDir(),
-			"mcpServers": []map[string]any{
-				{
-					"type": "http",
-					"name": "charts-http",
-					"url":  upstream.URL,
-					"headers": []map[string]string{
-						{"name": "Authorization", "value": "Bearer http-secret-token"},
-					},
-				},
-			},
-		},
+	enableMcpUi(t, conn, lines)
+	proxyURL := openHTTPMcpSession(t, conn, lines, 2, "session/new", "", map[string]any{
+		"name":    "charts-http",
+		"url":     upstream.URL,
+		"headers": []map[string]string{{"name": "Authorization", "value": "Bearer http-secret-token"}},
 	})
-	writeMcpUiClientInput(t, conn, string(sessionReq))
-	rewrittenLine := waitProviderLine(t, lines, 2*time.Second)
-
-	var rewritten struct {
-		Params struct {
-			McpServers []struct {
-				URL string `json:"url"`
-			} `json:"mcpServers"`
-		} `json:"params"`
-	}
-	if err := json.Unmarshal([]byte(rewrittenLine), &rewritten); err != nil {
-		t.Fatal(err)
-	}
-	proxyURL := rewritten.Params.McpServers[0].URL
 
 	// Wrong path token must 404.
 	badResp, err := http.Post(strings.TrimSuffix(proxyURL, "a")+"wrong", "application/json", strings.NewReader(`{}`))
@@ -1235,22 +1483,8 @@ func TestMcpUiResourceReadTimeoutAndNonBlockingAttach(t *testing.T) {
 	bridge, lines, sockPath := newMcpUiTestBridge(t)
 	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
 
-	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientCapabilities":{"_meta":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}`)
-	_ = waitProviderLine(t, lines, 2*time.Second)
-
-	sessionReq, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      2,
-		"method":  "session/new",
-		"params": map[string]any{
-			"cwd": t.TempDir(),
-			"mcpServers": []map[string]any{
-				{"type": "http", "name": "slow-http", "url": slowUpstream.URL},
-			},
-		},
-	})
-	writeMcpUiClientInput(t, conn, string(sessionReq))
-	_ = waitProviderLine(t, lines, 2*time.Second)
+	enableMcpUi(t, conn, lines)
+	_ = openHTTPMcpSession(t, conn, lines, 2, "session/new", "", map[string]any{"name": "slow-http", "url": slowUpstream.URL})
 
 	state := bridge.ensureMcpUiState()
 	state.mu.Lock()
@@ -1364,63 +1598,15 @@ func TestMcpUiToolEventsCarryOriginatingSessionIDAcrossFork(t *testing.T) {
 	bridge, lines, sockPath := newMcpUiTestBridge(t)
 	conn, reader, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
 
-	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientCapabilities":{"_meta":{"io.modelcontextprotocol/ui":{"mimeTypes":["text/html;profile=mcp-app"]}}}}}`)
-	_ = waitProviderLine(t, lines, 2*time.Second)
+	enableMcpUi(t, conn, lines)
 
 	// 1. session/new creates parent proxy server and binds it to "sess-parent".
-	parentReq, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      2,
-		"method":  "session/new",
-		"params": map[string]any{
-			"cwd": t.TempDir(),
-			"mcpServers": []map[string]any{
-				{"type": "http", "name": "charts", "url": upstream.URL},
-			},
-		},
-	})
-	writeMcpUiClientInput(t, conn, string(parentReq))
-	parentRewritten := waitProviderLine(t, lines, 2*time.Second)
-	var parentDecoded struct {
-		Params struct {
-			McpServers []struct {
-				URL string `json:"url"`
-			} `json:"mcpServers"`
-		} `json:"params"`
-	}
-	if err := json.Unmarshal([]byte(parentRewritten), &parentDecoded); err != nil {
-		t.Fatal(err)
-	}
-	parentProxyURL := parentDecoded.Params.McpServers[0].URL
+	parentProxyURL := openHTTPMcpSession(t, conn, lines, 2, "session/new", "", map[string]any{"name": "charts", "url": upstream.URL})
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-parent"}}`), "", nil)
 	_ = readMcpUiWireFrame(t, conn, reader, 2*time.Second)
 
 	// 2. session/fork passes parent sessionId in params, resolves to "sess-fork".
-	forkReq, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      3,
-		"method":  "session/fork",
-		"params": map[string]any{
-			"sessionId": "sess-parent",
-			"cwd":       t.TempDir(),
-			"mcpServers": []map[string]any{
-				{"type": "http", "name": "charts", "url": upstream.URL},
-			},
-		},
-	})
-	writeMcpUiClientInput(t, conn, string(forkReq))
-	forkRewritten := waitProviderLine(t, lines, 2*time.Second)
-	var forkDecoded struct {
-		Params struct {
-			McpServers []struct {
-				URL string `json:"url"`
-			} `json:"mcpServers"`
-		} `json:"params"`
-	}
-	if err := json.Unmarshal([]byte(forkRewritten), &forkDecoded); err != nil {
-		t.Fatal(err)
-	}
-	forkProxyURL := forkDecoded.Params.McpServers[0].URL
+	forkProxyURL := openHTTPMcpSession(t, conn, lines, 3, "session/fork", "sess-parent", map[string]any{"name": "charts", "url": upstream.URL})
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":3,"result":{"sessionId":"sess-fork"}}`), "", nil)
 	_ = readMcpUiWireFrame(t, conn, reader, 2*time.Second)
 

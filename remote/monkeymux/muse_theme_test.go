@@ -39,7 +39,7 @@ func TestMuseWindowSwitchThemeRefreshDoesNotInjectColorReplies(t *testing.T) {
 					t.Fatal(err)
 				}
 				// The app refreshes the theme after an active-window change.
-				if !server.sendThemeHint(theme) {
+				if _, ok := server.sendThemeHintToActiveWindow(theme); !ok {
 					t.Fatal("focus-aware Muse did not receive a focus refresh")
 				}
 				got = readPipeUntil(t, inputReader, func(output string) bool {

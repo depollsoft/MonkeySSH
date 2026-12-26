@@ -113,14 +113,6 @@ func TestStartAcpBridgeCancellationStopsProvider(t *testing.T) {
 	if bridge != nil || err == nil {
 		t.Fatalf("canceled start returned bridge=%v, err=%v", bridge != nil, err)
 	}
-	select {
-	case <-started.servedDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("canceled start left the listener running")
-	}
-	select {
-	case <-started.providerDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("canceled start did not reap the provider")
-	}
+	awaitSignal(t, started.servedDone, 5*time.Second, "canceled start left the listener running")
+	awaitSignal(t, started.providerDone, 5*time.Second, "canceled start did not reap the provider")
 }

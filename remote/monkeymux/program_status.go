@@ -332,9 +332,9 @@ func (w *muxWindow) applyProgramStatusPayloadLocked(body string) {
 }
 
 // noteProgramStatusStepLocked records the window's summary after an OSC 7501
-// report or prompt mark while handleWindowOutput applies a PTY read. Only a
-// change of state or kind is kept, since only those raise pushes, and at most
-// programStatusMaxSteps, the last replacing the newest beyond that.
+// report or prompt mark while handleWindowOutputForWindow applies a PTY read.
+// Only a change of state or kind is kept, since only those raise pushes, and at
+// most programStatusMaxSteps, the last replacing the newest beyond that.
 func (w *muxWindow) noteProgramStatusStepLocked() {
 	if !w.programStatusStepping {
 		return

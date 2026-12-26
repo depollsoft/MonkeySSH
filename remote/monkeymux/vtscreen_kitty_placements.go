@@ -141,9 +141,6 @@ func (s *terminalScreen) KittyPlacedImages() bool {
 // output after it that the replay leaves out, so its row is above the first
 // one the replay paints.
 func (s *terminalScreen) KittyCutCommand(cut, carried int64) (vtKittyCommand, bool) {
-	if s == nil {
-		return vtKittyCommand{}, false
-	}
 	for i := len(s.kittyCommands) - 1; i >= 0; i-- {
 		if command := s.kittyCommands[i]; command.start < carried {
 			return command, command.end >= cut
@@ -933,9 +930,6 @@ func (s *terminalScreen) kittyPlacementReplaced(
 // keeps whatever the client had. The alternate screen needs none: entering
 // it cleared it.
 func (s *terminalScreen) KittyMainPlacementDeletes(replace func(imageID string) bool) []byte {
-	if s == nil {
-		return nil
-	}
 	if s.scrollback.len() > 0 {
 		return []byte(kittyVisiblePlacementsDelete)
 	}
@@ -980,18 +974,12 @@ func (s *terminalScreen) appendKittyPlacements(
 // shown screen display, which a replay that paints it must send for them to
 // be placed again.
 func (s *terminalScreen) KittyPlacementImageIDs() []string {
-	if s == nil {
-		return nil
-	}
 	return s.KittyPlacementImageIDsOn(s.altActive)
 }
 
 // KittyPlacementImageIDsOn is KittyPlacementImageIDs for the main screen or
 // the alternate one, shown or not.
 func (s *terminalScreen) KittyPlacementImageIDsOn(alt bool) []string {
-	if s == nil {
-		return nil
-	}
 	var ids []string
 	for i := range s.kittyDirect {
 		if p := &s.kittyDirect[i]; s.kittyPlacementOnScreen(p, alt) && !slices.Contains(ids, p.imageID) {

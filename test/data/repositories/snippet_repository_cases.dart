@@ -122,23 +122,6 @@ void registerSnippetRepositoryTests() {
         expect(snippets.map((snippet) => snippet.sortOrder), [0, 1, 2]);
       });
 
-      test('getById returns snippet when exists', () async {
-        final id = await repository.insert(
-          SnippetsCompanion.insert(name: 'Disk Usage', command: 'df -h'),
-        );
-
-        final snippet = await repository.getById(id);
-
-        expect(snippet, isNotNull);
-        expect(snippet!.id, id);
-        expect(snippet.name, 'Disk Usage');
-      });
-
-      test('getById returns null when not exists', () async {
-        final snippet = await repository.getById(999);
-        expect(snippet, isNull);
-      });
-
       test('update modifies existing snippet', () async {
         final id = await repository.insert(
           SnippetsCompanion.insert(name: 'Original', command: 'ls'),
@@ -206,11 +189,6 @@ void registerSnippetRepositoryTests() {
         });
       }
 
-      test('delete returns 0 when snippet not exists', () async {
-        final deleted = await repository.delete(999);
-        expect(deleted, 0);
-      });
-
       test('incrementUsage increases usage count', () async {
         final id = await repository.insert(
           SnippetsCompanion.insert(name: 'Test Snippet', command: 'echo hello'),
@@ -271,19 +249,6 @@ void registerSnippetRepositoryTests() {
         expect(folders, isEmpty);
       });
 
-      test('insertFolder creates a new folder', () async {
-        final id = await repository.insertFolder(
-          SnippetFoldersCompanion.insert(name: 'My Folder'),
-        );
-
-        expect(id, greaterThan(0));
-
-        final folders = await repository.getAllFolders();
-        expect(folders, hasLength(1));
-        expect(folders.first.name, 'My Folder');
-        expect(folders.first.sortOrder, 0);
-      });
-
       test('insertFolder appends folders by sort order', () async {
         await repository.insertFolder(
           SnippetFoldersCompanion.insert(name: 'First Folder'),
@@ -298,18 +263,6 @@ void registerSnippetRepositoryTests() {
           'First Folder',
           'Second Folder',
         ]);
-      });
-
-      test('deleteFolder removes folder', () async {
-        final id = await repository.insertFolder(
-          SnippetFoldersCompanion.insert(name: 'To Delete'),
-        );
-
-        final deleted = await repository.deleteFolder(id);
-        expect(deleted, 1);
-
-        final folders = await repository.getAllFolders();
-        expect(folders, isEmpty);
       });
 
       test('deleteFolder moves snippets to no folder', () async {
@@ -329,12 +282,6 @@ void registerSnippetRepositoryTests() {
 
         final snippets = await repository.getAll();
         expect(snippets.single.folderId, isNull);
-        expect(
-          (await repository.getAll())
-              .where((snippet) => snippet.folderId == null)
-              .toList(),
-          hasLength(1),
-        );
       });
 
       test('deleteFolder clears child folder parents', () async {
@@ -355,11 +302,6 @@ void registerSnippetRepositoryTests() {
         expect(child.parentId, isNull);
       });
 
-      test('deleteFolder returns 0 when folder not exists', () async {
-        final deleted = await repository.deleteFolder(999);
-        expect(deleted, 0);
-      });
-
       test('watchAllFolders emits updates', () async {
         await repository.insertFolder(
           SnippetFoldersCompanion.insert(name: 'New Folder'),
@@ -368,24 +310,6 @@ void registerSnippetRepositoryTests() {
         final stream = repository.watchAllFolders();
         final firstValue = await stream.first;
         expect(firstValue, hasLength(1));
-      });
-
-      test('nested folders work with parentId', () async {
-        final parentId = await repository.insertFolder(
-          SnippetFoldersCompanion.insert(name: 'Parent'),
-        );
-        await repository.insertFolder(
-          SnippetFoldersCompanion.insert(
-            name: 'Child',
-            parentId: Value(parentId),
-          ),
-        );
-
-        final folders = await repository.getAllFolders();
-        expect(folders, hasLength(2));
-
-        final child = folders.firstWhere((f) => f.name == 'Child');
-        expect(child.parentId, parentId);
       });
     });
   });

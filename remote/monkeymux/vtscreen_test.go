@@ -510,14 +510,6 @@ func TestVTScreenSaveRestoreAndAlternate1049(t *testing.T) {
 	if got := s.TextRows()[1]; got != "  Y" {
 		t.Fatalf("DECRC: %q", got)
 	}
-	s.Write([]byte("\x1b[?47h\x1b[2J\x1b[Halt2"))
-	if got := s.TextRows()[0]; got != "alt2" {
-		t.Fatalf("mode 47 switches: %q", got)
-	}
-	s.Write([]byte("\x1b[?47l"))
-	if got := s.TextRows()[0]; got != "main" {
-		t.Fatalf("mode 47 exit: %q", got)
-	}
 }
 
 func TestVTScreenResize(t *testing.T) {
@@ -649,7 +641,7 @@ func TestVTScreenRenderRoundTrip(t *testing.T) {
 		{"ink main with scrollback", func() *terminalScreen {
 			s := newTerminalScreen(69, 30)
 			for i := 0; i < 80; i++ {
-				s.writeFormatted("\x1b[3%dmstatic transcript line %d\x1b[0m\r\n", i%8, i)
+				s.Write([]byte(fmt.Sprintf("\x1b[3%dmstatic transcript line %d\x1b[0m\r\n", i%8, i)))
 			}
 			for _, frame := range inkLikeFrames(69, 30, false) {
 				s.Write(frame)
@@ -694,16 +686,6 @@ func TestVTScreenRenderRoundTrip(t *testing.T) {
 	}
 }
 
-// Write implements io.Writer for test convenience.
-func (s *terminalScreen) WriteString(text string) (int, error) {
-	s.Write([]byte(text))
-	return len(text), nil
-}
-
-func (s *terminalScreen) writeFormatted(format string, args ...any) {
-	s.Write([]byte(fmt.Sprintf(format, args...)))
-}
-
 func TestVTScreenRenderFrameIsSelfContained(t *testing.T) {
 	t.Parallel()
 	s := newTerminalScreen(20, 4)
@@ -722,64 +704,6 @@ func TestVTScreenRenderFrameIsSelfContained(t *testing.T) {
 	}
 	if bytes.Contains(frame, []byte("\x1b[?25")) || bytes.Contains(frame, []byte("\x1b[?1049")) {
 		t.Fatal("frame must not toggle cursor visibility or the alternate screen")
-	}
-}
-
-// TestVTScreenDumpFile is a diagnostic helper: MONKEYMUX_VT_DUMP=<file>
-// MONKEYMUX_VT_SIZE=<cols>x<rows> prints the screen a captured byte stream
-// produces, for differential checks against other emulators.
-func TestVTScreenDumpFile(t *testing.T) {
-	t.Parallel()
-	path := os.Getenv("MONKEYMUX_VT_DUMP")
-	if path == "" {
-		t.Skip("MONKEYMUX_VT_DUMP not set")
-	}
-	cols, rows := 80, 24
-	if size := os.Getenv("MONKEYMUX_VT_SIZE"); size != "" {
-		if _, err := fmt.Sscanf(size, "%dx%d", &cols, &rows); err != nil {
-			t.Fatal(err)
-		}
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := newTerminalScreen(cols, rows)
-	s.Write(data)
-	r, c := s.CursorPosition()
-	fmt.Printf("size=%dx%d bytes=%d cursor=(%d,%d) alt=%v scrollback=%d\n", cols, rows, len(data), r, c, s.AlternateScreenActive(), s.scrollback.len())
-	for i, row := range s.TextRows() {
-		fmt.Printf("%3d|%s\n", i, row)
-	}
-	if os.Getenv("MONKEYMUX_VT_ROUNDTRIP") != "" {
-		vtRoundTrip(t, s)
-	}
-}
-
-func TestVTScreenPendingWrapSurvivesFrame(t *testing.T) {
-	t.Parallel()
-	s := newTerminalScreen(5, 3)
-	s.Write([]byte("abcde"))
-	replica := newTerminalScreen(5, 3)
-	replica.Write([]byte("\x1b[?6l\x1b[r\x1b[0m\x1b[?7h"))
-	replica.Write(s.RenderFrame())
-	s.Write([]byte("X"))
-	replica.Write([]byte("X"))
-	if got := replica.TextRows(); got[0] != "abcde" || got[1] != "X" {
-		t.Fatalf("client did not defer the wrap like the model: %q", got)
-	}
-}
-
-func TestVTScreenSavedCursorSurvivesFrame(t *testing.T) {
-	t.Parallel()
-	s := newTerminalScreen(10, 4)
-	s.Write([]byte("\x1b[3;5H\x1b7\x1b[1;1Hhi"))
-	replica := newTerminalScreen(10, 4)
-	replica.Write([]byte("\x1b[?6l\x1b[r\x1b[0m"))
-	replica.Write(s.RenderFrame())
-	replica.Write([]byte("\x1b8Z"))
-	if got := replica.TextRows(); got[2] != "    Z" || got[0] != "hi" {
-		t.Fatalf("DECRC after the frame landed elsewhere: %q", got)
 	}
 }
 

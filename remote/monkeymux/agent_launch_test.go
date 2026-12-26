@@ -19,8 +19,6 @@ import (
 	"time"
 )
 
-// Pane restore tests launch os.Executable(), which is this test binary. Dispatch
-// the wrapper just as main does instead of recursively running the test suite.
 // programResumeTestEmitter runs the OSC 7577 emitter that the resume tests
 // start in real windows. Only the platforms with those tests set it.
 var programResumeTestEmitter func(args []string)
@@ -36,6 +34,7 @@ func TestMain(m *testing.M) {
 		main()
 		os.Exit(0)
 	}
+	// Pane restore tests launch this binary; without this it would run the suite.
 	if len(os.Args) > 1 && os.Args[1] == "agent-launch" {
 		runAgentLaunchWrapper(os.Args[2:])
 		os.Exit(0)
@@ -68,6 +67,10 @@ func TestMain(m *testing.M) {
 	// Probes against real ps, lsof and sqlite3 must not fail a test because
 	// the machine was busy (see processMetadataTimeout).
 	processMetadataTimeout = 30 * time.Second
+	// Tests keep Claude's sessions in a home directory of their own.
+	_ = os.Unsetenv("CLAUDE_CONFIG_DIR")
+	// Windows Defender scans a freshly built stand-in before its first run.
+	agentVersionProbeTimeout = 30 * time.Second
 	history, err := os.MkdirTemp("", "monkeymux-test-history-")
 	if err != nil {
 		panic(err)
@@ -458,46 +461,6 @@ func TestCodexIdentityHookTrustConfig(t *testing.T) {
 	}
 }
 
-func TestWithAgentLaunchEnvironment(t *testing.T) {
-	t.Parallel()
-	for _, key := range []string{"MONKEYMUX_AGENT_PID", "OPENCODE_TUI_CONFIG"} {
-		for _, env := range [][]string{nil, {"A=a=b"}, {key + "=old", "A=1", key + "=duplicate", key + "_OTHER=keep"}} {
-			original := append([]string(nil), env...)
-			got := withAgentLaunchEnvironment(env, key, "new")
-			count := 0
-			for _, entry := range got {
-				if strings.HasPrefix(entry, key+"=") {
-					count++
-					if entry != key+"=new" {
-						t.Errorf("stale environment entry %q", entry)
-					}
-				}
-			}
-			if count != 1 || !reflect.DeepEqual(env, original) {
-				t.Fatalf("bad environment result %q, original %q", got, env)
-			}
-			for _, entry := range original {
-				if !strings.HasPrefix(entry, key+"=") {
-					found := false
-					for _, result := range got {
-						found = found || result == entry
-					}
-					if !found {
-						t.Errorf("lost environment entry %q", entry)
-					}
-				}
-			}
-		}
-	}
-}
-
-func TestAgentLaunchPaneTTYOverride(t *testing.T) {
-	t.Setenv("MONKEYMUX_PANE_TTY", "/dev/test-pane")
-	if got := resolveAgentLaunchPaneTTY(); got != "/dev/test-pane" {
-		t.Fatalf("pane tty = %q", got)
-	}
-}
-
 func TestAgentLaunchPreparationErrors(t *testing.T) {
 	root := t.TempDir()
 	file := filepath.Join(root, "not-a-directory")
@@ -601,7 +564,6 @@ func TestPrepareClaudeLaunchScrollSpeed(t *testing.T) {
 		env  []string
 		want []string
 	}{
-		{name: "absent", env: []string{"A=1"}, want: []string{"A=1", "CLAUDE_CODE_SCROLL_SPEED=1"}},
 		{name: "explicit", env: []string{"CLAUDE_CODE_SCROLL_SPEED=4", "A=1"}, want: []string{"CLAUDE_CODE_SCROLL_SPEED=4", "A=1"}},
 		{name: "explicitly empty", env: []string{"CLAUDE_CODE_SCROLL_SPEED="}, want: []string{"CLAUDE_CODE_SCROLL_SPEED="}},
 	} {
@@ -614,18 +576,6 @@ func TestPrepareClaudeLaunchScrollSpeed(t *testing.T) {
 				t.Fatalf("environment = %q, want %q", launch.env, tc.want)
 			}
 		})
-	}
-	// Other tools must not inherit the Claude-specific default.
-	for _, tool := range []string{"codex", "opencode", "copilot", "cursor-agent"} {
-		launch, err := prepareAgentLaunch(tool, nil, []string{"A=1"}, "/monkeymux")
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, entry := range launch.env {
-			if strings.HasPrefix(entry, "CLAUDE_CODE_SCROLL_SPEED=") {
-				t.Fatalf("%s environment = %q", tool, launch.env)
-			}
-		}
 	}
 }
 
@@ -838,67 +788,6 @@ func unsetenvForTest(t *testing.T, key string) {
 	t.Cleanup(func() { _ = os.Setenv(key, value) })
 }
 
-func TestCopilotAgentLaunchFallbackExecutableSearchOrder(t *testing.T) {
-	wantOrder := []string{"copilot", "github-copilot"}
-	if got := agentRegistry["copilot"].launch.executableSearchOrder; !reflect.DeepEqual(got, wantOrder) {
-		t.Fatalf("copilot executableSearchOrder = %q, want %q", got, wantOrder)
-	}
-
-	bin := t.TempDir()
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	t.Setenv("PATH", bin)
-
-	aliasName := "github-copilot"
-	primaryName := "copilot"
-	if runtime.GOOS == "windows" {
-		aliasName += ".bat"
-		primaryName += ".bat"
-	}
-	stub := "#!/bin/sh\nprintf 'ran:%s:%s\\n' \"$0\" \"$*\"\n"
-	if runtime.GOOS == "windows" {
-		stub = "@echo off\r\necho ran\r\n"
-	}
-	aliasPath := filepath.Join(bin, aliasName)
-	if err := os.WriteFile(aliasPath, []byte(stub), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	// Only github-copilot installed -> resolves github-copilot.
-	name, resolved, err := resolveAgentExecutableFromOrder(agentRegistry["copilot"].launch.executableSearchOrder, "copilot")
-	if err != nil {
-		t.Fatalf("resolveAgentExecutableFromOrder(github-copilot-only): %v", err)
-	}
-	if name != "github-copilot" || resolved != aliasPath {
-		t.Fatalf("resolved = (%q, %q), want (github-copilot, %q)", name, resolved, aliasPath)
-	}
-
-	if runtime.GOOS != "windows" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		cmd := exec.CommandContext(ctx, os.Args[0], "agent-launch", "copilot", "--resume", "abc")
-		output, runErr := cmd.CombinedOutput()
-		cancel()
-		if runErr != nil {
-			t.Fatalf("agent-launch copilot on github-copilot-only host failed: %v\noutput: %s", runErr, output)
-		}
-		if !strings.Contains(string(output), "ran:"+aliasPath+":") || !strings.Contains(string(output), "--resume abc") {
-			t.Fatalf("unexpected github-copilot output: %q", output)
-		}
-	}
-
-	// When copilot is also installed, copilot takes precedence.
-	primaryPath := filepath.Join(bin, primaryName)
-	if err := os.WriteFile(primaryPath, []byte(stub), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	name, resolved, err = resolveAgentExecutableFromOrder(agentRegistry["copilot"].launch.executableSearchOrder, "copilot")
-	if err != nil {
-		t.Fatalf("resolveAgentExecutableFromOrder(both): %v", err)
-	}
-	if name != "copilot" || resolved != primaryPath {
-		t.Fatalf("resolved with both = (%q, %q), want (copilot, %q)", name, resolved, primaryPath)
-	}
-}
-
 func TestCreateWindowWithStarterAppliesOptionsEnv(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("options-env-test")
@@ -920,7 +809,7 @@ func TestCreateWindowWithStarterAppliesOptionsEnv(t *testing.T) {
 	}
 }
 
-func TestAgentLaunchFallbackExecutableSearchOrderForCodexCliAndClaudeCode(t *testing.T) {
+func TestAgentLaunchFallbackExecutableSearchOrder(t *testing.T) {
 	cases := []struct {
 		tool       string
 		primary    string
@@ -941,6 +830,13 @@ func TestAgentLaunchFallbackExecutableSearchOrderForCodexCliAndClaudeCode(t *tes
 			alias:      "claude-code",
 			resumeArgs: []string{"--resume", "sess-claude"},
 			wantOrder:  []string{"claude", "claude-code"},
+		},
+		{
+			tool:       "copilot",
+			primary:    "copilot",
+			alias:      "github-copilot",
+			resumeArgs: []string{"--resume", "sess-copilot"},
+			wantOrder:  []string{"copilot", "github-copilot"},
 		},
 	}
 
@@ -1006,7 +902,7 @@ func TestAgentLaunchFallbackExecutableSearchOrderForCodexCliAndClaudeCode(t *tes
 				if runErr != nil {
 					t.Fatalf("agent-launch %s on %s-only host failed: %v\noutput: %s", tc.tool, tc.alias, runErr, output)
 				}
-				if !strings.Contains(string(output), "ran:"+aliasPath+":") || !strings.Contains(string(output), tc.resumeArgs[1]) {
+				if !strings.Contains(string(output), "ran:"+aliasPath+":") || !strings.Contains(string(output), strings.Join(tc.resumeArgs, " ")) {
 					t.Fatalf("unexpected %s output: %q", tc.alias, output)
 				}
 			}

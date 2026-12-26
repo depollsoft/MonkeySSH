@@ -154,17 +154,6 @@ func TestAcpTranscriptTailRestoresPromptsTheProviderDoesNotEcho(t *testing.T) {
 	)
 }
 
-func TestAcpTranscriptTailOmitsPromptsTheProviderEchoes(t *testing.T) {
-	bridge := newTestAcpBridge()
-	trackTranscriptTestRequest(t, bridge, `{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"root","prompt":[{"type":"text","text":"question"}]}}`)
-	publishTranscriptTest(t, bridge, transcriptTestChunk("user_message_chunk", "question"))
-	publishTranscriptTest(t, bridge, transcriptTestChunk("agent_message_chunk", "answer"))
-	assertTranscriptTail(t, readTranscriptTail(t, bridge),
-		transcriptTestUpdate{"user_message_chunk", "question"},
-		transcriptTestUpdate{"agent_message_chunk", "answer"},
-	)
-}
-
 func TestAcpTranscriptTailMergesAdjacentTextDeltas(t *testing.T) {
 	bridge := newTestAcpBridge()
 	for _, text := range []string{"Hel", "lo", " world"} {

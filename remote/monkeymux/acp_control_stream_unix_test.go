@@ -3,31 +3,13 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
-	"net"
 	"strings"
 	"testing"
 )
 
 func TestAcpControlStreamReachesARealBridge(t *testing.T) {
-	dir := shortUnixSocketDir(t)
-	t.Setenv("XDG_RUNTIME_DIR", dir)
-	t.Setenv("SHELL", "/bin/sh")
-	originalWindowArguments := nativeAcpWindowArguments
-	nativeAcpWindowArguments = func(string) ([]string, error) { return nil, nil }
-	t.Cleanup(func() { nativeAcpWindowArguments = originalWindowArguments })
-	server := newMuxServer("test")
-	t.Cleanup(server.close)
-	serverConn, clientConn := net.Pipe()
-	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
-	go server.handleControl(serverConn, bufio.NewReader(serverConn))
-	h := &acpStreamTestHarness{t: t, client: clientConn, decoder: json.NewDecoder(clientConn)}
-	for _, want := range []string{"hello", "window_list"} {
-		if response := h.read(); response.Type != want {
-			t.Fatalf("response type = %q, want %s", response.Type, want)
-		}
-	}
+	h, _ := newRealBridgeTestHarness(t)
 	h.write(controlMessage{
 		ID:         "start",
 		Type:       "start_acp_bridge",

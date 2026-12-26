@@ -580,10 +580,8 @@ func TestVTKittyRecordsOnlyImagesTheClientHolds(t *testing.T) {
 		{"not placed when all are freed", upload + "\x1b_Ga=d,d=A\x1b\\" + place, []string{"7/@0,0"}},
 		{"freed with its last placement", upload + placeAgain + "\x1b_Ga=d,d=I,i=7,p=1\x1b\\\x1b_Ga=d,d=I,i=7,p=2\x1b\\" + place, nil},
 		{"kept with a placement left", upload + placeAgain + "\x1b_Ga=d,d=I,i=7,p=1\x1b\\" + place, []string{"7/2@1,0", "7/@0,0"}},
-		// One with a virtual placement the model does not follow may still
-		// have it, so the model keeps it.
+		// Virtual and relative placements count as placements too.
 		{"kept with a virtual placement", upload + "\x1b_Ga=p,U=1,i=7,c=2,r=1\x1b\\\x1b_Ga=p,i=7,p=1,C=1\x1b\\\x1b_Ga=d,d=I,i=7,p=1\x1b\\" + place, []string{"7/@0,0"}},
-		// Its virtual and relative placements count as placements too.
 		{"freed with its virtual placement", upload + "\x1b_Ga=p,U=1,i=7,c=1,r=1,p=1\x1b\\\x1b_Ga=d,d=I,i=7,p=1\x1b\\" + place, nil},
 		{"kept by a relative placement", upload + vtKittyUploads(3) + "\x1b_Ga=p,U=1,i=3,c=1,r=1\x1b\\" +
 			"\x1b_Ga=p,i=7,p=1,C=1\x1b\\\x1b_Ga=p,i=7,p=2,P=3\x1b\\\x1b_Ga=d,d=I,i=7,p=1\x1b\\" + place, []string{"7/@0,0"}},

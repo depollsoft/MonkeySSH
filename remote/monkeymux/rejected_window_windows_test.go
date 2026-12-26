@@ -74,13 +74,7 @@ func TestRejectedWindowCleanupStopsConPtyProcess(t *testing.T) {
 			proc := process.(*winProcess)
 			// Retain a separate handle to verify process exit after cleanup
 			// releases its own handle, without looking the PID up again.
-			var observer windows.Handle
-			current := windows.CurrentProcess()
-			if err := windows.DuplicateHandle(current, proc.handle, current, &observer, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
-				cleanupRejectedWindow(windowPty, proc)
-				t.Fatal(err)
-			}
-			defer windows.CloseHandle(observer)
+			observer := duplicateTestHandle(t, proc.handle)
 			done := make(chan struct{})
 			go func() {
 				cleanupRejectedWindow(windowPty, proc)

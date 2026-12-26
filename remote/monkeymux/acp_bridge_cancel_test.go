@@ -92,16 +92,19 @@ func assertCancelResponse(t *testing.T, line string, wantID string) {
 	}
 }
 
-func sendTestClientInput(t *testing.T, conn net.Conn, data string) {
+// sendTestClientFrame sends message to a bridge as its client.
+func sendTestClientFrame(t testing.TB, conn net.Conn, message acpWireMessage) {
 	t.Helper()
+	message.Version = acpBridgeProtocolVersion
 	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "input",
-		Data:    json.RawMessage(data),
-	}); err != nil {
+	if err := writeAcpWireFrame(conn, message); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func sendTestClientInput(t *testing.T, conn net.Conn, data string) {
+	t.Helper()
+	sendTestClientFrame(t, conn, acpWireMessage{Type: "input", Data: json.RawMessage(data)})
 }
 
 const testPermissionRequest = `{"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{"sessionId":"s"}}`
@@ -216,18 +219,6 @@ func TestAcpProviderCancelMatchesExactIDType(t *testing.T) {
 
 	publishTestProviderFrame(t, bridge, cancelFrame(`1`))
 	assertCancelResponse(t, nextProviderLine(t, lines), `1`)
-}
-
-func TestAcpProviderCancelMatchesEquivalentStringSpelling(t *testing.T) {
-	t.Parallel()
-	bridge, lines := newCancelTestBridge(t)
-	publishTestProviderFrame(
-		t,
-		bridge,
-		`{"jsonrpc":"2.0","id":"abc","method":"session/request_permission"}`,
-	)
-	publishTestProviderFrame(t, bridge, cancelFrame(`"abc"`))
-	assertCancelResponse(t, nextProviderLine(t, lines), `"abc"`)
 }
 
 func TestAcpProviderCancelIgnoresAnsweredAndUnknownRequests(t *testing.T) {

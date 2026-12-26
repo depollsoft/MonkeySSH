@@ -66,6 +66,39 @@ func readControlResponseByID(
 	}
 }
 
+// startBlockedPtyControl runs a control loop of server and returns its client
+// side once the first two frames, hello and window_list, are read. Cleanup lets
+// pty finish its write, so that the loop can end.
+func startBlockedPtyControl(t testing.TB, server *muxServer, pty *blockingWritePty) (net.Conn, *json.Encoder, *json.Decoder) {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.handleControl(serverConn, bufio.NewReader(serverConn))
+	}()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+		select {
+		case <-pty.release:
+		default:
+			close(pty.release)
+		}
+		<-done
+	})
+
+	dec := json.NewDecoder(clientConn)
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for i := 0; i < 2; i++ {
+		var initial controlResponse
+		if err := dec.Decode(&initial); err != nil {
+			t.Fatalf("read initial control frame %d: %v", i, err)
+		}
+	}
+	return clientConn, json.NewEncoder(clientConn), dec
+}
+
 func TestInjectInputBlockedPtyDoesNotStallControlLoop(t *testing.T) {
 	pty := &blockingWritePty{
 		entered: make(chan struct{}),
@@ -76,33 +109,7 @@ func TestInjectInputBlockedPtyDoesNotStallControlLoop(t *testing.T) {
 	server.windows = []*muxWindow{window}
 	server.activeID = window.id
 
-	serverConn, clientConn := net.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleControl(serverConn, bufio.NewReader(serverConn))
-	}()
-	defer func() {
-		_ = clientConn.Close()
-		_ = serverConn.Close()
-		select {
-		case <-pty.release:
-		default:
-			close(pty.release)
-		}
-		<-done
-	}()
-
-	enc := json.NewEncoder(clientConn)
-	dec := json.NewDecoder(clientConn)
-	// Drain initial hello and window_list.
-	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	for i := 0; i < 2; i++ {
-		var initial controlResponse
-		if err := dec.Decode(&initial); err != nil {
-			t.Fatalf("read initial control frame %d: %v", i, err)
-		}
-	}
+	clientConn, enc, dec := startBlockedPtyControl(t, server, pty)
 
 	// Enqueue two inject_input requests to the blocked window.
 	if err := enc.Encode(controlMessage{ID: "inj-1", Type: "inject_input", WindowID: "@1", Data: "first"}); err != nil {
@@ -111,11 +118,7 @@ func TestInjectInputBlockedPtyDoesNotStallControlLoop(t *testing.T) {
 	if err := enc.Encode(controlMessage{ID: "inj-2", Type: "inject_input", WindowID: "@1", Data: "second"}); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-pty.entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first inject_input did not reach PTY Write")
-	}
+	awaitSignal(t, pty.entered, 2*time.Second, "first inject_input did not reach PTY Write")
 
 	// Control loop must remain responsive while PTY Write is blocked.
 	if err := enc.Encode(controlMessage{ID: "ping-1", Type: "ping"}); err != nil {
@@ -154,19 +157,15 @@ func TestInjectInputQueueOverflowReturnsError(t *testing.T) {
 	server.windows = []*muxWindow{window}
 	server.activeID = window.id
 
-	if err := server.enqueueWindowInjectedInput("@1", []byte("123456"), false, nil); err != nil {
+	if err := server.enqueueWindowInjectedInputWithSubmit("@1", []byte("123456"), false, false, 0, false, nil); err != nil {
 		t.Fatalf("first enqueue failed: %v", err)
 	}
-	select {
-	case <-pty.entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first write did not start")
-	}
+	awaitSignal(t, pty.entered, 2*time.Second, "first write did not start")
 	// Now queue is empty while first write is in flight; fill the queue to limit.
-	if err := server.enqueueWindowInjectedInput("@1", []byte("123456"), false, nil); err != nil {
+	if err := server.enqueueWindowInjectedInputWithSubmit("@1", []byte("123456"), false, false, 0, false, nil); err != nil {
 		t.Fatalf("second enqueue failed: %v", err)
 	}
-	if err := server.enqueueWindowInjectedInput("@1", []byte("123456"), false, nil); err != errWindowInputQueueFull {
+	if err := server.enqueueWindowInjectedInputWithSubmit("@1", []byte("123456"), false, false, 0, false, nil); err != errWindowInputQueueFull {
 		t.Fatalf("overflow enqueue err = %v, want %v", err, errWindowInputQueueFull)
 	}
 }
@@ -190,32 +189,7 @@ func TestFocusAndThemeChangedPreserveFIFOOrderOffControlLoop(t *testing.T) {
 	server.windows = []*muxWindow{window}
 	server.activeID = window.id
 
-	serverConn, clientConn := net.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleControl(serverConn, bufio.NewReader(serverConn))
-	}()
-	defer func() {
-		_ = clientConn.Close()
-		_ = serverConn.Close()
-		select {
-		case <-pty.release:
-		default:
-			close(pty.release)
-		}
-		<-done
-	}()
-
-	enc := json.NewEncoder(clientConn)
-	dec := json.NewDecoder(clientConn)
-	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	for i := 0; i < 2; i++ {
-		var initial controlResponse
-		if err := dec.Decode(&initial); err != nil {
-			t.Fatalf("read initial control frame %d: %v", i, err)
-		}
-	}
+	clientConn, enc, dec := startBlockedPtyControl(t, server, pty)
 
 	// Send focus_changed(light) followed immediately by theme_changed(dark).
 	if err := enc.Encode(controlMessage{ID: "focus-1", Type: "focus_changed", Data: lightHint}); err != nil {
@@ -224,11 +198,7 @@ func TestFocusAndThemeChangedPreserveFIFOOrderOffControlLoop(t *testing.T) {
 	if err := enc.Encode(controlMessage{ID: "theme-2", Type: "theme_changed", Data: darkHint}); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-pty.entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first theme hint write did not reach PTY Write")
-	}
+	awaitSignal(t, pty.entered, 2*time.Second, "first theme hint write did not reach PTY Write")
 
 	// Control loop must stay responsive while the first theme write is blocked.
 	if err := enc.Encode(controlMessage{ID: "ping-1", Type: "ping"}); err != nil {
@@ -346,15 +316,8 @@ func TestRedrawForwardingBuffersBoundedDuringPause(t *testing.T) {
 
 func TestAcpBridgeStalledReplayTimesOutAndReleasesReplayReaders(t *testing.T) {
 	t.Parallel()
-	bridge := &acpBridge{
-		id:                 "0123456789abcdef0123456789abcdef",
-		state:              "running",
-		clients:            map[string]*acpBridgeClient{},
-		pendingRequests:    map[string]struct{}{},
-		inFlightTurns:      map[string]struct{}{},
-		clientWriteTimeout: 50 * time.Millisecond,
-		done:               make(chan struct{}),
-	}
+	bridge := newTestAcpBridge()
+	bridge.clientWriteTimeout = 50 * time.Millisecond
 	payload := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":"` + strings.Repeat("x", 8192) + `"}}}`)
 	for i := 0; i < 12; i++ {
 		if !bridge.publish("output", payload, "", nil) {
@@ -387,11 +350,7 @@ func TestAcpBridgeStalledReplayTimesOutAndReleasesReplayReaders(t *testing.T) {
 		bridge.writeClient(client)
 	}()
 
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("stalled writeClientReplay did not time out")
-	}
+	awaitSignal(t, done, 2*time.Second, "stalled writeClientReplay did not time out")
 
 	bridge.mu.Lock()
 	readers := bridge.replayReaders
@@ -407,15 +366,8 @@ func TestAcpBridgeStalledReplayTimesOutAndReleasesReplayReaders(t *testing.T) {
 
 func TestAcpBridgeLiveStreamingBufferedDelivery(t *testing.T) {
 	t.Parallel()
-	bridge := &acpBridge{
-		id:                 "abcdef0123456789abcdef0123456789",
-		state:              "running",
-		clients:            map[string]*acpBridgeClient{},
-		pendingRequests:    map[string]struct{}{},
-		inFlightTurns:      map[string]struct{}{},
-		clientWriteTimeout: time.Second,
-		done:               make(chan struct{}),
-	}
+	bridge := newTestAcpBridge()
+	bridge.clientWriteTimeout = time.Second
 	serverConn, clientConn := net.Pipe()
 	defer serverConn.Close()
 	defer clientConn.Close()
@@ -473,11 +425,7 @@ func TestAcpBridgeLiveStreamingBufferedDelivery(t *testing.T) {
 	}
 
 	bridge.detachClient(client.id)
-	select {
-	case <-writerDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("writeClient did not exit after detach")
-	}
+	awaitSignal(t, writerDone, 2*time.Second, "writeClient did not exit after detach")
 }
 
 func TestAcpWireFrameDisablesHTMLEscaping(t *testing.T) {
@@ -502,14 +450,8 @@ func TestAcpWireFrameDisablesHTMLEscaping(t *testing.T) {
 
 func TestAcpBridgeRecordAckTrimsAcknowledgedReplay(t *testing.T) {
 	t.Parallel()
-	bridge := &acpBridge{
-		id:                   "ack-trim-test",
-		state:                "running",
-		startedAt:            time.Now(),
-		lastActivity:         time.Now(),
-		clients:              map[string]*acpBridgeClient{},
-		ackedReplayKeepBytes: 512,
-	}
+	bridge := newTestAcpBridge()
+	bridge.ackedReplayKeepBytes = 512
 	client := &acpBridgeClient{
 		id:        "c1",
 		send:      make(chan acpWireMessage, 32),

@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"net"
-	"os"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -30,34 +28,26 @@ func benchTUIFrames(width, height, n int) []byte {
 	return b.Bytes()
 }
 
-func BenchmarkVTScreenWriteTranscript(b *testing.B) {
-	data := benchTranscript(1 << 20)
+func benchWrite(b *testing.B, data []byte) {
+	b.Helper()
 	b.SetBytes(int64(len(data)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		s := newTerminalScreen(80, 24)
 		s.Write(data)
 	}
+}
+
+func BenchmarkVTScreenWriteTranscript(b *testing.B) {
+	benchWrite(b, benchTranscript(1<<20))
 }
 
 func BenchmarkVTScreenWriteTUI(b *testing.B) {
-	data := benchTUIFrames(80, 24, 1<<20)
-	b.SetBytes(int64(len(data)))
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		s := newTerminalScreen(80, 24)
-		s.Write(data)
-	}
+	benchWrite(b, benchTUIFrames(80, 24, 1<<20))
 }
 
 func BenchmarkVTScreenWritePlainCat(b *testing.B) {
-	data := bytes.Repeat([]byte(strings.Repeat("x", 79)+"\r\n"), 1<<20/81)
-	b.SetBytes(int64(len(data)))
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		s := newTerminalScreen(80, 24)
-		s.Write(data)
-	}
+	benchWrite(b, bytes.Repeat([]byte(strings.Repeat("x", 79)+"\r\n"), 1<<20/81))
 }
 
 func BenchmarkVTScreenRenderFrame(b *testing.B) {
@@ -75,31 +65,6 @@ func BenchmarkVTScreenClone(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = s.Clone()
-	}
-}
-
-// TestVTScreenMemoryProbe reports the heap cost of a window with a full
-// scrollback; run with MONKEYMUX_VT_MEMPROBE=1 -v.
-// Intentionally serial: it measures process-wide runtime.MemStats deltas.
-func TestVTScreenMemoryProbe(t *testing.T) {
-	if os.Getenv("MONKEYMUX_VT_MEMPROBE") == "" {
-		t.Skip("MONKEYMUX_VT_MEMPROBE not set")
-	}
-	for _, size := range [][2]int{{80, 24}, {200, 50}} {
-		var before, after runtime.MemStats
-		runtime.GC()
-		runtime.ReadMemStats(&before)
-		screens := make([]*terminalScreen, 20)
-		for i := range screens {
-			s := newTerminalScreen(size[0], size[1])
-			s.Write(benchTranscript(2 << 20))
-			screens[i] = s
-		}
-		runtime.GC()
-		runtime.ReadMemStats(&after)
-		per := (after.HeapAlloc - before.HeapAlloc) / uint64(len(screens))
-		t.Logf("%dx%d window with full 1000-line scrollback: %.2f MB heap each", size[0], size[1], float64(per)/1e6)
-		runtime.KeepAlive(screens)
 	}
 }
 

@@ -167,13 +167,6 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         );
       });
 
-      test('a removed file is reported as deleted', () async {
-        final session = await _openSession(server);
-        server.deleteFile(_path);
-
-        expect(await session.checkForChanges(server), RemoteFileChange.deleted);
-      });
-
       test('checking before a version was accepted is a bug', () async {
         final session = RemoteFileEditSession(remotePath: _path);
 

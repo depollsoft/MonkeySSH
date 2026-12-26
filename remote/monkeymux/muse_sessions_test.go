@@ -39,6 +39,14 @@ func TestMuseCommandsAndIdentity(t *testing.T) {
 	}
 }
 
+func museMetadataRecord(id, cwd string) []byte {
+	data, _ := json.Marshal(map[string]any{
+		"payload_type": "runtime.session.metadata", "stream": map[string]string{"id": id},
+		"payload": map[string]any{"record": map[string]string{"workspace_root": cwd}},
+	})
+	return data
+}
+
 func TestMuseSessionStoreAndExactBinding(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	const id = "01a0ac67-804e-7f22-8d0d-9a4e2ea626c9"
@@ -55,11 +63,7 @@ func TestMuseSessionStoreAndExactBinding(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
 		}
-		data, _ := json.Marshal(map[string]any{
-			"payload_type": "runtime.session.metadata", "stream": map[string]string{"id": sessionID},
-			"payload": map[string]any{"record": map[string]string{"workspace_root": cwd}},
-		})
-		data = append([]byte("{\"retained_frame\":\"session_permission_transaction\"}\n"), data...)
+		data := append([]byte("{\"retained_frame\":\"session_permission_transaction\"}\n"), museMetadataRecord(sessionID, cwd)...)
 		data = append(data, []byte("\n{\"truncated\":")...)
 		if err := os.WriteFile(path, data, 0600); err != nil {
 			t.Fatal(err)
@@ -88,7 +92,7 @@ func TestMuseSessionStoreAndExactBinding(t *testing.T) {
 	}
 	// A copied/mismatched log must not become another resumable root.
 	write(path, nestedID)
-	if got := readMuseSessionCandidates(); len(got) != 0 {
+	if got := readMuseSessionCandidates(""); len(got) != 0 {
 		t.Fatalf("mismatched stream accepted: %+v", got)
 	}
 	// A direct process-open-file signal must validate the same metadata even
@@ -127,11 +131,7 @@ func TestMuseMetadataCacheTracksChangesWithoutReopeningHistory(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
 		}
-		data, _ := json.Marshal(map[string]any{
-			"payload_type": "runtime.session.metadata", "stream": map[string]string{"id": id},
-			"payload": map[string]any{"record": map[string]string{"workspace_root": cwd}},
-		})
-		if err := os.WriteFile(path, data, 0600); err != nil {
+		if err := os.WriteFile(path, museMetadataRecord(id, cwd), 0600); err != nil {
 			t.Fatal(err)
 		}
 		return path
@@ -177,12 +177,7 @@ func TestMuseRefreshDecodesOpenFilesOffServerMutex(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	data, _ := json.Marshal(map[string]any{
-		"payload_type": "runtime.session.metadata",
-		"stream":       map[string]string{"id": id},
-		"payload":      map[string]any{"record": map[string]string{"workspace_root": cwd}},
-	})
-	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+	if err := os.WriteFile(path, append(museMetadataRecord(id, cwd), '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

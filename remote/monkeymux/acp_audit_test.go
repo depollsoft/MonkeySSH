@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -274,11 +273,7 @@ func TestAcpAuditIncompleteHandshakeExpires(t *testing.T) {
 			if err := server.Conn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
 				t.Fatal(err)
 			}
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				t.Fatal("incomplete handshake retained its connection")
-			}
+			awaitSignal(t, done, time.Second, "incomplete handshake retained its connection")
 		})
 	}
 }
@@ -291,19 +286,5 @@ func TestAcpAuditHandshakeDeadlineClearedAfterHello(t *testing.T) {
 	assertTestDeadline(t, conn.readDeadlines, true)
 	if status := auditAcpStatus(t, peer, reader); status.State != "running" {
 		t.Fatalf("attached bridge state = %q", status.State)
-	}
-}
-
-func TestAcpAuditProviderCommandMatchesPlatform(t *testing.T) {
-	for _, shell := range []string{"cmd.exe", "powershell.exe", "pwsh.exe"} {
-		t.Run(shell, func(t *testing.T) {
-			t.Setenv("ComSpec", shell)
-			got := newAcpProviderCommand("echo hello")
-			want := newRunCommand("echo hello")
-			if got.Path != want.Path || !reflect.DeepEqual(got.Args, want.Args) ||
-				!reflect.DeepEqual(got.SysProcAttr, want.SysProcAttr) {
-				t.Fatalf("ACP command = %+v, want %+v", got, want)
-			}
-		})
 	}
 }

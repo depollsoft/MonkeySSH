@@ -190,6 +190,10 @@ func summarizePiSessionTitle(text string) string {
 	return string(collapsed[:piSessionTitleMaxRunes-3]) + "..."
 }
 
+// piSessionFileForSession finds the file of a Pi session. Pi names it
+// `<timestamp>_<id>.jsonl`. By default the file sits in the bucket for the
+// session's cwd; a configured session directory holds it directly. Both places
+// are searched and the id must match exactly one file.
 func piSessionFileForSession(cwd, sessionID string) string {
 	sessionID = strings.TrimSpace(sessionID)
 	if !safePiSessionIDPattern.MatchString(sessionID) {
@@ -221,26 +225,4 @@ func piSessionFileForSession(cwd, sessionID string) string {
 		}
 	}
 	return match
-}
-
-// nativePiSessionPath finds the session file behind a native Pi window. Its
-// ACP bridge reports pi-acp's session id, which is Pi's own session id, and Pi
-// names that session's file `<timestamp>_<id>.jsonl`. By default the file sits
-// in the bucket for the session's cwd; a configured session directory holds it
-// directly. Both places are searched and the id must match exactly one file.
-func nativePiSessionPath(bridgeID string) string {
-	path, _ := nativePiSessionMetadata(bridgeID)
-	return path
-}
-
-func nativePiSessionMetadata(bridgeID string) (path, title string) {
-	if !validAcpBridgeID(bridgeID) {
-		return "", ""
-	}
-	info, err := acpBridgeStatusForMetadata(bridgeID)
-	if err != nil {
-		return "", ""
-	}
-	title = summarizePiSessionTitle(info.SessionTitle)
-	return piSessionFileForSession(info.Cwd, info.SessionID), title
 }

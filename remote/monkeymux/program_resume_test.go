@@ -16,14 +16,15 @@ import (
 
 const programResumeTestToken = "dummy-token-replace-me"
 
-func programResumeText(text string) string {
+// oscText encodes a free-text value of an OSC 7501 or OSC 7577 report.
+func oscText(text string) string {
 	return base64.StdEncoding.EncodeToString([]byte(text))
 }
 
 func programResumeArgv(arguments ...string) string {
 	encoded := make([]string, len(arguments))
 	for index, argument := range arguments {
-		encoded[index] = programResumeText(argument)
+		encoded[index] = oscText(argument)
 	}
 	return "argv=" + strings.Join(encoded, ",")
 }
@@ -61,7 +62,7 @@ func TestParseProgramResumeBody(t *testing.T) {
 	}{
 		{
 			name:    "command with a directory",
-			body:    signedProgramResume(base+":"+programResumeArgv("lazygit")+":cwd="+programResumeText(directory), programResumeTestToken),
+			body:    signedProgramResume(base+":"+programResumeArgv("lazygit")+":cwd="+oscText(directory), programResumeTestToken),
 			verdict: programResumeAccepted,
 			argv:    []string{"lazygit"},
 			cwd:     directory,
@@ -161,7 +162,7 @@ func TestParseProgramResumeBody(t *testing.T) {
 		},
 		{
 			name:    "relative cwd",
-			body:    signedProgramResume(base+":"+programResumeArgv("vi")+":cwd="+programResumeText("src/project"), programResumeTestToken),
+			body:    signedProgramResume(base+":"+programResumeArgv("vi")+":cwd="+oscText("src/project"), programResumeTestToken),
 			verdict: programResumeRejected,
 		},
 		{
@@ -650,7 +651,7 @@ func TestProgramResumeBoundsReportsPerSecond(t *testing.T) {
 func TestProgramResumeLongestReportSurvivesAnySplit(t *testing.T) {
 	self := os.Getpid()
 	now := time.Now().Unix()
-	prefix := fmt.Sprintf("pid=%d:time=%d:argv=%s:pad=", self, now, programResumeText("nvim"))
+	prefix := fmt.Sprintf("pid=%d:time=%d:argv=%s:pad=", self, now, oscText("nvim"))
 	room := programResumeMaxBodyBytes - len(prefix) - len(":mac=") - programResumeMacHexSize
 	signed := signedProgramResume(prefix+strings.Repeat("A", room), programResumeTestToken)
 	if len(signed) != programResumeMaxBodyBytes {

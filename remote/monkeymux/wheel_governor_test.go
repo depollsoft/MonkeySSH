@@ -394,6 +394,38 @@ func installWheelTestClock(t *testing.T) *wheelTestClock {
 	return clock
 }
 
+// ptyReader returns a function that hands receive, a fake TUI's method, what
+// was written to pty since the last call, or since ptyReader itself.
+func (clock *wheelTestClock) ptyReader(
+	t *testing.T, pty *recordingPty, receive func(*testing.T, []byte, time.Time),
+) func() {
+	read := len(pty.String())
+	return func() {
+		t.Helper()
+		output := pty.String()
+		receive(t, []byte(output[read:]), clock.now)
+		read = len(output)
+	}
+}
+
+// settle fires every scheduled flush, also those that flushes schedule, and
+// calls receive after each.
+func (clock *wheelTestClock) settle(t testing.TB, receive func()) {
+	t.Helper()
+	initialTimers := len(clock.timers)
+	for i := 0; i < len(clock.timers); i++ {
+		if i > initialTimers+12 {
+			t.Fatal("flush failed to settle debt")
+		}
+		timer := clock.timers[i]
+		if timer.due.After(clock.now) {
+			clock.now = timer.due
+		}
+		timer.action()
+		receive()
+	}
+}
+
 func wheelTestFlushDelay(delay time.Duration) bool {
 	if delay == wheelCarryExpiry {
 		return true
@@ -535,12 +567,7 @@ func TestWriteWindowWheelGovernorRowConservation(t *testing.T) {
 			server, window, pty := newWheelTestWindow("agy", true)
 			window.screenHeight = test.paneRows
 			tui := wheelTestTUI{paneRows: test.paneRows}
-			read := 0
-			receive := func() {
-				output := pty.String()
-				tui.receive(t, []byte(output[read:]), clock.now)
-				read = len(output)
-			}
+			receive := clock.ptyReader(t, pty, tui.receive)
 			for i := 0; i < test.reports; i++ {
 				if err := server.writeWindowInput(window.id, []byte(wheelDown), false); err != nil {
 					t.Fatal(err)
@@ -548,18 +575,7 @@ func TestWriteWindowWheelGovernorRowConservation(t *testing.T) {
 				receive()
 				clock.now = clock.now.Add(16 * time.Millisecond)
 			}
-			initialTimers := len(clock.timers)
-			for i := 0; i < len(clock.timers); i++ {
-				if i > initialTimers+12 {
-					t.Fatal("flush failed to settle debt")
-				}
-				timer := clock.timers[i]
-				if timer.due.After(clock.now) {
-					clock.now = timer.due
-				}
-				timer.action()
-				receive()
-			}
+			clock.settle(t, receive)
 			if tui.rows != test.reports || window.wheelGovernor.owed != 0 {
 				t.Fatalf("after flushes: moved=%d owed=%d, want %d and 0", tui.rows, window.wheelGovernor.owed, test.reports)
 			}

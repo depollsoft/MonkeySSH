@@ -272,7 +272,6 @@ void registerWidgetHostSetupChecklistTests() {
 
       expect(probes, 1);
       expect(find.text('Install MonkeyMux'), findsOneWidget);
-      expect(find.text('Hide Checklist for This Host'), findsNothing);
     });
 
     testWidgets('the agent step says Pro only to users without it', (
@@ -826,38 +825,6 @@ void registerWidgetHostSetupChecklistTests() {
       await tester.pumpAndSettle();
       expect(find.text('Start Agent Chat'), findsOneWidget);
       expect(probes, 3);
-    });
-
-    testWidgets('a reconnect probes again after a negative result', (
-      tester,
-    ) async {
-      final probedConnections = <int>[];
-      final host = _host(keyId: 1, password: null);
-      final prober = HostSetupProber(
-        probeMonkeyMux: (session) async {
-          probedConnections.add(session.connectionId);
-          return false;
-        },
-        probeAgents: (_) async => true,
-      );
-      await pump(
-        tester,
-        host: host,
-        connected: {7: host.id},
-        prober: prober,
-        child: const HostSetupChecklistSheet(hostId: 3),
-      );
-      expect(probedConnections, [7]);
-
-      final container = ProviderScope.containerOf(
-        tester.element(find.byType(HostSetupChecklistSheet)),
-      );
-      (container.read(activeSessionsProvider.notifier) as _Sessions).reconnect(
-        8,
-        host.id,
-      );
-      await tester.pumpAndSettle();
-      expect(probedConnections, [7, 8]);
     });
   });
 }

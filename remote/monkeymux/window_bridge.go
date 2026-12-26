@@ -16,10 +16,6 @@ var (
 	stopNativeAcpBridgeIfIdleForDemote = requestAcpBridgeStopIfIdleAndWait
 )
 
-func promoteTargetAcpSessionID(_ string, _ string, sessionID string) string {
-	return sessionID
-}
-
 // promoteWindowToAcp gracefully shuts down a live CLI agent running in a
 // terminal window with a verified exact session identity, starts a persistent
 // native ACP bridge, and replaces the window in-place preserving its @N ID,
@@ -91,6 +87,9 @@ func (s *muxServer) promoteWindowToAcp(
 	oldOrchestratorMcpDisable := window.orchestratorMcpDisabled
 	muxSession := s.session
 	muxSocket := s.socketPath
+	cliState := s.restoreWindowStateLocked(window)
+	cliState.AgentTool = tool
+	cliState.AgentToolConfirmed = true
 	s.mu.Unlock()
 
 	reservationReleased := false
@@ -102,29 +101,20 @@ func (s *muxServer) promoteWindowToAcp(
 	}
 	defer releaseReservation()
 
-	rollbackTerminalWindow := func() {
-		exited := false
-		s.mu.Lock()
-		if current := s.windowByIDLocked(oldWindowID); current == window && !current.closed {
-			current.restarting = false
-			current.closing = false
-			exited = current.exitedDuringRestart
-			current.exitedDuringRestart = false
-		}
-		s.mu.Unlock()
-		if exited {
-			s.markWindowClosedForWindow(window, oldWindowID)
-		}
+	rollbackTerminalWindow := func() { s.cancelWindowReplacement(window, oldWindowID) }
+
+	if err := preflightAcpReplacement(ctx, request.ProviderID); err != nil {
+		rollbackTerminalWindow()
+		return nil, "", "", "", err
 	}
 
 	// Claim the target ACP session before retiring the live terminal window so
 	// another client cannot race to start a duplicate provider for the same
 	// conversation while promotion is in flight.
-	targetAcpSessionID := promoteTargetAcpSessionID(request.ProviderID, tool, sessionID)
 	existingBridge, finishSessionClaim, claimErr := claimAcpSessionStartForPromote(
 		ctx,
 		request.ProviderID,
-		targetAcpSessionID,
+		sessionID,
 		"",
 	)
 	if claimErr != nil {
@@ -146,8 +136,6 @@ func (s *muxServer) promoteWindowToAcp(
 		s.attachMu.Unlock()
 		return nil, "", "", "", fmt.Errorf("window %q not found", oldWindowID)
 	}
-	oldOrder := s.windowOrderLocked(window)
-	wasActive := s.activeID == window.id
 	foregroundGroups := shutdownForegroundGroups([]*muxWindow{window})
 	var gracefulShutdown func(time.Time)
 	if lifecycle := agentRegistry[tool].lifecycle; lifecycle != nil && lifecycle.gracefulShutdown != nil {
@@ -155,13 +143,7 @@ func (s *muxServer) promoteWindowToAcp(
 	}
 	oldProc := window.proc
 	oldPty := window.pty
-	s.retireWindowLocked(window)
-	if s.lastActiveID == oldWindowID {
-		s.lastActiveID = ""
-	}
-	if wasActive {
-		s.activeID = ""
-	}
+	oldOrder, wasActive := s.retireReplacedWindowLocked(window)
 	s.mu.Unlock()
 	s.attachMu.Unlock()
 
@@ -175,6 +157,11 @@ func (s *muxServer) promoteWindowToAcp(
 	s.mu.Unlock()
 	if serverClosed {
 		return nil, "", "", "", errServerClosed
+	}
+	// The CLI has stopped, so a chat that cannot start leaves the slot empty.
+	// Resume the conversation in the terminal again.
+	resumeCli := func() {
+		_, _ = s.resumeCliInSlot(cliState, oldOrder, wasActive, request.StartInYoloMode)
 	}
 
 	disableChildOrchestrator := oldOrchestratorMcpDisable ||
@@ -193,7 +180,7 @@ func (s *muxServer) promoteWindowToAcp(
 		request.Command,
 		oldCwd,
 		func(bridge *acpBridge) {
-			acpBridgeForChat(targetAcpSessionID)(bridge)
+			acpBridgeForChat(sessionID)(bridge)
 			bridge.setOrchestratorContext(muxSession, muxSocket, "")
 			if disableChildOrchestrator {
 				bridge.setDisableChildOrchestratorMcp(true)
@@ -201,7 +188,7 @@ func (s *muxServer) promoteWindowToAcp(
 		},
 	)
 	if err != nil {
-		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		resumeCli()
 		return nil, "", "", "", err
 	}
 	bridgeID := bridge.id
@@ -209,7 +196,7 @@ func (s *muxServer) promoteWindowToAcp(
 	windowArgs, err := nativeAcpWindowArguments(bridgeID)
 	if err != nil {
 		_ = stopNativeAcpBridgeForWindow(bridgeID)
-		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		resumeCli()
 		return nil, "", "", "", errors.New("unable to create native agent window")
 	}
 	options := createWindowOptions{
@@ -232,7 +219,7 @@ func (s *muxServer) promoteWindowToAcp(
 	newWindow, err := s.createWindow(options)
 	if err != nil {
 		_ = stopNativeAcpBridgeForWindow(bridgeID)
-		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		resumeCli()
 		return nil, "", "", "", errors.New("unable to create native agent window")
 	}
 	bridge.setOrchestratorContext(muxSession, muxSocket, newWindow.id)
@@ -240,11 +227,11 @@ func (s *muxServer) promoteWindowToAcp(
 		s.updateNativeAcpSessionID(newWindow.id, bridgeID, nextSessionID)
 	}); initialSessionID != "" {
 		s.seedNativeAcpSessionID(newWindow.id, bridgeID, initialSessionID)
-	} else if validAcpSessionID(targetAcpSessionID) {
+	} else if validAcpSessionID(sessionID) {
 		// Publish the pending target session immediately so a client that
 		// disconnects before receiving the promote response can still recover
 		// the intended session on reconnect.
-		s.seedNativeAcpSessionID(newWindow.id, bridgeID, targetAcpSessionID)
+		s.seedNativeAcpSessionID(newWindow.id, bridgeID, sessionID)
 	}
 	return newWindow, bridgeID, tool, sessionID, nil
 }
@@ -374,20 +361,7 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 	}
 	defer releaseReservation()
 
-	rollbackWindow := func() {
-		exited := false
-		s.mu.Lock()
-		if current := s.windowByIDLocked(oldWindowID); current == window && !current.closed {
-			current.restarting = false
-			current.closing = false
-			exited = current.exitedDuringRestart
-			current.exitedDuringRestart = false
-		}
-		s.mu.Unlock()
-		if exited {
-			s.markWindowClosedForWindow(window, oldWindowID)
-		}
-	}
+	rollbackWindow := func() { s.cancelWindowReplacement(window, oldWindowID) }
 
 	// Resolve target CLI tool and exact session ID before stopping the bridge
 	// so invalid/non-resumable windows remain intact. Prefer the caller's
@@ -441,17 +415,9 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 		s.attachMu.Unlock()
 		return nil, fmt.Errorf("window %q not found", oldWindowID)
 	}
-	oldOrder := s.windowOrderLocked(window)
-	wasActive := s.activeID == window.id
 	oldProc := window.proc
 	oldPty := window.pty
-	s.retireWindowLocked(window)
-	if s.lastActiveID == oldWindowID {
-		s.lastActiveID = ""
-	}
-	if wasActive {
-		s.activeID = ""
-	}
+	oldOrder, wasActive := s.retireReplacedWindowLocked(window)
 	s.mu.Unlock()
 	s.attachMu.Unlock()
 
@@ -474,27 +440,28 @@ func (s *muxServer) demoteAcpWindowToTerminal(request controlMessage) (*muxWindo
 		AgentSessionIdentityExact:  true,
 		OrchestratorMcpDisabled:    oldOrchestratorMcpDisable,
 	}
-	options := createWindowOptionsForRestore(state, request.StartInYoloMode)
-	options.windowID = oldWindowID
-	options.replaceOrder = oldOrder
-	options.pinned = oldPinned
+	return s.resumeCliInSlot(state, oldOrder, wasActive, request.StartInYoloMode)
+}
+
+// resumeCliInSlot starts the CLI described by state in the slot of the window
+// it replaces, or gives the slot up when no terminal can start.
+func (s *muxServer) resumeCliInSlot(
+	state restoreWindowState,
+	order uint64,
+	wasActive bool,
+	startInYoloMode bool,
+) (*muxWindow, error) {
+	options := createWindowOptionsForRestore(state, startInYoloMode)
+	options.windowID = state.ID
+	options.replaceOrder = order
 	options.activateOnlyIfNoActive = true
 
 	newWindow, err := s.createWindow(options)
 	if err != nil {
-		s.activateFallbackAfterFailedReplace(oldWindowID, wasActive)
+		s.activateFallbackAfterFailedReplace(state.ID, wasActive)
 		return nil, err
 	}
-	if lifecycle := agentRegistry[tool].lifecycle; lifecycle != nil && lifecycle.postRestoreWatch != nil {
-		lifecycle.postRestoreWatch(s, newWindow, options)
-	}
-	s.mu.Lock()
-	newWindowActive := s.activeID == newWindow.id
-	s.mu.Unlock()
-	if newWindowActive && s.windowUsesForegroundRedraw(newWindow.id) {
-		s.markRestoreRedrawPending([]string{newWindow.id})
-		s.scheduleRestoreRedrawFollowUps(newWindow.id)
-	}
+	s.watchResumedWindow(newWindow, options)
 	return newWindow, nil
 }
 

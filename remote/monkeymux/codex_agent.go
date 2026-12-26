@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -70,7 +71,7 @@ func codexPrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	if mcpArgs, ok := ctx.codexOrchestratorMcpArgs(); ok {
 		prefix = append(prefix, mcpArgs...)
 	}
-	if instArgs := codexCustomInstructionsArgs(ctx.customInstructions(), ctx.args, ctx.env, ctx.effectiveCwd()); len(instArgs) > 0 {
+	if instArgs := codexCustomInstructionsArgsForOS(ctx.customInstructions(), ctx.args, ctx.env, ctx.effectiveCwd(), runtime.GOOS); len(instArgs) > 0 {
 		prefix = append(prefix, instArgs...)
 	}
 	return prefix, ctx.env, nil
@@ -140,7 +141,7 @@ const (
 var decodeCodexRolloutFile = defaultDecodeCodexRolloutFile
 
 func defaultDecodeCodexRolloutFile(path string) (string, string) {
-	return codexSessionIDFromRolloutFile(path), normalizedMetadataPath(codexRolloutWorkingDirectory(path))
+	return codexSessionIDFromRolloutFile(path), normalizedMetadataPath(jsonStringFieldFromFile(path, "cwd"))
 }
 
 func readCodexSessionCandidates(home string) []agentSessionCandidate {
@@ -202,13 +203,6 @@ func codexRecentSessions() []recentAgentSession {
 		}
 	}
 	return sessions
-}
-
-func codexRolloutWorkingDirectory(path string) string {
-	if !isCodexRolloutPath(path) {
-		return ""
-	}
-	return jsonStringFieldFromFile(path, "cwd")
 }
 
 func codexSessionIDFromRolloutFile(path string) string {

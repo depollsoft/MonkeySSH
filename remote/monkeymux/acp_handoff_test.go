@@ -230,6 +230,36 @@ func newHandoffTestAgent(t *testing.T, auto string) *handoffTestAgent {
 	return agent
 }
 
+type handoffTestModelCall struct {
+	Method string         `json:"method"`
+	Params map[string]any `json:"params"`
+}
+
+// modelCall returns the next request that switches a model, mode or option.
+func (a *handoffTestAgent) modelCall(t testing.TB) handoffTestModelCall {
+	t.Helper()
+	var call handoffTestModelCall
+	select {
+	case raw := <-a.modelCalls:
+		if err := json.Unmarshal([]byte(raw), &call); err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the agent got no model request")
+	}
+	return call
+}
+
+// noPrompt fails when the agent has been sent a prompt that was not read yet.
+func (a *handoffTestAgent) noPrompt(t testing.TB) {
+	t.Helper()
+	select {
+	case prompt := <-a.prompts:
+		t.Fatalf("prompt should not have been sent: %q", prompt)
+	default:
+	}
+}
+
 func (a *handoffTestAgent) publish(format string, args ...any) {
 	a.bridge.publish("output", json.RawMessage(fmt.Sprintf(format, args...)), "", nil)
 }
@@ -957,6 +987,19 @@ func TestHandoffResultOfACallThatLeftStillReachesTheAgent(t *testing.T) {
 	_ = handoffTestPrompt(t, child)
 	cancel()
 	<-left
+	// The bridge notices on its own time that the caller left.
+	state := rig.parent.ensureHandoffState()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		state.mu.Lock()
+		waiters := state.tasks[0].waiters
+		state.mu.Unlock()
+		if waiters == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the bridge did not notice that the caller left")
+		}
+	}
 	child.turns <- handoffTestTurn{message: "Late answer."}
 	id, wake := rig.wake()
 	if !strings.Contains(wake, "Late answer.") {
@@ -1218,6 +1261,22 @@ func TestHandoffAutoApproveIsSessionScopedAndDowngradesChildren(t *testing.T) {
 	}
 }
 
+func TestHandoffTurningAutoApproveOffReportsTheTasksItStops(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	autoApprove := strings.Replace(handoffTestConfig, `"autoApprove":false`, `"autoApprove":true`, 1)
+	rig := newHandoffTestRig(t, autoApprove, child)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); isError {
+		t.Fatal(text)
+	}
+	_ = handoffTestPrompt(t, child)
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"off","method":"`+handoffMethodConfigure+`","params":`+handoffTestConfig+`}`)
+	id, wake := rig.wake()
+	if !strings.Contains(wake, "Handed-off task t1 (\"x\") with Codex was stopped. The user turned off automatic approval") {
+		t.Fatalf("wake = %q", wake)
+	}
+	rig.endParentTurn(id)
+}
+
 func TestHandoffStopDuringPendingLaunchStopsChildImmediately(t *testing.T) {
 	child := newHandoffTestAgent(t, "Should never run.")
 	rig := newHandoffTestRig(t, handoffTestConfig)
@@ -1268,12 +1327,6 @@ func TestHandoffSubagentTitle(t *testing.T) {
 			agentLabel: "Codex",
 			taskTitle:  "Review calc.py",
 			want:       "Codex · Review calc.py",
-		},
-		{
-			name:       "short agent name",
-			agentLabel: "Pi",
-			taskTitle:  "Audit auth routes",
-			want:       "Pi · Audit auth routes",
 		},
 		{
 			name:       "deduplicates colon prefix",

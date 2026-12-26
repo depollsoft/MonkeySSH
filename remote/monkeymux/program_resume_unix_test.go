@@ -14,15 +14,13 @@ import (
 
 func waitForFile(t *testing.T, path string) string {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if raw, err := os.ReadFile(path); err == nil && len(raw) > 0 {
-			return string(raw)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("%s was never written", path)
-	return ""
+	var content string
+	waitUntil(t, 10*time.Second, 20*time.Millisecond, func() bool {
+		raw, err := os.ReadFile(path)
+		content = string(raw)
+		return err == nil && content != ""
+	}, func() { t.Fatalf("%s was never written", path) })
+	return content
 }
 
 func programResumeTestShells() []string {
@@ -92,7 +90,7 @@ func TestProgramResumeSurvivesARestore(t *testing.T) {
 			}
 			arguments := []string{recorder, "a b", "$(touch " + filepath.Join(scratch, "pwned") + ")", `'q"`, "", ";x", "-flag"}
 			body := fmt.Sprintf("pid=%d:time=%d:%s:cwd=%s",
-				pid, time.Now().Unix(), programResumeArgv(arguments...), programResumeText(workspace))
+				pid, time.Now().Unix(), programResumeArgv(arguments...), oscText(workspace))
 			sequence := programResumeOsc(signedProgramResume(body, token))
 			if err := os.WriteFile(report+".tmp", []byte(sequence), 0o600); err != nil {
 				t.Fatal(err)
@@ -102,18 +100,14 @@ func TestProgramResumeSurvivesARestore(t *testing.T) {
 			}
 
 			var state restoreWindowState
-			deadline := time.Now().Add(10 * time.Second)
-			for {
+			waitForEmitter(t, "the restore snapshot to carry the reported command", func() bool {
 				restore := first.restoreSnapshot()
-				if len(restore.Windows) == 1 && restore.Windows[0].ProgramResume != nil {
-					state = restore.Windows[0]
-					break
+				if len(restore.Windows) != 1 || restore.Windows[0].ProgramResume == nil {
+					return false
 				}
-				if time.Now().After(deadline) {
-					t.Fatal("the restore snapshot never carried the reported command")
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
+				state = restore.Windows[0]
+				return true
+			})
 			if raw := fmt.Sprintf("%+v", state); strings.Contains(raw, token) {
 				t.Fatalf("the restore snapshot leaks the token: %s", raw)
 			}
@@ -174,19 +168,11 @@ func TestProgramResumeNeverRunsAShellBuiltin(t *testing.T) {
 			}
 			// The window closes once the shell has run the helper, which
 			// finds no program of that name.
-			deadline := time.Now().Add(10 * time.Second)
-			for {
+			waitForEmitter(t, "the window to finish running the command", func() bool {
 				server.mu.Lock()
-				closed := window.closed
-				server.mu.Unlock()
-				if closed {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("the window never finished running the command")
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
+				defer server.mu.Unlock()
+				return window.closed
+			})
 			if _, err := os.Stat(pwned); err == nil {
 				t.Fatal("the shell's eval builtin ran in place of a program")
 			}

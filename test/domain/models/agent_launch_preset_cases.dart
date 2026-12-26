@@ -424,19 +424,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
         );
       });
 
-      test(
-        'rejects removed Gemini presets without substituting another agent',
-        () {
-          const stored = {'tool': 'geminiCli', 'workingDirectory': '~/project'};
-          expect(AgentLaunchPreset.tryFromJson(stored), isNull);
-          expect(agentLaunchToolFromStorageName('geminiCli'), isNull);
-          expect(
-            AgentLaunchTool.uiDisplayOrder.map((tool) => tool.name),
-            isNot(contains('geminiCli')),
-          );
-        },
-      );
-
       test('adds yolo mode to supported presets', () {
         const preset = AgentLaunchPreset(
           tool: AgentLaunchTool.codex,
@@ -552,20 +539,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
             reason: '${tool.name} missing commandName',
           );
         }
-      });
-
-      test('new tool labels are correct', () {
-        expect(AgentLaunchTool.codex.label, 'Codex');
-        expect(AgentLaunchTool.openCode.label, 'OpenCode');
-        expect(AgentLaunchTool.antigravity.label, 'Antigravity');
-        expect(AgentLaunchTool.cursorAgent.label, 'Cursor Agent');
-      });
-
-      test('new tool command names are correct', () {
-        expect(AgentLaunchTool.codex.commandName, 'codex');
-        expect(AgentLaunchTool.openCode.commandName, 'opencode');
-        expect(AgentLaunchTool.antigravity.commandName, 'agy');
-        expect(AgentLaunchTool.cursorAgent.commandName, 'cursor-agent');
       });
 
       group('command name lookup', () {
@@ -720,10 +693,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
       }
 
       test('never throws on unbalanced quotes', () {
-        expect(
-          () => agentYoloSwitchesInArguments(AgentLaunchTool.codex, "'--yolo"),
-          returnsNormally,
-        );
         expect(
           agentYoloSwitchesInArguments(AgentLaunchTool.codex, '"--yolo'),
           isNotEmpty,

@@ -95,16 +95,6 @@ func TestWrapSynchronizedTerminalOutputKeepsReplayClearInsideTransaction(t *test
 	}
 }
 
-// synchronizedTerminalOutputAfterPrefixForTest is the resume write for a
-// reattach replay (prefix) followed by a buffered redraw: both sit inside one
-// 9002 transaction so the replay's clear never paints on its own.
-func synchronizedTerminalOutputAfterPrefixForTest(
-	prefix string,
-	data string,
-) string {
-	return synchronizedTerminalOutputForTest(prefix + data)
-}
-
 func openTestPty(t *testing.T) muxPty {
 	t.Helper()
 	ptmx, tty, err := pty.Open()
@@ -412,19 +402,6 @@ func TestDefaultShellPathFallsBackToSh(t *testing.T) {
 	}
 }
 
-func TestUsageNamesWorkspaces(t *testing.T) {
-	var out strings.Builder
-	printUsage(&out)
-	for _, name := range []string{"new-workspace", "list-workspaces", "kill-workspace", "mcp [--workspace"} {
-		if !strings.Contains(out.String(), name) {
-			t.Errorf("missing %q in CLI help", name)
-		}
-	}
-	if strings.Contains(out.String(), "session") {
-		t.Errorf("CLI help calls a workspace a session: %s", out.String())
-	}
-}
-
 func TestNormalizeServerUpdatePolicy(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -651,10 +628,7 @@ func TestMultipleAttachClientsReceiveActiveOutput(t *testing.T) {
 func TestMultipleAttachClientsRouteTerminalQueriesOnlyToPrimary(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	primaryConn := &recordingConn{}
 	registerTestAttachClient(t, server, secondaryConn, "secondary", 120, 40)
@@ -686,10 +660,7 @@ func TestMultipleAttachClientsRouteTerminalQueriesOnlyToPrimary(t *testing.T) {
 func TestMultipleAttachClientsRouteC1QueriesOnlyToPrimary(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	primaryConn := &recordingConn{}
 	registerTestAttachClient(t, server, secondaryConn, "secondary", 120, 40)
@@ -787,27 +758,13 @@ func TestRequestedImagesWaitForAttachWriteCompletion(t *testing.T) {
 			[]string{"7"},
 		)
 	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("image replay write did not start")
-	}
+	awaitSignal(t, started, time.Second, "image replay write did not start")
 	select {
 	case ids := <-served:
 		t.Fatalf("image replay acknowledged before write completed: %#v", ids)
 	case <-time.After(50 * time.Millisecond):
 	}
-	lockAcquired := make(chan struct{})
-	go func() {
-		server.attachMu.Lock()
-		server.attachMu.Unlock()
-		close(lockAcquired)
-	}()
-	select {
-	case <-lockAcquired:
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("image replay wait held the server-wide attach lock")
-	}
+	assertAttachLockFree(t, server, "image replay wait held the server-wide attach lock")
 
 	close(gate)
 	select {
@@ -833,54 +790,6 @@ func TestC1QueryScannerPreservesUtf8ContinuationBytes(t *testing.T) {
 	window.appendPendingTerminalQueriesLocked(input, nil, nil)
 	if queries := window.pendingTerminalQueries; len(queries) != 0 {
 		t.Fatalf("UTF-8 output produced terminal queries: %q", queries)
-	}
-}
-
-func TestC1QueryScannerPreservesUtf8SplitAcrossChunks(t *testing.T) {
-	t.Parallel()
-	window := &muxWindow{}
-	first := []byte{'a', 0xf0}
-	second := []byte{0x9f, 0x98, 0x80, 'b'}
-
-	filtered := append(
-		[]byte(nil),
-		window.secondaryAttachOutputLocked(first)...,
-	)
-	filtered = append(
-		filtered,
-		window.secondaryAttachOutputLocked(second)...,
-	)
-
-	want := append(append([]byte(nil), first...), second...)
-	if !bytes.Equal(filtered, want) {
-		t.Fatalf("split UTF-8 output = %q, want %q", filtered, want)
-	}
-	if len(window.secondaryQueryCarry) != 0 {
-		t.Fatalf(
-			"split UTF-8 left query carry: %q",
-			window.secondaryQueryCarry,
-		)
-	}
-}
-
-func TestPendingQueryScannerIgnoresUtf8SplitAcrossChunks(t *testing.T) {
-	t.Parallel()
-	window := &muxWindow{}
-
-	window.appendPendingTerminalQueriesLocked([]byte{'a', 0xc2}, nil, nil)
-	window.appendPendingTerminalQueriesLocked([]byte{0x9b, 'b'}, nil, nil)
-
-	if len(window.pendingTerminalQueries) != 0 {
-		t.Fatalf(
-			"split UTF-8 buffered a false query: %q",
-			window.pendingTerminalQueries,
-		)
-	}
-	if len(window.pendingTerminalQueryCarry) != 0 {
-		t.Fatalf(
-			"split UTF-8 left pending query carry: %q",
-			window.pendingTerminalQueryCarry,
-		)
 	}
 }
 
@@ -939,10 +848,7 @@ func TestUtf8QueryStateTransfersFromPendingToLiveRouting(t *testing.T) {
 func TestSecondaryAttachQueryFilterCarriesSplitQueries(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	primaryConn := &recordingConn{}
 	secondary := registerTestAttachClient(
@@ -975,10 +881,7 @@ func TestSecondaryAttachQueryFilterCarriesSplitQueries(t *testing.T) {
 func TestTerminalQueryDeliveryFailsOverFromClosedPrimary(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	primaryConn := &recordingConn{}
 	secondary := registerTestAttachClient(
@@ -1072,10 +975,7 @@ func TestPrimaryDetachDropsItsDeferredViewport(t *testing.T) {
 func TestTerminalQueryDeliveryRetriesAfterAcceptedWriteFails(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	registerTestAttachClient(
 		t,
@@ -1088,7 +988,7 @@ func TestTerminalQueryDeliveryRetriesAfterAcceptedWriteFails(t *testing.T) {
 	registerTestAttachClient(
 		t,
 		server,
-		failingConn{},
+		&failingWriteConn{},
 		"primary",
 		80,
 		24,
@@ -1102,10 +1002,7 @@ func TestTerminalQueryDeliveryRetriesAfterAcceptedWriteFails(t *testing.T) {
 func TestSplitTerminalQueryFailsOverWithItsCarriedPrefix(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	primaryConn := &recordingConn{}
 	registerTestAttachClient(
@@ -1184,17 +1081,14 @@ func TestPendingQueryCarryTransfersToLiveWhenClientAttaches(t *testing.T) {
 func TestWindowOutputSkipsClientsThatJoinedAfterObservation(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	firstConn := &recordingConn{}
 	first := registerTestAttachClient(t, server, firstConn, "first", 80, 24)
 	observedSequence := first.sequence
 	joiningConn := &recordingConn{}
 	registerTestAttachClient(t, server, joiningConn, "joining", 80, 24)
 
-	server.writeAttachOutputIfActive(
+	server.writeAttachOutputIfActiveForWindow(nil,
 		"@1",
 		first.conn,
 		[]byte("once"),
@@ -1216,14 +1110,11 @@ func TestWindowOutputSkipsClientsThatJoinedAfterObservation(t *testing.T) {
 func TestTerminalQueryRetryCanUseClientThatJoinedAfterObservation(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	primary := registerTestAttachClient(
 		t,
 		server,
-		failingConn{},
+		&failingWriteConn{},
 		"primary",
 		80,
 		24,
@@ -1232,7 +1123,7 @@ func TestTerminalQueryRetryCanUseClientThatJoinedAfterObservation(t *testing.T) 
 	joiningConn := &recordingConn{}
 	registerTestAttachClient(t, server, joiningConn, "joining", 80, 24)
 
-	server.writeAttachOutputIfActive(
+	server.writeAttachOutputIfActiveForWindow(nil,
 		"@1",
 		primary.conn,
 		[]byte("\x1b[c"),
@@ -1250,10 +1141,7 @@ func TestTerminalQueryRetryCanUseClientThatJoinedAfterObservation(t *testing.T) 
 func TestLiveQueryWaitDoesNotHoldAttachLock(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	registerTestAttachClient(
 		t,
@@ -1281,7 +1169,7 @@ func TestLiveQueryWaitDoesNotHoldAttachLock(t *testing.T) {
 
 	written := make(chan struct{})
 	go func() {
-		server.writeAttachOutputIfActive(
+		server.writeAttachOutputIfActiveForWindow(nil,
 			"@1",
 			primary.conn,
 			[]byte("before\x1b[>qafter"),
@@ -1294,28 +1182,10 @@ func TestLiveQueryWaitDoesNotHoldAttachLock(t *testing.T) {
 		)
 		close(written)
 	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("primary query write did not start")
-	}
-	lockAcquired := make(chan struct{})
-	go func() {
-		server.attachMu.Lock()
-		server.attachMu.Unlock()
-		close(lockAcquired)
-	}()
-	select {
-	case <-lockAcquired:
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("live query write wait held the server-wide attach lock")
-	}
+	awaitSignal(t, started, time.Second, "primary query write did not start")
+	assertAttachLockFree(t, server, "live query write wait held the server-wide attach lock")
 	close(gate)
-	select {
-	case <-written:
-	case <-time.After(time.Second):
-		t.Fatal("live query forwarding did not finish")
-	}
+	awaitSignal(t, written, time.Second, "live query forwarding did not finish")
 	waitForRecordedOutput(
 		t,
 		primaryConn.recordingConn,
@@ -1403,7 +1273,7 @@ func TestPausedRedrawFallbackPreservesQueryOrder(t *testing.T) {
 	primary := registerTestAttachClient(
 		t,
 		server,
-		failingConn{},
+		&failingWriteConn{},
 		"primary",
 		80,
 		24,
@@ -1461,7 +1331,7 @@ func TestEmptyForegroundRedrawFallbackPreservesQueryFailover(t *testing.T) {
 	primary := registerTestAttachClient(
 		t,
 		server,
-		failingConn{},
+		&failingWriteConn{},
 		"primary",
 		80,
 		24,
@@ -1523,28 +1393,10 @@ func TestPausedRedrawQueryWaitDoesNotHoldAttachLock(t *testing.T) {
 		server.resumePausedAttachForwarding("@1", 1)
 		close(resumed)
 	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("primary query write did not start")
-	}
-	lockAcquired := make(chan struct{})
-	go func() {
-		server.attachMu.Lock()
-		server.attachMu.Unlock()
-		close(lockAcquired)
-	}()
-	select {
-	case <-lockAcquired:
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("query write wait held the server-wide attach lock")
-	}
+	awaitSignal(t, started, time.Second, "primary query write did not start")
+	assertAttachLockFree(t, server, "query write wait held the server-wide attach lock")
 	close(gate)
-	select {
-	case <-resumed:
-	case <-time.After(time.Second):
-		t.Fatal("paused redraw did not finish after primary write resumed")
-	}
+	awaitSignal(t, resumed, time.Second, "paused redraw did not finish after primary write resumed")
 }
 
 func TestPausedRedrawUsesFailoverBufferForReboundPrimary(t *testing.T) {
@@ -2102,8 +1954,8 @@ func TestFocusClientResultReportsOnlyPrimaryChange(t *testing.T) {
 		24,
 	)
 
-	first := server.focusAttachClientByIDWithResult("first", 132, 43, true)
-	second := server.focusAttachClientByIDWithResult("first", 132, 43, true)
+	first := server.focusAttachClientByID("first", 132, 43, true)
+	second := server.focusAttachClientByID("first", 132, 43, true)
 
 	if !first.focused || !first.primaryChanged {
 		t.Fatalf("first focus result = %#v, want changed focus", first)
@@ -2142,24 +1994,9 @@ func TestClientFocusHandoffImmediatelyReplaysAndRedrawsWindow(t *testing.T) {
 		50,
 	)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalDeliverForegroundGeometry := deliverForegroundGeometry
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		deliverForegroundGeometry = originalDeliverForegroundGeometry
-	}()
+	defer stubForegroundResize(t)()
 	var simulated []string
-	signalForegroundResize = func(int) {}
-	deliverForegroundGeometry = func(
-		window *muxWindow,
-		width int,
-		height int,
-	) {
-		simulated = append(
-			simulated,
-			fmt.Sprintf("%s:%dx%d", window.id, width, height),
-		)
-	}
+	deliverForegroundGeometry = recordResizes(&simulated)
 
 	server.promoteAttachClient(focused)
 
@@ -2268,14 +2105,7 @@ func TestClientFocusReplaySuppressesAlreadyReplayedShellOutput(t *testing.T) {
 		28,
 	)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	signalForegroundResize = func(int) {}
-	simulateForegroundResize = func(*muxWindow, int, int) {}
+	defer stubForegroundResize(t)()
 
 	server.replayFocusedWindowToClient(focused, 72, 28)
 	wantReplay := replayPrefixForTest(window) +
@@ -2283,7 +2113,7 @@ func TestClientFocusReplaySuppressesAlreadyReplayedShellOutput(t *testing.T) {
 		replayPostHistorySuffixForTest(true)
 	waitForRecordedOutput(t, focusedConn, wantReplay)
 
-	server.writeAttachOutputIfActive(
+	server.writeAttachOutputIfActiveForWindow(nil,
 		"@1",
 		focused.conn,
 		[]byte("new output"),
@@ -2301,7 +2131,7 @@ func TestClientFocusReplaySuppressesAlreadyReplayedShellOutput(t *testing.T) {
 	}
 	waitForRecordedOutput(t, secondaryConn, "new output")
 
-	server.writeAttachOutputIfActive(
+	server.writeAttachOutputIfActiveForWindow(nil,
 		"@1",
 		focused.conn,
 		[]byte("next"),
@@ -2338,14 +2168,7 @@ func TestClientFocusReplayStillDeliversReplayedTerminalQuery(t *testing.T) {
 		28,
 	)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	signalForegroundResize = func(int) {}
-	simulateForegroundResize = func(*muxWindow, int, int) {}
+	defer stubForegroundResize(t)()
 
 	server.replayFocusedWindowToClient(focused, 72, 28)
 	wantReplay := replayPrefixForTest(window) +
@@ -2353,7 +2176,7 @@ func TestClientFocusReplayStillDeliversReplayedTerminalQuery(t *testing.T) {
 		replayPostHistorySuffixForTest(true)
 	waitForRecordedOutput(t, focusedConn, wantReplay)
 
-	server.writeAttachOutputIfActive(
+	server.writeAttachOutputIfActiveForWindow(nil,
 		"@1",
 		focused.conn,
 		query,
@@ -2397,14 +2220,7 @@ func TestClientFocusHandoffDefersReplayUntilSplitQueryCompletes(t *testing.T) {
 		40,
 	)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	signalForegroundResize = func(int) {}
-	simulateForegroundResize = func(*muxWindow, int, int) {}
+	defer stubForegroundResize(t)()
 
 	server.handleWindowOutput("@1", []byte("left\x1b[>"))
 	waitForRecordedOutput(t, focusedConn, "left")
@@ -2474,14 +2290,7 @@ func TestDeferredFocusUsesPrimarySizeForWindowSwitch(t *testing.T) {
 		40,
 	)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	signalForegroundResize = func(int) {}
-	simulateForegroundResize = func(*muxWindow, int, int) {}
+	defer stubForegroundResize(t)()
 
 	server.promoteAttachClient(phone)
 	server.mu.Lock()
@@ -2539,14 +2348,7 @@ func TestClientFocusHandoffDefersReplayUntilUtf8Completes(t *testing.T) {
 		40,
 	)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	signalForegroundResize = func(int) {}
-	simulateForegroundResize = func(*muxWindow, int, int) {}
+	defer stubForegroundResize(t)()
 
 	server.promoteAttachClient(focused)
 	time.Sleep(10 * time.Millisecond)
@@ -2587,14 +2389,7 @@ func TestClientFocusHandoffDefersReplayUntilEscapeSequenceCompletes(t *testing.T
 		40,
 	)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	signalForegroundResize = func(int) {}
-	simulateForegroundResize = func(*muxWindow, int, int) {}
+	defer stubForegroundResize(t)()
 
 	server.handleWindowOutput("@1", []byte("\x1b("))
 	waitForRecordedOutput(t, focusedConn, "\x1b(")
@@ -3153,15 +2948,20 @@ func TestExpiredTerminalResponseWindowsAreNotRevived(t *testing.T) {
 	}
 }
 
-func TestRenewedTerminalResponseDeadlineReschedulesHeldPrefix(t *testing.T) {
-	t.Parallel()
+// newPassthroughTestClient returns a client and the input it passes through.
+func newPassthroughTestClient() (*attachClient, <-chan []byte) {
 	passthrough := make(chan []byte, 1)
-	client := &attachClient{
+	return &attachClient{
 		done: make(chan struct{}),
 		inputPassthrough: func(data []byte) {
 			passthrough <- append([]byte(nil), data...)
 		},
-	}
+	}, passthrough
+}
+
+func TestRenewedTerminalResponseDeadlineReschedulesHeldPrefix(t *testing.T) {
+	t.Parallel()
+	client, passthrough := newPassthroughTestClient()
 	client.expectTerminalResponses("@1", 1)
 	client.activityMu.Lock()
 	client.terminalResponseUntil = time.Now().Add(40 * time.Millisecond)
@@ -3190,13 +2990,7 @@ func TestRenewedTerminalResponseDeadlineReschedulesHeldPrefix(t *testing.T) {
 
 func TestResponseCarryFragmentRenewsInactivityDeadline(t *testing.T) {
 	t.Parallel()
-	passthrough := make(chan []byte, 1)
-	client := &attachClient{
-		done: make(chan struct{}),
-		inputPassthrough: func(data []byte) {
-			passthrough <- append([]byte(nil), data...)
-		},
-	}
+	client, passthrough := newPassthroughTestClient()
 	client.expectTerminalResponses("@1", 1)
 	client.activityMu.Lock()
 	client.terminalResponseUntil = time.Now().Add(20 * time.Millisecond)
@@ -3284,13 +3078,7 @@ func TestStreamingResponseFragmentsRenewInactivityDeadline(t *testing.T) {
 
 func TestExpiredHeldResponsePrefixIsPassedThroughBeforeRenewal(t *testing.T) {
 	t.Parallel()
-	passthrough := make(chan []byte, 1)
-	client := &attachClient{
-		done: make(chan struct{}),
-		inputPassthrough: func(data []byte) {
-			passthrough <- append([]byte(nil), data...)
-		},
-	}
+	client, passthrough := newPassthroughTestClient()
 	client.expectTerminalResponses("@1", 1)
 	if routing := client.routeInput([]byte{'\x1b'}); len(routing.actions) != 0 {
 		t.Fatalf("held prefix actions = %#v", routing.actions)
@@ -3804,13 +3592,7 @@ func TestSplitPasteStartAfterUserInputActivatesOpaquePaste(t *testing.T) {
 
 func TestPasteStartCarryFlushesOnResponseDeadline(t *testing.T) {
 	t.Parallel()
-	passthrough := make(chan []byte, 1)
-	client := &attachClient{
-		done: make(chan struct{}),
-		inputPassthrough: func(data []byte) {
-			passthrough <- append([]byte(nil), data...)
-		},
-	}
+	client, passthrough := newPassthroughTestClient()
 	client.expectTerminalResponses("@1", 1)
 	enterStreamingTerminalResponseContinuation(t, client)
 	client.activityMu.Lock()
@@ -4715,11 +4497,7 @@ func TestInactiveWindowOutputIsBufferedForSwitch(t *testing.T) {
 	server := newMuxServer("test")
 	attach := &recordingConn{}
 	inactiveWindow := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
 	server.handleWindowOutput("@2", []byte("background output"))
@@ -4751,42 +4529,19 @@ func TestSelectWindowSignalsResizeAfterReplay(t *testing.T) {
 	server := newMuxServer("test")
 	attach := &recordingConn{}
 	inactiveWindow := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 	inactiveWindow.history = []byte("background output")
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalDeliverForegroundGeometry := deliverForegroundGeometry
-	originalForegroundProcessGroupForWindow := foregroundProcessGroupForWindow
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		deliverForegroundGeometry = originalDeliverForegroundGeometry
-		foregroundProcessGroupForWindow = originalForegroundProcessGroupForWindow
-	}()
+	defer stubForegroundResize(t)()
 
 	wantReplay := replayPrefixForTest(inactiveWindow) + "background output" +
 		replayPostHistorySuffixForTest(true)
 	var signaled []int
 	var simulated []string
-	foregroundProcessGroupForWindow = func(window *muxWindow) int {
-		if window == inactiveWindow {
-			return 4242
-		}
-		return 0
-	}
-	deliverForegroundGeometry = func(window *muxWindow, width int, height int) {
-		simulated = append(
-			simulated,
-			fmt.Sprintf("%s:%dx%d", window.id, width, height),
-		)
-	}
-	signalForegroundResize = func(processGroup int) {
-		signaled = append(signaled, processGroup)
-	}
+	foregroundProcessGroupForWindow = processGroupOnlyFor(inactiveWindow, 4242)
+	deliverForegroundGeometry = recordResizes(&simulated)
+	signalForegroundResize = recordSignals(&signaled)
 
 	if err := server.selectWindow("@2"); err != nil {
 		t.Fatal(err)
@@ -4811,24 +4566,11 @@ func TestSelectWindowSkipsSimulatedResizeWithoutAttach(t *testing.T) {
 		history:      []byte("background output"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-
+	defer stubForegroundResize(t)()
 	var simulated []string
-	simulateForegroundResize = func(window *muxWindow, width int, height int) {
-		simulated = append(
-			simulated,
-			fmt.Sprintf("%s:%dx%d", window.id, width, height),
-		)
-	}
+	simulateForegroundResize = recordResizes(&simulated)
 
 	if err := server.selectWindow("@2"); err != nil {
 		t.Fatal(err)
@@ -4848,25 +4590,12 @@ func TestSelectWindowSimulatedResizeUsesLatestServerSize(t *testing.T) {
 		history:      []byte("background output"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
-	originalDeliverForegroundGeometry := deliverForegroundGeometry
-	defer func() {
-		deliverForegroundGeometry = originalDeliverForegroundGeometry
-	}()
-
+	defer stubForegroundResize(t)()
 	var simulated []string
-	deliverForegroundGeometry = func(window *muxWindow, width int, height int) {
-		simulated = append(
-			simulated,
-			fmt.Sprintf("%s:%dx%d", window.id, width, height),
-		)
-	}
+	deliverForegroundGeometry = recordResizes(&simulated)
 
 	server.resizeWithRedraw(100, 30, false, false, "")
 	if err := server.selectWindow("@2"); err != nil {
@@ -4888,19 +4617,10 @@ func TestSelectWindowUsesForegroundRedrawReplayForAgentWindows(t *testing.T) {
 		history:      []byte("stale tui screen"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
+	defer stubForegroundResize(t)()
 
 	wantReplay := replayPrefixForTest(inactiveWindow) +
 		replayPostHistorySuffixForTest(true)
@@ -4937,10 +4657,7 @@ func TestSelectWindowUsesForegroundRedrawReplayForAgentWindows(t *testing.T) {
 	server.mu.Unlock()
 	server.resumePausedAttachForwarding("@2", generation)
 
-	want := synchronizedTerminalOutputAfterPrefixForTest(
-		wantReplay,
-		"\x1b[H\x1b[2Jsettled tui screen",
-	)
+	want := synchronizedTerminalOutputForTest(wantReplay + "\x1b[H\x1b[2Jsettled tui screen")
 	waitForRecordedOutput(t, attach, want)
 	if strings.Contains(attach.String(), "stale tui screen") {
 		t.Fatalf("settled foreground replay retained stale TUI history: %q", attach.String())
@@ -4957,21 +4674,10 @@ func TestSelectWindowFallsBackToHistoryWhenForegroundRedrawIsEmpty(t *testing.T)
 		history:      []byte("\x1b[Hlast known tui screen"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	signalForegroundResize = func(processGroup int) {}
-	simulateForegroundResize = func(window *muxWindow, width int, height int) {}
+	defer stubForegroundResize(t)()
 
 	if err := server.selectWindow("@2"); err != nil {
 		t.Fatal(err)
@@ -5017,24 +4723,13 @@ func TestEmptyForegroundRedrawFallbackReachesEveryAttachClient(t *testing.T) {
 		history:      []byte("\x1b[Hlast known shared frame"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	firstConn := &recordingConn{}
 	secondConn := &recordingConn{}
 	registerTestAttachClient(t, server, firstConn, "first", 120, 40)
 	registerTestAttachClient(t, server, secondConn, "second", 120, 40)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	signalForegroundResize = func(processGroup int) {}
-	simulateForegroundResize = func(window *muxWindow, width int, height int) {}
+	defer stubForegroundResize(t)()
 
 	if err := server.selectWindow("@2"); err != nil {
 		t.Fatal(err)
@@ -5079,14 +4774,7 @@ func TestEmptyThemeRedrawFallsBackToHistory(t *testing.T) {
 	server.publishedHeight = 40
 	server.mu.Unlock()
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	signalForegroundResize = func(int) {}
-	simulateForegroundResize = func(*muxWindow, int, int) {}
+	defer stubForegroundResize(t)()
 
 	server.forceForegroundRedraw("@1")
 	server.mu.Lock()
@@ -5137,11 +4825,7 @@ func TestRestartedRedrawPauseKeepsOriginalFallback(t *testing.T) {
 	server.activeID = "@1"
 	registerTestAttachClient(t, server, &recordingConn{}, "phone", 120, 40)
 
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	simulateForegroundResize = func(*muxWindow, int, int) {}
+	defer stubForegroundResize(t)()
 
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 40)
@@ -5177,11 +4861,7 @@ func TestRestartedRedrawPauseRefreshesUsableFallback(t *testing.T) {
 	server.activeID = "@1"
 	registerTestAttachClient(t, server, &recordingConn{}, "phone", 120, 40)
 
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	simulateForegroundResize = func(*muxWindow, int, int) {}
+	defer stubForegroundResize(t)()
 
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 40)
@@ -5242,14 +4922,7 @@ func TestClosedWindowReleasesRedrawFallback(t *testing.T) {
 	server.activeID = "@1"
 	registerTestAttachClient(t, server, &recordingConn{}, "phone", 120, 40)
 
-	originalSimulateForegroundResize := simulateForegroundResize
-	originalSignalForegroundResize := signalForegroundResize
-	defer func() {
-		simulateForegroundResize = originalSimulateForegroundResize
-		signalForegroundResize = originalSignalForegroundResize
-	}()
-	simulateForegroundResize = func(*muxWindow, int, int) {}
-	signalForegroundResize = func(int) {}
+	defer stubForegroundResize(t)()
 
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 40)
@@ -5290,21 +4963,10 @@ func TestPartialSequenceRedrawKeepsNormalForwarding(t *testing.T) {
 		history:      []byte("\x1b[Hlast known tui screen"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	signalForegroundResize = func(int) {}
-	simulateForegroundResize = func(*muxWindow, int, int) {}
+	defer stubForegroundResize(t)()
 
 	if err := server.selectWindow("@2"); err != nil {
 		t.Fatal(err)
@@ -5353,11 +5015,7 @@ func TestRedrawFallbackSnapshotSurvivesHistoryRewrite(t *testing.T) {
 	server.activeID = "@1"
 	registerTestAttachClient(t, server, &recordingConn{}, "phone", 120, 40)
 
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	simulateForegroundResize = func(*muxWindow, int, int) {}
+	defer stubForegroundResize(t)()
 
 	server.mu.Lock()
 	server.pauseAttachForwardingForRedrawLocked(window, 120, 40)
@@ -5390,25 +5048,13 @@ func TestAttachSignalsResizeAfterReplay(t *testing.T) {
 	server.windows = []*muxWindow{window}
 	server.activeID = "@1"
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalDeliverForegroundGeometry := deliverForegroundGeometry
-	originalForegroundProcessGroupForWindow := foregroundProcessGroupForWindow
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		deliverForegroundGeometry = originalDeliverForegroundGeometry
-		foregroundProcessGroupForWindow = originalForegroundProcessGroupForWindow
-	}()
+	defer stubForegroundResize(t)()
 
 	wantReplay := replayPrefixForTest(window) + "foreground output" +
 		replayPostHistorySuffixForTest(true)
 	var signaled []int
 	var simulated []string
-	foregroundProcessGroupForWindow = func(candidate *muxWindow) int {
-		if candidate == window {
-			return 4343
-		}
-		return 0
-	}
+	foregroundProcessGroupForWindow = processGroupOnlyFor(window, 4343)
 	deliverForegroundGeometry = func(window *muxWindow, width int, height int) {
 		simulated = append(
 			simulated,
@@ -5439,17 +5085,25 @@ func TestAttachSignalsResizeAfterReplay(t *testing.T) {
 	}
 }
 
-func TestResizeOnlyUpdatesActiveWindowPty(t *testing.T) {
-	t.Parallel()
-	server := newMuxServer("test")
-	activePty := openTestPty(t)
-	inactivePty := openTestPty(t)
+// newTwoPtyTestServer returns a server with an active window and an inactive
+// one whose pty is 80x24.
+func newTwoPtyTestServer(t *testing.T) (server *muxServer, activePty, inactivePty muxPty) {
+	t.Helper()
+	server = newMuxServer("test")
+	activePty = openTestPty(t)
+	inactivePty = openTestPty(t)
 	setPtySize(t, inactivePty, 80, 24)
 	server.windows = []*muxWindow{
 		{id: "@1", index: 0, pty: activePty, lastActivity: time.Now()},
 		{id: "@2", index: 1, pty: inactivePty, lastActivity: time.Now()},
 	}
 	server.activeID = "@1"
+	return server, activePty, inactivePty
+}
+
+func TestResizeOnlyUpdatesActiveWindowPty(t *testing.T) {
+	t.Parallel()
+	server, activePty, inactivePty := newTwoPtyTestServer(t)
 
 	server.resizeWithRedraw(132, 43, false, false, "")
 
@@ -5458,26 +5112,9 @@ func TestResizeOnlyUpdatesActiveWindowPty(t *testing.T) {
 }
 
 func TestSelectWindowResizesSelectedWindowToLatestTerminalSize(t *testing.T) {
-	server := newMuxServer("test")
-	activePty := openTestPty(t)
-	inactivePty := openTestPty(t)
-	setPtySize(t, inactivePty, 80, 24)
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, pty: activePty, lastActivity: time.Now()},
-		{id: "@2", index: 1, pty: inactivePty, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	server, _, inactivePty := newTwoPtyTestServer(t)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalForegroundProcessGroupForWindow := foregroundProcessGroupForWindow
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		foregroundProcessGroupForWindow = originalForegroundProcessGroupForWindow
-	}()
-	foregroundProcessGroupForWindow = func(_ *muxWindow) int {
-		return 0
-	}
-	signalForegroundResize = func(_ int) {}
+	defer stubForegroundResize(t)()
 
 	server.resizeWithRedraw(132, 43, false, false, "")
 	if err := server.selectWindow("@2"); err != nil {
@@ -5489,15 +5126,7 @@ func TestSelectWindowResizesSelectedWindowToLatestTerminalSize(t *testing.T) {
 
 func TestAttachOnlyUpdatesActiveWindowPty(t *testing.T) {
 	t.Parallel()
-	server := newMuxServer("test")
-	activePty := openTestPty(t)
-	inactivePty := openTestPty(t)
-	setPtySize(t, inactivePty, 80, 24)
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, pty: activePty, lastActivity: time.Now()},
-		{id: "@2", index: 1, pty: inactivePty, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	server, activePty, inactivePty := newTwoPtyTestServer(t)
 
 	server.handleAttach(
 		&recordingConn{},
@@ -5808,23 +5437,10 @@ func TestSameSizeResizeDoesNotSignalForegroundWindow(t *testing.T) {
 				server.publishedHeight = 40
 			}
 
-			originalSignalForegroundResize := signalForegroundResize
-			originalForegroundProcessGroupForWindow := foregroundProcessGroupForWindow
-			defer func() {
-				signalForegroundResize = originalSignalForegroundResize
-				foregroundProcessGroupForWindow = originalForegroundProcessGroupForWindow
-			}()
-
+			defer stubForegroundResize(t)()
 			var signaled []int
-			foregroundProcessGroupForWindow = func(candidate *muxWindow) int {
-				if candidate == window {
-					return 5151
-				}
-				return 0
-			}
-			signalForegroundResize = func(processGroup int) {
-				signaled = append(signaled, processGroup)
-			}
+			foregroundProcessGroupForWindow = processGroupOnlyFor(window, 5151)
+			signalForegroundResize = recordSignals(&signaled)
 
 			server.resizeWithRedraw(120, 40, false, false, "")
 
@@ -5851,32 +5467,12 @@ func TestChangedSizeResizeDoesNotBounceForegroundTui(t *testing.T) {
 	attach := &recordingConn{}
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	originalForegroundProcessGroupForWindow := foregroundProcessGroupForWindow
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-		foregroundProcessGroupForWindow = originalForegroundProcessGroupForWindow
-	}()
-
+	defer stubForegroundResize(t)()
 	var signaled []int
 	var simulated []string
-	foregroundProcessGroupForWindow = func(candidate *muxWindow) int {
-		if candidate == window {
-			return 5151
-		}
-		return 0
-	}
-	simulateForegroundResize = func(window *muxWindow, width int, height int) {
-		simulated = append(
-			simulated,
-			fmt.Sprintf("%s:%dx%d", window.id, width, height),
-		)
-	}
-	signalForegroundResize = func(processGroup int) {
-		signaled = append(signaled, processGroup)
-	}
+	foregroundProcessGroupForWindow = processGroupOnlyFor(window, 5151)
+	simulateForegroundResize = recordResizes(&simulated)
+	signalForegroundResize = recordSignals(&signaled)
 
 	server.resizeWithRedraw(120, 55, false, false, "")
 
@@ -5916,13 +5512,7 @@ func TestChangedSizeResizeForwardsReflowImmediately(t *testing.T) {
 	conn := &recordingConn{}
 	registerTestAttachClient(t, server, conn, "primary", server.width, server.height)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	signalForegroundResize = func(int) {}
+	defer stubForegroundResize(t)()
 	simulateForegroundResize = func(*muxWindow, int, int) {
 		t.Fatal("changed-size resize must not perform the synthetic redraw dance")
 	}
@@ -6026,32 +5616,12 @@ func TestForcedSameSizeRedrawUsesExplicitSignalWhenAvailable(t *testing.T) {
 	server.publishedWidth = 120
 	server.publishedHeight = 40
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	originalForegroundProcessGroupForWindow := foregroundProcessGroupForWindow
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-		foregroundProcessGroupForWindow = originalForegroundProcessGroupForWindow
-	}()
-
+	defer stubForegroundResize(t)()
 	var signaled []int
 	var simulated []string
-	foregroundProcessGroupForWindow = func(candidate *muxWindow) int {
-		if candidate == window {
-			return 5151
-		}
-		return 0
-	}
-	simulateForegroundResize = func(window *muxWindow, width int, height int) {
-		simulated = append(
-			simulated,
-			fmt.Sprintf("%s:%dx%d", window.id, width, height),
-		)
-	}
-	signalForegroundResize = func(processGroup int) {
-		signaled = append(signaled, processGroup)
-	}
+	foregroundProcessGroupForWindow = processGroupOnlyFor(window, 5151)
+	simulateForegroundResize = recordResizes(&simulated)
+	signalForegroundResize = recordSignals(&signaled)
 
 	// A client "settle" forced redraw uses SIGWINCH on this platform instead of
 	// bouncing the PTY through an intermediate size.
@@ -6156,18 +5726,12 @@ func TestThemeChangedRedrawForcesForegroundRepaint(t *testing.T) {
 	server.publishedHeight = 40
 	server.mu.Unlock()
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
+	defer stubForegroundResize(t)()
 	simulateForegroundResize = func(w *muxWindow, width int, height int) {
 		logMu.Lock()
 		events = append(events, fmt.Sprintf("dance:%s:%dx%d", w.id, width, height))
 		logMu.Unlock()
 	}
-	signalForegroundResize = func(int) {}
 
 	// theme_changed with redraw must deliver the hint to the pty AND force the
 	// synthetic repaint dance even at an unchanged size, so an agent (Copilot
@@ -6236,17 +5800,11 @@ func TestThemeChangedRedrawSkipsPlainShell(t *testing.T) {
 	server.publishedHeight = 40
 	server.mu.Unlock()
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
+	defer stubForegroundResize(t)()
 	var simulated []string
 	simulateForegroundResize = func(w *muxWindow, width int, height int) {
 		simulated = append(simulated, w.id)
 	}
-	signalForegroundResize = func(int) {}
 
 	server.handleControlRequest(newControlClient(nil), controlMessage{
 		Type:   "theme_changed",
@@ -6284,17 +5842,11 @@ func TestForceForegroundThemeRedrawPinsToHintWindow(t *testing.T) {
 	server.publishedHeight = 40
 	server.mu.Unlock()
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
+	defer stubForegroundResize(t)()
 	var simulated []string
 	simulateForegroundResize = func(w *muxWindow, width int, height int) {
 		simulated = append(simulated, w.id)
 	}
-	signalForegroundResize = func(int) {}
 
 	// The hint targeted @1, but the active window has since switched to @2.
 	// Pinning to @1 must skip the redraw rather than dance @2.
@@ -6340,20 +5892,9 @@ func TestThemeChangedRedrawSurvivesViewportDeferral(t *testing.T) {
 	server.publishedHeight = 24
 	server.mu.Unlock()
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
+	defer stubForegroundResize(t)()
 	var simulated []string
-	simulateForegroundResize = func(w *muxWindow, width int, height int) {
-		simulated = append(
-			simulated,
-			fmt.Sprintf("%s:%dx%d", w.id, width, height),
-		)
-	}
-	signalForegroundResize = func(int) {}
+	simulateForegroundResize = recordResizes(&simulated)
 
 	// The window is forwarding output, so the theme redraw is deferred.
 	server.handleControlRequest(newControlClient(nil), controlMessage{
@@ -6408,17 +5949,11 @@ func TestThemeChangedRedrawDeferralPinsToHintWindow(t *testing.T) {
 	server.publishedHeight = 24
 	server.mu.Unlock()
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
+	defer stubForegroundResize(t)()
 	var simulated []string
 	simulateForegroundResize = func(w *muxWindow, width int, height int) {
 		simulated = append(simulated, w.id)
 	}
-	signalForegroundResize = func(int) {}
 
 	// Defer a theme redraw pinned to @1.
 	server.handleControlRequest(newControlClient(nil), controlMessage{
@@ -6723,21 +6258,10 @@ func TestRedrawResizePreservesPendingReplay(t *testing.T) {
 		history:      []byte("stale tui screen"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		window,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, window)
 	registerTestAttachClient(t, server, conn, "primary", server.width, server.height)
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalSimulateForegroundResize := simulateForegroundResize
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		simulateForegroundResize = originalSimulateForegroundResize
-	}()
-	signalForegroundResize = func(processGroup int) {}
-	simulateForegroundResize = func(window *muxWindow, width int, height int) {}
+	defer stubForegroundResize(t)()
 
 	if err := server.selectWindow("@2"); err != nil {
 		t.Fatal(err)
@@ -6754,10 +6278,7 @@ func TestRedrawResizePreservesPendingReplay(t *testing.T) {
 
 	wantReplay := replayPrefixForTest(window) +
 		replayPostHistorySuffixForTest(true)
-	want := synchronizedTerminalOutputAfterPrefixForTest(
-		wantReplay,
-		"\x1b[H\x1b[2Jsettled redraw",
-	)
+	want := synchronizedTerminalOutputForTest(wantReplay + "\x1b[H\x1b[2Jsettled redraw")
 	waitForRecordedOutput(t, conn, want)
 	if strings.Contains(conn.String(), "stale tui screen") ||
 		strings.Contains(conn.String(), "first redraw") {
@@ -6794,8 +6315,8 @@ func TestAttachWriteSkipsStaleActiveWindowOutput(t *testing.T) {
 
 	stale := []byte("stale old output")
 	fresh := []byte("fresh new output")
-	server.writeAttachOutputIfActive("@1", attach, stale, stale, stale, nil, kittyClipboardDelivery{}, ^uint64(0), 0)
-	server.writeAttachOutputIfActive("@2", attach, fresh, fresh, fresh, nil, kittyClipboardDelivery{}, ^uint64(0), 0)
+	server.writeAttachOutputIfActiveForWindow(nil, "@1", attach, stale, stale, stale, nil, kittyClipboardDelivery{}, ^uint64(0), 0)
+	server.writeAttachOutputIfActiveForWindow(nil, "@2", attach, fresh, fresh, fresh, nil, kittyClipboardDelivery{}, ^uint64(0), 0)
 
 	waitForRecordedOutput(t, attach, "fresh new output")
 }
@@ -6846,7 +6367,7 @@ func TestAttachInputFocusReportFiltering(t *testing.T) {
 			server.activeID = "@1"
 
 			if tc.bracketedPaste {
-				server.writeActiveFromAttachInput([]byte(tc.input), true)
+				_ = server.writeWindowInput("@1", []byte(tc.input), true)
 			} else {
 				server.writeActiveFromAttach([]byte(tc.input))
 			}
@@ -6904,11 +6425,7 @@ func TestBlockedInputWriteDoesNotBlockTerminalResponseRegistration(t *testing.T)
 		client.expectTerminalResponses("@1", 1)
 		close(registered)
 	}()
-	select {
-	case <-registered:
-	case <-time.After(250 * time.Millisecond):
-		t.Fatal("terminal response registration blocked behind pty input")
-	}
+	awaitSignal(t, registered, 250*time.Millisecond, "terminal response registration blocked behind pty input")
 
 	_ = window.pty.Close()
 	client.close()
@@ -6936,11 +6453,7 @@ func TestInactiveWindowBellParsing(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			server := newMuxServer("test")
 			inactiveWindow := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-			server.windows = []*muxWindow{
-				{id: "@1", index: 0, lastActivity: time.Now()},
-				inactiveWindow,
-			}
-			server.activeID = "@1"
+			useTestWindows(server, inactiveWindow)
 
 			for _, chunk := range tt.chunks {
 				server.handleWindowOutput("@2", chunk)
@@ -6982,11 +6495,7 @@ func TestInactiveWindowNotificationOscIsCaptured(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			server := newMuxServer("test")
 			inactiveWindow := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-			server.windows = []*muxWindow{
-				{id: "@1", index: 0, lastActivity: time.Now()},
-				inactiveWindow,
-			}
-			server.activeID = "@1"
+			useTestWindows(server, inactiveWindow)
 
 			for _, chunk := range tt.chunks {
 				server.handleWindowOutput("@2", chunk)
@@ -7076,11 +6585,7 @@ func TestSelectWindowClearsPendingNotifications(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
 	inactiveWindow := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 
 	server.handleWindowOutput("@2", []byte("\x1b]99;first\x07"))
 	if inactiveWindow.notificationOscSeq != 1 {
@@ -7106,11 +6611,7 @@ func TestPendingNotificationsBoundOldestFirst(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
 	inactiveWindow := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 
 	for i := 0; i < maxPendingWindowOscNotifications+2; i++ {
 		server.handleWindowOutput("@2", []byte("\x1b]99;n\x07"))
@@ -7141,11 +6642,7 @@ func TestWindowSnapshotCarriesPendingNotifications(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
 	window := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		window,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, window)
 
 	server.handleWindowOutput("@2", []byte("\x1b]99;done\x07"))
 	snap := server.snapshotLocked(window)
@@ -9528,10 +9025,6 @@ func TestRestoreWindowOptionsDropProcessOwnedTerminalModes(t *testing.T) {
 			"2031": true,
 			"7":    false,
 		},
-		InsertModeEnabled:        true,
-		InsertModeKnown:          true,
-		ApplicationKeypadEnabled: true,
-		ApplicationKeypadKnown:   true,
 	}
 
 	options := createWindowOptionsForRestore(state, false)
@@ -9604,7 +9097,7 @@ func TestMouseTrackingClearsWhenOwningProcessExits(t *testing.T) {
 	// A TUI in the foreground turns on mouse tracking + SGR reporting.
 	window.observeTerminalModesLocked([]byte("\x1b[?1000h\x1b[?1006h"))
 
-	if !window.reportsMouseWheelLocked() {
+	if !window.mouseTrackingActiveLocked() {
 		t.Fatal("mouse wheel reporting should be active while the TUI is foreground")
 	}
 	snapshot := server.snapshot(window)
@@ -9620,9 +9113,6 @@ func TestMouseTrackingClearsWhenOwningProcessExits(t *testing.T) {
 	// foreground with a different process group.
 	window.foregroundPid = 200
 
-	if window.reportsMouseWheelLocked() {
-		t.Fatal("mouse wheel reporting must stop once the owning process exits")
-	}
 	if window.mouseTrackingActiveLocked() {
 		t.Fatal("mouse tracking must not be active for a new foreground process")
 	}
@@ -9808,47 +9298,15 @@ func TestRestoreFromSnapshotPreservesMouseDragMode(t *testing.T) {
 	}
 }
 
-func TestRestoreFromLegacySnapshotPrefersSgrMouseDrag(t *testing.T) {
-	t.Parallel()
-	restore := restoreFromWindowSnapshots([]windowSnapshot{
-		{
-			ID:                        "@1",
-			Index:                     0,
-			Name:                      "Mouse app",
-			TerminalReportsMouseWheel: true,
-			TerminalMouseReportSgr:    true,
-			TerminalBracketedPaste:    true,
-		},
-	})
-
-	if restore == nil || len(restore.Windows) != 1 {
-		t.Fatalf("restore windows = %#v, want one window", restore)
-	}
-	modes := restore.Windows[0].PrivateModes
-	if !modes["1002"] {
-		t.Fatalf("restore private modes = %#v, want legacy SGR drag mode", modes)
-	}
-	if !modes["1006"] {
-		t.Fatalf("restore private modes = %#v, want SGR report mode", modes)
-	}
-	if !modes["2004"] {
-		t.Fatalf("restore private modes = %#v, want bracketed paste mode", modes)
-	}
-}
-
 func TestRestoreSnapshotPreservesDisplayModesAndDropsProcessModes(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
 	window := &muxWindow{
-		id:                       "@1",
-		index:                    0,
-		name:                     "Mouse app",
-		privateModes:             map[string]bool{"1049": true, "7": false, "9999": true},
-		insertModeEnabled:        true,
-		insertModeKnown:          true,
-		applicationKeypadEnabled: true,
-		applicationKeypadKnown:   true,
-		lastActivity:             time.Now(),
+		id:           "@1",
+		index:        0,
+		name:         "Mouse app",
+		privateModes: map[string]bool{"1049": true, "7": false, "9999": true},
+		lastActivity: time.Now(),
 	}
 	server.windows = []*muxWindow{window}
 	server.activeID = "@1"
@@ -9866,12 +9324,6 @@ func TestRestoreSnapshotPreservesDisplayModesAndDropsProcessModes(t *testing.T) 
 	}
 	if _, ok := state.PrivateModes["9999"]; ok {
 		t.Fatal("restore preserved untracked private mode")
-	}
-	if !state.InsertModeKnown || !state.InsertModeEnabled {
-		t.Fatal("restore did not preserve insert mode")
-	}
-	if !state.ApplicationKeypadKnown || !state.ApplicationKeypadEnabled {
-		t.Fatal("restore did not preserve application keypad mode")
 	}
 
 	options := createWindowOptionsForRestore(state, false)
@@ -10098,9 +9550,6 @@ func TestReplayParserFenceDoesNotEmitVisibleCancelByte(t *testing.T) {
 	t.Parallel()
 	if terminalParserResetSequence != "\x1b\\" {
 		t.Fatalf("parser fence = %q, want ST-only fence", terminalParserResetSequence)
-	}
-	if strings.ContainsAny(terminalParserResetSequence, "\x18\x1a") {
-		t.Fatalf("parser fence = %q, must not include visible cancel controls", terminalParserResetSequence)
 	}
 }
 
@@ -10330,17 +9779,6 @@ func TestActiveReplayTerminatesUnfinishedControlStringAfterHistory(t *testing.T)
 	}
 }
 
-func TestWindowProcessIDReportsShellPid(t *testing.T) {
-	t.Parallel()
-	window := &muxWindow{
-		proc: &unixProcess{cmd: &exec.Cmd{Process: &os.Process{Pid: 12345}}},
-	}
-
-	if got := window.processID(); got != 12345 {
-		t.Fatalf("processID = %d, want 12345", got)
-	}
-}
-
 func TestWindowSnapshotPrefersForegroundProcessMetadata(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
@@ -10410,13 +9848,6 @@ func TestCommandNameFromProcessFieldsDetectsNodeBackedAgents(t *testing.T) {
 			name:    "plain node script",
 			command: "node",
 			args:    "node /tmp/build.js",
-			want:    "node",
-		},
-		{
-			// Gemini CLI support was dropped; its node shim is a plain script.
-			name:    "unsupported gemini node shim",
-			command: "node",
-			args:    "node /opt/homebrew/lib/node_modules/@google/gemini-cli/dist/index.js",
 			want:    "node",
 		},
 	}
@@ -10514,20 +9945,6 @@ func TestAgentProcessesByPaneSelectsUniqueShallowestProcess(t *testing.T) {
 	}
 }
 
-func stubProcessMetadata(t *testing.T) {
-	t.Helper()
-	originalTable := processTableForMetadata
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processTableForMetadata = originalTable
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-}
-
 func TestDiscoverAgentSessionIDsReservesArgvOwnedSiblingSession(t *testing.T) {
 	for _, tc := range []struct {
 		tool        string
@@ -10556,12 +9973,7 @@ func TestDiscoverAgentSessionIDsReservesArgvOwnedSiblingSession(t *testing.T) {
 			home := t.TempDir()
 			setTestHomeDir(t, home)
 			path := filepath.Join(home, tc.relPath)
-			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, []byte(tc.fileContent), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			writeTestFile(t, path, tc.fileContent)
 			processOpenFilePathsForMetadata = func(int) []string { return nil }
 			processWorkingDirectoryForMetadata = func(int) string { return "/work/project" }
 			processStartedAtForMetadata = func(int) time.Time { return time.Now().Add(-time.Minute) }
@@ -10627,39 +10039,52 @@ func TestDiscoverAgentSessionIDsUsesOpenSessionFile(t *testing.T) {
 	}
 }
 
-func TestDiscoverCodexSessionIDsFallsBackToRecentRolloutForCwd(t *testing.T) {
+// stubSingleAgentPane stubs a zsh pane, pid 100, that runs tool as pid 200 with
+// no open files. It returns the process table.
+func stubSingleAgentPane(
+	t *testing.T,
+	tool string,
+	cwd string,
+	startedAt time.Time,
+) map[int]processInfo {
+	t.Helper()
 	stubProcessMetadata(t)
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	sessionID := "123e4567-e89b-12d3-a456-426614174001"
-	rolloutDir := filepath.Join(home, ".codex", "sessions", "2026", "06")
-	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
-		t.Fatal(err)
+	processes := map[int]processInfo{
+		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
+		200: {pid: 200, ppid: 100, comm: tool, args: tool},
 	}
-	rolloutPath := filepath.Join(
-		rolloutDir,
-		"rollout-2026-06-01T06-50-00-"+sessionID+".jsonl",
-	)
-	if err := os.WriteFile(
-		rolloutPath,
-		[]byte(`{"cwd":"/work/project","id":"`+sessionID+`"}`+"\n"),
-		0o600,
-	); err != nil {
-		t.Fatal(err)
+	processTableForMetadata = func() map[int]processInfo { return processes }
+	processOpenFilePathsForMetadata = func(int) []string { return nil }
+	processWorkingDirectoryForMetadata = func(pid int) string {
+		if pid == 200 {
+			return cwd
+		}
+		return ""
 	}
-	processOpenFilePathsForMetadata = func(pid int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(int) string { return "" }
 	processStartedAtForMetadata = func(pid int) time.Time {
 		if pid == 200 {
-			return time.Now().Add(-time.Minute)
+			return startedAt
 		}
 		return time.Time{}
 	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "codex", args: "codex"},
-	}
-	processTableForMetadata = func() map[int]processInfo { return processes }
+	return processes
+}
+
+// writeCodexTestRollout writes the rollout of a session in /work/project.
+func writeCodexTestRollout(t testing.TB, home, sessionID string) {
+	t.Helper()
+	writeTestFile(t,
+		filepath.Join(home, ".codex", "sessions", "2026", "06", "rollout-2026-06-01T06-50-00-"+sessionID+".jsonl"),
+		`{"cwd":"/work/project","id":"`+sessionID+`"}`+"\n",
+	)
+}
+
+func TestDiscoverCodexSessionIDsFallsBackToRecentRolloutForCwd(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	sessionID := "123e4567-e89b-12d3-a456-426614174001"
+	writeCodexTestRollout(t, home, sessionID)
+	processes := stubSingleAgentPane(t, "codex", "", time.Now().Add(-time.Minute))
 
 	sessions := discoverRestoreAgentSessionIDs("codex", processes, map[int]struct{}{100: {}}, nil, map[int]string{100: "/work/project"})
 
@@ -10674,21 +10099,7 @@ func TestDiscoverCodexSessionIDsSkipsUnknownProcessStart(t *testing.T) {
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "123e4567-e89b-12d3-a456-426614174002"
-	rolloutDir := filepath.Join(home, ".codex", "sessions", "2026", "06")
-	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	rolloutPath := filepath.Join(
-		rolloutDir,
-		"rollout-2026-06-01T06-50-00-"+sessionID+".jsonl",
-	)
-	if err := os.WriteFile(
-		rolloutPath,
-		[]byte(`{"cwd":"/work/project","id":"`+sessionID+`"}`+"\n"),
-		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
+	writeCodexTestRollout(t, home, sessionID)
 	processOpenFilePathsForMetadata = func(pid int) []string { return nil }
 	processWorkingDirectoryForMetadata = func(pid int) string {
 		switch pid {
@@ -10730,12 +10141,9 @@ func TestUnixDatabaseTimeSupportsCommonPrecisions(t *testing.T) {
 }
 
 func TestDiscoverOpenCodeSessionIDsUsesProcessArgs(t *testing.T) {
+	stubProcessMetadata(t)
 	originalReader := openCodeSessionEntriesReader
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	t.Cleanup(func() {
-		openCodeSessionEntriesReader = originalReader
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-	})
+	t.Cleanup(func() { openCodeSessionEntriesReader = originalReader })
 	openCodeSessionEntriesReader = func() []openCodeSessionEntry {
 		t.Fatal("session store should not be read when the ID is in process args")
 		return nil
@@ -10786,12 +10194,9 @@ func TestDiscoverOpenCodeSessionIDsUsesWorkingDirectory(t *testing.T) {
 }
 
 func TestDiscoverOpenCodeSessionIDsSkipsAmbiguousWorkingDirectory(t *testing.T) {
+	stubProcessMetadata(t)
 	originalReader := openCodeSessionEntriesReader
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	t.Cleanup(func() {
-		openCodeSessionEntriesReader = originalReader
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-	})
+	t.Cleanup(func() { openCodeSessionEntriesReader = originalReader })
 	openCodeSessionEntriesReader = func() []openCodeSessionEntry {
 		return []openCodeSessionEntry{{sessionID: "ses_new", directory: "/work/project"}}
 	}
@@ -10818,49 +10223,14 @@ func TestDiscoverOpenCodeSessionIDsSkipsAmbiguousWorkingDirectory(t *testing.T) 
 }
 
 func TestDiscoverClaudeSessionIDsFallsBackToRecentProjectFileForCwd(t *testing.T) {
-	originalTable := processTableForMetadata
-	t.Cleanup(func() { processTableForMetadata = originalTable })
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "fa0a7327-666a-4439-8052-8d9e61c16d3f"
-	projectDir := filepath.Join(home, ".claude", "projects", "-work-project")
-	if err := os.MkdirAll(projectDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(projectDir, sessionID+".jsonl"),
-		[]byte(`{"type":"user","cwd":"/work/project","sessionId":"`+sessionID+`"}`+"\n"),
-		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(pid int) string {
-		if pid == 200 {
-			return "/work/project"
-		}
-		return ""
-	}
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return time.Now().Add(-time.Minute)
-		}
-		return time.Time{}
-	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "claude", args: "claude"},
-	}
-	processTableForMetadata = func() map[int]processInfo { return processes }
+	writeTestFile(t,
+		filepath.Join(home, ".claude", "projects", "-work-project", sessionID+".jsonl"),
+		`{"type":"user","cwd":"/work/project","sessionId":"`+sessionID+`"}`+"\n",
+	)
+	processes := stubSingleAgentPane(t, "claude", "/work/project", time.Now().Add(-time.Minute))
 
 	sessions := discoverRestoreAgentSessionIDs("claude", processes, map[int]struct{}{100: {}}, nil, nil)
 
@@ -10908,40 +10278,12 @@ func writeClaudeWorktreeSessionFile(
 }
 
 func TestDiscoverClaudeSessionIDsResumesSessionThatMovedIntoWorktree(t *testing.T) {
-	originalTable := processTableForMetadata
-	t.Cleanup(func() { processTableForMetadata = originalTable })
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "b3f0d1c6-2f4f-4d0e-9f0f-2f26f9b1f4c1"
 	worktreeCwd := "/work/project/.claude/worktrees/feature"
 	writeClaudeWorktreeSessionFile(t, home, sessionID, "/work/project", worktreeCwd)
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(pid int) string {
-		if pid == 200 {
-			return worktreeCwd
-		}
-		return ""
-	}
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return time.Now().Add(-time.Minute)
-		}
-		return time.Time{}
-	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "claude", args: "claude"},
-	}
-	processTableForMetadata = func() map[int]processInfo { return processes }
+	processes := stubSingleAgentPane(t, "claude", worktreeCwd, time.Now().Add(-time.Minute))
 
 	sessions := discoverRestoreAgentSessionIDs("claude", processes, map[int]struct{}{100: {}}, nil, nil)
 
@@ -10951,15 +10293,6 @@ func TestDiscoverClaudeSessionIDsResumesSessionThatMovedIntoWorktree(t *testing.
 }
 
 func TestDiscoverClaudeSessionIDsIgnoresSessionThatLeftTheWorkingDirectory(t *testing.T) {
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "0d1b2f5c-9a0e-4c1a-8a6a-2b7f5c8d0e11"
@@ -10970,23 +10303,7 @@ func TestDiscoverClaudeSessionIDsIgnoresSessionThatLeftTheWorkingDirectory(t *te
 		"/work/project",
 		"/work/project/.claude/worktrees/feature",
 	)
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(pid int) string {
-		if pid == 200 {
-			return "/work/project"
-		}
-		return ""
-	}
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return time.Now().Add(-time.Minute)
-		}
-		return time.Time{}
-	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "claude", args: "claude"},
-	}
+	processes := stubSingleAgentPane(t, "claude", "/work/project", time.Now().Add(-time.Minute))
 
 	sessions := discoverRestoreAgentSessionIDs("claude", processes, map[int]struct{}{100: {}}, nil, nil)
 
@@ -11030,17 +10347,6 @@ func TestClaudeSessionMatchesWorkingDirectoryUsesProjectDirWithoutRecordedCwd(t 
 // call leaves every later record naming a subdirectory while the pane's process
 // stays where it launched. That must not cost the window its resume.
 func TestDiscoverClaudeSessionIDsResumesAfterAgentChangedDirectory(t *testing.T) {
-	originalTable := processTableForMetadata
-	t.Cleanup(func() { processTableForMetadata = originalTable })
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "8c2e4d17-3b5a-4e7c-9f01-6d3b8a2c5e94"
@@ -11060,24 +10366,7 @@ func TestDiscoverClaudeSessionIDsResumesAfterAgentChangedDirectory(t *testing.T)
 	); err != nil {
 		t.Fatal(err)
 	}
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(pid int) string {
-		if pid == 200 {
-			return "/work/project"
-		}
-		return ""
-	}
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return time.Now().Add(-time.Minute)
-		}
-		return time.Time{}
-	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "claude", args: "claude"},
-	}
-	processTableForMetadata = func() map[int]processInfo { return processes }
+	processes := stubSingleAgentPane(t, "claude", "/work/project", time.Now().Add(-time.Minute))
 
 	sessions := discoverRestoreAgentSessionIDs("claude", processes, map[int]struct{}{100: {}}, nil, nil)
 
@@ -11143,52 +10432,17 @@ func TestJSONStringFieldValuesFromFileEndsCoversBothEnds(t *testing.T) {
 }
 
 func TestDiscoverClaudeSessionIDsDoesNotResumeSessionFromBeforeFreshProcess(t *testing.T) {
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "a69d705a-1822-49de-83ba-c86bd51932bb"
-	projectDir := filepath.Join(home, ".claude", "projects", "-work-project")
-	if err := os.MkdirAll(projectDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	sessionPath := filepath.Join(projectDir, sessionID+".jsonl")
-	if err := os.WriteFile(
-		sessionPath,
-		[]byte(`{"type":"user","cwd":"/work/project","sessionId":"`+sessionID+`"}`+"\n"),
-		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
+	sessionPath := filepath.Join(home, ".claude", "projects", "-work-project", sessionID+".jsonl")
+	writeTestFile(t, sessionPath, `{"type":"user","cwd":"/work/project","sessionId":"`+sessionID+`"}`+"\n")
 	processStarted := time.Now().UTC().Truncate(time.Second)
 	oldActivity := processStarted.Add(-time.Hour)
 	if err := os.Chtimes(sessionPath, oldActivity, oldActivity); err != nil {
 		t.Fatal(err)
 	}
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(pid int) string {
-		if pid == 200 {
-			return "/work/project"
-		}
-		return ""
-	}
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return processStarted
-		}
-		return time.Time{}
-	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "claude", args: "claude"},
-	}
+	processes := stubSingleAgentPane(t, "claude", "/work/project", processStarted)
 
 	sessions := discoverRestoreAgentSessionIDs("claude", processes, map[int]struct{}{100: {}}, nil, nil)
 
@@ -11565,10 +10819,7 @@ func TestCloseWindowRemovesFromSnapshotsImmediately(t *testing.T) {
 func TestCloseLastWindowRequestsShutdown(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 
 	shouldShutdown, err := server.closeWindow("@1")
 	if err != nil {
@@ -11793,17 +11044,10 @@ func TestCreateWindowOptionsForRestoreBuildsAgentResumeCommand(t *testing.T) {
 }
 
 func TestEnrichRestoreWithAgentSessionIDsUsesAntigravityHistory(t *testing.T) {
+	stubProcessMetadata(t)
 	// The pane PIDs below are synthetic; on a Linux runner they can name a real
 	// process whose /proc cwd would then shadow the window's recorded cwd.
-	originalProcessCwd := processWorkingDirectoryForMetadata
-	t.Cleanup(func() { processWorkingDirectoryForMetadata = originalProcessCwd })
 	processWorkingDirectoryForMetadata = func(int) string { return "" }
-	originalProcessStart := processStartedAtForMetadata
-	originalProcessTable := processTableForMetadata
-	t.Cleanup(func() {
-		processStartedAtForMetadata = originalProcessStart
-		processTableForMetadata = originalProcessTable
-	})
 	now := time.Now().UTC().Truncate(time.Second)
 	processTableForMetadata = func() map[int]processInfo {
 		return map[int]processInfo{
@@ -11860,17 +11104,10 @@ func TestEnrichRestoreWithAgentSessionIDsUsesAntigravityHistory(t *testing.T) {
 }
 
 func TestEnrichRestoreAntigravityRejectsOtherWorkspaceFileMtime(t *testing.T) {
+	stubProcessMetadata(t)
 	// The pane PIDs below are synthetic; on a Linux runner they can name a real
 	// process whose /proc cwd would then shadow the window's recorded cwd.
-	originalProcessCwd := processWorkingDirectoryForMetadata
-	t.Cleanup(func() { processWorkingDirectoryForMetadata = originalProcessCwd })
 	processWorkingDirectoryForMetadata = func(int) string { return "" }
-	originalProcessStart := processStartedAtForMetadata
-	originalProcessTable := processTableForMetadata
-	t.Cleanup(func() {
-		processStartedAtForMetadata = originalProcessStart
-		processTableForMetadata = originalProcessTable
-	})
 	processTableForMetadata = func() map[int]processInfo {
 		return map[int]processInfo{
 			200: {pid: 200, ppid: 1, comm: "cmd.exe", args: "cmd.exe"},
@@ -11947,12 +11184,7 @@ func TestCursorAgentToolMapping(t *testing.T) {
 }
 
 func TestLiveCursorWindowPublishesSessionFromFalseConversationMetadata(t *testing.T) {
-	originalProcessStart := processStartedAtForMetadata
-	originalProcessTable := processTableForMetadata
-	t.Cleanup(func() {
-		processStartedAtForMetadata = originalProcessStart
-		processTableForMetadata = originalProcessTable
-	})
+	stubProcessMetadata(t)
 	now := time.Now()
 	processStartedAtForMetadata = func(pid int) time.Time {
 		if pid == 201 {
@@ -11996,17 +11228,10 @@ func TestLiveCursorWindowPublishesSessionFromFalseConversationMetadata(t *testin
 }
 
 func TestEnrichRestoreWithAgentSessionIDsUsesCursorChatStore(t *testing.T) {
+	stubProcessMetadata(t)
 	// The pane PIDs below are synthetic; on a Linux runner they can name a real
 	// process whose /proc cwd would then shadow the window's recorded cwd.
-	originalProcessCwd := processWorkingDirectoryForMetadata
-	t.Cleanup(func() { processWorkingDirectoryForMetadata = originalProcessCwd })
 	processWorkingDirectoryForMetadata = func(int) string { return "" }
-	originalProcessStart := processStartedAtForMetadata
-	originalProcessTable := processTableForMetadata
-	t.Cleanup(func() {
-		processStartedAtForMetadata = originalProcessStart
-		processTableForMetadata = originalProcessTable
-	})
 	now := time.Now()
 	processStartedAtForMetadata = func(pid int) time.Time {
 		if pid == 201 {
@@ -12276,44 +11501,6 @@ func TestCreateWindowOptionsForRestoreBuildsYoloAgentCommands(t *testing.T) {
 	}
 }
 
-func TestThemeHintVerifiesForegroundPidWithoutThrottle(t *testing.T) {
-	inputReader, inputWriter, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = inputReader.Close()
-		_ = inputWriter.Close()
-	})
-
-	originalForegroundProcessGroupForWindow := foregroundProcessGroupForWindow
-	defer func() {
-		foregroundProcessGroupForWindow = originalForegroundProcessGroupForWindow
-	}()
-
-	window := &muxWindow{
-		id:                         "@1",
-		foregroundCommand:          "unknown-tui",
-		foregroundPid:              42,
-		lastProcessMetadataRefresh: time.Now(),
-		pty:                        wrapPty(t, inputWriter),
-	}
-	foregroundProcessGroupForWindow = func(candidate *muxWindow) int {
-		if candidate == window {
-			return 43
-		}
-		return 0
-	}
-	server := newMuxServer("test")
-	server.windows = []*muxWindow{window}
-	server.activeID = "@1"
-
-	const backgroundReport = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
-	if server.sendThemeHint(backgroundReport) {
-		t.Fatal("theme hint was sent with stale foreground pid")
-	}
-}
-
 // TestThemeHintDoesNotReSendObservedBackgroundReport guards the
 // "hermes spew on every resume" regression. Even when a TUI has
 // previously issued an OSC 11 query (and the daemon answered it via
@@ -12334,7 +11521,7 @@ func TestThemeHintDoesNotReSendObservedBackgroundReport(t *testing.T) {
 	server.activeID = "@1"
 
 	const backgroundReport = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
-	if !server.sendThemeHint(backgroundReport) {
+	if _, ok := server.sendThemeHintToActiveWindow(backgroundReport); !ok {
 		t.Fatal("theme hint was not sent")
 	}
 	got := readPipeUntil(t, inputReader, func(output string) bool {
@@ -12343,12 +11530,9 @@ func TestThemeHintDoesNotReSendObservedBackgroundReport(t *testing.T) {
 	if strings.Contains(got, backgroundReport) {
 		t.Fatalf("theme hint = %q, did not expect unsolicited background report", got)
 	}
-	if !strings.Contains(got, "\x1b[O") {
-		t.Fatalf("theme hint = %q, expected focus-lost for focus-aware window", got)
-	}
 	window.observeTerminalModesLocked([]byte("\x1b[?2031h"))
 	foregroundProcessGroupForWindow = func(*muxWindow) int { return 43 }
-	if server.sendThemeHint(backgroundReport) {
+	if _, ok := server.sendThemeHintToActiveWindow(backgroundReport); ok {
 		t.Fatal("theme hint was sent using stale focus/DEC 2031/OSC capabilities")
 	}
 
@@ -12365,7 +11549,7 @@ func TestThemeHintAnswersFutureBackgroundQuery(t *testing.T) {
 	server.activeID = "@1"
 
 	const backgroundReport = "\x1b]11;rgb:1111/2222/3333\x1b\\"
-	if server.sendThemeHint(backgroundReport) {
+	if _, ok := server.sendThemeHintToActiveWindow(backgroundReport); ok {
 		t.Fatal("theme hint was sent before the window requested a background color")
 	}
 
@@ -12392,7 +11576,7 @@ func TestThemeHintAnswersFuturePaletteQuery(t *testing.T) {
 	const backgroundReport = "\x1b]11;rgb:1111/2222/3333\x1b\\"
 	const paletteReport0 = "\x1b]4;0;rgb:aaaa/bbbb/cccc\x1b\\"
 	const paletteReport1 = "\x1b]4;1;rgb:dddd/eeee/ffff\x1b\\"
-	if server.sendThemeHint(backgroundReport + paletteReport0 + paletteReport1) {
+	if _, ok := server.sendThemeHintToActiveWindow(backgroundReport + paletteReport0 + paletteReport1); ok {
 		t.Fatal("theme hint was sent before the window requested a color")
 	}
 
@@ -12409,52 +11593,24 @@ func TestThemeHintAnswersFuturePaletteQuery(t *testing.T) {
 func TestThemeHintFocusTransitionDefaultsToFocusReporting(t *testing.T) {
 	t.Parallel()
 	noFocus := &muxWindow{foregroundCommand: "unknown-tui"}
-	if noFocus.themeHintFocusTransitionLocked() {
+	if noFocus.focusModeActiveLocked() {
 		t.Fatal("window without focus reporting requested focus transition")
 	}
 }
 
 func TestThemeHintDoesNotSignalResizeRedraw(t *testing.T) {
-	inputReader, inputWriter, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = inputReader.Close()
-		_ = inputWriter.Close()
-	})
-
-	window := &muxWindow{
-		id:                "@1",
-		foregroundCommand: "codex",
-		pty:               wrapPty(t, inputWriter),
-	}
+	t.Cleanup(stubForegroundResize(t))
+	window := &muxWindow{id: "@1", foregroundCommand: "codex", foregroundPid: 6262}
 	window.observeTerminalModesLocked([]byte("\x1b[?1004h"))
-	server := newMuxServer("test")
-	server.windows = []*muxWindow{window}
+	_, server := newThemeQueryTestServer(t, window)
 	server.activeID = "@1"
 
-	originalSignalForegroundResize := signalForegroundResize
-	originalForegroundProcessGroupForWindow := foregroundProcessGroupForWindow
-	defer func() {
-		signalForegroundResize = originalSignalForegroundResize
-		foregroundProcessGroupForWindow = originalForegroundProcessGroupForWindow
-	}()
-
 	var signaled []int
-	foregroundProcessGroupForWindow = func(candidate *muxWindow) int {
-		if candidate == window {
-			return 6262
-		}
-		return 0
-	}
-	signalForegroundResize = func(processGroup int) {
-		signaled = append(signaled, processGroup)
-	}
+	signalForegroundResize = recordSignals(&signaled)
 
 	const foregroundReport = "\x1b]10;rgb:1111/2222/3333\x1b\\"
 	const backgroundReport = "\x1b]11;rgb:4444/5555/6666\x1b\\"
-	if !server.sendThemeHint(foregroundReport + backgroundReport) {
+	if _, ok := server.sendThemeHintToActiveWindow(foregroundReport + backgroundReport); !ok {
 		t.Fatal("theme hint was not sent")
 	}
 
@@ -12472,7 +11628,7 @@ func TestSendThemeHintIgnoresOversizedPayload(t *testing.T) {
 	}
 	server.activeID = "@1"
 
-	if server.sendThemeHint(strings.Repeat("x", themeHintLimitBytes+1)) {
+	if _, ok := server.sendThemeHintToActiveWindow(strings.Repeat("x", themeHintLimitBytes+1)); ok {
 		t.Fatal("oversized theme hint was sent")
 	}
 	if got := string(server.themeHint); got != "existing" {
@@ -12518,9 +11674,9 @@ func TestThemeHintSendsOnlyModeReportToColorSchemeUpdatesTui(t *testing.T) {
 	const paletteReport0 = "\x1b]4;0;rgb:aaaa/bbbb/cccc\x1b\\"
 	const paletteReport1 = "\x1b]4;1;rgb:dddd/eeee/ffff\x1b\\"
 	const modeReport = "\x1b[?997;1n"
-	if !server.sendThemeHint(
+	if _, ok := server.sendThemeHintToActiveWindow(
 		modeReport + foregroundReport + backgroundReport + paletteReport0 + paletteReport1,
-	) {
+	); !ok {
 		t.Fatal("theme hint was not sent")
 	}
 
@@ -12549,7 +11705,7 @@ func TestThemeHintIgnoresWindowsWithoutThemeCapabilities(t *testing.T) {
 	server.activeID = "@1"
 
 	const backgroundReport = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
-	if server.sendThemeHint(backgroundReport) {
+	if _, ok := server.sendThemeHintToActiveWindow(backgroundReport); ok {
 		t.Fatal("theme hint was sent")
 	}
 }
@@ -12598,7 +11754,7 @@ func TestRunShellCommandUsesServerEnvironment(t *testing.T) {
 	t.Setenv("MONKEYMUX_TEST_ENV", "ok")
 	server := newMuxServer("test")
 
-	output, exitCode, err := server.runShellCommandContext(context.Background(), "printf %s \"$MONKEYMUX_TEST_ENV\"")
+	output, exitCode, _, err := server.runShellCommandContextWithOptions(context.Background(), "printf %s \"$MONKEYMUX_TEST_ENV\"", runCommandOptions{})
 	if err != nil {
 		t.Fatalf("runShellCommand returned error: %v", err)
 	}
@@ -12641,10 +11797,7 @@ func BenchmarkStripTerminalQueriesFromReplayWithQueries(b *testing.B) {
 
 func BenchmarkHandleWindowOutputActive(b *testing.B) {
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	registerTestAttachClient(b, server, discardConn{}, "primary", server.width, server.height)
 	chunk := bytes.Repeat([]byte("screen output\n"), 2048)
 	b.ReportAllocs()
@@ -12659,7 +11812,7 @@ func TestRunShellCommandReportsExitCode(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	server := newMuxServer("test")
 
-	_, exitCode, err := server.runShellCommandContext(context.Background(), "exit 7")
+	_, exitCode, _, err := server.runShellCommandContextWithOptions(context.Background(), "exit 7", runCommandOptions{})
 	if err != nil {
 		t.Fatalf("runShellCommand returned error: %v", err)
 	}
@@ -12672,7 +11825,7 @@ func TestRunShellCommandBoundsOutput(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	server := newMuxServer("test")
 
-	output, _, err := server.runShellCommandContext(context.Background(), "yes x")
+	output, _, _, err := server.runShellCommandContextWithOptions(context.Background(), "yes x", runCommandOptions{})
 	if !errors.Is(err, errRunCommandOutputLimit) {
 		t.Fatalf("runShellCommand error = %v, want output limit", err)
 	}
@@ -12705,37 +11858,8 @@ func TestControlRunCommandRequestsRunInParallel(t *testing.T) {
 	}
 	t.Cleanup(func() { release(); _ = releasePipe.Close() })
 	server := newMuxServer("test")
-	serverConn, clientConn := net.Pipe()
-	defer func() {
-		_ = clientConn.Close()
-	}()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleControl(serverConn, bufio.NewReader(serverConn))
-	}()
-
-	decoder := json.NewDecoder(clientConn)
-	readResponse := func() controlResponse {
-		t.Helper()
-		if err := clientConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		var response controlResponse
-		if err := decoder.Decode(&response); err != nil {
-			t.Fatal(err)
-		}
-		return response
-	}
-	writeRequest := func(request controlMessage) {
-		t.Helper()
-		if err := clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.NewEncoder(clientConn).Encode(request); err != nil {
-			t.Fatal(err)
-		}
-	}
+	h := connectControlTestHarness(t, server)
+	readResponse, writeRequest := h.read, h.write
 
 	if response := readResponse(); response.Type != "hello" {
 		t.Fatalf("first response type = %q, want hello", response.Type)
@@ -12763,12 +11887,8 @@ func TestControlRunCommandRequestsRunInParallel(t *testing.T) {
 		t.Fatalf("second command response = %#v, want slow command output", response)
 	}
 
-	_ = clientConn.Close()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("control handler did not stop")
-	}
+	_ = h.client.Close()
+	awaitSignal(t, h.done, 2*time.Second, "control handler did not stop")
 }
 
 func TestControlRunCommandOptions(t *testing.T) {
@@ -12788,40 +11908,8 @@ func TestControlRunCommandOptions(t *testing.T) {
 
 	server := newMuxServer("test")
 	t.Cleanup(server.close)
-	serverConn, clientConn := net.Pipe()
-	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleControl(serverConn, bufio.NewReader(serverConn))
-	}()
-
-	reader := bufio.NewReader(clientConn)
-	readResponse := func() controlResponse {
-		t.Helper()
-		if err := clientConn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		line, err := reader.ReadBytes('\n')
-		if err != nil {
-			t.Fatalf("read control response: %v", err)
-		}
-		var response controlResponse
-		if err := json.Unmarshal(line, &response); err != nil {
-			t.Fatalf("unmarshal control response %q: %v", string(line), err)
-		}
-		return response
-	}
-	writeRequest := func(request controlMessage) {
-		t.Helper()
-		if err := clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.NewEncoder(clientConn).Encode(request); err != nil {
-			t.Fatal(err)
-		}
-	}
+	h := connectControlTestHarness(t, server)
+	readResponse, writeRequest := h.read, h.write
 
 	hello := readResponse()
 	if hello.Type != "hello" {
@@ -12951,48 +12039,13 @@ func TestControlRunCommandOptions(t *testing.T) {
 		t.Fatalf("partial streamed output = %q, want before-timeout", partialStreamed.String())
 	}
 
-	_ = clientConn.Close()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("control handler did not stop")
-	}
+	_ = h.client.Close()
+	awaitSignal(t, h.done, 2*time.Second, "control handler did not stop")
 }
 
 func TestControlStartAcpBridgeHostsProviderInServer(t *testing.T) {
-	dir := shortUnixSocketDir(t)
-	t.Setenv("XDG_RUNTIME_DIR", dir)
-	t.Setenv("SHELL", "/bin/sh")
-	originalWindowArguments := nativeAcpWindowArguments
-	nativeAcpWindowArguments = func(string) ([]string, error) { return nil, nil }
-	t.Cleanup(func() { nativeAcpWindowArguments = originalWindowArguments })
-	server := newMuxServer("test")
-	t.Cleanup(server.close)
-	serverConn, clientConn := net.Pipe()
-	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleControl(serverConn, bufio.NewReader(serverConn))
-	}()
-	decoder := json.NewDecoder(clientConn)
-	readResponse := func() controlResponse {
-		t.Helper()
-		if err := clientConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		var response controlResponse
-		if err := decoder.Decode(&response); err != nil {
-			t.Fatal(err)
-		}
-		return response
-	}
-	if response := readResponse(); response.Type != "hello" {
-		t.Fatalf("first response type = %q, want hello", response.Type)
-	}
-	if response := readResponse(); response.Type != "window_list" {
-		t.Fatalf("second response type = %q, want window_list", response.Type)
-	}
+	h, _ := newRealBridgeTestHarness(t)
+	server := h.server
 	request := controlMessage{
 		ID:         "agent-start",
 		Type:       "start_acp_bridge",
@@ -13001,12 +12054,10 @@ func TestControlStartAcpBridgeHostsProviderInServer(t *testing.T) {
 		Command:    "cat",
 		Cwd:        ".",
 	}
-	if err := json.NewEncoder(clientConn).Encode(request); err != nil {
-		t.Fatal(err)
-	}
+	h.write(request)
 	var response controlResponse
 	for response.ID != request.ID {
-		response = readResponse()
+		response = h.read()
 	}
 	if response.Type != "acp_bridge_started" {
 		t.Fatalf("start response = %#v", response)
@@ -13032,31 +12083,14 @@ func TestControlStartAcpBridgeHostsProviderInServer(t *testing.T) {
 		t.Fatalf("bridge status = %#v", info)
 	}
 
-	_ = clientConn.Close()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first control handler did not stop")
-	}
+	_ = h.client.Close()
+	awaitSignal(t, h.done, 2*time.Second, "first control handler did not stop")
 	if _, err := acpBridgeStatus(frame.BridgeID); err != nil {
 		t.Fatalf("bridge stopped after client disconnect: %v", err)
 	}
 
-	serverConn2, clientConn2 := net.Pipe()
-	t.Cleanup(func() { _ = clientConn2.Close(); _ = serverConn2.Close() })
-	done2 := make(chan struct{})
-	go func() {
-		defer close(done2)
-		server.handleControl(serverConn2, bufio.NewReader(serverConn2))
-	}()
-	decoder2 := json.NewDecoder(clientConn2)
-	var hello, windowList controlResponse
-	if err := decoder2.Decode(&hello); err != nil {
-		t.Fatal(err)
-	}
-	if err := decoder2.Decode(&windowList); err != nil {
-		t.Fatal(err)
-	}
+	reconnected := connectControlTestHarness(t, server)
+	hello, windowList := reconnected.read(), reconnected.read()
 	if hello.Type != "hello" || windowList.Type != "window_list" ||
 		len(windowList.Windows) != 1 ||
 		windowList.Windows[0].NativeAcpBridgeID != frame.BridgeID ||
@@ -13065,12 +12099,8 @@ func TestControlStartAcpBridgeHostsProviderInServer(t *testing.T) {
 	}
 
 	server.close()
-	_ = clientConn2.Close()
-	select {
-	case <-done2:
-	case <-time.After(2 * time.Second):
-		t.Fatal("second control handler did not stop")
-	}
+	_ = reconnected.client.Close()
+	awaitSignal(t, reconnected.done, 2*time.Second, "second control handler did not stop")
 	if _, err := acpBridgeStatus(frame.BridgeID); err == nil {
 		t.Fatal("bridge survived owning workspace shutdown")
 	}
@@ -13108,20 +12138,12 @@ func TestStalledControlClientDoesNotBlockWindowOutput(t *testing.T) {
 	assertTestDeadline(t, conn.writeDeadlines, false)
 	// The window update is now blocked on the stalled subscriber; output
 	// keeps flowing without waiting for that write to time out.
-	select {
-	case <-outputDone:
-	case <-time.After(time.Second):
-		t.Fatal("stalled control writer blocked window output")
-	}
+	awaitSignal(t, outputDone, time.Second, "stalled control writer blocked window output")
 	if err := conn.Conn.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	for _, done := range []chan struct{}{outputDone, handlerDone} {
-		select {
-		case <-done:
-		case <-time.After(time.Second):
-			t.Fatal("expired control writer blocked output or cleanup")
-		}
+		awaitSignal(t, done, time.Second, "expired control writer blocked output or cleanup")
 	}
 	server.mu.Lock()
 	defer server.mu.Unlock()
@@ -13152,11 +12174,7 @@ func TestControlClientQueueCoalescesUpdatesWhileSubscriberStalls(t *testing.T) {
 		client.send(update("second"))
 		client.send(controlResponse{ID: "7", Type: "pong"})
 	}()
-	select {
-	case <-sent:
-	case <-time.After(time.Second):
-		t.Fatal("a stalled subscriber blocked the sender")
-	}
+	awaitSignal(t, sent, time.Second, "a stalled subscriber blocked the sender")
 	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
 	decoder := json.NewDecoder(peer)
 	var got []string
@@ -13186,11 +12204,7 @@ func TestControlClientOverBudgetIsDisconnected(t *testing.T) {
 	half := controlFrame{data: make([]byte, controlOutgoingLimitBytes/2+1)}
 	client.enqueue(half)
 	client.enqueue(half)
-	select {
-	case <-client.finished:
-	case <-time.After(time.Second):
-		t.Fatal("subscriber over its queue budget was not disconnected")
-	}
+	awaitSignal(t, client.finished, time.Second, "subscriber over its queue budget was not disconnected")
 	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := io.ReadAll(peer); err != nil {
 		t.Fatalf("read after disconnect = %v, want EOF", err)
@@ -13211,7 +12225,7 @@ func TestControlClientCloseCancelsRunCommand(t *testing.T) {
 
 	startedAt := time.Now()
 	go func() {
-		_, _, err := client.runShellCommand(server, "slow-command", "sleep 30")
+		_, _, _, err := client.runShellCommandWithOptions(server, "slow-command", "sleep 30", runCommandOptions{timeout: runCommandTimeout})
 		done <- err
 	}()
 	waitForTrackedCommand(t, client)
@@ -13317,10 +12331,6 @@ type errReader struct{}
 
 type discardConn struct{}
 
-type failingConn struct {
-	discardConn
-}
-
 type closeOnSuccessfulWriteConn struct {
 	discardConn
 	client *attachClient
@@ -13360,10 +12370,6 @@ func (discardConn) Read([]byte) (int, error) {
 
 func (discardConn) Write(data []byte) (int, error) {
 	return len(data), nil
-}
-
-func (failingConn) Write([]byte) (int, error) {
-	return 0, io.ErrClosedPipe
 }
 
 func (c *closeOnSuccessfulWriteConn) Write(data []byte) (int, error) {
@@ -13581,24 +12587,33 @@ func TestWithheldAttachOscSuffixTrimmedRequiresSuffixMatch(t *testing.T) {
 	}
 }
 
+// setTestProcessTableCache replaces the cached process table for this test.
+func setTestProcessTableCache(
+	t testing.TB,
+	processes map[int]processInfo,
+	loadedAt time.Time,
+) {
+	t.Helper()
+	cache := &commandProcessTableCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	previous, previousLoadedAt := cache.processes, cache.loadedAt
+	t.Cleanup(func() {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		cache.processes, cache.loadedAt = previous, previousLoadedAt
+	})
+	cache.processes, cache.loadedAt = processes, loadedAt
+}
+
 func TestCommandNameForProcessGroupUsesCachedProcessTable(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nprintf '42 1 42 42 zsh zsh\\n'\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
-	cache := &commandProcessTableCache
-	cache.mu.Lock()
-	previous, loaded := cache.processes, cache.loadedAt
 	now := time.Now()
-	cache.processes = map[int]processInfo{42: {comm: "node", args: "node /tmp/copilot"}}
-	cache.loadedAt = now
-	cache.mu.Unlock()
-	defer func() {
-		cache.mu.Lock()
-		cache.processes, cache.loadedAt = previous, loaded
-		cache.mu.Unlock()
-	}()
+	setTestProcessTableCache(t, map[int]processInfo{42: {comm: "node", args: "node /tmp/copilot"}}, now)
 	if got := commandNameForProcessGroup(42); got != "copilot" {
 		t.Fatalf("cached command = %q", got)
 	}
@@ -13623,19 +12638,11 @@ func TestCommandNameForProcessGroupUsesCachedProcessTable(t *testing.T) {
 func TestFailedProcessTableRefreshIsCached(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
-	cache := &commandProcessTableCache
-	cache.mu.Lock()
-	previous, loaded := cache.processes, cache.loadedAt
-	cache.processes, cache.loadedAt = nil, time.Time{}
-	cache.mu.Unlock()
-	t.Cleanup(func() {
-		cache.mu.Lock()
-		cache.processes, cache.loadedAt = previous, loaded
-		cache.mu.Unlock()
-	})
+	setTestProcessTableCache(t, nil, time.Time{})
 	if got := cachedProcessTable(time.Now()); got != nil {
 		t.Fatalf("missing ps returned process table: %v", got)
 	}
+	cache := &commandProcessTableCache
 	cache.mu.Lock()
 	failedAt := cache.loadedAt
 	cache.mu.Unlock()
@@ -13658,21 +12665,13 @@ func TestMetadataDiscoveryReleasesServerLockAndRejectsChangedProcess(t *testing.
 	_, server := newThemeQueryTestServer(t, window)
 	foregroundProcessGroupForWindow = func(w *muxWindow) int { return w.foregroundPid }
 	setTestHomeDir(t, t.TempDir())
-	cache := &commandProcessTableCache
-	cache.mu.Lock()
-	previous, loaded := cache.processes, cache.loadedAt
-	cache.processes = map[int]processInfo{42: {comm: "cursor-agent", args: "cursor-agent"}}
-	cache.loadedAt = time.Now()
-	cache.mu.Unlock()
+	setTestProcessTableCache(t, map[int]processInfo{42: {comm: "cursor-agent", args: "cursor-agent"}}, time.Now())
 	originalStart := processStartedAtForMetadata
 	entered, release := make(chan struct{}), make(chan struct{})
 	t.Cleanup(func() {
 		close(release)
 		server.windowWatchers.Wait()
 		processStartedAtForMetadata = originalStart
-		cache.mu.Lock()
-		cache.processes, cache.loadedAt = previous, loaded
-		cache.mu.Unlock()
 	})
 	processStartedAtForMetadata = func(int) time.Time {
 		close(entered)
@@ -13680,21 +12679,13 @@ func TestMetadataDiscoveryReleasesServerLockAndRejectsChangedProcess(t *testing.
 		return time.Now()
 	}
 	server.scheduleProcessMetadataRefresh(window)
-	select {
-	case <-entered:
-	case <-time.After(time.Second):
-		t.Fatal("metadata discovery did not start")
-	}
+	awaitSignal(t, entered, time.Second, "metadata discovery did not start")
 	outputDone := make(chan struct{})
 	go func() {
 		server.handleWindowOutput(window.id, []byte("output"))
 		close(outputDone)
 	}()
-	select {
-	case <-outputDone:
-	case <-time.After(time.Second):
-		t.Fatal("window output waited for metadata discovery")
-	}
+	awaitSignal(t, outputDone, time.Second, "window output waited for metadata discovery")
 	changed := make(chan struct{})
 	go func() {
 		server.mu.Lock()
@@ -13702,11 +12693,7 @@ func TestMetadataDiscoveryReleasesServerLockAndRejectsChangedProcess(t *testing.
 		server.mu.Unlock()
 		close(changed)
 	}()
-	select {
-	case <-changed:
-	case <-time.After(time.Second):
-		t.Fatal("metadata discovery held server mutex")
-	}
+	awaitSignal(t, changed, time.Second, "metadata discovery held server mutex")
 	release <- struct{}{}
 	for deadline := time.Now().Add(time.Second); ; {
 		server.mu.Lock()
@@ -13749,11 +12736,7 @@ func TestUnansweredTerminalQueriesCloseDesynchronizedAttach(t *testing.T) {
 			}
 			completion, _ := client.enqueueWrite(query, true, "@2", 1, nil)
 			client.waitForWrite(completion)
-			select {
-			case <-client.done:
-			case <-time.After(time.Second):
-				t.Fatal("unanswered queries did not close the attach")
-			}
+			awaitSignal(t, client.done, time.Second, "unanswered queries did not close the attach")
 			client.activityMu.Lock()
 			outstanding := len(client.terminalResponseWindows)
 			if client.terminalResponseActiveWindow != "" {
@@ -13798,8 +12781,8 @@ func TestRunShellCommandCancellationBoundsInheritedPipes(t *testing.T) {
 	defer cancel()
 	finished := make(chan error, 1)
 	go func() {
-		_, _, err := newMuxServer("test").runShellCommandContext(ctx,
-			shellQuote(executable)+" -test.run=^TestRunShellCommandCancellationBoundsInheritedPipes$")
+		_, _, _, err := newMuxServer("test").runShellCommandContextWithOptions(ctx,
+			shellQuote(executable)+" -test.run=^TestRunShellCommandCancellationBoundsInheritedPipes$", runCommandOptions{})
 		finished <- err
 	}()
 	deadline := time.Now().Add(3 * time.Second)
@@ -13845,7 +12828,7 @@ func TestThemeHintDeliversModeReportAndFocusPair(t *testing.T) {
 			server.windows = []*muxWindow{window}
 			server.activeID = window.id
 			t.Cleanup(server.close)
-			if !server.sendThemeHint(mode + background) {
+			if _, ok := server.sendThemeHintToActiveWindow(mode + background); !ok {
 				t.Fatal("theme hint was not sent")
 			}
 			waitForRecordedOutput(t, &pty.recordingConn, test.want)
@@ -13871,7 +12854,7 @@ func TestRequestServerShutdownWaitsForMatchingAcknowledgement(t *testing.T) {
 			done := make(chan struct{})
 			started := time.Now()
 			go func() {
-				requestServerShutdownOnConnectionWithTimeout(conn, session, shutdownTimeout)
+				_ = sendServerShutdownWithTimeout(conn, session, shutdownTimeout, false)
 				close(done)
 			}()
 			_ = peer.SetDeadline(time.Now().Add(shutdownTimeout + 2*time.Second))

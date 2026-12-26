@@ -53,14 +53,6 @@ func gracefulShutdownWindowForPromote(
 // fallback `|| launch` or hold shells cannot fire, send SIGTERM and poll for
 // clean exit, then escalate to SIGHUP and SIGKILL.
 func (p *unixProcess) shutdownForPromote(window *muxWindow, deadline time.Time) {
-	p.shutdownForPromoteWithCommand(window, deadline, windowProcessCommand)
-}
-
-func (p *unixProcess) shutdownForPromoteWithCommand(
-	window *muxWindow,
-	deadline time.Time,
-	lookup func(int) (string, bool),
-) {
 	p.reapMu.Lock()
 	defer p.reapMu.Unlock()
 	if p.cmd == nil || p.cmd.Process == nil {
@@ -72,7 +64,7 @@ func (p *unixProcess) shutdownForPromoteWithCommand(
 	}
 	pid := p.cmd.Process.Pid
 	foreground := foregroundProcessGroupForWindow(window)
-	command, known := lookup(pid)
+	command, known := windowProcessCommand(pid)
 	if !known {
 		if err := p.cmd.Process.Signal(syscall.SIGSTOP); err == nil {
 			if foreground > 0 && foreground != pid {

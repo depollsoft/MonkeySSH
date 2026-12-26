@@ -174,11 +174,7 @@ func TestStartAcpBridgeForASessionThatIsRunningReturnsItsBridge(t *testing.T) {
 		stopNativeAcpBridgeForWindow = originalStop
 	})
 	send("restart", "session-1", first.BridgeID)
-	select {
-	case <-stopping:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the restart never stopped the old agent")
-	}
+	awaitSignal(t, stopping, 10*time.Second, "the restart never stopped the old agent")
 
 	// The other device sees its agent stop and starts one for the session.
 	// It is made to wait for the restart.
@@ -264,6 +260,67 @@ func startSlowClaimBridge(t *testing.T, configure func(*acpBridge)) (*acpBridge,
 	return bridge, socket
 }
 
+// closeClaimBridgeWindow puts bridge in the only window of a server and closes
+// that window.
+func closeClaimBridgeWindow(t testing.TB, bridge *acpBridge) {
+	t.Helper()
+	server := newMuxServer("claim-close")
+	t.Cleanup(server.close)
+	server.trackInProcessAcpBridge(bridge)
+	server.windows = []*muxWindow{
+		{
+			id:                  "@1",
+			index:               0,
+			nativeAcpBridgeID:   bridge.id,
+			nativeAcpProviderID: "test:agent",
+			lastActivity:        time.Now(),
+		},
+	}
+	server.activeID = "@1"
+
+	if _, err := server.closeWindow("@1"); err != nil {
+		t.Fatalf("closeWindow = %v, want nil", err)
+	}
+}
+
+// watchWindowRemoved connects a control client to server and returns a channel
+// that closes once the client is told that window id was removed.
+func watchWindowRemoved(t testing.TB, server *muxServer, id string) <-chan struct{} {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	go server.handleControl(serverConn, bufio.NewReader(serverConn))
+
+	removed := make(chan struct{})
+	go func() {
+		scanner := bufio.NewScanner(clientConn)
+		for scanner.Scan() {
+			var response controlResponse
+			if json.Unmarshal(scanner.Bytes(), &response) == nil &&
+				response.Type == "window_removed" &&
+				response.Window != nil &&
+				response.Window.ID == id {
+				close(removed)
+				return
+			}
+		}
+	}()
+
+	// Wait until handleControl registers the control client (initial hello +
+	// window_list are sent under s.mu before handleControl reads).
+	waitUntil(t, 2*time.Second, 10*time.Millisecond, func() bool {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		return len(server.controls) == 1
+	}, func() {
+		t.Fatal("control client did not register")
+	})
+	return removed
+}
+
 func assertClaimWaitsForProvider(t *testing.T, bridge *acpBridge, socket, sessionID string) {
 	t.Helper()
 	existing, unlock, err := claimAcpSessionStart(context.Background(), "test:agent", sessionID, "")
@@ -283,11 +340,7 @@ func assertClaimWaitsForProvider(t *testing.T, bridge *acpBridge, socket, sessio
 
 	// The lifetime file can still be visible between unlock and unlink.
 	// servedDone closes after both operations.
-	select {
-	case <-bridge.servedDone:
-	case <-time.After(time.Second):
-		t.Fatal("bridge did not finish cleanup after provider shutdown")
-	}
+	awaitSignal(t, bridge.servedDone, time.Second, "bridge did not finish cleanup after provider shutdown")
 	if got := probeAcpBridgeLifetime(socket); got != acpBridgeLifetimeAbsent {
 		t.Fatalf("retiring bridge lifetime after cleanup = %v, want absent", got)
 	}
@@ -359,11 +412,7 @@ func TestCloseNativeWindowReturnsBeforeSlowProviderExits(t *testing.T) {
 	}
 
 	// Attached clients are cancelled immediately instead of waiting for SIGKILL.
-	select {
-	case <-clientDisconnected:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("attached client stayed open during provider shutdown")
-	}
+	awaitSignal(t, clientDisconnected, 500*time.Millisecond, "attached client stayed open during provider shutdown")
 
 	// The bridge is already marked stopped and preserves both resumeSessionID
 	// and client-reported open sessions while its provider exits.
@@ -434,23 +483,7 @@ func TestStoppingBridgePreservesPrimarySessionAcrossLateSetupResponse(t *testing
 	bridge.sessionSetupRequests[acpRequestKey(json.RawMessage(`"late-setup-1"`))] = ""
 	bridge.mu.Unlock()
 
-	server := newMuxServer("late-setup-close")
-	t.Cleanup(server.close)
-	server.trackInProcessAcpBridge(bridge)
-	server.windows = []*muxWindow{
-		{
-			id:                  "@1",
-			index:               0,
-			nativeAcpBridgeID:   bridge.id,
-			nativeAcpProviderID: "test:agent",
-			lastActivity:        time.Now(),
-		},
-	}
-	server.activeID = "@1"
-
-	if _, err := server.closeWindow("@1"); err != nil {
-		t.Fatalf("closeWindow = %v, want nil", err)
-	}
+	closeClaimBridgeWindow(t, bridge)
 
 	// Deliver a late setup response while the slow provider is still exiting.
 	lateFrame := json.RawMessage(`{"jsonrpc":"2.0","id":"late-setup-1","result":{"sessionId":"session-late"}}`)
@@ -501,37 +534,7 @@ func TestMarkWindowClosedMarksBridgeStoppedBeforeBroadcastingRemoval(t *testing.
 	}
 	server.activeID = "@1"
 
-	serverConn, clientConn := net.Pipe()
-	t.Cleanup(func() {
-		_ = clientConn.Close()
-		_ = serverConn.Close()
-	})
-	go server.handleControl(serverConn, bufio.NewReader(serverConn))
-
-	removed := make(chan struct{})
-	go func() {
-		scanner := bufio.NewScanner(clientConn)
-		for scanner.Scan() {
-			var response controlResponse
-			if json.Unmarshal(scanner.Bytes(), &response) == nil &&
-				response.Type == "window_removed" &&
-				response.Window != nil &&
-				response.Window.ID == "@1" {
-				close(removed)
-				return
-			}
-		}
-	}()
-
-	// Wait until handleControl registers the control client (initial hello +
-	// window_list are sent under s.mu before handleControl reads).
-	waitUntil(t, 2*time.Second, 10*time.Millisecond, func() bool {
-		server.mu.Lock()
-		defer server.mu.Unlock()
-		return len(server.controls) == 1
-	}, func() {
-		t.Fatal("control client did not register")
-	})
+	removed := watchWindowRemoved(t, server, "@1")
 
 	markDone := make(chan struct{})
 	started := time.Now()
@@ -540,11 +543,7 @@ func TestMarkWindowClosedMarksBridgeStoppedBeforeBroadcastingRemoval(t *testing.
 		server.markWindowClosed("@1")
 	}()
 
-	select {
-	case <-removed:
-	case <-time.After(750 * time.Millisecond):
-		t.Fatal("window_removed was not broadcast before the 2s provider SIGTERM grace")
-	}
+	awaitSignal(t, removed, 750*time.Millisecond, "window_removed was not broadcast before the 2s provider SIGTERM grace")
 	if elapsed := time.Since(started); elapsed >= 750*time.Millisecond {
 		t.Fatalf("window_removed took %v, expected immediate broadcast after begin-stop", elapsed)
 	}
@@ -572,23 +571,7 @@ func TestStoppingBridgePreservesPendingSetupTargetBeforeResponse(t *testing.T) {
 	bridge.sessionSetupRequests[acpRequestKey(json.RawMessage(`"pending-load-1"`))] = "session-pending-target"
 	bridge.mu.Unlock()
 
-	server := newMuxServer("pending-setup-close")
-	t.Cleanup(server.close)
-	server.trackInProcessAcpBridge(bridge)
-	server.windows = []*muxWindow{
-		{
-			id:                  "@1",
-			index:               0,
-			nativeAcpBridgeID:   bridge.id,
-			nativeAcpProviderID: "test:agent",
-			lastActivity:        time.Now(),
-		},
-	}
-	server.activeID = "@1"
-
-	if _, err := server.closeWindow("@1"); err != nil {
-		t.Fatalf("closeWindow = %v, want nil", err)
-	}
+	closeClaimBridgeWindow(t, bridge)
 
 	// Before any setup response ever arrives, status must already report the
 	// pending target session so reopening it waits for provider exit.
@@ -621,23 +604,7 @@ func TestStoppingBridgeCapturesSetupRegisteredAfterStopStartedBeforeInputClose(t
 		t.Fatalf("forwardInputFromClient(session/load) = %v, want nil while stdin is still open", err)
 	}
 
-	server := newMuxServer("raced-load-close")
-	t.Cleanup(server.close)
-	server.trackInProcessAcpBridge(bridge)
-	server.windows = []*muxWindow{
-		{
-			id:                  "@1",
-			index:               0,
-			nativeAcpBridgeID:   bridge.id,
-			nativeAcpProviderID: "test:agent",
-			lastActivity:        time.Now(),
-		},
-	}
-	server.activeID = "@1"
-
-	if _, err := server.closeWindow("@1"); err != nil {
-		t.Fatalf("closeWindow = %v, want nil", err)
-	}
+	closeClaimBridgeWindow(t, bridge)
 
 	info, err := acpBridgeStatus(bridge.id)
 	if err != nil {
@@ -694,35 +661,7 @@ func TestServerCloseWaitsForMarkWindowClosedBridgeTeardown(t *testing.T) {
 	}
 	server.activeID = "@1"
 
-	serverConn, clientConn := net.Pipe()
-	t.Cleanup(func() {
-		_ = clientConn.Close()
-		_ = serverConn.Close()
-	})
-	go server.handleControl(serverConn, bufio.NewReader(serverConn))
-
-	removed := make(chan struct{})
-	go func() {
-		scanner := bufio.NewScanner(clientConn)
-		for scanner.Scan() {
-			var response controlResponse
-			if json.Unmarshal(scanner.Bytes(), &response) == nil &&
-				response.Type == "window_removed" &&
-				response.Window != nil &&
-				response.Window.ID == "@1" {
-				close(removed)
-				return
-			}
-		}
-	}()
-
-	waitUntil(t, 2*time.Second, 10*time.Millisecond, func() bool {
-		server.mu.Lock()
-		defer server.mu.Unlock()
-		return len(server.controls) == 1
-	}, func() {
-		t.Fatal("control client did not register")
-	})
+	removed := watchWindowRemoved(t, server, "@1")
 
 	markDone := make(chan struct{})
 	go func() {
@@ -730,16 +669,8 @@ func TestServerCloseWaitsForMarkWindowClosedBridgeTeardown(t *testing.T) {
 		server.markWindowClosed("@1")
 	}()
 
-	select {
-	case <-removed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("window_removed was not broadcast")
-	}
-	select {
-	case <-stopEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("stopNativeAcpBridgeForWindow was not called")
-	}
+	awaitSignal(t, removed, 2*time.Second, "window_removed was not broadcast")
+	awaitSignal(t, stopEntered, 2*time.Second, "stopNativeAcpBridgeForWindow was not called")
 
 	closeDone := make(chan struct{})
 	go func() {
@@ -765,10 +696,6 @@ func TestServerCloseWaitsForMarkWindowClosedBridgeTeardown(t *testing.T) {
 
 	close(servedDone)
 
-	select {
-	case <-closeDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("server.close() did not finish after bridge teardown completed")
-	}
+	awaitSignal(t, closeDone, 2*time.Second, "server.close() did not finish after bridge teardown completed")
 	<-markDone
 }

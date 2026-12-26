@@ -186,9 +186,6 @@ func TestVTScreenRowProvenanceSurvivesScrollbackAndFrames(t *testing.T) {
 	vtRoundTrip(t, s)
 }
 
-// TestVTScreenSavedCursorFollowsMainScreenUnderAltScreen: ?1049l restores the
-// cursor saved on the main screen, which moves with the rows the keyboard's
-// resizes scroll while vim runs, as the client's does (Buffer.resize).
 // TestVTScreenUnsavedCursorFollowsResizes: a DECRC without a DECSC restores
 // the power-up saved cursor, which a height change under the alternate
 // screen moves like a saved one; xterm's AdjustSavedCursor and the client's
@@ -219,6 +216,9 @@ func TestVTScreenUnsavedCursorFollowsResizes(t *testing.T) {
 	}
 }
 
+// TestVTScreenSavedCursorFollowsMainScreenUnderAltScreen: ?1049l restores the
+// cursor saved on the main screen, which moves with the rows the keyboard's
+// resizes scroll while vim runs, as the client's does (Buffer.resize).
 func TestVTScreenSavedCursorFollowsMainScreenUnderAltScreen(t *testing.T) {
 	t.Parallel()
 	s := newTerminalScreen(30, 12)

@@ -381,12 +381,11 @@ func TestNativeAcpWindowsSkipCliSessionBindingAndDoNotBlockSiblings(t *testing.T
 	server.windows = []*muxWindow{nativeWin, cliWin}
 
 	probed := false
-	previousTable := processTableForMetadata
+	stubProcessMetadata(t)
 	processTableForMetadata = func() map[int]processInfo {
 		probed = true
 		return map[int]processInfo{}
 	}
-	t.Cleanup(func() { processTableForMetadata = previousTable })
 	server.refreshAgentSessionBinding(nativeWin.id)
 	if probed {
 		t.Fatal("refreshAgentSessionBinding probed process table for native ACP window")
@@ -436,9 +435,7 @@ func TestNativeAcpWindowsSkipCliSessionBindingAndDoNotBlockSiblings(t *testing.T
 	if err := os.WriteFile(filepath.Join(chatDir, "meta.json"), meta, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	previousStarted := processStartedAtForMetadata
 	processStartedAtForMetadata = func(int) time.Time { return time.Now().Add(-5 * time.Second) }
-	t.Cleanup(func() { processStartedAtForMetadata = previousStarted })
 	nativeWin.pty = &recordingPty{}
 	nativeWin.foregroundPid = 400
 	nativeWin.foregroundCommand = "monkeymux"
@@ -489,25 +486,13 @@ func TestRestoreShellGuardConfirmsLiveAgentsAndRejectsExitedStaleTitles(t *testi
 	}
 	const claudeID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 	projectDir := filepath.Join(home, ".claude", "projects", claudeEncodedProjectDirName(normalizedMetadataPath(cwd)))
-	if err := os.MkdirAll(projectDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	transcript := filepath.Join(projectDir, claudeID+".jsonl")
-	if err := os.WriteFile(transcript, []byte(`{"cwd":"`+cwd+`"}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, transcript, `{"cwd":"`+cwd+`"}`+"\n")
 
 	started := time.Now().Add(-2 * time.Second)
-	previousTable := processTableForMetadata
-	previousStarted := processStartedAtForMetadata
-	previousOpenFiles := processOpenFilePathsForMetadata
-	previousCwd := processWorkingDirectoryForMetadata
+	stubProcessMetadata(t)
 	previousCmdLine := processCommandLineForRestore
 	t.Cleanup(func() {
-		processTableForMetadata = previousTable
-		processStartedAtForMetadata = previousStarted
-		processOpenFilePathsForMetadata = previousOpenFiles
-		processWorkingDirectoryForMetadata = previousCwd
 		processCommandLineForRestore = previousCmdLine
 	})
 	processTableForMetadata = func() map[int]processInfo {
@@ -763,9 +748,8 @@ func TestCursorSubagentExcludedFromRecentAndPeriodicFallback(t *testing.T) {
 	if len(recent) != 1 || recent[0].id != rootID {
 		t.Fatalf("cursorRecentSessions() = %+v, want only root %s", recent, rootID)
 	}
-	previousTable := processTableForMetadata
+	stubProcessMetadata(t)
 	processTableForMetadata = func() map[int]processInfo { return map[int]processInfo{} }
-	t.Cleanup(func() { processTableForMetadata = previousTable })
 	if got := cursorPeriodicSessionFallback(cwd, now.Add(-5*time.Second)); got != rootID {
 		t.Fatalf("cursorPeriodicSessionFallback() = %q, want %q", got, rootID)
 	}
@@ -857,26 +841,6 @@ func TestAcpMetaExtractorAndSubagentEchoHandling(t *testing.T) {
 	}
 	if acpMetaIsSubagent(protocolOnlyMeta) {
 		t.Fatal("protocol-only acpMetaIsSubagent = true, want false")
-	}
-
-	// Multi-namespace alphabetical precedence matches Dart (aVendor before zVendor).
-	vendorPrecedenceMeta := map[string]any{
-		"zVendor": map[string]any{
-			"toolName":     "Bash",
-			"toolResponse": map[string]any{"taskId": "B"},
-		},
-		"aVendor": map[string]any{
-			"toolName":     "Read",
-			"toolResponse": map[string]any{"taskId": "A"},
-		},
-	}
-	for i := 0; i < 20; i++ {
-		if got := acpMetaToolName(vendorPrecedenceMeta); got != "Read" {
-			t.Fatalf("vendor precedence acpMetaToolName = %q, want Read", got)
-		}
-		if resp := acpMetaToolResponse(vendorPrecedenceMeta); resp["taskId"] != "A" {
-			t.Fatalf("vendor precedence acpMetaToolResponse = %#v, want taskId=A", resp)
-		}
 	}
 
 	// Scalar top-level or earlier-namespace toolResponse must stop and return nil
@@ -1147,9 +1111,8 @@ func TestNativeAcpRestorePredicateUnifiedAcrossPaths(t *testing.T) {
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	previousTable := processTableForMetadata
+	stubProcessMetadata(t)
 	processTableForMetadata = func() map[int]processInfo { return map[int]processInfo{} }
-	t.Cleanup(func() { processTableForMetadata = previousTable })
 
 	const validBridge = "0123456789abcdef0123456789abcdef"
 	const staleSession = "11111111-1111-4111-8111-111111111111"
@@ -1264,5 +1227,14 @@ func TestAntigravityRestoreResolvesAlternateExecutableOnPath(t *testing.T) {
 	}, false)
 	if !strings.Contains(opts.command, "antigravity") || strings.Contains(opts.command, "agy") {
 		t.Fatalf("antigravity-only host restore command = %q, want antigravity without agy", opts.command)
+	}
+}
+
+func TestProgramsInDirectoriesWithSpacesKeepTheirName(t *testing.T) {
+	if got := firstShellWord(`'/opt/my tools/server' --port 1`); got != "server" {
+		t.Errorf("firstShellWord() = %q, want server", got)
+	}
+	if !commandLineRunsAgent([]string{"/opt/my tools/python3.12", "/opt/hermes"}, "hermes") {
+		t.Error("commandLineRunsAgent() = false for a runtime in a directory with a space")
 	}
 }

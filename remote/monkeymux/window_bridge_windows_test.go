@@ -100,57 +100,13 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwdWindows(t *testing.T) 
 	writeFakeClaudeWindowsExe(t, claudePath, "1.0.0", logPath)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	origStart := startAcpBridgeForPromote
-	origArgs := nativeAcpWindowArguments
-	origStop := stopNativeAcpBridgeForWindow
 	origConsoleList := windowsConsoleProcessListForPromote
-	t.Cleanup(func() {
-		startAcpBridgeForPromote = origStart
-		nativeAcpWindowArguments = origArgs
-		stopNativeAcpBridgeForWindow = origStop
-		windowsConsoleProcessListForPromote = origConsoleList
-	})
+	t.Cleanup(func() { windowsConsoleProcessListForPromote = origConsoleList })
 	// Avoid spawning `monkeymux.test.exe --internal-console-process-list` inside
 	// `go test`; descendant capture through Toolhelp covers the real child tree.
 	windowsConsoleProcessListForPromote = func(int) []int { return nil }
 
-	const promotedBridgeID = "abcdef0123456789abcdef0123456789"
-	reqCtx, cancelReq := context.WithCancel(context.Background())
-	defer cancelReq()
-	var startedProviderID, startedCwd string
-	var startedBridge *acpBridge
-	startAcpBridgeForPromote = func(
-		startCtx context.Context,
-		providerID string,
-		provider string,
-		_ string,
-		cwd string,
-		configure func(*acpBridge),
-	) (*acpBridge, error) {
-		cancelReq()
-		if err := startCtx.Err(); err != nil {
-			t.Errorf("startAcpBridgeForPromote context canceled by caller disconnect: %v", err)
-		}
-		startedProviderID = providerID
-		startedCwd = cwd
-		bridge := &acpBridge{
-			id:         promotedBridgeID,
-			providerID: providerID,
-			provider:   provider,
-			cwd:        cwd,
-			state:      "running",
-			servedDone: make(chan struct{}),
-		}
-		if configure != nil {
-			configure(bridge)
-		}
-		startedBridge = bridge
-		return bridge, nil
-	}
-	nativeAcpWindowArguments = func(string) ([]string, error) {
-		return []string{"cmd.exe", "/c", windowsSleepCommand()}, nil
-	}
-	stopNativeAcpBridgeForWindow = func(string) error { return nil }
+	start := stubBridgeForPromote(t, "cmd.exe", "/c", windowsSleepCommand())
 
 	server := newMuxServer("promote-inplace-win")
 	t.Cleanup(server.close)
@@ -164,7 +120,6 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwdWindows(t *testing.T) 
 	if err != nil {
 		t.Fatalf("create w0: %v", err)
 	}
-	const sessionUUID = "11111111-1111-4111-8111-111111111111"
 	w1, err := server.createWindow(createWindowOptions{
 		name:                      "claude",
 		cwd:                       workDir,
@@ -172,7 +127,7 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwdWindows(t *testing.T) 
 		pinned:                    true,
 		agentTool:                 "claude",
 		agentToolConfirmed:        true,
-		agentSessionID:            sessionUUID,
+		agentSessionID:            promotedSessionID,
 		agentSessionIdentityExact: true,
 	})
 	if err != nil {
@@ -196,63 +151,7 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwdWindows(t *testing.T) 
 		t.Fatalf("timed out waiting for fake claude.exe to start")
 	})
 
-	promoted, bridgeID, tool, sessionID, err := server.promoteWindowToAcp(reqCtx, controlMessage{
-		ID:         "req-promote-win",
-		Type:       "promote_window_to_acp",
-		WindowID:   w1.id,
-		ProviderID: "builtin:claude-agent-acp",
-		Provider:   "Claude Code",
-		Command:    "claude-agent-acp",
-		Cwd:        workDir,
-	})
-	if err != nil {
-		t.Fatalf("promoteWindowToAcp failed on Windows: %v", err)
-	}
-	if promoted.id != w1.id {
-		t.Fatalf("promoted window ID = %q, want preserved %q", promoted.id, w1.id)
-	}
-	if bridgeID != promotedBridgeID || tool != "claude" || sessionID != sessionUUID {
-		t.Fatalf("promoted metadata = (%q, %q, %q), want (%q, claude, %q)",
-			bridgeID, tool, sessionID, promotedBridgeID, sessionUUID)
-	}
-	if startedProviderID != "builtin:claude-agent-acp" || startedCwd != workDir {
-		t.Fatalf("bridge started with (%q, %q), want (builtin:claude-agent-acp, %q)",
-			startedProviderID, startedCwd, workDir)
-	}
-	server.mu.Lock()
-	_, trackedInProcess := server.inProcessBridges[promotedBridgeID]
-	server.mu.Unlock()
-	if !trackedInProcess {
-		t.Fatalf("promoted bridge %q was not registered in server.inProcessBridges", promotedBridgeID)
-	}
-	if startedBridge == nil || startedBridge.resumeSessionID != sessionUUID {
-		t.Fatalf("promoted bridge resumeSessionID = %q, want %q", startedBridge.resumeSessionID, sessionUUID)
-	}
-
-	// Give the old process exit goroutine time to run and confirm it does NOT
-	// close the replacement window sharing the same @N ID.
-	time.Sleep(150 * time.Millisecond)
-
-	snaps := server.snapshots()
-	if len(snaps) != 3 {
-		t.Fatalf("window count = %d, want 3", len(snaps))
-	}
-	if snaps[0].ID != w0.id || snaps[1].ID != w1.id || snaps[2].ID != w2.id {
-		t.Fatalf("window order = [%s, %s, %s], want [%s, %s, %s]",
-			snaps[0].ID, snaps[1].ID, snaps[2].ID, w0.id, w1.id, w2.id)
-	}
-	if !snaps[1].Pinned || !snaps[1].Active || snaps[1].Index != 1 {
-		t.Fatalf("promoted snapshot = %+v, want pinned=true active=true index=1", snaps[1])
-	}
-	if snaps[1].NativeAcpBridgeID != promotedBridgeID || snaps[1].NativeAcpProviderID != "builtin:claude-agent-acp" {
-		t.Fatalf("promoted ACP fields = (%q, %q)", snaps[1].NativeAcpBridgeID, snaps[1].NativeAcpProviderID)
-	}
-	if snaps[1].NativeAcpSessionID != sessionUUID {
-		t.Fatalf("promoted NativeAcpSessionID = %q, want %q", snaps[1].NativeAcpSessionID, sessionUUID)
-	}
-	if normalizedMetadataPath(snaps[1].CurrentPath) != normalizedMetadataPath(workDir) {
-		t.Fatalf("promoted cwd = %q, want %q", snaps[1].CurrentPath, workDir)
-	}
+	promoteClaudeWindow(t, server, start, workDir, w0, w1, w2)
 }
 
 func TestPromoteWindowToAcpRejectsUnverifiedAndMismatchedProviderWindows(t *testing.T) {

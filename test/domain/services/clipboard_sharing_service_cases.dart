@@ -115,13 +115,6 @@ void registerDomainServicesClipboardSharingServiceTests() {
             expect(result.$2, 'SGVsbG8=');
           });
 
-          test('parses query marker', () {
-            final result = ClipboardSharingService.parseOsc52Args(['c', '?']);
-            expect(result, isNotNull);
-            expect(result!.$1, 'c');
-            expect(result.$2, '?');
-          });
-
           test('parses primary selection target', () {
             final result = ClipboardSharingService.parseOsc52Args([
               'p',

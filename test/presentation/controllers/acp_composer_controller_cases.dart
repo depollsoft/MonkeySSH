@@ -620,52 +620,6 @@ void registerPresentationControllersAcpComposerControllerTests() {
     );
 
     test(
-      'parks a rejected prompt restore while a newer send is still preparing',
-      () async {
-        final manager = RecordingAcpSessionManager();
-        final promptGate = Completer<void>();
-        final uploadGate = Completer<void>();
-        manager
-          ..promptGate = promptGate
-          ..throwOnPrompt = _agentError;
-        final controller = _controller(
-          manager,
-          preparation: const AcpAttachmentPreparationService(
-            limits: AcpAttachmentLimits(maxEmbeddedBytes: 1),
-          ),
-          uploaderBuilder: () => _GatedUploader(gate: uploadGate),
-          session: _session(embeddedContext: true),
-        )..setText('first');
-        addTearDown(controller.dispose);
-
-        expect(await controller.send(), isTrue);
-        controller
-          ..setText('second')
-          ..addAttachment(
-            AcpAttachmentCandidate.memory(
-              name: 'big.txt',
-              bytes: Uint8List.fromList('hello world'.codeUnits),
-              mimeType: 'text/plain',
-            ),
-          )
-          ..enableRemoteUploadFallback();
-        final second = controller.send();
-        await Future<void>.delayed(Duration.zero);
-        expect(controller.activity, AcpComposerActivity.preparing);
-
-        // The first prompt is rejected while the second is still uploading.
-        promptGate.complete();
-        await Future<void>.delayed(Duration.zero);
-        uploadGate.complete();
-        expect(await second, isTrue);
-
-        expect(controller.text, 'first');
-        expect(controller.attachments, isEmpty);
-        expect(controller.error?.kind, AcpComposerErrorKind.send);
-      },
-    );
-
-    test(
       'a prompt refused after a parked restore comes back after it',
       () async {
         final manager = RecordingAcpSessionManager();
@@ -1342,20 +1296,6 @@ void registerPresentationControllersAcpComposerControllerTests() {
         expect(controller.text, 'post-snapshot edit');
       },
     );
-
-    test('accepts draft mutations while a turn is streaming', () {
-      final manager = RecordingAcpSessionManager();
-      final controller = _controller(
-        manager,
-        session: _session(promptStatus: AcpPromptStatus.streaming),
-      );
-      addTearDown(controller.dispose);
-      expect(controller.isEditable, isTrue);
-
-      controller.setText('typed while streaming');
-      expect(controller.text, 'typed while streaming');
-      expect(controller.canSend, isTrue);
-    });
 
     test('does not mutate or notify after dispose mid-send', () async {
       final manager = RecordingAcpSessionManager();

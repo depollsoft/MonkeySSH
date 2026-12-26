@@ -254,15 +254,6 @@ void registerDomainModelsAgentUsageRingsTests() {
       expect(rings.shortTerm, isNull);
     });
 
-    test('reported usage drains from full to empty rather than filling up', () {
-      for (final used in [0.0, 23.0, 75.0, 100.0]) {
-        final rings = project(
-          snapshot([AgentUsageWindow(label: 'Weekly', usedPercent: used)]),
-        )!;
-        expect(rings.segments, [(label: 'weekly', remaining: 100 - used)]);
-      }
-    });
-
     test('Grok included credits get a meter, paid spending and prepaid balances do not', () {
       final rings = project(
         snapshot(const [

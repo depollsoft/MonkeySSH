@@ -655,9 +655,6 @@ func (b *acpBridge) finishQueued(session string, queued *acpQueuedPrompt) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	queue := b.queues[session]
-	if queue == nil {
-		return
-	}
 	if index := slices.Index(queue.prompts, queued); index >= 0 {
 		b.dropQueuedLocked(session, queue, index, true)
 	}
@@ -670,13 +667,6 @@ func (b *acpBridge) requeueFirst(session string, queued *acpQueuedPrompt) {
 	defer b.mu.Unlock()
 	queued.sending = false
 	queue := b.queues[session]
-	if queue == nil {
-		queue = &acpSessionQueue{sending: true}
-		if b.queues == nil {
-			b.queues = make(map[string]*acpSessionQueue)
-		}
-		b.queues[session] = queue
-	}
 	queue.prompts = slices.Insert(queue.prompts, 0, queued)
 	queue.bytes += queued.bytes
 	delete(b.queueSpent, queued.id)

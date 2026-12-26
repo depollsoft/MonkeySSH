@@ -157,7 +157,8 @@ cursor keys back off, and shows the cursor again.
 Ordinary foreground output is relayed directly without terminal emulation.
 MonkeyMux observes metadata and routes response-producing terminal queries only
 to the primary client so simultaneous terminals cannot send duplicate replies.
-All structured state and commands belong on the control backchannel.
+Ordinary output and notifications still reach every attached terminal. All
+structured state and commands belong on the control backchannel.
 
 ### Persistent ACP bridges
 
@@ -1081,11 +1082,6 @@ program that caches explicit RGB colors must respond to a notification or
 re-query the palette to update its own theme; focus reporting alone does not
 promise that behavior. MonkeyMux cannot safely force an uncooperative program
 to change its internal theme by injecting color replies into its input.
-
-Live terminal identity, status, and color queries are sent to one primary
-terminal only. Ordinary output and notifications still reach every attached
-terminal. This prevents several real terminals from returning duplicate query
-responses to the foreground program.
 
 When `attach` finds a newer running server, it keeps it even with an automatic
 update or forced reload. For an older server the default policy asks

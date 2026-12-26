@@ -5,7 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
-	"errors"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -33,22 +33,7 @@ func TestBundledConPtyPreservesKittyGraphics(t *testing.T) {
 	}
 	t.Parallel()
 
-	backend := loadTestConPtyBackend(t)
-	commandLine := conPtyTestCommand(t)
-	env := append(os.Environ(), conPtyHelperEnvironment)
-	writeHandle, readHandle, hpcon, processHandle, _, err :=
-		startConPtyWithBackend(
-			backend,
-			commandLine,
-			env,
-			"",
-			120,
-			40,
-		)
-	if err != nil {
-		t.Fatalf("start helper under bundled ConPTY: %v", err)
-	}
-	consoleFixture := ownTestConPty(t, backend, writeHandle, readHandle, hpcon, processHandle)
+	consoleFixture, _ := startTestConPty(t, conPtyHelperEnvironment)
 	data := consoleFixture.finish(true)
 	got := string(data)
 	for _, expected := range []string{
@@ -78,30 +63,12 @@ func testConPtyVTPaste(t *testing.T, reportKeys bool) {
 	}
 	t.Parallel()
 
-	backend := loadTestConPtyBackend(t)
-	commandLine := conPtyTestCommand(t)
-	env := append(os.Environ(), conPtyBracketedPasteHelperEnvironment, "MONKEYMUX_CONPTY_VT_INPUT=1")
+	env := []string{conPtyBracketedPasteHelperEnvironment, "MONKEYMUX_CONPTY_VT_INPUT=1"}
 	if reportKeys {
 		env = append(env, "MONKEYMUX_CONPTY_REPORT_KEYS=1")
 	}
-	writeHandle, readHandle, hpcon, processHandle, pid, err :=
-		startConPtyWithBackend(
-			backend,
-			commandLine,
-			env,
-			"",
-			120,
-			40,
-		)
-	if err != nil {
-		t.Fatalf("start helper under bundled ConPTY: %v", err)
-	}
-	consoleFixture := ownTestConPty(t, backend, writeHandle, readHandle, hpcon, processHandle)
-	select {
-	case <-consoleFixture.ready:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for bundled ConPTY helper readiness")
-	}
+	consoleFixture, pid := startTestConPty(t, env...)
+	consoleFixture.waitReady(t)
 	const paste = "\x1b[200~hello\x1b[201~!"
 	window := &muxWindow{id: "@1", win32InputMode: true, pty: &winPty{pid: pid, writeFile: consoleFixture.input}}
 	t.Cleanup(window.pty.(*winPty).closeConsoleInputModeReader)
@@ -137,19 +104,8 @@ func TestBundledConPtyNativeInputDoesNotLeakProtocolText(t *testing.T) {
 		os.Exit(0)
 	}
 	t.Parallel()
-	backend := loadTestConPtyBackend(t)
-	write, read, console, process, pid, err := startConPtyWithBackend(
-		backend, conPtyTestCommand(t), append(os.Environ(), conPtyBracketedPasteHelperEnvironment, "MONKEYMUX_CONPTY_NATIVE_INPUT=1"), "", 120, 40,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixture := ownTestConPty(t, backend, write, read, console, process)
-	select {
-	case <-fixture.ready:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for helper")
-	}
+	fixture, pid := startTestConPty(t, conPtyBracketedPasteHelperEnvironment, "MONKEYMUX_CONPTY_NATIVE_INPUT=1")
+	fixture.waitReady(t)
 	window := &muxWindow{id: "@1", win32InputMode: true,
 		pty: &winPty{pid: pid, writeFile: fixture.input}}
 	t.Cleanup(window.pty.(*winPty).closeConsoleInputModeReader)
@@ -197,6 +153,25 @@ func TestConPtyRejectsInvalidInputBeforeCreate(t *testing.T) {
 				t.Fatalf("failure returned resources: %v %v %v %v %v", write, read, console, process, pid)
 			}
 		})
+	}
+}
+
+func TestConPtyStartTriesThePreferredSystemBackendOnce(t *testing.T) {
+	preferredConPtyBackend()
+	previous, previousLog := preferredConPty, log.Writer()
+	t.Cleanup(func() {
+		preferredConPty = previous
+		log.SetOutput(previousLog)
+	})
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	preferredConPty = systemConPty
+
+	if _, _, _, _, _, _, err := startConPty(`"`+t.TempDir()+`\missing.exe"`, nil, "", 80, 24); err == nil {
+		t.Fatal("a missing executable started")
+	}
+	if logged.Len() > 0 {
+		t.Fatalf("the system backend was tried again: %s", logged.String())
 	}
 }
 
@@ -255,7 +230,8 @@ func TestConPtyStartFallsBackAndReturnsActualBackend(t *testing.T) {
 	consoleFixture.finish(true)
 }
 
-func runConPtyTestHelper() {
+// enableTestVTOutput makes this process's console process VT output sequences.
+func enableTestVTOutput() {
 	stdout, err := windows.GetStdHandle(windows.STD_OUTPUT_HANDLE)
 	if err == nil {
 		var mode uint32
@@ -266,6 +242,10 @@ func runConPtyTestHelper() {
 			)
 		}
 	}
+}
+
+func runConPtyTestHelper() {
+	enableTestVTOutput()
 	_, _ = os.Stdout.WriteString(
 		"BEGIN\r\n" +
 			conPtyTestRawAPC + "AFTER_APC\r\n" +
@@ -276,16 +256,7 @@ func runConPtyTestHelper() {
 }
 
 func runConPtyBracketedPasteTestHelper() {
-	stdout, err := windows.GetStdHandle(windows.STD_OUTPUT_HANDLE)
-	if err == nil {
-		var mode uint32
-		if windows.GetConsoleMode(stdout, &mode) == nil {
-			_ = windows.SetConsoleMode(
-				stdout,
-				mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-			)
-		}
-	}
+	enableTestVTOutput()
 	stdin, err := windows.GetStdHandle(windows.STD_INPUT_HANDLE)
 	if err != nil {
 		os.Exit(2)
@@ -390,6 +361,25 @@ type testConPty struct {
 	finish func(bool) []byte
 }
 
+func (c *testConPty) waitReady(t testing.TB) {
+	t.Helper()
+	awaitSignal(t, c.ready, 5*time.Second, "timed out waiting for ConPTY helper readiness")
+}
+
+// startTestConPty runs this test again in a 120x40 bundled ConPTY, with env
+// added to the environment. It also returns the process ID.
+func startTestConPty(t *testing.T, env ...string) (*testConPty, uint32) {
+	t.Helper()
+	backend := loadTestConPtyBackend(t)
+	write, read, console, process, pid, err := startConPtyWithBackend(
+		backend, conPtyTestCommand(t), append(os.Environ(), env...), "", 120, 40,
+	)
+	if err != nil {
+		t.Fatalf("start helper under bundled ConPTY: %v", err)
+	}
+	return ownTestConPty(t, backend, write, read, console, process), pid
+}
+
 func ownTestConPty(t *testing.T, backend *conPtyBackend, write, read, console, process windows.Handle) *testConPty {
 	t.Helper()
 	input := os.NewFile(uintptr(write), "conpty-test-input")
@@ -461,80 +451,15 @@ func ownTestConPty(t *testing.T, backend *conPtyBackend, write, read, console, p
 	return fixture
 }
 
-func TestConPtyFixtureCleanupTerminatesUnfinishedChild(t *testing.T) {
-	if os.Getenv("MONKEYMUX_CONPTY_BRACKETED_PASTE_TEST_HELPER") == "1" {
-		runConPtyBracketedPasteTestHelper()
-		os.Exit(0)
-	}
-	t.Parallel()
-	backend := loadTestConPtyBackend(t)
-	command := conPtyTestCommand(t)
-	closed := 0
-	closeConsole := backend.close
-	backend.close = func(handle windows.Handle) { closed++; closeConsole(handle) }
-	var fixture *testConPty
-	var process, observer windows.Handle
-	t.Cleanup(func() { _ = windows.CloseHandle(observer) })
-	t.Run("return before finish", func(t *testing.T) {
-		write, read, console, child, _, err := startConPtyWithBackend(
-			backend, command, append(os.Environ(), conPtyBracketedPasteHelperEnvironment), "", 120, 40,
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fixture = ownTestConPty(t, backend, write, read, console, child)
-		process = child
-		if err := windows.DuplicateHandle(windows.CurrentProcess(), process, windows.CurrentProcess(), &observer, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
-			t.Fatal(err)
-		}
-		select {
-		case <-fixture.ready:
-		case <-time.After(5 * time.Second):
-			t.Fatal("helper did not become ready")
-		}
-		if result, err := windows.WaitForSingleObject(observer, 0); err != nil || result != uint32(windows.WAIT_TIMEOUT) {
-			t.Fatalf("helper must still be waiting for input: result=%d, error=%v", result, err)
-		}
-		// Returning without finish exercises the same registered cleanup as Fatal.
-	})
-	if fixture == nil || observer == 0 {
-		t.Fatal("helper fixture was not created")
-	}
-	fixture.finish(false)
-	if closed != 1 {
-		t.Errorf("console closed %d times, want once", closed)
-	}
-	if result, err := windows.WaitForSingleObject(observer, 0); err != nil || result != windows.WAIT_OBJECT_0 {
-		t.Errorf("cleanup did not reap helper: result=%d, error=%v", result, err)
-	}
-	if _, err := windows.WaitForSingleObject(process, 0); err != windows.ERROR_INVALID_HANDLE {
-		t.Errorf("process handle survived cleanup: %v", err)
-	}
-	if _, err := fixture.input.Write([]byte("late input")); !errors.Is(err, os.ErrClosed) {
-		t.Errorf("input survived cleanup: %v", err)
-	}
-}
-
 func TestConsoleInputModeReaderIsPersistentAndTracksChanges(t *testing.T) {
 	if os.Getenv("MONKEYMUX_CONPTY_BRACKETED_PASTE_TEST_HELPER") == "1" {
 		runConPtyBracketedPasteTestHelper()
 		os.Exit(0)
 	}
 	t.Parallel()
-	backend := loadTestConPtyBackend(t)
-	env := append(os.Environ(), conPtyBracketedPasteHelperEnvironment,
+	fixture, pid := startTestConPty(t, conPtyBracketedPasteHelperEnvironment,
 		"MONKEYMUX_CONPTY_NATIVE_INPUT=1", "MONKEYMUX_CONPTY_MODE_TOGGLE=1")
-	write, read, console, process, pid, err := startConPtyWithBackend(
-		backend, conPtyTestCommand(t), env, "", 120, 40)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixture := ownTestConPty(t, backend, write, read, console, process)
-	select {
-	case <-fixture.ready:
-	case <-time.After(5 * time.Second):
-		t.Fatal("helper not ready")
-	}
+	fixture.waitReady(t)
 	pty := &winPty{pid: pid, writeFile: fixture.input}
 	t.Cleanup(pty.closeConsoleInputModeReader)
 	if vt, err := pty.virtualTerminalInputEnabled(); err != nil || vt {

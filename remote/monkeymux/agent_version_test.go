@@ -144,11 +144,11 @@ func TestProbeBinaryAgentVersionModTimeGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := probeBinaryAgentVersion("codex", bin, installedAt.Add(time.Minute)); got != "0.155.0" {
-		t.Fatalf("probeBinaryAgentVersion = %q, want %q", got, "0.155.0")
+	if got := probeBinaryAgentVersionForProcess("codex", bin, installedAt.Add(time.Minute), 0, false, nil); got != "0.155.0" {
+		t.Fatalf("probeBinaryAgentVersionForProcess = %q, want %q", got, "0.155.0")
 	}
-	if got := probeBinaryAgentVersion("codex", bin, installedAt.Add(-time.Minute)); got != "" {
-		t.Fatalf("probeBinaryAgentVersion after-start upgrade = %q, want empty", got)
+	if got := probeBinaryAgentVersionForProcess("codex", bin, installedAt.Add(-time.Minute), 0, false, nil); got != "" {
+		t.Fatalf("probeBinaryAgentVersionForProcess after-start upgrade = %q, want empty", got)
 	}
 }
 
@@ -187,26 +187,26 @@ func TestProbeBinaryAgentVersionSymlinkRetargetGuard(t *testing.T) {
 
 	// Launcher symlink retargeted after launch must NOT stamp 2.1.55 onto the
 	// older running process, whether resolved by explicit symlink path or PATH.
-	if got := probeBinaryAgentVersion("claude", launcher, startedBeforeUpgrade); got != "" {
+	if got := probeBinaryAgentVersionForProcess("claude", launcher, startedBeforeUpgrade, 0, false, nil); got != "" {
 		t.Fatalf("retargeted symlink path returned %q, want empty", got)
 	}
-	if got := probeBinaryAgentVersion("claude", "claude", startedBeforeUpgrade); got != "" {
+	if got := probeBinaryAgentVersionForProcess("claude", "claude", startedBeforeUpgrade, 0, false, nil); got != "" {
 		t.Fatalf("PATH lookup through retargeted symlink returned %q, want empty", got)
 	}
 
 	// Process started AFTER the symlink/binary were installed resolves 2.1.55
 	// directly from the versioned target path.
-	if got := probeBinaryAgentVersion("claude", launcher, startedAfterUpgrade); got != "2.1.55" {
+	if got := probeBinaryAgentVersionForProcess("claude", launcher, startedAfterUpgrade, 0, false, nil); got != "2.1.55" {
 		t.Fatalf("symlink installed before launch returned %q, want 2.1.55", got)
 	}
-	if got := probeBinaryAgentVersion("claude", "claude", startedAfterUpgrade); got != "2.1.55" {
+	if got := probeBinaryAgentVersionForProcess("claude", "claude", startedAfterUpgrade, 0, false, nil); got != "2.1.55" {
 		t.Fatalf("PATH lookup installed before launch returned %q, want 2.1.55", got)
 	}
 
 	// A direct path known to belong to the running process (such as from
 	// /proc/<pid>/exe or kern.procargs2) still extracts its version directly.
 	directRunningPath := filepath.Join(root, ".local", "share", "claude", "versions", "2.1.50", "claude")
-	if got := probeBinaryAgentVersion("claude", directRunningPath, startedBeforeUpgrade); got != "2.1.50" {
+	if got := probeBinaryAgentVersionForProcess("claude", directRunningPath, startedBeforeUpgrade, 0, false, nil); got != "2.1.50" {
 		t.Fatalf("direct running process path returned %q, want 2.1.50", got)
 	}
 }

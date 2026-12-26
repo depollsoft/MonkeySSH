@@ -22,9 +22,6 @@ func processStartTime(pid int) time.Time {
 // /proc/<pid>/exe, stripping Linux's " (deleted)" suffix when the binary was
 // replaced on disk after launch.
 func processExecutablePath(pid int) string {
-	if pid <= 0 {
-		return ""
-	}
 	target, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
 	if err != nil {
 		return ""
@@ -37,9 +34,6 @@ func processExecutablePath(pid int) string {
 // invalidates cached version metadata while an on-disk upgrade of a running
 // process keeps its inode unchanged.
 func processExecutableIdentity(pid int) string {
-	if pid <= 0 {
-		return ""
-	}
 	exePath := filepath.Join("/proc", strconv.Itoa(pid), "exe")
 	target, _ := os.Readlink(exePath)
 	target = strings.TrimSuffix(target, " (deleted)")
@@ -77,9 +71,6 @@ func processExecutableMatchesDiskPath(pid int, resolvedDiskPath string) (matched
 // stat'd so version detection can probe a replaced running image directly
 // instead of reading the replacement file on disk.
 func processExecutableDirectProbePath(pid int) string {
-	if pid <= 0 {
-		return ""
-	}
 	exeLink := filepath.Join("/proc", strconv.Itoa(pid), "exe")
 	if _, err := os.Stat(exeLink); err != nil {
 		return ""
@@ -90,9 +81,6 @@ func processExecutableDirectProbePath(pid int) string {
 // processCommandLine returns a process's argument vector as /proc records it,
 // with every argument boundary, empty arguments included.
 func processCommandLine(pid int) []string {
-	if pid <= 0 {
-		return nil
-	}
 	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
 	if err != nil || len(data) == 0 {
 		return nil
@@ -103,9 +91,6 @@ func processCommandLine(pid int) []string {
 // processEnvironment returns the environment a process was started with, as
 // /proc records it, or nil when it cannot be read.
 func processEnvironment(pid int) []string {
-	if pid <= 0 {
-		return nil
-	}
 	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "environ"))
 	if err != nil {
 		return nil

@@ -65,23 +65,6 @@ func (e *pushTestEndpoint) received() []pushTestRequest {
 	return append([]pushTestRequest(nil), e.requests...)
 }
 
-type pushTestClock struct {
-	mu  sync.Mutex
-	now time.Time
-}
-
-func (c *pushTestClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *pushTestClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.now = c.now.Add(d)
-}
-
 type pushTestDevice struct {
 	id      string
 	private *ecdh.PrivateKey
@@ -111,7 +94,7 @@ type pushTestHarness struct {
 	server   *muxServer
 	notifier *pushNotifier
 	endpoint *pushTestEndpoint
-	clock    *pushTestClock
+	clock    *testLeaseClock
 	home     string
 }
 
@@ -120,7 +103,7 @@ func newPushTestHarness(t *testing.T, statuses ...int) *pushTestHarness {
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	endpoint := newPushTestEndpoint(t, statuses...)
-	clock := &pushTestClock{now: time.Unix(1_760_000_000, 0)}
+	clock := &testLeaseClock{now: time.Unix(1_760_000_000, 0)}
 	server := newMuxServerWithSize("work", 80, 24)
 	notifier := newPushNotifier()
 	notifier.endpoint = endpoint.server.URL
@@ -144,19 +127,7 @@ func (h *pushTestHarness) control(t *testing.T, request controlMessage) controlR
 
 func (h *pushTestHarness) register(t *testing.T, device pushTestDevice) {
 	t.Helper()
-	response := h.control(t, controlMessage{
-		ID:   "r",
-		Type: "push_register",
-		Push: &pushControlRequest{
-			DeviceID:  device.record.DeviceID,
-			Ticket:    device.record.Ticket,
-			PublicKey: device.record.PublicKey,
-			HostRef:   device.record.HostRef,
-		},
-	})
-	if response.Status != "ok" || response.Type != "push_registered" {
-		t.Fatalf("register response = %+v", response)
-	}
+	h.registerEvents(t, device, nil)
 }
 
 func (h *pushTestHarness) presence(t *testing.T, device pushTestDevice, clientID string, foreground bool) {
@@ -280,7 +251,7 @@ func TestPushRegisterStoresPrivateFileWithDeviceCap(t *testing.T) {
 
 func TestPushRegisterRejectsInvalidFields(t *testing.T) {
 	h := newPushTestHarness(t)
-	valid := newPushTestDevice(t, 1).record
+	valid := newPushTestDevice(t, 1)
 	cases := map[string]func(*pushControlRequest){
 		"device id":  func(p *pushControlRequest) { p.DeviceID = "short" },
 		"ticket":     func(p *pushControlRequest) { p.Ticket = "v2.k1.abc" },
@@ -290,14 +261,9 @@ func TestPushRegisterRejectsInvalidFields(t *testing.T) {
 		"long":       func(p *pushControlRequest) { p.Ticket = "v1.k1." + strings.Repeat("a", 3000) },
 	}
 	for name, mutate := range cases {
-		request := &pushControlRequest{
-			DeviceID:  valid.DeviceID,
-			Ticket:    valid.Ticket,
-			PublicKey: valid.PublicKey,
-			HostRef:   valid.HostRef,
-		}
-		mutate(request)
-		response := h.control(t, controlMessage{Type: "push_register", Push: request})
+		request := pushTestRegisterRequest(valid)
+		mutate(request.Push)
+		response := h.control(t, request)
 		if response.Status != "error" {
 			t.Fatalf("%s: accepted invalid registration", name)
 		}
@@ -340,17 +306,7 @@ func TestPushEventIsEncryptedToEachDevice(t *testing.T) {
 		if !ok {
 			t.Fatalf("no request for %s", device.id)
 		}
-		var event struct {
-			V         int    `json:"v"`
-			HostRef   string `json:"hostRef"`
-			Window    string `json:"window"`
-			SessionID string `json:"sessionId"`
-			Kind      string `json:"kind"`
-			TS        int64  `json:"ts"`
-		}
-		if err := json.Unmarshal(openPushPayloadForTest(t, device.private, request.Payload), &event); err != nil {
-			t.Fatal(err)
-		}
+		event := openPushEvent(t, device, request)
 		if event.V != 1 || event.HostRef != device.record.HostRef || event.Window != "@2" ||
 			event.SessionID != "work" || event.Kind != pushKindPermission || event.TS != 1_760_000_000 {
 			t.Fatalf("event = %+v", event)
@@ -373,9 +329,6 @@ func TestPushAttendanceSkipsTheWatchingDeviceOnly(t *testing.T) {
 	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
 	// A desktop attach without presence never suppresses anyone.
 	registerTestAttachClient(t, h.server, &recordingConn{}, "desktop-client", 80, 24)
-	h.server.mu.Lock()
-	h.server.activeID = "@1"
-	h.server.mu.Unlock()
 	h.presence(t, phone, "phone-client", true)
 
 	h.raise("@1", pushKindPermission)
@@ -473,9 +426,6 @@ func TestPushAttendanceGraceAndPresenceExpiry(t *testing.T) {
 	phone := newPushTestDevice(t, 1)
 	h.register(t, phone)
 	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
-	h.server.mu.Lock()
-	h.server.activeID = "@1"
-	h.server.mu.Unlock()
 	h.presence(t, phone, "phone-client", true)
 
 	// Leaving the app keeps the window suppressed for 30 seconds.
@@ -520,9 +470,6 @@ func TestPushAlertIsSkippedWhenAnyDeviceWatches(t *testing.T) {
 	h.register(t, phone)
 	h.register(t, tablet)
 	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
-	h.server.mu.Lock()
-	h.server.activeID = "@1"
-	h.server.mu.Unlock()
 	h.presence(t, phone, "phone-client", true)
 
 	h.raise("@1", pushKindAlert)
@@ -573,9 +520,6 @@ func TestPushUnregisteredAndBadTicketsDropTheRegistration(t *testing.T) {
 			tablet := newPushTestDevice(t, 2)
 			h.register(t, phone)
 			h.register(t, tablet)
-			h.endpoint.mu.Lock()
-			h.endpoint.statuses = []int{status, http.StatusAccepted}
-			h.endpoint.mu.Unlock()
 			// Only the phone's request fails; send to it alone first.
 			h.notifier.deliver(pushJob{deviceID: phone.id, hostRef: phone.record.HostRef, session: "work", alerts: pushAlertAny, ticket: phone.record.Ticket, kind: "alert", collapse: "c", payload: "p"})
 			ids := h.registeredIDs(t)
@@ -730,11 +674,7 @@ func TestPushTestControlReportsTheOutcome(t *testing.T) {
 	if len(requests) != 2 || requests[0].Kind != pushKindTest {
 		t.Fatalf("test requests = %+v", requests)
 	}
-	var event struct {
-		Window  string `json:"window"`
-		HostRef string `json:"hostRef"`
-	}
-	_ = json.Unmarshal(openPushPayloadForTest(t, phone.private, requests[0].Payload), &event)
+	event := openPushEvent(t, phone, requests[0])
 	if event.Window != "" || event.HostRef != phone.record.HostRef {
 		t.Fatalf("test event = %+v", event)
 	}
@@ -832,23 +772,17 @@ func TestPushBridgeCountersRaiseEvents(t *testing.T) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)
 	h.register(t, phone)
-	const bridgeID = "0123456789abcdef0123456789abcdef"
-	h.server.mu.Lock()
-	h.server.windows = append(h.server.windows, &muxWindow{id: "@7", nativeAcpBridgeID: bridgeID})
-	h.server.mu.Unlock()
-
+	h.addPushStatusWindow("@7", pushTestBridgeID)
 	var statusMu sync.Mutex
-	status := acpBridgeInfo{ID: bridgeID, StartedAt: 100}
-	previous := pushBridgeStatus
-	pushBridgeStatus = func(id string) (acpBridgeInfo, error) {
+	status := acpBridgeInfo{ID: pushTestBridgeID, StartedAt: 100}
+	stubPushBridgeStatus(t, func(id string) (acpBridgeInfo, error) {
 		statusMu.Lock()
 		defer statusMu.Unlock()
-		if id != bridgeID {
+		if id != pushTestBridgeID {
 			return acpBridgeInfo{}, os.ErrNotExist
 		}
 		return status, nil
-	}
-	t.Cleanup(func() { pushBridgeStatus = previous })
+	})
 	setStatus := func(update func(*acpBridgeInfo)) {
 		statusMu.Lock()
 		update(&status)
@@ -888,7 +822,7 @@ func TestPushBridgeCountersRaiseEvents(t *testing.T) {
 	// pending request is a new one.
 	h.clock.Advance(pushCoalesceWindow)
 	setStatus(func(s *acpBridgeInfo) {
-		*s = acpBridgeInfo{ID: bridgeID, StartedAt: 200, PermissionRequests: 1, PendingPermission: 1}
+		*s = acpBridgeInfo{ID: pushTestBridgeID, StartedAt: 200, PermissionRequests: 1, PendingPermission: 1}
 	})
 	poll()
 	if got := h.kinds(); got != "permission,finished" {
@@ -906,15 +840,8 @@ func TestPushBridgeCountersRaiseEvents(t *testing.T) {
 		t.Fatalf("bridge events = %v", kinds)
 	}
 	for index, request := range requests {
-		var event struct {
-			Window     string `json:"window"`
-			BridgeID   string `json:"bridgeId"`
-			SessionRef string `json:"acpSessionRef"`
-		}
-		if err := json.Unmarshal(openPushPayloadForTest(t, phone.private, request.Payload), &event); err != nil {
-			t.Fatal(err)
-		}
-		if event.Window != "@7" || event.BridgeID != bridgeID || event.SessionRef != []string{sessionA, sessionB, ""}[index] {
+		event := openPushEvent(t, phone, request)
+		if event.Window != "@7" || event.BridgeID != pushTestBridgeID || event.SessionRef != []string{sessionA, sessionB, ""}[index] {
 			t.Fatalf("%s push addressed to %+v, want the native window and its bridge", request.Kind, event)
 		}
 	}
@@ -923,13 +850,9 @@ func TestPushBridgeCountersRaiseEvents(t *testing.T) {
 func TestPushBridgeRequestsAnsweredWithinTheHoldAreNotPushed(t *testing.T) {
 	h := newPushTestHarness(t)
 	h.register(t, newPushTestDevice(t, 1))
-	h.server.mu.Lock()
-	h.server.windows = append(h.server.windows, &muxWindow{id: "@7", nativeAcpBridgeID: pushTestBridgeID})
-	h.server.mu.Unlock()
+	h.addPushStatusWindow("@7", pushTestBridgeID)
 	bridge := newTestAcpBridge()
-	previous := pushBridgeStatus
-	pushBridgeStatus = func(string) (acpBridgeInfo, error) { return bridge.snapshot(), nil }
-	t.Cleanup(func() { pushBridgeStatus = previous })
+	stubPushBridgeStatus(t, func(string) (acpBridgeInfo, error) { return bridge.snapshot(), nil })
 	ask := func(id string, method string) {
 		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":"`+id+`","method":"`+method+`","params":{}}`), "", nil)
 	}
@@ -1003,18 +926,14 @@ func TestPushBridgeRequestsAnsweredWithinTheHoldAreNotPushed(t *testing.T) {
 func TestPushOldBridgeCounterRestartsTheHold(t *testing.T) {
 	h := newPushTestHarness(t)
 	h.register(t, newPushTestDevice(t, 1))
-	h.server.mu.Lock()
-	h.server.windows = append(h.server.windows, &muxWindow{id: "@7", nativeAcpBridgeID: pushTestBridgeID})
-	h.server.mu.Unlock()
+	h.addPushStatusWindow("@7", pushTestBridgeID)
 	var statusMu sync.Mutex
 	status := acpBridgeInfo{ID: pushTestBridgeID, StartedAt: 100}
-	previous := pushBridgeStatus
-	pushBridgeStatus = func(string) (acpBridgeInfo, error) {
+	stubPushBridgeStatus(t, func(string) (acpBridgeInfo, error) {
 		statusMu.Lock()
 		defer statusMu.Unlock()
 		return status, nil
-	}
-	t.Cleanup(func() { pushBridgeStatus = previous })
+	})
 	// A bridge before 0.1.245 reports no oldest pending request, so the
 	// permission counter stands in for it.
 	read := func(permissions uint64) {
@@ -1092,18 +1011,14 @@ func TestAcpBridgeCountsPushSignals(t *testing.T) {
 }
 
 func TestPushSharedBridgeKeepsTheOriginatingSession(t *testing.T) {
-	const bridgeID = "0123456789abcdef0123456789abcdef"
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)
 	h.register(t, phone)
 	registerTestAttachClient(t, h.server, &recordingConn{}, "phone", 80, 24)
-	h.server.mu.Lock()
-	h.server.activeID = "@1"
-	h.server.mu.Unlock()
 	paramsA := json.RawMessage(`{"sessionId":"chat-a"}`)
 	paramsB := json.RawMessage(`{"sessionId":"chat-b"}`)
-	chatA := pushNativeChat{bridgeID, acpPushSessionRef(paramsA)}
-	chatB := pushNativeChat{bridgeID, acpPushSessionRef(paramsB)}
+	chatA := pushNativeChat{pushTestBridgeID, acpPushSessionRef(paramsA)}
+	chatB := pushNativeChat{pushTestBridgeID, acpPushSessionRef(paramsB)}
 	h.control(t, controlMessage{Type: "push_presence", ClientID: "phone", Push: &pushControlRequest{
 		DeviceID: phone.id, Foreground: true, pushNativeChat: chatA,
 	}})
@@ -1111,7 +1026,7 @@ func TestPushSharedBridgeKeepsTheOriginatingSession(t *testing.T) {
 		chat pushNativeChat
 		want int
 	}{
-		{chatA, 0}, {chatB, 1}, {pushNativeChat{BridgeID: bridgeID}, 2},
+		{chatA, 0}, {chatB, 1}, {pushNativeChat{BridgeID: pushTestBridgeID}, 2},
 	} {
 		h.clock.Advance(pushCoalesceWindow)
 		h.server.raisePush("@1", pushKindFinished, tc.chat, 0)
@@ -1147,7 +1062,7 @@ func TestPushSharedBridgeKeepsTheOriginatingSession(t *testing.T) {
 	}
 
 	poll := func() (bool, string) {
-		return h.notifier.observeBridge(bridgeID, acpBridgeInfo{StartedAt: 1, CompletedTurns: signals.completedTurns, CompletedSessionSince: signals.completedSessionSince, CompletedSessionRef: signals.completedSessionRef})
+		return h.notifier.observeBridge(pushTestBridgeID, acpBridgeInfo{StartedAt: 1, CompletedTurns: signals.completedTurns, CompletedSessionSince: signals.completedSessionSince, CompletedSessionRef: signals.completedSessionRef})
 	}
 	poll()
 	signals.observeProviderResponseLocked("2", nil)
@@ -1199,4 +1114,9 @@ func TestPushHoldsTurnCompletionWhileConcurrentPromptIsInFlight(t *testing.T) {
 	if completed != 2 {
 		t.Fatalf("completedTurns after untrackClientRequest = %d, want 2", completed)
 	}
+}
+
+// raisePushAlert sends a window alert raised by categories.
+func (s *muxServer) raisePushAlert(windowID string, categories pushAlertCategories) {
+	s.raisePush(windowID, pushKindAlert, pushNativeChat{}, categories)
 }

@@ -187,6 +187,16 @@ func TestAcpWriterLeaseCarriesPendingRequestsAndInFlightTurns(t *testing.T) {
 	}
 }
 
+// statusRoundTrip asks the bridge for its status and reads the reply, so the
+// bridge has read everything conn sent before.
+func statusRoundTrip(t *testing.T, conn net.Conn, reader *bufio.Reader) {
+	t.Helper()
+	sendTestClientFrame(t, conn, acpWireMessage{Type: "status"})
+	if status := readTestAcpFrame(t, reader, conn); status.Type != "status" {
+		t.Fatalf("status reply = %#v", status)
+	}
+}
+
 func TestAcpWriterLeaseProbeReportsLiveWriterWithoutAttaching(t *testing.T) {
 	t.Parallel()
 	bridge, lines := newCancelTestBridge(t)
@@ -196,15 +206,7 @@ func TestAcpWriterLeaseProbeReportsLiveWriterWithoutAttaching(t *testing.T) {
 	clock.Advance(3 * time.Minute)
 	// A heartbeat proves the writer is alive but is not input, so the
 	// reported idle time keeps counting from its last input.
-	if err := writeAcpWireFrame(ipad, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "status",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if status := readTestAcpFrame(t, ipadReader, ipad); status.Type != "status" {
-		t.Fatalf("status reply = %#v", status)
-	}
+	statusRoundTrip(t, ipad, ipadReader)
 	clock.Advance(10 * time.Second)
 
 	iphone, iphoneReader, probe := attachLeaseClient(t, bridge, "iPhone", testTokenIPhone, false)
@@ -370,11 +372,7 @@ func TestAcpWriterLeaseClosesDisplacedWriterThatStoppedReading(t *testing.T) {
 	publishTestProviderFrame(t, bridge, `{"jsonrpc":"2.0","method":"unread"}`)
 	attachLeaseClient(t, bridge, "iPhone", testTokenIPhone, true)
 
-	select {
-	case <-ipad.done:
-	case <-time.After(time.Second):
-		t.Fatal("displaced writer that stopped reading was never closed")
-	}
+	awaitSignal(t, ipad.done, time.Second, "displaced writer that stopped reading was never closed")
 }
 
 func TestAcpWriterLeaseNoticePreemptsQueuedOutput(t *testing.T) {
@@ -481,15 +479,7 @@ func TestAcpWriterLeaseHeartbeatKeepsLeasePastStaleBound(t *testing.T) {
 		}
 	}
 	// A status round trip proves the bridge read every heartbeat.
-	if err := writeAcpWireFrame(ipad, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "status",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if status := readTestAcpFrame(t, ipadReader, ipad); status.Type != "status" {
-		t.Fatalf("status reply = %#v", status)
-	}
+	statusRoundTrip(t, ipad, ipadReader)
 	_, _, probe := attachLeaseClient(t, bridge, "iPhone", testTokenIPhone, false)
 	if probe.CanSend {
 		t.Fatalf("attach over a heartbeating writer = %#v, want a probe", probe)
@@ -642,13 +632,7 @@ func TestAcpDuplicateAnswerLeavesTheReplayCopyForARetry(t *testing.T) {
 	}
 	// The iPhone's answer is a duplicate and must not touch the request.
 	sendTestClientInput(t, iphone, testAllowAnswer)
-	if err := writeAcpWireFrame(iphone, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "status",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	_ = readTestAcpFrame(t, iphoneReader, iphone) // status: the answer was read
+	statusRoundTrip(t, iphone, iphoneReader) // The answer was read.
 	expectNoProviderLine(t, lines)
 	// The iPad's write fails, so the request is pending again.
 	bridge.unclaimClientResponse(answer)

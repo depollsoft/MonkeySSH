@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"slices"
 	"strings"
@@ -54,11 +53,10 @@ func TestHandoffAgentHelper(t *testing.T) {
 	}
 }
 
-// A handoff through a real server: the calling chat's bridge starts the other
-// agent with no window and no client of its own, shows it as a subagent of
-// the calling session, returns that agent's answer, and stops it when the
-// calling chat's bridge stops.
-func TestHandoffStartsTheOtherAgentWithoutAWindow(t *testing.T) {
+// newRealBridgeTestHarness serves one control connection to a server that starts
+// real bridges in the returned runtime directory, and reads its first frames.
+func newRealBridgeTestHarness(t *testing.T) (*acpStreamTestHarness, string) {
+	t.Helper()
 	dir := shortUnixSocketDir(t)
 	t.Setenv("XDG_RUNTIME_DIR", dir)
 	t.Setenv("SHELL", "/bin/sh")
@@ -67,15 +65,22 @@ func TestHandoffStartsTheOtherAgentWithoutAWindow(t *testing.T) {
 	t.Cleanup(func() { nativeAcpWindowArguments = originalWindowArguments })
 	server := newMuxServer("test")
 	t.Cleanup(server.close)
-	serverConn, clientConn := net.Pipe()
-	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
-	go server.handleControl(serverConn, bufio.NewReader(serverConn))
-	h := &acpStreamTestHarness{t: t, client: clientConn, decoder: json.NewDecoder(clientConn)}
+	h := connectControlTestHarness(t, server)
 	for _, want := range []string{"hello", "window_list"} {
 		if response := h.read(); response.Type != want {
 			t.Fatalf("response type = %q, want %s", response.Type, want)
 		}
 	}
+	return h, dir
+}
+
+// A handoff through a real server: the calling chat's bridge starts the other
+// agent with no window and no client of its own, shows it as a subagent of
+// the calling session, returns that agent's answer, and stops it when the
+// calling chat's bridge stops.
+func TestHandoffStartsTheOtherAgentWithoutAWindow(t *testing.T) {
+	h, dir := newRealBridgeTestHarness(t)
+	server := h.server
 	agentCommand := "MONKEYMUX_TEST_HANDOFF_AGENT=1 exec " + shellQuote(os.Args[0]) + " -test.run='^TestHandoffAgentHelper$'"
 	h.write(controlMessage{
 		ID:         "start",

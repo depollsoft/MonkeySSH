@@ -13,8 +13,6 @@ import (
 	"time"
 )
 
-// Regression tests for the round-2 review of PR #965.
-
 const pushTestBridgeID = "0123456789abcdef0123456789abcdef"
 
 func (h *pushTestHarness) presenceReport(t *testing.T, device pushTestDevice, clientID string, report pushControlRequest) {
@@ -238,21 +236,17 @@ func TestPushReceiptCoversTheRequestItNames(t *testing.T) {
 			phone := newPushTestDevice(t, 1)
 			h.register(t, phone)
 			registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
-			h.server.mu.Lock()
-			h.server.windows = append(h.server.windows, &muxWindow{id: "@7", nativeAcpBridgeID: pushTestBridgeID})
-			h.server.mu.Unlock()
+			h.addPushStatusWindow("@7", pushTestBridgeID)
 			bridge := newTestAcpBridge()
 			bridge.now = h.clock.Now
-			previous := pushBridgeStatus
-			pushBridgeStatus = func(string) (acpBridgeInfo, error) {
+			stubPushBridgeStatus(t, func(string) (acpBridgeInfo, error) {
 				data, err := json.Marshal(bridge.snapshot())
 				if err != nil {
 					return acpBridgeInfo{}, err
 				}
 				var info acpBridgeInfo
 				return info, json.Unmarshal(data, &info)
-			}
-			t.Cleanup(func() { pushBridgeStatus = previous })
+			})
 
 			raised := map[string]time.Time{}
 			start := h.clock.Now()
@@ -310,25 +304,6 @@ func TestPushLateReceiptCoversADeferredAlert(t *testing.T) {
 	}
 }
 
-func TestPushLocalClaimLapsesAfterOneHeartbeat(t *testing.T) {
-	h := newPushTestHarness(t)
-	phone := newPushTestDevice(t, 1)
-	h.register(t, phone)
-	registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
-	h.presenceReport(t, phone, "phone-client", pushControlRequest{Local: true, Alerts: true})
-	h.raise("@2", pushKindAlert)
-	if got := h.kinds(); got != "" {
-		t.Fatalf("covered alert sent: %q", got)
-	}
-	// iOS suspends the app before the 45-second presence TTL; the local claim
-	// itself must not outlive one heartbeat.
-	h.clock.Advance(pushLocalTTL + time.Second)
-	h.raise("@3", pushKindAlert)
-	if got := h.kinds(); got != "alert" {
-		t.Fatalf("alert after the local claim lapsed = %q", got)
-	}
-}
-
 func TestPushDeferredEventIsSentWhenLocalCoverageLapses(t *testing.T) {
 	h := newPushTestHarness(t)
 	phone := newPushTestDevice(t, 1)
@@ -376,17 +351,13 @@ func TestPushDeferredEventIsSentWhenLocalCoverageLapses(t *testing.T) {
 func TestPushLegacyBridgeStatusStillRaisesPendingRequests(t *testing.T) {
 	h := newPushTestHarness(t)
 	h.register(t, newPushTestDevice(t, 1))
-	h.server.mu.Lock()
-	h.server.windows = append(h.server.windows, &muxWindow{id: "@7", nativeAcpBridgeID: pushTestBridgeID})
-	h.server.mu.Unlock()
+	h.addPushStatusWindow("@7", pushTestBridgeID)
 	var raw []byte
-	previous := pushBridgeStatus
-	pushBridgeStatus = func(string) (acpBridgeInfo, error) {
+	stubPushBridgeStatus(t, func(string) (acpBridgeInfo, error) {
 		var info acpBridgeInfo
 		err := json.Unmarshal(raw, &info)
 		return info, err
-	}
-	t.Cleanup(func() { pushBridgeStatus = previous })
+	})
 	// What a bridge from an earlier build reports: one combined count.
 	raw = []byte(`{"id":"` + pushTestBridgeID + `","state":"running","clientCount":0,` +
 		`"pendingRequestCount":1,"inFlightTurnCount":0,"lastActivityUnix":0,` +

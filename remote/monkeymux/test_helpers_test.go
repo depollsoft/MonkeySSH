@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -18,6 +19,17 @@ import (
 // for more than a second. Do not use it to show that something is not held
 // up: a product timeout such as socketTimeout would end the hold within it.
 const testHangGuard = 5 * time.Second
+
+func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
+	s.handleWindowOutputForWindow(nil, windowID, chunk)
+}
+
+func (s *muxServer) snapshots() []windowSnapshot {
+	s.refreshAllProcessMetadata()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotsLocked()
+}
 
 type recordingConn struct {
 	mu  sync.Mutex
@@ -130,6 +142,53 @@ func waitUntil(
 	}
 }
 
+// awaitSignal waits for ch to deliver or close and fails with message when that
+// takes longer than limit.
+func awaitSignal[T any](
+	t testing.TB,
+	ch <-chan T,
+	limit time.Duration,
+	message string,
+) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(limit):
+		t.Fatal(message)
+	}
+}
+
+// useTestWindows gives server an active window "@1" and these windows behind it.
+func useTestWindows(server *muxServer, background ...*muxWindow) {
+	active := &muxWindow{id: "@1", index: 0, lastActivity: time.Now()}
+	server.windows = append([]*muxWindow{active}, background...)
+	server.activeID = "@1"
+}
+
+// assertAttachLockFree fails with message when something holds the server-wide
+// attach lock for 100 ms.
+func assertAttachLockFree(t testing.TB, server *muxServer, message string) {
+	t.Helper()
+	acquired := make(chan struct{})
+	go func() {
+		server.attachMu.Lock()
+		server.attachMu.Unlock()
+		close(acquired)
+	}()
+	awaitSignal(t, acquired, 100*time.Millisecond, message)
+}
+
+// writeTestFile writes content to path and creates its missing directories.
+func writeTestFile(t testing.TB, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func waitForRecordedOutput(t *testing.T, conn *recordingConn, want string) {
 	t.Helper()
 	waitUntil(t, time.Second, time.Millisecond, func() bool {
@@ -139,17 +198,21 @@ func waitForRecordedOutput(t *testing.T, conn *recordingConn, want string) {
 	})
 }
 
+// waitForRecordedContains returns the recorded output that first had want in it.
 func waitForRecordedContains(
 	t *testing.T,
 	conn *recordingConn,
 	want string,
-) {
+) string {
 	t.Helper()
-	waitUntil(t, time.Second, time.Millisecond, func() bool {
-		return strings.Contains(conn.String(), want)
+	var got string
+	waitUntil(t, 2*time.Second, time.Millisecond, func() bool {
+		got = conn.String()
+		return strings.Contains(got, want)
 	}, func() {
-		t.Fatalf("recorded output = %q, want it to contain %q", conn.String(), want)
+		t.Fatalf("recorded output = %q, want it to contain %q", got, want)
 	})
+	return got
 }
 
 // waitForWindowReplies waits until every reply the output reader queued for
@@ -480,4 +543,19 @@ func lastPublishedExitCode(bridge *acpBridge) *int {
 func holdRedrawPauseLocked(window *muxWindow) int {
 	window.redrawForwardingGeneration++
 	return window.redrawForwardingGeneration
+}
+
+// stubProcessMetadata restores the process lookups that a test replaces.
+func stubProcessMetadata(t *testing.T) {
+	t.Helper()
+	originalTable := processTableForMetadata
+	originalOpenFiles := processOpenFilePathsForMetadata
+	originalWorkingDirectory := processWorkingDirectoryForMetadata
+	originalProcessStart := processStartedAtForMetadata
+	t.Cleanup(func() {
+		processTableForMetadata = originalTable
+		processOpenFilePathsForMetadata = originalOpenFiles
+		processWorkingDirectoryForMetadata = originalWorkingDirectory
+		processStartedAtForMetadata = originalProcessStart
+	})
 }

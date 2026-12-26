@@ -257,13 +257,7 @@ func TestStartWindowSizedReportsPixelSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		<-done
-		_ = windowPty.Close()
-	})
+	reapWindowCommand(t, cmd, windowPty)
 
 	assertPtyPixelSize(t, windowPty, 80, 24, 800, 480)
 }
@@ -279,13 +273,7 @@ func TestServerStartsWindowWithCellPixelSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		<-done
-		_ = windowPty.Close()
-	})
+	reapWindowCommand(t, cmd, windowPty)
 
 	assertPtyPixelSize(t, windowPty, 90, 30, 900, 600)
 }
@@ -324,11 +312,7 @@ func TestNotifyFirstWriteClosesOnFirstOutputAndKeepsFlush(t *testing.T) {
 	default:
 		t.Fatal("first output was not reported")
 	}
-	flusher, ok := writer.(interface{ Flush() error })
-	if !ok {
-		t.Fatal("wrapped writer lost Flush")
-	}
-	_ = flusher.Flush()
+	_ = writer.Flush()
 	if inner.writes != 3 || inner.flushes != 1 {
 		t.Fatalf("inner writes = %d, flushes = %d; want 3 and 1", inner.writes, inner.flushes)
 	}

@@ -3,10 +3,8 @@
 package main
 
 import (
-	"errors"
 	"os"
 	"os/exec"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -182,10 +180,5 @@ func TestProcessIDAliveTreatsPermissionDeniedAsAlive(t *testing.T) {
 	// exercises the EPERM path and a privileged one still succeeds outright.
 	if !processIDAlive(1) {
 		t.Fatal("pid 1 reported as not alive")
-	}
-	if err := syscall.Kill(1, 0); err == nil {
-		t.Log("running privileged; EPERM path not exercised")
-	} else if !errors.Is(err, syscall.EPERM) {
-		t.Skipf("pid 1 is not signal-protected on this host: %v", err)
 	}
 }

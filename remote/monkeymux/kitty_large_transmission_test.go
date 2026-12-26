@@ -2,8 +2,8 @@ package main
 
 import (
 	"bytes"
-	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -11,34 +11,13 @@ func TestKittyRetentionAcceptsMultipartImageLargerThanLegacyPendingCap(
 	t *testing.T,
 ) {
 	const (
-		imageID          = "11532700"
-		payloadBytes     = 3 * 1024 * 1024
-		kittyPayloadSize = 4096
+		imageID      = "11532700"
+		payloadBytes = 3 * 1024 * 1024
 	)
 	window := &muxWindow{}
-	payload := bytes.Repeat([]byte{'A'}, payloadBytes)
-
-	for offset := 0; offset < len(payload); offset += kittyPayloadSize {
-		end := offset + kittyPayloadSize
-		if end > len(payload) {
-			end = len(payload)
-		}
-		more := 1
-		control := "m=1"
-		if end == len(payload) {
-			more = 0
-			control = "m=0"
-		}
-		if offset == 0 {
-			control = fmt.Sprintf(
-				"a=t,U=1,i=%s,c=22,r=24,f=100,q=2,m=%d",
-				imageID,
-				more,
-			)
-		}
-		chunk := append([]byte("\x1b_G"+control+";"), payload[offset:end]...)
-		chunk = append(chunk, '\x1b', '\\')
-		window.observeKittyGraphicsLocked(chunk)
+	stream := kittyChunkedTransmission("a=t,U=1,i="+imageID+",c=22,r=24,f=100,q=2", payloadBytes)
+	for _, chunk := range strings.SplitAfter(stream, "\x1b\\") {
+		window.observeKittyGraphicsLocked([]byte(chunk))
 	}
 
 	retained := window.kittyImages[imageID]
@@ -72,42 +51,15 @@ func TestKittyRetentionAcceptsMultipartImageLargerThanLegacyPendingCap(
 func TestKittyPendingMultipartSurvivesArbitraryPTYReadBoundaries(t *testing.T) {
 	t.Parallel()
 	const (
-		imageID          = "11532700"
-		payloadBytes     = 3 * 1024 * 1024
-		kittyPayloadSize = 4096
-		ptyReadSize      = 32749
+		imageID      = "11532700"
+		payloadBytes = 3 * 1024 * 1024
+		ptyReadSize  = 32749
 	)
-	payload := bytes.Repeat([]byte{'B'}, payloadBytes)
-	var stream []byte
-	for offset := 0; offset < len(payload); offset += kittyPayloadSize {
-		end := offset + kittyPayloadSize
-		if end > len(payload) {
-			end = len(payload)
-		}
-		more := 1
-		control := "m=1"
-		if end == len(payload) {
-			more = 0
-			control = "m=0"
-		}
-		if offset == 0 {
-			control = fmt.Sprintf(
-				"a=t,U=1,i=%s,c=22,r=24,f=100,q=2,m=%d",
-				imageID,
-				more,
-			)
-		}
-		stream = append(stream, "\x1b_G"+control+";"...)
-		stream = append(stream, payload[offset:end]...)
-		stream = append(stream, '\x1b', '\\')
-	}
+	stream := []byte(kittyChunkedTransmission("a=t,U=1,i="+imageID+",c=22,r=24,f=100,q=2", payloadBytes))
 
 	window := &muxWindow{}
 	for offset := 0; offset < len(stream); offset += ptyReadSize {
-		end := offset + ptyReadSize
-		if end > len(stream) {
-			end = len(stream)
-		}
+		end := min(offset+ptyReadSize, len(stream))
 		window.observeKittyGraphicsLocked(stream[offset:end])
 	}
 
@@ -178,10 +130,7 @@ func TestKittyPendingUnterminatedAPCAdvancesTerminatorScan(t *testing.T) {
 		bytes.Repeat([]byte{'A'}, 3*1024*1024)...,
 	)
 	for offset := 0; offset < len(stream); offset += readSize {
-		end := offset + readSize
-		if end > len(stream) {
-			end = len(stream)
-		}
+		end := min(offset+readSize, len(stream))
 		window.observeKittyGraphicsLocked(stream[offset:end])
 	}
 
