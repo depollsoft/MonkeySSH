@@ -32957,6 +32957,62 @@ void registerTerminalScreenTests({
           }
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+        testWidgets('asks the server about no part of a path', (tester) async {
+          final sftp = _MockSftpClient();
+          final asked = <String>{};
+          when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+          when(() => sftp.stat(any())).thenAnswer((invocation) {
+            asked.add(invocation.positionalArguments.single as String);
+            return Future<SftpFileAttrs>.error(
+              SftpStatusError(SftpStatusCode.noSuchFile, 'no such file'),
+            );
+          });
+          await pumpScreen(tester);
+          final terminal = session.terminal!;
+          final columns = terminal.viewWidth;
+
+          // Both paths reach further than what is read around the screen, one
+          // in a single line and one over many lines in a box.
+          final inOneLine = '/one${'/seg/part' * (60 * columns)}/end.dart';
+          final inBox = [
+            '/box',
+            for (var i = 0; i < 80; i++) '/seg/part',
+            '/end.dart',
+          ];
+          terminal
+            ..write('/whole/a.dart $inOneLine /whole/b.dart\r\n')
+            ..write('\r\n/whole/c.dart\r\n\r\n')
+            ..write(
+              [
+                for (final part in inBox)
+                  '│ ${part.padRight(12 * columns - 4)} │',
+              ].join('\r\n'),
+            )
+            ..write('\r\n\r\n/whole/d.dart');
+          await _settle(tester);
+
+          final scroll = view(tester).scrollController!;
+          final rowHeight = tester
+              .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
+              .renderTerminal
+              .lineHeight;
+          expect(terminal.buffer.height, greaterThan(1400));
+          while (scroll.offset > 0) {
+            scroll.jumpTo(
+              (scroll.offset - 15 * rowHeight).clamp(0, double.infinity),
+            );
+            await tester.pump(const Duration(milliseconds: 200));
+            await tester.pump(const Duration(milliseconds: 200));
+          }
+
+          expect(asked, {
+            for (final name in ['a', 'b', 'c', 'd'])
+              ...resolveTerminalFilePathExistenceCandidates(
+                '/whole/$name.dart',
+              ),
+          });
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
         testWidgets('gives the command typed at the cursor whole', (
           tester,
         ) async {
