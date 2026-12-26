@@ -360,10 +360,14 @@ run_tests() {
       check_helper_version
     fi
     echo "Running Go checks in remote/monkeymux..."
-    local go_file
+    local go_file unformatted
     for go_file in ${changed_go_files[@]+"${changed_go_files[@]}"}; do
       # An older Windows checkout can still have CRLF, which gofmt counts as a difference.
-      if [[ -n "$(tr -d '\r' <"$go_file" | gofmt -l)" ]]; then
+      if ! unformatted="$(tr -d '\r' <"$go_file" | gofmt -l)"; then
+        echo "gofmt failed for $go_file" >&2
+        return 1
+      fi
+      if [[ -n "$unformatted" ]]; then
         echo "gofmt reported an unformatted file: $go_file" >&2
         exit 1
       fi

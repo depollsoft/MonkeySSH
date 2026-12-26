@@ -78,6 +78,17 @@ class OnMainTest(unittest.TestCase):
         beside = f'{self.repo}.worktrees/other'
         self.assertEqual(self.on_main(sys.executable, '-c', 'import sys; print(sys.argv[1])', beside).stdout.strip(), beside)
 
+    def test_rejects_a_symlink_to_the_edited_checkout(self):
+        link = self.repo.parent / 'link'
+        try:
+            link.symlink_to(self.repo, target_is_directory=True)
+        except OSError:
+            self.skipTest('cannot create directory symlinks here')
+        for result in (self.on_main('git', 'log', str(link / 'file.txt')),
+                       self.on_main(script=f'cat "{link.as_posix()}/file.txt"')):
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn('Checking out', result.stderr)
+
     def test_an_absolute_folder_means_the_same_folder_of_the_copy(self):
         show = [sys.executable, '-c', 'print(open("../file.txt").read())']
         for folder in (self.repo / 'scripts', f'{self.repo}/../{self.repo.name}/scripts'):

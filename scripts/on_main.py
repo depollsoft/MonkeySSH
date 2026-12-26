@@ -36,7 +36,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from flutter_test_fast import bash, prepare_checkout  # noqa: E402
+from flutter_test_fast import bash, get_packages, prepare_checkout  # noqa: E402
 
 
 def git(*args: str, cwd: Path | None = None) -> str:
@@ -80,7 +80,15 @@ def names_checkout(word: str, root: Path) -> bool:
             if re.search(re.escape(place) + r'(?![\w.-])', candidate, re.IGNORECASE):
                 return True
         for match in re.finditer(r'''(?:[a-zA-Z]:)?/[^'"|;&<>()\r\n]*''', candidate):
-            normalized = posixpath.normpath(match[0])
+            path = match[0]
+            if root.drive and re.match(r'^/[A-Za-z]/', path):
+                path = path[1] + ':' + path[2:]
+            try:
+                if Path(path).is_absolute() and Path(path).resolve().is_relative_to(root):
+                    return True
+            except (OSError, RuntimeError, ValueError):
+                pass  # Still check the spelling if the target cannot be read.
+            normalized = posixpath.normpath(path)
             if any(re.match(re.escape(place) + r'(?![\w.-])', normalized, re.IGNORECASE) for place in places):
                 return True
     return False
@@ -110,6 +118,9 @@ def main() -> int:
             parser.error('the requested folder resolves outside the baseline checkout')
         if any('flutter' in word for word in words):
             prepare_checkout(tree)
+        elif re.search(r'(?:^|[\s/\\])dart(?:\.exe)?\s+(?:analyze|test)\b|dart_analyze_fast\.py',
+                           ' '.join(words)):
+            get_packages(tree)
         print(f'Running {shlex.join(args.command) or words[0]}', file=sys.stderr, flush=True)
         if args.command:
             command = [shutil.which(words[0]) or words[0], *words[1:]]
