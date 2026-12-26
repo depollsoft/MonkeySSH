@@ -68,7 +68,6 @@ final class MonkeyMuxAcpBridgeMetadata {
   const MonkeyMuxAcpBridgeMetadata({
     required this.id,
     required this.provider,
-    required this.commandHash,
     required this.state,
     required this.clientCount,
     required this.pendingRequestCount,
@@ -127,9 +126,6 @@ final class MonkeyMuxAcpBridgeMetadata {
 
   /// Provider display label retained by the helper.
   final String provider;
-
-  /// SHA-256 hash of the approved provider command.
-  final String commandHash;
 
   /// Current provider process state.
   final MonkeyMuxAcpProviderState state;

@@ -775,7 +775,6 @@ void registerDomainServicesAcpSessionManagerSharedQueueTests() {
               provider: 'Copilot CLI',
               providerId: key.providerId,
               sessionId: key.acpSessionId,
-              commandHash: 'hash',
               state: MonkeyMuxAcpProviderState.running,
               clientCount: 1,
               pendingRequestCount: 0,

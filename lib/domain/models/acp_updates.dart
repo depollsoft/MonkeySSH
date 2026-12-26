@@ -13,7 +13,6 @@ final class AcpExtensionNotification {
   const AcpExtensionNotification({
     required this.method,
     required this.params,
-    required this.raw,
     this.isReplay = false,
   });
 
@@ -22,9 +21,6 @@ final class AcpExtensionNotification {
 
   /// Raw notification parameters.
   final Object? params;
-
-  /// Complete notification frame.
-  final AcpJsonMap raw;
 
   /// Whether this notification was replayed from transport history.
   final bool isReplay;
@@ -1853,7 +1849,6 @@ final class AcpUnknownSessionUpdate extends AcpSessionUpdate
   /// Creates an unknown session update.
   const AcpUnknownSessionUpdate({
     required this.kind,
-    required this.raw,
     this.meta = const <String, Object?>{},
     this.extensions = const <String, Object?>{},
   });
@@ -1862,16 +1857,12 @@ final class AcpUnknownSessionUpdate extends AcpSessionUpdate
   factory AcpUnknownSessionUpdate.fromJson(AcpJsonMap json) =>
       AcpUnknownSessionUpdate(
         kind: AcpJson.string(json, 'sessionUpdate') ?? 'unknown',
-        raw: AcpJson.immutableObject(json),
         meta: AcpJson.meta(json),
         extensions: AcpJson.extensions(json, const ['sessionUpdate']),
       );
 
   @override
   final String kind;
-
-  /// Complete unrecognized update.
-  final AcpJsonMap raw;
 
   @override
   final AcpJsonMap meta;
@@ -2121,7 +2112,6 @@ final class AcpOtherPermissionSubject extends AcpPermissionSubject {
   /// Creates an unrecognized permission subject.
   const AcpOtherPermissionSubject({
     required this.type,
-    required this.raw,
     this.meta = const <String, Object?>{},
   });
 
@@ -2129,15 +2119,11 @@ final class AcpOtherPermissionSubject extends AcpPermissionSubject {
   factory AcpOtherPermissionSubject.fromJson(AcpJsonMap json) =>
       AcpOtherPermissionSubject(
         type: AcpJson.string(json, 'type') ?? 'other',
-        raw: AcpJson.immutableObject(json),
         meta: AcpJson.meta(json),
       );
 
   @override
   final String type;
-
-  /// Complete unrecognized subject object.
-  final AcpJsonMap raw;
 
   @override
   final AcpJsonMap meta;

@@ -168,7 +168,6 @@ class _StreamingFakeConnector implements AcpBridgeConnector {
       id: bridgeId,
       providerId: providerId,
       provider: providerId,
-      commandHash: '0' * 64,
       cwd: '/repo',
       state: MonkeyMuxAcpProviderState.running,
       clientCount: 1,

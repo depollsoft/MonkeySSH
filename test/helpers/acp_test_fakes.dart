@@ -23,7 +23,6 @@ typedef RecordedAcpBridgeStart = ({
 MonkeyMuxAcpBridgeMetadata fakeAcpBridgeMetadata(
   String bridgeId, {
   String provider = 'Copilot CLI',
-  String commandHash = 'hash',
   MonkeyMuxAcpProviderState state = MonkeyMuxAcpProviderState.running,
   int clientCount = 0,
   int pendingRequestCount = 0,
@@ -34,7 +33,6 @@ MonkeyMuxAcpBridgeMetadata fakeAcpBridgeMetadata(
 }) => MonkeyMuxAcpBridgeMetadata(
   id: bridgeId,
   provider: provider,
-  commandHash: commandHash,
   state: state,
   clientCount: clientCount,
   pendingRequestCount: pendingRequestCount,

@@ -128,7 +128,6 @@ void registerPresentationWidgetsAcpSwitcherEntriesTests() {
                 id: 'parked',
                 sessionId: 'parked-session',
                 provider: 'Copilot CLI',
-                commandHash: 'hash',
                 state: MonkeyMuxAcpProviderState.running,
                 clientCount: 0,
                 pendingRequestCount: 1,

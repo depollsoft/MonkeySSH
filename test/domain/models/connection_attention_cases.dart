@@ -27,7 +27,6 @@ MonkeyMuxAcpBridgeMetadata bridge({
   pendingPermissionCount: permissions,
   pendingInputCount: questions,
   provider: 'Copilot CLI',
-  commandHash: 'hash',
   state: state,
   clientCount: clients,
   pendingRequestCount: pending,

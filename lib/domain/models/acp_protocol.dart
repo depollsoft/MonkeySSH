@@ -823,10 +823,6 @@ final class AcpInitializeResult implements AcpExtensible {
     return false;
   }
 
-  /// Whether this adapter supports native mid-turn steering, either through
-  /// `_session/steering` or ACP v2 concurrent `session/prompt`.
-  bool get supportsNativeSteering => supportsSteering || isV2;
-
   /// Negotiated ACP major version.
   final int protocolVersion;
 

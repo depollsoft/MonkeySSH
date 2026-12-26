@@ -5024,7 +5024,6 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     permissionSessionRef: _readSessionRef(map['permissionSessionRef']),
     inputSessionRef: _readSessionRef(map['inputSessionRef']),
     provider: currentAgentLabel(provider, acpProviderId: providerId),
-    commandHash: commandHash,
     state: _parseProviderState(stateValue),
     clientCount: clientCount,
     pendingRequestCount: pendingCount,

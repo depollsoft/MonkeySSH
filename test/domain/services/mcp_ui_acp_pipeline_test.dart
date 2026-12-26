@@ -175,7 +175,6 @@ final class _FakeBridgeConnector implements AcpBridgeConnector {
     id: bridgeId,
     providerId: AcpBuiltinProviderIds.copilotCli,
     provider: 'Copilot CLI',
-    commandHash: 'a' * 64,
     state: MonkeyMuxAcpProviderState.running,
     clientCount: 1,
     pendingRequestCount: 0,

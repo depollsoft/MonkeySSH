@@ -998,7 +998,6 @@ void main() {
           provider: 'Codex',
           providerId: selected.providerId,
           sessionId: latest ?? selected.acpSessionId,
-          commandHash: 'hash',
           state: MonkeyMuxAcpProviderState.running,
           clientCount: 0,
           pendingRequestCount: 0,

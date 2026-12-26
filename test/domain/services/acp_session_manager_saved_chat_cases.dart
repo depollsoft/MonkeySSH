@@ -73,7 +73,6 @@ class _Bridge {
     id: id,
     providerId: providerId,
     provider: 'Claude Code',
-    commandHash: 'hash',
     state: MonkeyMuxAcpProviderState.running,
     clientCount: 0,
     pendingRequestCount: 0,

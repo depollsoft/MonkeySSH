@@ -920,7 +920,6 @@ class _FakeConnector
         MonkeyMuxAcpBridgeMetadata(
           id: bridgeId,
           provider: 'Copilot CLI',
-          commandHash: 'hash',
           state: MonkeyMuxAcpProviderState.running,
           clientCount: 0,
           pendingRequestCount: 0,
@@ -954,7 +953,6 @@ class _FakeConnector
   ) async => MonkeyMuxAcpBridgeMetadata(
     id: bridgeId,
     provider: 'Copilot CLI',
-    commandHash: 'hash',
     state: MonkeyMuxAcpProviderState.running,
     clientCount: 0,
     pendingRequestCount: 0,
@@ -1045,7 +1043,6 @@ class _FakeConnector
           : MonkeyMuxAcpBridgeMetadata(
               id: bridgeId,
               provider: 'Copilot CLI',
-              commandHash: 'hash',
               state: MonkeyMuxAcpProviderState.running,
               clientCount: 1,
               pendingRequestCount: 0,
@@ -2959,7 +2956,6 @@ void registerDomainServicesAcpSessionManagerTests() {
               MonkeyMuxAcpBridgeMetadata(
                 id: listed.id,
                 provider: listed.provider,
-                commandHash: listed.commandHash,
                 state: listed.state,
                 clientCount: 0,
                 pendingRequestCount: 0,
@@ -7104,13 +7100,6 @@ void registerDomainServicesAcpSessionManagerTests() {
           local.state.byKeyValue(key.value)!.initialization?.supportsSteering,
           isFalse,
         );
-        expect(
-          local.state
-              .byKeyValue(key.value)!
-              .initialization
-              ?.supportsNativeSteering,
-          isTrue,
-        );
 
         final active = local.prompt(key, const [AcpTextContent('active')]);
         await _pump();
@@ -10426,7 +10415,6 @@ void registerDomainServicesAcpSessionManagerTests() {
                 id: 'expired',
                 provider: 'Copilot CLI',
                 providerId: AcpBuiltinProviderIds.copilotCli,
-                commandHash: 'hash',
                 state: MonkeyMuxAcpProviderState.exited,
                 openSessionIds: const {'saved'},
                 recoveryPending: true,
@@ -10850,7 +10838,6 @@ void registerDomainServicesAcpSessionManagerTests() {
               providerId: parent.providerId,
               provider: 'Copilot CLI',
               sessionId: 'fork',
-              commandHash: 'hash',
               state: MonkeyMuxAcpProviderState.running,
               clientCount: 1,
               pendingRequestCount: 0,
@@ -12143,7 +12130,6 @@ void registerDomainServicesAcpSessionManagerTests() {
               sessionId: scenario == 'different session'
                   ? 'fork'
                   : key.acpSessionId,
-              commandHash: 'hash',
               state: MonkeyMuxAcpProviderState.running,
               clientCount: 0,
               pendingRequestCount: 0,
@@ -12425,7 +12411,6 @@ void registerDomainServicesAcpSessionManagerTests() {
               sessionId: key.acpSessionId,
               cwd: '/repo',
               provider: 'Copilot CLI',
-              commandHash: 'hash',
               state: MonkeyMuxAcpProviderState.running,
               clientCount: 0,
               pendingRequestCount: 0,
@@ -12475,7 +12460,6 @@ void registerDomainServicesAcpSessionManagerTests() {
             sessionId: key.acpSessionId,
             cwd: '/repo',
             provider: 'Copilot CLI',
-            commandHash: 'hash',
             state: MonkeyMuxAcpProviderState.running,
             clientCount: 0,
             pendingRequestCount: 0,

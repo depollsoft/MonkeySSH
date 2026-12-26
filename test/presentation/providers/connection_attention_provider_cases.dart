@@ -158,7 +158,6 @@ MonkeyMuxAcpBridgeMetadata _bridge({
   sessionTitle: sessionTitle,
   cwd: '/home/dev/project',
   provider: provider,
-  commandHash: 'hash',
   state: MonkeyMuxAcpProviderState.running,
   clientCount: clients,
   pendingRequestCount: pending,

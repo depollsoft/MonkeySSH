@@ -288,7 +288,6 @@ class _Connector implements AcpBridgeConnector {
       MonkeyMuxAcpBridgeMetadata(
         id: bridgeId,
         provider: 'Claude Code',
-        commandHash: 'hash',
         state: MonkeyMuxAcpProviderState.running,
         clientCount: 0,
         pendingRequestCount: 0,

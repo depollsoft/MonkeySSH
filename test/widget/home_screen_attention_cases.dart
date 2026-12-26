@@ -155,7 +155,6 @@ MonkeyMuxAcpBridgeMetadata _bridge({required int pending}) =>
       sessionId: 'remote-session',
       cwd: '/home/dev/api',
       provider: 'Claude Code',
-      commandHash: 'hash',
       state: MonkeyMuxAcpProviderState.running,
       clientCount: 0,
       pendingRequestCount: pending,

@@ -1282,7 +1282,6 @@ final class AcpClient {
           AcpExtensionNotification(
             method: notification.method,
             params: notification.params,
-            raw: notification.raw,
             isReplay: notification.isReplay,
           ),
         );
