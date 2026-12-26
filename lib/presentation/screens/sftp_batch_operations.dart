@@ -108,10 +108,10 @@ class SftpBatchItemSkipped implements Exception {
 /// distant server one at a time is mostly waiting.
 const sftpBatchWidth = 16;
 
-/// Most bytes of files a batch transfers at once: as much as the download of
-/// a single large file requests ahead. Larger files go one at a time, since
-/// each already fills the connection by itself.
-const sftpBatchBytes = 8 * 1024 * 1024;
+/// Most bytes of files a batch transfers at once. More hardly saves time, but
+/// has a terminal on the same connection wait longer for its turn. Larger
+/// files go one at a time, since each already fills the connection by itself.
+const sftpBatchBytes = 4 * 1024 * 1024;
 
 /// An item of a batch that is being worked on.
 class _SftpBatchItem {

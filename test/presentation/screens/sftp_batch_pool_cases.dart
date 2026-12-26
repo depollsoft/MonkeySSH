@@ -148,7 +148,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
       expect(report.firstError, isA<TimeoutException>());
     });
 
-    test('keeps to 8 MiB at once, and large files to themselves', () async {
+    test('keeps to 4 MiB at once, and large files to themselves', () async {
       final sizes = <String, int?>{
         for (var i = 0; i < 10; i++) 'mib$i': _mib,
         'huge': 500 * _mib,
@@ -160,7 +160,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
         sizeOf: (item, _) => sizes[item],
       );
       await pumpEventQueue();
-      expect(batch.running, [for (var i = 0; i < 8; i++) 'mib$i']);
+      expect(batch.running, [for (var i = 0; i < 4; i++) 'mib$i']);
 
       while (batch.running.isNotEmpty && batch.running.first != 'huge') {
         expect(batch.running, isNot(contains('huge')));
