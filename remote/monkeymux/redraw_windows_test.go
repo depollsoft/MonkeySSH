@@ -101,18 +101,8 @@ func TestSelectWindowDeliversTargetGeometryWithoutIntermediateSize(t *testing.T)
 		lastActivity:      time.Now(),
 	}
 	useTestWindows(server, target)
-	conn := &recordingConn{}
-	client := newAttachClient(conn, controlMessage{
-		ClientID:     "phone",
-		Width:        80,
-		Height:       24,
-		ClipViewport: true,
-	})
-	t.Cleanup(client.close)
-	server.mu.Lock()
-	server.attachClients[conn] = client
-	server.attachConn = conn
-	server.mu.Unlock()
+	client := registerTestAttachClient(t, server, &recordingConn{}, "phone", 80, 24)
+	client.clipViewport = true
 
 	if err := server.selectWindow("@2"); err != nil {
 		t.Fatal(err)

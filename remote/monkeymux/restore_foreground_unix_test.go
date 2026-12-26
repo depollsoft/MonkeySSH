@@ -51,41 +51,8 @@ func TestParseUnixProcessTableWithAndWithoutTpgid(t *testing.T) {
 }
 
 func TestRestoreShellOverrideRequiresForegroundProcessGroup(t *testing.T) {
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	cwd := filepath.Join(t.TempDir(), "repo")
-	if err := os.MkdirAll(cwd, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	const codexID = "12345678-1234-4123-8123-123456789abc"
-	rolloutDir := filepath.Join(home, ".codex", "sessions", "2026", "12", "05")
-	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	rolloutPath := filepath.Join(rolloutDir, "rollout-2026-12-05T00-00-00-"+codexID+".jsonl")
-	if err := os.WriteFile(rolloutPath, []byte(`{"type":"session_meta","payload":{"id":"`+codexID+`","cwd":"`+cwd+`"}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	started := time.Now().Add(-2 * time.Second)
-	previousTable := processTableForMetadata
-	previousStarted := processStartedAtForMetadata
-	previousOpenFiles := processOpenFilePathsForMetadata
-	previousCwd := processWorkingDirectoryForMetadata
-	t.Cleanup(func() {
-		processTableForMetadata = previousTable
-		processStartedAtForMetadata = previousStarted
-		processOpenFilePathsForMetadata = previousOpenFiles
-		processWorkingDirectoryForMetadata = previousCwd
-	})
-	processStartedAtForMetadata = func(int) time.Time { return started }
-	processWorkingDirectoryForMetadata = func(int) string { return cwd }
-	processOpenFilePathsForMetadata = func(pid int) []string {
-		if pid == 101 || pid == 102 {
-			return []string{rolloutPath}
-		}
-		return nil
-	}
+	cwd := codexPaneFixture(t, codexID, 101, 102)
 
 	shellHistory := []byte("user@host:~/repo$ codex &\r\n[1] 101\r\nuser@host:~/repo$ ")
 	encodedHistory := base64.StdEncoding.EncodeToString(shellHistory)
@@ -227,14 +194,7 @@ func TestRestorePiBackgroundJobInShellStaysShell(t *testing.T) {
 	sessionPath := filepath.Join(root, "2026-12-05T00-00-00-000Z_pi-sess.jsonl")
 	writePiTestSession(t, sessionPath, "pi-sess", cwd, now)
 
-	previousTable := processTableForMetadata
-	previousStarted := processStartedAtForMetadata
-	previousOpenFiles := processOpenFilePathsForMetadata
-	t.Cleanup(func() {
-		processTableForMetadata = previousTable
-		processStartedAtForMetadata = previousStarted
-		processOpenFilePathsForMetadata = previousOpenFiles
-	})
+	stubProcessMetadata(t)
 	processStartedAtForMetadata = func(int) time.Time { return now.Add(-time.Second) }
 	processOpenFilePathsForMetadata = func(int) []string { return nil }
 

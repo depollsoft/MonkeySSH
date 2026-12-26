@@ -192,11 +192,7 @@ func TestSwitchFallbackPreservesUnchangedComposerBeyondShellReplayLimit(t *testi
 			registerTestAttachClient(t, server, primary, "primary", 80, 24)
 			selectWindowHoldingRedraw(t, server, window)
 			// No resize frame arrives (ConPTY/child can coalesce the short nudge).
-			server.mu.Lock()
-			generation := window.redrawForwardingGeneration
-			server.mu.Unlock()
-			server.resumePausedAttachForwarding(window.id, generation)
-			waitForTestAttachWrites(t, server)
+			resumeHeldRedraw(t, server, window)
 			for name, conn := range map[string]*recordingConn{"primary": primary, "secondary": secondary} {
 				got := conn.String()
 				for _, text := range []string{"composer top border", "composer input", "composer bottom border", "status ready", "latest transcript update"} {
@@ -309,11 +305,7 @@ func TestRedrawFallbackSurvivesIncrementalHistoryEviction(t *testing.T) {
 			if answer != "" {
 				server.handleWindowOutput(window.id, []byte(answer))
 			}
-			server.mu.Lock()
-			generation := window.redrawForwardingGeneration
-			server.mu.Unlock()
-			server.resumePausedAttachForwarding(window.id, generation)
-			waitForTestAttachWrites(t, server)
+			resumeHeldRedraw(t, server, window)
 			rows := renderClientOutput(t, primary, 80, 24)
 			if rows[0] != "transcript line 1: lorem ipsum dolor sit amet" || rows[19] != "transcript line 20: lorem ipsum dolor sit amet" {
 				t.Fatalf("client lost the transcript: %q", rows)
@@ -354,30 +346,45 @@ func selectWindowHoldingRedraw(t *testing.T, server *muxServer, window *muxWindo
 	}
 }
 
+// resumeHeldRedraw ends the redraw pause of window and waits until the clients
+// have what it held back.
+func resumeHeldRedraw(t *testing.T, server *muxServer, window *muxWindow) {
+	t.Helper()
+	server.mu.Lock()
+	generation := window.redrawForwardingGeneration
+	server.mu.Unlock()
+	server.resumePausedAttachForwarding(window.id, generation)
+	waitForTestAttachWrites(t, server)
+}
+
+// newHeldRedrawServer attaches a phone and switches it to a window that runs
+// tool and has written history, with the redraw of the switch held.
+func newHeldRedrawServer(t *testing.T, width, height int, tool, history string) (*muxServer, *muxWindow, *recordingConn) {
+	t.Helper()
+	server := newMuxServerWithSize("test", width, height)
+	window := &muxWindow{id: "@2", index: 1, agentTool: tool}
+	window.appendHistoryLocked([]byte(history))
+	server.windows = []*muxWindow{{id: "@1"}, window}
+	server.activeID = "@1"
+	phone := &recordingConn{}
+	registerTestAttachClient(t, server, phone, "phone", width, height)
+	selectWindowHoldingRedraw(t, server, window)
+	return server, window, phone
+}
+
 // TestOversizedRedrawPaintsScreenModel covers the other byte cut: a repaint
 // longer than the redraw buffer budget used to lose its head, which is where
 // the top rows are painted.
 func TestOversizedRedrawPaintsScreenModel(t *testing.T) {
 	t.Parallel()
-	server := newMuxServerWithSize("test", 80, 24)
-	window := &muxWindow{id: "@2", index: 1, agentTool: "pi"}
-	window.appendHistoryLocked([]byte("\x1b[2J\x1b[Hold frame"))
-	server.windows = []*muxWindow{{id: "@1"}, window}
-	server.activeID = "@1"
-	primary := &recordingConn{}
-	registerTestAttachClient(t, server, primary, "phone", 80, 24)
-	selectWindowHoldingRedraw(t, server, window)
+	server, window, primary := newHeldRedrawServer(t, 80, 24, "pi", "\x1b[2J\x1b[Hold frame")
 	var repaint bytes.Buffer
 	repaint.WriteString("\x1b[2J\x1b[Hfresh row one\x1b[24;1H")
 	for repaint.Len() <= foregroundRedrawBufferLimitBytes+4096 {
 		repaint.WriteString("\x1b[2Ktail status ·\r")
 	}
 	server.handleWindowOutput(window.id, repaint.Bytes())
-	server.mu.Lock()
-	generation := window.redrawForwardingGeneration
-	server.mu.Unlock()
-	server.resumePausedAttachForwarding(window.id, generation)
-	waitForTestAttachWrites(t, server)
+	resumeHeldRedraw(t, server, window)
 	rows := renderClientOutput(t, primary, 80, 24)
 	if rows[0] != "fresh row one" || rows[23] != "tail status ·" {
 		t.Fatalf("oversized repaint lost its head: %q", rows)
@@ -408,11 +415,7 @@ func TestSwitchRedrawPreservesScreenUnderIncrementalUpdates(t *testing.T) {
 			const delta = "\r\x1b[2KWorking 13s\x1b[20;1H"
 			const query = "\x1b[>q"
 			server.handleWindowOutput(window.id, []byte(delta+query))
-			server.mu.Lock()
-			generation := window.redrawForwardingGeneration
-			server.mu.Unlock()
-			server.resumePausedAttachForwarding(window.id, generation)
-			waitForTestAttachWrites(t, server)
+			resumeHeldRedraw(t, server, window)
 			for _, conn := range []*recordingConn{primary, secondary} {
 				got := conn.String()
 				base := strings.Index(got, "composer retained")
@@ -446,41 +449,15 @@ func TestSwitchRedrawPreservesScreenUnderIncrementalUpdates(t *testing.T) {
 // than that showing blank image areas (Copilot CLI's inline screenshots).
 func TestOversizedRedrawReplaysEveryPlaceholderImage(t *testing.T) {
 	t.Parallel()
-	server := newMuxServerWithSize("test", 80, 24)
-	window := &muxWindow{id: "@2", index: 1, agentTool: "pi"}
-	window.appendHistoryLocked([]byte("\x1b[2J\x1b[Hold frame"))
-	server.windows = []*muxWindow{{id: "@1"}, window}
-	server.activeID = "@1"
-	primary := &recordingConn{}
-	registerTestAttachClient(t, server, primary, "phone", 80, 24)
-	selectWindowHoldingRedraw(t, server, window)
+	server, window, primary := newHeldRedrawServer(t, 80, 24, "pi", "\x1b[2J\x1b[Hold frame")
 
 	// More images than the recency replay carries, each big enough that the
 	// replay's byte budget is not what excludes them, and small enough that the
 	// whole set fits the repair budget.
 	const images = maxReplayedKittyImages + 2
-	payload := strings.Repeat("QUJD", 4096)
-	ids := make([]int, 0, images)
 	var repaint bytes.Buffer
 	repaint.WriteString("\x1b[2J\x1b[H")
-	for i := 0; i < images; i++ {
-		id := 0x010000*(i+1) + 0x0203
-		ids = append(ids, id)
-		fmt.Fprintf(
-			&repaint,
-			"\x1b_Ga=T,U=1,f=100,c=2,r=1,q=2,i=%d;%s\x1b\\",
-			id,
-			payload,
-		)
-		// The placeholder cells carry the image id in the foreground colour.
-		fmt.Fprintf(
-			&repaint,
-			"\x1b[38;2;%d;%d;%dm\U0010EEEE̅̅\U0010EEEE̅̍\x1b[0m\r\n",
-			(id>>16)&0xFF,
-			(id>>8)&0xFF,
-			id&0xFF,
-		)
-	}
+	ids := writePlaceholderImages(&repaint, images, strings.Repeat("QUJD", 4096))
 	// Push the redraw past the buffer budget so it is painted from the screen
 	// model instead of forwarded as bytes.
 	repaint.WriteString("\x1b[24;1H")
@@ -488,11 +465,7 @@ func TestOversizedRedrawReplaysEveryPlaceholderImage(t *testing.T) {
 		repaint.WriteString("\x1b[2Ktail status ·\r")
 	}
 	server.handleWindowOutput(window.id, repaint.Bytes())
-	server.mu.Lock()
-	generation := window.redrawForwardingGeneration
-	server.mu.Unlock()
-	server.resumePausedAttachForwarding(window.id, generation)
-	waitForTestAttachWrites(t, server)
+	resumeHeldRedraw(t, server, window)
 
 	got := primary.String()
 	if len(got) > foregroundRedrawBufferLimitBytes {
@@ -503,21 +476,46 @@ func TestOversizedRedrawReplaysEveryPlaceholderImage(t *testing.T) {
 		t.Fatal("frame lost its placeholder cells")
 	}
 	for _, id := range ids {
-		marker := fmt.Sprintf("i=%d;", id)
+		marker := "i=" + id + ";"
 		switch count := strings.Count(got, marker); count {
 		case 1:
 		case 0:
-			t.Fatalf("image %d is referenced by the frame but was not replayed", id)
+			t.Fatalf("image %s is referenced by the frame but was not replayed", id)
 		default:
-			t.Fatalf("image %d was replayed %d times", id, count)
+			t.Fatalf("image %s was replayed %d times", id, count)
 		}
 		if strings.Index(got, marker) > firstPlaceholder {
-			t.Fatalf("image %d was replayed after the cells that composite it", id)
+			t.Fatalf("image %s was replayed after the cells that composite it", id)
 		}
 	}
 	if strings.Contains(got, "a=T") {
 		t.Fatalf("replayed transmissions were not store-only: %q", got[:256])
 	}
+}
+
+// writePlaceholderImages writes count Kitty images with payload, each followed
+// by the unicode placeholder cells that reference it, and returns their ids.
+func writePlaceholderImages(out *bytes.Buffer, count int, payload string) []string {
+	ids := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		id := 0x010000*(i+1) + 0x0203
+		ids = append(ids, fmt.Sprintf("%d", id))
+		fmt.Fprintf(
+			out,
+			"\x1b_Ga=T,U=1,f=100,c=2,r=1,q=2,i=%d;%s\x1b\\",
+			id,
+			payload,
+		)
+		// The placeholder cells carry the image id in the foreground colour.
+		fmt.Fprintf(
+			out,
+			"\x1b[38;2;%d;%d;%dm\U0010EEEE̅̅\U0010EEEE̅̍\x1b[0m\r\n",
+			(id>>16)&0xFF,
+			(id>>8)&0xFF,
+			id&0xFF,
+		)
+	}
+	return ids
 }
 
 // seedPlaceholderImageWindow fills a window with count retained Kitty images,
@@ -531,31 +529,12 @@ func seedPlaceholderImageWindow(
 	count int,
 ) []string {
 	t.Helper()
+	var out bytes.Buffer
+	out.WriteString("\x1b[2J\x1b[H")
 	// 20000 base64 bytes per image: comfortably above 16 KiB, and small enough
 	// that the whole set fits both the replay and the repair byte budgets, so
 	// only the replay's count cap can exclude one.
-	payload := strings.Repeat("QUJD", 5000)
-	ids := make([]string, 0, count)
-	var out bytes.Buffer
-	out.WriteString("\x1b[2J\x1b[H")
-	for i := 0; i < count; i++ {
-		id := 0x010000*(i+1) + 0x0203
-		ids = append(ids, fmt.Sprintf("%d", id))
-		fmt.Fprintf(
-			&out,
-			"\x1b_Ga=T,U=1,f=100,c=2,r=1,q=2,i=%d;%s\x1b\\",
-			id,
-			payload,
-		)
-		// The placeholder cells carry the image id in the foreground colour.
-		fmt.Fprintf(
-			&out,
-			"\x1b[38;2;%d;%d;%dm\U0010EEEE̅̅\U0010EEEE̅̍\x1b[0m\r\n",
-			(id>>16)&0xFF,
-			(id>>8)&0xFF,
-			id&0xFF,
-		)
-	}
+	ids := writePlaceholderImages(&out, count, strings.Repeat("QUJD", 5000))
 	server.handleWindowOutput(window.id, out.Bytes())
 	server.mu.Lock()
 	tracked := len(window.screenLocked().PlaceholderImageIDs())
@@ -717,11 +696,7 @@ func TestWindowSelectDeliversPlaceholderImageFollowUp(t *testing.T) {
 	registerTestAttachClient(t, server, primary, "phone", 80, 24)
 	selectWindowHoldingRedraw(t, server, window)
 	server.handleWindowOutput(window.id, []byte("\x1b[2J\x1b[Hrepainted"))
-	server.mu.Lock()
-	generation := window.redrawForwardingGeneration
-	server.mu.Unlock()
-	server.resumePausedAttachForwarding(window.id, generation)
-	waitForTestAttachWrites(t, server)
+	resumeHeldRedraw(t, server, window)
 
 	got := primary.String()
 	for _, id := range ids {
@@ -736,14 +711,7 @@ func TestWindowSelectDeliversPlaceholderImageFollowUp(t *testing.T) {
 
 func TestRedrawPausePreservesInProgressChunkedKittyUpload(t *testing.T) {
 	t.Parallel()
-	server := newMuxServerWithSize("test", 120, 40)
-	window := &muxWindow{id: "@2", index: 1, agentTool: "copilot"}
-	window.appendHistoryLocked([]byte("\x1b[?1049h\x1b[2J\x1b[Hcopilot"))
-	server.windows = []*muxWindow{{id: "@1"}, window}
-	server.activeID = "@1"
-	primary := &recordingConn{}
-	registerTestAttachClient(t, server, primary, "phone", 120, 40)
-	selectWindowHoldingRedraw(t, server, window)
+	server, window, primary := newHeldRedrawServer(t, 120, 40, "copilot", "\x1b[?1049h\x1b[2J\x1b[Hcopilot")
 
 	// Send > 512 KiB of complete m=1 Kitty chunks while the redraw pause is
 	// active, leaving the transmission in flight across the pause deadline.
@@ -798,24 +766,13 @@ func TestRedrawPauseResumingMidKittyChunkDoesNotInjectSyncEndMarker(t *testing.T
 		{"mid payload", len("\x1b_Ga=t,f=100,i=4242,q=2,m=0;AAAA")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server := newMuxServerWithSize("test", 120, 40)
-			window := &muxWindow{id: "@2", index: 1, agentTool: "copilot"}
-			window.appendHistoryLocked([]byte("\x1b[?1049h\x1b[2J\x1b[Hcopilot"))
-			server.windows = []*muxWindow{{id: "@1"}, window}
-			server.activeID = "@1"
-			primary := &recordingConn{}
-			registerTestAttachClient(t, server, primary, "phone", 120, 40)
-			selectWindowHoldingRedraw(t, server, window)
+			server, window, primary := newHeldRedrawServer(t, 120, 40, "copilot", "\x1b[?1049h\x1b[2J\x1b[Hcopilot")
 
 			head := "\x1b[2J\x1b[H" + fullApc[:tc.split]
 			tail := fullApc[tc.split:] + placement
 			server.handleWindowOutput(window.id, []byte(head))
 
-			server.mu.Lock()
-			generation := window.redrawForwardingGeneration
-			server.mu.Unlock()
-			server.resumePausedAttachForwarding(window.id, generation)
-			waitForTestAttachWrites(t, server)
+			resumeHeldRedraw(t, server, window)
 
 			server.handleWindowOutput(window.id, []byte(tail))
 			waitForTestAttachWrites(t, server)
@@ -847,14 +804,7 @@ func TestRedrawPauseResumingMidKittyChunkDoesNotInjectSyncEndMarker(t *testing.T
 
 func TestRedrawPausePreservesCompletedOverTwoMiBStoreOnlyImageBeforePlacement(t *testing.T) {
 	t.Parallel()
-	server := newMuxServerWithSize("test", 120, 40)
-	window := &muxWindow{id: "@2", index: 1, agentTool: "copilot"}
-	window.appendHistoryLocked([]byte("\x1b[?1049h\x1b[2J\x1b[Hcopilot"))
-	server.windows = []*muxWindow{{id: "@1"}, window}
-	server.activeID = "@1"
-	primary := &recordingConn{}
-	registerTestAttachClient(t, server, primary, "phone", 120, 40)
-	selectWindowHoldingRedraw(t, server, window)
+	server, window, primary := newHeldRedrawServer(t, 120, 40, "copilot", "\x1b[?1049h\x1b[2J\x1b[Hcopilot")
 
 	// Clear the screen (no visible text painted yet) and upload a > 2 MiB
 	// store-only image that completes (m=0) during the pause before its a=p
@@ -869,11 +819,7 @@ func TestRedrawPausePreservesCompletedOverTwoMiBStoreOnlyImageBeforePlacement(t 
 	upload.WriteString("\x1b_Gq=2,m=0;AAAA\x1b\\")
 	server.handleWindowOutput(window.id, upload.Bytes())
 
-	server.mu.Lock()
-	generation := window.redrawForwardingGeneration
-	server.mu.Unlock()
-	server.resumePausedAttachForwarding(window.id, generation)
-	waitForTestAttachWrites(t, server)
+	resumeHeldRedraw(t, server, window)
 
 	// Assert the complete >2 MiB transmission reached the client BEFORE a=p.
 	beforePlacement := primary.String()

@@ -61,11 +61,5 @@ func TestServerShutdownSurvivesPendingWindowList(t *testing.T) {
 	awaitSignal(t, done, 3*time.Second, "shutdown control connection did not finish")
 	// handleControlRequest schedules close asynchronously. An unprocessed
 	// shutdown leaves this false forever even though the control client exited.
-	deadline := time.Now().Add(time.Second)
-	for !server.isClosed() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if !server.isClosed() {
-		t.Fatal("shutdown was lost while sending window_list; old server is still alive")
-	}
+	waitRejectedCondition(t, "the shutdown sent during window_list to close the server", server.isClosed)
 }

@@ -117,36 +117,9 @@ func TestPendingCapabilityQueriesDeliveredOnAttach(t *testing.T) {
 	attach, detach := startCapabilityTestAttach(t, server, controlMessage{Width: 80, Height: 24})
 	defer detach()
 
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		got := attach.String()
-		if strings.Contains(got, xtversionQuery) && strings.Contains(got, da1Query) {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	got := attach.String()
-	if !strings.Contains(got, xtversionQuery) || !strings.Contains(got, da1Query) {
-		t.Fatalf(
-			"attach output = %q, want XTVERSION+DA1 delivered to terminal",
-			got,
-		)
-	}
-
-	remaining := -1
-	for time.Now().Before(deadline) {
-		server.mu.Lock()
-		remaining = len(window.pendingTerminalQueries) +
-			len(window.pendingTerminalQueriesInFlight)
-		server.mu.Unlock()
-		if remaining == 0 {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if remaining != 0 {
-		t.Fatalf("pending queries not cleared after flush: %d bytes remain", remaining)
-	}
+	waitForRecordedContains(t, attach, xtversionQuery)
+	waitForRecordedContains(t, attach, da1Query)
+	waitForPendingQueryState(t, server, window, "", "")
 }
 
 // TestPendingCapabilityQueriesDeliveredOnWindowSwitch covers a restored agent
@@ -188,12 +161,6 @@ func TestPendingCapabilityQueriesDeliveredOnWindowSwitch(t *testing.T) {
 	}
 
 	waitForPendingQueryState(t, server, background, "", "")
-	server.mu.Lock()
-	remaining := len(background.pendingTerminalQueries)
-	server.mu.Unlock()
-	if remaining != 0 {
-		t.Fatalf("pending queries not cleared after switch: %d bytes remain", remaining)
-	}
 }
 
 // TestCapabilityQueriesNotBufferedWhenTerminalAttached verifies that when a
@@ -461,6 +428,12 @@ func TestCapabilityHintIsNotBorrowedFromAnotherClient(t *testing.T) {
 	}
 }
 
+// newRecordingPtyWindow returns window @1 and the pty that records its input.
+func newRecordingPtyWindow() (*muxWindow, *recordingPty) {
+	pty := &recordingPty{}
+	return &muxWindow{id: "@1", pty: pty, lastActivity: time.Now()}, pty
+}
+
 // TestCapabilityHintAnswerBurstIsBounded guards the pty write path: output
 // replayed into a background window (ANSI art, a terminal recording) can carry
 // thousands of device attribute queries, and an unbounded synthetic reply burst
@@ -469,13 +442,7 @@ func TestCapabilityHintIsNotBorrowedFromAnotherClient(t *testing.T) {
 func TestCapabilityHintAnswerBurstIsBounded(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("cap-hint-burst")
-	pty := &recordingPty{}
-	window := &muxWindow{
-		id:           "@1",
-		index:        0,
-		pty:          pty,
-		lastActivity: time.Now(),
-	}
+	window, pty := newRecordingPtyWindow()
 	server.windows = []*muxWindow{window}
 	server.activeID = "@1"
 	server.capabilityHint = []byte(capabilityHintFixture)
@@ -516,13 +483,7 @@ func TestCapabilityHintAnswerBurstIsBounded(t *testing.T) {
 func TestCapabilityHintVersionAnswersAreBoundedAcrossChunks(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("cap-hint-version-burst")
-	pty := &recordingPty{}
-	window := &muxWindow{
-		id:           "@1",
-		index:        0,
-		pty:          pty,
-		lastActivity: time.Now(),
-	}
+	window, pty := newRecordingPtyWindow()
 	server.windows = []*muxWindow{window}
 	server.activeID = "@1"
 	server.capabilityHint = []byte(capabilityHintFixture)
@@ -553,13 +514,7 @@ func TestCapabilityAnswerBudgetResetsWhenWindowIsShown(t *testing.T) {
 	defer restore()
 
 	server := newMuxServer("cap-hint-budget-reset")
-	pty := &recordingPty{}
-	window := &muxWindow{
-		id:           "@1",
-		index:        0,
-		pty:          pty,
-		lastActivity: time.Now(),
-	}
+	window, pty := newRecordingPtyWindow()
 	server.windows = []*muxWindow{window}
 	server.activeID = "@1"
 	server.capabilityHint = []byte(capabilityHintFixture)
@@ -718,13 +673,7 @@ const colorSchemeQuery = "\x1b[?996n"
 func TestColorSchemeQueryForwardedLiveWhenTerminalAttached(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("theme-hint-live")
-	pty := &recordingPty{}
-	window := &muxWindow{
-		id:           "@1",
-		index:        0,
-		pty:          pty,
-		lastActivity: time.Now(),
-	}
+	window, pty := newRecordingPtyWindow()
 	server.windows = []*muxWindow{window}
 	server.activeID = "@1"
 	attach := &recordingConn{}
@@ -815,16 +764,7 @@ func TestBufferedColorSchemeQueryDroppedOnFlush(t *testing.T) {
 	attach, detach := startCapabilityTestAttach(t, server, controlMessage{Width: 80, Height: 24, Data: themeHintFixture})
 	defer detach()
 
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(attach.String(), da1Query) {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if got := attach.String(); !strings.Contains(got, da1Query) {
-		t.Fatalf("attach output = %q, want DA1 still replayed to the terminal", got)
-	}
+	waitForRecordedContains(t, attach, da1Query)
 	if got := attach.String(); strings.Contains(got, colorSchemeQuery) {
 		t.Fatalf("attach output = %q, want the stale colour-scheme query dropped", got)
 	}

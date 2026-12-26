@@ -22,6 +22,14 @@ func resetPiMetadataForTest(t *testing.T) {
 	processOpenFilePathsForMetadata = func(int) []string { return nil }
 }
 
+// singlePiProcessTable is one pane, 100, whose shell runs Pi.
+func singlePiProcessTable() map[int]processInfo {
+	return map[int]processInfo{
+		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
+		200: {pid: 200, ppid: 100, comm: "pi", args: "pi"},
+	}
+}
+
 func TestMonkeyMuxAgentLaunchCommandWrapsPiWithCurrentExecutable(t *testing.T) {
 	t.Parallel()
 	executable, err := os.Executable()
@@ -54,21 +62,7 @@ func writePiTestSessionTimes(
 	modified time.Time,
 ) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	header := fmt.Sprintf(
-		"{\"type\":\"session\",\"id\":%q,\"timestamp\":%q,\"cwd\":%q}\n",
-		id,
-		created.UTC().Format(time.RFC3339Nano),
-		cwd,
-	)
-	if err := os.WriteFile(path, []byte(header), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(path, modified, modified); err != nil {
-		t.Fatal(err)
-	}
+	writePiTestRelocatedSession(t, path, id, cwd, "", created, modified)
 }
 
 func appendPiTestSessionName(t *testing.T, path string, name string) {
@@ -150,10 +144,7 @@ func TestDiscoverPiSessionsResumesSessionRelocatedToWorktree(t *testing.T) {
 		started.Add(45*time.Minute),
 	)
 	processStartedAtForMetadata = func(int) time.Time { return started }
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "pi", args: "pi"},
-	}
+	processes := singlePiProcessTable()
 	restore := &serverRestore{Windows: []restoreWindowState{{
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 	}}}
@@ -237,10 +228,7 @@ func TestDiscoverPiSessionsMatchesTitleWithMoreThan32Candidates(t *testing.T) {
 		}
 	}
 	processStartedAtForMetadata = func(int) time.Time { return started }
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "pi", args: "pi"},
-	}
+	processes := singlePiProcessTable()
 	restore := &serverRestore{Windows: []restoreWindowState{{
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi",
 		PaneTitle: "π - restore 32 - project", Cwd: project,
@@ -388,10 +376,7 @@ func TestDiscoverPiSessionsResumesLeafOfRelocatedThenRotatedChain(t *testing.T) 
 	writePiTestRelocatedSession(t, newest, "newest-session", worktree, middle, started.Add(30*time.Minute), started.Add(45*time.Minute))
 
 	processStartedAtForMetadata = func(int) time.Time { return started }
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "pi", args: "pi"},
-	}
+	processes := singlePiProcessTable()
 	restore := &serverRestore{Windows: []restoreWindowState{{
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 	}}}
@@ -422,10 +407,7 @@ func TestDiscoverPiSessionsDeclinesForkedChainBranches(t *testing.T) {
 	writePiTestRelocatedSession(t, filepath.Join(root, bucket, "branch-b.jsonl"), "branch-b", worktree, deletedOrigin, started.Add(30*time.Minute), started.Add(35*time.Minute))
 
 	processStartedAtForMetadata = func(int) time.Time { return started }
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "pi", args: "pi"},
-	}
+	processes := singlePiProcessTable()
 	restore := &serverRestore{Windows: []restoreWindowState{{
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 	}}}
@@ -733,10 +715,7 @@ func TestDiscoverPiSessionsDeclinesInitialSessionAfterChange(t *testing.T) {
 			writePiTestSessionTimes(t, filepath.Join(root, "project", test.otherFilename),
 				test.otherID, project, started.Add(test.otherCreated), started.Add(test.otherModified))
 			processStartedAtForMetadata = func(int) time.Time { return started }
-			processes := map[int]processInfo{
-				100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-				200: {pid: 200, ppid: 100, comm: "pi", args: "pi"},
-			}
+			processes := singlePiProcessTable()
 			restore := &serverRestore{Windows: []restoreWindowState{{
 				PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 			}}}
@@ -748,9 +727,7 @@ func TestDiscoverPiSessionsDeclinesInitialSessionAfterChange(t *testing.T) {
 }
 
 func TestDiscoverPiSessionsPrefersExactExtensionIdentity(t *testing.T) {
-	originalOpenFiles := processOpenFilePathsForMetadata
-	t.Cleanup(func() { processOpenFilePathsForMetadata = originalOpenFiles })
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
+	resetPiMetadataForTest(t)
 
 	root := t.TempDir()
 	launchDirectory := filepath.Join(root, "project")
@@ -764,10 +741,7 @@ func TestDiscoverPiSessionsPrefersExactExtensionIdentity(t *testing.T) {
 		time.Now().Add(-3*time.Hour),
 		time.Now().Add(-2*time.Hour),
 	)
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "pi", args: "pi"},
-	}
+	processes := singlePiProcessTable()
 	restore := &serverRestore{Windows: []restoreWindowState{{
 		PanePid:                   100,
 		CurrentCommand:            "pi",
@@ -815,10 +789,7 @@ func TestDiscoverPiSessionsRestoresInteractiveResumeIntoWorktree(t *testing.T) {
 		activity,
 	)
 	processStartedAtForMetadata = func(int) time.Time { return started }
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "pi", args: "pi"},
-	}
+	processes := singlePiProcessTable()
 	// Pi was launched in launchDirectory and changed sessions through its
 	// interactive picker, so neither argv nor the pane cwd names the worktree.
 	restore := &serverRestore{Windows: []restoreWindowState{{
@@ -960,8 +931,7 @@ func TestPiProcessesByPaneRejectsMinimumDepthTie(t *testing.T) {
 }
 
 func TestDiscoverPiSessionsUsesLiveOpenFileAndSkipsNestedPiProcess(t *testing.T) {
-	originalOpenFiles := processOpenFilePathsForMetadata
-	t.Cleanup(func() { processOpenFilePathsForMetadata = originalOpenFiles })
+	resetPiMetadataForTest(t)
 	root := t.TempDir()
 	project := filepath.Join(root, "project")
 	current := filepath.Join(root, "sessions", "current.jsonl")
@@ -1197,10 +1167,7 @@ func TestDiscoverPiSessionsRejectsPersistedPathWithoutCurrentProcessWrite(t *tes
 		}
 		return time.Time{}
 	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "pi", args: "pi"},
-	}
+	processes := singlePiProcessTable()
 	restore := &serverRestore{Windows: []restoreWindowState{{
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 		AgentSessionID: "stale-session", AgentSessionDir: filepath.Dir(path), AgentSessionPath: path,
@@ -1299,10 +1266,7 @@ func TestDiscoverPiSessionsUsesSingleCurrentCwdFallback(t *testing.T) {
 	path := filepath.Join(root, "project", "resumed.jsonl")
 	writePiTestSessionTimes(t, path, "resumed-session", project, started.Add(-time.Hour), started.Add(30*time.Minute))
 	processStartedAtForMetadata = func(int) time.Time { return started }
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "pi", args: "pi"},
-	}
+	processes := singlePiProcessTable()
 	restore := &serverRestore{Windows: []restoreWindowState{{
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 	}}}
@@ -1323,10 +1287,7 @@ func TestDiscoverPiSessionsActivityDeclinesLaterUnownedSession(t *testing.T) {
 	writePiTestSessionTimes(t, filepath.Join(root, "project", "abandoned.jsonl"), "abandoned", project, started.Add(-time.Hour), activity)
 	writePiTestSessionTimes(t, filepath.Join(root, "project", "later.jsonl"), "later", project, started.Add(-30*time.Minute), activity.Add(time.Minute))
 	processStartedAtForMetadata = func(int) time.Time { return started }
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "pi", args: "pi"},
-	}
+	processes := singlePiProcessTable()
 	restore := &serverRestore{Windows: []restoreWindowState{{
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 		LastActivityEpochSeconds: activity.Unix(),

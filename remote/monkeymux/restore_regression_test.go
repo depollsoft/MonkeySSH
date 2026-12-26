@@ -83,24 +83,14 @@ func withStubbedRestoreRedraw(t *testing.T) *[]func() {
 	var mu sync.Mutex
 	actions := &[]func(){}
 	originalSchedule := scheduleRestoreRedraw
-	originalSimulate := simulateForegroundResize
-	originalSignal := signalForegroundResize
-	originalPgrp := foregroundProcessGroupForWindow
-	t.Cleanup(func() {
-		scheduleRestoreRedraw = originalSchedule
-		simulateForegroundResize = originalSimulate
-		signalForegroundResize = originalSignal
-		foregroundProcessGroupForWindow = originalPgrp
-	})
+	t.Cleanup(func() { scheduleRestoreRedraw = originalSchedule })
 	scheduleRestoreRedraw = func(_ time.Duration, action func()) {
 		mu.Lock()
 		*actions = append(*actions, action)
 		mu.Unlock()
 	}
 	// Keep redraw side effects inert and off real PTYs/process groups.
-	simulateForegroundResize = func(*muxWindow, int, int) {}
-	signalForegroundResize = func(int) {}
-	foregroundProcessGroupForWindow = func(*muxWindow) int { return 0 }
+	t.Cleanup(stubForegroundResize(t))
 	return actions
 }
 

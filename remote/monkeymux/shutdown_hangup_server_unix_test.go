@@ -61,13 +61,7 @@ func checkHangupIgnoringWindow(t *testing.T, individual bool) {
 		server.close()
 	}
 	elapsed := time.Since(start)
-	deadline := time.Now().Add(2 * time.Second)
-	for processIDAlive(group) && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if processIDAlive(group) {
-		t.Fatalf("foreground job %d survived server close", group)
-	}
+	waitRejectedCondition(t, "the foreground job to end with its window", func() bool { return !processIDAlive(group) })
 	if elapsed > 1800*time.Millisecond {
 		t.Fatalf("server close took %v, want under the replacement's exit wait", elapsed)
 	}
