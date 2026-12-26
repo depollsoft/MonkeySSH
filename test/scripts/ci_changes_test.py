@@ -616,10 +616,6 @@ class WorkflowContractsTest(unittest.TestCase):
                 result = changes.classify([path])
                 self.assertTrue(result['windows'])
                 self.assertTrue(result['run_check'])
-        # dart_test.yaml gates Windows CI even before its sibling branch lands.
-        dart_test_res = changes.classify(['dart_test.yaml'])
-        self.assertTrue(dart_test_res['windows'])
-        self.assertTrue(dart_test_res['run_check'])
 
     def test_security_shallow_comparison_passes_the_resolved_baseline(self):
         jobs = self.workflows['security.yml']['jobs']

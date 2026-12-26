@@ -52,10 +52,9 @@ end
 class FakeReviewSubmission
   attr_reader :app_store_version_for_review
 
-  def initialize(version:, unlock_on_cancel: true, canceled_state: 'READY_FOR_REVIEW', on_cancel: nil)
+  def initialize(version:, unlock_on_cancel: true, on_cancel: nil)
     @app_store_version_for_review = version
     @unlock_on_cancel = unlock_on_cancel
-    @canceled_state = canceled_state
     @on_cancel = on_cancel
     @canceled = false
   end
@@ -64,7 +63,7 @@ class FakeReviewSubmission
     @canceled = true
     return unless @unlock_on_cancel
 
-    app_store_version_for_review.app_version_state = @canceled_state
+    app_store_version_for_review.app_version_state = 'READY_FOR_REVIEW'
     @on_cancel&.call(app_store_version_for_review)
   end
 

@@ -1135,7 +1135,7 @@ test('Antigravity runs `agy -p /usage --output-format json` on 1.1.11+ and stops
     ]);
 
     // Run the tight 600ms timeout check outside the parallel burst so process
-    // launch contention cannot push the 250ms --version probe past the budget.
+    // launch contention cannot push the slow --version probe past the budget.
     const t1 = Date.now();
     await assert.rejects(antigravity(slowAgy, {
       timeoutMs: 600,

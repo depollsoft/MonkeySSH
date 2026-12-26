@@ -86,8 +86,6 @@ const deployRunMeta = ({request, state, runUrl, version}) => ({
   'build-name': version['build-name'],
   'build-codename': version['build-codename'],
   'build-number': version['build-number'],
-  'requested-build-number': version['requested-build-number'],
-  'rebuild-required': version['rebuild-required'],
 });
 
 const managedReactions = new Set(['eyes', 'rocket', '-1']);

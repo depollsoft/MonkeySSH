@@ -151,8 +151,6 @@ class StoreAssetsTest(unittest.TestCase):
         )
 
     def _run_parallel(self, items, fn):
-        if len(items) <= 1:
-            return [(item, fn(item)) for item in items]
         workers = min(len(items), os.cpu_count() or 4)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             return list(zip(items, pool.map(fn, items)))
