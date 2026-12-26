@@ -245,7 +245,6 @@ class ArgumentsTest(unittest.TestCase):
     def test_tracks_sdk_updates_before_flutter_rewrites_the_stamps(self):
         sdk = self.root / 'sdk'
         sdk.mkdir()
-        import subprocess
 
         def git(*args):
             subprocess.run(['git', '-c', 'user.name=Tester', '-c', 'user.email=test@example.org', *args],
@@ -273,6 +272,50 @@ class ArgumentsTest(unittest.TestCase):
         built.write_bytes(b'other')
         seen.add(warm.fingerprint(self.root, self.root))
         self.assertEqual(len(seen), 3)
+
+    def test_tracks_previously_empty_asset_directories_outside_assets(self):
+        (self.root / 'art').mkdir()
+        pubspec = self.root / 'pubspec.yaml'
+        pubspec.write_text('flutter:\n  assets:\n    - art/\n')
+        before = warm.fingerprint(self.root, self.root)
+        (self.root / 'art/logo.png').write_text('image')
+        self.assertNotEqual(before, warm.fingerprint(self.root, self.root))
+        pubspec.write_text('flutter:\n  assets: [art/]\n')
+        with self.assertRaises(warm.Unsupported):
+            warm.fingerprint(self.root, self.root)
+
+    def test_interrupt_of_wrapper_alone_ends_a_running_tester(self):
+        import signal
+        tester = self.root / 'tester.py'
+        tester.write_text("import pathlib, time\npathlib.Path('ready').touch()\ntime.sleep(15)\n")
+        wrapper = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import flutter_test_warm as warm
+root = Path.cwd()
+warm.ask = lambda *args: dict(kernel=str(root / 'a.dill'), command=[sys.executable, 'tester.py'], environment={})
+warm.find_flutter_root = lambda: root
+warm.socket_path = lambda root: root / 'socket'
+args = warm.parse_arguments(['test/a_test.dart'], root)
+try:
+    warm.run_warm(root, args)
+except KeyboardInterrupt:
+    sys.exit(130)
+"""
+        process = subprocess.Popen([sys.executable, '-c', wrapper, str(SCRIPT.parent)], start_new_session=True)
+        try:
+            deadline = time.monotonic() + 5
+            while not (self.root / 'ready').exists():
+                self.assertIsNone(process.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+            process.send_signal(signal.SIGINT)
+            self.assertEqual(process.wait(timeout=3), 130)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
 
     def test_fingerprint_follows_bundled_assets(self):
         for name in ('art/my one.png', 'third_party/pack/lib/x.txt'):

@@ -25,6 +25,7 @@ worktree is removed, or with --stop, and at most two run on one machine.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -275,6 +276,38 @@ def socket_path(root: Path) -> Path:
     return runtime_dir() / f'{hashlib.sha256(str(root).encode()).hexdigest()[:20]}.sock'
 
 
+def declared_asset_dirs(root: Path) -> set[Path]:
+    """Accept plain Flutter asset lists. Let Flutter handle more complex YAML."""
+    folders = {root / 'assets'}
+    pubspec = root / 'pubspec.yaml'
+    if not pubspec.is_file():
+        return folders
+    indent = None
+    for raw in pubspec.read_text(encoding='utf-8').splitlines():
+        line = raw.split('#', 1)[0].rstrip()
+        if not line:
+            continue
+        if re.match(r"""^\s*['"]?assets['"]?\s*:""", line):
+            if line.strip() != 'assets:':
+                raise Unsupported('inline or aliased asset list')
+            indent = len(line) - len(line.lstrip())
+            continue
+        if indent is None:
+            continue
+        if len(line) - len(line.lstrip()) <= indent and not line.lstrip().startswith('-'):
+            indent = None
+            continue
+        entry = re.fullmatch(r'\s*-\s+([\w./-]+)', line)
+        if not entry or '..' in entry[1].split('/') or entry[1].startswith('/'):
+            raise Unsupported('complex asset entry')
+        if entry[1].endswith('/'):
+            folder = (root / entry[1]).resolve()
+            if not folder.is_relative_to(root) or folder == root:
+                raise Unsupported('asset directory outside package')
+            folders.add(folder)
+    return folders
+
+
 def asset_state(root: Path) -> list[str]:
     """Describe the sources of the assets that Flutter bundled for tests."""
     bundle, state, folders = root / ASSET_BUNDLE, [], set()
@@ -302,9 +335,10 @@ def asset_state(root: Path) -> list[str]:
             names = [child] if child.is_file() else sorted(child.iterdir()) if child.name.endswith('x') else []
             state += [str(name) for name in names if not name.name.startswith('.')]
     # Newly populated folders have no corresponding files in the old bundle.
-    for asset in sorted((root / 'assets').rglob('*')):
-        if asset.is_file():
-            state.append(f'{asset}={signature(asset)}')
+    for folder in sorted(declared_asset_dirs(root) - folders):
+        for asset in sorted(folder.rglob('*')):
+            if asset.is_file():
+                state.append(f'{asset}={signature(asset)}')
     return state
 
 
@@ -737,7 +771,18 @@ def parse_arguments(argv: list[str], root: Path) -> argparse.Namespace:
     return args
 
 
-def run_test(root: Path, reply: dict, args: argparse.Namespace, capture: bool) -> dict:
+@contextmanager
+def tester_pool(workers: int):
+    # Signal running testers before the executor tries to join their threads.
+    interrupted = threading.Event()
+    with ThreadPoolExecutor(workers) as pool:
+        try:
+            yield pool, interrupted
+        finally:
+            interrupted.set()
+
+
+def run_test(root: Path, reply: dict, args: argparse.Namespace, capture: bool, interrupted: threading.Event) -> dict:
     """Run a compiled test file in a new process and return its counts."""
     kernel = Path(reply['kernel'])
     result = kernel.with_suffix('.json')
@@ -749,12 +794,21 @@ def run_test(root: Path, reply: dict, args: argparse.Namespace, capture: bool) -
     env['FLUTTER_TEST'] = os.environ.get('FLUTTER_TEST', 'true')
     alive, hold = os.pipe()
     try:
+        if interrupted.is_set():
+            raise InterruptedError('test run interrupted')
         process = subprocess.Popen(
             [*reply['command'], str(kernel)], cwd=root, env=env, stdin=alive,
             stdout=subprocess.PIPE if capture else None,
             stderr=subprocess.STDOUT if capture else None)
         try:
-            output, _ = process.communicate()
+            while True:
+                if interrupted.is_set():
+                    raise InterruptedError('test run interrupted')
+                try:
+                    output, _ = process.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         except BaseException:
             process.kill()
             process.wait()
@@ -780,7 +834,7 @@ def run_warm(root: Path, args: argparse.Namespace) -> int | None:
     several = len(args.files) > 1
     totals = {'passed': 0, 'skipped': 0, 'failed': 0}
     pending, left = [], []
-    with ThreadPoolExecutor(max(1, args.concurrency)) as pool:
+    with tester_pool(max(1, args.concurrency)) as (pool, interrupted):
         for test in args.files:
             reply = ask(path, {**request, 'test': test}, COMPILE_WAIT + 30)
             if not reply or 'stale' in reply:
@@ -793,7 +847,7 @@ def run_warm(root: Path, args: argparse.Namespace) -> int | None:
                 print(f"{reply['errors']}\nCompilation failed for {test}", flush=True)
                 totals['failed'] += 1
                 continue
-            pending.append((test, pool.submit(run_test, root, reply, args, several)))
+            pending.append((test, pool.submit(run_test, root, reply, args, several, interrupted)))
         for test, future in pending:
             counts = future.result()
             if several:
