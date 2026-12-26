@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 // SSHSession.channel returns this type, but the dartssh2 barrel omits it.
@@ -6447,18 +6448,22 @@ class SshSession {
 
   /// Opens one long-lived remote watcher that emits changed listener snapshots.
   @visibleForTesting
-  Future<bool> startAutomaticPortForwardWatcher({
-    required int generation,
-  }) async {
+  Future<bool> startAutomaticPortForwardWatcher({required int generation}) =>
+      _startAutomaticPortForwardWatcher(generation, clock.stopwatch()..start());
+
+  /// One deadline, measured by [startup], covers every channel open and the
+  /// first snapshot, so a server that never answers the open and process roots
+  /// that keep changing still let the fallback start.
+  Future<bool> _startAutomaticPortForwardWatcher(
+    int generation,
+    Stopwatch startup,
+  ) async {
     final command = buildAutomaticPortForwardWatcherCommand();
-    // One deadline covers the channel open and the first snapshot, so a
-    // server that never answers the open still lets the fallback start.
-    final startup = Stopwatch()..start();
     final SSHSession watcher;
     try {
       final opening = openSshExec(
         execute(command),
-        _automaticPortWatcherStartTimeout,
+        _automaticPortWatcherStartTimeout - startup.elapsed,
       );
       final opened = await Future.any<SSHSession?>([
         opening,
@@ -6486,6 +6491,13 @@ class SshSession {
     if (_isClosing || generation != _automaticPortForwardGeneration) {
       await _closeAutomaticPortForwardWatcherSession(watcher);
       return false;
+    }
+    if (command != buildAutomaticPortForwardWatcherCommand()) {
+      // The process roots changed while the channel opened. This watcher would
+      // classify every listener by the old ones, so replace it before it
+      // reports. The setter cannot: it sees no watcher to restart yet.
+      await _closeAutomaticPortForwardWatcherSession(watcher);
+      return _startAutomaticPortForwardWatcher(generation, startup);
     }
 
     final ready = Completer<bool>();

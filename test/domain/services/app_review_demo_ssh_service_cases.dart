@@ -279,15 +279,19 @@ void registerAppReviewDemoSshServiceTests() {
         contains('upload.txt'),
       );
 
-      const shorterText = 'short';
-      await const RemoteFileService().uploadBytes(
-        sftp: sftp,
-        remotePath: uploadedPath,
-        bytes: Uint8List.fromList(utf8.encode(shorterText)),
-      );
-      uploadedFile = await sftp.open(uploadedPath);
-      expect(utf8.decode(await uploadedFile.readBytes()), shorterText);
-      await uploadedFile.close();
+      // Each upload replaces the longer one before it, leaving none of its
+      // bytes behind.
+      for (final (text, expectNew) in [('shorter', false), ('short', true)]) {
+        await const RemoteFileService().uploadBytes(
+          sftp: sftp,
+          remotePath: uploadedPath,
+          bytes: Uint8List.fromList(utf8.encode(text)),
+          expectNew: expectNew,
+        );
+        uploadedFile = await sftp.open(uploadedPath);
+        expect(utf8.decode(await uploadedFile.readBytes()), text);
+        await uploadedFile.close();
+      }
 
       final binaryBytes = Uint8List.fromList(
         List<int>.generate(20 * 1024, (index) => index % 256),

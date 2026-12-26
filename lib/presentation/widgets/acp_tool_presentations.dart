@@ -314,6 +314,30 @@ class _EditToolBody extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (presentation.textBeforeDiffs.isNotEmpty) ...[
+          ColoredBox(
+            color: surfaces.body,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 240),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                child: AcpPathText(
+                  text: presentation.textBeforeDiffs,
+                  onTapPath: acpPathTapHandler(onTapLink),
+                  style: AcpChatTypography.monoStyleOf(context).copyWith(
+                    fontSize: 11.5,
+                    height: 1.4,
+                    color: scheme.onSurface,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Divider(height: 1, color: surfaces.divider),
+        ],
         for (var i = 0; i < presentation.diffs.length; i++) ...[
           if (i > 0) Divider(height: 1, color: surfaces.divider),
           AcpDiffView(
