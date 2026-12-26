@@ -156,6 +156,41 @@ MockSshClient _clientFor(_TestChannel channel) {
   return client;
 }
 
+/// What a helper command prints and how it exits.
+typedef _HelperReply = ({String out, String err, int? exitCode});
+
+_HelperReply _prints(String out, {int? exitCode}) =>
+    (out: out, err: '', exitCode: exitCode);
+
+_HelperReply _fails(String err, {required int exitCode}) =>
+    (out: '', err: err, exitCode: exitCode);
+
+/// An SSH client that records each command in [commands] and answers it with
+/// what [reply] returns.
+MockSshClient _scriptedClient(
+  List<String> commands,
+  _HelperReply Function(String command) reply,
+) {
+  final client = MockSshClient();
+  when(() => client.execute(any(), pty: any(named: 'pty')))
+      .thenAnswer((invocation) async {
+        final command = invocation.positionalArguments.single as String;
+        commands.add(command);
+        final answer = reply(command);
+        final channel = _TestChannel();
+        when(() => channel.session.exitCode).thenReturn(answer.exitCode);
+        scheduleMicrotask(() async {
+          if (answer.out.isNotEmpty) channel.addText(answer.out);
+          if (answer.err.isNotEmpty) {
+            channel.stderr.add(utf8.encode(answer.err));
+          }
+          await channel.remoteClose();
+        });
+        return channel.session;
+      });
+  return client;
+}
+
 /// Attaches to the bridge on [channel].
 MonkeyMuxAcpTransport _connect(
   _TestChannel channel, {
@@ -228,6 +263,16 @@ final class _TestChannel {
     return Future<void>.value();
   }
 }
+
+typedef _ChatHarness = ({
+  MonkeyMuxAcpBridgeService bridge,
+  MonkeyMuxService mux,
+  SshSession session,
+  List<String> commands,
+  List<_TestChannel> controls,
+  List<_TestChannel> sshAttaches,
+  List<Map<String, Object?>> streamFrames,
+});
 
 SshSession _sshSession(
   SSHClient client, {
@@ -1915,25 +1960,18 @@ void main() {
     await control.remoteClose();
 
     // With no workspace, through the helper's command line.
-    final bareClient = MockSshClient();
     final commands = <String>[];
-    when(() => bareClient.execute(any(), pty: any(named: 'pty')))
-        .thenAnswer((invocation) async {
-          commands.add(invocation.positionalArguments.single as String);
-          final channel = _TestChannel();
-          scheduleMicrotask(() async {
-            channel.addText(
-              _frame({
-                'version': 1,
-                'type': 'started',
-                'bridgeId': _bridgeId,
-                'existing': true,
-              }),
-            );
-            await channel.remoteClose();
-          });
-          return channel.session;
-        });
+    final bareClient = _scriptedClient(
+      commands,
+      (_) => _prints(
+        _frame({
+          'version': 1,
+          'type': 'started',
+          'bridgeId': _bridgeId,
+          'existing': true,
+        }),
+      ),
+    );
     final bare = MonkeyMuxAcpBridgeService(installer: installer);
     final bareSession = _sshSession(bareClient);
 
@@ -2155,21 +2193,13 @@ void main() {
     'Windows ACP executable probe fits within cmd.exe command-length limit',
     () async {
       final capturedCommands = <String>[];
-      final client = MockSshClient();
-      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-        invocation,
-      ) async {
-        capturedCommands.add(invocation.positionalArguments.single as String);
-        final channel = _TestChannel();
-        scheduleMicrotask(() async {
-          channel.addText(
-            'cursor-agent\u001fC:/Users/dev/AppData/Local/cursor-agent/cursor-agent.cmd\u001foverride\n'
-            '$acpExecutableProbeCompleteMarker\n',
-          );
-          await channel.remoteClose();
-        });
-        return channel.session;
-      });
+      final client = _scriptedClient(
+        capturedCommands,
+        (_) => _prints(
+          'cursor-agent\u001fC:/Users/dev/AppData/Local/cursor-agent/cursor-agent.cmd\u001foverride\n'
+          '$acpExecutableProbeCompleteMarker\n',
+        ),
+      );
       final session = _sshSession(client, connectionId: 1851, windows: true);
 
       final result = await loadAcpRemoteExecutableProbeResult(session);
@@ -2669,41 +2699,35 @@ touch "$HOME/installed"
 
   test('parses optional sessionTitle from bridge metadata', () async {
     final emojiTitle = List.filled(130, '😀').join();
-    final client = MockSshClient();
-    when(() => client.execute(any(), pty: any(named: 'pty')))
-        .thenAnswer((_) async {
-          final channel = _TestChannel();
-          scheduleMicrotask(() async {
-            channel.addText(
-              _frame({
-                'version': 1,
-                'type': 'list',
-                'bridges': [
-                  {
-                    ..._metadata(),
-                    'openSessionIds': ['parent', '', 'x' * 257, 12],
-                    'recoveryPending': true,
-                    'providerId': 'any-agent',
-                    'provider': 'Any agent',
-                    'sessionTitle': 'Fix UI Alignment And Reconnect State',
-                  },
-                  {
-                    ..._metadata(id: 'abcdef0123456789abcdef0123456789'),
-                    'providerId': 'builtin:claude-agent-acp',
-                    'provider': 'Claude Agent',
-                    'sessionTitle': '   ',
-                  },
-                  {
-                    ..._metadata(id: '11111111111111111111111111111111'),
-                    'sessionTitle': emojiTitle,
-                  },
-                ],
-              }),
-            );
-            await channel.remoteClose();
-          });
-          return channel.session;
-        });
+    final client = _scriptedClient(
+      [],
+      (_) => _prints(
+        _frame({
+          'version': 1,
+          'type': 'list',
+          'bridges': [
+            {
+              ..._metadata(),
+              'openSessionIds': ['parent', '', 'x' * 257, 12],
+              'recoveryPending': true,
+              'providerId': 'any-agent',
+              'provider': 'Any agent',
+              'sessionTitle': 'Fix UI Alignment And Reconnect State',
+            },
+            {
+              ..._metadata(id: 'abcdef0123456789abcdef0123456789'),
+              'providerId': 'builtin:claude-agent-acp',
+              'provider': 'Claude Agent',
+              'sessionTitle': '   ',
+            },
+            {
+              ..._metadata(id: '11111111111111111111111111111111'),
+              'sessionTitle': emojiTitle,
+            },
+          ],
+        }),
+      ),
+    );
     final bridges = await _bridgeService().list(_sshSession(client));
     expect(bridges, hasLength(3));
     expect(bridges[0].sessionTitle, 'Fix UI Alignment And Reconnect State');
@@ -2719,38 +2743,32 @@ touch "$HOME/installed"
   });
 
   test('reads request kinds only from bridges that track them', () async {
-    final client = MockSshClient();
     Map<String, Object?> bridge(String id, Map<String, Object?> extra) => {
       ..._metadata(id: id),
       ...extra,
     };
-    when(() => client.execute(any(), pty: any(named: 'pty')))
-        .thenAnswer((_) async {
-          final channel = _TestChannel();
-          scheduleMicrotask(() async {
-            channel.addText(
-              _frame({
-                'version': 1,
-                'type': 'list',
-                'bridges': [
-                  bridge('a' * 32, {
-                    'pendingPermissionCount': 1,
-                    'permissionSessionRef': 'f' * 64,
-                    'inputSessionRef': 'invalid',
-                  }),
-                  bridge('b' * 32, {'permissionRequestCount': 3}),
-                  bridge('c' * 32, const {}),
-                  bridge('d' * 32, {
-                    'permissionRequestCount': 1,
-                    'pendingAttentionCount': 1,
-                  }),
-                ],
-              }),
-            );
-            await channel.remoteClose();
-          });
-          return channel.session;
-        });
+    final client = _scriptedClient(
+      [],
+      (_) => _prints(
+        _frame({
+          'version': 1,
+          'type': 'list',
+          'bridges': [
+            bridge('a' * 32, {
+              'pendingPermissionCount': 1,
+              'permissionSessionRef': 'f' * 64,
+              'inputSessionRef': 'invalid',
+            }),
+            bridge('b' * 32, {'permissionRequestCount': 3}),
+            bridge('c' * 32, const {}),
+            bridge('d' * 32, {
+              'permissionRequestCount': 1,
+              'pendingAttentionCount': 1,
+            }),
+          ],
+        }),
+      ),
+    );
     final bridges = await _bridgeService().list(_sshSession(client));
 
     expect(bridges.first.permissionSessionRef, 'f' * 64);
@@ -2772,26 +2790,20 @@ touch "$HOME/installed"
   });
 
   test('reads working subagents, none from a helper that omits them', () async {
-    final client = MockSshClient();
-    when(() => client.execute(any(), pty: any(named: 'pty')))
-        .thenAnswer((_) async {
-          final channel = _TestChannel();
-          scheduleMicrotask(() async {
-            channel.addText(
-              _frame({
-                'version': 1,
-                'type': 'list',
-                'bridges': [
-                  {..._metadata(id: 'a' * 32), 'activeSubagentCount': 2},
-                  _metadata(id: 'b' * 32),
-                  {..._metadata(id: 'c' * 32), 'activeSubagentCount': -1},
-                ],
-              }),
-            );
-            await channel.remoteClose();
-          });
-          return channel.session;
-        });
+    final client = _scriptedClient(
+      [],
+      (_) => _prints(
+        _frame({
+          'version': 1,
+          'type': 'list',
+          'bridges': [
+            {..._metadata(id: 'a' * 32), 'activeSubagentCount': 2},
+            _metadata(id: 'b' * 32),
+            {..._metadata(id: 'c' * 32), 'activeSubagentCount': -1},
+          ],
+        }),
+      ),
+    );
     final bridges = await _bridgeService().list(_sshSession(client));
 
     expect(
@@ -2882,45 +2894,30 @@ touch "$HOME/installed"
   test(
     'uses encoded PowerShell for Windows helper lifecycle commands',
     () async {
-      final client = MockSshClient();
       final commands = <String>[];
-      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-        invocation,
-      ) async {
-        final command = invocation.positionalArguments.single as String;
-        commands.add(command);
+      final client = _scriptedClient(commands, (command) {
         final script = decodeEncodedPowerShell(command);
-        final channel = _TestChannel();
-        scheduleMicrotask(() async {
-          if (script.contains("'start'")) {
-            channel.addText(
-              _frame({'version': 1, 'type': 'started', 'bridgeId': _bridgeId}),
-            );
-          } else if (script.contains("'list'")) {
-            channel.addText(
-              _frame({
-                'version': 1,
+        return _prints(
+          _frame({
+            'version': 1,
+            ...switch (script) {
+              _ when script.contains("'start'") => {
+                'type': 'started',
+                'bridgeId': _bridgeId,
+              },
+              _ when script.contains("'list'") => {
                 'type': 'list',
                 'bridges': [_metadata()],
-              }),
-            );
-          } else if (script.contains("'status'")) {
-            channel.addText(
-              _frame({
-                'version': 1,
+              },
+              _ when script.contains("'status'") => {
                 'type': 'status',
                 'bridgeId': _bridgeId,
                 'bridge': _metadata(),
-              }),
-            );
-          } else if (script.contains("'stop'")) {
-            channel.addText(
-              _frame({'version': 1, 'type': 'stopping', 'bridgeId': _bridgeId}),
-            );
-          }
-          await channel.remoteClose();
-        });
-        return channel.session;
+              },
+              _ => {'type': 'stopping', 'bridgeId': _bridgeId},
+            },
+          }),
+        );
       });
       final service = MonkeyMuxAcpBridgeService(
         installer: FakeMonkeyMuxInstaller(
@@ -4758,16 +4755,7 @@ touch "$HOME/installed"
     // A fake MonkeyMux server on one control channel. With [relay] it relays
     // the bridge itself and answers each bridge hello; without it, it reports
     // a server that predates acp-stream-v1.
-    ({
-      MonkeyMuxAcpBridgeService bridge,
-      MonkeyMuxService mux,
-      SshSession session,
-      List<String> commands,
-      List<_TestChannel> controls,
-      List<_TestChannel> sshAttaches,
-      List<Map<String, Object?>> streamFrames,
-    })
-    harness({
+    _ChatHarness harness({
       bool relay = true,
       int connectionId = 1801,
       String installedVersion = 'test',
@@ -4922,14 +4910,44 @@ touch "$HOME/installed"
       String type,
     ) => frames.where((frame) => frame['type'] == type).toList();
 
-    test('attaches without an SSH channel of its own', () async {
-      final h = harness();
+    MonkeyMuxAcpTransport connectChat(
+      _ChatHarness h, {
+      List<Duration> reconnectBackoff = const [
+        Duration(milliseconds: 200),
+        Duration(milliseconds: 500),
+        Duration(seconds: 1),
+      ],
+    }) {
       final transport = h.bridge.connect(
         sessionProvider: () async => h.session,
         bridgeId: _bridgeId,
         providerId: 'copilot',
+        reconnectBackoff: reconnectBackoff,
       );
       addTearDown(transport.close);
+      return transport;
+    }
+
+    List<Map<String, Object?>> collectFrames(MonkeyMuxAcpTransport transport) {
+      final received = <Map<String, Object?>>[];
+      final frames = transport.incomingFrames.listen(
+        (frame) => received.add(frame.message),
+      );
+      addTearDown(frames.cancel);
+      return received;
+    }
+
+    Object? openStream(_ChatHarness h) =>
+        framesOfType(h.streamFrames, 'acp_stream_open').single['stream'];
+
+    int acknowledged(_ChatHarness h) => framesOfType(
+      h.streamFrames,
+      'acp_stream_ack',
+    ).fold<int>(0, (sum, frame) => sum + (frame['bytes']! as int));
+
+    test('attaches without an SSH channel of its own', () async {
+      final h = harness();
+      final transport = connectChat(h);
       await waitUntil(() => transport.isConnected);
 
       expect(h.commands, [contains('control')]);
@@ -4940,13 +4958,7 @@ touch "$HOME/installed"
       await waitUntil(
         () => framesOfType(h.streamFrames, 'acp_stream_ack').isNotEmpty,
       );
-      expect(
-        framesOfType(
-          h.streamFrames,
-          'acp_stream_ack',
-        ).fold<int>(0, (sum, frame) => sum + (frame['bytes']! as int)),
-        greaterThan(0),
-      );
+      expect(acknowledged(h), greaterThan(0));
 
       await transport.write(
         utf8.encode(
@@ -4973,12 +4985,7 @@ touch "$HOME/installed"
     test('says hello without waiting for the stream to open', () async {
       final opens = <void Function({String? error})>[];
       final h = harness(connectionId: 1821, heldOpens: opens);
-      final transport = h.bridge.connect(
-        sessionProvider: () async => h.session,
-        bridgeId: _bridgeId,
-        providerId: 'copilot',
-      );
-      addTearDown(transport.close);
+      final transport = connectChat(h);
       await waitUntil(
         () => framesOfType(h.streamFrames, 'acp_stream_write').isNotEmpty,
       );
@@ -4994,11 +5001,7 @@ touch "$HOME/installed"
     test('a chat closed while its stream opens closes it once open', () async {
       final opens = <void Function({String? error})>[];
       final h = harness(connectionId: 1822, heldOpens: opens);
-      final transport = h.bridge.connect(
-        sessionProvider: () async => h.session,
-        bridgeId: _bridgeId,
-        providerId: 'copilot',
-      );
+      final transport = connectChat(h);
       await waitUntil(() => opens.isNotEmpty);
       await transport.close();
       await pumpEventQueue();
@@ -5016,13 +5019,7 @@ touch "$HOME/installed"
     test('retries a stream the server could not open', () async {
       final opens = <void Function({String? error})>[];
       final h = harness(connectionId: 1823, heldOpens: opens);
-      final transport = h.bridge.connect(
-        sessionProvider: () async => h.session,
-        bridgeId: _bridgeId,
-        providerId: 'copilot',
-        reconnectBackoff: const [Duration.zero],
-      );
-      addTearDown(transport.close);
+      final transport = connectChat(h, reconnectBackoff: const [Duration.zero]);
       await waitUntil(() => opens.isNotEmpty);
       opens.single(error: 'ACP bridge is not running');
       await waitUntil(() => opens.length == 2);
@@ -5037,26 +5034,12 @@ touch "$HOME/installed"
       'returns exactly the credit it was sent as output is consumed',
       () async {
         final h = harness(connectionId: 1805);
-        final transport = h.bridge.connect(
-          sessionProvider: () async => h.session,
-          bridgeId: _bridgeId,
-          providerId: 'copilot',
-        );
-        addTearDown(transport.close);
-        var received = 0;
-        final frames = transport.incomingFrames.listen((_) => received += 1);
-        addTearDown(frames.cancel);
+        final transport = connectChat(h);
+        final received = collectFrames(transport);
         await waitUntil(() => transport.isConnected);
-        final stream = framesOfType(
-          h.streamFrames,
-          'acp_stream_open',
-        ).single['stream'];
-        int acknowledged() => framesOfType(
-          h.streamFrames,
-          'acp_stream_ack',
-        ).fold<int>(0, (sum, frame) => sum + (frame['bytes']! as int));
-        await waitUntil(() => acknowledged() > 0);
-        var sent = acknowledged();
+        final stream = openStream(h);
+        await waitUntil(() => acknowledged(h) > 0);
+        var sent = acknowledged(h);
 
         // Frames larger than one 32 KiB pump turn are consumed in pieces.
         for (var sequence = 1; sequence <= 3; sequence++) {
@@ -5077,10 +5060,10 @@ touch "$HOME/installed"
           );
         }
         await waitUntil(
-          () => received == 3,
+          () => received.length == 3,
           timeout: const Duration(seconds: 10),
         );
-        await waitUntil(() => acknowledged() == sent);
+        await waitUntil(() => acknowledged(h) == sent);
       },
     );
 
@@ -5090,20 +5073,10 @@ touch "$HOME/installed"
         final level = UserEngagementMonitor.instance.level;
         addTearDown(() => level.value = UserEngagement.interacting);
         final h = harness(connectionId: 1815);
-        final transport = h.bridge.connect(
-          sessionProvider: () async => h.session,
-          bridgeId: _bridgeId,
-          providerId: 'copilot',
-        );
-        addTearDown(transport.close);
-        var received = 0;
-        final frames = transport.incomingFrames.listen((_) => received += 1);
-        addTearDown(frames.cancel);
+        final transport = connectChat(h);
+        final received = collectFrames(transport);
         await waitUntil(() => transport.isConnected);
-        final stream = framesOfType(
-          h.streamFrames,
-          'acp_stream_open',
-        ).single['stream'];
+        final stream = openStream(h);
         expect(framesOfType(h.streamFrames, 'acp_stream_pace'), isEmpty);
 
         level.value = UserEngagement.watching;
@@ -5125,7 +5098,7 @@ touch "$HOME/installed"
               'bytes': utf8.encode(output).length,
             }),
           );
-          await waitUntil(() => received == sequence);
+          await waitUntil(() => received.length == sequence);
           await pumpEventQueue();
         }
 
@@ -5171,13 +5144,10 @@ touch "$HOME/installed"
       'reattaches through a new stream after the control channel drops',
       () async {
         final h = harness(connectionId: 1802);
-        final transport = h.bridge.connect(
-          sessionProvider: () async => h.session,
-          bridgeId: _bridgeId,
-          providerId: 'copilot',
+        final transport = connectChat(
+          h,
           reconnectBackoff: const [Duration(milliseconds: 20)],
         );
-        addTearDown(transport.close);
         await waitUntil(() => transport.isConnected);
 
         await h.controls.single.remoteClose();
@@ -5197,12 +5167,7 @@ touch "$HOME/installed"
       'writeMessage sends decoded prompt directly and enforces maxPayloadBytes',
       () async {
         final h = harness(connectionId: 1806);
-        final transport = h.bridge.connect(
-          sessionProvider: () async => h.session,
-          bridgeId: _bridgeId,
-          providerId: 'copilot',
-        );
-        addTearDown(transport.close);
+        final transport = connectChat(h);
         await waitUntil(() => transport.isConnected);
 
         final rejected = await transport.writeMessage(const {
@@ -5244,11 +5209,7 @@ touch "$HOME/installed"
 
     test('oversized outbound message on decoded-output transport leaves AcpJsonRpcConnection open', () async {
       final h = harness(connectionId: 1807);
-      final transport = h.bridge.connect(
-        sessionProvider: () async => h.session,
-        bridgeId: _bridgeId,
-        providerId: 'copilot',
-      );
+      final transport = connectChat(h);
       final connection = AcpJsonRpcConnection(
         transport: transport,
         maxFrameSize: 128,
@@ -5316,28 +5277,12 @@ touch "$HOME/installed"
         'builds the transcript there and commits every frame here',
         () async {
           final h = harness(connectionId: 1810);
-          final transport = h.bridge.connect(
-            sessionProvider: () async => h.session,
-            bridgeId: _bridgeId,
-            providerId: 'copilot',
-          );
-          addTearDown(transport.close);
-          final received = <Map<String, Object?>>[];
-          final frames = transport.incomingFrames.listen(
-            (frame) => received.add(frame.message),
-          );
-          addTearDown(frames.cancel);
+          final transport = connectChat(h);
+          final received = collectFrames(transport);
           await waitUntil(() => transport.isConnected);
-          final stream = framesOfType(
-            h.streamFrames,
-            'acp_stream_open',
-          ).single['stream'];
-          int acknowledged() => framesOfType(
-            h.streamFrames,
-            'acp_stream_ack',
-          ).fold<int>(0, (sum, frame) => sum + (frame['bytes']! as int));
-          await waitUntil(() => acknowledged() > 0);
-          var sent = acknowledged();
+          final stream = openStream(h);
+          await waitUntil(() => acknowledged(h) > 0);
+          var sent = acknowledged(h);
           void send(String wire, {int pieces = 1}) {
             // Cut anywhere, as the server does: frames straddle control lines.
             final size = (wire.length / pieces).ceil();
@@ -5426,7 +5371,7 @@ touch "$HOME/installed"
           expect((received[3]['params']! as Map)['update'], chunk('live'));
           expect(transport.lastDeliveredSequence, sequence);
           // Every byte was credited back, and the bridge heard the last ack.
-          await waitUntil(() => acknowledged() == sent);
+          await waitUntil(() => acknowledged(h) == sent);
           await waitUntil(
             () => framesOfType(h.streamFrames, 'acp_stream_write').any((frame) {
               final written = _decodeFrame(
@@ -5439,7 +5384,7 @@ touch "$HOME/installed"
           // The transport is back to decoding here.
           send(_historyOutput(++sequence, update(chunk('later'))));
           await waitUntil(() => received.length == 5);
-          await waitUntil(() => acknowledged() == sent);
+          await waitUntil(() => acknowledged(h) == sent);
         },
       );
 
@@ -5449,18 +5394,11 @@ touch "$HOME/installed"
           connectionId: 1811,
           nextSequence: () => bridgeNextSequence,
         );
-        final transport = h.bridge.connect(
-          sessionProvider: () async => h.session,
-          bridgeId: _bridgeId,
-          providerId: 'copilot',
+        final transport = connectChat(
+          h,
           reconnectBackoff: const [Duration(milliseconds: 20)],
         );
-        addTearDown(transport.close);
-        final received = <Map<String, Object?>>[];
-        final frames = transport.incomingFrames.listen(
-          (frame) => received.add(frame.message),
-        );
-        addTearDown(frames.cancel);
+        final received = collectFrames(transport);
         await waitUntil(() => transport.isConnected);
         AcpTimelineBuilder? timeline;
         final load = transport.beginHistoryLoad(
@@ -5480,10 +5418,7 @@ touch "$HOME/installed"
                 'id': 7,
                 'result': <String, Object?>{},
               });
-        var stream = framesOfType(
-          h.streamFrames,
-          'acp_stream_open',
-        ).single['stream'];
+        var stream = openStream(h);
         h.controls.single.addText(
           serverLine(stream, [for (var i = 1; i <= 40; i++) output(i)].join()),
         );
@@ -5517,28 +5452,12 @@ touch "$HOME/installed"
         'asks about each child session where the history names it',
         () async {
           final h = harness(connectionId: 1814);
-          final transport = h.bridge.connect(
-            sessionProvider: () async => h.session,
-            bridgeId: _bridgeId,
-            providerId: 'copilot',
-          );
-          addTearDown(transport.close);
-          final received = <Map<String, Object?>>[];
-          final frames = transport.incomingFrames.listen(
-            (frame) => received.add(frame.message),
-          );
-          addTearDown(frames.cancel);
+          final transport = connectChat(h);
+          final received = collectFrames(transport);
           await waitUntil(() => transport.isConnected);
-          final stream = framesOfType(
-            h.streamFrames,
-            'acp_stream_open',
-          ).single['stream'];
-          int acknowledged() => framesOfType(
-            h.streamFrames,
-            'acp_stream_ack',
-          ).fold<int>(0, (sum, frame) => sum + (frame['bytes']! as int));
-          await waitUntil(() => acknowledged() > 0);
-          var sent = acknowledged();
+          final stream = openStream(h);
+          await waitUntil(() => acknowledged(h) > 0);
+          var sent = acknowledged(h);
           Map<String, Object?> of(
             String session,
             Map<String, Object?> update,
@@ -5631,28 +5550,16 @@ touch "$HOME/installed"
           expect(received, hasLength(3));
           expect((received[1]['params']! as Map)['sessionId'], 'stranger');
           expect(transport.lastDeliveredSequence, history.length + 1);
-          await waitUntil(() => acknowledged() == sent);
+          await waitUntil(() => acknowledged(h) == sent);
         },
       );
 
       test('ends before a child the controller wants to take itself', () async {
         final h = harness(connectionId: 1815);
-        final transport = h.bridge.connect(
-          sessionProvider: () async => h.session,
-          bridgeId: _bridgeId,
-          providerId: 'copilot',
-        );
-        addTearDown(transport.close);
-        final received = <Map<String, Object?>>[];
-        final frames = transport.incomingFrames.listen(
-          (frame) => received.add(frame.message),
-        );
-        addTearDown(frames.cancel);
+        final transport = connectChat(h);
+        final received = collectFrames(transport);
         await waitUntil(() => transport.isConnected);
-        final stream = framesOfType(
-          h.streamFrames,
-          'acp_stream_open',
-        ).single['stream'];
+        final stream = openStream(h);
         AcpTimelineBuilder? timeline;
         var asked = 0;
         final load = transport.beginHistoryLoad(
@@ -5700,22 +5607,10 @@ touch "$HOME/installed"
         'hands back a partial transcript when the load is abandoned',
         () async {
           final h = harness(connectionId: 1812);
-          final transport = h.bridge.connect(
-            sessionProvider: () async => h.session,
-            bridgeId: _bridgeId,
-            providerId: 'copilot',
-          );
-          addTearDown(transport.close);
-          final received = <Map<String, Object?>>[];
-          final frames = transport.incomingFrames.listen(
-            (frame) => received.add(frame.message),
-          );
-          addTearDown(frames.cancel);
+          final transport = connectChat(h);
+          final received = collectFrames(transport);
           await waitUntil(() => transport.isConnected);
-          final stream = framesOfType(
-            h.streamFrames,
-            'acp_stream_open',
-          ).single['stream'];
+          final stream = openStream(h);
           AcpTimelineBuilder? timeline;
           final load = transport.beginHistoryLoad(
             sessionId: sessionId,
@@ -5763,11 +5658,7 @@ touch "$HOME/installed"
 
       test('ends with the transport', () async {
         final h = harness(connectionId: 1813);
-        final transport = h.bridge.connect(
-          sessionProvider: () async => h.session,
-          bridgeId: _bridgeId,
-          providerId: 'copilot',
-        );
+        final transport = connectChat(h);
         await waitUntil(() => transport.isConnected);
         var handedOver = false;
         final load = transport.beginHistoryLoad(
@@ -5793,11 +5684,7 @@ touch "$HOME/installed"
             .watchWindowChanges(h.session, 'work')
             .listen((_) {});
         await waitUntil(() => h.controls.isNotEmpty);
-        final transport = h.bridge.connect(
-          sessionProvider: () async => h.session,
-          bridgeId: _bridgeId,
-          providerId: 'copilot',
-        );
+        final transport = connectChat(h);
         await waitUntil(() => transport.isConnected);
 
         // The window list's last listener leaves while the chat is attached.
@@ -5825,12 +5712,7 @@ touch "$HOME/installed"
             (version: '0.1.271', relay: true),
           ],
         );
-        final transport = h.bridge.connect(
-          sessionProvider: () async => h.session,
-          bridgeId: _bridgeId,
-          providerId: 'copilot',
-        );
-        addTearDown(transport.close);
+        final transport = connectChat(h);
         await waitUntil(() => transport.isConnected);
 
         expect(h.controls, hasLength(2));
@@ -5849,12 +5731,7 @@ touch "$HOME/installed"
           servers: [(version: '0.1.270', relay: false)],
         );
         for (var attach = 1; attach <= 2; attach++) {
-          final transport = h.bridge.connect(
-            sessionProvider: () async => h.session,
-            bridgeId: _bridgeId,
-            providerId: 'copilot',
-          );
-          addTearDown(transport.close);
+          final transport = connectChat(h);
           await waitUntil(() => transport.isConnected);
           expect(h.sshAttaches, hasLength(attach));
         }
@@ -5866,12 +5743,7 @@ touch "$HOME/installed"
 
     test('falls back to an SSH attach on a server without the relay', () async {
       final h = harness(relay: false, connectionId: 1803);
-      final transport = h.bridge.connect(
-        sessionProvider: () async => h.session,
-        bridgeId: _bridgeId,
-        providerId: 'copilot',
-      );
-      addTearDown(transport.close);
+      final transport = connectChat(h);
       await waitUntil(() => transport.isConnected);
 
       expect(h.sshAttaches, hasLength(1));
@@ -5882,14 +5754,11 @@ touch "$HOME/installed"
     test('wakes a reconnecting transport immediately when controlChannelReady '
         'fires after recovery', () async {
       final h = harness(connectionId: 1815);
-      final transport = h.bridge.connect(
-        sessionProvider: () async => h.session,
-        bridgeId: _bridgeId,
-        providerId: 'copilot',
+      final transport = connectChat(
+        h,
         // Long backoff so waking only happens via controlChannelReady.
         reconnectBackoff: const [Duration(seconds: 30)],
       );
-      addTearDown(transport.close);
       await waitUntil(() => transport.isConnected);
       expect(h.controls, hasLength(1));
 
@@ -5912,13 +5781,10 @@ touch "$HOME/installed"
       'ignores controlChannelReady events from unrelated workspaces',
       () async {
         final h = harness(connectionId: 1816);
-        final transport = h.bridge.connect(
-          sessionProvider: () async => h.session,
-          bridgeId: _bridgeId,
-          providerId: 'copilot',
+        final transport = connectChat(
+          h,
           reconnectBackoff: const [Duration(seconds: 30)],
         );
-        addTearDown(transport.close);
         await waitUntil(() => transport.isConnected);
         expect(h.controls, hasLength(1));
 
@@ -5954,17 +5820,10 @@ touch "$HOME/installed"
       Future<List<MonkeyMuxAcpBridgeMetadata>> list(
         Map<String, Object?> frame,
       ) {
-        final client = MockSshClient();
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              final channel = _TestChannel();
-              when(() => channel.session.exitCode).thenReturn(0);
-              scheduleMicrotask(() async {
-                channel.addText(_frame(frame));
-                await channel.remoteClose();
-              });
-              return channel.session;
-            });
+        final client = _scriptedClient(
+          [],
+          (_) => _prints(_frame(frame), exitCode: 0),
+        );
         return _bridgeService().list(_sshSession(client));
       }
 
@@ -5998,20 +5857,13 @@ touch "$HOME/installed"
         ('in_use', false),
       ]) {
         final commands = <String>[];
-        final client = MockSshClient();
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((invocation) async {
-              commands.add(invocation.positionalArguments.first as String);
-              final channel = _TestChannel();
-              when(() => channel.session.exitCode).thenReturn(0);
-              scheduleMicrotask(() async {
-                channel.addText(
-                  _frame({'version': 1, 'type': answer, 'bridgeId': _bridgeId}),
-                );
-                await channel.remoteClose();
-              });
-              return channel.session;
-            });
+        final client = _scriptedClient(
+          commands,
+          (_) => _prints(
+            _frame({'version': 1, 'type': answer, 'bridgeId': _bridgeId}),
+            exitCode: 0,
+          ),
+        );
 
         expect(
           await _bridgeService().stopIfUnattached(
@@ -6035,17 +5887,10 @@ touch "$HOME/installed"
         {'version': 1, 'type': 'in_use', 'bridgeId': 'f' * 32},
         {'version': 1, 'type': 'stopped', 'bridgeId': _bridgeId},
       ]) {
-        final client = MockSshClient();
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              final channel = _TestChannel();
-              when(() => channel.session.exitCode).thenReturn(0);
-              scheduleMicrotask(() async {
-                channel.addText(_frame(frame));
-                await channel.remoteClose();
-              });
-              return channel.session;
-            });
+        final client = _scriptedClient(
+          [],
+          (_) => _prints(_frame(frame), exitCode: 0),
+        );
         await expectLater(
           _bridgeService().stopIfUnattached(_sshSession(client), _bridgeId),
           throwsA(isA<MonkeyMuxAcpBridgeException>()),
@@ -6055,21 +5900,13 @@ touch "$HOME/installed"
 
     test('runs acp stop --wait and verifies stopped response', () async {
       final commands = <String>[];
-      final client = MockSshClient();
-      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-        invocation,
-      ) async {
-        commands.add(invocation.positionalArguments.first as String);
-        final channel = _TestChannel();
-        when(() => channel.session.exitCode).thenReturn(0);
-        scheduleMicrotask(() async {
-          channel.addText(
-            _frame({'version': 1, 'type': 'stopped', 'bridgeId': _bridgeId}),
-          );
-          await channel.remoteClose();
-        });
-        return channel.session;
-      });
+      final client = _scriptedClient(
+        commands,
+        (_) => _prints(
+          _frame({'version': 1, 'type': 'stopped', 'bridgeId': _bridgeId}),
+          exitCode: 0,
+        ),
+      );
       final service = _bridgeService();
 
       await service.stop(_sshSession(client), _bridgeId, waitForExit: true);
@@ -6088,22 +5925,10 @@ touch "$HOME/installed"
       'maps acp stop --wait timeout stderr to stopTimeout without falling back',
       () async {
         final commands = <String>[];
-        final client = MockSshClient();
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((invocation) async {
-              commands.add(invocation.positionalArguments.first as String);
-              final channel = _TestChannel();
-              when(() => channel.session.exitCode).thenReturn(1);
-              scheduleMicrotask(() async {
-                channel.stderr.add(
-                  Uint8List.fromList(
-                    utf8.encode('monkeymux: ACP bridge did not stop\n'),
-                  ),
-                );
-                await channel.remoteClose();
-              });
-              return channel.session;
-            });
+        final client = _scriptedClient(
+          commands,
+          (_) => _fails('monkeymux: ACP bridge did not stop\n', exitCode: 1),
+        );
         final service = _bridgeService();
 
         await expectLater(
@@ -6116,22 +5941,10 @@ touch "$HOME/installed"
 
     test('does not fall back to plain stop when acp stop --wait fails with non-usage error', () async {
       final commands = <String>[];
-      final client = MockSshClient();
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            commands.add(invocation.positionalArguments.first as String);
-            final channel = _TestChannel();
-            when(() => channel.session.exitCode).thenReturn(1);
-            scheduleMicrotask(() async {
-              channel.stderr.add(
-                Uint8List.fromList(
-                  utf8.encode('monkeymux: unable to stop ACP bridge\n'),
-                ),
-              );
-              await channel.remoteClose();
-            });
-            return channel.session;
-          });
+      final client = _scriptedClient(
+        commands,
+        (_) => _fails('monkeymux: unable to stop ACP bridge\n', exitCode: 1),
+      );
       final service = _bridgeService();
 
       await expectLater(
@@ -6171,49 +5984,21 @@ touch "$HOME/installed"
 
     test('falls back on older POSIX helper usage error and polls runtime files until gone', () async {
       final commands = <String>[];
-      final client = MockSshClient();
-      var call = 0;
-      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-        invocation,
-      ) async {
-        commands.add(invocation.positionalArguments.first as String);
-        call += 1;
-        final channel = _TestChannel();
-        if (call == 1) {
-          when(() => channel.session.exitCode).thenReturn(2);
-          scheduleMicrotask(() async {
-            channel.stderr.add(
-              Uint8List.fromList(
-                utf8.encode(
-                  'usage: monkeymux acp start --provider LABEL --command COMMAND --cwd DIR | stop <bridge-id> | gc\n',
-                ),
-              ),
-            );
-            await channel.remoteClose();
-          });
-        } else if (call == 2) {
-          when(() => channel.session.exitCode).thenReturn(0);
-          scheduleMicrotask(() async {
-            channel.addText(
-              _frame({'version': 1, 'type': 'stopping', 'bridgeId': _bridgeId}),
-            );
-            await channel.remoteClose();
-          });
-        } else if (call == 3) {
-          when(() => channel.session.exitCode).thenReturn(0);
-          scheduleMicrotask(() async {
-            channel.addText('present\n');
-            await channel.remoteClose();
-          });
-        } else {
-          when(() => channel.session.exitCode).thenReturn(0);
-          scheduleMicrotask(() async {
-            channel.addText('gone\n');
-            await channel.remoteClose();
-          });
-        }
-        return channel.session;
-      });
+      final client = _scriptedClient(
+        commands,
+        (_) => switch (commands.length) {
+          1 => _fails(
+            'usage: monkeymux acp start --provider LABEL --command COMMAND --cwd DIR | stop <bridge-id> | gc\n',
+            exitCode: 2,
+          ),
+          2 => _prints(
+            _frame({'version': 1, 'type': 'stopping', 'bridgeId': _bridgeId}),
+            exitCode: 0,
+          ),
+          3 => _prints('present\n', exitCode: 0),
+          _ => _prints('gone\n', exitCode: 0),
+        },
+      );
       final service = MonkeyMuxAcpBridgeService(
         installer: FakeMonkeyMuxInstaller(
           installation: const MonkeyMuxInstallation(
@@ -6250,42 +6035,21 @@ touch "$HOME/installed"
     });
 
     test('legacy POSIX fallback throws stopTimeout when runtime files stay present', () async {
-      final client = MockSshClient();
-      var call = 0;
-      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-        _,
-      ) async {
-        call += 1;
-        final channel = _TestChannel();
-        if (call == 1) {
-          when(() => channel.session.exitCode).thenReturn(2);
-          scheduleMicrotask(() async {
-            channel.stderr.add(
-              Uint8List.fromList(
-                utf8.encode(
-                  'usage: monkeymux acp start ... | stop <bridge-id> | gc\n',
-                ),
-              ),
-            );
-            await channel.remoteClose();
-          });
-        } else if (call == 2) {
-          when(() => channel.session.exitCode).thenReturn(0);
-          scheduleMicrotask(() async {
-            channel.addText(
-              _frame({'version': 1, 'type': 'stopping', 'bridgeId': _bridgeId}),
-            );
-            await channel.remoteClose();
-          });
-        } else {
-          when(() => channel.session.exitCode).thenReturn(0);
-          scheduleMicrotask(() async {
-            channel.addText('present\n');
-            await channel.remoteClose();
-          });
-        }
-        return channel.session;
-      });
+      final commands = <String>[];
+      final client = _scriptedClient(
+        commands,
+        (_) => switch (commands.length) {
+          1 => _fails(
+            'usage: monkeymux acp start ... | stop <bridge-id> | gc\n',
+            exitCode: 2,
+          ),
+          2 => _prints(
+            _frame({'version': 1, 'type': 'stopping', 'bridgeId': _bridgeId}),
+            exitCode: 0,
+          ),
+          _ => _prints('present\n', exitCode: 0),
+        },
+      );
       final service = MonkeyMuxAcpBridgeService(
         installer: FakeMonkeyMuxInstaller(),
         legacyStopWaitTimeout: const Duration(milliseconds: 25),
@@ -6296,43 +6060,25 @@ touch "$HOME/installed"
         service.stop(_sshSession(client), _bridgeId, waitForExit: true),
         _throwsBridgeError(MonkeyMuxAcpBridgeErrorKind.stopTimeout),
       );
-      expect(call, greaterThanOrEqualTo(3));
+      expect(commands, hasLength(greaterThanOrEqualTo(3)));
     });
 
     test('legacy POSIX fallback fails closed when runtime dir probe exits non-zero', () async {
-      final client = MockSshClient();
-      var call = 0;
-      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-        _,
-      ) async {
-        call += 1;
-        final channel = _TestChannel();
-        if (call == 1) {
-          when(() => channel.session.exitCode).thenReturn(2);
-          scheduleMicrotask(() async {
-            channel.stderr.add(
-              Uint8List.fromList(
-                utf8.encode(
-                  'usage: monkeymux acp start ... | stop <bridge-id> | gc\n',
-                ),
-              ),
-            );
-            await channel.remoteClose();
-          });
-        } else if (call == 2) {
-          when(() => channel.session.exitCode).thenReturn(0);
-          scheduleMicrotask(() async {
-            channel.addText(
-              _frame({'version': 1, 'type': 'stopping', 'bridgeId': _bridgeId}),
-            );
-            await channel.remoteClose();
-          });
-        } else {
-          when(() => channel.session.exitCode).thenReturn(3);
-          scheduleMicrotask(channel.remoteClose);
-        }
-        return channel.session;
-      });
+      final commands = <String>[];
+      final client = _scriptedClient(
+        commands,
+        (_) => switch (commands.length) {
+          1 => _fails(
+            'usage: monkeymux acp start ... | stop <bridge-id> | gc\n',
+            exitCode: 2,
+          ),
+          2 => _prints(
+            _frame({'version': 1, 'type': 'stopping', 'bridgeId': _bridgeId}),
+            exitCode: 0,
+          ),
+          _ => _prints('', exitCode: 3),
+        },
+      );
       final service = MonkeyMuxAcpBridgeService(
         installer: FakeMonkeyMuxInstaller(),
         legacyStopWaitTimeout: const Duration(milliseconds: 500),
@@ -6343,7 +6089,7 @@ touch "$HOME/installed"
         service.stop(_sshSession(client), _bridgeId, waitForExit: true),
         _throwsBridgeError(MonkeyMuxAcpBridgeErrorKind.helperProcess),
       );
-      expect(call, 3);
+      expect(commands, hasLength(3));
     });
 
     test('falls back on older Windows helper PowerShell exit 1 usage error and polls Windows runtime files', () async {
