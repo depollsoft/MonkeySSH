@@ -95,16 +95,6 @@ class _ToggleableBiometricAuthService extends FakeAuthService {
   }
 }
 
-class _UnlockedAuthStateNotifier extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unlocked;
-}
-
-class _UnknownAuthStateNotifier extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unknown;
-}
-
 class _ChangePinAuthService extends FakeAuthService {
   bool shouldSucceed = false;
   int changePinCallCount = 0;
@@ -144,6 +134,11 @@ Future<void> _pumpSettingsScreen(
   bool settle = true,
   Size viewport = const Size(390, 844),
   SettingsCategory? initialCategory,
+  AuthService? authService,
+  AppMetadata? metadata,
+  GoRouter? router,
+  ThemeData? theme,
+  TextScaler? textScaler,
 }) async {
   useViewSize(tester, viewport);
 
@@ -160,6 +155,7 @@ Future<void> _pumpSettingsScreen(
       .thenAnswer((_) async => pro ?? false);
   when(() => billing.canUseFeature(MonetizationFeature.migrationImportExport))
       .thenAnswer((_) async => pro ?? false);
+  final screen = SettingsScreen(initialCategory: initialCategory);
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
@@ -171,16 +167,28 @@ Future<void> _pumpSettingsScreen(
           monetizationServiceProvider.overrideWithValue(billing),
           monetizationStateProvider.overrideWith((ref) => Stream.value(access)),
         ],
-        authServiceProvider.overrideWithValue(FakeAuthService()),
+        if (metadata != null)
+          appMetadataProvider.overrideWith((ref) async => metadata),
+        authServiceProvider.overrideWithValue(authService ?? FakeAuthService()),
         authStateProvider.overrideWith(
           authState == null
               ? MockAuthStateNotifier.new
               : () => _FixedAuthStateNotifier(authState),
         ),
       ],
-      child: MaterialApp(
-        home: SettingsScreen(initialCategory: initialCategory),
-      ),
+      child: router != null
+          ? MaterialApp.router(theme: theme, routerConfig: router)
+          : MaterialApp(
+              home: textScaler == null
+                  ? screen
+                  : MediaQuery(
+                      data: MediaQueryData(
+                        size: viewport,
+                        textScaler: textScaler,
+                      ),
+                      child: screen,
+                    ),
+            ),
     ),
   );
 
@@ -570,10 +578,6 @@ void main() {
     testWidgets(
       'system Back dismisses a covering dialog before popping narrow category',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
         final router = GoRouter(
           routes: [
             GoRoute(
@@ -584,17 +588,7 @@ void main() {
         );
         addTearDown(router.dispose);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              authServiceProvider.overrideWithValue(FakeAuthService()),
-              authStateProvider.overrideWith(MockAuthStateNotifier.new),
-            ],
-            child: MaterialApp.router(routerConfig: router),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await _pumpSettingsScreen(tester, db: db, router: router);
 
         await _openCategory(tester, SettingsCategory.appearance);
         await _scrollTo(tester, find.text('Font size'));
@@ -622,10 +616,6 @@ void main() {
     testWidgets(
       'predictive back gesture returns to hub instead of dismissing Settings',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
         final router = GoRouter(
           initialLocation: '/settings',
           routes: [
@@ -644,20 +634,12 @@ void main() {
         );
         addTearDown(router.dispose);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              authServiceProvider.overrideWithValue(FakeAuthService()),
-              authStateProvider.overrideWith(MockAuthStateNotifier.new),
-            ],
-            child: MaterialApp.router(
-              theme: FluttyTheme.dark,
-              routerConfig: router,
-            ),
-          ),
+        await _pumpSettingsScreen(
+          tester,
+          db: db,
+          theme: FluttyTheme.dark,
+          router: router,
         );
-        await tester.pumpAndSettle();
 
         await _openCategory(tester, SettingsCategory.appearance);
         expect(find.byKey(SettingsCategory.appearance.hubKey), findsNothing);
@@ -710,10 +692,6 @@ void main() {
     testWidgets(
       'system Back dismisses nested modal sheets in two-pane layout',
       (tester) async {
-        tester.view.physicalSize = const Size(960, 720);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
         final router = GoRouter(
           initialLocation: '/settings',
           routes: [
@@ -734,20 +712,13 @@ void main() {
         );
         addTearDown(router.dispose);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              authServiceProvider.overrideWithValue(FakeAuthService()),
-              authStateProvider.overrideWith(MockAuthStateNotifier.new),
-            ],
-            child: MaterialApp.router(
-              theme: FluttyTheme.dark,
-              routerConfig: router,
-            ),
-          ),
+        await _pumpSettingsScreen(
+          tester,
+          db: db,
+          viewport: const Size(960, 720),
+          theme: FluttyTheme.dark,
+          router: router,
         );
-        await tester.pumpAndSettle();
 
         final shortcutsTile = find.byKey(
           const ValueKey('settings-keyboard-shortcuts'),
@@ -822,29 +793,11 @@ void main() {
     testWidgets('search empty state, About wordmark, and detail heading avoid overflow '
         'under large accessibility text scaling', (tester) async {
       // 1) Search empty state at 390 px, 200% text scaling.
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(
-            home: MediaQuery(
-              data: MediaQueryData(
-                size: Size(390, 844),
-                textScaler: TextScaler.linear(2),
-              ),
-              child: SettingsScreen(),
-            ),
-          ),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        textScaler: const TextScaler.linear(2),
       );
-      await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('settings-search-field')),
         'zzz',
@@ -856,26 +809,12 @@ void main() {
       // 2) Appearance Theme row and About wordmark at 320 px, 300% scaling.
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
-      tester.view.physicalSize = const Size(320, 844);
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(
-            home: MediaQuery(
-              data: MediaQueryData(
-                size: Size(320, 844),
-                textScaler: TextScaler.linear(3),
-              ),
-              child: SettingsScreen(),
-            ),
-          ),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        viewport: const Size(320, 844),
+        textScaler: const TextScaler.linear(3),
       );
-      await tester.pumpAndSettle();
       await _openCategory(tester, SettingsCategory.appearance);
       expect(tester.takeException(), isNull);
       await tester.tap(find.byType(BackButton));
@@ -886,26 +825,13 @@ void main() {
       // 3) Wide detail heading ("security & privacy") at 720 px, 200% scaling.
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
-      tester.view.physicalSize = const Size(720, 844);
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(
-            home: MediaQuery(
-              data: MediaQueryData(
-                size: Size(720, 844),
-                textScaler: TextScaler.linear(2),
-              ),
-              child: SettingsScreen(initialCategory: SettingsCategory.security),
-            ),
-          ),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        viewport: const Size(720, 844),
+        textScaler: const TextScaler.linear(2),
+        initialCategory: SettingsCategory.security,
       );
-      await tester.pumpAndSettle();
       expect(find.textContaining('security & privacy'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
@@ -1513,30 +1439,16 @@ void main() {
     });
 
     testWidgets('displays about section with version', (tester) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            appMetadataProvider.overrideWith(
-              (ref) async => const AppMetadata(
-                appName: 'MonkeySSH',
-                version: '0.1.1',
-                buildNumber: '123',
-                versionCodename: 'Allen\'s Swamp Monkey',
-              ),
-            ),
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        metadata: const AppMetadata(
+          appName: 'MonkeySSH',
+          version: '0.1.1',
+          buildNumber: '123',
+          versionCodename: 'Allen\'s Swamp Monkey',
         ),
       );
-      await tester.pumpAndSettle();
 
       await _openCategory(tester, SettingsCategory.about);
 
@@ -1548,10 +1460,6 @@ void main() {
     });
 
     testWidgets('navigates to App Review demo from About', (tester) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
       final router = GoRouter(
         routes: [
           GoRoute(
@@ -1568,17 +1476,7 @@ void main() {
       );
       addTearDown(router.dispose);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
-      await tester.pumpAndSettle();
+      await _pumpSettingsScreen(tester, db: db, router: router);
 
       await _openCategory(tester, SettingsCategory.about);
 
@@ -1589,32 +1487,18 @@ void main() {
     });
 
     testWidgets('displays preview metadata when available', (tester) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            appMetadataProvider.overrideWith(
-              (ref) async => const AppMetadata(
-                appName: 'MonkeySSH',
-                version: '0.1.1',
-                buildNumber: '123',
-                versionCodename: 'Allen\'s Swamp Monkey',
-                pullRequestNumber: '175',
-                pullRequestTitle: 'Show PR metadata in settings',
-              ),
-            ),
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        metadata: const AppMetadata(
+          appName: 'MonkeySSH',
+          version: '0.1.1',
+          buildNumber: '123',
+          versionCodename: 'Allen\'s Swamp Monkey',
+          pullRequestNumber: '175',
+          pullRequestTitle: 'Show PR metadata in settings',
         ),
       );
-      await tester.pumpAndSettle();
 
       await _openCategory(tester, SettingsCategory.about);
 
@@ -1645,23 +1529,7 @@ void main() {
     testWidgets('keeps setup actions disabled while auth state is loading', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(_UnknownAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
-      );
-
-      await tester.pumpAndSettle();
+      await _pumpSettingsScreen(tester, db: db, authState: AuthState.unknown);
       await _openCategory(tester, SettingsCategory.security);
 
       final setupTile = tester.widget<ListTile>(
@@ -1674,10 +1542,6 @@ void main() {
     testWidgets('navigates to auth setup from the settings entry point', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
       final router = GoRouter(
         routes: [
           GoRoute(
@@ -1694,18 +1558,7 @@ void main() {
       );
       addTearDown(router.dispose);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
-
-      await tester.pumpAndSettle();
+      await _pumpSettingsScreen(tester, db: db, router: router);
       await _openCategory(tester, SettingsCategory.security);
 
       await tester.tap(find.text('Set up app lock'));
@@ -1717,25 +1570,11 @@ void main() {
     testWidgets(
       'disables biometric toggle when support exists but enrollment is missing',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              authServiceProvider.overrideWithValue(
-                _SupportedButUnavailableAuthService(),
-              ),
-              authStateProvider.overrideWith(MockAuthStateNotifier.new),
-            ],
-            child: const MaterialApp(home: SettingsScreen()),
-          ),
+        await _pumpSettingsScreen(
+          tester,
+          db: db,
+          authService: _SupportedButUnavailableAuthService(),
         );
-
-        await tester.pumpAndSettle();
         await _openCategory(tester, SettingsCategory.security);
 
         expect(find.text('Biometric authentication'), findsOneWidget);
@@ -1759,25 +1598,12 @@ void main() {
     testWidgets('shows biometric re-check action after enrollment guidance', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(
-              _SupportedButUnavailableAuthService(),
-            ),
-            authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        authService: _SupportedButUnavailableAuthService(),
+        authState: AuthState.unlocked,
       );
-
-      await tester.pumpAndSettle();
       await _openCategory(tester, SettingsCategory.security);
 
       final biometricTile = find.widgetWithText(
@@ -1798,24 +1624,14 @@ void main() {
     testWidgets('updates biometric toggle state immediately after tapping', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
       final authService = _ToggleableBiometricAuthService();
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        authService: authService,
+        authState: AuthState.unlocked,
       );
-
-      await tester.pumpAndSettle();
       await _openCategory(tester, SettingsCategory.security);
 
       final biometricTile = find.widgetWithText(
@@ -1835,24 +1651,14 @@ void main() {
     testWidgets(
       'keeps change PIN dialog open when the current PIN is incorrect',
       (tester) async {
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
         final authService = _ChangePinAuthService();
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              authServiceProvider.overrideWithValue(authService),
-              authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
-            ],
-            child: const MaterialApp(home: SettingsScreen()),
-          ),
+        await _pumpSettingsScreen(
+          tester,
+          db: db,
+          authService: authService,
+          authState: AuthState.unlocked,
         );
-
-        await tester.pumpAndSettle();
         await _openCategory(tester, SettingsCategory.security);
 
         await tester.tap(find.text('Change PIN'));
@@ -1873,23 +1679,14 @@ void main() {
     testWidgets('closes the change PIN dialog after a successful change', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
       final authService = _ChangePinAuthService()..shouldSucceed = true;
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        authService: authService,
+        authState: AuthState.unlocked,
       );
-      await tester.pumpAndSettle();
       await _openCategory(tester, SettingsCategory.security);
 
       await tester.tap(find.text('Change PIN'));
@@ -1931,29 +1728,17 @@ void main() {
     testWidgets('recovers the change PIN dialog after unexpected failures', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
       final reportedErrors = <FlutterErrorDetails>[];
       final originalOnError = FlutterError.onError;
       FlutterError.onError = reportedErrors.add;
       addTearDown(() => FlutterError.onError = originalOnError);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(
-              _ThrowingChangePinAuthService(),
-            ),
-            authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        authService: _ThrowingChangePinAuthService(),
+        authState: AuthState.unlocked,
       );
-
-      await tester.pumpAndSettle();
       await _openCategory(tester, SettingsCategory.security);
 
       await tester.tap(find.text('Change PIN'));
@@ -1992,10 +1777,6 @@ void main() {
     testWidgets('shows loading state before battery optimization resolves', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
       final completer = Completer<bool?>();
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(
@@ -2007,17 +1788,7 @@ void main() {
             },
           );
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
-      );
-      await tester.pump();
+      await _pumpSettingsScreen(tester, db: db, settle: false);
       await _openCategory(tester, SettingsCategory.terminal, settle: false);
 
       final batteryOptimizationTile = find.widgetWithText(
