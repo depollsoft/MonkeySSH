@@ -28,7 +28,13 @@ bool get supportsNearbySync =>
     (defaultTargetPlatform == TargetPlatform.iOS ||
         defaultTargetPlatform == TargetPlatform.android ||
         defaultTargetPlatform == TargetPlatform.macOS ||
-        defaultTargetPlatform == TargetPlatform.windows);
+        supportsNearbyTextPairing);
+
+/// Desktop clients without a camera plugin or a local store.
+bool get supportsNearbyTextPairing =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.linux);
 
 /// Creates one disposable transport per unlocked foreground session.
 typedef NearbyNetworkFactory = NearbyNetwork Function({
@@ -123,7 +129,8 @@ class NearbySyncController extends ChangeNotifier {
   /// A source purchase or withdrawal can change without a library edit.
   void billingChanged(MonetizationState? before, MonetizationState? next) {
     if (_disposed) return;
-    if (before?.storeVerifiedAt != next?.storeVerifiedAt ||
+    if (before?.storeWithdrawn != next?.storeWithdrawn ||
+        before?.storeVerifiedAt != next?.storeVerifiedAt ||
         before?.activeProductId != next?.activeProductId) {
       unawaited(_network?.sync());
     }

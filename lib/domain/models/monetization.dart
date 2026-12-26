@@ -317,6 +317,7 @@ class MonetizationState {
     this.activeOfferId,
     this.entitlementUpdatedAt,
     this.storeVerifiedAt,
+    this.storeWithdrawn = false,
     this.nearbyPro = false,
     this.lastError,
     this.isLoading = false,
@@ -359,6 +360,10 @@ class MonetizationState {
 
   /// Most recent positive store check in this process, never a cached unlock.
   final DateTime? storeVerifiedAt;
+
+  /// The store explicitly reported no purchase, even if local lifetime
+  /// access is preserved. A failed query never sets this flag.
+  final bool storeWithdrawn;
 
   /// Whether another device in the current sync group supplies Pro.
   final bool nearbyPro;
@@ -432,6 +437,7 @@ class MonetizationState {
     Object? activeOfferId = _unsetField,
     Object? entitlementUpdatedAt = _unsetField,
     Object? storeVerifiedAt = _unsetField,
+    bool? storeWithdrawn,
     bool? nearbyPro,
     Object? lastError = _unsetField,
     bool? isLoading,
@@ -451,6 +457,7 @@ class MonetizationState {
         ? this.entitlementUpdatedAt
         : entitlementUpdatedAt as DateTime?,
     nearbyPro: nearbyPro ?? this.nearbyPro,
+    storeWithdrawn: storeWithdrawn ?? this.storeWithdrawn,
     storeVerifiedAt: identical(storeVerifiedAt, _unsetField)
         ? this.storeVerifiedAt
         : storeVerifiedAt as DateTime?,

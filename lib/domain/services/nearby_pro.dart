@@ -116,6 +116,7 @@ class NearbyProSources {
     final previous = _sources[writer];
     final withdrawn =
         leaving ||
+        state.storeWithdrawn ||
         (state.billingAvailability != MonetizationBillingAvailability.unknown &&
             state.activeProductId == null);
     final verified = state.storeVerifiedAt;

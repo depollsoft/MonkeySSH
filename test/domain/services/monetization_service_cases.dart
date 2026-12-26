@@ -1580,6 +1580,15 @@ void registerDomainServicesMonetizationServiceTests() {
             );
             service.setNearbyProUntil(null);
             expect(service.currentState.isProUnlocked, isFalse);
+            purchased = true;
+            await service.refreshStoreEntitlement();
+            expect(service.currentState.isLifetimeUnlocked, isTrue);
+            expect(service.currentState.storeVerifiedAt, isNotNull);
+            expect(service.currentState.storeWithdrawn, isFalse);
+            expect(
+              await settings.getBool(SettingKeys.monetizationProUnlocked),
+              isTrue,
+            );
           },
         );
 
@@ -2277,6 +2286,8 @@ void registerDomainServicesMonetizationServiceTests() {
               );
 
               expect(service.currentState.isLifetimeUnlocked, isTrue);
+              expect(service.currentState.storeWithdrawn, isTrue);
+              expect(service.currentState.storeVerifiedAt, isNull);
               expect(
                 await settings.getBool(SettingKeys.monetizationProUnlocked),
                 isTrue,

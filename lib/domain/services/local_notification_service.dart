@@ -1580,6 +1580,12 @@ class LocalNotificationService {
     try {
       const initializationSettings = InitializationSettings(
         android: AndroidInitializationSettings(_androidNotificationIcon),
+        linux: LinuxInitializationSettings(defaultActionName: 'Open MonkeySSH'),
+        windows: WindowsInitializationSettings(
+          appName: 'MonkeySSH',
+          appUserModelId: 'xyz.depollsoft.monkeyssh',
+          guid: 'ce693fc7-e8f9-402b-ad31-121875df9daf',
+        ),
         iOS: DarwinInitializationSettings(
           requestAlertPermission: false,
           requestBadgePermission: false,
@@ -1591,7 +1597,10 @@ class LocalNotificationService {
           requestSoundPermission: false,
         ),
       );
-      final launchDetails = await _plugin.getNotificationAppLaunchDetails();
+      // Linux handles taps while running, but has no launch-details API.
+      final launchDetails = defaultTargetPlatform == TargetPlatform.linux
+          ? null
+          : await _plugin.getNotificationAppLaunchDetails();
       final launchPayload = (launchDetails?.didNotificationLaunchApp ?? false)
           ? launchDetails?.notificationResponse?.payload
           : null;

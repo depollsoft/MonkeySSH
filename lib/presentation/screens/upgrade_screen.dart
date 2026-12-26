@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../app/theme.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/services/monetization_service.dart';
+import '../../domain/services/nearby_sync_controller.dart';
 import '../../domain/services/telemetry_service.dart';
 import '../widgets/premium_badge.dart';
 import '../widgets/system_vertical_bar.dart';
@@ -255,7 +256,6 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
         ref.watch(monetizationStateProvider).asData?.value ??
         ref.read(monetizationServiceProvider).currentState;
     final isLifetimeUnlocked = state.isLifetimeUnlocked;
-    final windows = defaultTargetPlatform == TargetPlatform.windows;
     final isCatalogLoading = state.isLoading && state.offers.isEmpty;
     final isBusy = state.isLoading || _restoreInProgress;
     final progressMessage = switch ((state.isLoading, _restoreInProgress)) {
@@ -330,7 +330,7 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
             const SizedBox(height: 20),
             _SubscriptionLegalCard(
               shared: state.usesNearbyPro,
-              onNearby: windows
+              onNearby: supportsNearbyTextPairing
                   ? () => Navigator.of(context).push<void>(
                       MaterialPageRoute(
                         builder: (_) => Scaffold(
@@ -455,7 +455,7 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
                     .toList(growable: false),
               ),
             ],
-            if (!windows) ...[
+            if (!supportsNearbyTextPairing) ...[
               const SizedBox(height: 24),
               Card(
                 child: Padding(
@@ -594,7 +594,11 @@ class _SubscriptionLegalCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              onNearby == null ? 'subscription details' : 'Pro on Windows',
+              onNearby == null
+                  ? 'subscription details'
+                  : defaultTargetPlatform == TargetPlatform.linux
+                  ? 'Pro on Linux'
+                  : 'Pro on Windows',
               style: FluttyTheme.displayMono(
                 fontSize: 15,
                 color: theme.colorScheme.onSurface,
@@ -607,7 +611,7 @@ class _SubscriptionLegalCard extends StatelessWidget {
               ),
             if (onNearby != null && !shared)
               const Text(
-                'Start a Nearby sync group on your phone, tablet or Mac with MonkeySSH Pro. Join it on this PC to share Pro and your saved SSH library.',
+                'Start a Nearby sync group on your phone, tablet or Mac with MonkeySSH Pro. Join it on this computer to share Pro and your saved SSH library.',
               ),
             if (onNearby == null)
               Text(

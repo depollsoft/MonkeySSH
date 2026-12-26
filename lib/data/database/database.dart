@@ -704,6 +704,17 @@ Future<File> resolveDatabaseFile({
     ),
   );
 
+  // Linux desktops may have no XDG_DOCUMENTS_DIR. Only a pending
+  // migration needs the legacy directory to finish moving companion files.
+  Future<Directory?> legacyDocuments() async {
+    try {
+      return await documentsDirectoryProvider();
+    } on MissingPlatformDirectoryException {
+      if (defaultTargetPlatform != TargetPlatform.linux) rethrow;
+      return null;
+    }
+  }
+
   if (await _databaseFileExists(supportFile)) {
     if (await _databaseFileExists(migrationMarker)) {
       final documentsDirectory = await documentsDirectoryProvider();
@@ -720,12 +731,14 @@ Future<File> resolveDatabaseFile({
       return supportFile;
     }
     if (!await _databaseFileExists(legacyCleanupDoneMarker)) {
-      final documentsDirectory = await documentsDirectoryProvider();
-      final legacyFile = File(
-        p.join(documentsDirectory.path, _databaseFileName),
-      );
-      await _deleteLegacyCompanionFiles(legacyFile);
-      await legacyCleanupDoneMarker.writeAsString('done');
+      final documentsDirectory = await legacyDocuments();
+      if (documentsDirectory != null) {
+        final legacyFile = File(
+          p.join(documentsDirectory.path, _databaseFileName),
+        );
+        await _deleteLegacyCompanionFiles(legacyFile);
+        await legacyCleanupDoneMarker.writeAsString('done');
+      }
     }
     if (applyFilePolicyOnExisting) {
       await filePolicyApplier(supportDirectory, supportFile);
@@ -733,7 +746,8 @@ Future<File> resolveDatabaseFile({
     return supportFile;
   }
 
-  final documentsDirectory = await documentsDirectoryProvider();
+  final documentsDirectory = await legacyDocuments();
+  if (documentsDirectory == null) return supportFile;
   final legacyFile = File(p.join(documentsDirectory.path, _databaseFileName));
   if (await _databaseFileExists(legacyFile)) {
     await migrationMarker.writeAsString('pending');

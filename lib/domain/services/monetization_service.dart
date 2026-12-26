@@ -298,7 +298,6 @@ class MonetizationService {
       // shouldn't have to restart to renew or withdraw a shared purchase.
       await initialize();
       if (!_storeActionInProgress &&
-          _state.activeProductId != null &&
           await _settings.getString(SettingKeys.nearbySyncKey) != null) {
         await _reconcileAndroidStoreEntitlement();
       }
@@ -965,6 +964,7 @@ class MonetizationService {
           activeProductId: purchase.productID,
           activeOfferId: activeOfferId,
           entitlementUpdatedAt: timestamp,
+          storeWithdrawn: false,
           storeVerifiedAt: DateTime.now(),
           lastError: null,
         ),
@@ -1017,7 +1017,14 @@ class MonetizationService {
     bool preserveLifetime = false,
   }) async {
     if (preserveLifetime && _state.isLifetimeUnlocked) {
-      _emit(_state.copyWith(isLoading: false, lastError: null));
+      _emit(
+        _state.copyWith(
+          isLoading: false,
+          lastError: null,
+          storeVerifiedAt: null,
+          storeWithdrawn: true,
+        ),
+      );
       return;
     }
     await _settings.setBool(SettingKeys.monetizationProUnlocked, value: false);
@@ -1035,6 +1042,7 @@ class MonetizationService {
         activeOfferId: null,
         entitlementUpdatedAt: null,
         storeVerifiedAt: null,
+        storeWithdrawn: true,
         lastError: null,
       ),
     );
@@ -1252,7 +1260,17 @@ class MonetizationService {
       }
       final selected = _selectAndroidEntitlement(response).selected;
       if (selected == null) {
-        await _clearCachedStoreEntitlement();
+        if (_state.activeProductId != null ||
+            _state.entitlements.proUnlocked && !_state.debugUnlocked) {
+          await _clearCachedStoreEntitlement();
+        }
+        return;
+      }
+      if (_state.activeProductId == null) {
+        await _applySuccessfulPurchase(
+          selected,
+          successMessage: 'MonkeySSH Pro restored.',
+        );
         return;
       }
 
@@ -1260,7 +1278,12 @@ class MonetizationService {
       final isLifetime = MonetizationProductIds.isLifetime(selected.productID);
       if (_state.activeProductId == selected.productID &&
           (!isLifetime || _state.activeOfferId == null)) {
-        _emit(_state.copyWith(storeVerifiedAt: DateTime.now()));
+        _emit(
+          _state.copyWith(
+            storeWithdrawn: false,
+            storeVerifiedAt: DateTime.now(),
+          ),
+        );
         return;
       }
 
@@ -1274,6 +1297,7 @@ class MonetizationService {
       _emit(
         _state.copyWith(
           activeProductId: selected.productID,
+          storeWithdrawn: false,
           storeVerifiedAt: DateTime.now(),
           activeOfferId: isLifetime ? null : _state.activeOfferId,
         ),

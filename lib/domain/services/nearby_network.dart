@@ -73,6 +73,12 @@ class NearbyNetwork {
   int _incoming = 0;
   bool _opening = false;
 
+  /// Match both classic and predictable Linux Ethernet and WLAN names.
+  /// The sysfs device link excludes container bridges and virtual peers.
+  static bool linuxLanInterface(String name, {required bool hasDevice}) =>
+      hasDevice &&
+      RegExp(r'^(?:eth[0-9]+|(?:en|wl)[a-zA-Z0-9_.-]+)$').hasMatch(name);
+
   static Future<InternetAddress> _lanAddress() async {
     // Mobile devices can expose private cellular addresses too. Never
     // listen on all interfaces or fall back to cellular when Wi-Fi is off.
@@ -85,12 +91,15 @@ class NearbyNetwork {
               const <int>[]
         : null;
     for (final interface in interfaces) {
-      if (windowsLan != null
-          ? !windowsLan.contains(interface.index)
-          : !RegExp(r'^(en|eth|wlan|ap|bridge)[0-9]+$')
-                .hasMatch(interface.name)) {
-        continue;
-      }
+      final name = interface.name;
+      final lan = Platform.isLinux
+          ? linuxLanInterface(
+              name,
+              hasDevice: Directory('/sys/class/net/$name/device').existsSync(),
+            )
+          : windowsLan?.contains(interface.index) ??
+                RegExp(r'^(en|eth|wlan|ap|bridge)[0-9]+$').hasMatch(name);
+      if (!lan) continue;
       for (final address in interface.addresses) {
         if (_private(address)) return address;
       }

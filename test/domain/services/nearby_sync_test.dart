@@ -240,6 +240,31 @@ void main() {
     },
   );
 
+  test('Linux uses physical Ethernet and Wi-Fi in both naming schemes', () {
+    for (final name in [
+      'eth0',
+      'enp3s0',
+      'ens33',
+      'enx123456789abc',
+      'wlp2s0',
+      'wlan0',
+    ]) {
+      expect(NearbyNetwork.linuxLanInterface(name, hasDevice: true), isTrue);
+      expect(NearbyNetwork.linuxLanInterface(name, hasDevice: false), isFalse);
+    }
+    for (final name in [
+      'lo',
+      'wwan0',
+      'wg0',
+      'tun0',
+      'veth123',
+      'docker0',
+      'br0',
+    ]) {
+      expect(NearbyNetwork.linuxLanInterface(name, hasDevice: true), isFalse);
+    }
+  });
+
   group('shared Pro', () {
     const phone = '12345678-0000-4000-8000-000000000001';
     const tablet = '12345678-0000-4000-8000-000000000002';

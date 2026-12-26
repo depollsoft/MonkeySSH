@@ -211,7 +211,7 @@ class NearbySyncSettings extends ConsumerWidget {
                       'Use only your own devices. Shared Pro lasts up to 30 days after the last purchase check. Save an encrypted backup before pairing.',
                     ),
                     const SizedBox(height: 12),
-                    if (defaultTargetPlatform != TargetPlatform.windows)
+                    if (!supportsNearbyTextPairing)
                       ListTile(
                         contentPadding: EdgeInsets.zero,
                         leading: const Icon(Icons.qr_code_scanner_rounded),
@@ -232,8 +232,7 @@ class NearbySyncSettings extends ConsumerWidget {
                     onPressed: () => Navigator.pop(context),
                     child: const Text('Cancel'),
                   ),
-                  if (hasAccess ||
-                      defaultTargetPlatform != TargetPlatform.windows)
+                  if (hasAccess || !supportsNearbyTextPairing)
                     FilledButton(
                       onPressed: () => Navigator.pop(context, _Action.create),
                       child: const Text('Start group'),
@@ -363,7 +362,7 @@ class _PrivatePairingDialogState extends State<_PrivatePairingDialog> {
   bool _acknowledged = false;
   final _desktop =
       defaultTargetPlatform == TargetPlatform.macOS ||
-      defaultTargetPlatform == TargetPlatform.windows;
+      supportsNearbyTextPairing;
 
   @override
   void initState() {

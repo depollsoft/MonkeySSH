@@ -2,7 +2,7 @@
 
 ## Pair devices
 
-Nearby sync is an opt-in MonkeySSH Pro feature on macOS, iOS, Android and Windows. It needs
+Nearby sync is an opt-in MonkeySSH Pro feature on macOS, iOS, Android, Windows and Linux. It needs
 no SSH host, MonkeySSH account, or cloud service. Each paired device keeps a
 copy of your library. A phone can carry an edit from a tablet to a third device
 even if those two devices are never open together.
@@ -14,7 +14,7 @@ even if those two devices are never open together.
    Keep MonkeySSH active and unlocked. In **Settings → Import & Export**,
    choose **Nearby sync → Start group** on a device with Pro. To add another
    device later, use **Pair another device** on any member.
-3. On the other device, open **Nearby sync**. On Windows, use **Enter code**
+3. On the other device, open **Nearby sync**. On Windows and Linux, use **Enter code**
    as described below. On a device with a camera, choose **Scan code** and
    scan the QR directly from your own device. Select **Preview libraries**.
    Allow camera and local network access when prompted. On Mac, stop screen
@@ -66,7 +66,7 @@ Anyone who copies it can join the group and read or change your library when
 reachable. Never scan a code sent to you by someone else. Don't save a screenshot
 or include one in a bug report. Android requests screenshot protection on both the
 QR display and the scanning device. On iOS the app hides both during detected screen recording or
-mirroring, but a still screenshot can capture it. On Mac and Windows, screenshots and
+mirroring, but a still screenshot can capture it. On Mac, Windows and Linux, screenshots and
 recordings can include pairing information. Losing focus hides the code and
 camera preview. Confirm again to show them after returning to the app.
 
@@ -127,9 +127,12 @@ local IP address changes. If no one replies, keep both apps open,
 check local network permissions, and avoid guest Wi-Fi that isolates devices.
 Nearby sync uses private IPv4 networks with Bonjour or Android network
 service discovery. Locking the app or putting it in the background stops sync.
-On Mac and Windows, keep the MonkeySSH window focused while syncing.
+On Mac, Windows and Linux, keep the MonkeySSH window focused while syncing.
 On Windows, use a physical Ethernet or Wi-Fi adapter and allow MonkeySSH
-through the firewall on your trusted private network. If permission was
+through the firewall on your trusted private network. Linux discovery uses
+Avahi on the system bus and a private IPv4 address on a physical Wi-Fi or
+Ethernet adapter. If no peers appear, check that `avahi-daemon` is running
+and that the network permits multicast DNS. Keep your desktop keyring unlocked. If permission was
 denied, check **System Settings → Privacy & Security → Local Network** and
 **Camera**. You can use a text code without granting camera permission.
 
@@ -220,7 +223,7 @@ Deletion markers propagate through other members. Merge runs against a fresh
 local read inside a Drift transaction. Unresolved conflicts, missing dependencies and
 unreadable secrets abort the transaction.
 
-Before release, test with macOS, iOS, Android and Windows devices using disposable
+Before release, test with macOS, iOS, Android, Windows and Linux devices using disposable
 credentials. Check pairing in each direction, denied permissions, background
 and lock during transfer, rejoining after restarting both apps, concurrent
 edit versus delete, and a third device catching up through the second. Restore

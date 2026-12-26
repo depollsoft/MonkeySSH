@@ -2661,7 +2661,7 @@ void main() {
     );
 
     testWidgets(
-      'free Windows users can enter a code without a camera or a purchase',
+      'free desktop users can enter a code without a camera or a purchase',
       (tester) async {
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         addTearDown(db.close);
@@ -2689,7 +2689,10 @@ void main() {
           isNull,
         );
       },
-      variant: TargetPlatformVariant.only(TargetPlatform.windows),
+      variant: const TargetPlatformVariant({
+        TargetPlatform.windows,
+        TargetPlatform.linux,
+      }),
     );
 
     testWidgets('Mac offers camera pairing only after a privacy reminder', (

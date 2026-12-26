@@ -155,7 +155,7 @@ void main() {
     }
 
     testWidgets(
-      'Windows links to Nearby sync instead of offering local purchases',
+      'Desktop links to Nearby sync instead of offering local purchases',
       (tester) async {
         await showUpgrade(tester);
         expect(find.text('Open Nearby sync'), findsOneWidget);
@@ -164,7 +164,10 @@ void main() {
         expect(find.text('Restore purchases'), findsNothing);
         expect(find.text('Manage subscription'), findsNothing);
       },
-      variant: TargetPlatformVariant.only(TargetPlatform.windows),
+      variant: const TargetPlatformVariant({
+        TargetPlatform.windows,
+        TargetPlatform.linux,
+      }),
     );
 
     testWidgets(
