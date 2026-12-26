@@ -380,7 +380,7 @@ def label_runs(state: dict, pr: dict, run: dict) -> list[dict]:
 
 
 def current_branch() -> str:
-    return subprocess.run(['git', 'branch', '--show-current'], capture_output=True, text=True, check=False).stdout.strip()
+    return subprocess.run(['git', 'branch', '--show-current'], capture_output=True, text=True, encoding='utf-8', check=False).stdout.strip()
 
 
 def find_pr(state: dict, words: list[str]) -> dict:

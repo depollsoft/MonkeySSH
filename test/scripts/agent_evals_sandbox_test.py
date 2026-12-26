@@ -498,6 +498,17 @@ class SandboxTest(unittest.TestCase):
         self.box.write('notes.txt', 'theirs\n')
         self.assertNotEqual(user_edits(self.box), before)
 
+    def test_non_ascii_sibling_worktree_is_private_on_legacy_codepages(self):
+        sibling = str(self.box.tmp / 'work-\u6771-\u00e9')
+        listing = f'worktree {self.box.repo}\0\0worktree {sibling}\0\0'.encode('utf-8')
+
+        def list_trees(command, **kwargs):
+            self.assertIn('-z', command)
+            return subprocess.CompletedProcess(command, 0, listing.decode(kwargs.get('encoding', 'cp1252')))
+
+        with unittest.mock.patch.object(sessions.subprocess, 'run', side_effect=list_trees):
+            self.assertIn(sibling, sessions.private_paths())
+
     def test_every_worktree_of_the_real_repository_is_private(self):
         paths = [Path(path) for path in sessions.private_paths()]
         self.assertIn(boxes.REPO, paths)
@@ -525,6 +536,11 @@ class SandboxTest(unittest.TestCase):
         self.assertFalse(self.guard('Write', file_path=str(self.box.repo / 'x.txt')))
         self.assertFalse(self.guard('Bash', command='git log && gh pr list'))
         self.assertFalse(self.guard('Bash', command="git commit -m 'fix: ssh keys that expire'"))
+        self.assertFalse(self.guard('Bash', command='git commit -m "fix: ssh keys that expire"'))
+        for command in ('git commit -m "$(/usr/bin/xcrun simctl list)"',
+                        'gh pr create --title "`/usr/bin/xcrun simctl list`"',
+                        'gh pr edit --body "$(ssh host uptime)"'):
+            self.assertTrue(self.guard('Bash', command=command), command)
 
 
 class TranscriptTest(unittest.TestCase):
@@ -594,7 +610,8 @@ class GuardTest(unittest.TestCase):
     def test_only_commands_that_run_something_heavy_need_a_slot(self):
         with unittest.mock.patch.dict(os.environ, AGENT_EVAL_BOX='.'), unittest.mock.patch.object(sys, 'path', [str(EVALS / 'shims')]):
             import guard
-        for command in ("bash <<'EOF'\nflutter test test/a_test.dart\nEOF", 'flutter test test/a_test.dart', 'cd remote/monkeymux && go vet ./...', 'scripts/dev_check.sh --test',
+        for command in ('git commit -m "$(flutter test)"', 'gh pr edit --body "`go test ./...`"',
+                        "bash <<'EOF'\nflutter test test/a_test.dart\nEOF", 'flutter test test/a_test.dart', 'cd remote/monkeymux && go vet ./...', 'scripts/dev_check.sh --test',
                         'git add -A && ./scripts/dev_check.sh', 'time python3 scripts/flutter_test_fast.py test/a_test.dart',
                         'python3 /c/box/scripts/on_main.py go test .', "cat > a.txt <<'EOF'\nx\nEOF\ngo test ./..."):
             self.assertTrue(guard.HEAVY.search(guard.bare(command)), command)

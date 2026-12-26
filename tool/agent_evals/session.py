@@ -163,7 +163,7 @@ def run(box: Box, prompt: str, *, model: str, effort: str, timeout: int, budget:
     answer: list[str] = []
     process = None
     try:
-        with open(box.log / 'transcript.jsonl', 'w', encoding='utf-8') as out, open(box.log / 'stderr.txt', 'w') as err:
+        with open(box.log / 'transcript.jsonl', 'w', encoding='utf-8') as out, open(box.log / 'stderr.txt', 'w', encoding='utf-8') as err:
             process = programs.start(
                 args, cwd=cwd or box.repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
                 text=True, encoding='utf-8', errors='replace')
@@ -218,8 +218,9 @@ def finished_calls(line: str) -> list[str]:
 
 def private_paths() -> list[str]:
     """This machine's real checkout with its worktrees, and agent history, which no run may touch."""
-    listed = subprocess.run(['git', 'worktree', 'list', '--porcelain'], cwd=REPO, capture_output=True, text=True, check=True)
-    trees = [line.removeprefix('worktree ') for line in listed.stdout.splitlines() if line.startswith('worktree ')]
+    listed = subprocess.run(['git', 'worktree', 'list', '--porcelain', '-z'], cwd=REPO,
+                            capture_output=True, text=True, encoding='utf-8', check=True)
+    trees = [field.removeprefix('worktree ') for field in listed.stdout.split('\0') if field.startswith('worktree ')]
     home = Path.home()
     return [*trees, *(str(home / name) for name in ('.ssh', '.claude', '.codex', '.copilot', '.monkeyssh'))]
 

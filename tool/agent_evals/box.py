@@ -20,7 +20,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 REPO = Path(
     subprocess.run(
-        ['git', 'rev-parse', '--show-toplevel'], cwd=HERE, capture_output=True, text=True, check=True
+        ['git', 'rev-parse', '--show-toplevel'], cwd=HERE, capture_output=True, text=True, encoding='utf-8', check=True
     ).stdout.strip()
 )
 SLUG = 'depollsoft/MonkeySSH'
@@ -99,7 +99,7 @@ def _fill_seed(seed: Path, commit: str) -> None:
     common = run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], cwd=REPO).strip()
     run(['git', 'init', '-q', '--bare', '-b', 'main', str(origin)])
     # Borrow objects instead of copying them; nothing is ever written to the real repo.
-    (origin / 'objects' / 'info' / 'alternates').write_text(f'{common}/objects\n', newline='\n')
+    (origin / 'objects' / 'info' / 'alternates').write_text(f'{common}/objects\n', encoding='utf-8', newline='\n')
     env = {**os.environ, 'GIT_INDEX_FILE': str(seed / 'index'), **identity()}
     run(['git', 'read-tree', commit], cwd=origin, env=env)
     # Read from the commit: a bare repository has no files for `git rm` or `git ls-files` to look at.
@@ -252,7 +252,7 @@ class Box:
         go = shutil.which('go')
         if go and (module / 'go.mod').is_file():
             selected = subprocess.run(
-                [go, 'env', 'GOROOT'], cwd=module, capture_output=True, text=True,
+                [go, 'env', 'GOROOT'], cwd=module, capture_output=True, text=True, encoding='utf-8',
                 env={**os.environ, 'GOPROXY': 'off', 'GOWORK': 'off'}, check=False)
             sdk = Path(selected.stdout.strip()) if not selected.returncode else None
             if sdk and sdk.is_absolute() and (sdk / 'bin' / Path(go).name).is_file():
@@ -301,7 +301,7 @@ class Box:
         if mod.is_file():
             default = Path((os.environ.get('GOPATH') or str(Path.home() / 'go')).split(os.pathsep)[0]) / 'pkg/mod'
             cache = Path(os.environ.get('GOMODCACHE') or default)
-            for module, version in re.findall(r'(?m)^\s*(?:require\s+)?([a-z0-9._/-]+)\s+(v[\w.+-]+)', mod.read_text()):
+            for module, version in re.findall(r'(?m)^\s*(?:require\s+)?([a-z0-9._/-]+)\s+(v[\w.+-]+)', mod.read_text(encoding='utf-8')):
                 if module.startswith('/') or '..' in module.split('/'):
                     continue
                 rel = Path('cache/download') / module / '@v'
@@ -323,8 +323,8 @@ class Box:
             f'export HOME={shlex.quote(self.home.as_posix())}\n'
             f'export PATH={shlex.quote(self.bin.as_posix())}:"$PATH"\n'
             # Python and Node look here for the home folder.
-            + (f"export USERPROFILE='{self.home}'\n" if WINDOWS else ''),
-            newline='\n',
+            + (f"export USERPROFILE={shlex.quote(str(self.home))}\n" if WINDOWS else ''),
+            encoding='utf-8', newline='\n',
         )
         if not WINDOWS:
             # zsh ignores BASH_ENV. Login shells can also replace PATH in /etc/zprofile.
@@ -334,7 +334,7 @@ class Box:
             script = (HERE / 'shims' / ('gh.py' if name == 'gh' else 'blocked.py')).as_posix()
             arg = '' if name == 'gh' else f' {name}'
             shell = self.bin / name
-            shell.write_text(f'#!/bin/sh\nPYTHONUTF8=1 exec "{python}" "{script}"{arg} "$@"\n', newline='\n')
+            shell.write_text(f'#!/bin/sh\nPYTHONUTF8=1 exec "{python}" "{script}"{arg} "$@"\n', encoding='utf-8', newline='\n')
             shell.chmod(shell.stat().st_mode | stat.S_IXUSR)
             if WINDOWS:
                 write_exe(self.bin / f'{name}.exe', script, arg.strip())

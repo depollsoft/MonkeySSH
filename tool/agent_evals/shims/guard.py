@@ -45,7 +45,11 @@ def bare(command: str) -> str:
         r"""[^\n;|&<>]*<<-?[ \t]*(['"])(?P<tag>\w+)\2[ \t]*(?:>[^|;&\n]+)?\n)"""
         r""".*?^[ \t]*(?P=tag)[ \t]*$""", re.M | re.S)
     command = data.sub(r'\g<head>', command)
-    return re.sub(r'(?m)(-m|--body|--title)\s+("(?:[^"\\]|\\.)*"|\'[^\']*\')', '', command)
+    # Only literal prose may be ignored. Expansions inside a double-quoted
+    # argument are still executed by the calling shell.
+    literal = r"""(?<!\S)(?:-m|--body|--title)[ \t]+(?:"[^"\\$`]*"|'[^']*')(?=$|[\s;&|])"""
+    return re.sub(literal, '', command)
+
 
 
 def with_home(tool: str, text: str) -> str:
