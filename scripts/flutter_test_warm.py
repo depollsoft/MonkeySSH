@@ -311,9 +311,28 @@ def declared_asset_dirs(root: Path) -> set[Path]:
     return folders
 
 
+def package_roots(root: Path) -> dict[str, tuple[Path, Path]]:
+    """Return each package's root and the directory used by package: imports."""
+    config = root / '.dart_tool' / 'package_config.json'
+    try:
+        packages = {}
+        for entry in json.loads(config.read_text(encoding='utf-8'))['packages']:
+            uri = urlparse(entry['rootUri'])
+            lib = urlparse(entry.get('packageUri', ''))
+            if (uri.scheme not in ('', 'file') or uri.netloc or uri.query or uri.fragment
+                    or lib.scheme or lib.netloc or lib.query or lib.fragment or lib.path.startswith('/')):
+                raise Unsupported('non-local package path')
+            base = (config.parent / unquote(uri.path)).resolve()
+            packages[entry['name']] = (base, (base / unquote(lib.path)).resolve())
+        return packages
+    except (OSError, ValueError, AttributeError, TypeError, KeyError, RuntimeError) as error:
+        raise Unsupported('cannot read Flutter package paths') from error
+
+
 def asset_state(root: Path) -> list[str]:
     """Describe the sources of the assets that Flutter bundled for tests."""
     bundle, state, folders = root / ASSET_BUNDLE, [], set()
+    packages = None
     for built in sorted(bundle.rglob('*')):
         if built.is_dir():
             continue
@@ -324,9 +343,15 @@ def asset_state(root: Path) -> list[str]:
         # An asset has the same path in the bundle as in its package.
         sources = [root / name]
         if name.startswith('packages/'):
-            _, package, rest = name.split('/', 2)
-            local = root / 'third_party' / package
-            sources = [local / rest, local / 'lib' / rest]
+            if packages is None:
+                packages = package_roots(root)
+            package, _, rest = name[len('packages/'):].partition('/')
+            if not rest or package not in packages:
+                raise Unsupported('cannot locate a bundled package asset')
+            base, lib = packages[package]
+            sources = [base / rest, lib / rest]
+            if not any(source.is_file() for source in sources):
+                raise Unsupported('missing package asset')
         for source in sources:
             state.append(f'{name}={signature(source)}')
             if source.parent != root and source.parent.is_dir():
@@ -409,14 +434,7 @@ class Compiler:
             stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace', bufsize=1)
 
     def _load_packages(self) -> dict[str, Path]:
-        config = self.root / '.dart_tool' / 'package_config.json'
-        packages = {}
-        for package in json.loads(config.read_text(encoding='utf-8'))['packages']:
-            uri = package['rootUri']
-            base = Path(unquote(urlparse(uri).path)) if ':' in uri else config.parent / unquote(uri)
-            packages[package['name']] = Path(
-                os.path.normpath(base / unquote(package.get('packageUri', ''))))
-        return packages
+        return {name: lib for name, (_, lib) in package_roots(self.root).items()}
 
     def _path(self, uri: str) -> str | None:
         """Return the file behind a source URI if it is one that people edit."""

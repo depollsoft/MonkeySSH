@@ -337,7 +337,10 @@ except KeyboardInterrupt:
                 process.wait()
 
     def test_fingerprint_follows_bundled_assets(self):
-        for name in ('art/my one.png', 'third_party/pack/lib/x.txt'):
+        (self.root / '.dart_tool').mkdir()
+        (self.root / '.dart_tool/package_config.json').write_text(json.dumps({'packages': [
+            {'name': 'pack', 'rootUri': '../third_party/theme%20impl/', 'packageUri': 'res/'}]}))
+        for name in ('art/my one.png', 'third_party/theme impl/res/x.txt'):
             (self.root / name).parent.mkdir(parents=True)
             (self.root / name).write_text('1')
         for name in ('art/my%20one.png', 'packages/pack/x.txt', 'AssetManifest.bin'):
@@ -348,12 +351,19 @@ except KeyboardInterrupt:
         seen = {warm.fingerprint(self.root, self.root)}
         self.assertEqual(seen, {warm.fingerprint(self.root, self.root)})
         (self.root / 'art' / '2.0x').mkdir()
-        for name in ('art/my one.png', 'art/two.png', 'art/2.0x/my one.png', 'third_party/pack/lib/x.txt'):
+        for name in ('art/my one.png', 'art/two.png', 'art/2.0x/my one.png', 'third_party/theme impl/res/x.txt'):
             (self.root / name).write_text('22')
             seen.add(warm.fingerprint(self.root, self.root))
         (self.root / 'art' / 'my one.png').unlink()
         seen.add(warm.fingerprint(self.root, self.root))
         self.assertEqual(len(seen), 6)
+
+    def test_unknown_package_assets_require_the_standard_runner(self):
+        asset = self.root / warm.ASSET_BUNDLE / 'packages/missing/asset.png'
+        asset.parent.mkdir(parents=True)
+        asset.touch()
+        with self.assertRaises(warm.Unsupported):
+            warm.fingerprint(self.root, self.root)
 
     def test_fingerprint_ignores_a_stamp_written_again(self):
         (self.root / 'pubspec.yaml').write_text('')
