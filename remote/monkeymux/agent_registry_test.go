@@ -486,13 +486,8 @@ func TestRestoreShellGuardConfirmsLiveAgentsAndRejectsExitedStaleTitles(t *testi
 	}
 	const claudeID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 	projectDir := filepath.Join(home, ".claude", "projects", claudeEncodedProjectDirName(normalizedMetadataPath(cwd)))
-	if err := os.MkdirAll(projectDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	transcript := filepath.Join(projectDir, claudeID+".jsonl")
-	if err := os.WriteFile(transcript, []byte(`{"cwd":"`+cwd+`"}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, transcript, `{"cwd":"`+cwd+`"}`+"\n")
 
 	started := time.Now().Add(-2 * time.Second)
 	stubProcessMetadata(t)

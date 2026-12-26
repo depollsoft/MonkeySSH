@@ -1049,20 +1049,10 @@ func TestPiSessionRootUsesProjectThenGlobalSettings(t *testing.T) {
 	agentDir := filepath.Join(t.TempDir(), "agent")
 	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "")
 	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
-	if err := os.MkdirAll(filepath.Join(project, ".pi"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(agentDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	globalDir := filepath.Join(t.TempDir(), "global-sessions")
-	if err := os.WriteFile(filepath.Join(agentDir, "settings.json"), []byte(fmt.Sprintf(`{"sessionDir":%q}`, globalDir)), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, filepath.Join(agentDir, "settings.json"), fmt.Sprintf(`{"sessionDir":%q}`, globalDir))
 	projectSettings := filepath.Join(project, ".pi", "settings.json")
-	if err := os.WriteFile(projectSettings, []byte(`{"sessionDir":".project-sessions"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, projectSettings, `{"sessionDir":".project-sessions"}`)
 	if got, want := piSessionRootForWorkingDirectory(project), filepath.Join(normalizedWorkingDirectory(project), ".project-sessions"); got != want {
 		t.Fatalf("project sessionDir = %q, want %q", got, want)
 	}

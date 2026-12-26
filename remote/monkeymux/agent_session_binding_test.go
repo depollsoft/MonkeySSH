@@ -413,12 +413,7 @@ func TestAgentSessionBindingLateAgentAndReplacement(t *testing.T) {
 
 func bindingTestWriteFile(t *testing.T, path, data string, at time.Time) string {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, path, data)
 	if err := os.Chtimes(path, at, at); err != nil {
 		t.Fatal(err)
 	}

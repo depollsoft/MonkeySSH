@@ -22,7 +22,7 @@ func TestHermesLaunchArgumentsFindsDescendant(t *testing.T) {
 	root := t.TempDir()
 	hermes := filepath.Join(root, "hermes.exe")
 	copyTestBinary(t, self, hermes)
-	writeHermesTestFile(t, filepath.Join(root, "profiles", "work", ".env"), "HERMES_TUI_SCROLL_SPEED=3\n")
+	writeTestFile(t, filepath.Join(root, "profiles", "work", ".env"), "HERMES_TUI_SCROLL_SPEED=3\n")
 	t.Setenv("HERMES_HOME", root)
 	t.Setenv("HERMES_MANAGED_DIR", filepath.Join(root, "no-managed-scope"))
 	t.Setenv("HERMES_TUI_SCROLL_SPEED", "")

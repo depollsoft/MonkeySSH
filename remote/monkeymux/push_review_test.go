@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -318,13 +317,8 @@ func TestPushRegistrationsExpireWhenTheAppStopsRefreshingThem(t *testing.T) {
 func TestPushNeverOverwritesANewerStateFile(t *testing.T) {
 	h := newPushTestHarness(t)
 	path, _ := pushStatePath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
 	newer := []byte(fmt.Sprintf(`{"version":%d,"devices":[{"future":true}]}`, pushStateSchemaVersion+1))
-	if err := os.WriteFile(path, newer, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, path, string(newer))
 	response := h.registerResult(t, newPushTestDevice(t, 1))
 	if response.Status != "error" {
 		t.Fatalf("registered over a newer file: %+v", response)

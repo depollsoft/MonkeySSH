@@ -16,7 +16,7 @@ import (
 // names.
 func TestHermesTUIEnvironmentReadsProfileDotenv(t *testing.T) {
 	root := t.TempDir()
-	writeHermesTestFile(t, filepath.Join(root, "profiles", "work", ".env"), "HERMES_TUI_SCROLL_SPEED=3\n")
+	writeTestFile(t, filepath.Join(root, "profiles", "work", ".env"), "HERMES_TUI_SCROLL_SPEED=3\n")
 	environment := []string{
 		"PATH=/usr/bin:/bin",
 		"HOME=" + root,

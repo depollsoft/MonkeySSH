@@ -230,16 +230,6 @@ func TestAgentIdentityExclusivity(t *testing.T) {
 	}
 }
 
-func writeIdentityTestStoreFile(t *testing.T, path, contents string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestAgentSessionExistsInStore(t *testing.T) {
 	for _, tc := range []struct {
 		name, tool, relative, contents string
@@ -268,7 +258,7 @@ func TestAgentSessionExistsInStore(t *testing.T) {
 						t.Fatal(err)
 					}
 				} else {
-					writeIdentityTestStoreFile(t, path, strings.ReplaceAll(tc.contents, "ID", identityTestID))
+					writeTestFile(t, path, strings.ReplaceAll(tc.contents, "ID", identityTestID))
 				}
 			}
 			if got := agentSessionExistsInStore(tc.tool, identityTestID); got != tc.exists {
@@ -295,7 +285,7 @@ func TestAgentIdentityRestoreSnapshot(t *testing.T) {
 			home := t.TempDir()
 			setTestHomeDir(t, home)
 			if tc.exists {
-				writeIdentityTestStoreFile(t, filepath.Join(home, ".claude", "projects", "project", identityTestID+".jsonl"), "")
+				writeTestFile(t, filepath.Join(home, ".claude", "projects", "project", identityTestID+".jsonl"), "")
 			}
 			w := &muxWindow{id: "@1", agentTool: "claude", agentToolConfirmed: true, agentSessionID: identityTestID, agentSessionAssigned: tc.assigned, agentSessionIdentityExact: tc.exact, agentSessionPath: filepath.Join(home, "old.jsonl"), agentSessionDir: home}
 			s := newMuxServer("test")
@@ -328,7 +318,7 @@ func TestProtectProvisionalAgentSessionBindings(t *testing.T) {
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	for _, id := range []string{identityTestID, identityTestOtherID} {
-		writeIdentityTestStoreFile(t, filepath.Join(home, ".claude", "projects", "p", id+".jsonl"), "")
+		writeTestFile(t, filepath.Join(home, ".claude", "projects", "p", id+".jsonl"), "")
 	}
 	restore := &serverRestore{Windows: []restoreWindowState{
 		{AgentTool: "claude", AgentSessionID: identityTestID, AgentSessionAssigned: true},

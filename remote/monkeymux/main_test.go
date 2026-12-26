@@ -10433,12 +10433,7 @@ func TestDiscoverAgentSessionIDsReservesArgvOwnedSiblingSession(t *testing.T) {
 			home := t.TempDir()
 			setTestHomeDir(t, home)
 			path := filepath.Join(home, tc.relPath)
-			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, []byte(tc.fileContent), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			writeTestFile(t, path, tc.fileContent)
 			processOpenFilePathsForMetadata = func(int) []string { return nil }
 			processWorkingDirectoryForMetadata = func(int) string { return "/work/project" }
 			processStartedAtForMetadata = func(int) time.Time { return time.Now().Add(-time.Minute) }
@@ -10538,17 +10533,10 @@ func stubSingleAgentPane(
 // writeCodexTestRollout writes the rollout of a session in /work/project.
 func writeCodexTestRollout(t testing.TB, home, sessionID string) {
 	t.Helper()
-	rolloutDir := filepath.Join(home, ".codex", "sessions", "2026", "06")
-	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(rolloutDir, "rollout-2026-06-01T06-50-00-"+sessionID+".jsonl"),
-		[]byte(`{"cwd":"/work/project","id":"`+sessionID+`"}`+"\n"),
-		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t,
+		filepath.Join(home, ".codex", "sessions", "2026", "06", "rollout-2026-06-01T06-50-00-"+sessionID+".jsonl"),
+		`{"cwd":"/work/project","id":"`+sessionID+`"}`+"\n",
+	)
 }
 
 func TestDiscoverCodexSessionIDsFallsBackToRecentRolloutForCwd(t *testing.T) {
@@ -10698,17 +10686,10 @@ func TestDiscoverClaudeSessionIDsFallsBackToRecentProjectFileForCwd(t *testing.T
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "fa0a7327-666a-4439-8052-8d9e61c16d3f"
-	projectDir := filepath.Join(home, ".claude", "projects", "-work-project")
-	if err := os.MkdirAll(projectDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(projectDir, sessionID+".jsonl"),
-		[]byte(`{"type":"user","cwd":"/work/project","sessionId":"`+sessionID+`"}`+"\n"),
-		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t,
+		filepath.Join(home, ".claude", "projects", "-work-project", sessionID+".jsonl"),
+		`{"type":"user","cwd":"/work/project","sessionId":"`+sessionID+`"}`+"\n",
+	)
 	processes := stubSingleAgentPane(t, "claude", "/work/project", time.Now().Add(-time.Minute))
 
 	sessions := discoverRestoreAgentSessionIDs("claude", processes, map[int]struct{}{100: {}}, nil, nil)
@@ -10914,18 +10895,8 @@ func TestDiscoverClaudeSessionIDsDoesNotResumeSessionFromBeforeFreshProcess(t *t
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "a69d705a-1822-49de-83ba-c86bd51932bb"
-	projectDir := filepath.Join(home, ".claude", "projects", "-work-project")
-	if err := os.MkdirAll(projectDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	sessionPath := filepath.Join(projectDir, sessionID+".jsonl")
-	if err := os.WriteFile(
-		sessionPath,
-		[]byte(`{"type":"user","cwd":"/work/project","sessionId":"`+sessionID+`"}`+"\n"),
-		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
+	sessionPath := filepath.Join(home, ".claude", "projects", "-work-project", sessionID+".jsonl")
+	writeTestFile(t, sessionPath, `{"type":"user","cwd":"/work/project","sessionId":"`+sessionID+`"}`+"\n")
 	processStarted := time.Now().UTC().Truncate(time.Second)
 	oldActivity := processStarted.Add(-time.Hour)
 	if err := os.Chtimes(sessionPath, oldActivity, oldActivity); err != nil {

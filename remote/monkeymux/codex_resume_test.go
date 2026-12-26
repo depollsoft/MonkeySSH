@@ -107,12 +107,7 @@ func TestCodexSessionLockProbeDoesNotCreateOrRemoveFiles(t *testing.T) {
 	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
 		t.Fatalf("probe created lock directory: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("untouched"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, path, "untouched")
 	if codexSessionLockHeld(path) {
 		t.Fatal("unlocked leftover file reported held")
 	}
