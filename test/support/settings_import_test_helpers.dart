@@ -7,15 +7,20 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
+import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
+
+import '../helpers/mocks.dart';
 
 void setFakeFilePickerResult({required List<PlatformFile> result}) {
   final previous = FilePickerPlatform.instance;
@@ -30,7 +35,7 @@ final class _FakeFilePickerPlatform extends FilePickerPlatform {
   Future<List<PlatformFile>>? _materializedFiles;
 
   @override
-  Future<List<PlatformFile>> pickFiles({
+  Future<PlatformFile?> pickFile({
     String? dialogTitle,
     String? initialDirectory,
     FileType type = FileType.any,
@@ -42,7 +47,7 @@ final class _FakeFilePickerPlatform extends FilePickerPlatform {
     WindowsOptions windowsOptions = const WindowsOptions(),
     LinuxOptions linuxOptions = const LinuxOptions(),
     WebOptions webOptions = const WebOptions(),
-  }) => _materializedFiles ??= _materializeFiles();
+  }) async => (await (_materializedFiles ??= _materializeFiles())).firstOrNull;
 
   Future<List<PlatformFile>> _materializeFiles() async {
     if (_files.isEmpty) {
@@ -69,6 +74,23 @@ final class _FakeFilePickerPlatform extends FilePickerPlatform {
     }
     return files;
   }
+}
+
+MonetizationService buildProMonetizationService() {
+  const state = MonetizationState(
+    billingAvailability: MonetizationBillingAvailability.available,
+    entitlements: MonetizationEntitlements.pro(),
+    offers: [],
+    debugUnlockAvailable: false,
+    debugUnlocked: false,
+  );
+  registerFallbackValue(MonetizationFeature.migrationImportExport);
+  final service = MockMonetizationService();
+  when(() => service.currentState).thenReturn(state);
+  when(() => service.states).thenAnswer((_) => Stream.value(state));
+  when(service.initialize).thenAnswer((_) async {});
+  when(() => service.canUseFeature(any())).thenAnswer((_) async => true);
+  return service;
 }
 
 class EntityProviderProbe extends ConsumerWidget {

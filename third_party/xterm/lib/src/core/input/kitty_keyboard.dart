@@ -91,7 +91,19 @@ String? encodeKittyKeyboardEvent(TerminalKeyboardEvent event, int flags) {
   }
 
   final reportAll = flags & KittyKeyboardFlags.reportAllKeysAsEscapeCodes != 0;
+  final reportAssociatedText =
+      flags & KittyKeyboardFlags.reportAssociatedText != 0;
+  if (isTypedWithAltGr(event) && (!reportAll || reportAssociatedText)) {
+    // The keyboard layout used up Ctrl and Alt, so this is text, not a chord.
+    // A program that gets keys without their text still sees both modifiers,
+    // or it would take AltGr+Q for a plain Q.
+    event = event.copyWith(ctrl: false, alt: false);
+  }
+
   final reportEventTypes = flags & KittyKeyboardFlags.reportEventTypes != 0;
+  if (key.isModifierOrLock && !reportAll) {
+    return null;
+  }
   final disambiguate =
       reportAll || flags & KittyKeyboardFlags.disambiguateEscapeCodes != 0;
   final hasModifiers = event.shift || event.alt || event.ctrl || event.meta;
@@ -130,13 +142,40 @@ String? encodeKittyKeyboardEvent(TerminalKeyboardEvent event, int flags) {
       : reportEventTypes && isRelease
           ? 3
           : null;
+  final reportShiftedKey =
+      event.shift && flags & KittyKeyboardFlags.reportAlternateKeys != 0;
+  // A chord or a release types nothing.
+  final reportText = reportAll &&
+      reportAssociatedText &&
+      key.isText &&
+      !isRelease &&
+      !(event.alt || event.ctrl || event.meta);
   return key.encode(
     modifiers: _kittyModifierValue(event),
     eventType: eventType,
-    includeAlternateKeys: flags & KittyKeyboardFlags.reportAlternateKeys != 0,
-    includeAssociatedText:
-        reportAll && flags & KittyKeyboardFlags.reportAssociatedText != 0,
+    shiftedCode: reportShiftedKey ? key.shiftedCode : null,
+    associatedText: reportText
+        ? _associatedTextCodepoints(
+            event.character ?? key.usText(shift: event.shift),
+          )
+        : null,
   );
+}
+
+/// Whether [event] is AltGr typing a character, such as `@` with AltGr+Q on a
+/// German keyboard. Windows reports AltGr as Ctrl+Alt. A Ctrl+Alt shortcut
+/// types nothing, a control character, or the key's own character.
+bool isTypedWithAltGr(TerminalKeyboardEvent event) {
+  final character = event.character;
+  if (!event.ctrl || !event.alt || character == null) {
+    return false;
+  }
+  final key = _kittyKeyFor(event.key);
+  return key != null &&
+      key.isText &&
+      _associatedTextCodepoints(character) != null &&
+      character != key.usText(shift: false) &&
+      character != key.usText(shift: true);
 }
 
 /// Encodes IME/text-only input when Kitty report-all + associated-text mode is
@@ -149,14 +188,16 @@ String? encodeKittyTextInput(String text, int flags) {
     return null;
   }
 
+  final codepoints = _associatedTextCodepoints(text);
+  return codepoints == null ? null : '\x1b[0;;${codepoints}u';
+}
+
+String? _associatedTextCodepoints(String text) {
   final codepoints = text.runes
       .where(_isAllowedAssociatedTextCodepoint)
       .map((rune) => rune.toString())
       .join(':');
-  if (codepoints.isEmpty) {
-    return null;
-  }
-  return '\x1b[0;;${codepoints}u';
+  return codepoints.isEmpty ? null : codepoints;
 }
 
 bool _isAllowedAssociatedTextCodepoint(int rune) =>
@@ -387,22 +428,31 @@ class _KittyKey {
   final int? shiftedCode;
   final bool omitBareCode;
 
+  /// Whether this is a modifier or lock key, by its number in the Kitty
+  /// functional key table.
+  bool get isModifierOrLock =>
+      (code >= 57358 && code <= 57360) || (code >= 57441 && code <= 57454);
+
+  /// What this text key types on a US keyboard.
+  String usText({required bool shift}) {
+    if (!shift) return String.fromCharCode(code);
+    if (code >= 48 && code <= 57) return ')!@#\$%^&*('[code - 48];
+    return String.fromCharCode(shiftedCode ?? code);
+  }
+
   String encode({
     required int modifiers,
     required int? eventType,
-    required bool includeAlternateKeys,
-    required bool includeAssociatedText,
+    required int? shiftedCode,
+    required String? associatedText,
   }) {
     if (suffix != 'u') {
       return _encodeLegacy(modifiers: modifiers, eventType: eventType);
     }
 
-    final keyCode = includeAlternateKeys && shiftedCode != null
-        ? '$code:$shiftedCode'
-        : '$code';
+    final keyCode = shiftedCode != null ? '$code:$shiftedCode' : '$code';
     final modifierField =
         eventType == null ? '$modifiers' : '$modifiers:$eventType';
-    final associatedText = includeAssociatedText && isText ? '$code' : null;
     if (associatedText != null) {
       return '\x1b[$keyCode;$modifierField;${associatedText}u';
     }

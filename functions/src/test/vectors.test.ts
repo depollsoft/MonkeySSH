@@ -36,6 +36,7 @@ interface Vectors {
     plaintext: string;
     ticket: string;
     fid: { nonceLabel: string; plaintext: string; ticket: string };
+    activity: { nonceLabel: string; plaintext: string; ticket: string };
     rejected: { reason: string; ticket: string; extraKeyId?: string }[];
   };
 }
@@ -147,6 +148,24 @@ test("FID ticket vector seals to the pinned ticket and opens to its contents", (
   };
   assert.equal(sealTicket(keys, contents, fromLabel(fid.nonceLabel, 12)), fid.ticket);
   assert.deepEqual(openTicket(keys, fid.ticket), contents);
+});
+
+test("the iOS activity ticket seals and opens alongside legacy tickets", () => {
+  const { activity } = vectors.ticket;
+  const keys = parseTicketKeys(vectorKeysSecret());
+  const { f, d, i, p, l } = JSON.parse(activity.plaintext);
+  const contents = {
+    target: { fid: f },
+    deviceId: d,
+    issuedAt: i,
+    platform: p,
+    liveActivityToken: l,
+  };
+  assert.equal(
+    sealTicket(keys, contents, fromLabel(activity.nonceLabel, 12)),
+    activity.ticket,
+  );
+  assert.deepEqual(openTicket(keys, activity.ticket), contents);
 });
 
 test("rejected ticket vectors do not open", () => {

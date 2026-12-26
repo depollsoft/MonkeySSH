@@ -23,6 +23,7 @@ import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/agent_runtime_cache.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
+import 'package:monkeyssh/domain/services/agent_usage_posix_command.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
@@ -594,6 +595,158 @@ void main() {
       (await service.readUsage(session, runtimes))['cli:pi']!.retryAt,
       now.add(const Duration(minutes: 10)),
     );
+  });
+
+  group('usage probe copy on the host', () {
+    // Not a result that is kept, so that every read sends commands.
+    const signedOut =
+        '__monkeyssh_usage__={"id":"claude","status":"signInRequired"}';
+    final source = base64.encode(
+      File('assets/scripts/agent_usage_probe.cjs').readAsBytesSync(),
+    );
+    final claude = AgentRuntimeInfo(
+      definition: agentCliRuntimeDefinitions.first,
+      status: AgentRuntimeStatus.installed,
+      executablePath: '/bin/claude',
+    );
+    String form(String command) => switch ((
+      command.contains(posixAgentUsageCacheMissMarker),
+      command.contains(source),
+    )) {
+      (true, false) => 'copy',
+      (false, true) => 'upload',
+      final other => fail('Neither a copy nor an upload command: $other'),
+    };
+
+    late MockSshClient client;
+    late AgentManagementService service;
+    late List<String> sent;
+    late bool hasCopy;
+    late bool keepsUploads;
+
+    setUp(() {
+      client = MockSshClient();
+      service = _unlockedManagementService(_MockDiscovery());
+      sent = [];
+      hasCopy = false;
+      keepsUploads = true;
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((call) async {
+            sent.add(form(call.positionalArguments.first as String));
+            if (sent.last == 'copy' && !hasCopy) {
+              return _execOutput('$posixAgentUsageCacheMissMarker\n');
+            }
+            if (sent.last == 'upload') hasCopy = keepsUploads;
+            return _execOutput(signedOut);
+          });
+    });
+
+    Future<void> read(SshSession session) async {
+      final usage = await service.readUsage(session, [claude]);
+      expect(usage['cli:claude']!.status, AgentUsageStatus.signInRequired);
+    }
+
+    test('a new connection runs the copy instead of uploading', () async {
+      hasCopy = true;
+      await read(_remoteSession(client));
+      expect(sent, ['copy']);
+      await read(_remoteSession(client, connectionId: 78));
+      expect(sent, ['copy', 'copy']);
+    });
+
+    test('a missing copy is uploaded once and then used', () async {
+      final session = _remoteSession(client);
+      await read(session);
+      expect(sent, ['copy', 'upload']);
+      await read(session);
+      expect(sent, ['copy', 'upload', 'copy']);
+    });
+
+    test('a host that cannot keep a copy is not asked again', () async {
+      keepsUploads = false;
+      final session = _remoteSession(client);
+      await read(session);
+      await read(session);
+      expect(sent, ['copy', 'upload', 'copy', 'upload']);
+      sent.clear();
+      await read(session);
+      await read(session);
+      expect(sent, ['upload', 'upload']);
+
+      sent.clear();
+      await read(_remoteSession(client, connectionId: 78));
+      expect(sent, ['copy', 'upload'], reason: 'known for one connection only');
+    });
+
+    test('a copy that worked and was deleted is uploaded again', () async {
+      final session = _remoteSession(client);
+      await read(session);
+      await read(session);
+      sent.clear();
+      hasCopy = false;
+      await read(session);
+      await read(session);
+      expect(sent, ['copy', 'upload', 'copy']);
+    });
+
+    test('redeeming a reset always uploads and never retries', () async {
+      final key = 'a' * 64;
+      final commands = <String>[];
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        call,
+      ) async {
+        commands.add(call.positionalArguments.first as String);
+        return _execOutput(
+          commands.length == 1
+              ? '__monkeyssh_usage__={"id":"codex","status":"available","resetCredits":1,"resetKey":"$key","windows":[{"label":"Weekly","usedPercent":100}]}'
+              : posixAgentUsageCacheMissMarker,
+        );
+      });
+      final session = _remoteSession(client);
+      await service.readUsage(session, [
+        AgentRuntimeInfo(
+          definition: agentCliRuntimeDefinitions.firstWhere(
+            (d) => d.id == 'cli:codex',
+          ),
+          status: AgentRuntimeStatus.installed,
+          executablePath: '/bin/codex',
+        ),
+      ]);
+      expect(
+        await service.consumeUsageReset(session, 'codex', key),
+        AgentResetOutcome.unknown,
+      );
+      expect(commands.map(form), ['copy', 'upload']);
+      expect(commands.last, contains(key));
+    });
+
+    test('a Windows host still gets the probe with every read', () async {
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final commands = <String>[];
+      final inputs = <String>[];
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((call) async {
+            commands.add(
+              decodeEncodedPowerShell(call.positionalArguments.first as String),
+            );
+            final input = StreamController<Uint8List>();
+            addTearDown(input.close);
+            unawaited(utf8.decodeStream(input.stream).then(inputs.add));
+            final exec = _execOutput(signedOut);
+            when(() => exec.stdin).thenReturn(input.sink);
+            return exec;
+          });
+      final session = _remoteSession(client);
+      await read(session);
+      await read(session);
+      expect(commands, hasLength(2));
+      expect(
+        commands,
+        everyElement(isNot(contains(posixAgentUsageCacheMissMarker))),
+      );
+      expect(inputs, ['$source\n', '$source\n']);
+    });
   });
 
   test('active usage reader checks one CLI without upstream metadata and reuses its path', () async {
@@ -4483,12 +4636,13 @@ EOF
       expect(scripts.first, contains('__monkeyssh_agent_repair__'));
       expect(scripts.first, contains('postinstall'));
       expect(scripts.first, contains('--ignore-scripts'));
+      final root = await Directory.systemTemp.createTemp(
+        'monkeyssh-agent-syntax-test-',
+      );
+      addTearDown(() => root.delete(recursive: true));
       for (var index = 0; index < scripts.length; index += 1) {
-        final file = File(
-          '${Directory.systemTemp.path}/monkeyssh-agent-$index.sh',
-        );
+        final file = File('${root.path}/$index.sh');
         await file.writeAsString(scripts[index]);
-        addTearDown(() => file.delete().ignore());
         final result = await Process.run('bash', ['-n', file.path]);
         expect(result.exitCode, 0, reason: 'script $index: ${result.stderr}');
       }

@@ -1145,11 +1145,15 @@ class Buffer {
     var start = position.x;
     var end = position.x;
 
+    // The second half of a wide character holds no code point of its own.
+    int charAt(int x) =>
+        line.getCodePoint(x > 0 && line.getWidth(x - 1) == 2 ? x - 1 : x);
+
     do {
       if (start == 0) {
         break;
       }
-      final char = line.getCodePoint(start - 1);
+      final char = charAt(start - 1);
       if (separators.contains(char)) {
         break;
       }
@@ -1160,7 +1164,7 @@ class Buffer {
       if (end >= viewWidth) {
         break;
       }
-      final char = line.getCodePoint(end);
+      final char = charAt(end);
       if (separators.contains(char)) {
         break;
       }

@@ -17,13 +17,18 @@ classes from the SDK's. Upstream 1.0.12 still imports the SDK libraries, so
 inside the app it could not take the app's `ThemeData`, and its selectable
 text looked up an SDK `Theme` that is not there.
 
-The patch changes no code, only where the same names come from:
+The patch makes three small changes on top of upstream 1.0.12:
 
 - `lib/src/*.dart`: `package:flutter/material.dart` becomes
   `package:material_ui/material_ui.dart`, and `package:flutter/cupertino.dart`
   becomes `package:cupertino_ui/cupertino_ui.dart`.
 - `pubspec.yaml`: adds those two dependencies and drops the dev dependencies
   and screenshot entries that belong to the files not kept.
+- `lib/src/builder.dart`: strips outer `MediaQuery` safe-area padding around
+  embedded horizontal `Scrollbar` widgets (`pre` and `table`) so their thumbs
+  stay at the block's bottom edge, and bounds `IntrinsicColumnWidth` tables to
+  `max(viewportWidth, minIntrinsicWidth)` inside their horizontal scroll view
+  so long cells wrap to fit before scrolling horizontally.
 
 Replace this directory with the published package once upstream moves to
-`material_ui`.
+`material_ui` and includes these layout fixes.

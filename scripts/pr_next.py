@@ -16,7 +16,9 @@ The answer comes from standard input because arguments are not safe for free
 text: a shell runs what stands in backticks, and pyenv's `python3` on Windows, a
 batch file, cuts an argument at the first line break.
 
-Exit status: 0 merged, or something for you to do; 3 still waiting when --timeout ran out.
+Returns 0 on success, 1 on failure, conflict, closure or queue removal,
+3 when action is needed, and 75 when the wait times out. A failure shows
+a short excerpt of the failed jobs when logs are available.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
+import re
 import subprocess
 import sys
 import time
@@ -34,12 +37,20 @@ FAILED = ('FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED')
 # CI takes the label off within seconds.
 LABEL_PATIENCE = timedelta(minutes=5)
 QUERY = '''
-query($owner: String!, $repo: String!, $number: Int!, $threads: String, $checks: String) {
+query($owner: String!, $repo: String!, $number: Int!, $threads: String, $checks: String, $queue: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       title state isDraft headRefOid mergeable
       autoMergeRequest { enabledAt }
-      mergeQueueEntry { state position }
+      mergeQueueEntry {
+        state position
+        headCommit { oid statusCheckRollup { contexts(first: 100, after: $queue) {
+          pageInfo { hasNextPage endCursor }
+          nodes { ... on CheckRun {
+          databaseId name status conclusion startedAt detailsUrl checkSuite { workflowRun { databaseId createdAt workflow { name } } }
+        } }
+        } } }
+      }
       labels(first: 100) { nodes { name } }
       reviews(last: 60) { nodes { author { login } commit { oid } } }
       reviewThreads(first: 100, after: $threads) {
@@ -49,7 +60,7 @@ query($owner: String!, $repo: String!, $number: Int!, $threads: String, $checks:
       commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100, after: $checks) {
         pageInfo { hasNextPage endCursor }
         nodes { ... on CheckRun {
-          name status conclusion startedAt detailsUrl checkSuite { workflowRun { databaseId createdAt workflow { name } } }
+          databaseId name status conclusion startedAt detailsUrl checkSuite { workflowRun { databaseId createdAt workflow { name } } }
         } }
       } } } } }
       timelineItems(last: 50, itemTypes: [LABELED_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
@@ -70,10 +81,12 @@ class Status:
     waiting: bool
     next: str
     facts: list[str] = field(default_factory=list)
+    code: int = 3
+    failed_jobs: list[dict] = field(default_factory=list)
 
 
 def gh(*args: str) -> str:
-    done = subprocess.run(['gh', *args], capture_output=True, text=True, encoding='utf-8', check=False)
+    done = subprocess.run(['gh', *args], capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
     if done.returncode:
         raise RuntimeError(done.stderr.strip() or f'gh {args[0]} failed')
     return done.stdout
@@ -88,12 +101,23 @@ def fetch(number: int) -> dict:
         page = json.loads(gh('api', 'graphql', '-f', f'query={QUERY}', '-f', f'owner={owner}', '-f', f'repo={repo}',
                              '-F', f'number={number}', *after))['data']['repository']['pullRequest']
         rollup = page['commits']['nodes'][0]['commit']['statusCheckRollup']
-        parts = {'threads': page['reviewThreads'], **({'checks': rollup['contexts']} if rollup else {})}
+        queue_head = (page.get('mergeQueueEntry') or {}).get('headCommit') or {}
+        queue_rollup = queue_head.get('statusCheckRollup')
+        parts = {'threads': page['reviewThreads']}
+        if rollup:
+            parts['checks'] = rollup['contexts']
+        if queue_rollup:
+            parts['queue'] = queue_rollup['contexts']
         if pr is None:
-            pr = {**page, 'checks': []}
+            pr = {**page, 'checks': [], 'queue': []}
+            queue_oid = queue_head.get('oid')
+        elif pr['headRefOid'] != page['headRefOid'] or queue_head.get('oid') != queue_oid:
+            raise RuntimeError('The pull request changed while reading its checks. Try again.')
         else:
             pr['reviewThreads']['nodes'] += parts['threads']['nodes']
-        pr['checks'] += [check for check in parts.get('checks', {'nodes': []})['nodes'] if check.get('name')]
+        for kind in ('checks', 'queue'):
+            if kind in parts:
+                pr[kind].extend(check for check in parts[kind]['nodes'] if check.get('name'))
         cursors.update({name: part['pageInfo']['endCursor'] for name, part in parts.items() if part['pageInfo']['endCursor']})
         if not any(part['pageInfo']['hasNextPage'] for part in parts.values()):
             return pr
@@ -113,12 +137,29 @@ def events(pr: dict, kind: str) -> list[dict]:
 
 def current_run(pr: dict) -> list[dict]:
     """The jobs of the CI run that tested the head last. A run for another label skips them and repeats the last verdict."""
-    runs: dict[int, list[dict]] = {}
-    for check in pr['checks']:
+    runs: dict[int, dict[str, dict]] = {}
+    for check in sorted(pr['checks'], key=lambda job: int(job.get('databaseId') or 0)):
         run = (check.get('checkSuite') or {}).get('workflowRun')
-        if run and run['workflow']['name'] == 'CI':
-            runs.setdefault(run['databaseId'], []).append(check)
-    real = [jobs for jobs in runs.values() if any(job['name'] != 'CI' and job['conclusion'] != 'SKIPPED' for job in jobs)]
+        if run and run['workflow']['name'] == 'CI' and check['name'] != 'Clear ready-for-ci label':
+            # A rerun replaces jobs one at a time, keeping the same workflow id.
+            runs.setdefault(run['databaseId'], {})[check['name']] = check
+    real = []
+    for by_name in runs.values():
+        first = by_name.get('Detect Changes')
+        if first and first['conclusion'] == 'SKIPPED':
+            continue
+        jobs = list(by_name.values())
+        if first:
+            jobs = [j for j in jobs if j['status'] != 'COMPLETED' or last_start([j]) >= last_start([first])]
+        if not any(j['name'] != 'CI' and j['conclusion'] != 'SKIPPED' for j in jobs):
+            continue
+        gate = by_name.get('CI')
+        if gate and gate['status'] == 'COMPLETED' and any(
+            j['status'] != 'COMPLETED' or last_start([j]) > last_start([gate])
+            for j in jobs if j['conclusion'] != 'SKIPPED'
+        ):
+            jobs = [j for j in jobs if j is not gate]
+        real.append(jobs)
     return max(real, key=lambda jobs: (any(job['status'] != 'COMPLETED' for job in jobs), last_start(jobs)), default=[])
 
 
@@ -127,7 +168,7 @@ def last_start(jobs: list[dict]) -> str:
     return max(job['startedAt'] or job['checkSuite']['workflowRun']['createdAt'] for job in jobs)
 
 
-def ci_state(pr: dict, now: datetime) -> tuple[str, list[str]]:
+def ci_state(pr: dict, now: datetime) -> tuple[str, list[dict]]:
     """The state of CI on the head, and the names of failed jobs."""
     jobs = current_run(pr)
     asked = max((event['createdAt'] for event in events(pr, 'LabeledEvent') if event['label']['name'] == 'ready-for-ci'), default='')
@@ -139,27 +180,64 @@ def ci_state(pr: dict, now: datetime) -> tuple[str, list[str]]:
     failed = [job for job in jobs if job['conclusion'] in FAILED]
     if failed:
         causes = [job for job in failed if job['name'] != 'CI'] or failed
-        return 'failed', [f'{job["name"]} {job["detailsUrl"]}' for job in causes]
+        return 'failed', causes
     gate = next((job for job in jobs if job['name'] == 'CI'), None)
-    # When one job is run again, the gate keeps its old verdict until that job ends. The gate does not wait for the job that
-    # takes off the label.
-    if jobs and (gate is None or any(job['status'] != 'COMPLETED' for job in jobs if job['name'] != 'Clear ready-for-ci label')):
+    if jobs and (gate is None or any(job['status'] != 'COMPLETED' for job in jobs)):
         return 'running', []
     # A cancelled run ends with a skipped gate.
     return ('passed' if gate and gate['conclusion'] == 'SUCCESS' else 'not started'), []
+
+
+def job_log(repo: str, job_id: int) -> str:
+    path = f'repos/{repo}/actions/jobs/{job_id}/logs'
+    try:
+        return gh('api', path)
+    except RuntimeError as error:
+        # Newer versions of gh want to be told that a log may contain colours.
+        flag = '--allow-escape-sequences'
+        if flag not in str(error):
+            raise
+        return gh('api', flag, path)
+
+
+def plain(line: str) -> str:
+    """Leave out whatever a terminal would act on: a log can hold anything."""
+    line = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', line)  # colours and cursor movement
+    line = re.sub(r'\x1b[\]PX^_].*?(\x07|\x1b\\|$)', '', line)  # titles, clipboard, images
+    return re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', '', line)
+
+
+def log_excerpt(log: str, tail: int = 25) -> str:
+    """Return the failed tests a job logged and the lines before its last error."""
+    text = [re.sub(r'^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ', '', line) for line in log.splitlines()]
+    text = [plain(line).removeprefix('##[group]') for line in text]
+    # Without passed tests and stack frames, which bury everything else.
+    text = [line for line in text
+            if line.strip() and line != '##[endgroup]' and not re.match(r'\s*(✅|#\d+ |<asynchronous suspension>)', line)]
+    errors = [i for i, line in enumerate(text) if line.startswith('##[error]')]
+    end = errors[-1] if errors else len(text) - 1
+    failures = [i for i, line in enumerate(text) if re.match(r'\s*(❌|--- FAIL)', line)]
+    shown = {k for i in failures[:5] for k in range(i, min(i + 10, len(text)))}
+    shown |= set(range(max(0, end - tail + 1), end + 1))
+    return '\n'.join(text[i] for i in sorted(shown))
+
+
+def failure(message: str, jobs: list[dict], facts: list[str]) -> Status:
+    links = [f'{job["name"]} {job["detailsUrl"]}' for job in jobs]
+    return Status(False, '\n'.join([message, *links]), facts, code=1, failed_jobs=jobs)
 
 
 def assess(pr: dict, number: int, queue_run: dict | None = None, now: datetime | None = None) -> Status:
     head = pr['headRefOid']
     facts = [f'#{number} {pr["title"]}', f'head {head[:9]}']
     if pr['state'] == 'MERGED':
-        return Status(False, 'Merged. Nothing left to do.', facts)
+        return Status(False, 'Merged. Nothing left to do.', facts, code=0)
     if pr['state'] != 'OPEN':
-        return Status(False, 'The pull request is closed.', facts)
+        return Status(False, 'The pull request is closed.', facts, code=1)
     if pr['isDraft']:
         return Status(False, f'It is a draft, which Copilot does not review. Run `gh pr ready {number}` when it is done.', facts)
     if pr['mergeable'] == 'CONFLICTING':
-        return Status(False, 'It conflicts with main. Merge origin/main into the branch and push.', facts)
+        return Status(False, 'It conflicts with main. Merge origin/main into the branch and push.', facts, code=1)
 
     reviewed = any(r['commit'] and r['commit']['oid'] == head and (r['author'] or {}).get('login') == COPILOT
                    for r in pr['reviews']['nodes'])
@@ -168,6 +246,10 @@ def assess(pr: dict, number: int, queue_run: dict | None = None, now: datetime |
     facts += [f'review of this head: {"done" if reviewed else "not in yet"}, {len(threads)} open threads', f'CI on this head: {ci}']
     if pr['mergeQueueEntry']:
         facts.append(f'merge queue: {pr["mergeQueueEntry"]["state"].lower()}, position {pr["mergeQueueEntry"]["position"]}')
+        queued = current_run({'checks': pr.get('queue', [])})
+        errors = [j for j in queued if j['conclusion'] in FAILED]
+        if errors or pr['mergeQueueEntry']['state'] == 'UNMERGEABLE':
+            return failure('The merge queue run failed.', [j for j in errors if j['name'] != 'CI'] or errors, facts)
         return Status(True, 'It is in the merge queue. Wait until it has merged before you say so.', facts)
     if threads:
         for thread in threads:
@@ -177,7 +259,7 @@ def assess(pr: dict, number: int, queue_run: dict | None = None, now: datetime |
         return Status(False, 'Check each open thread against the code. Fix it or explain why not, push, then answer it with '
                              '--reply THREAD --resolve and the text on standard input.', facts)
     if ci == 'failed':
-        return Status(False, 'CI failed:\n' + '\n'.join(failed), facts)
+        return failure('CI failed.', failed, facts)
     if ci == 'running':
         return Status(True, 'CI is running.', facts)
     if ci == 'about to start':
@@ -196,10 +278,10 @@ def assess(pr: dict, number: int, queue_run: dict | None = None, now: datetime |
         if queue_run:
             facts.append(f'failed queue run: {queue_run["url"]}\n  gh run view {queue_run["databaseId"]} --log-failed')
         return Status(False, 'Read the failed queue run. Fix the cause, or queue it again if the cause was not this change: '
-                             f'gh pr merge {number} --merge --auto', facts)
+                             f'gh pr merge {number} --merge --auto', facts, code=1)
     if pr['autoMergeRequest']:
         return Status(True, 'CI passed and auto-merge is on. It should enter the merge queue.', facts)
-    return Status(False, f'CI passed. If you are to merge it: gh pr merge {number} --merge --auto', facts)
+    return Status(False, f'CI passed. If you are to merge it: gh pr merge {number} --merge --auto', facts, code=0)
 
 
 def dropped(pr: dict) -> dict | None:
@@ -266,7 +348,14 @@ def main() -> int:
         return 1
     print('\n'.join(status.facts))
     print(f'\nNEXT: {status.next}')
-    return 3 if args.wait and status.waiting else 0
+    for job in status.failed_jobs[:3]:
+        if not job.get('databaseId'):
+            continue
+        try:
+            print(log_excerpt(job_log('{owner}/{repo}', job['databaseId'])))
+        except RuntimeError:
+            print('Log unavailable. Open the job link above.', file=sys.stderr)
+    return 75 if args.wait and status.waiting else status.code
 
 
 if __name__ == '__main__':

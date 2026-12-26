@@ -36,6 +36,9 @@ class TerminalKeyboardEvent {
 
   final TerminalKeyEventType type;
 
+  /// The text the key typed in the user's keyboard layout, when known.
+  final String? character;
+
   final TerminalState state;
 
   final bool altBuffer;
@@ -49,6 +52,7 @@ class TerminalKeyboardEvent {
     required this.alt,
     this.meta = false,
     this.type = TerminalKeyEventType.press,
+    this.character,
     required this.state,
     required this.altBuffer,
     required this.platform,
@@ -61,6 +65,7 @@ class TerminalKeyboardEvent {
     bool? alt,
     bool? meta,
     TerminalKeyEventType? type,
+    String? character,
     TerminalState? state,
     bool? altBuffer,
     TerminalTargetPlatform? platform,
@@ -72,6 +77,7 @@ class TerminalKeyboardEvent {
       alt: alt ?? this.alt,
       meta: meta ?? this.meta,
       type: type ?? this.type,
+      character: character ?? this.character,
       state: state ?? this.state,
       altBuffer: altBuffer ?? this.altBuffer,
       platform: platform ?? this.platform,

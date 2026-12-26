@@ -302,6 +302,12 @@ class AcpComposerDraftStore {
     AcpComposerDraftIdentity to,
   ) async {
     if (from == to) return;
+    // Wait for any move or save already queued on the mutation serial queue so
+    // an active composer's synchronous move commits and clears [from] before
+    // we inspect it, preventing the draft from being duplicated onto [to].
+    if (_mutations.pending case final pending?) {
+      await pending;
+    }
     final moved = await open(from);
     if (!moved.writable || moved.draft.isEmpty) return;
     final target = await open(to);

@@ -1152,6 +1152,7 @@ final class _WorkspaceAttention {
   const _WorkspaceAttention({
     this.confirmed = false,
     this.blocked = const <TmuxWindow>[],
+    this.working = 0,
     this.nativeBridges = const <(String, String)>{},
   });
 
@@ -1159,6 +1160,7 @@ final class _WorkspaceAttention {
 
   final bool confirmed;
   final List<TmuxWindow> blocked;
+  final int working;
   final Set<(String, String)> nativeBridges;
 
   @override
@@ -1166,12 +1168,14 @@ final class _WorkspaceAttention {
       identical(this, other) ||
       other is _WorkspaceAttention &&
           confirmed == other.confirmed &&
+          working == other.working &&
           listEquals(blocked, other.blocked) &&
           setEquals(nativeBridges, other.nativeBridges);
 
   @override
   int get hashCode => Object.hash(
     confirmed,
+    working,
     Object.hashAll(blocked),
     Object.hashAllUnordered(nativeBridges),
   );
@@ -1189,6 +1193,14 @@ final _workspaceAttention = StreamProvider.autoDispose
         void publish() => controller.add(
           _WorkspaceAttention(
             confirmed: confirmed,
+            working: windows
+                .where(
+                  (window) =>
+                      !window.isNativeAcp &&
+                      window.programStatus?.state ==
+                          TerminalProgramState.working,
+                )
+                .length,
             blocked: [
               for (final window in windows)
                 if (!window.isNativeAcp &&
@@ -1250,6 +1262,65 @@ final _terminalSource = Provider.autoDispose
       ref.onDispose(() => session.removeMetadataListener(changed));
       return current;
     });
+
+/// Counts for the SSH notification and Live Activity. Reuse only the shared
+/// status channel and attached chats. Watching the inbox itself would start
+/// polling every host for detached bridges in the background.
+final backgroundWorkCountsProvider = Provider.autoDispose((ref) {
+  final sessions = ref.watch(activeSessionsProvider);
+  final active = ref.read(activeSessionsProvider.notifier);
+  final secondary = ref.watch(secondaryMuxAttachmentsProvider);
+  final workspaces = <(int, String)>{};
+  final connectedHosts = <int>{};
+  var waiting = 0;
+  var working = 0;
+  for (final entry in sessions.entries) {
+    if (entry.value != SshConnectionState.connected) continue;
+    final session = active.getSession(entry.key);
+    if (session == null || session.isClosing) continue;
+    connectedHosts.add(session.hostId);
+    final (backend, name, _) = ref.watch(_terminalSource(session));
+    if (backend != RemoteMuxBackend.monkeyMux ||
+        name == null ||
+        name.isEmpty ||
+        secondary.contains(entry.key) ||
+        !workspaces.add((session.hostId, name))) {
+      continue;
+    }
+    final snapshot = ref
+        .watch(_workspaceAttention((session, name)))
+        .asData
+        ?.value;
+    waiting += snapshot?.blocked.length ?? 0;
+    working += snapshot?.working ?? 0;
+  }
+  if (connectedHosts.isNotEmpty) {
+    final manager = ref.watch(acpSessionManagerProvider);
+    final native = ref.watch(
+      acpSessionManagerStateProvider.select((state) {
+        var working = 0;
+        var waiting = 0;
+        for (final session
+            in state.asData?.value.sessions ?? manager.state.sessions) {
+          if (!connectedHosts.contains(session.key.hostId) ||
+              !session.isLive ||
+              session.status == AcpConnectionStatus.reconnecting) {
+            continue;
+          }
+          if (acpSessionWaitingReason(session) != null) {
+            waiting++;
+          } else if (session.hasActiveWork) {
+            working++;
+          }
+        }
+        return (working, waiting);
+      }),
+    );
+    working += native.$1;
+    waiting += native.$2;
+  }
+  return (working: working, waiting: waiting);
+});
 
 final class _ConnectedWorkspaceState {
   final terminals = <WaitingTerminal>[];

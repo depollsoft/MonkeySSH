@@ -62,6 +62,11 @@ func (b *acpBridge) finishSessionEndLocked(id string, succeeded bool) {
 		delete(b.endingSessions, id)
 		if succeeded {
 			delete(b.openSessions, sessionID)
+			if b.mcpUi != nil {
+				b.mcpUi.mu.Lock()
+				b.mcpUi.markSessionStaleLocked(sessionID)
+				b.mcpUi.mu.Unlock()
+			}
 		}
 	}
 }

@@ -944,6 +944,28 @@ void registerDomainServicesAcpComposerDraftStoreTests() {
           expect((await store().open(_identity)).draft.text, 'unread');
           expect((await store().open(setup)).draft.text, 'typed during setup');
         });
+
+        test('does not duplicate a draft already being moved by an active '
+            'composer', () async {
+          const next = AcpComposerDraftIdentity(
+            hostId: 1,
+            providerId: 'builtin:codex',
+            acpSessionId: 'pending-bridge:bridge-2',
+          );
+          final draftStore = store();
+          final draft = AcpComposerDraftSnapshot(text: 'keep for handoff');
+          draftStore.remember(_identity, draft);
+
+          // Simulates an active composer rebinding synchronously on publish
+          // right before the sessionRekeys follower calls follow().
+          final moving = draftStore.move(_identity, next, draft);
+          final following = draftStore.follow(_identity, next);
+          await Future.wait([moving, following]);
+
+          expect(draftStore.peek(next)?.draft.text, 'keep for handoff');
+          expect((await store().open(next)).draft.text, 'keep for handoff');
+          expect((await store().open(_identity)).draft.isEmpty, isTrue);
+        });
       });
 
       test('a destination chips write failure rolls back the whole rekey', () async {

@@ -30,6 +30,8 @@ export interface TicketContents {
    * builds before that could not show them, so their tickets lack it.
    */
   readonly appNotifications?: boolean;
+  /** Update token for one already-running iOS Live Activity. */
+  readonly liveActivityToken?: string;
 }
 
 const ticketVersion = "v1";
@@ -113,6 +115,7 @@ export function sealTicket(
       i: contents.issuedAt,
       ...(contents.platform === undefined ? {} : { p: contents.platform }),
       ...(contents.appNotifications === true ? { a: 1 } : {}),
+      ...(contents.liveActivityToken ? { l: contents.liveActivityToken } : {}),
     }),
     "utf8",
   );
@@ -180,7 +183,7 @@ export function openTicket(
   if (typeof decoded !== "object" || decoded === null) {
     return null;
   }
-  const { t, f, d, i, p, a } = decoded as Record<string, unknown>;
+  const { t, f, d, i, p, a, l } = decoded as Record<string, unknown>;
   let target: PushTarget;
   if (typeof f === "string" && f.length > 0 && t === undefined) {
     target = { fid: f };
@@ -211,6 +214,7 @@ export function openTicket(
     issuedAt: i,
     platform,
     ...(a === 1 ? { appNotifications: true } : {}),
+    ...(platform === "ios" && typeof l === "string" ? { liveActivityToken: l } : {}),
   };
 }
 

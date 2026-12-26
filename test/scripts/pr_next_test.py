@@ -158,6 +158,37 @@ class AssessTest(unittest.TestCase):
         self.assert_next(pull(isDraft=True), False, 'gh pr ready 7')
 
 
+    def test_rerun_replaces_stale_gate_and_retried_job(self):
+        old = dict(check('Tests', conclusion='FAILURE'), databaseId=1)
+        failed_gate = dict(check('CI', conclusion='FAILURE'), databaseId=2)
+        fresh = dict(check('Tests', 'IN_PROGRESS', None, hour=2), databaseId=3)
+        self.assert_next(pull(checks=[fresh, old, failed_gate]), True, 'CI is running')
+        fresh.update(status='COMPLETED', conclusion='SUCCESS')
+        self.assert_next(pull(checks=[fresh, old, failed_gate]), True, 'CI is running')
+        gate = dict(check('CI', hour=3), databaseId=4)
+        self.assertEqual(self.assert_next(pull(checks=[fresh, old, failed_gate, gate]), False, 'CI passed').code, 0)
+
+    def test_label_cleanup_does_not_fail_ci(self):
+        label = check('Clear ready-for-ci label', conclusion='FAILURE')
+        self.assert_next(pull(checks=[*passed(), label]), False, 'CI passed')
+
+    def test_failed_queue_job_stops_the_wait_before_removal(self):
+        failed = dict(check('Tests', conclusion='FAILURE'), databaseId=91)
+        pr = pull(checks=passed(), mergeQueueEntry={'state': 'AWAITING_CHECKS', 'position': 1}, queue=[failed])
+        status = self.assert_next(pr, False, 'queue run failed')
+        self.assertEqual(status.code, 1)
+        self.assertEqual(status.failed_jobs, [failed])
+
+    def test_exit_codes(self):
+        for pr, code in ((pull(), 3), (pull(state='CLOSED'), 1), (pull(state='MERGED'), 0),
+                         (pull(mergeable='CONFLICTING'), 1), (pull(checks=passed(), events=[removed(3)]), 1)):
+            self.assertEqual(pr_next.assess(pr, 7).code, code)
+
+    def test_log_excerpt_keeps_failed_tests_and_strips_control_sequences(self):
+        output = pr_next.log_excerpt('\x1b[31m--- FAIL: example\x1b[0m\n\x1b]0;title\x07details')
+        self.assertEqual(output, '--- FAIL: example\ndetails')
+
+
 class FetchTest(unittest.TestCase):
     def look(self, pages: list, runs: tuple = ()) -> pr_next.Status:
         answers = iter(pages)
@@ -196,6 +227,28 @@ class FetchTest(unittest.TestCase):
             event('AddedToMergeQueue', 1), removed(2), event('AddedToMergeQueue', 4), removed(6, reason='manual')])
         self.assertNotIn('failed queue run', '\n'.join(self.look([page], (run(1, 1),)).facts))
         self.assertIn('https://ci/2', '\n'.join(self.look([page], (run(2, 4), run(1, 1))).facts))
+
+
+class WaitTest(unittest.TestCase):
+    def invoke(self, status):
+        stream = io.StringIO()
+        stream.reconfigure = mock.Mock()
+        with (mock.patch.object(pr_next, 'look', return_value=status),
+              mock.patch.object(sys, 'argv', ['pr_next', '7', '--wait', '--timeout', '0']),
+              mock.patch.object(sys, 'stdout', stream)):
+            code = pr_next.main()
+        return code, stream.getvalue()
+
+    def test_timeout_differs_from_a_failure(self):
+        self.assertEqual(self.invoke(pr_next.Status(True, 'waiting'))[0], 75)
+
+    def test_fetches_the_failing_job_and_keeps_the_failure_code(self):
+        job = dict(check('Tests', conclusion='FAILURE'), databaseId=42)
+        with mock.patch.object(pr_next, 'gh', return_value='--- FAIL: test') as gh:
+            code, output = self.invoke(pr_next.assess(pull(checks=[job]), 7))
+        self.assertEqual(code, 1)
+        self.assertIn('--- FAIL: test', output)
+        gh.assert_called_once_with('api', 'repos/{owner}/{repo}/actions/jobs/42/logs')
 
 
 class ReplyTest(unittest.TestCase):
