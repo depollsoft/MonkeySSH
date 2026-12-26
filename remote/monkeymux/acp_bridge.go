@@ -1128,7 +1128,10 @@ func isAcpHangup(err error) bool {
 }
 
 func isAcpConnectionResetError(err error) bool {
-	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+	// macOS returns ENOTCONN on write to a Unix socket whose peer closed while
+	// the connection was still in the listen backlog or tearing down.
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ENOTCONN) {
 		return true
 	}
 	return runtime.GOOS == "windows" &&

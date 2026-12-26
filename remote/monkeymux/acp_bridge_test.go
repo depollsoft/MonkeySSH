@@ -665,6 +665,12 @@ func TestRequestAcpBridgeStopAndWaitRespectsLifetimeLock(t *testing.T) {
 			t.Fatalf("requestAcpBridgeStopAndWait = %v, want %v", err, errAcpBridgeStopTimeout)
 		}
 	})
+
+	t.Run("treats ENOTCONN on a closing listener as hangup", func(t *testing.T) {
+		if !isAcpHangup(&net.OpError{Op: "write", Net: "unix", Err: &os.SyscallError{Syscall: "write", Err: syscall.ENOTCONN}}) {
+			t.Fatal("expected ENOTCONN write error to count as an ACP bridge hangup")
+		}
+	})
 }
 
 func TestAcpStopWaitCommandWaitsForProviderExit(t *testing.T) {

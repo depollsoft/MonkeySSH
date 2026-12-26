@@ -972,6 +972,8 @@ class SSHClient {
     }
   }
 
+  final _sftpServer = SftpServerTraits();
+
   /// Open a new SFTP session. Returns a [SftpClient] that can be used to
   /// interact with the remote side.
   Future<SftpClient> sftp() async {
@@ -983,6 +985,7 @@ class SSHClient {
       channelController.channel,
       printDebug: printDebug,
       printTrace: printTrace,
+      server: _sftpServer,
     );
     unawaited(
       subsystemReply.then<void>(

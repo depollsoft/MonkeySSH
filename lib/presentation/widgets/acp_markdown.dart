@@ -326,13 +326,22 @@ class _AcpStreamingCodeBlock extends StatelessWidget {
   final ValueChanged<String>? onTapPath;
 
   @override
-  Widget build(BuildContext context) => AcpCodeBlock(
-    code: code,
-    language: language,
-    onCopy: onCopy,
-    onTapPath: onTapPath,
-    isStreaming: _AcpMarkdownStreamingScope.of(context),
-  );
+  Widget build(BuildContext context) {
+    final part = AcpCodeBlockSlice.maybeOf(context)?.part;
+    return Padding(
+      padding: EdgeInsets.only(
+        top: (part?.first ?? true) ? FluttyTheme.spacingSm : 0,
+        bottom: (part?.last ?? true) ? FluttyTheme.spacingSm : 0,
+      ),
+      child: AcpCodeBlock(
+        code: code,
+        language: language,
+        onCopy: onCopy,
+        onTapPath: onTapPath,
+        isStreaming: _AcpMarkdownStreamingScope.of(context),
+      ),
+    );
+  }
 }
 
 class _AcpCodeBlockBuilder extends MarkdownElementBuilder {
@@ -366,14 +375,11 @@ class _AcpCodeBlockBuilder extends MarkdownElementBuilder {
     if (code.endsWith('\n')) {
       code = code.substring(0, code.length - 1);
     }
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: FluttyTheme.spacingSm),
-      child: _AcpStreamingCodeBlock(
-        code: code,
-        language: language,
-        onCopy: onCopy,
-        onTapPath: onTapPath,
-      ),
+    return _AcpStreamingCodeBlock(
+      code: code,
+      language: language,
+      onCopy: onCopy,
+      onTapPath: onTapPath,
     );
   }
 }

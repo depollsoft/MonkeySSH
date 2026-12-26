@@ -77,6 +77,9 @@ const _videoPreviewCacheDirectoryName = 'monkeyssh-sftp-video-preview';
 const _videoPreviewProgressByteInterval = 512 * 1024;
 const _videoPreviewProgressInterval = Duration(milliseconds: 50);
 
+/// A lookup of [path] sent before the browser was ready to use it.
+typedef _EarlyStat = ({String path, Future<SftpFileAttrs> attrs});
+
 enum _LocalFileExport { cancelled, saved, shared }
 
 // Buffer small dart:io read chunks (typically 64 KiB) before crossing the
@@ -603,9 +606,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         return;
       }
       pendingSftp = sftp;
-      final initialPath = await withSftpOperationTimeout(
+      final initialDirectory = withSftpOperationTimeout(
         remoteFileService.resolveInitialDirectory(sftp),
       );
+      final earlyStat = initial ? _statPendingAbsolutePath(sftp) : null;
+      final initialPath = await initialDirectory;
       if (!mounted) {
         return;
       }
@@ -618,7 +623,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       final requestedPath = _pendingInitialPath;
       if (requestedPath != null) {
         _pendingInitialPath = null;
-        await _openRequestedPath(requestedPath);
+        await _openRequestedPath(requestedPath, earlyStat: earlyStat);
         return;
       }
       final request = ++_directoryRequest;
@@ -643,6 +648,22 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
       _handleConnectFailure(e, pendingSftp, session);
     }
+  }
+
+  /// Looks up the pending path without waiting for the home directory, which
+  /// only `~` needs.
+  ///
+  /// Call this after asking for the home directory. OpenSSH up to 10.6 sends
+  /// that answer before it starts on the path, but later versions may hold it
+  /// until the path is looked up, so a hung mount can fail the connection.
+  /// Retry therefore asks one at a time, which names the path that hangs.
+  _EarlyStat? _statPendingAbsolutePath(SftpClient sftp) {
+    final path = normalizeSftpAbsolutePath(_pendingInitialPath);
+    if (path == null || path == '/') {
+      return null;
+    }
+    // Nothing awaits this if the connection fails or the path changes.
+    return (path: path, attrs: sftp.stat(path)..ignore());
   }
 
   Future<SftpClient> _openSftpClient(SshSession session) async {
@@ -818,7 +839,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     });
 
     try {
-      final items = await listSftpDirectoryWithProgressTimeout(_sftp!, path);
+      final items = await listSftpDirectoryWithProgressTimeout(
+        _sftp!,
+        path,
+        stillWanted: () => mounted && request == _directoryRequest,
+      );
       if (!mounted || request != _directoryRequest) {
         return false;
       }
@@ -1056,7 +1081,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     };
   }
 
-  Future<bool> _openRequestedPath(String requestedPath) async {
+  Future<bool> _openRequestedPath(
+    String requestedPath, {
+    _EarlyStat? earlyStat,
+  }) async {
     final request = ++_directoryRequest;
     final homeDirectory = await _resolveHomeDirectoryPath();
     if (!mounted || request != _directoryRequest) {
@@ -1074,8 +1102,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return false;
     }
 
+    final pendingStat = earlyStat?.path == normalizedPath
+        ? earlyStat?.attrs
+        : null;
     if (widget.openInEditor && !_isSelectionMode) {
-      return _openRequestedPathInEditor(normalizedPath, request);
+      return _openRequestedPathInEditor(
+        normalizedPath,
+        request,
+        pendingStat: pendingStat,
+      );
     }
 
     if (normalizedPath == '/') {
@@ -1104,8 +1139,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     late final SftpFileAttrs requestedPathStat;
     try {
-      requestedPathStat = await sftp
-          .stat(normalizedPath)
+      requestedPathStat = await (pendingStat ?? sftp.stat(normalizedPath))
           .timeout(_requestedPathLookupTimeout);
     } on TimeoutException {
       if (!mounted || request != _directoryRequest) {
@@ -1256,8 +1290,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   Future<bool> _openRequestedPathInEditor(
     String normalizedPath,
-    int request,
-  ) async {
+    int request, {
+    Future<SftpFileAttrs>? pendingStat,
+  }) async {
     final sftp = _sftp;
     if (sftp == null) {
       _closeRequestedPathWithError('Could not open "$normalizedPath" in SFTP');
@@ -1280,9 +1315,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     SftpFileAttrs? existingStat;
     try {
-      existingStat = await sftp
-          .stat(normalizedPath)
-          .timeout(_requestedPathLookupTimeout);
+      existingStat = await (pendingStat ?? sftp.stat(normalizedPath)).timeout(
+        _requestedPathLookupTimeout,
+      );
     } on TimeoutException {
       if (!mounted || request != _directoryRequest) {
         return false;

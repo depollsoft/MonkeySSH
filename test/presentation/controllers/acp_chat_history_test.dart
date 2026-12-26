@@ -1305,6 +1305,294 @@ void main() {
     Iterable<AcpSubagentTranscriptEntry> subagents() =>
         view().entries.whereType<AcpSubagentTranscriptEntry>();
 
+    test(
+      'a continued message keeps its live place until the launch loads',
+      () async {
+        startLongSubagent();
+        view();
+        await settle();
+        final [update] = host.addSubagentAnswer(
+          title: 'Scout',
+          answer: 'Found 39',
+        );
+        comes([
+          {
+            ...update,
+            'content': {'type': 'text', 'text': ' more'},
+          },
+        ]);
+        liveTurn();
+
+        final tail = rowsOf(view());
+        expect(tail, [
+          ...turns(23, 28),
+          'AcpSubagentTranscriptEntry',
+          ...turns(28, 29),
+        ]);
+        // The next page holds the start of this message but not the launch.
+        reads(tail.first, nearStart: true);
+        await settle();
+        expect(rowsOf(view()), [...turns(20, 23), ...tail]);
+        expect(describe(subagents().single.entries.single), 'Found 39 more');
+
+        for (var asked = 0; asked < 20 && view().hasEarlier; asked++) {
+          reads(rowsOf(view()).first, nearStart: true);
+          await settle();
+        }
+        final scout = subagents().single;
+        expect(view().entries.indexOf(scout), turns(0, 20).length);
+        expect(scout.entries, hasLength(answers));
+        expect(describe(scout.entries.last), 'Found 39 more');
+      },
+    );
+
+    test(
+      'the oldest partial page keeps live updates and page-only output',
+      () async {
+        start(
+          turns: 10,
+          then: (host) {
+            host
+              ..addSubagentAnswer(title: 'Scout', answer: 'Started')
+              ..addSubagentAnswer(title: 'Other', answer: 'Only in history')
+              ..complete = false;
+            for (var i = 0; i < 5; i++) {
+              host.addTurn();
+            }
+          },
+        );
+        view();
+        await settle();
+        final [update] = host.addSubagentAnswer(
+          title: 'Scout',
+          answer: 'Started',
+        );
+        comes([
+          {
+            ...update,
+            'content': {'type': 'text', 'text': ' and finished'},
+          },
+        ]);
+        liveTurn();
+        for (var asked = 0; asked < 10 && view().hasEarlier; asked++) {
+          reads(rowsOf(view()).first, nearStart: true);
+          await settle();
+        }
+        expect(view().needsAgent, isTrue);
+        final agents = subagents().toList();
+        expect(agents.map((agent) => agent.sessionId), ['Other', 'Scout']);
+        expect(describe(agents.first.entries.single), 'Only in history');
+        expect(describe(agents.last.entries.single), 'Started and finished');
+        expect(view().entries.indexOf(agents.last), turns(0, 15).length + 1);
+      },
+    );
+
+    test(
+      'loading history keeps child output before the first live prompt',
+      () async {
+        start(
+          turns: 20,
+          liveTurns: 6,
+          liveMaxEntries: 16,
+          then: (host) {
+            host.addSubagentAnswer(title: 'Scout', answer: 'Visible');
+            for (var i = 0; i < 5; i++) {
+              host.addTurn();
+            }
+          },
+        );
+        expect(describe(subagents().single.entries.single), 'Visible');
+        await settle();
+        reads('Prompt 20', nearStart: true);
+        await settle();
+        expect(describe(subagents().single.entries.single), 'Visible');
+        expect(rowsOf(view()).where((row) => row == 'Prompt 20'), hasLength(1));
+        liveTurn();
+        expect(describe(subagents().single.entries.single), 'Visible');
+        expect(rowsOf(view()).last, 'Answer 25');
+      },
+    );
+
+    test(
+      'a full live buffer keeps the order of rows overlapping a page',
+      () async {
+        start(
+          turns: 20,
+          liveTurns: 68,
+          liveMaxEntries: 202,
+          then: (host) {
+            host.addSubagentAnswer(title: 'Scout', answer: 'Visible');
+            for (var i = 0; i < 67; i++) {
+              host.addTurn();
+            }
+          },
+        );
+        // The anchor skips the first ten live rows to survive a trim.
+        final tail = rowsOf(view());
+        expect(tail.first, 'AcpSubagentTranscriptEntry');
+        await settle();
+        reads('Prompt 20', nearStart: true);
+        await settle();
+        expect(rowsOf(view()), hasLength(greaterThan(tail.length)));
+        for (var i = 0; i < 6; i++) {
+          if (i > 0) liveTurn();
+          final rows = rowsOf(view());
+          expect(rows.skip(rows.indexOf(tail.first)), [
+            ...tail,
+            ...turns(87, 87 + i),
+          ]);
+        }
+      },
+    );
+
+    test('a restarted child message stays after a shared main reply', () async {
+      start(
+        turns: 20,
+        liveTurns: 68,
+        liveMaxEntries: 203,
+        then: (host) {
+          host
+            ..addSubagentAnswer(title: 'Scout', answer: 'Part')
+            ..addTurn()
+            ..addSubagentAnswer(title: 'Scout', answer: 'Part');
+          for (var i = 0; i < 67; i++) {
+            host.addTurn();
+          }
+        },
+      );
+      final tail = rowsOf(view());
+      expect(tail.take(2), ['Answer 20', 'AcpSubagentTranscriptEntry']);
+      await settle();
+      reads('Answer 20', nearStart: true);
+      await settle();
+      for (var i = 0; i < 5; i++) {
+        if (i > 0) liveTurn();
+        final rows = rowsOf(view());
+        expect(rows.skip(rows.indexOf(tail.first)).take(2), tail.take(2));
+        expect(subagents(), hasLength(1));
+      }
+    });
+
+    test(
+      'an overlap keeps a local answer before the next child reply',
+      () async {
+        start();
+        live = domain.AcpTimelineBuilder()
+          ..appendQuestionResponse([
+            (question: 'Where?', answer: 'Here', note: null),
+          ], childSessionId: 'Scout');
+        comes([
+          ...host.addSubagentAnswer(title: 'Scout', answer: 'Understood'),
+          ...host.addTurn(),
+        ]);
+        view();
+        await settle();
+        reads('Prompt 40', nearStart: true);
+        await settle();
+        final scout = subagents().single;
+        final window = history.subagent(scout.launchToolCallId)!;
+        for (final agent in [scout, window(session)!]) {
+          expect(agent.entries, [
+            isA<AcpQuestionResponseEntry>(),
+            isA<AcpAssistantMessageEntry>(),
+          ]);
+        }
+      },
+    );
+
+    test('a local child answer stays above an anonymous main reply', () async {
+      const reply = {
+        'sessionUpdate': 'agent_message_chunk',
+        'content': {'type': 'text', 'text': 'Main reply without an id'},
+      };
+      start(then: (host) => host.replaceUpdate(119, reply));
+      live = domain.AcpTimelineBuilder()
+        ..appendQuestionResponse([
+          (question: 'Where?', answer: 'Here', note: null),
+        ], childSessionId: 'Scout');
+      comes([reply, ...host.addTurn()]);
+      final tail = rowsOf(view());
+      await settle();
+      reads('Prompt 40', nearStart: true);
+      await settle();
+      final rows = rowsOf(view());
+      expect(rows.skip(rows.length - tail.length), tail);
+    });
+
+    test(
+      'a late completion leaves the newest child reply last in its window',
+      () async {
+        const tool = {
+          '_child': 'Scout',
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'inspect',
+          'title': 'Inspect',
+          'status': 'in_progress',
+        };
+        start(
+          turns: 10,
+          then: (host) {
+            host
+              ..replaceUpdate(29, tool)
+              ..addSubagentAnswer(title: 'Scout', answer: 'Archived');
+            for (var i = 0; i < 5; i++) {
+              host.addTurn();
+            }
+          },
+        );
+        view();
+        await settle();
+        reads('Prompt 10', nearStart: true);
+        await settle();
+        comes([
+          ...host.addSubagentAnswer(title: 'Scout', answer: 'Newest'),
+          {...tool, 'status': 'completed'},
+        ]);
+        final window = history.subagent(domain.acpChildGroup('Scout'))!;
+        final entries = window(session)!.entries;
+        expect(entries.map(describe), ['Inspect', 'Archived', 'Newest']);
+        expect(
+          (entries.first as AcpToolCallEntry).toolCall.status,
+          AcpToolStatus.completed,
+        );
+      },
+    );
+
+    test('history inside a nested worker holds its launch in place', () async {
+      const launch = {
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'nested',
+        'title': 'Nested worker',
+        '_meta': {'parentToolCallId': 'outer', 'subagent': true},
+      };
+      start(
+        turns: 8,
+        then: (host) {
+          host
+            ..complete = false
+            ..replaceUpdate(3, launch)
+            ..replaceUpdate(4, {
+              'sessionUpdate': 'agent_message_chunk',
+              'messageId': 'child',
+              'content': {'type': 'text', 'text': 'In history'},
+              '_meta': {'parentToolCallId': 'nested'},
+            });
+        },
+      );
+      view();
+      await settle();
+      comes([
+        {...launch, 'status': 'completed'},
+      ]);
+      reads('Prompt 3', nearStart: true);
+      await settle();
+      expect(view().needsAgent, isTrue);
+      final outer = subagents().single;
+      expect(view().entries.indexOf(outer), 3);
+      final worker = outer.entries.single as AcpSubagentTranscriptEntry;
+      expect(describe(worker.entries.single), 'In history');
+    });
+
     test('is shown where it started, with all of its work', () async {
       startLongSubagent();
       view();
