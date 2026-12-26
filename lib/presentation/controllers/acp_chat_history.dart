@@ -975,7 +975,7 @@ class AcpChatHistory extends ChangeNotifier {
       );
     }
     var entries = _paged;
-    final livePlaces = _atStart ? null : <int>{};
+    final livePlaces = _atStart && !startsMidway ? null : <int>{};
     if (_joined) {
       final start = math.max(
         0,
@@ -1176,8 +1176,18 @@ class AcpChatHistory extends ChangeNotifier {
         else if (entry case domain.AcpActivityRecord(kind: 'child', :final id))
           domain.acpChildGroup(id): domain.acpTimelineEntryOwner(entry),
     };
+    // The oldest page may itself start midway through a conversation.
+    // Keep groups with page-only history there, in their original order.
+    // Groups consisting solely of live continuations keep their live slots.
+    final pageOnly = <String>{
+      if (_atStart)
+        for (var i = 0; i < _paged.length; i++)
+          if (!livePlaces.contains(i))
+            ?domain.acpTimelineEntryOwner(entries[i]),
+    };
     bool isHere(domain.AcpTimelineEntry entry) {
       var owner = domain.acpTimelineEntryOwner(entry);
+      if (pageOnly.contains(owner)) return true;
       for (var depth = 0; owner != null && depth < 32; depth++) {
         if (!owners.containsKey(owner)) return false;
         owner = owners[owner];

@@ -1791,17 +1791,23 @@ List<AcpTimelineEntry> _nestSubagentEntries(
   ];
   if (childrenByParent.isEmpty) return grouped;
 
-  // Retained launches have already claimed their children. Where a long
-  // chat has lost a launch, put the row at its first remaining child entry
-  // so it doesn't push newer replies off screen.
-  final result = <AcpTimelineEntry>[];
-  var nextRoot = 0;
-  for (final entry in source) {
-    final parent = entry.parentToolCallId;
-    if (parent == null || parent.isEmpty) {
-      result.add(grouped[nextRoot++]);
-      continue;
-    }
+  // A nested launch may follow its output when history overlaps live
+  // updates. Group from the missing outer launches first, so the nested
+  // ones can claim all their output. Only cycles or the depth limit can
+  // leave groups for the second pass.
+  final nested = <String>{
+    for (final children in childrenByParent.values)
+      for (final child in children)
+        if (_groupId(child) case final id?
+            when childrenByParent.containsKey(id))
+          id,
+  };
+  final orphans = <String, AcpSubagentTranscriptEntry>{};
+  for (final parent in [
+    for (final id in childrenByParent.keys)
+      if (!nested.contains(id)) id,
+    ...nested,
+  ]) {
     final orphaned = childrenByParent.remove(parent);
     if (orphaned != null && orphaned.isNotEmpty) {
       final childId = d.acpChildSessionId(parent);
@@ -1838,32 +1844,40 @@ List<AcpTimelineEntry> _nestSubagentEntries(
         owner: null,
         entries: nestedEntries,
       );
-      result.add(
-        AcpSubagentTranscriptEntry(
-          id: 'subagent-orphan-$parent',
-          launchToolCallId: parent,
-          anchorEntryId: entry.id,
-          sessionId: childId,
-          toolActivity: liveActivity[parent],
-          agentLabel: runtime.agentLabel,
-          agentProviderId: runtime.agentProviderId,
-          modelLabel: runtime.modelLabel,
-          owner: label == null
-              ? null
-              : AcpStatusEntry(
-                  id: 'retained-$parent',
-                  message: label.name,
-                  subagentStatus: status,
-                  subagentDescription: label.role,
-                  detail: [status, label.role].nonNulls.join(' · '),
-                  stop: acpSubagentStop(child),
-                ),
-          entries: [?initialPrompt, ...nestedEntries],
-        ),
+      orphans[parent] = AcpSubagentTranscriptEntry(
+        id: 'subagent-orphan-$parent',
+        launchToolCallId: parent,
+        anchorEntryId: orphaned.first.id,
+        sessionId: childId,
+        toolActivity: liveActivity[parent],
+        agentLabel: runtime.agentLabel,
+        agentProviderId: runtime.agentProviderId,
+        modelLabel: runtime.modelLabel,
+        owner: label == null
+            ? null
+            : AcpStatusEntry(
+                id: 'retained-$parent',
+                message: label.name,
+                subagentStatus: status,
+                subagentDescription: label.role,
+                detail: [status, label.role].nonNulls.join(' · '),
+                stop: acpSubagentStop(child),
+              ),
+        entries: [?initialPrompt, ...nestedEntries],
       );
     }
   }
-  return result;
+
+  // Each missing launch gets one row at its first remaining update,
+  // leaving newer replies at the bottom of the conversation.
+  var nextRoot = 0;
+  return [
+    for (final entry in source)
+      if (entry.parentToolCallId?.isNotEmpty != true)
+        grouped[nextRoot++]
+      else
+        ?orphans.remove(entry.parentToolCallId),
+  ];
 }
 
 /// Returns the [d.AcpTimelineEntry.order] of the message that should render as

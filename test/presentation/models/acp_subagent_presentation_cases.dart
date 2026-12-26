@@ -349,6 +349,28 @@ void registerAcpSubagentPresentationTests() {
       }
     });
 
+    test('a nested launch after its output still owns it when the outer launch is missing', () {
+      final builder = AcpTimelineBuilder()
+        ..apply(
+          const AcpToolCallUpdate(toolCallId: 'read', title: 'Read notes'),
+          childSessionId: 'inner',
+        )
+        ..apply(
+          AcpActivityUpdate({
+            'sessionUpdate': 'subagent_update',
+            'sessionId': 'inner',
+            'title': 'Worker',
+          }),
+          childSessionId: 'outer',
+        );
+      final rows = mapAcpSessionTimeline(_session(builder.snapshot()));
+      final outer = rows.single as p.AcpSubagentTranscriptEntry;
+      expect(outer.sessionId, 'outer');
+      final worker = outer.entries.single as p.AcpSubagentTranscriptEntry;
+      expect(worker.title, 'Worker');
+      expect(worker.entries.single, isA<p.AcpToolCallEntry>());
+    });
+
     test('finds a child announcement, including a nested one', () {
       final builder = AcpTimelineBuilder()
         ..apply(

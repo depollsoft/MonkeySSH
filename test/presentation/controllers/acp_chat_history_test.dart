@@ -1346,6 +1346,47 @@ void main() {
       },
     );
 
+    test(
+      'the oldest partial page keeps live updates and page-only output',
+      () async {
+        start(
+          turns: 10,
+          then: (host) {
+            host
+              ..addSubagentAnswer(title: 'Scout', answer: 'Started')
+              ..addSubagentAnswer(title: 'Other', answer: 'Only in history')
+              ..complete = false;
+            for (var i = 0; i < 5; i++) {
+              host.addTurn();
+            }
+          },
+        );
+        view();
+        await settle();
+        final [update] = host.addSubagentAnswer(
+          title: 'Scout',
+          answer: 'Started',
+        );
+        comes([
+          {
+            ...update,
+            'content': {'type': 'text', 'text': ' and finished'},
+          },
+        ]);
+        liveTurn();
+        for (var asked = 0; asked < 10 && view().hasEarlier; asked++) {
+          reads(rowsOf(view()).first, nearStart: true);
+          await settle();
+        }
+        expect(view().needsAgent, isTrue);
+        final agents = subagents().toList();
+        expect(agents.map((agent) => agent.sessionId), ['Other', 'Scout']);
+        expect(describe(agents.first.entries.single), 'Only in history');
+        expect(describe(agents.last.entries.single), 'Started and finished');
+        expect(view().entries.indexOf(agents.last), turns(0, 15).length + 1);
+      },
+    );
+
     test('is shown where it started, with all of its work', () async {
       startLongSubagent();
       view();
