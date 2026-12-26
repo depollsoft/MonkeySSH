@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
@@ -766,7 +765,7 @@ Future<void> _applyAppleDatabaseFilePolicy(
   Directory databaseDirectory,
   File databaseFile,
 ) async {
-  if (kIsWeb || !(Platform.isIOS || Platform.isMacOS)) {
+  if (!(Platform.isIOS || Platform.isMacOS)) {
     return;
   }
 
@@ -796,22 +795,10 @@ Future<void> _moveFileWithFallback(File source, File destination) async {
   }
 }
 
-@visibleForTesting
-/// Whether the database may safely open in a background isolate.
-bool shouldOpenDatabaseInBackground({
-  required bool isWeb,
-  required bool isIOS,
-  required bool isMacOS,
-}) => !isWeb && !isIOS && !isMacOS;
-
 LazyDatabase _openConnection(Future<File> databaseFileFuture) =>
     LazyDatabase(() async {
       final file = await databaseFileFuture;
-      if (!shouldOpenDatabaseInBackground(
-        isWeb: kIsWeb,
-        isIOS: !kIsWeb && Platform.isIOS,
-        isMacOS: !kIsWeb && Platform.isMacOS,
-      )) {
+      if (Platform.isIOS || Platform.isMacOS) {
         return NativeDatabase(file);
       }
       return NativeDatabase.createInBackground(file);

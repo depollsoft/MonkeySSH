@@ -20,43 +20,6 @@ void main() {
     await db.close();
   });
 
-  group('database open strategy', () {
-    test('uses background opening only for non-Apple native platforms', () {
-      expect(
-        shouldOpenDatabaseInBackground(
-          isWeb: false,
-          isIOS: false,
-          isMacOS: false,
-        ),
-        isTrue,
-      );
-      expect(
-        shouldOpenDatabaseInBackground(
-          isWeb: false,
-          isIOS: true,
-          isMacOS: false,
-        ),
-        isFalse,
-      );
-      expect(
-        shouldOpenDatabaseInBackground(
-          isWeb: false,
-          isIOS: false,
-          isMacOS: true,
-        ),
-        isFalse,
-      );
-      expect(
-        shouldOpenDatabaseInBackground(
-          isWeb: true,
-          isIOS: false,
-          isMacOS: false,
-        ),
-        isFalse,
-      );
-    });
-  });
-
   group('Database storage path', () {
     Future<void> noOpFilePolicy(
       Directory databaseDirectory,
