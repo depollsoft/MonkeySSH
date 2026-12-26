@@ -156,6 +156,7 @@ import '../widgets/keyboard_toolbar.dart';
 import '../widgets/monkey_terminal_view.dart';
 import '../widgets/monkeymux_offer_sheet.dart';
 import '../widgets/monkeymux_recovery_dialog.dart';
+import '../widgets/mux_inbox.dart';
 import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/premium_access.dart';
 import '../widgets/premium_badge.dart';

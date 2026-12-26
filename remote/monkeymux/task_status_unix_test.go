@@ -1,0 +1,130 @@
+//go:build !windows
+
+package main
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+)
+
+func TestTaskStatusTerminal(t *testing.T) {
+	server, socket := startOrchestratorTestServer(t, "task-terminal")
+	window, err := server.createWindow(createWindowOptions{name: "primary", args: []string{"/bin/sh"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newOrchestratorClient(socket, "task-terminal", window.id, window.envToken)
+	for _, arg := range []string{
+		`{}`, `{"status":"done"}`, `{"status":"settled"}`,
+		`{"status":"settled","complete":true,"merged":true}`,
+		`{"status":"settled","complete":true,"no_follow_up":true}`,
+		`{"status":"settled","merged":true,"no_follow_up":true}`,
+		`{"status":"watching","window":"active"}`, `{"status":"watching","workspace":"task-terminal"}`,
+	} {
+		if result := client.callTool(t.Context(), "report_task_status", json.RawMessage(arg)); !result.IsError {
+			t.Errorf("accepted invalid report %s", arg)
+		}
+	}
+	stale := newOrchestratorClient(socket, "task-terminal", window.id, "expired")
+	if result := stale.callTool(t.Context(), "report_task_status", json.RawMessage(`{"status":"in_progress"}`)); !result.IsError {
+		t.Fatal("fell back to a window number")
+	}
+	for _, status := range []string{"in_progress", "watching", "needs_input", "settled"} {
+		req := map[string]any{"status": status}
+		if status == "settled" {
+			req["complete"], req["merged"], req["no_follow_up"] = true, true, true
+		}
+		callOrchestratorToolJSON(t, client, "report_task_status", req)
+		got := server.snapshot(window)
+		if got.TaskStatus != status || (got.SettledAt != 0) != (status == "settled") {
+			t.Fatalf("bad task state %+v", got)
+		}
+	}
+	listed := callOrchestratorToolJSON(t, client, "list_windows", map[string]any{})["windows"].([]any)[0].(map[string]any)
+	if listed["taskStatus"] != "settled" || listed["status"] == "settled" {
+		t.Fatalf("lost independent status: %+v", listed)
+	}
+	server.expireSettledTasks(time.Now().Add(4 * 24 * time.Hour))
+	if len(server.snapshots()) != 1 {
+		t.Fatal("expired a shell")
+	}
+	for _, input := range []string{"\x1b[I", "\x1b[O", "\x1b[<64;1;1M"} {
+		if taskInputResumes([]byte(input)) {
+			t.Fatalf("passive input %q resumed a task", input)
+		}
+	}
+	if err := server.writeWindowInput(window.id, []byte("hello"), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := server.snapshot(window); got.TaskStatus != "" || got.SettledAt != 0 {
+		t.Fatalf("typed input did not clear status: %+v", got)
+	}
+}
+
+func TestTaskWakeDuringExpiryAndAfterNewReport(t *testing.T) {
+	s := newMuxServer("wake")
+	w := &muxWindow{id: "@1", nativeAcpBridgeID: "chat", closing: true, task: windowTask{Status: "settled"}}
+	s.windows = []*muxWindow{w}
+	wake := controlMessage{Type: "resume_task", BridgeID: "chat", TaskInput: 1}
+	client := &controlClient{}
+	s.handleTaskStatus(client, wake)
+	if w.task.Status != "" {
+		t.Fatal("prompt racing an idle stop was lost")
+	}
+	w.closing = false
+	w.task = windowTask{Status: "watching", Input: 1}
+	s.handleTaskStatus(client, wake)
+	if w.task.Status != "watching" {
+		t.Fatal("late wake undid a newer report")
+	}
+}
+
+func TestPendingTaskCannotSettle(t *testing.T) {
+	b := &acpBridge{}
+	if b.taskPendingLocked() {
+		t.Fatal("quiet bridge has pending work")
+	}
+	b.queues = map[string]*acpSessionQueue{"chat": {prompts: []*acpQueuedPrompt{{id: "next"}}}}
+	if !b.taskPendingLocked() {
+		t.Fatal("queued input didn't prevent settlement")
+	}
+	b.queues = nil
+	b.orchestratorWatches = &orchestratorWatchState{watches: map[string]*orchestratorActiveWatch{"watch": {}}}
+	if !b.taskPendingLocked() {
+		t.Fatal("pending watch didn't prevent settlement")
+	}
+}
+
+func TestSettledTerminalExpiry(t *testing.T) {
+	original := foregroundProcessGroupForWindow
+	t.Cleanup(func() { foregroundProcessGroupForWindow = original })
+	foregroundProcessGroupForWindow = func(w *muxWindow) int { return w.foregroundPid }
+	s := newMuxServer("expiry")
+	now := time.Now()
+	task := windowTask{Status: "settled", SessionID: "abc", SettledAt: now.Add(-settledRetention).Unix(), processGroup: 9}
+	w := &muxWindow{id: "@1", command: "codex", agentSessionID: "abc", foregroundPid: 9, task: task}
+	s.windows = []*muxWindow{w, {id: "@2", command: "zsh"}}
+	w.lastActivity = now
+	s.expireSettledTasks(now)
+	if w.closed {
+		t.Fatal("expired a busy window")
+	}
+	w.lastActivity = time.Time{}
+	w.foregroundPid = 10
+	s.expireSettledTasks(now)
+	if w.closed {
+		t.Fatal("expired a replacement process")
+	}
+	w.foregroundPid = 9
+	w.task = windowTask{Status: "watching"}
+	s.closeWindowIfCurrent(w.id, false, &taskExpiry{w, task, now})
+	if w.closed {
+		t.Fatal("expired a resumed conversation")
+	}
+	w.task = task
+	s.expireSettledTasks(now)
+	if !w.closed {
+		t.Fatal("settled terminal still open")
+	}
+}

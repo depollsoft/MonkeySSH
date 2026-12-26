@@ -759,6 +759,15 @@ Tools exposed by `monkeymux mcp`:
   and native ACP windows (in-flight turns, active subagents with names/states,
   current model/mode/config options, and pending permission/elicitation prompt
   details), plus optional output previews.
+- `report_task_status` to share the assignment's status in the caller's own
+  window. `list_windows` returns it as `taskStatus` alongside live `status`.
+  Use `in_progress` while doing the work, `watching` while monitoring checks,
+  review or a merge, and `needs_input` when the user must act. A finished
+  turn alone never settles a conversation. As your last tool call, use
+  `{"status":"settled","complete":true,"merged":true,"no_follow_up":true}`
+  only after verifying the entire assignment is done, the merge has landed
+  and nobody needs to act. The agent makes these assertions. MonkeyMux
+  does not contact the Git host to verify them.
 - `create_window` to open a terminal window (`kind: "terminal"`, default) or
   initialized native ACP window (`kind: "acp"`), in the background by default,
   with optional `yolo`, `resume_session` / `continue_last`, `model`, `mode`,
@@ -782,6 +791,19 @@ Tools exposed by `monkeymux mcp`:
   prompt when matched or timed out), and `notify_user` (explicit E2EE push
   notification to registered MonkeySSH devices, respecting per-device
   preferences, attendance suppression, and rate budgets).
+
+MonkeySSH folds **Settled** windows into a counted section, newest first.
+Use the inbox icon in a window list to switch on **Inbox view** for this
+device. It also folds background work into **Working**. A request, error,
+or new input brings a conversation back into view. Reading a chat leaves
+it settled. Arrange shows the underlying window order.
+
+MonkeyMux checks hourly for windows settled for at least 72 hours. It
+closes eligible windows through the normal close path, leaving the agent's
+saved history alone. Visible windows, busy chats, and terminals without a
+quiet, resumable agent in the original process group are protected. A
+new native prompt, queued message, steering input or terminal typing
+clears the report. A replacement agent starts with no report.
 
 MCP results identify workspaces with `workspace`, `workspaces`,
 `currentWorkspace` and `workspaceCreated`. The `sessionId` field and the

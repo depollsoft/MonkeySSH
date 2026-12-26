@@ -83,6 +83,9 @@ abstract final class SettingKeys {
   /// Ask before closing a tmux or MonkeyMux terminal window.
   static const confirmMuxWindowClose = 'confirm_mux_window_close';
 
+  /// Fold unattended work in MonkeyMux window lists.
+  static const muxInboxView = 'mux_inbox_view';
+
   /// Whether the large-screen mux sidebar stays expanded across connections
   /// and app runs.
   static const muxSidebarExpanded = 'mux_sidebar_expanded';
@@ -975,6 +978,12 @@ final confirmMuxWindowCloseNotifierProvider =
     NotifierProvider<ConfirmMuxWindowCloseNotifier, bool>(
       ConfirmMuxWindowCloseNotifier.new,
     );
+
+/// Whether the device's MonkeyMux lists fold work that needs no attention.
+final muxInboxViewProvider = _booleanSettingsProvider(
+  SettingKeys.muxInboxView,
+  defaultValue: false,
+);
 
 /// Notifier for large-screen mux sidebar expansion with optimistic updates
 /// and serialized persistence.

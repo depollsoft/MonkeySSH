@@ -144,6 +144,30 @@ TmuxWindow? activeTmuxWindow(Iterable<TmuxWindow> windows) {
   return null;
 }
 
+/// An agent's assessment of the assignment, independent of turn activity.
+enum MuxTaskStatus {
+  /// Carrying out the assignment.
+  inProgress,
+
+  /// Monitoring work such as a review or merge.
+  watching,
+
+  /// A person has a decision or action to take.
+  needsInput,
+
+  /// The agent confirmed completion, merge and no remaining follow-up.
+  settled;
+
+  /// Unknown values from newer helpers leave the window in the normal list.
+  static MuxTaskStatus? fromWire(Object? value) => switch (value) {
+    'in_progress' => inProgress,
+    'watching' => watching,
+    'needs_input' => needsInput,
+    'settled' => settled,
+    _ => null,
+  };
+}
+
 /// Represents a single window within a tmux session.
 @immutable
 class TmuxWindow {
@@ -182,6 +206,8 @@ class TmuxWindow {
     this.terminalProgress,
     this.programStatus,
     this.programStatusReporter = false,
+    this.taskStatus,
+    this.settledAtEpochSeconds,
     int? idleSeconds,
     this.lastActivityEpochSeconds,
     this.pendingNotifications = const [],
@@ -371,6 +397,12 @@ class TmuxWindow {
   /// as work. Plain tmux snapshots leave this false.
   final bool programStatusReporter;
 
+  /// Task status explicitly reported by the agent in this window.
+  final MuxTaskStatus? taskStatus;
+
+  /// When the agent settled this task, in server time.
+  final int? settledAtEpochSeconds;
+
   /// Progress to draw for this window: work a program reported through OSC
   /// 7501, otherwise its OSC 9;4 progress.
   ///
@@ -502,6 +534,8 @@ class TmuxWindow {
     terminalProgress: terminalProgress,
     programStatus: programStatus,
     programStatusReporter: programStatusReporter,
+    taskStatus: taskStatus,
+    settledAtEpochSeconds: settledAtEpochSeconds,
     idleSeconds: _snapshotIdleSeconds,
     lastActivityEpochSeconds: clearLastActivityEpochSeconds
         ? null
@@ -860,6 +894,8 @@ class TmuxWindow {
           terminalProgress == other.terminalProgress &&
           programStatus == other.programStatus &&
           programStatusReporter == other.programStatusReporter &&
+          taskStatus == other.taskStatus &&
+          settledAtEpochSeconds == other.settledAtEpochSeconds &&
           lastActivityEpochSeconds == other.lastActivityEpochSeconds &&
           _snapshotIdleSeconds == other._snapshotIdleSeconds &&
           listEquals(pendingNotifications, other.pendingNotifications);
@@ -899,6 +935,8 @@ class TmuxWindow {
     terminalProgress,
     programStatus,
     programStatusReporter,
+    taskStatus,
+    settledAtEpochSeconds,
     lastActivityEpochSeconds,
     _snapshotIdleSeconds,
     Object.hashAll(pendingNotifications),

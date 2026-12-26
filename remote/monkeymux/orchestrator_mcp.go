@@ -1125,6 +1125,7 @@ const orchestratorNewSessionGuidance = "A request for a “new session” is an 
 const orchestratorMcpInstructions = "A MonkeyMux workspace holds terminal and native chat windows. An agent session is a conversation in a window. " +
 	orchestratorNewSessionGuidance + "Use `create_workspace` only for a separate group of windows. " +
 	orchestratorDelegationGuidance + " " +
+	"Use report_task_status when your task changes phase. Only settle as your final tool call after verifying all work is complete, merged, and needs no user action. " +
 	"Use `monkeymux` to inspect workspaces and windows, see live agent progress " +
 	"(working, blocked on permission/input, done, error, or idle), launch coding agents or shells in terminal or " +
 	"native ACP chat windows, resume recent agent sessions, switch/rename/resize/close windows, configure ACP " +
@@ -1175,6 +1176,19 @@ var orchestratorWindowParamSchema = map[string]any{
 }
 
 var orchestratorMcpTools = []orchestratorMcpTool{
+	{
+		Name:  "report_task_status",
+		Title: "Report this conversation's task status",
+		Description: "Share your own taskStatus in the window list. Use in_progress while working, watching while monitoring checks, review or merge, and needs_input when the user must act. " +
+			"Use settled only as your last tool call when the entire assignment is complete, you verified the merge landed, and neither you nor the user has any follow-up. " +
+			"An idle turn, open PR or queued merge never qualifies. Settled windows fold away and close after three days unless work resumes.",
+		InputSchema: orchestratorObjectSchema([]string{"status"}, map[string]any{
+			"status":       map[string]any{"type": "string", "enum": []string{"in_progress", "watching", "needs_input", "settled"}},
+			"complete":     map[string]any{"type": "boolean", "description": "Required true for settled. All requested work and verification are complete."},
+			"merged":       map[string]any{"type": "boolean", "description": "Required true for settled. You verified all required changes are merged."},
+			"no_follow_up": map[string]any{"type": "boolean", "description": "Required true for settled. No action, decision, review or monitoring remains for anyone."},
+		}),
+	},
 	{
 		Name:  "list_workspaces",
 		Title: "List MonkeyMux workspaces",

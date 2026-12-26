@@ -136,6 +136,10 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Errorf("%s advertises a legacy workspace parameter", tool.Name)
 		}
 		switch tool.Name {
+		case "report_task_status":
+			if props["workspace"] != nil || props["window"] != nil {
+				t.Error("task status must only address the calling conversation")
+			}
 		case "list_workspaces", "list_available_agents", "list_recent_sessions":
 		default:
 			if props["workspace"] == nil {
@@ -156,7 +160,7 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Fatalf("tool %q missing object inputSchema", tool.Name)
 		}
 	}
-	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions"} {
+	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions", "report_task_status"} {
 		if descriptions[name] == "" {
 			t.Errorf("missing tool %s", name)
 		}

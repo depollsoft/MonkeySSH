@@ -538,6 +538,8 @@ type acpBridge struct {
 	boolOptionReports           map[acpSessionOptionID]acpBoolOptionReport
 	optionsUpdateCh             chan struct{}
 	orchestratorWatches         *orchestratorWatchState
+	taskTracked                 bool
+	taskInput                   uint64
 	customInstructions          *acpCustomInstructionsBridgeState
 	onSessionChange             func(sessionID string)
 	beginStopOnce               sync.Once
@@ -866,6 +868,10 @@ type acpBridgeCommandError struct {
 func (e *acpBridgeCommandError) Error() string { return e.message }
 
 func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
+	return requestIdleStop(id, sessionID, nil)
+}
+
+func requestIdleStop(id string, sessionID string, taskInput *uint64) error {
 	conn, err := dialAcpBridge(id)
 	if err != nil {
 		return err
@@ -874,12 +880,17 @@ func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
 	if err := conn.SetDeadline(time.Now().Add(acpRequestTimeout)); err != nil {
 		return err
 	}
-	if err := writeAcpWireFrame(conn, acpWireMessage{
+	msg := acpWireMessage{
 		Version:   acpBridgeProtocolVersion,
 		Type:      "command",
 		Command:   "stop-if-idle",
 		SessionID: strings.TrimSpace(sessionID),
-	}); err != nil {
+	}
+	if taskInput != nil {
+		// Older bridges must refuse rather than ignore the extra condition.
+		msg.Command, msg.Sequence = "stop-settled", *taskInput
+	}
+	if err := writeAcpWireFrame(conn, msg); err != nil {
 		return err
 	}
 	reply, err := readAcpWireFrame(bufio.NewReader(conn))
@@ -2726,6 +2737,7 @@ func (b *acpBridge) trackClientRequestFromClient(clientID string, envelope acpEn
 		}
 	}
 	if envelope.method == acpPromptMethod || envelope.method == acpSteeringMethod {
+		b.resumeTaskLocked()
 		// The device that sent it must not miss the reply for another's
 		// load.
 		b.shareLoadsLocked(acpSessionID(envelope.Params))
@@ -3377,6 +3389,7 @@ func (b *acpBridge) publishRouted(
 		// A subagent asks in its parent's chat, which is the chat a client
 		// shows and the one a notification is about.
 		if request, waits := b.push.attention[pendingID]; waits {
+			b.resumeTaskLocked()
 			if session := acpSessionID(envelope.Params); b.childSessionLocked(session) {
 				request.sessionRef = acpPushSessionIDRef(b.rootSessionIDLocked(session))
 				b.push.attention[pendingID] = request
@@ -3500,6 +3513,7 @@ func (b *acpBridge) publishRouted(
 						b.recordStoppingSessionLocked(effectiveSessionID)
 					}
 					if effectiveSessionID != b.sessionID {
+						b.resumeTaskLocked()
 						onSessionChange = b.onSessionChange
 						changedSessionID = effectiveSessionID
 					}
@@ -3960,6 +3974,10 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 		})
 		_ = conn.Close()
 		b.stop()
+	case "task-context":
+		b.handleTaskContext(conn, message)
+	case "stop-settled":
+		b.handleIdleStop(conn, message.SessionID, &message.Sequence)
 	case "stop-if-idle":
 		b.handleStopIfIdleCommand(conn, message.SessionID)
 	default:
@@ -5074,7 +5092,19 @@ func (b *acpBridge) busyReasonLocked(now time.Time) string {
 }
 
 func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID string) {
+	b.handleIdleStop(conn, requestedSessionID, nil)
+}
+
+func (b *acpBridge) handleIdleStop(conn net.Conn, requestedSessionID string, taskInput *uint64) {
 	b.mu.Lock()
+	if taskInput != nil && (!b.taskTracked || b.taskInput != *taskInput || requestedSessionID != b.sessionID ||
+		len(b.openSessions) > 1 || b.taskPendingLocked()) {
+		b.mu.Unlock()
+		_ = writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion, Type: "error", Error: "conversation is no longer settled",
+		})
+		return
+	}
 	if b.state != "running" {
 		b.mu.Unlock()
 		_ = writeAcpWireFrame(conn, acpWireMessage{

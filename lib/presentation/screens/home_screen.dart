@@ -40,6 +40,7 @@ import '../../domain/services/monkeymux_service.dart';
 import '../../domain/services/mux_session_end_holds.dart';
 import '../../domain/services/remote_multiplexer_service.dart';
 import '../../domain/services/secure_transfer_service.dart';
+import '../../domain/services/settings_service.dart' show muxInboxViewProvider;
 import '../../domain/services/socks_browser_store_service.dart';
 import '../../domain/services/ssh_service.dart';
 import '../../domain/services/telemetry_service.dart';
@@ -77,6 +78,7 @@ import '../widgets/key_details_sheet.dart';
 import '../widgets/keyboard_list_navigation.dart';
 import '../widgets/library_panel.dart';
 import '../widgets/mono_header_title.dart';
+import '../widgets/mux_inbox.dart';
 import '../widgets/mux_window_layout_controls.dart';
 import '../widgets/mux_window_status_badge.dart' show statusPillIconSize;
 import '../widgets/panel_header.dart';
@@ -3926,12 +3928,37 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       ref.watch(monetizationStateProvider),
     );
     final totalWindowCount = entries.length;
+    final monkeyMux = _badge.muxBackend == RemoteMuxBackend.monkeyMux;
+    final inbox = MuxInbox<ConnectionWindowEntry>(
+      enabled: monkeyMux && _expanded && ref.watch(muxInboxViewProvider),
+    );
     final folders = acpWindowFolderLabels([
       if (_expanded)
         for (final entry in entries)
           if (entry.session case final session?)
             (session, entry.window?.agentSessionDisplayTitle),
     ]);
+    bool isSelected(ConnectionWindowEntry entry) => entry.session != null
+        ? entry.session!.key == selectedChat
+        : isMuxWindowSelectedHere(entry.window!, selectedChat);
+    Widget row(ConnectionWindowEntry entry) => _buildWindowRow(
+      entry,
+      folders[entry.session?.key],
+      selected: isSelected(entry),
+    );
+    final visible = [
+      if (_expanded)
+        for (final entry in entries)
+          if (inbox.keep(
+            entry,
+            window: entry.window,
+            session: entry.session,
+            bridge: entry.bridge,
+            reason: entry.reason,
+            selected: isSelected(entry),
+          ))
+            entry,
+    ];
     // Blocked agents and program-reported alerts; warnings stay in the rows.
     final alerts = [
       for (final entry in entries)
@@ -3971,6 +3998,7 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                           ),
                         ),
                       ),
+                      if (_expanded && monkeyMux) const MuxInboxButton(),
                       if (alerts.isNotEmpty) ...[
                         const SizedBox(width: 6),
                         _buildAttentionCount(theme, alerts),
@@ -3998,23 +4026,15 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
                   type: MaterialType.transparency,
                   child: Column(
                     children: [
-                      for (final (i, entry) in entries.indexed) ...[
+                      for (final (i, entry) in visible.indexed) ...[
                         if (i > 0 &&
-                            entries[i - 1].window?.isPinned == true &&
+                            visible[i - 1].window?.isPinned == true &&
                             entry.window != null &&
                             !entry.window!.isPinned)
                           buildMuxPartitionDivider(theme),
-                        _buildWindowRow(
-                          entry,
-                          folders[entry.session?.key],
-                          selected: entry.session != null
-                              ? entry.session!.key == selectedChat
-                              : isMuxWindowSelectedHere(
-                                  entry.window!,
-                                  selectedChat,
-                                ),
-                        ),
+                        row(entry),
                       ],
+                      ...inbox.sections(row),
                     ],
                   ),
                 ),
@@ -4824,7 +4844,9 @@ class _TmuxConnectionBadgeState extends ConsumerState<_TmuxConnectionBadge> {
       key: ValueKey(entry.identity),
       inBar: true,
       presentation: presentation,
-      connectionStatus: ConnectionWindowStatusChip(entry: entry),
+      connectionStatus:
+          muxTaskBadge(context, window, session, reason: entry.reason) ??
+          ConnectionWindowStatusChip(entry: entry),
       canEditLayout: canEdit,
       onTogglePin: canEdit ? () => unawaited(_togglePin(window)) : null,
       onTap: key == null

@@ -123,6 +123,8 @@ func (c *orchestratorClient) callTool(
 		return c.toolListAvailableAgents(ctx)
 	case "list_recent_sessions":
 		return c.toolListRecentSessions(ctx, rawArgs)
+	case "report_task_status":
+		return c.toolReportTaskStatus(ctx, rawArgs)
 	case "list_windows":
 		return c.toolListWindows(ctx, rawArgs)
 	case "create_window":
@@ -387,6 +389,7 @@ type orchestratorAcpSummary struct {
 }
 
 type orchestratorWindowInfo struct {
+	TaskStatus         string                  `json:"taskStatus,omitempty"`
 	ID                 string                  `json:"id"`
 	Index              int                     `json:"index"`
 	Name               string                  `json:"name"`
@@ -549,6 +552,7 @@ func classifyOrchestratorWindowWithMeta(
 	notifications := decodeWindowNotifications(w.Notifications)
 
 	info := orchestratorWindowInfo{
+		TaskStatus:         w.TaskStatus,
 		ID:                 w.ID,
 		Index:              w.Index,
 		Name:               w.Name,
