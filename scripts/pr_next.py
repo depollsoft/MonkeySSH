@@ -186,8 +186,26 @@ def ci_state(pr: dict, now: datetime) -> tuple[str, list[dict]]:
     if 'attemptJobs' in pr:
         jobs = pr['attemptJobs']
         started = pr['attemptStart']
-    if 'ready-for-ci' in [label['name'] for label in pr['labels']['nodes']] and (
-            not jobs or started < asked):
+    # The label disappears as soon as the independent cleanup job starts.
+    # It identifies a requested run even before its validation jobs appear,
+    # but its outcome never counts toward the gate.
+    labeled = any(label['name'] == 'ready-for-ci' for label in pr['labels']['nodes'])
+    cleanups = [
+        run for job in pr['checks']
+        if job['name'] == 'Clear ready-for-ci label' and job['conclusion'] != 'SKIPPED'
+        and (run := (job.get('checkSuite') or {}).get('workflowRun')) and run['workflow']['name'] == 'CI'
+    ]
+    latest = max(cleanups, key=lambda r: (r['createdAt'], r['databaseId']), default=None)
+    if latest and latest['createdAt'] >= asked:
+        requested = latest['createdAt']
+        current = jobs[0].get('checkSuite', {}).get('workflowRun') if jobs else None
+        if not jobs or started < requested or (
+                current and current['createdAt'] == requested and current['databaseId'] < latest['databaseId']
+                and started <= requested):
+            if now - datetime.fromisoformat(requested.replace('Z', '+00:00')) <= LABEL_PATIENCE:
+                return 'about to start', []
+            return ('did not start' if labeled else 'not started'), []
+    if labeled and (not jobs or started < asked):
         stuck = asked and now - datetime.fromisoformat(asked.replace('Z', '+00:00')) > LABEL_PATIENCE
         return 'did not start' if stuck else 'about to start', []
     failed = [job for job in jobs if job['conclusion'] in FAILED]

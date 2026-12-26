@@ -142,6 +142,16 @@ class AssessTest(unittest.TestCase):
         status = self.assert_next(pull(OLD, labels=READY, events=[labelled(1)]), True, 'Wait for Copilot', minute=36)
         self.assertNotIn('--add-label', status.next)
 
+    def test_cleanup_of_new_run_does_not_reuse_old_verdict_after_label_disappears(self):
+        cleanup = check('Clear ready-for-ci label', run=2)
+        cleanup['checkSuite']['workflowRun']['createdAt'] = '2026-01-02T01:30:01Z'
+        for outcome in ('SUCCESS', 'FAILURE'):
+            old = [check('Tests', conclusion=outcome), check('CI', conclusion=outcome)]
+            pr = pull(checks=[*old, cleanup], events=[labelled(1)])
+            self.assert_next(pr, True, 'should start in a moment', minute=31)
+            self.assert_next(pr, False, '--add-label', minute=36)
+        self.assert_next(pull(checks=[cleanup, *passed(2)]), False, 'CI passed')
+
     def test_says_when_the_label_did_not_start_ci(self):
         self.assert_next(pull(labels=READY, events=[labelled(1)]), True, 'should start in a moment', minute=34)
         self.assert_next(pull(labels=READY, events=[labelled(1)]), False, '--remove-label ready-for-ci', minute=36)
