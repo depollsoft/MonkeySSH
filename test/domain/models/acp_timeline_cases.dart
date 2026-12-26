@@ -3841,6 +3841,122 @@ void registerDomainModelsAcpTimelineTests() {
         });
       }
 
+      group('has every character of a terminal', () {
+        // Characters of one to four bytes, none of them twice in a row.
+        const text =
+            'ab\u20AC \u{1F600}\u00E9 c\u2500d, some more \u{1F680}, then on.';
+        final bytes = utf8.encode(text);
+
+        AcpDisplayTerminal terminalOf(Iterable<List<int>> chunks) {
+          final builder = AcpTimelineBuilder();
+          for (final chunk in chunks) {
+            builder.apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'terminal_output_chunk',
+                'terminalId': 'terminal',
+                'data': base64.encode(chunk),
+              }),
+            );
+          }
+          return builder.snapshot().terminals.values.single;
+        }
+
+        test('when it was cut inside one', () {
+          for (var cut = 1; cut < bytes.length; cut++) {
+            final here = terminalOf([bytes.sublist(0, cut)]);
+            for (final chunks in [
+              [bytes.sublist(cut)],
+              [
+                for (final byte in bytes.skip(cut)) [byte],
+              ],
+            ]) {
+              final joined = here.continuedBy(terminalOf(chunks));
+              expect(joined.output, text, reason: 'cut at $cut');
+              expect(joined.pendingBytes, isEmpty);
+              expect(joined.strayBytes, isEmpty);
+            }
+          }
+        });
+
+        test('when each part has only a few bytes', () {
+          for (final size in [1, 2, 3]) {
+            final joined = [
+              for (var start = 0; start < bytes.length; start += size)
+                terminalOf([bytes.skip(start).take(size).toList()]),
+            ].reduce((here, later) => here.continuedBy(later));
+            expect(joined.output, text, reason: 'parts of $size');
+          }
+        });
+
+        test('once, when both parts have some of it', () {
+          for (var from = 1; from < 12; from++) {
+            final later = terminalOf([bytes.sublist(from)]);
+            // Also up to the inside of the last long character.
+            for (var to = bytes.length - 14; to <= bytes.length; to++) {
+              expect(
+                terminalOf([bytes.sublist(0, to)]).continuedBy(later).output,
+                text,
+                reason: 'to $to and from $from',
+              );
+            }
+          }
+        });
+
+        test('also when a part between says nothing of the output', () {
+          final builder = AcpTimelineBuilder()
+            ..apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'terminal_update',
+                'terminalId': 'terminal',
+                'cwd': '/repo',
+              }),
+            );
+          final between = builder.snapshot().terminals.values.single;
+          for (var cut = 1; cut < bytes.length; cut++) {
+            final here = terminalOf([bytes.sublist(0, cut)]);
+            final later = terminalOf([bytes.sublist(cut)]);
+            final joined = here.continuedBy(between).continuedBy(later);
+            expect((joined.output, joined.cwd), (text, '/repo'));
+            expect(
+              here.continuedBy(between.continuedBy(later)).output,
+              text,
+              reason: 'cut at $cut',
+            );
+          }
+        });
+
+        test('that is left of a long output', () {
+          final here = terminalOf([
+            [0x98, 0x80, ...utf8.encode('x' * 40000)],
+          ]);
+          final joined = here.continuedBy(
+            terminalOf([utf8.encode('y' * 40000)]),
+          );
+          expect(joined.outputTruncated, isTrue);
+          expect(joined.strayBytes, isEmpty);
+        });
+
+        test('and shows what is left of one whose start is not here', () {
+          final emoji = utf8.encode('\u{1F600}');
+          final later = terminalOf([
+            [...emoji.skip(2), ...utf8.encode(' on')],
+          ]);
+          expect(later.output, '\uFFFD\uFFFD on');
+          expect(later.strayBytes, emoji.sublist(2));
+          // Another character ended there, or none.
+          for (final before in [
+            utf8.encode('a'),
+            [0x61, 0xC3],
+            [0x61, 0xF0],
+          ]) {
+            expect(
+              terminalOf([before]).continuedBy(later).output,
+              'a\uFFFD\uFFFD on',
+            );
+          }
+        });
+      });
+
       test('cannot be stopped again after too much output for one entry', () {
         AcpToolCallEntry toolOf(Map<String, Object?> fields) {
           final builder = AcpTimelineBuilder(

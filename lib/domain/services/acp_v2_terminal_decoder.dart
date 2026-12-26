@@ -17,6 +17,9 @@ final class AcpV2TerminalDecoder {
     _resetSink();
   }
 
+  /// How many bytes of a character can follow its first.
+  static const _maxStrayBytes = 3;
+
   /// Maximum UTF-16 code units retained in [output].
   final int maxChars;
 
@@ -25,6 +28,9 @@ final class AcpV2TerminalDecoder {
   bool _truncated = false;
   // The last bytes fed to [_byteSink], enough to hold an unfinished character.
   List<int> _lastBytes = const <int>[];
+  List<int> _strayBytes = const <int>[];
+  // Whether anything but [_strayBytes] has come.
+  bool _begun = false;
 
   /// Current bounded decoded output (never logged).
   String get output => _output;
@@ -53,7 +59,20 @@ final class AcpV2TerminalDecoder {
     return const <int>[];
   }
 
+  /// The bytes at the start that go on with a character from before it, when
+  /// [output] still has its start. Each of them reads as U+FFFD there.
+  List<int> get strayBytes => _truncated ? const <int>[] : _strayBytes;
+
   void _addBytes(List<int> bytes) {
+    if (!_begun) {
+      final stray = bytes
+          .takeWhile((byte) => byte & 0xC0 == 0x80)
+          .take(_maxStrayBytes - _strayBytes.length)
+          .toList();
+      _strayBytes = List.unmodifiable([..._strayBytes, ...stray]);
+      _begun =
+          stray.length < bytes.length || _strayBytes.length == _maxStrayBytes;
+    }
     _byteSink.add(bytes);
     final last = bytes.length < 3 ? [..._lastBytes, ...bytes] : bytes;
     _lastBytes = last.sublist(last.length > 3 ? last.length - 3 : 0);
@@ -90,13 +109,19 @@ final class AcpV2TerminalDecoder {
     _resetSink();
   }
 
-  /// Goes on from the [output] and [pendingBytes] of an earlier decoder.
+  /// Goes on from the [output], [strayBytes] and [pendingBytes] of an earlier
+  /// decoder.
   void restore(
     String output, {
     required bool truncated,
+    List<int> strayBytes = const <int>[],
     List<int> pendingBytes = const <int>[],
   }) {
     reset();
+    _strayBytes = strayBytes;
+    _begun =
+        output.length > strayBytes.length ||
+        strayBytes.length == _maxStrayBytes;
     _appendDecoded(output);
     _truncated = _truncated || truncated;
     if (pendingBytes.isNotEmpty) _addBytes(pendingBytes);
@@ -106,6 +131,8 @@ final class AcpV2TerminalDecoder {
   void reset() {
     _output = '';
     _truncated = false;
+    _strayBytes = const <int>[];
+    _begun = false;
     _resetSink();
   }
 
