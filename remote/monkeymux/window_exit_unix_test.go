@@ -28,11 +28,11 @@ func TestUnixProcessWaitOnlyReapsAfterObservedExit(t *testing.T) {
 			if err != nil || cmd.ProcessState == nil || !cmd.ProcessState.Success() {
 				t.Fatalf("Wait = %v, state = %v; child must be reaped after either observer outcome", err, cmd.ProcessState)
 			}
-			if called != supportsWindowExitObservation {
-				t.Fatalf("observer called = %v, supported = %v", called, supportsWindowExitObservation)
+			if !called {
+				t.Fatal("observer was not called")
 			}
-			if want := observed && supportsWindowExitObservation; process.reaping != want {
-				t.Fatalf("reaping = %v, want %v", process.reaping, want)
+			if process.reaping != observed {
+				t.Fatalf("reaping = %v, want %v", process.reaping, observed)
 			}
 		})
 	}

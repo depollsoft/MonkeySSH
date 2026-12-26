@@ -133,6 +133,8 @@ type handoffTask struct {
 	quiet bool
 	// stopRequested ends the current turn as stopped.
 	stopRequested bool
+	// stopCause tells the calling agent why a task it did not stop was.
+	stopCause string
 	// timedOut records that the turn hit its timeout_seconds deadline.
 	timedOut bool
 	// waiters counts tool calls waiting for the current turn; delivering
@@ -441,7 +443,7 @@ func (s *handoffBridgeState) listAgents(
 			} else if live, ok := known[agent.ID]; ok {
 				models := live.modelSpec().options
 				if len(models) > 0 {
-					line += " (models: " + formatHandoffModelList(models, handoffMaxAgentListModels) + ")"
+					line += " (models: " + formatHandoffOptionList(models, "", handoffMaxAgentListModels) + ")"
 				}
 			}
 			lines = append(lines, line)
@@ -476,9 +478,6 @@ func (s *handoffBridgeState) probeAgentOptions(
 	scope handoffScope,
 	agent handoffAgent,
 ) (handoffSessionOptions, string) {
-	if b == nil || b.handoffLauncher == nil {
-		return handoffSessionOptions{}, "cannot inspect on this bridge"
-	}
 	probeCtx, cancel := context.WithTimeout(ctx, handoffProbeTimeout)
 	defer cancel()
 	stopBridge := context.AfterFunc(s.ctx, cancel)
@@ -516,9 +515,6 @@ func (s *handoffBridgeState) probeAgentOptions(
 	}
 	opts := parseHandoffSessionOptions(raw)
 	s.mu.Lock()
-	if s.knownOptions == nil {
-		s.knownOptions = map[string]handoffSessionOptions{}
-	}
 	s.knownOptions[agent.ID] = opts.clone()
 	s.mu.Unlock()
 	return opts, ""
@@ -1016,9 +1012,6 @@ func (s *handoffBridgeState) stopTask(b *acpBridge, task *handoffTask, quiet boo
 func (s *handoffBridgeState) parentStopped(b *acpBridge, session string) {
 	var running []*handoffTask
 	s.mu.Lock()
-	if s.stopGen == nil {
-		s.stopGen = map[string]uint64{}
-	}
 	s.stopGen[session]++
 	for _, task := range s.tasksOfLocked(session) {
 		if task.delivered {
@@ -1155,6 +1148,9 @@ func (s *handoffBridgeState) runTurn(
 		s.mu.Unlock()
 		return
 	}
+	if status == handoffTaskCancelled && task.stopCause != "" {
+		result = task.stopCause + " " + result
+	}
 	task.status = status
 	task.result = handoffResultText(result)
 	close(task.settled)
@@ -1210,12 +1206,8 @@ func (s *handoffBridgeState) driveTurn(
 		return fmt.Sprintf("It timed out after %ds.%s", opts.timeoutSeconds, said)
 	}
 	if opts.timeout > 0 {
-		deadline := opts.deadline
-		if deadline.IsZero() {
-			deadline = time.Now().Add(opts.timeout)
-		}
 		var cancelTurn context.CancelFunc
-		turnCtx, cancelTurn = context.WithDeadline(s.ctx, deadline)
+		turnCtx, cancelTurn = context.WithDeadline(s.ctx, opts.deadline)
 		defer cancelTurn()
 		var graceMu sync.Mutex
 		var graceTimer *time.Timer
@@ -1349,9 +1341,7 @@ func (s *handoffBridgeState) driveTurn(
 		task.setupSession = session
 		task.isV2 = isV2
 		task.sessionOpts = sessionOpts.clone()
-		if sessionOpts.hasAny() {
-			s.recordKnownOptionsLocked(task.agent.ID, sessionOpts)
-		}
+		s.recordKnownOptionsLocked(task.agent.ID, sessionOpts)
 		s.mu.Unlock()
 		if opts.hasOptionSwitches() {
 			if isStopped() {

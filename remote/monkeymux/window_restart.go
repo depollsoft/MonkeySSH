@@ -27,9 +27,6 @@ func (w *muxWindow) liveAgentToolForRestartLocked() string {
 }
 
 func (w *muxWindow) agentResumableLocked() bool {
-	if w == nil || w.closed || w.nativeAcpBridgeID != "" {
-		return false
-	}
 	tool := w.liveAgentToolForRestartLocked()
 	if tool == "" {
 		return false
@@ -69,11 +66,7 @@ func (s *muxServer) ensureWindowOrdersLocked() {
 
 func (s *muxServer) windowOrderLocked(target *muxWindow) uint64 {
 	s.ensureWindowOrdersLocked()
-	if target != nil && target.order != 0 {
-		return target.order
-	}
-	s.nextWindowOrder++
-	return s.nextWindowOrder
+	return target.order
 }
 
 func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowState {
@@ -105,10 +98,6 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		CursorVisibilityKnown:      window.cursorVisibilityKnown,
 		PrivateModes:               copyPrivateModes(window.privateModes),
 		TerminalProgress:           copyTerminalProgressSnapshot(window.terminalProgress),
-		InsertModeEnabled:          window.insertModeEnabled,
-		InsertModeKnown:            window.insertModeKnown,
-		ApplicationKeypadEnabled:   window.applicationKeypadEnabled,
-		ApplicationKeypadKnown:     window.applicationKeypadKnown,
 		Active:                     s.activeID == window.id,
 	}
 	s.snapshotAgentIdentityLocked(window, &state)
@@ -265,18 +254,7 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	resumable := programResumeForRestore(target, targetTool) != nil ||
 		(targetTool != "" && agentToolResumable(targetTool) && strings.TrimSpace(target.AgentSessionID) != "")
 	if !resumable {
-		exited := false
-		s.mu.Lock()
-		if current := s.windowByIDLocked(windowID); current == window && !current.closed {
-			current.restarting = false
-			current.closing = false
-			exited = current.exitedDuringRestart
-			current.exitedDuringRestart = false
-		}
-		s.mu.Unlock()
-		if exited {
-			s.markWindowClosed(windowID)
-		}
+		s.cancelWindowReplacement(window, windowID)
 		return nil, errors.New("window is not resumable")
 	}
 
@@ -289,8 +267,6 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 		s.attachMu.Unlock()
 		return nil, fmt.Errorf("window %q not found", windowID)
 	}
-	oldOrder := s.windowOrderLocked(window)
-	wasActive := s.activeID == window.id
 	foregroundGroups := shutdownForegroundGroups([]*muxWindow{window})
 	var gracefulShutdown func(time.Time)
 	if lifecycle := agentRegistry[window.agentToolLocked()].lifecycle; lifecycle != nil && lifecycle.gracefulShutdown != nil {
@@ -298,13 +274,7 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 	}
 	oldProc := window.proc
 	oldPty := window.pty
-	s.retireWindowLocked(window)
-	if s.lastActiveID == windowID {
-		s.lastActiveID = ""
-	}
-	if wasActive {
-		s.activeID = ""
-	}
+	oldOrder, wasActive := s.retireReplacedWindowLocked(window)
 	s.mu.Unlock()
 	s.attachMu.Unlock()
 
@@ -341,17 +311,55 @@ func (s *muxServer) restartWindow(windowID string, startInYoloMode bool) (*muxWi
 		s.activateFallbackAfterFailedReplace(windowID, wasActive)
 		return nil, err
 	}
+	s.watchResumedWindow(newWindow, options)
+	return newWindow, nil
+}
+
+// cancelWindowReplacement makes window usable again after a replacement that
+// failed before it was retired, or closes it if its process exited meanwhile.
+func (s *muxServer) cancelWindowReplacement(window *muxWindow, windowID string) {
+	exited := false
+	s.mu.Lock()
+	if s.windowByIDLocked(windowID) == window && !window.closed {
+		window.restarting = false
+		window.closing = false
+		exited = window.exitedDuringRestart
+		window.exitedDuringRestart = false
+	}
+	s.mu.Unlock()
+	if exited {
+		s.markWindowClosedForWindow(window, windowID)
+	}
+}
+
+// retireReplacedWindowLocked retires a window about to be replaced, and returns
+// its place in the order and whether it was the active one.
+func (s *muxServer) retireReplacedWindowLocked(window *muxWindow) (order uint64, wasActive bool) {
+	order = s.windowOrderLocked(window)
+	wasActive = s.activeID == window.id
+	s.retireWindowLocked(window)
+	if s.lastActiveID == window.id {
+		s.lastActiveID = ""
+	}
+	if wasActive {
+		s.activeID = ""
+	}
+	return order, wasActive
+}
+
+// watchResumedWindow follows up on a CLI resumed in a new window, whose screen
+// may need redraws.
+func (s *muxServer) watchResumedWindow(window *muxWindow, options createWindowOptions) {
 	if lifecycle := agentRegistry[options.agentTool].lifecycle; lifecycle != nil && lifecycle.postRestoreWatch != nil {
-		lifecycle.postRestoreWatch(s, newWindow, options)
+		lifecycle.postRestoreWatch(s, window, options)
 	}
 	s.mu.Lock()
-	newWindowActive := s.activeID == newWindow.id
+	active := s.activeID == window.id
 	s.mu.Unlock()
-	if newWindowActive && s.windowUsesForegroundRedraw(newWindow.id) {
-		s.markRestoreRedrawPending([]string{newWindow.id})
-		s.scheduleRestoreRedrawFollowUps(newWindow.id)
+	if active && s.windowUsesForegroundRedraw(window.id) {
+		s.markRestoreRedrawPending([]string{window.id})
+		s.scheduleRestoreRedrawFollowUps(window.id)
 	}
-	return newWindow, nil
 }
 
 func (c *controlClient) restartWindowAsync(s *muxServer, request controlMessage) {
@@ -430,6 +438,9 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		// the one to use.
 		return true, c.sendAcpBridgeStarted(s, request, existing.ID, s.nativeAcpWindowID(existing.ID), true)
 	}
+	if err := preflightAcpReplacement(ctx, request.ProviderID); err != nil {
+		return true, err
+	}
 
 	s.mu.Lock()
 	if s.closed {
@@ -488,18 +499,7 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	// or locks and a failed stop leaves the existing window retryable.
 	if err := stopNativeAcpBridgeForWindow(replaceBridgeID); err != nil {
 		if oldWindow != nil {
-			exited := false
-			s.mu.Lock()
-			if current := s.windowByIDLocked(oldWindowID); current == oldWindow && !current.closed {
-				current.restarting = false
-				current.closing = false
-				exited = current.exitedDuringRestart
-				current.exitedDuringRestart = false
-			}
-			s.mu.Unlock()
-			if exited {
-				s.markWindowClosed(oldWindowID)
-			}
+			s.cancelWindowReplacement(oldWindow, oldWindowID)
 		}
 		return true, fmt.Errorf("stop native ACP bridge: %w", err)
 	}
@@ -523,20 +523,12 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		}
 		if current := s.windowByIDLocked(oldWindowID); current == oldWindow && !current.closed {
 			hasOldWindow = true
-			oldOrder = s.windowOrderLocked(current)
 			oldPinned = current.pinned
 			oldOrchestratorMcpDisable = current.orchestratorMcpDisabled
-			wasActive = s.activeID == current.id
 			oldWindowName = firstNonEmptyString(current.name, request.Provider)
 			oldProc = current.proc
 			oldPty = current.pty
-			s.retireWindowLocked(current)
-			if s.lastActiveID == oldWindowID {
-				s.lastActiveID = ""
-			}
-			if wasActive {
-				s.activeID = ""
-			}
+			oldOrder, wasActive = s.retireReplacedWindowLocked(current)
 		}
 		s.mu.Unlock()
 		s.attachMu.Unlock()
@@ -556,7 +548,9 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	disableChildOrchestrator := oldOrchestratorMcpDisable ||
 		(request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp)
 
-	startCtx, startCancel := context.WithTimeout(ctx, acpBridgeStartTimeout)
+	// The old agent has stopped, so finish even if the client that asked has
+	// gone: giving up now would remove the chat's window for good.
+	startCtx, startCancel := context.WithTimeout(context.Background(), acpBridgeStartTimeout)
 	defer startCancel()
 	bridge, err := startAcpBridgeForReplace(
 		startCtx,
@@ -620,6 +614,10 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		s.updateNativeAcpSessionID(window.id, bridgeID, sessionID)
 	}); initialSessionID != "" {
 		s.seedNativeAcpSessionID(window.id, bridgeID, initialSessionID)
+	} else if validAcpSessionID(sessionID) {
+		// The client that asked loads the session. When it has gone, others
+		// find here which conversation the window holds.
+		s.seedNativeAcpSessionID(window.id, bridgeID, sessionID)
 	}
 	return true, c.sendAcpBridgeStarted(s, request, bridgeID, window.id, false)
 }

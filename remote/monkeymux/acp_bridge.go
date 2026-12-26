@@ -36,10 +36,9 @@ const (
 	acpReplayMaxBytes           = 40 * 1024 * 1024
 	acpAckedReplayKeepBytes     = 4 * 1024 * 1024
 	acpAdaptiveReplayMaxBytes   = 1 * 1024 * 1024
-	// Tiny streaming deltas used to hit a 1,024-event cap long before the
-	// memory budget, making ordinary sessions unreplayable after an app restart.
 	// Charge every event for its payload plus estimated object overhead so the
-	// byte budget remains the effective, bounded retention limit.
+	// byte budget is the effective limit. Tiny streaming deltas would
+	// otherwise reach a cap on their number first.
 	acpReplayMaxEvents        = acpReplayMaxBytes / acpReplayEventOverheadBytes
 	acpPendingReplayMaxEvents = 256
 	acpPendingReplayMaxBytes  = acpReplayMaxBytes
@@ -527,6 +526,7 @@ type acpBridge struct {
 	sessionSetupOrder           []string
 	sessionOptionRequests       map[string]acpSessionOptionRequest
 	optionsSeq                  uint64
+	boolOptionReports           map[acpSessionOptionID]acpBoolOptionReport
 	optionsUpdateCh             chan struct{}
 	orchestratorWatches         *orchestratorWatchState
 	customInstructions          *acpCustomInstructionsBridgeState
@@ -849,12 +849,6 @@ func requestAcpBridgeStop(id string) error {
 	})
 }
 
-type acpBridgeCommandError struct {
-	message string
-}
-
-func (e *acpBridgeCommandError) Error() string { return e.message }
-
 func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
 	conn, err := dialAcpBridge(id)
 	if err != nil {
@@ -881,67 +875,24 @@ func requestAcpBridgeStopIfIdle(id string, sessionID string) error {
 		return nil
 	case "error":
 		msg := strings.TrimSpace(reply.Error)
-		if msg == "" {
+		switch msg {
+		case "":
 			msg = "ACP bridge refused idle stop"
+		case "unknown ACP bridge command":
+			// Never fall back to a racy status-then-stop sequence on an
+			// older bridge that lacks atomic stop-if-idle support.
+			msg = "this native chat is running on an older MonkeyMux bridge; restart it with the updated helper before dropping to a terminal"
 		}
-		return &acpBridgeCommandError{message: msg}
+		return &acpStopProtocolError{err: errors.New(msg)}
 	default:
 		return fmt.Errorf("unexpected ACP bridge reply %q", reply.Type)
 	}
 }
 
-func requestAcpBridgeStopIfIdleIfRunning(id string, sessionID string) (string, bool, error) {
-	socket, err := acpSocketPath(id)
-	if err != nil {
-		return "", false, err
-	}
-	deadline := time.Now().Add(acpStopRetryWindow)
-	for {
-		err = requestAcpBridgeStopIfIdle(id, sessionID)
-		if err == nil {
-			return socket, true, nil
-		}
-		var cmdErr *acpBridgeCommandError
-		if errors.As(err, &cmdErr) {
-			if cmdErr.message == "unknown ACP bridge command" {
-				// Never fall back to a racy status-then-stop sequence on an
-				// older bridge that lacks atomic stop-if-idle support.
-				return socket, false, errors.New("this native chat is running on an older MonkeyMux bridge; restart it with the updated helper before dropping to a terminal")
-			}
-			return socket, false, err
-		}
-		refused := isStaleUnixSocketError(err)
-		if refused || acpBridgeSocketGone(socket, err) {
-			switch probeAcpBridgeLifetime(socket) {
-			case acpBridgeLifetimeFree:
-				removeAcpBridgeResidue(socket)
-				return socket, false, nil
-			case acpBridgeLifetimeAbsent:
-				if !refused {
-					return socket, false, nil
-				}
-			case acpBridgeLifetimeHeld:
-				err = errAcpBridgeUnreachable
-			default:
-				err = errAcpBridgeLivenessUnknown
-			}
-		} else if !isTransientAcpStatusError(err) {
-			return socket, false, err
-		}
-		if !time.Now().Before(deadline) {
-			break
-		}
-		time.Sleep(acpStopRetryInterval)
-	}
-	if isStaleUnixSocketError(err) {
-		_ = os.Remove(socket)
-		return socket, false, nil
-	}
-	return socket, false, err
-}
-
 func requestAcpBridgeStopIfIdleAndWait(id string, sessionID string) error {
-	socket, running, err := requestAcpBridgeStopIfIdleIfRunning(id, sessionID)
+	socket, running, err := requestAcpBridgeStopIfRunningWith(id, func(id string) error {
+		return requestAcpBridgeStopIfIdle(id, sessionID)
+	})
 	if err != nil || !running {
 		return err
 	}
@@ -1451,30 +1402,32 @@ type acpProviderPreflightError struct {
 }
 
 func (e *acpProviderPreflightError) Error() string {
-	if e == nil || e.err == nil {
-		return ""
-	}
 	return e.err.Error()
 }
 
 func (e *acpProviderPreflightError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
 	return e.err
 }
 
 func validateAcpProviderEnvironment(ctx context.Context, providerID string) error {
-	descriptor, ok := agentDescriptorForProvider(providerID)
-	if !ok || descriptor.acpPreflight == nil {
+	preflight := agentRegistry[nativeAgentToolForProvider(providerID)].acpPreflight
+	if preflight == nil {
 		return nil
 	}
-	return descriptor.acpPreflight(ctx)
+	return preflight(ctx)
 }
 
-// newAcpProviderCommand uses ordinary pipes to preserve NDJSON framing.
-func newAcpProviderCommand(command string) *exec.Cmd {
-	return newRunCommand(command)
+// preflightAcpReplacement runs the provider's checks before a window is given
+// up for its new agent, while refusing still leaves the window as it is.
+func preflightAcpReplacement(ctx context.Context, providerID string) error {
+	ctx, cancel := context.WithTimeout(ctx, acpBridgeStartTimeout)
+	defer cancel()
+	err := validateAcpProviderEnvironment(ctx, providerID)
+	var preflightErr *acpProviderPreflightError
+	if err == nil || errors.As(err, &preflightErr) {
+		return err
+	}
+	return errors.New("unable to start ACP provider")
 }
 
 func newAcpBridge(
@@ -1495,7 +1448,7 @@ func newAcpBridgeContext(ctx context.Context, id, providerID, provider, command,
 	if err := validateAcpProviderEnvironment(ctx, providerID); err != nil {
 		return nil, err
 	}
-	cmd := newAcpProviderCommand(command)
+	cmd := newRunCommand(command)
 	cmd.Dir = expandedCwd
 	cmdEnv := withForwardedAgentSocket(withoutEnvironmentKeys(os.Environ(), retiredSessionEnvVar))
 	cmdEnv, customInstructionsViaEnv := withAcpBridgeCustomInstructionsEnv(providerID, expandedCwd, cmdEnv)
@@ -1661,9 +1614,9 @@ func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 // queued for it. It runs on the reader of the provider's output, without b.mu.
 //
 // A load replays a whole conversation as fast as the agent can write, tens of
-// thousands of frames that can exceed the retained replay. A client that fell
-// behind used to be detached, and by the time it was back the bridge no longer
-// had the output it missed, so it had to load again, with the same result.
+// thousands of frames that can exceed the retained replay. A client detached
+// for falling behind could not resume, because by the time it is back the
+// bridge no longer has the output it missed.
 //
 // Only session/update frames wait. A request or a response the bridge has read
 // goes out at once, into the part of the queue kept free for it. A client that
@@ -1797,7 +1750,7 @@ func (b *acpBridge) waitForProvider() {
 	b.loadClients = nil
 	b.push.clearActiveTurnsLocked()
 	b.forgetSubagentsLocked()
-	b.forgetBackgroundWorkLocked()
+	b.background.reset()
 	b.releaseAllPendingReplayLocked()
 	b.mu.Unlock()
 	b.publish("state", nil, "exited", &exitCode)
@@ -2260,17 +2213,6 @@ func marshalAcpChildMonkeySSHMeta(m acpChildMonkeySSHMeta) json.RawMessage {
 		return nil
 	}
 	return raw
-}
-
-// acpChildRetainedMeta retains only bounded MonkeySSH child metadata
-// (per-child Ask override, agent identity, and model) so reattaching clients
-// and history loads preserve them.
-func acpChildRetainedMeta(raw json.RawMessage) json.RawMessage {
-	m, ok := parseAcpChildMonkeySSHMeta(raw)
-	if !ok {
-		return nil
-	}
-	return marshalAcpChildMonkeySSHMeta(m)
 }
 
 func clearAcpChildRetainedMetaModel(raw json.RawMessage) json.RawMessage {
@@ -4135,7 +4077,7 @@ func (b *acpBridge) handleAttach(
 		}
 	}
 	if b.state == "running" && client.backgroundWork {
-		if bgFrame, ok := b.primedBackgroundWorkLocked(now); ok {
+		if bgFrame, ok := b.backgroundWorkSnapshotFrameLocked(now, false); ok {
 			primed = append(primed, bgFrame)
 		}
 	}
@@ -4825,9 +4767,6 @@ func (b *acpBridge) trimAckedReplayLocked() {
 			minAck = client.ackedSequence
 		}
 	}
-	if minAck == 0 {
-		return
-	}
 	evicted := false
 	for b.replayBytes > keepBytes && len(b.replay) > 1 {
 		head := b.replay[0]
@@ -4975,24 +4914,10 @@ func (b *acpBridge) shouldIdleShutdown(now time.Time) bool {
 }
 
 func (b *acpBridge) hasKnownSessionLocked(sessionID string) bool {
-	if sessionID == "" {
-		return true
-	}
-	if b.sessionID == sessionID {
-		return true
-	}
-	if b.sessionSetups != nil && b.sessionSetups[sessionID] != nil {
-		return true
-	}
-	if b.sessionTitles != nil && b.sessionTitles[sessionID] != "" {
-		return true
-	}
-	if b.sessionOptions != nil {
-		if _, ok := b.sessionOptions[sessionID]; ok {
-			return true
-		}
-	}
-	return b.sessionID == "" && len(b.sessionSetups) == 0 && len(b.sessionTitles) == 0
+	_, hasOptions := b.sessionOptions[sessionID]
+	return b.sessionID == sessionID || hasOptions ||
+		b.sessionSetups[sessionID] != nil || b.sessionTitles[sessionID] != "" ||
+		b.sessionID == "" && len(b.sessionSetups) == 0 && len(b.sessionTitles) == 0
 }
 
 func (b *acpBridge) busyReasonLocked(now time.Time) string {

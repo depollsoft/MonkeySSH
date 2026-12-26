@@ -628,49 +628,40 @@ func TestHostApprovePermissionExcludesInteractionRequests(t *testing.T) {
 		})
 	}
 
-	// Verify acpPermissionToolCallID decodes strictly by subject.type (matching Flutter).
+	// Permission identifiers decode in both protocol versions.
 	idCases := []struct {
 		name            string
 		params          string
-		wantID          string
 		wantInteraction bool
 	}{
 		{
 			name:            "v1 toolCall",
 			params:          `{"sessionId":"s1","toolCall":{"toolCallId":"interaction_v1"}}`,
-			wantID:          "interaction_v1",
 			wantInteraction: true,
 		},
 		{
 			name:            "v2 tool_call subject",
 			params:          `{"sessionId":"s1","title":"Edit","subject":{"type":"tool_call","toolCall":{"toolCallId":"tc-1"}}}`,
-			wantID:          "tc-1",
 			wantInteraction: false,
 		},
 		{
 			name:            "v2 command subject prefers flat toolCallId even with nested toolCall",
 			params:          `{"sessionId":"s1","title":"Pick","subject":{"type":"command","toolCallId":"interaction_cmd","toolCall":{"toolCallId":"safe-1"},"command":"x","cwd":"/tmp"}}`,
-			wantID:          "interaction_cmd",
 			wantInteraction: true,
 		},
 		{
 			name:            "v2 command subject with conflicting non-interaction ids fails closed",
 			params:          `{"sessionId":"s1","title":"Run","subject":{"type":"command","toolCallId":"cmd-1","toolCall":{"toolCallId":"nested-2"},"command":"x","cwd":"/tmp"}}`,
-			wantID:          "cmd-1",
 			wantInteraction: true,
 		},
 		{
 			name:            "v2 tool_call subject with conflicting flat interaction id fails closed",
 			params:          `{"sessionId":"s1","title":"Edit","subject":{"type":"tool_call","toolCall":{"toolCallId":"edit-1"},"toolCallId":"interaction_flat"}}`,
-			wantID:          "edit-1",
 			wantInteraction: true,
 		},
 	}
 	for _, tc := range idCases {
 		t.Run("decode/"+tc.name, func(t *testing.T) {
-			if got := acpPermissionToolCallID(json.RawMessage(tc.params)); got != tc.wantID {
-				t.Fatalf("acpPermissionToolCallID = %q, want %q", got, tc.wantID)
-			}
 			if got := acpIsInteractionPermission(json.RawMessage(tc.params)); got != tc.wantInteraction {
 				t.Fatalf("acpIsInteractionPermission = %v, want %v", got, tc.wantInteraction)
 			}

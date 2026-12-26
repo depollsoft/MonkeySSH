@@ -1194,7 +1194,7 @@ func TestWindowOutputSkipsClientsThatJoinedAfterObservation(t *testing.T) {
 	joiningConn := &recordingConn{}
 	registerTestAttachClient(t, server, joiningConn, "joining", 80, 24)
 
-	server.writeAttachOutputIfActive(
+	server.writeAttachOutputIfActiveForWindow(nil,
 		"@1",
 		first.conn,
 		[]byte("once"),
@@ -1232,7 +1232,7 @@ func TestTerminalQueryRetryCanUseClientThatJoinedAfterObservation(t *testing.T) 
 	joiningConn := &recordingConn{}
 	registerTestAttachClient(t, server, joiningConn, "joining", 80, 24)
 
-	server.writeAttachOutputIfActive(
+	server.writeAttachOutputIfActiveForWindow(nil,
 		"@1",
 		primary.conn,
 		[]byte("\x1b[c"),
@@ -1281,7 +1281,7 @@ func TestLiveQueryWaitDoesNotHoldAttachLock(t *testing.T) {
 
 	written := make(chan struct{})
 	go func() {
-		server.writeAttachOutputIfActive(
+		server.writeAttachOutputIfActiveForWindow(nil,
 			"@1",
 			primary.conn,
 			[]byte("before\x1b[>qafter"),
@@ -2102,8 +2102,8 @@ func TestFocusClientResultReportsOnlyPrimaryChange(t *testing.T) {
 		24,
 	)
 
-	first := server.focusAttachClientByIDWithResult("first", 132, 43, true)
-	second := server.focusAttachClientByIDWithResult("first", 132, 43, true)
+	first := server.focusAttachClientByID("first", 132, 43, true)
+	second := server.focusAttachClientByID("first", 132, 43, true)
 
 	if !first.focused || !first.primaryChanged {
 		t.Fatalf("first focus result = %#v, want changed focus", first)
@@ -2283,7 +2283,7 @@ func TestClientFocusReplaySuppressesAlreadyReplayedShellOutput(t *testing.T) {
 		replayPostHistorySuffixForTest(true)
 	waitForRecordedOutput(t, focusedConn, wantReplay)
 
-	server.writeAttachOutputIfActive(
+	server.writeAttachOutputIfActiveForWindow(nil,
 		"@1",
 		focused.conn,
 		[]byte("new output"),
@@ -2301,7 +2301,7 @@ func TestClientFocusReplaySuppressesAlreadyReplayedShellOutput(t *testing.T) {
 	}
 	waitForRecordedOutput(t, secondaryConn, "new output")
 
-	server.writeAttachOutputIfActive(
+	server.writeAttachOutputIfActiveForWindow(nil,
 		"@1",
 		focused.conn,
 		[]byte("next"),
@@ -2353,7 +2353,7 @@ func TestClientFocusReplayStillDeliversReplayedTerminalQuery(t *testing.T) {
 		replayPostHistorySuffixForTest(true)
 	waitForRecordedOutput(t, focusedConn, wantReplay)
 
-	server.writeAttachOutputIfActive(
+	server.writeAttachOutputIfActiveForWindow(nil,
 		"@1",
 		focused.conn,
 		query,
@@ -6794,8 +6794,8 @@ func TestAttachWriteSkipsStaleActiveWindowOutput(t *testing.T) {
 
 	stale := []byte("stale old output")
 	fresh := []byte("fresh new output")
-	server.writeAttachOutputIfActive("@1", attach, stale, stale, stale, nil, kittyClipboardDelivery{}, ^uint64(0), 0)
-	server.writeAttachOutputIfActive("@2", attach, fresh, fresh, fresh, nil, kittyClipboardDelivery{}, ^uint64(0), 0)
+	server.writeAttachOutputIfActiveForWindow(nil, "@1", attach, stale, stale, stale, nil, kittyClipboardDelivery{}, ^uint64(0), 0)
+	server.writeAttachOutputIfActiveForWindow(nil, "@2", attach, fresh, fresh, fresh, nil, kittyClipboardDelivery{}, ^uint64(0), 0)
 
 	waitForRecordedOutput(t, attach, "fresh new output")
 }
@@ -6846,7 +6846,7 @@ func TestAttachInputFocusReportFiltering(t *testing.T) {
 			server.activeID = "@1"
 
 			if tc.bracketedPaste {
-				server.writeActiveFromAttachInput([]byte(tc.input), true)
+				_ = server.writeWindowInput("@1", []byte(tc.input), true)
 			} else {
 				server.writeActiveFromAttach([]byte(tc.input))
 			}
@@ -9528,10 +9528,6 @@ func TestRestoreWindowOptionsDropProcessOwnedTerminalModes(t *testing.T) {
 			"2031": true,
 			"7":    false,
 		},
-		InsertModeEnabled:        true,
-		InsertModeKnown:          true,
-		ApplicationKeypadEnabled: true,
-		ApplicationKeypadKnown:   true,
 	}
 
 	options := createWindowOptionsForRestore(state, false)
@@ -9604,7 +9600,7 @@ func TestMouseTrackingClearsWhenOwningProcessExits(t *testing.T) {
 	// A TUI in the foreground turns on mouse tracking + SGR reporting.
 	window.observeTerminalModesLocked([]byte("\x1b[?1000h\x1b[?1006h"))
 
-	if !window.reportsMouseWheelLocked() {
+	if !window.mouseTrackingActiveLocked() {
 		t.Fatal("mouse wheel reporting should be active while the TUI is foreground")
 	}
 	snapshot := server.snapshot(window)
@@ -9620,9 +9616,6 @@ func TestMouseTrackingClearsWhenOwningProcessExits(t *testing.T) {
 	// foreground with a different process group.
 	window.foregroundPid = 200
 
-	if window.reportsMouseWheelLocked() {
-		t.Fatal("mouse wheel reporting must stop once the owning process exits")
-	}
 	if window.mouseTrackingActiveLocked() {
 		t.Fatal("mouse tracking must not be active for a new foreground process")
 	}
@@ -9808,47 +9801,15 @@ func TestRestoreFromSnapshotPreservesMouseDragMode(t *testing.T) {
 	}
 }
 
-func TestRestoreFromLegacySnapshotPrefersSgrMouseDrag(t *testing.T) {
-	t.Parallel()
-	restore := restoreFromWindowSnapshots([]windowSnapshot{
-		{
-			ID:                        "@1",
-			Index:                     0,
-			Name:                      "Mouse app",
-			TerminalReportsMouseWheel: true,
-			TerminalMouseReportSgr:    true,
-			TerminalBracketedPaste:    true,
-		},
-	})
-
-	if restore == nil || len(restore.Windows) != 1 {
-		t.Fatalf("restore windows = %#v, want one window", restore)
-	}
-	modes := restore.Windows[0].PrivateModes
-	if !modes["1002"] {
-		t.Fatalf("restore private modes = %#v, want legacy SGR drag mode", modes)
-	}
-	if !modes["1006"] {
-		t.Fatalf("restore private modes = %#v, want SGR report mode", modes)
-	}
-	if !modes["2004"] {
-		t.Fatalf("restore private modes = %#v, want bracketed paste mode", modes)
-	}
-}
-
 func TestRestoreSnapshotPreservesDisplayModesAndDropsProcessModes(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
 	window := &muxWindow{
-		id:                       "@1",
-		index:                    0,
-		name:                     "Mouse app",
-		privateModes:             map[string]bool{"1049": true, "7": false, "9999": true},
-		insertModeEnabled:        true,
-		insertModeKnown:          true,
-		applicationKeypadEnabled: true,
-		applicationKeypadKnown:   true,
-		lastActivity:             time.Now(),
+		id:           "@1",
+		index:        0,
+		name:         "Mouse app",
+		privateModes: map[string]bool{"1049": true, "7": false, "9999": true},
+		lastActivity: time.Now(),
 	}
 	server.windows = []*muxWindow{window}
 	server.activeID = "@1"
@@ -9866,12 +9827,6 @@ func TestRestoreSnapshotPreservesDisplayModesAndDropsProcessModes(t *testing.T) 
 	}
 	if _, ok := state.PrivateModes["9999"]; ok {
 		t.Fatal("restore preserved untracked private mode")
-	}
-	if !state.InsertModeKnown || !state.InsertModeEnabled {
-		t.Fatal("restore did not preserve insert mode")
-	}
-	if !state.ApplicationKeypadKnown || !state.ApplicationKeypadEnabled {
-		t.Fatal("restore did not preserve application keypad mode")
 	}
 
 	options := createWindowOptionsForRestore(state, false)
@@ -12309,7 +12264,7 @@ func TestThemeHintVerifiesForegroundPidWithoutThrottle(t *testing.T) {
 	server.activeID = "@1"
 
 	const backgroundReport = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
-	if server.sendThemeHint(backgroundReport) {
+	if _, ok := server.sendThemeHintToActiveWindow(backgroundReport); ok {
 		t.Fatal("theme hint was sent with stale foreground pid")
 	}
 }
@@ -12334,7 +12289,7 @@ func TestThemeHintDoesNotReSendObservedBackgroundReport(t *testing.T) {
 	server.activeID = "@1"
 
 	const backgroundReport = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
-	if !server.sendThemeHint(backgroundReport) {
+	if _, ok := server.sendThemeHintToActiveWindow(backgroundReport); !ok {
 		t.Fatal("theme hint was not sent")
 	}
 	got := readPipeUntil(t, inputReader, func(output string) bool {
@@ -12348,7 +12303,7 @@ func TestThemeHintDoesNotReSendObservedBackgroundReport(t *testing.T) {
 	}
 	window.observeTerminalModesLocked([]byte("\x1b[?2031h"))
 	foregroundProcessGroupForWindow = func(*muxWindow) int { return 43 }
-	if server.sendThemeHint(backgroundReport) {
+	if _, ok := server.sendThemeHintToActiveWindow(backgroundReport); ok {
 		t.Fatal("theme hint was sent using stale focus/DEC 2031/OSC capabilities")
 	}
 
@@ -12365,7 +12320,7 @@ func TestThemeHintAnswersFutureBackgroundQuery(t *testing.T) {
 	server.activeID = "@1"
 
 	const backgroundReport = "\x1b]11;rgb:1111/2222/3333\x1b\\"
-	if server.sendThemeHint(backgroundReport) {
+	if _, ok := server.sendThemeHintToActiveWindow(backgroundReport); ok {
 		t.Fatal("theme hint was sent before the window requested a background color")
 	}
 
@@ -12392,7 +12347,7 @@ func TestThemeHintAnswersFuturePaletteQuery(t *testing.T) {
 	const backgroundReport = "\x1b]11;rgb:1111/2222/3333\x1b\\"
 	const paletteReport0 = "\x1b]4;0;rgb:aaaa/bbbb/cccc\x1b\\"
 	const paletteReport1 = "\x1b]4;1;rgb:dddd/eeee/ffff\x1b\\"
-	if server.sendThemeHint(backgroundReport + paletteReport0 + paletteReport1) {
+	if _, ok := server.sendThemeHintToActiveWindow(backgroundReport + paletteReport0 + paletteReport1); ok {
 		t.Fatal("theme hint was sent before the window requested a color")
 	}
 
@@ -12409,7 +12364,7 @@ func TestThemeHintAnswersFuturePaletteQuery(t *testing.T) {
 func TestThemeHintFocusTransitionDefaultsToFocusReporting(t *testing.T) {
 	t.Parallel()
 	noFocus := &muxWindow{foregroundCommand: "unknown-tui"}
-	if noFocus.themeHintFocusTransitionLocked() {
+	if noFocus.focusModeActiveLocked() {
 		t.Fatal("window without focus reporting requested focus transition")
 	}
 }
@@ -12454,7 +12409,7 @@ func TestThemeHintDoesNotSignalResizeRedraw(t *testing.T) {
 
 	const foregroundReport = "\x1b]10;rgb:1111/2222/3333\x1b\\"
 	const backgroundReport = "\x1b]11;rgb:4444/5555/6666\x1b\\"
-	if !server.sendThemeHint(foregroundReport + backgroundReport) {
+	if _, ok := server.sendThemeHintToActiveWindow(foregroundReport + backgroundReport); !ok {
 		t.Fatal("theme hint was not sent")
 	}
 
@@ -12472,7 +12427,7 @@ func TestSendThemeHintIgnoresOversizedPayload(t *testing.T) {
 	}
 	server.activeID = "@1"
 
-	if server.sendThemeHint(strings.Repeat("x", themeHintLimitBytes+1)) {
+	if _, ok := server.sendThemeHintToActiveWindow(strings.Repeat("x", themeHintLimitBytes+1)); ok {
 		t.Fatal("oversized theme hint was sent")
 	}
 	if got := string(server.themeHint); got != "existing" {
@@ -12518,9 +12473,9 @@ func TestThemeHintSendsOnlyModeReportToColorSchemeUpdatesTui(t *testing.T) {
 	const paletteReport0 = "\x1b]4;0;rgb:aaaa/bbbb/cccc\x1b\\"
 	const paletteReport1 = "\x1b]4;1;rgb:dddd/eeee/ffff\x1b\\"
 	const modeReport = "\x1b[?997;1n"
-	if !server.sendThemeHint(
+	if _, ok := server.sendThemeHintToActiveWindow(
 		modeReport + foregroundReport + backgroundReport + paletteReport0 + paletteReport1,
-	) {
+	); !ok {
 		t.Fatal("theme hint was not sent")
 	}
 
@@ -12549,7 +12504,7 @@ func TestThemeHintIgnoresWindowsWithoutThemeCapabilities(t *testing.T) {
 	server.activeID = "@1"
 
 	const backgroundReport = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
-	if server.sendThemeHint(backgroundReport) {
+	if _, ok := server.sendThemeHintToActiveWindow(backgroundReport); ok {
 		t.Fatal("theme hint was sent")
 	}
 }
@@ -12598,7 +12553,7 @@ func TestRunShellCommandUsesServerEnvironment(t *testing.T) {
 	t.Setenv("MONKEYMUX_TEST_ENV", "ok")
 	server := newMuxServer("test")
 
-	output, exitCode, err := server.runShellCommandContext(context.Background(), "printf %s \"$MONKEYMUX_TEST_ENV\"")
+	output, exitCode, _, err := server.runShellCommandContextWithOptions(context.Background(), "printf %s \"$MONKEYMUX_TEST_ENV\"", runCommandOptions{})
 	if err != nil {
 		t.Fatalf("runShellCommand returned error: %v", err)
 	}
@@ -12659,7 +12614,7 @@ func TestRunShellCommandReportsExitCode(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	server := newMuxServer("test")
 
-	_, exitCode, err := server.runShellCommandContext(context.Background(), "exit 7")
+	_, exitCode, _, err := server.runShellCommandContextWithOptions(context.Background(), "exit 7", runCommandOptions{})
 	if err != nil {
 		t.Fatalf("runShellCommand returned error: %v", err)
 	}
@@ -12672,7 +12627,7 @@ func TestRunShellCommandBoundsOutput(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	server := newMuxServer("test")
 
-	output, _, err := server.runShellCommandContext(context.Background(), "yes x")
+	output, _, _, err := server.runShellCommandContextWithOptions(context.Background(), "yes x", runCommandOptions{})
 	if !errors.Is(err, errRunCommandOutputLimit) {
 		t.Fatalf("runShellCommand error = %v, want output limit", err)
 	}
@@ -13211,7 +13166,7 @@ func TestControlClientCloseCancelsRunCommand(t *testing.T) {
 
 	startedAt := time.Now()
 	go func() {
-		_, _, err := client.runShellCommand(server, "slow-command", "sleep 30")
+		_, _, _, err := client.runShellCommandWithOptions(server, "slow-command", "sleep 30", runCommandOptions{timeout: runCommandTimeout})
 		done <- err
 	}()
 	waitForTrackedCommand(t, client)
@@ -13798,8 +13753,8 @@ func TestRunShellCommandCancellationBoundsInheritedPipes(t *testing.T) {
 	defer cancel()
 	finished := make(chan error, 1)
 	go func() {
-		_, _, err := newMuxServer("test").runShellCommandContext(ctx,
-			shellQuote(executable)+" -test.run=^TestRunShellCommandCancellationBoundsInheritedPipes$")
+		_, _, _, err := newMuxServer("test").runShellCommandContextWithOptions(ctx,
+			shellQuote(executable)+" -test.run=^TestRunShellCommandCancellationBoundsInheritedPipes$", runCommandOptions{})
 		finished <- err
 	}()
 	deadline := time.Now().Add(3 * time.Second)
@@ -13845,7 +13800,7 @@ func TestThemeHintDeliversModeReportAndFocusPair(t *testing.T) {
 			server.windows = []*muxWindow{window}
 			server.activeID = window.id
 			t.Cleanup(server.close)
-			if !server.sendThemeHint(mode + background) {
+			if _, ok := server.sendThemeHintToActiveWindow(mode + background); !ok {
 				t.Fatal("theme hint was not sent")
 			}
 			waitForRecordedOutput(t, &pty.recordingConn, test.want)
@@ -13871,7 +13826,7 @@ func TestRequestServerShutdownWaitsForMatchingAcknowledgement(t *testing.T) {
 			done := make(chan struct{})
 			started := time.Now()
 			go func() {
-				requestServerShutdownOnConnectionWithTimeout(conn, session, shutdownTimeout)
+				_ = sendServerShutdownWithTimeout(conn, session, shutdownTimeout, false)
 				close(done)
 			}()
 			_ = peer.SetDeadline(time.Now().Add(shutdownTimeout + 2*time.Second))

@@ -33,7 +33,7 @@ func TestOpenCodeWrapperSelectsInstalledExecutable(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"opencode2", "opencode", "open-code"} {
-		selected, path, err := resolveOpenCodeExecutable()
+		selected, path, err := resolveAgentExecutableFromOrder(agentRegistry["opencode"].launch.executableSearchOrder, "opencode")
 		if err != nil || selected != name || path != filepath.Join(bin, name) {
 			t.Fatalf("resolve = %q, %q, %v; want %s", selected, path, err, name)
 		}
@@ -41,7 +41,7 @@ func TestOpenCodeWrapperSelectsInstalledExecutable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := resolveOpenCodeExecutable(); err == nil {
+	if _, _, err := resolveAgentExecutableFromOrder(agentRegistry["opencode"].launch.executableSearchOrder, "opencode"); err == nil {
 		t.Fatal("missing OpenCode should fail resolution")
 	}
 }

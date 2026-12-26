@@ -302,7 +302,7 @@ func writeSharedCwdSession(t *testing.T, tool, home, cwd, id string, updated tim
 		if err != nil {
 			// Discovery itself must remain covered on Windows and other hosts
 			// where the optional SQLite CLI is absent.
-			entries := append(readOpenCodeSessionEntries(), openCodeSessionEntry{
+			entries := append(openCodeSessionEntriesReader(), openCodeSessionEntry{
 				sessionID: id, directory: normalizedMetadataPath(cwd), updatedAt: updated,
 			})
 			openCodeSessionEntriesReader = func() []openCodeSessionEntry { return entries }

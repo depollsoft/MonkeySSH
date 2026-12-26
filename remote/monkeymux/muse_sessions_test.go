@@ -88,7 +88,7 @@ func TestMuseSessionStoreAndExactBinding(t *testing.T) {
 	}
 	// A copied/mismatched log must not become another resumable root.
 	write(path, nestedID)
-	if got := readMuseSessionCandidates(); len(got) != 0 {
+	if got := readMuseSessionCandidates(""); len(got) != 0 {
 		t.Fatalf("mismatched stream accepted: %+v", got)
 	}
 	// A direct process-open-file signal must validate the same metadata even

@@ -106,17 +106,17 @@ func TestWithAcpBrowserEnvironment(t *testing.T) {
 	t.Parallel()
 	env := []string{"HOME=/tmp/home", "PATH=/usr/bin:/bin", "BROWSER=/usr/bin/old-browser"}
 	updated := withAcpBrowserEnvironment(env, "/run/shim", "/run/shim/monkeymux-browser")
-	if got := envLookup(updated, "BROWSER"); got != "/run/shim/monkeymux-browser" {
+	if got, _ := envLookupValueForOS(updated, "BROWSER", runtime.GOOS); got != "/run/shim/monkeymux-browser" {
 		t.Fatalf("BROWSER = %q, want shim binary", got)
 	}
-	if got := envLookup(updated, acpBrowserDirEnv); got != "/run/shim" {
+	if got, _ := envLookupValueForOS(updated, acpBrowserDirEnv, runtime.GOOS); got != "/run/shim" {
 		t.Fatalf("%s = %q, want /run/shim", acpBrowserDirEnv, got)
 	}
-	if got := envLookup(updated, acpBrowserBinEnv); got != "/run/shim/monkeymux-browser" {
+	if got, _ := envLookupValueForOS(updated, acpBrowserBinEnv, runtime.GOOS); got != "/run/shim/monkeymux-browser" {
 		t.Fatalf("%s = %q, want shim binary", acpBrowserBinEnv, got)
 	}
 	wantPath := "/run/shim" + string(os.PathListSeparator) + "/usr/bin:/bin"
-	if got := envLookup(updated, "PATH"); got != wantPath {
+	if got, _ := envLookupValueForOS(updated, "PATH", runtime.GOOS); got != wantPath {
 		t.Fatalf("PATH = %q, want %q", got, wantPath)
 	}
 }

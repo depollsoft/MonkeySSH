@@ -107,11 +107,6 @@ func openPollablePty(ptmx *os.File) *os.File {
 		return ptmx
 	}
 	pollable := os.NewFile(uintptr(dupFD), ptmx.Name())
-	if pollable == nil {
-		_ = unix.SetNonblock(dupFD, false)
-		_ = unix.Close(dupFD)
-		return ptmx
-	}
 	if err := pollable.SetReadDeadline(time.Time{}); err != nil {
 		_ = unix.SetNonblock(int(ptmxFD), false)
 		_ = pollable.Close()
@@ -166,7 +161,7 @@ func (p *unixProcess) waitWithExitObserver(observeExit func(int) bool) error {
 	}
 	// An observer error is not proof of exit. Keep group signaling available
 	// during the blocking Wait below unless exit was actually observed.
-	if supportsWindowExitObservation && p.cmd.Process != nil && observeExit(p.cmd.Process.Pid) {
+	if p.cmd.Process != nil && observeExit(p.cmd.Process.Pid) {
 		p.reapMu.Lock()
 		p.reaping = true
 		p.reapMu.Unlock()
@@ -265,9 +260,6 @@ func commandShellPath() string {
 }
 
 func setCommandProcessGroup(cmd *exec.Cmd) {
-	if cmd == nil {
-		return
-	}
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
@@ -463,15 +455,8 @@ func inspectPSProcess(pid int) processSnapshot {
 // runProcessQuery. A value it cannot parse yields the zero time, which callers
 // treat as "unknown" rather than as evidence about the process.
 func parseProcessStartTime(value string) time.Time {
-	for _, layout := range []string{
-		"Mon Jan _2 15:04:05 2006",
-		"Mon Jan _2 15:04:05 MST 2006",
-	} {
-		if started, err := time.Parse(layout, value); err == nil {
-			return started.UTC()
-		}
-	}
-	return time.Time{}
+	started, _ := time.Parse("Mon Jan _2 15:04:05 2006", value)
+	return started.UTC()
 }
 
 func runProcessQuery(name string, args ...string) (string, error) {
@@ -751,17 +736,13 @@ func defaultShellPath() string {
 
 func shellCommand(shell string) *exec.Cmd {
 	cmd := exec.Command(shell)
-	if base := filepath.Base(shell); base != "" {
-		cmd.Args[0] = "-" + base
-	}
+	cmd.Args[0] = "-" + filepath.Base(shell)
 	return cmd
 }
 
 func shellCommandForScript(shell string, command string) *exec.Cmd {
 	cmd := exec.Command(shell, "-i", "-c", command)
-	if base := filepath.Base(shell); base != "" {
-		cmd.Args[0] = "-" + base
-	}
+	cmd.Args[0] = "-" + filepath.Base(shell)
 	return cmd
 }
 
@@ -833,9 +814,7 @@ func programResumeCommand(
 		return shellCommand(shell), false, []byte(line + "\n"), nil
 	}
 	cmd = exec.Command(shell, "-i", "-c", `\exec "$0" program-resume-exec "$1"`, self, launch)
-	if base := filepath.Base(shell); base != "" {
-		cmd.Args[0] = "-" + base
-	}
+	cmd.Args[0] = "-" + filepath.Base(shell)
 	return cmd, false, nil, nil
 }
 
@@ -1087,9 +1066,6 @@ func cellPixelSizeOf(size *pty.Winsize) (int, int) {
 }
 
 func terminalSize() (int, int) {
-	if size, err := pty.GetsizeFull(os.Stdin); err == nil && size.Cols > 0 && size.Rows > 0 {
-		return int(size.Cols), int(size.Rows)
-	}
 	columns, rows, err := term.GetSize(int(os.Stdin.Fd()))
 	if err == nil && columns > 0 && rows > 0 {
 		return columns, rows

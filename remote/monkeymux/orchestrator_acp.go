@@ -361,13 +361,6 @@ func (b *acpBridge) offersOrchestratorMcp() bool {
 	return !b.disableChildOrchestratorMcp && b.handoffParent == "" && (b.muxSession != "" || b.muxSocket != "")
 }
 
-// injectOrchestratorMcpServer adds the built-in "monkeymux" stdio MCP server
-// entry into ACP session setup requests when the bridge belongs to a MonkeyMux
-// workspace and no "monkeymux" entry is already present.
-func (b *acpBridge) injectOrchestratorMcpServer(raw json.RawMessage) json.RawMessage {
-	return b.injectOrchestratorMcpServerForRequest(raw, "", "")
-}
-
 func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 	raw json.RawMessage,
 	method string,
@@ -426,20 +419,11 @@ func (b *acpBridge) injectOrchestratorMcpServerForRequest(
 	if b.isAcpV2() {
 		entry["type"] = "stdio"
 	}
-	encodedEntry, err := json.Marshal(entry)
-	if err != nil {
-		return raw
-	}
+	encodedEntry, _ := json.Marshal(entry)
 	servers = append(servers, encodedEntry)
-	encodedServers, err := json.Marshal(servers)
-	if err != nil {
-		return raw
-	}
+	encodedServers, _ := json.Marshal(servers)
 	params["mcpServers"] = encodedServers
-	encodedParams, err := json.Marshal(params)
-	if err != nil {
-		return raw
-	}
+	encodedParams, _ := json.Marshal(params)
 	msg["params"] = encodedParams
 	encoded, err := json.Marshal(msg)
 	if err != nil || len(encoded) > acpMaxFrameBytes {
@@ -534,10 +518,6 @@ func truncateOrchestratorTranscriptItem(item *acpOrchestratorTranscriptItem, lim
 	if len(item.Text) > textBudget {
 		item.Text = trimUTF8Suffix(item.Text, textBudget)
 	}
-}
-
-func (b *acpBridge) orchestratorTranscriptSnapshot(maxEntries, maxChars int) acpOrchestratorTranscriptResponse {
-	return b.orchestratorTranscriptSnapshotWithOptions(acpOrchestratorTranscriptRequest{}, maxEntries, maxChars)
 }
 
 func (b *acpBridge) orchestratorTranscriptSnapshotWithOptions(
@@ -760,12 +740,38 @@ func (b *acpBridge) observeSessionOptionsUpdateLocked(sessionID, kind string, pa
 	case "config_option_update":
 		if len(notification.Update.ConfigOptions) > 0 {
 			opts.mergeConfigOptions(notification.Update.ConfigOptions)
+			b.noteBoolOptionReportsLocked(sessionID, notification.Update.ConfigOptions)
 			changed = true
 		}
 	}
 	if changed {
 		b.sessionOptions[sessionID] = opts
 		b.bumpOptionsUpdateLocked()
+	}
+}
+
+type acpSessionOptionID struct {
+	sessionID string
+	optionID  string
+}
+
+// acpBoolOptionReport is the value an agent last reported for a boolean option
+// without being asked. seq is the bridge's optionsSeq from that report on.
+type acpBoolOptionReport struct {
+	value bool
+	seq   uint64
+}
+
+func (b *acpBridge) noteBoolOptionReportsLocked(sessionID string, options []json.RawMessage) {
+	for _, raw := range options {
+		optionID, _, value, isBool, ok := handoffConfigOptionCurrent(raw)
+		if !ok || !isBool {
+			continue
+		}
+		if b.boolOptionReports == nil {
+			b.boolOptionReports = map[acpSessionOptionID]acpBoolOptionReport{}
+		}
+		b.boolOptionReports[acpSessionOptionID{sessionID, optionID}] = acpBoolOptionReport{value, b.optionsSeq + 1}
 	}
 }
 
@@ -1020,9 +1026,6 @@ func summarizeAcpRawInput(raw json.RawMessage) string {
 }
 
 func extractAcpEntryMessageID(entry *acpTranscriptEntry) string {
-	if entry == nil {
-		return ""
-	}
 	if entry.chunk != nil {
 		return acpNormalizeMessageID(entry.chunk.update["messageId"])
 	}
@@ -1038,12 +1041,9 @@ func extractAcpEntryMessageID(entry *acpTranscriptEntry) string {
 }
 
 func extractOrchestratorTranscriptItem(entry *acpTranscriptEntry) (extractedOrchestratorTranscriptItem, bool) {
-	if entry == nil {
-		return extractedOrchestratorTranscriptItem{}, false
-	}
 	if entry.prompt {
-		text := firstNonEmptyString(extractAcpEntryText(entry), extractAcpPromptText(entry.data))
-		if strings.TrimSpace(text) == "" {
+		text := strings.TrimSpace(extractAcpEntryText(entry))
+		if text == "" {
 			return extractedOrchestratorTranscriptItem{}, false
 		}
 		return extractedOrchestratorTranscriptItem{
@@ -1168,27 +1168,6 @@ func extractOrchestratorTranscriptItem(entry *acpTranscriptEntry) (extractedOrch
 	}
 }
 
-func extractAcpPromptText(raw json.RawMessage) string {
-	var envelope struct {
-		Params struct {
-			Prompt []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"prompt"`
-		} `json:"params"`
-	}
-	if json.Unmarshal(raw, &envelope) != nil {
-		return ""
-	}
-	parts := make([]string, 0, len(envelope.Params.Prompt))
-	for _, block := range envelope.Params.Prompt {
-		if block.Type == "text" && block.Text != "" {
-			parts = append(parts, block.Text)
-		}
-	}
-	return strings.Join(parts, "\n\n")
-}
-
 func extractAcpEntryText(entry *acpTranscriptEntry) string {
 	if entry.chunk != nil {
 		return entry.chunk.text.String()
@@ -1224,13 +1203,6 @@ func extractAcpEntryText(entry *acpTranscriptEntry) string {
 			}
 			return strings.Join(parts, "\n")
 		}
-	}
-	var single struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(trimmed, &single) == nil && single.Type == "text" {
-		return single.Text
 	}
 	return ""
 }
@@ -1414,10 +1386,7 @@ func (b *acpBridge) handleOrchestratorPromptCommand(conn net.Conn, message acpWi
 		}
 	}
 
-	data, err := json.Marshal(resp)
-	if err != nil {
-		return
-	}
+	data, _ := json.Marshal(resp)
 	_ = writeAcpWireFrame(conn, acpWireMessage{
 		Version: acpBridgeProtocolVersion,
 		Type:    acpOrchestratorPromptCommand,

@@ -957,6 +957,19 @@ func TestHandoffResultOfACallThatLeftStillReachesTheAgent(t *testing.T) {
 	_ = handoffTestPrompt(t, child)
 	cancel()
 	<-left
+	// The bridge notices on its own time that the caller left.
+	state := rig.parent.ensureHandoffState()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		state.mu.Lock()
+		waiters := state.tasks[0].waiters
+		state.mu.Unlock()
+		if waiters == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the bridge did not notice that the caller left")
+		}
+	}
 	child.turns <- handoffTestTurn{message: "Late answer."}
 	id, wake := rig.wake()
 	if !strings.Contains(wake, "Late answer.") {
@@ -1216,6 +1229,22 @@ func TestHandoffAutoApproveIsSessionScopedAndDowngradesChildren(t *testing.T) {
 	if reply, isErr := rig.call("task_send", `{"task_id":"t1","message":"more"}`); !isErr || !strings.Contains(reply, "has ended") {
 		t.Fatalf("task_send after downgrade = %q (err=%v)", reply, isErr)
 	}
+}
+
+func TestHandoffTurningAutoApproveOffReportsTheTasksItStops(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	autoApprove := strings.Replace(handoffTestConfig, `"autoApprove":false`, `"autoApprove":true`, 1)
+	rig := newHandoffTestRig(t, autoApprove, child)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); isError {
+		t.Fatal(text)
+	}
+	_ = handoffTestPrompt(t, child)
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"off","method":"`+handoffMethodConfigure+`","params":`+handoffTestConfig+`}`)
+	id, wake := rig.wake()
+	if !strings.Contains(wake, "Handed-off task t1 (\"x\") with Codex was stopped. The user turned off automatic approval") {
+		t.Fatalf("wake = %q", wake)
+	}
+	rig.endParentTurn(id)
 }
 
 func TestHandoffStopDuringPendingLaunchStopsChildImmediately(t *testing.T) {

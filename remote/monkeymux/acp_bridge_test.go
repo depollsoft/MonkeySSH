@@ -250,8 +250,6 @@ func TestRequestAcpBridgeStopJudgesUnreachableBridgesByLifetime(t *testing.T) {
 	}
 }
 
-// A lifetime file that cannot be checked proves nothing either way, so stop
-// retries for the window, then fails and leaves the socket and the file.
 // A bridge that is just stopping can still accept a connection and close it
 // unanswered.
 func TestRequestAcpBridgeStopTriesAgainAfterAHangup(t *testing.T) {
@@ -270,6 +268,8 @@ func TestRequestAcpBridgeStopTriesAgainAfterAHangup(t *testing.T) {
 	}
 }
 
+// A lifetime file that cannot be checked proves nothing either way, so stop
+// retries for the window, then fails and leaves the socket and the file.
 func TestRequestAcpBridgeStopFailsWhenLifetimeCannotBeChecked(t *testing.T) {
 	runtimeRoot := shortUnixSocketDir(t)
 	t.Setenv("XDG_RUNTIME_DIR", runtimeRoot)
@@ -1661,7 +1661,7 @@ func TestAcpBridgeCapturesSessionIdentityForDurableListing(t *testing.T) {
 
 func TestAcpProviderExitWaitsForFinalOutputDrain(t *testing.T) {
 	t.Parallel()
-	cmd := newAcpProviderCommand("exit 0")
+	cmd := newRunCommand("exit 0")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -2004,7 +2004,7 @@ func TestAcpDetachedIdleClientStopsWriter(t *testing.T) {
 
 func TestAcpProviderReapGateBlocksWaitUntilGroupCleanup(t *testing.T) {
 	t.Parallel()
-	cmd := newAcpProviderCommand("sleep 30")
+	cmd := newRunCommand("sleep 30")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -2032,7 +2032,7 @@ func TestAcpProviderReapGateBlocksWaitUntilGroupCleanup(t *testing.T) {
 
 func TestAcpProviderExitCancelsDelayedForceStop(t *testing.T) {
 	t.Parallel()
-	cmd := newAcpProviderCommand("sleep 30")
+	cmd := newRunCommand("sleep 30")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -2053,7 +2053,7 @@ func TestAcpProviderExitCancelsDelayedForceStop(t *testing.T) {
 func TestAcpProviderWrapperExitStillForcesSurvivingProcessGroup(t *testing.T) {
 	t.Parallel()
 	readyPath := filepath.Join(t.TempDir(), "child-ready")
-	cmd := newAcpProviderCommand(fmt.Sprintf( // nosemgrep
+	cmd := newRunCommand(fmt.Sprintf( // nosemgrep
 		"trap 'exit 0' TERM; "+
 			"(trap '' TERM; : > %q; while :; do sleep 1; done) & wait",
 		readyPath,
@@ -2111,7 +2111,7 @@ func TestAcpProviderWrapperExitStillForcesSurvivingProcessGroup(t *testing.T) {
 func TestAcpProviderForceWaitsForProcessGroupExit(t *testing.T) {
 	t.Parallel()
 	readyPath := filepath.Join(t.TempDir(), "async-force-child-ready")
-	cmd := newAcpProviderCommand(fmt.Sprintf( // nosemgrep
+	cmd := newRunCommand(fmt.Sprintf( // nosemgrep
 		"trap 'exit 0' TERM; "+
 			"(trap '' TERM; : > %q; while :; do sleep 1; done) & wait",
 		readyPath,

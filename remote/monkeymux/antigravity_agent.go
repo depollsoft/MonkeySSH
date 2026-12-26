@@ -226,14 +226,7 @@ type antigravityConversationTitle struct {
 }
 
 func (state *antigravityConversationTitle) readTitle(home, sessionID, _, _ string, _ time.Time) string {
-	if home == "" {
-		return ""
-	}
-	return state.title(home, sessionID)
-}
-
-func (state *antigravityConversationTitle) title(home, sessionID string) string {
-	if !agentIdentityUUIDPattern.MatchString(sessionID) {
+	if home == "" || !agentIdentityUUIDPattern.MatchString(sessionID) {
 		*state = antigravityConversationTitle{}
 		return ""
 	}

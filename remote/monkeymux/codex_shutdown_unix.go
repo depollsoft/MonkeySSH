@@ -5,7 +5,6 @@ package main
 import (
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -85,17 +84,14 @@ func waitCodexShutdownStage(grace time.Duration, deadline time.Time) {
 // BusyBox reports its multicall executable even when invoked through /bin/sh.
 // Use the launch path/argv only for that image, never for an exec'd Codex CLI.
 func codexProcessIsShell(command string, cmd *exec.Cmd) bool {
-	isShell := func(name string) bool {
-		return isShellCommandName(name) || strings.EqualFold(filepath.Base(name), "ash")
-	}
-	if isShell(command) {
+	if isShellCommandName(command) {
 		return true
 	}
 	if filepath.Base(command) != "busybox" || cmd == nil {
 		return false
 	}
-	if isShell(cmd.Path) || (len(cmd.Args) > 0 && isShell(cmd.Args[0])) {
+	if isShellCommandName(cmd.Path) || (len(cmd.Args) > 0 && isShellCommandName(cmd.Args[0])) {
 		return true
 	}
-	return len(cmd.Args) > 1 && isShell(cmd.Args[1])
+	return len(cmd.Args) > 1 && isShellCommandName(cmd.Args[1])
 }

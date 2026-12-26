@@ -69,7 +69,7 @@ func TestSendServerShutdownWaitsForAcknowledgement(t *testing.T) {
 				}()
 			}()
 
-			err := sendServerShutdown(client, "upgrade")
+			err := sendServerShutdownWithTimeout(client, "upgrade", socketTimeout, false)
 			// requestServerShutdown owns the connection and closes it on return.
 			_ = client.Close()
 			if serverErr := <-serverDone; serverErr != nil {

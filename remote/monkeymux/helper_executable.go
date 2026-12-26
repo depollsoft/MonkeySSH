@@ -97,31 +97,7 @@ func anyVersionAtLeast(version, minimum string) bool {
 			return av > bv
 		}
 	}
-	if len(a.pre) == 0 {
-		return true
-	}
-	if len(b.pre) == 0 {
-		return false
-	}
-	for i := 0; i < len(a.pre) && i < len(b.pre); i++ {
-		av, bv := a.pre[i], b.pre[i]
-		if av == bv {
-			continue
-		}
-		an, aErr := strconv.Atoi(av)
-		bn, bErr := strconv.Atoi(bv)
-		if aErr == nil && bErr == nil {
-			return an > bn
-		}
-		if aErr == nil {
-			return false
-		}
-		if bErr == nil {
-			return true
-		}
-		return av > bv
-	}
-	return len(a.pre) >= len(b.pre)
+	return len(a.pre) == 0
 }
 
 func validHelperVersion(value string) bool {

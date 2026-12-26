@@ -18,7 +18,7 @@ type claudeTestProviderProcess struct {
 }
 
 func launchClaudeTestProvider(providerID, command, cwd string) (*claudeTestProviderProcess, error) {
-	cmd := newAcpProviderCommand(command)
+	cmd := newRunCommand(command)
 	cmd.Dir = cwd
 	cmd.Env = slices.Clone(os.Environ())
 	stdout, err := cmd.StdoutPipe()

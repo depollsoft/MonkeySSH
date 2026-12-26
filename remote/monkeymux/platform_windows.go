@@ -52,21 +52,13 @@ var (
 	preferredConPty   *conPtyBackend
 )
 
-func systemConPtyBackend() *conPtyBackend {
-	return &conPtyBackend{
-		name: "system",
-		create: func(
-			size windows.Coord,
-			input windows.Handle,
-			output windows.Handle,
-			flags uint32,
-			hpcon *windows.Handle,
-		) error {
-			return windows.CreatePseudoConsole(size, input, output, flags, hpcon)
-		},
-		resize: windows.ResizePseudoConsole,
-		close:  windows.ClosePseudoConsole,
-	}
+// systemConPty is a single value, so that startConPtyWithFallback can tell
+// that it is already the preferred backend.
+var systemConPty = &conPtyBackend{
+	name:   "system",
+	create: windows.CreatePseudoConsole,
+	resize: windows.ResizePseudoConsole,
+	close:  windows.ClosePseudoConsole,
 }
 
 func preferredConPtyBackend() *conPtyBackend {
@@ -77,7 +69,7 @@ func preferredConPtyBackend() *conPtyBackend {
 				"bundled ConPTY unavailable; falling back to the system backend: %v",
 				err,
 			)
-			preferredConPty = systemConPtyBackend()
+			preferredConPty = systemConPty
 			return
 		}
 		preferredConPty = backend
@@ -364,7 +356,8 @@ func startWindow(cmd *exec.Cmd, cols int, rows int) (muxPty, muxProcess, error) 
 		rows = defaultRows
 	}
 
-	argv := commandLineArgs(cmd)
+	// The resolved path as argv[0] makes CreateProcess launch the intended binary.
+	argv := append([]string{cmd.Path}, cmd.Args[1:]...)
 	commandLine := windows.ComposeCommandLine(argv)
 
 	env := cmd.Env
@@ -395,24 +388,6 @@ func startWindow(cmd *exec.Cmd, cols int, rows int) (muxPty, muxProcess, error) 
 	return windowPty, proc, nil
 }
 
-// commandLineArgs returns argv for cmd, preferring the resolved executable path
-// as argv[0] so CreateProcess launches the intended binary.
-func commandLineArgs(cmd *exec.Cmd) []string {
-	if len(cmd.Args) == 0 {
-		if cmd.Path != "" {
-			return []string{cmd.Path}
-		}
-		return []string{""}
-	}
-	if cmd.Path != "" {
-		argv := make([]string, len(cmd.Args))
-		argv[0] = cmd.Path
-		copy(argv[1:], cmd.Args[1:])
-		return argv
-	}
-	return cmd.Args
-}
-
 // startConPty creates a ConPTY of size cols x rows and launches commandLine
 // attached to it. It returns the parent-side stdin write handle, stdout read
 // handle, the pseudo console handle and backend, the process handle and pid.
@@ -433,7 +408,7 @@ func startConPty(
 ) {
 	return startConPtyWithFallback(
 		preferredConPtyBackend(),
-		systemConPtyBackend(),
+		systemConPty,
 		commandLine,
 		env,
 		workdir,
@@ -725,9 +700,6 @@ func commandShellPath() string {
 }
 
 func setCommandProcessGroup(cmd *exec.Cmd) {
-	if cmd == nil {
-		return
-	}
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
@@ -1084,10 +1056,6 @@ func isCmdShell(shell string) bool {
 // shell behind, so a window the app launched a program in closes with it.
 const launchedWindowOutlivesProgram = false
 
-// holdAgentWindowCommand mirrors the POSIX helper's signature. The reported
-// fast-exit failure (a locked macOS login keychain that makes cursor-agent print
-// an error and exit immediately) is macOS-specific, and the Windows shell exit
-// semantics differ, so the command is returned unchanged here for now.
 // drainExitedWindowOutput closes an exited window's pseudo console while the
 // window is still registered. ConPTY keeps the output pipe open until then, and
 // ClosePseudoConsole flushes the final frame through the still-running reader,
@@ -1104,6 +1072,9 @@ func drainExitedWindowOutput(window *muxWindow, readerDone <-chan struct{}) {
 	}
 }
 
+// holdAgentWindowCommand returns the command unchanged. The fast-exit failure
+// that the POSIX helper reports (a locked macOS login keychain that makes
+// cursor-agent print an error and exit immediately) does not happen here.
 func holdAgentWindowCommand(shell string, command string) string {
 	_ = shell
 	return command

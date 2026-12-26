@@ -1200,3 +1200,8 @@ func TestPushHoldsTurnCompletionWhileConcurrentPromptIsInFlight(t *testing.T) {
 		t.Fatalf("completedTurns after untrackClientRequest = %d, want 2", completed)
 	}
 }
+
+// raisePushAlert sends a window alert raised by categories.
+func (s *muxServer) raisePushAlert(windowID string, categories pushAlertCategories) {
+	s.raisePush(windowID, pushKindAlert, pushNativeChat{}, categories)
+}

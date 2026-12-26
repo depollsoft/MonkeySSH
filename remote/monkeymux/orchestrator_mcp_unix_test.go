@@ -919,7 +919,7 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 				if os.Geteuid() == 0 {
 					t.Skip("requires an unwritable directory")
 				}
-				if err := writeOrchestratorMcpPolicy(dir, true); err != nil {
+				if err := persistOrchestratorPolicy(dir, true, false); err != nil {
 					t.Fatal(err)
 				}
 				if tc.corrupt {
@@ -942,7 +942,7 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 					if err := os.Chmod(dir, 0o700); err != nil {
 						t.Fatal(err)
 					}
-				} else if got, ok := readOrchestratorMcpPolicy(dir); !ok || got == enabled {
+				} else if got, err := loadOrchestratorMcpPolicy(dir); err != nil || got.Enabled == enabled {
 					t.Fatal("expected the earlier policy to have been persisted")
 				}
 				conn, reader := attachTestClient(t, bridge, acpWireMessage{
@@ -959,7 +959,7 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 				}
 				return list()
 			}
-			if err := setHostOrchestratorMcpPolicy(!enabled); (err != nil) != tc.failedRevoke {
+			if err := syncHostOrchestratorPolicy(!enabled, false); (err != nil) != tc.failedRevoke {
 				t.Fatalf("unexpected sync result: %v", err)
 			}
 			if got, err := loadOrchestratorMcpPolicy(dir); err != nil || got != confirmed {
@@ -976,7 +976,7 @@ func TestOrchestratorDelayedHostSyncAfterNativeAttach(t *testing.T) {
 				}
 			}
 			setup := json.RawMessage(`{"method":"session/resume","params":{"sessionId":"test","mcpServers":[]}}`)
-			if got := bridge.injectOrchestratorMcpServer(setup); strings.Contains(string(got), `"name":"monkeymux"`) != enabled {
+			if got := bridge.injectOrchestratorMcpServerForRequest(setup, "", ""); strings.Contains(string(got), `"name":"monkeymux"`) != enabled {
 				t.Error("session resume lost the accepted attach policy")
 			}
 			bridge.setDisableChildOrchestratorMcp(true)
@@ -1073,7 +1073,7 @@ func TestOrchestratorHostEnableAfterFailedRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(bridge.stop)
-	if err := setHostOrchestratorMcpPolicy(true); err != nil {
+	if err := syncHostOrchestratorPolicy(true, false); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Dir(sock)
@@ -1081,7 +1081,7 @@ func TestOrchestratorHostEnableAfterFailedRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	if err := setHostOrchestratorMcpPolicy(false); err == nil {
+	if err := syncHostOrchestratorPolicy(false, false); err == nil {
 		t.Fatal("expected failed revoke")
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
@@ -1096,7 +1096,7 @@ func TestOrchestratorHostEnableAfterFailedRevoke(t *testing.T) {
 	if got := client.callTool(t.Context(), "list_windows", nil); !got.IsError || got.Text != "Couldn’t verify workspace access. Try again." {
 		t.Fatalf("failed revoke: %q", got.Text)
 	}
-	if err := setHostOrchestratorMcpPolicy(true); err != nil {
+	if err := syncHostOrchestratorPolicy(true, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := client.callTool(t.Context(), "list_windows", nil); got.IsError {
@@ -1116,7 +1116,7 @@ func TestOrchestratorLateDenyCannotReplaceAnotherRevoke(t *testing.T) {
 	file := filepath.Join(dir, orchestratorMcpPolicyFileName)
 	grant := func() *orchestratorMcpDeny {
 		t.Helper()
-		if err := writeOrchestratorMcpPolicy(dir, true); err != nil {
+		if err := persistOrchestratorPolicy(dir, true, false); err != nil {
 			t.Fatal(err)
 		}
 		return denyOrchestratorMcp(dir)
@@ -1192,14 +1192,14 @@ func TestOrchestratorLegacyBridgeRevoke(t *testing.T) {
 	var replace atomic.Bool
 	serveLegacyOrchestratorBridge(t, sock, func() {
 		if replace.Load() {
-			if err := writeOrchestratorMcpPolicy(filepath.Dir(sock), true); err != nil {
+			if err := persistOrchestratorPolicy(filepath.Dir(sock), true, false); err != nil {
 				t.Error(err)
 			}
 		}
 	}, func() { revokes.Add(1) })
 	for _, newerGrant := range []bool{false, true} {
 		replace.Store(newerGrant)
-		if err := setHostOrchestratorMcpPolicy(false); err != nil {
+		if err := syncHostOrchestratorPolicy(false, false); err != nil {
 			t.Fatal(err)
 		}
 		if revokes.Load() != 1 {
@@ -1291,7 +1291,7 @@ func TestOrchestratorReloadRequiresValidGrant(t *testing.T) {
 	if b.offersOrchestratorMcp() {
 		t.Fatal("invalid policy granted access")
 	}
-	if err := writeOrchestratorMcpPolicy(dir, true); err != nil {
+	if err := persistOrchestratorPolicy(dir, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if !b.offersOrchestratorMcp() {
@@ -1550,17 +1550,13 @@ func TestOrchestratorDeliverInitialPromptAbortsOnAgentFallbackShell(t *testing.T
 		t.Fatalf("createWindow: %v", err)
 	}
 
-	origBootMax := orchestratorBootWaitMax
-	orchestratorBootWaitMax = 3 * time.Second
-	defer func() { orchestratorBootWaitMax = origBootMax }()
-
 	client := newOrchestratorClient(socket, "fallback-guard", "", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	marker := filepath.Join(t.TempDir(), "should-not-exist")
-	err = client.deliverInitialPrompt(ctx, "", win.id, "claude", fmt.Sprintf("touch %q", marker))
+	err = client.deliverInitialPromptWithTimeout(ctx, "", win.id, "claude", fmt.Sprintf("touch %q", marker), 3*time.Second)
 	if err == nil {
-		t.Fatal("expected deliverInitialPrompt to abort instead of executing in fallback shell")
+		t.Fatal("expected deliverInitialPromptWithTimeout to abort instead of executing in fallback shell")
 	}
 	time.Sleep(250 * time.Millisecond)
 	if _, statErr := os.Stat(marker); statErr == nil {
@@ -1571,8 +1567,8 @@ func TestOrchestratorDeliverInitialPromptAbortsOnAgentFallbackShell(t *testing.T
 func TestOrchestratorAcpPromptSerializationAndRevocation(t *testing.T) {
 	sockDir := shortTempDir(t)
 	sock := filepath.Join(sockDir, "mux.sock")
-	if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
-		t.Fatalf("writeOrchestratorMcpPolicy(true): %v", err)
+	if err := persistOrchestratorPolicy(sockDir, true, false); err != nil {
+		t.Fatalf("persistOrchestratorPolicy(true): %v", err)
 	}
 
 	// Start a mock ACP v1 provider whose first turn waits until released, and
@@ -1660,8 +1656,8 @@ for line in sys.stdin:
 		rQueuedCh <- resPair{r, e}
 	}()
 	time.Sleep(50 * time.Millisecond)
-	if err := writeOrchestratorMcpPolicy(sockDir, false); err != nil {
-		t.Fatalf("writeOrchestratorMcpPolicy(false): %v", err)
+	if err := persistOrchestratorPolicy(sockDir, false, false); err != nil {
+		t.Fatalf("persistOrchestratorPolicy(false): %v", err)
 	}
 	<-rFirstCh
 	rQueued := <-rQueuedCh
@@ -1768,8 +1764,8 @@ func TestServeSessionOffDoesNotPinInitialWindowEnv(t *testing.T) {
 func TestOrchestratorAcpPeerCancellationDropsQueuedPrompt(t *testing.T) {
 	sockDir := shortTempDir(t)
 	sock := filepath.Join(sockDir, "mux.sock")
-	if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
-		t.Fatalf("writeOrchestratorMcpPolicy(true): %v", err)
+	if err := persistOrchestratorPolicy(sockDir, true, false); err != nil {
+		t.Fatalf("persistOrchestratorPolicy(true): %v", err)
 	}
 	logFile := filepath.Join(t.TempDir(), "prompts.log")
 	script := fmt.Sprintf(`import sys, json, time
@@ -2109,7 +2105,7 @@ for line in sys.stdin:
 		time.Sleep(50 * time.Millisecond)
 	}
 	if !woke {
-		t.Fatal("expected watch_windows to wake the caller native ACP chat via hostPromptInternal")
+		t.Fatal("expected watch_windows to wake the caller native ACP chat")
 	}
 
 	// 4. Direct bridge attach hello with orchestratorMcp=false syncs the host
@@ -2133,8 +2129,8 @@ for line in sys.stdin:
 		t.Fatalf("read hello reply: %v", err)
 	}
 	_ = conn.Close()
-	if enabled, ok := readOrchestratorMcpPolicy(sockDir); !ok || enabled {
-		t.Fatalf("expected bridge hello orchestratorMcp=false to update host policy file, got enabled=%v ok=%v", enabled, ok)
+	if policy, err := loadOrchestratorMcpPolicy(sockDir); err != nil || policy.Enabled {
+		t.Fatalf("expected bridge hello orchestratorMcp=false to update host policy file, got enabled=%v err=%v", policy.Enabled, err)
 	}
 }
 
@@ -2929,7 +2925,7 @@ func TestOrchestratorNotifyUserDeduplicatesAfterPreferenceFilter(t *testing.T) {
 		t.Fatalf("reg-b failed: %+v", resp2)
 	}
 
-	notifyResp := server.pushControlResponse(controlMessage{
+	notifyResp := server.sendOrchestratorPushNotifyContext(t.Context(), controlMessage{
 		ID:   "notify-alert",
 		Type: "push_orchestrator_notify",
 		Push: &pushControlRequest{
@@ -2958,7 +2954,7 @@ func TestOrchestratorAcpBridgeLeaseProbePolicyFailAndForkWatchScope(t *testing.T
 		sockDir := shortTempDir(t)
 		t.Setenv("XDG_RUNTIME_DIR", sockDir)
 		fakeSock := filepath.Join(sockDir, "mux.sock")
-		if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
+		if err := persistOrchestratorPolicy(sockDir, true, false); err != nil {
 			t.Fatalf("write initial policy: %v", err)
 		}
 
@@ -3024,8 +3020,8 @@ func TestOrchestratorAcpBridgeLeaseProbePolicyFailAndForkWatchScope(t *testing.T
 		if err != nil || helloB.Type != "hello" || helloB.CanSend {
 			t.Fatalf("expected rejected probe for B, got %+v err=%v", helloB, err)
 		}
-		if enabled, ok := readOrchestratorMcpPolicy(sockDir); !ok || !enabled {
-			t.Fatalf("rejected lease probe modified host policy: enabled=%v ok=%v", enabled, ok)
+		if policy, err := loadOrchestratorMcpPolicy(sockDir); err != nil || !policy.Enabled {
+			t.Fatalf("rejected lease probe modified host policy: enabled=%v err=%v", policy.Enabled, err)
 		}
 		if !bridge.isOrchestratorMcpEnabled() {
 			t.Fatal("rejected lease probe disabled bridge policy")
@@ -3071,7 +3067,7 @@ func TestOrchestratorAcpBridgeLeaseProbePolicyFailAndForkWatchScope(t *testing.T
 		t.Setenv("SHELL", "/bin/sh")
 		server, sock := startOrchestratorTestServer(t, "orch-fork-watch")
 		sockDir := filepath.Dir(sock)
-		if err := writeOrchestratorMcpPolicy(sockDir, true); err != nil {
+		if err := persistOrchestratorPolicy(sockDir, true, false); err != nil {
 			t.Fatalf("write policy: %v", err)
 		}
 
@@ -3277,14 +3273,14 @@ done
 		state.watches["test"] = &orchestratorActiveWatch{cancel: stopWatch}
 		state.mu.Unlock()
 
-		if err := setHostOrchestratorMcpPolicy(false); err != nil {
-			t.Fatalf("setHostOrchestratorMcpPolicy(false): %v", err)
+		if err := syncHostOrchestratorPolicy(false, false); err != nil {
+			t.Fatalf("syncHostOrchestratorPolicy(false): %v", err)
 		}
 		if watchCtx.Err() == nil {
 			t.Fatal("the bridge did not stop the active watch on reload")
 		}
-		if enabled, ok := readOrchestratorMcpPolicy(sockDir); !ok || enabled {
-			t.Fatalf("expected policy file disabled, got enabled=%v ok=%v", enabled, ok)
+		if policy, err := loadOrchestratorMcpPolicy(sockDir); err != nil || policy.Enabled {
+			t.Fatalf("expected policy file disabled, got enabled=%v err=%v", policy.Enabled, err)
 		}
 		if server.isOrchestratorMcpEnabled() {
 			t.Fatal("expected live server to be disabled")
@@ -3293,4 +3289,12 @@ done
 			t.Fatal("expected live ACP bridge to be disabled")
 		}
 	})
+}
+
+func (s *muxServer) isOrchestratorMcpEnabled() bool {
+	return s.orchestratorAccess() == nil
+}
+
+func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) error {
+	return s.setOrchestratorPolicy(enabled, false)
 }

@@ -77,7 +77,7 @@ func museDirectOpenPathIdentity(path string) (string, bool) {
 }
 
 func museRecentSessions() []recentAgentSession {
-	candidates := readMuseSessionCandidates()
+	candidates := readMuseSessionCandidates("")
 	sessions := make([]recentAgentSession, 0, len(candidates))
 	for _, entry := range candidates {
 		sessions = append(sessions, recentAgentSession{entry.id, entry.cwd, entry.updated})
@@ -85,11 +85,7 @@ func museRecentSessions() []recentAgentSession {
 	return sessions
 }
 
-func readMuseSessionCandidatesForHome(_ string) []agentSessionCandidate {
-	return readMuseSessionCandidates()
-}
-
-func readMuseSessionCandidates() []agentSessionCandidate {
+func readMuseSessionCandidates(_ string) []agentSessionCandidate {
 	museSessionMetadataCache.Lock()
 	defer museSessionMetadataCache.Unlock()
 	return museSessionMetadataCache.read(museSessionsRoot(), readMuseSessionMetadata)

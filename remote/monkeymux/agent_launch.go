@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -161,9 +160,6 @@ func runAgentLaunchWrapper(args []string) {
 		fatal(fmt.Errorf("prepare %s session integration: %w", tool, err))
 	}
 	launch.env = withAgentLaunchEnvironment(launch.env, "MONKEYMUX_AGENT_PID", strconv.Itoa(os.Getpid()))
-	if tty := resolveAgentLaunchPaneTTY(); tty != "" {
-		launch.env = withAgentLaunchEnvironment(launch.env, "MONKEYMUX_PANE_TTY", tty)
-	}
 	for _, warning := range launch.warnings {
 		fmt.Fprintln(os.Stderr, warning)
 	}
@@ -317,54 +313,6 @@ func withDefaultAgentLaunchEnvironmentForOS(env []string, key, value, goos strin
 		}
 	}
 	return append(env, key+"="+value)
-}
-
-func resolveAgentLaunchPaneTTY() string {
-	if path := os.Getenv("MONKEYMUX_PANE_TTY"); path != "" {
-		return path
-	}
-	info, err := os.Stdin.Stat()
-	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
-		return ""
-	}
-	switch runtime.GOOS {
-	case "linux":
-		path, err := os.Readlink("/proc/self/fd/0")
-		if err == nil && strings.HasPrefix(path, "/dev/") && path != "/dev/null" {
-			return path
-		}
-	case "darwin":
-		paths, _ := filepath.Glob("/dev/ttys*")
-		for _, path := range paths {
-			candidate, err := os.Stat(path)
-			if err == nil && sameAgentLaunchDevice(info, candidate) {
-				return path
-			}
-		}
-	}
-	return ""
-}
-
-func sameAgentLaunchDevice(a, b os.FileInfo) bool {
-	// Stat_t is unavailable on Windows. Reflection keeps the Darwin Rdev
-	// comparison in this portable file without platform-specific declarations.
-	rdev := func(info os.FileInfo) (uint64, bool) {
-		value := reflect.ValueOf(info.Sys())
-		if value.Kind() != reflect.Pointer || value.IsNil() || value.Elem().Kind() != reflect.Struct {
-			return 0, false
-		}
-		field := value.Elem().FieldByName("Rdev")
-		if field.CanUint() {
-			return field.Uint(), true
-		}
-		if field.CanInt() {
-			return uint64(field.Int()), true
-		}
-		return 0, false
-	}
-	left, leftOK := rdev(a)
-	right, rightOK := rdev(b)
-	return leftOK && rightOK && left == right
 }
 
 // Keep offsets into the original command so prefixes and arguments survive
