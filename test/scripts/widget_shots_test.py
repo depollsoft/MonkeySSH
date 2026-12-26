@@ -42,6 +42,12 @@ class WidgetShotsTest(unittest.TestCase):
         self.assertEqual([file.read_text() for file in seen['folder'].iterdir()], ['mine'])
         self.assertTrue((ROOT / shots.HELPER).is_file())
 
+    def test_a_silent_run_without_screenshots_is_not_success(self):
+        args = argparse.Namespace(size='390x844', screen=True)
+        for code in (1, 0):
+            with mock.patch.object(shots.subprocess, 'run', return_value=subprocess.CompletedProcess([], code, '', '')):
+                self.assertTrue(shots.take(self.tree, self.scenes, self.tree / 'build/shots/after', args))
+
     def test_baseline_resolves_its_own_packages_without_building_helpers(self):
         (self.tree / 'pubspec.yaml').write_text('    - assets/monkeymux/bin/linux-amd64/\n')
         with mock.patch.object(shots, 'prepare_checkout') as prepare:

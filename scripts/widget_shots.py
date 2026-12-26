@@ -86,7 +86,11 @@ def take(tree: Path, scenes: Path, prefix: Path, args: argparse.Namespace) -> st
                 text=True, encoding='utf-8', errors='replace', check=False)
     finally:
         runner.unlink()
-    return '' if done.returncode == 0 else (done.stdout + done.stderr)[-3000:]
+    if done.returncode:
+        return (done.stdout + done.stderr).strip()[-3000:] or f'Flutter exited with status {done.returncode}.'
+    if not any(prefix.parent.glob(f'{prefix.name}-*.png')):
+        return 'Flutter completed without producing screenshots.'
+    return ''
 
 
 def main() -> int:
