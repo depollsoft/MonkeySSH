@@ -1305,6 +1305,47 @@ void main() {
     Iterable<AcpSubagentTranscriptEntry> subagents() =>
         view().entries.whereType<AcpSubagentTranscriptEntry>();
 
+    test(
+      'a continued message keeps its live place until the launch loads',
+      () async {
+        startLongSubagent();
+        view();
+        await settle();
+        final [update] = host.addSubagentAnswer(
+          title: 'Scout',
+          answer: 'Found 39',
+        );
+        comes([
+          {
+            ...update,
+            'content': {'type': 'text', 'text': ' more'},
+          },
+        ]);
+        liveTurn();
+
+        final tail = rowsOf(view());
+        expect(tail, [
+          ...turns(23, 28),
+          'AcpSubagentTranscriptEntry',
+          ...turns(28, 29),
+        ]);
+        // The next page holds the start of this message but not the launch.
+        reads(tail.first, nearStart: true);
+        await settle();
+        expect(rowsOf(view()), [...turns(20, 23), ...tail]);
+        expect(describe(subagents().single.entries.single), 'Found 39 more');
+
+        for (var asked = 0; asked < 20 && view().hasEarlier; asked++) {
+          reads(rowsOf(view()).first, nearStart: true);
+          await settle();
+        }
+        final scout = subagents().single;
+        expect(view().entries.indexOf(scout), turns(0, 20).length);
+        expect(scout.entries, hasLength(answers));
+        expect(describe(scout.entries.last), 'Found 39 more');
+      },
+    );
+
     test('is shown where it started, with all of its work', () async {
       startLongSubagent();
       view();

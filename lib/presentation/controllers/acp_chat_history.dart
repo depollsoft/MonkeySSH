@@ -975,6 +975,7 @@ class AcpChatHistory extends ChangeNotifier {
       );
     }
     var entries = _paged;
+    final livePlaces = _atStart ? null : <int>{};
     if (_joined) {
       final start = math.max(
         0,
@@ -984,12 +985,13 @@ class AcpChatHistory extends ChangeNotifier {
         _paged,
         _pagedPlaces,
         _dropped.followedBy(live.entries.skip(start)),
+        livePlaces: livePlaces,
       );
     }
     final shown = session.copyWith(
       timeline: _timelineOf(
         _pages,
-        _atStart ? entries : _withOwnersHere(entries),
+        livePlaces == null ? entries : _withOwnersHere(entries, livePlaces),
         live: live,
         cursors: _cursorsWith(live.cursors),
         queuedPrompts: _joined ? live.queuedPrompts : const [],
@@ -1031,12 +1033,15 @@ class AcpChatHistory extends ChangeNotifier {
     return all;
   }
 
-  /// The entries of pages, [paged], with what came [since].
+  /// The entries of pages, [paged], with what came [since]. [livePlaces]
+  /// records their positions in live order, including updates merged into
+  /// earlier pages, so [_withOwnersHere] can keep them in that order.
   static List<domain.AcpTimelineEntry> _goneOn(
     List<domain.AcpTimelineEntry> paged,
     Map<Object, int> places,
-    Iterable<domain.AcpTimelineEntry> since,
-  ) {
+    Iterable<domain.AcpTimelineEntry> since, {
+    Set<int>? livePlaces,
+  }) {
     bool isOwnMessage(domain.AcpTimelineEntry entry) =>
         entry is domain.AcpMessageEntry &&
         domain.acpTimelineEntryOwner(entry) == null;
@@ -1054,11 +1059,13 @@ class AcpChatHistory extends ChangeNotifier {
       // one after the next prompt.
       if (place != null && (place >= lastPrompt || !isOwnMessage(entry))) {
         // What came since the page did belongs where the entry began.
+        livePlaces?.add(place);
         entries[place] = _continued(entries[place], entry);
         continue;
       }
       if (identity != null) placesSince[identity] = entries.length;
       if (isPrompt(entry)) lastPrompt = entries.length;
+      livePlaces?.add(entries.length);
       entries.add(entry);
     }
     return entries;
@@ -1156,10 +1163,11 @@ class AcpChatHistory extends ChangeNotifier {
   }
 
   /// Skip paged subagent output until the page with its launch arrives.
-  /// Otherwise its row would move from the first loaded update to the launch
-  /// as the reader scrolls back.
+  /// If the page contains the start of a live update, show the combined
+  /// content in the live position until it can go under its launch.
   List<domain.AcpTimelineEntry> _withOwnersHere(
     List<domain.AcpTimelineEntry> entries,
+    Set<int> livePlaces,
   ) {
     final owners = <String, String?>{
       for (final entry in entries)
@@ -1178,11 +1186,10 @@ class AcpChatHistory extends ChangeNotifier {
     }
 
     return [
-      for (final (place, entry) in entries.indexed)
-        if (place >= _paged.length ||
-            !identical(entry, _paged[place]) ||
-            isHere(entry))
-          entry,
+      for (final entry in entries.take(_paged.length))
+        if (isHere(entry)) entry,
+      for (final place in livePlaces)
+        if (place >= _paged.length || !isHere(entries[place])) entries[place],
     ];
   }
 
