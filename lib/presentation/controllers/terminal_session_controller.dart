@@ -23,7 +23,6 @@ class TerminalSessionController {
     required bool Function() isBackgrounded,
     required VoidCallback onSessionMetadataChanged,
     Duration sessionMetadataDebounce = const Duration(milliseconds: 75),
-    Stopwatch? connectedTimeStopwatch,
   }) : _wakeLockService = wakeLockService,
        _wakeLockOwnerId = wakeLockOwnerId,
        _readCurrentConnectionState = readCurrentConnectionState,
@@ -33,8 +32,7 @@ class TerminalSessionController {
        _hasError = hasError,
        _isBackgrounded = isBackgrounded,
        _onSessionMetadataChanged = onSessionMetadataChanged,
-       _sessionMetadataDebounce = sessionMetadataDebounce,
-       _connectedTime = connectedTimeStopwatch ?? Stopwatch();
+       _sessionMetadataDebounce = sessionMetadataDebounce;
 
   final TerminalWakeLockService _wakeLockService;
   final int _wakeLockOwnerId;
@@ -46,7 +44,7 @@ class TerminalSessionController {
   final bool Function() _isBackgrounded;
   final VoidCallback _onSessionMetadataChanged;
   final Duration _sessionMetadataDebounce;
-  final Stopwatch _connectedTime;
+  final _connectedTime = Stopwatch();
 
   SshSession? _observedSession;
   Timer? _sessionMetadataDebounceTimer;

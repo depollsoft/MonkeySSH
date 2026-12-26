@@ -1283,7 +1283,6 @@ class _AcpSignInTerminalScreenState extends State<AcpSignInTerminalScreen> {
       useSystemSelection: isMobile,
       systemSelectionContextMenuBuilder: _buildSelectionContextMenu,
       focusNode: _terminalFocus,
-      cursorFocusNode: isMobile ? _terminalFocus : null,
       theme: terminalTheme.toXtermTheme(),
       textStyle: terminalTextStyle,
       padding: terminalViewportPadding,

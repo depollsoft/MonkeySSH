@@ -2133,23 +2133,6 @@ void registerTerminalScreenTests({
     late WakelockPlusPlatformInterface originalWakelockPlatform;
     late FakeWakelockPlusPlatform wakelockPlatform;
 
-    if (partIndex == 0) {
-      test('uses terminal theme brightness for keyboard appearance', () {
-        expect(
-          resolveTerminalKeyboardAppearance(
-            monkey_themes.TerminalThemes.defaultDarkTheme,
-          ),
-          Brightness.dark,
-        );
-        expect(
-          resolveTerminalKeyboardAppearance(
-            monkey_themes.TerminalThemes.githubLightDefault,
-          ),
-          Brightness.light,
-        );
-      });
-    }
-
     setUp(() {
       // A command that an earlier test left unanswered would hold up this one.
       resetQueuedSshExecsForTesting();
@@ -10186,21 +10169,6 @@ void registerTerminalScreenTests({
           expect(writtenShellText, isNot(contains('\x1b]4;')));
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
-      );
-
-      testWidgets(
-        'mobile terminal paints cursor from the terminal input focus node',
-        (tester) async {
-          await pumpScreen(tester);
-
-          final terminalView = tester.widget<MonkeyTerminalView>(
-            find.byType(MonkeyTerminalView),
-          );
-
-          expect(terminalView.cursorFocusNode, isNotNull);
-          expect(terminalView.focusNode, same(terminalView.cursorFocusNode));
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
 
       testWidgets(

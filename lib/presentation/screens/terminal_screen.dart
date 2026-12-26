@@ -510,11 +510,6 @@ class _MonkeyMuxReconnectException implements Exception {
 
 enum _AutoConnectReviewDecision { skip, runOnce, trustAndRun }
 
-/// Chooses the platform keyboard appearance that best matches a terminal theme.
-@visibleForTesting
-Brightness resolveTerminalKeyboardAppearance(TerminalThemeData theme) =>
-    theme.isDark ? Brightness.dark : Brightness.light;
-
 /// Builds terminal selection context menu items with terminal-aware callbacks.
 @visibleForTesting
 List<ContextMenuButtonItem> buildTerminalSelectionContextMenuButtonItems({
@@ -2308,11 +2303,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (snapshot == null) {
       return insertedText;
     }
-    return applyTerminalCursorInsertion(
-      currentText: snapshot.text,
-      cursorOffset: snapshot.cursorOffset,
-      insertedText: insertedText,
-    );
+    final offset = snapshot.cursorOffset;
+    return snapshot.text.replaceRange(offset, offset, insertedText);
   }
 
   String _terminalCommandAfterInputDelta(
@@ -15795,10 +15787,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ).isNotEmpty;
     final showsNativeAgent =
         _activeNativeAcpSessionKey != null || _nativeAcpLaunchState != null;
-    final showsTerminalViewportMenuActions =
-        resolveShowTerminalViewportMenuActions(
-          nativeAgentActive: showsNativeAgent,
-        );
+    final showsTerminalViewportMenuActions = !showsNativeAgent;
     // Keep the user-selected theme as the session base. Remote OSC color
     // setters are applied only to the session's effective terminal theme.
     final configuredTerminalTheme = _resolveEffectiveTerminalTheme();
@@ -17598,7 +17587,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         });
       }
     }
-    final keyboardAppearance = resolveTerminalKeyboardAppearance(terminalTheme);
+    final keyboardAppearance = terminalTheme.isDark
+        ? Brightness.dark
+        : Brightness.light;
     final clipsMonkeyMuxSharedGrid =
         _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
         ((_observedSession ?? _activeSession())
@@ -17623,7 +17614,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ? (_) => _onSelectionChanged()
           : null,
       focusNode: _terminalFocusNode,
-      cursorFocusNode: isMobile ? _terminalFocusNode : null,
       theme: terminalTheme.toXtermTheme(),
       textStyle: terminalTextStyle,
       inlineUnderlinesListenable: showsTerminalPathUnderlines

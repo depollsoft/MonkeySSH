@@ -449,7 +449,6 @@ class _AcpInlineTerminalCardState extends State<AcpInlineTerminalCard> {
         session.terminal,
         key: ValueKey('acp-inline-terminal-view-${widget.entry.id}'),
         focusNode: _focusNode,
-        cursorFocusNode: isMobile ? _focusNode : null,
         theme: xtermTheme,
         textStyle: textStyle,
         padding: const EdgeInsets.all(_kInlineTerminalPadding),

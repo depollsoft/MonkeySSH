@@ -53,17 +53,6 @@ void registerTerminalScreenLayoutTests() {
         );
       });
 
-      test('native mode hides only terminal-viewport menu actions', () {
-        expect(
-          resolveShowTerminalViewportMenuActions(nativeAgentActive: false),
-          isTrue,
-        );
-        expect(
-          resolveShowTerminalViewportMenuActions(nativeAgentActive: true),
-          isFalse,
-        );
-      });
-
       test(
         'scaffold background matches the active terminal or chat canvas',
         () {

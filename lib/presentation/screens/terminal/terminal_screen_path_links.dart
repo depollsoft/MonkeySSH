@@ -49,9 +49,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     CellOffset offset, {
     bool forgiving = false,
   }) {
-    if (!shouldResolveTerminalTapLinks(
-      showsNativeSelectionOverlay: _isNativeSelectionMode,
-    )) {
+    if (_isNativeSelectionMode) {
       return null;
     }
 

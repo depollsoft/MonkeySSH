@@ -883,12 +883,6 @@ bool resolveTerminalKeyboardButtonOpen({
   required bool nativeComposerFocused,
 }) => nativeAgent ? nativeComposerFocused : systemKeyboardVisible;
 
-/// Whether actions that read or mutate terminal viewport state belong in the
-/// overflow menu for the current content mode.
-bool resolveShowTerminalViewportMenuActions({
-  required bool nativeAgentActive,
-}) => !nativeAgentActive;
-
 /// Resolves the connection screen's [Scaffold.backgroundColor].
 ///
 /// When the system keyboard lifts the body, the [Scaffold]'s own [Material]
@@ -3258,13 +3252,6 @@ String? resolveTerminalFileLinkPath(String link) {
   return isSupportedTerminalFilePath(path) ? path : './$path';
 }
 
-/// Applies pasted or rendered text at the terminal cursor within a wrapped line.
-String applyTerminalCursorInsertion({
-  required String currentText,
-  required int cursorOffset,
-  required String insertedText,
-}) => currentText.replaceRange(cursorOffset, cursorOffset, insertedText);
-
 /// Applies terminal-style backspaces before inserting newly committed text.
 String applyTerminalInputDelta({
   required String currentText,
@@ -3392,11 +3379,6 @@ bool shouldForceSgrTouchScroll({
 }) =>
     (activeWindowReportsMouseWheel ?? false) &&
     (activeWindowMouseReportSgr ?? false);
-
-/// Whether terminal tap links should be resolved for the current overlay state.
-bool shouldResolveTerminalTapLinks({
-  required bool showsNativeSelectionOverlay,
-}) => !showsNativeSelectionOverlay;
 
 /// Whether live terminal output should keep following the current viewport.
 bool shouldFollowTerminalOutput({

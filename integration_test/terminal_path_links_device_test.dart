@@ -170,12 +170,7 @@ class _TerminalPathLinkHarnessState extends State<_TerminalPathLinkHarness> {
             _terminal,
             hardwareKeyboardOnly: true,
             touchScrollToTerminal: widget.touchScrollToTerminal,
-            resolveLinkTap: (offset) =>
-                shouldResolveTerminalTapLinks(
-                  showsNativeSelectionOverlay: false,
-                )
-                ? _resolveLinkTap(offset)
-                : null,
+            resolveLinkTap: _resolveLinkTap,
             onLinkTap: (link) {
               _openedLinks.value = [..._openedLinks.value, link];
             },

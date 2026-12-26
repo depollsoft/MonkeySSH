@@ -110,14 +110,12 @@ void registerPresentationControllersTerminalSessionControllerTests() {
     });
 
     group('connected foreground time', () {
-      late Stopwatch stopwatch;
       late TerminalSessionController controller;
       var connectionState = SshConnectionState.connected;
       var backgrounded = false;
       var hasError = false;
 
       setUp(() {
-        stopwatch = Stopwatch();
         connectionState = SshConnectionState.connected;
         backgrounded = false;
         hasError = false;
@@ -132,7 +130,6 @@ void registerPresentationControllersTerminalSessionControllerTests() {
           hasError: () => hasError,
           isBackgrounded: () => backgrounded,
           onSessionMetadataChanged: () {},
-          connectedTimeStopwatch: stopwatch,
         );
       });
 
@@ -140,30 +137,30 @@ void registerPresentationControllersTerminalSessionControllerTests() {
 
       test('runs only while the shell is live in the foreground', () {
         controller.syncWakeLock();
-        expect(stopwatch.isRunning, isTrue);
+        expect(controller.isOnLiveConnection, isTrue);
 
         backgrounded = true;
         controller.syncWakeLock();
-        expect(stopwatch.isRunning, isFalse);
+        expect(controller.isOnLiveConnection, isFalse);
 
         backgrounded = false;
         controller.syncWakeLock();
-        expect(stopwatch.isRunning, isTrue);
+        expect(controller.isOnLiveConnection, isTrue);
 
         hasError = true;
         controller.syncWakeLock();
-        expect(stopwatch.isRunning, isFalse);
+        expect(controller.isOnLiveConnection, isFalse);
 
         hasError = false;
         controller.syncWakeLock(SshConnectionState.disconnected);
-        expect(stopwatch.isRunning, isFalse);
+        expect(controller.isOnLiveConnection, isFalse);
       });
 
       test('does not depend on the wake lock setting', () {
         controller
           ..wakeLockEnabled = false
           ..syncWakeLock();
-        expect(stopwatch.isRunning, isTrue);
+        expect(controller.isOnLiveConnection, isTrue);
       });
     });
     group('terminal_wake_lock_service', () {
