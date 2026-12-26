@@ -3126,6 +3126,64 @@ void registerTerminalScreenSelectionTests() {
       });
     });
 
+    group('a password prompt that echoes mask characters', () {
+      bool asksForSecret(Terminal terminal) =>
+          terminalCursorMayFollowSensitivePrompt(terminal) &&
+          terminalTextLooksLikeSensitiveInputPrompt(
+            terminalSensitivePromptTextBeforeCursor(terminal),
+            stripEscapeSequences: false,
+          );
+
+      for (final mask in ['*', '•', '●']) {
+        test('stays sensitive while $mask is echoed', () {
+          final terminal = Terminal()
+            ..resize(20, 24)
+            ..write('[sudo] password: ');
+          expect(asksForSecret(terminal), isTrue);
+          // Far enough to wrap onto the next row.
+          for (var typed = 1; typed <= 12; typed++) {
+            terminal.write(mask);
+            expect(asksForSecret(terminal), isTrue, reason: '$typed typed');
+          }
+          terminal.write('\r\n');
+          expect(asksForSecret(terminal), isFalse);
+        });
+      }
+
+      test('stays sensitive however much is typed', () {
+        final terminal = Terminal()
+          ..resize(80, 24)
+          ..write('${'x' * 200} password: ');
+        expect(asksForSecret(terminal), isTrue);
+        terminal.write('*' * 300);
+        expect(asksForSecret(terminal), isTrue);
+      });
+
+      test('is given up after more masks than a secret has characters', () {
+        final terminal = Terminal()
+          ..resize(80, 24)
+          ..write('Password: ${'*' * 1001}');
+        expect(terminalSensitivePromptTextBeforeCursor(terminal), isNull);
+        expect(asksForSecret(terminal), isFalse);
+      });
+
+      test('is not assumed for other text after the colon', () {
+        for (final text in [
+          'Password: hunter2',
+          'Password: hunter2**',
+          'the password: is **',
+          'Username: ***',
+          '****',
+          r'$ ls *',
+        ]) {
+          final terminal = Terminal()
+            ..resize(40, 24)
+            ..write(text);
+          expect(asksForSecret(terminal), isFalse, reason: text);
+        }
+      });
+    });
+
     group('terminalSensitivePromptTextBeforeCursor', () {
       test(
         'rejects the entire overlong wrapped prefix, not just its suffix',

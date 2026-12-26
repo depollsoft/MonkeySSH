@@ -3645,9 +3645,15 @@ class MonkeyRenderTerminal extends RenderBox
     _invalidateKittyPlaceholderCache();
     if (attached) _terminal.addListener(_onTerminalChange);
     _syncSelectableSelectionFromController();
-    _resizeTerminalIfNeeded();
+    // Layout decides whether to resize it: only then is it known whether the
+    // new terminal's grid follows this viewport or belongs to its host.
+    _terminalReplaced = true;
+    // A size still waiting to be sent was meant for the previous terminal.
+    _pendingTerminalResize = null;
     markNeedsLayout();
   }
+
+  bool _terminalReplaced = false;
 
   TerminalController _controller;
   set controller(TerminalController controller) {
@@ -4918,6 +4924,10 @@ class MonkeyRenderTerminal extends RenderBox
 
     final immediateResize = _immediateResizeRequested;
     _immediateResizeRequested = false;
+    // A new terminal has not been told about this viewport yet.
+    final reportViewport =
+        notifyIfUnchanged || (_terminalReplaced && hasCachedViewportSize);
+    _terminalReplaced = false;
 
     if (!_resizeTerminalToViewport) {
       final hadViewportSize = hasCachedViewportSize;
@@ -4926,15 +4936,15 @@ class MonkeyRenderTerminal extends RenderBox
       // The host owns the shared grid. Passive layout reports the initial or a
       // genuinely changed local viewport, but does not repeatedly reassert a
       // persistent host mismatch or a suppressed pixel-only change. Explicit
-      // refresh/reconciliation still uses notifyIfUnchanged.
+      // refresh/reconciliation and a new terminal use reportViewport.
       if (!hadViewportSize ||
           viewportSizeChanged ||
           (_notifyPixelSizeChanges && pixelSizeChanged) ||
-          notifyIfUnchanged) {
+          reportViewport) {
         _notifyTerminalResizeIfNeeded(
           viewportSize: viewportSize,
           pixelSize: pixelSize,
-          immediate: !hadViewportSize || notifyIfUnchanged || immediateResize,
+          immediate: !hadViewportSize || reportViewport || immediateResize,
         );
       }
       return;
@@ -4944,8 +4954,7 @@ class MonkeyRenderTerminal extends RenderBox
       _resizeTerminalIfNeeded(
         viewportSize: viewportSize,
         pixelSize: pixelSize,
-        immediate:
-            !hasCachedViewportSize || notifyIfUnchanged || immediateResize,
+        immediate: !hasCachedViewportSize || reportViewport || immediateResize,
       );
       return;
     }
@@ -4956,11 +4965,11 @@ class MonkeyRenderTerminal extends RenderBox
     if ((hasCachedViewportSize &&
             _notifyPixelSizeChanges &&
             pixelSizeChanged) ||
-        notifyIfUnchanged) {
+        reportViewport) {
       _notifyTerminalResizeIfNeeded(
         viewportSize: viewportSize,
         pixelSize: pixelSize,
-        immediate: notifyIfUnchanged || immediateResize,
+        immediate: reportViewport || immediateResize,
       );
     }
   }

@@ -1415,10 +1415,13 @@ bool terminalTextLooksLikeSensitiveInputPrompt(
   return _terminalSensitivePromptPattern.hasMatch(normalizedLine);
 }
 
+/// The characters programs echo in place of a typed secret.
+const _maskCodePoints = {0x2A, 0x2022, 0x25CF}; // * • ●
+
 /// Cheap gate before [terminalSensitivePromptTextBeforeCursor]: the prompt
 /// pattern needs a trailing `:`/`：`, so the wrapped-prefix walk and the
-/// regexes are skipped when the cursor row's last visible character is
-/// something else. Returns true when the row is blank before the cursor (the
+/// regexes are skipped when the cursor row's last visible character, apart from
+/// echoed mask characters, is something else. Returns true when the row is blank before the cursor (the
 /// colon may sit on an earlier wrapped row) or the cursor is inside a wide cell.
 bool terminalCursorMayFollowSensitivePrompt(Terminal terminal) {
   final buffer = terminal.buffer;
@@ -1430,7 +1433,9 @@ bool terminalCursorMayFollowSensitivePrompt(Terminal terminal) {
   final cursorX = buffer.cursorX.clamp(0, buffer.viewWidth);
   for (var column = cursorX - 1; column >= 0; column--) {
     final codePoint = line.getCodePoint(column);
-    if (codePoint == 0 || _isWhitespaceCodePoint(codePoint)) {
+    if (codePoint == 0 ||
+        _isWhitespaceCodePoint(codePoint) ||
+        _maskCodePoints.contains(codePoint)) {
       continue;
     }
     if (line.getWidth(column) == 2 && column + 1 == cursorX) {
@@ -1456,7 +1461,8 @@ bool _isWhitespaceCodePoint(int codePoint) =>
     codePoint == 0x3000 ||
     codePoint == 0xFEFF;
 
-/// Reads a wrapped cursor prefix, returning null when its trimmed text is too long.
+/// Reads a wrapped cursor prefix without the mask characters echoed after it,
+/// returning null when its trimmed text is too long.
 String? terminalSensitivePromptTextBeforeCursor(Terminal terminal) {
   final buffer = terminal.buffer;
   var row = buffer.absoluteCursorY;
@@ -1466,6 +1472,7 @@ String? terminalSensitivePromptTextBeforeCursor(Terminal terminal) {
   var column = buffer.cursorX.clamp(0, buffer.viewWidth);
   final characters = <int>[];
   var length = 0;
+  var masks = 0;
   while (true) {
     final line = buffer.lines[row];
     while (column > 0) {
@@ -1478,6 +1485,14 @@ String? terminalSensitivePromptTextBeforeCursor(Terminal terminal) {
       }
       final codePoint = line.getCodePoint(column);
       final character = codePoint == 0 ? 0x20 : codePoint;
+      if (characters.isEmpty && _maskCodePoints.contains(character)) {
+        // This runs on every update, so output of nothing but masks must not
+        // make it read the whole scrollback.
+        if (++masks > 1000) {
+          return null;
+        }
+        continue;
+      }
       if (characters.isEmpty && _isWhitespaceCodePoint(character)) {
         continue;
       }
