@@ -15,9 +15,7 @@ class AgentUsageRingsMenuItem extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final access =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.watch(monetizationServiceProvider).currentState;
+    final access = currentMonetizationState(ref.watch);
     final allowed = access.allowsFeature(MonetizationFeature.agentUsageRings);
     final enabled = ref.watch(showUsageRingsProvider).asData?.value ?? false;
     // MenuAnchor unmounts its menu before dispatching selection callbacks.

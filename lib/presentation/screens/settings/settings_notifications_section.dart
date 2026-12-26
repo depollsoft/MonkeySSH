@@ -51,8 +51,6 @@ class NotificationsSettingsBody extends ConsumerWidget {
               icon: Icons.notifications_outlined,
               title: 'Bell sound',
               subtitle: 'Play sound on terminal bell',
-              setEnabled: (notifier, {required enabled}) =>
-                  notifier.setEnabled(enabled: enabled),
             ).forSetting(SettingsControl.bell),
             SettingsSwitchRow(
               provider: terminalNotificationsNotifierProvider,
@@ -60,8 +58,6 @@ class NotificationsSettingsBody extends ConsumerWidget {
               title: 'Desktop notifications',
               subtitle:
                   'Let the remote shell post notifications (OSC 9/777/99)',
-              setEnabled: (notifier, {required enabled}) =>
-                  notifier.setEnabled(enabled: enabled),
             ).forSetting(SettingsControl.desktopNotifications),
           ],
         ),
@@ -130,7 +126,7 @@ class _HostAlertTileState extends ConsumerState<_HostAlertTile> {
   HostSessionKind _sessionKind() {
     final presetKind = ref.watch(
       agentLaunchPresetMapProvider.select((presets) {
-        final preset = presets.value?[host.id.toString()];
+        final preset = presets.value?[host.id];
         if (preset == null) return null;
         if (!preset.usesMuxSession) return HostSessionKind.shell;
         return preset.usesTmuxSession

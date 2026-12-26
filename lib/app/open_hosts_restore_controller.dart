@@ -636,9 +636,7 @@ class OpenHostsRestoreController {
       fields: {'hostCount': entriesToReconnect.length},
     );
 
-    final monetizationState =
-        _ref.read(monetizationStateProvider).asData?.value ??
-        _ref.read(monetizationServiceProvider).currentState;
+    final monetizationState = currentMonetizationState(_ref.read);
     final useHostThemeOverrides = monetizationState.allowsFeature(
       MonetizationFeature.hostSpecificThemes,
     );

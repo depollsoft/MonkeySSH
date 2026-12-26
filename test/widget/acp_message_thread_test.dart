@@ -811,7 +811,9 @@ void main() {
             'exercises multi-child scrolling and anchor recovery cleanly.',
       ).join('\n\n');
       expect(
-        splitAcpMarkdownForVirtualization(longResponse).length,
+        splitAcpMarkdownForVirtualizationIncremental(longResponse)
+            .chunks
+            .length,
         greaterThan(1),
       );
       await tester.pumpWidget(
@@ -1712,7 +1714,8 @@ void main() {
       90,
       (index) => 'large paragraph $index $paragraphBody',
     ).join('\n\n');
-    final chunks = splitAcpMarkdownForVirtualization(markdown);
+    final chunks = splitAcpMarkdownForVirtualizationIncremental(markdown)
+        .chunks;
     expect(chunks.length, greaterThanOrEqualTo(4));
     final finalChunkKey = ValueKey(
       'paged-large-markdown-part-${chunks.length - 1}',
@@ -1844,7 +1847,8 @@ void main() {
         100,
         (index) => 'split paragraph $index $paragraphBody',
       ).join('\n\n');
-      final chunks = splitAcpMarkdownForVirtualization(markdown);
+      final chunks = splitAcpMarkdownForVirtualizationIncremental(markdown)
+          .chunks;
       expect(chunks.length, greaterThanOrEqualTo(4));
       final entries = <AcpTimelineEntry>[
         const AcpStatusEntry(id: 'before-split', message: 'before'),
@@ -2030,7 +2034,7 @@ void main() {
       final line = '${'word ' * 840}\n';
       final threeLineMarkdown = '$line$line$line';
       expect(
-        splitAcpMarkdownForVirtualization(threeLineMarkdown),
+        splitAcpMarkdownForVirtualizationIncremental(threeLineMarkdown).chunks,
         hasLength(3),
       );
       await tester.pumpWidget(
@@ -2276,7 +2280,8 @@ void main() {
       (index) =>
           'Paragraph **$index** with enough content to resemble a long response.',
     ).join('\n\n');
-    final chunks = splitAcpMarkdownForVirtualization(markdown);
+    final chunks = splitAcpMarkdownForVirtualizationIncremental(markdown)
+        .chunks;
 
     await tester.pumpWidget(
       wrap(

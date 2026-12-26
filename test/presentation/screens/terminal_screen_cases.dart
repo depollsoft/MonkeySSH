@@ -2133,23 +2133,6 @@ void registerTerminalScreenTests({
     late WakelockPlusPlatformInterface originalWakelockPlatform;
     late FakeWakelockPlusPlatform wakelockPlatform;
 
-    if (partIndex == 0) {
-      test('uses terminal theme brightness for keyboard appearance', () {
-        expect(
-          resolveTerminalKeyboardAppearance(
-            monkey_themes.TerminalThemes.defaultDarkTheme,
-          ),
-          Brightness.dark,
-        );
-        expect(
-          resolveTerminalKeyboardAppearance(
-            monkey_themes.TerminalThemes.githubLightDefault,
-          ),
-          Brightness.light,
-        );
-      });
-    }
-
     setUp(() {
       // A command that an earlier test left unanswered would hold up this one.
       resetQueuedSshExecsForTesting();
@@ -6438,12 +6421,12 @@ void registerTerminalScreenTests({
       bool appShortcuts = false,
       SystemVerticalBar? verticalBar,
       ThemeData? theme,
-    }) async {
-      const tmuxSessionName = 'work';
-      const windows = <TmuxWindow>[
+      List<TmuxWindow> windows = const [
         TmuxWindow(index: 0, name: 'shell', isActive: true),
         TmuxWindow(index: 1, name: 'agent', isActive: false),
-      ];
+      ],
+    }) async {
+      const tmuxSessionName = 'work';
 
       // Attached TUIs enable focus reporting before the screen starts.
       if (simulateAttachedTuiSignals) {
@@ -10186,21 +10169,6 @@ void registerTerminalScreenTests({
           expect(writtenShellText, isNot(contains('\x1b]4;')));
         },
         variant: TargetPlatformVariant.only(TargetPlatform.android),
-      );
-
-      testWidgets(
-        'mobile terminal paints cursor from the terminal input focus node',
-        (tester) async {
-          await pumpScreen(tester);
-
-          final terminalView = tester.widget<MonkeyTerminalView>(
-            find.byType(MonkeyTerminalView),
-          );
-
-          expect(terminalView.cursorFocusNode, isNotNull);
-          expect(terminalView.focusNode, same(terminalView.cursorFocusNode));
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
 
       testWidgets(
@@ -23300,6 +23268,44 @@ void registerTerminalScreenTests({
               clientImageSignatures: any(named: 'clientImageSignatures'),
             ),
           );
+          await tester.pump(const Duration(seconds: 3));
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('⌘N follows the badges after a window was closed', (
+          tester,
+        ) async {
+          final tmuxService = _MockTmuxService();
+          await pumpTmuxScreen(
+            tester,
+            tmuxService,
+            appShortcuts: true,
+            windows: const [
+              TmuxWindow(index: 1, name: 'shell', isActive: true),
+              TmuxWindow(index: 3, name: 'agent', isActive: false),
+              TmuxWindow(index: 4, name: 'logs', isActive: false),
+            ],
+          );
+          stubSelect(tmuxService, 3);
+
+          // Window 2 is gone, though the list has a second row.
+          await pressChord(tester, [
+            LogicalKeyboardKey.metaLeft,
+          ], LogicalKeyboardKey.digit2);
+          verifyNever(
+            () => tmuxService.selectWindow(
+              session,
+              'work',
+              any(),
+              windowId: any(named: 'windowId'),
+              extraFlags: any(named: 'extraFlags'),
+              clientImageSignatures: any(named: 'clientImageSignatures'),
+            ),
+          );
+
+          await pressChord(tester, [
+            LogicalKeyboardKey.metaLeft,
+          ], LogicalKeyboardKey.digit3);
+          verifySelected(tmuxService, 3);
           await tester.pump(const Duration(seconds: 3));
         }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 

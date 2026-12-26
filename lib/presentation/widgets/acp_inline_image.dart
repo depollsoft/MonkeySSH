@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
-import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show compute, visibleForTesting;
 import 'package:material_ui/material_ui.dart';
@@ -9,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/theme.dart';
 import '../../domain/models/acp_attachment.dart';
 import '../models/acp_timeline.dart';
+import 'bounded_image_decode.dart';
 import 'scroll_anchoring_sliver_list.dart';
 
 /// Maximum number of decoded bytes [AcpInlineImage] will accept for inline
@@ -18,11 +18,11 @@ import 'scroll_anchoring_sliver_list.dart';
 /// when deciding whether to inline an image or fall back to a resource link.
 const int kAcpMaxInlineImageBytes = kAcpAttachmentImageDisplayMaxBytes;
 
-/// Default decode dimension (in pixels) applied to the longer image edge when
-/// no explicit decode hint is present, to bound decode memory.
+/// Default decode dimension (in pixels) applied to the longer image edge, to
+/// bound decode memory.
 const int kAcpDefaultImageDecodeDimension = 1080;
 
-/// Upper bound applied to the longer target edge, so no decode hint (or
+/// Upper bound applied to the longer target edge, so no decode budget (or
 /// intrinsic size) can exceed it.
 const int kAcpMaxImageDecodeDimension = 4096;
 
@@ -258,12 +258,12 @@ class AcpImageActions extends InheritedWidget {
 /// Network and file URIs are only fetched when a [resolver] is provided; there
 /// is no implicit network access. Byte payloads larger than [maxBytes] are
 /// rejected before decoding. The encoded header's intrinsic dimensions are
-/// inspected (via [ui.ImageDescriptor]) before decoding so that *both* target
+/// inspected (see [readEncodedImageSize]) before decoding so that *both* target
 /// dimensions are bounded — the longer edge to [kAcpMaxImageDecodeDimension]
 /// and the total decoded pixels to [kAcpMaxImageDecodePixels] — while
-/// preserving aspect ratio. Non-positive decode hints and decompression-bomb
-/// dimensions surface as accessible error placeholders. Stale asynchronous
-/// completions can never overwrite a newer image (generation guarded).
+/// preserving aspect ratio. Decompression-bomb dimensions surface as
+/// accessible error placeholders. Stale asynchronous completions can never
+/// overwrite a newer image (generation guarded).
 class AcpInlineImage extends StatefulWidget {
   /// Creates an inline image.
   const AcpInlineImage({
@@ -297,7 +297,7 @@ class AcpInlineImage extends StatefulWidget {
   /// Maximum accepted decoded byte length; larger payloads are rejected.
   final int maxBytes;
 
-  /// Longer-edge decode budget applied when [AcpImageContent] carries no hint.
+  /// Longer-edge decode budget.
   final int defaultDecodeDimension;
 
   /// Whether to draw the rounded inline-card border around the image.
@@ -313,19 +313,15 @@ class AcpInlineImage extends StatefulWidget {
 
 enum _ImageState { loading, ready, needsResolver, error, tooLarge }
 
-/// Outcome of inspecting the encoded header and computing decode targets.
-enum _DecodeOutcome { ok, invalid, bomb }
-
 class _AcpInlineImageState extends State<AcpInlineImage> {
   _ImageState _state = _ImageState.loading;
   Uint8List? _bytes;
-  int? _decodeWidth;
-  int? _decodeHeight;
+  ImagePixelSize? _bitmapSize;
   AcpImageContent? _fallback;
 
   /// The decode size of the image being loaded, when it loaded before, so the
   /// loading placeholder takes the size the image will have.
-  (int, int)? _expectedSize;
+  ImagePixelSize? _expectedSize;
 
   // Monotonic guard so stale async completions from a previous image or
   // resolver cannot overwrite the current one.
@@ -352,15 +348,19 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
 
   bool _isCurrent(int generation) => mounted && generation == _generation;
 
-  void _set(_ImageState state, {Uint8List? bytes, int? width, int? height}) {
+  /// The bounded size to decode an image of [source] pixels at, or null when
+  /// it declares too many pixels to decode.
+  ImagePixelSize? _decodeSize(ImagePixelSize source) =>
+      boundedImageDecodeSize(source, maxEdge: widget.defaultDecodeDimension);
+
+  void _set(_ImageState state, {Uint8List? bytes, ImagePixelSize? size}) {
     if (!mounted) {
       return;
     }
     setState(() {
       _state = state;
       _bytes = bytes;
-      _decodeWidth = width;
-      _decodeHeight = height;
+      _bitmapSize = size;
     });
   }
 
@@ -369,18 +369,10 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
     final image = widget.image;
     _fallback = null;
 
-    // Validate decode hints synchronously: hints must be positive.
-    final hintW = image.decodeWidth;
-    final hintH = image.decodeHeight;
-    if ((hintW != null && hintW <= 0) || (hintH != null && hintH <= 0)) {
-      _set(_ImageState.error);
-      return;
-    }
-
     final remembered = _acpInlineImageSizes.read(image);
     _expectedSize = remembered == null
         ? null
-        : _targetDimensions(remembered.$1, remembered.$2, image);
+        : _decodeSize((width: remembered.$1, height: remembered.$2));
     final bytes = image.sourceKind == AcpImageSourceKind.bytes
         ? image.bytes
         : null;
@@ -390,8 +382,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
         _set(_ImageState.tooLarge);
         return;
       }
-      final (width, height) = _expectedSize!;
-      _set(_ImageState.ready, bytes: bytes, width: width, height: height);
+      _set(_ImageState.ready, bytes: bytes, size: _expectedSize);
       return;
     }
 
@@ -403,16 +394,13 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
           _set(_ImageState.tooLarge);
           return;
         }
-        final (width, height) = _targetDimensions(
-          cached.intrinsicWidth,
-          cached.intrinsicHeight,
-          image,
-        );
         _set(
           _ImageState.ready,
           bytes: cached.bytes,
-          width: width,
-          height: height,
+          size: _decodeSize((
+            width: cached.intrinsicWidth,
+            height: cached.intrinsicHeight,
+          )),
         );
         return;
       }
@@ -459,8 +447,6 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
       uri: uri,
       mimeType: image.mimeType,
       label: image.label,
-      decodeWidth: image.decodeWidth,
-      decodeHeight: image.decodeHeight,
     );
     final bytes = fallback.sourceKind == AcpImageSourceKind.dataUri
         ? await _decodeDataUriBytes(uri, generation)
@@ -545,133 +531,30 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
     int generation,
     String? cacheKey,
   ) async {
-    final target = await _computeDecodeTarget(bytes, image);
+    final size = await readEncodedImageSize(bytes);
     if (!_isCurrent(generation)) {
       return;
     }
-    switch (target.outcome) {
-      case _DecodeOutcome.bomb:
-        _set(_ImageState.tooLarge);
-      case _DecodeOutcome.invalid:
-        _set(_ImageState.error);
-        await _tryFallback(generation);
-      case _DecodeOutcome.ok:
-        _acpInlineImageSizes.write(
-          image,
-          target.intrinsicWidth,
-          target.intrinsicHeight,
-        );
-        if (cacheKey != null) {
-          _acpInlineImageCache.write(
-            cacheKey,
-            bytes,
-            intrinsicWidth: target.intrinsicWidth,
-            intrinsicHeight: target.intrinsicHeight,
-          );
-        }
-        _set(
-          _ImageState.ready,
-          bytes: bytes,
-          width: target.width,
-          height: target.height,
-        );
+    if (size == null) {
+      _set(_ImageState.error);
+      await _tryFallback(generation);
+      return;
     }
-  }
-
-  Future<
-    ({
-      _DecodeOutcome outcome,
-      int width,
-      int height,
-      int intrinsicWidth,
-      int intrinsicHeight,
-    })
-  >
-  _computeDecodeTarget(Uint8List bytes, AcpImageContent image) async {
-    ui.ImmutableBuffer? buffer;
-    ui.ImageDescriptor? descriptor;
-    try {
-      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-      descriptor = await ui.ImageDescriptor.encoded(buffer);
-      final intrinsicWidth = descriptor.width;
-      final intrinsicHeight = descriptor.height;
-      if (intrinsicWidth <= 0 || intrinsicHeight <= 0) {
-        return (
-          outcome: _DecodeOutcome.invalid,
-          width: 0,
-          height: 0,
-          intrinsicWidth: 0,
-          intrinsicHeight: 0,
-        );
-      }
-      if (intrinsicWidth * intrinsicHeight > kAcpMaxDecodableSourcePixels) {
-        return (
-          outcome: _DecodeOutcome.bomb,
-          width: 0,
-          height: 0,
-          intrinsicWidth: 0,
-          intrinsicHeight: 0,
-        );
-      }
-      final (width, height) = _targetDimensions(
-        intrinsicWidth,
-        intrinsicHeight,
-        image,
-      );
-      return (
-        outcome: _DecodeOutcome.ok,
-        width: width,
-        height: height,
-        intrinsicWidth: intrinsicWidth,
-        intrinsicHeight: intrinsicHeight,
-      );
-    } on Object {
-      return (
-        outcome: _DecodeOutcome.invalid,
-        width: 0,
-        height: 0,
-        intrinsicWidth: 0,
-        intrinsicHeight: 0,
-      );
-    } finally {
-      descriptor?.dispose();
-      buffer?.dispose();
+    final target = _decodeSize(size);
+    if (target == null) {
+      _set(_ImageState.tooLarge);
+      return;
     }
-  }
-
-  /// Computes bounded decode dimensions that preserve the intrinsic aspect
-  /// ratio. The longer edge is capped to the hint-or-default budget (never
-  /// exceeding [kAcpMaxImageDecodeDimension]) and the total is further scaled
-  /// so it never exceeds [kAcpMaxImageDecodePixels].
-  (int, int) _targetDimensions(
-    int intrinsicWidth,
-    int intrinsicHeight,
-    AcpImageContent image,
-  ) {
-    final hintW = image.decodeWidth;
-    final hintH = image.decodeHeight;
-    var budget = (hintW == null && hintH == null)
-        ? widget.defaultDecodeDimension
-        : math.max(hintW ?? 0, hintH ?? 0);
-    budget = math.min(budget, kAcpMaxImageDecodeDimension);
-    if (budget <= 0) {
-      budget = math.min(
-        widget.defaultDecodeDimension,
-        kAcpMaxImageDecodeDimension,
+    _acpInlineImageSizes.write(image, size.width, size.height);
+    if (cacheKey != null) {
+      _acpInlineImageCache.write(
+        cacheKey,
+        bytes,
+        intrinsicWidth: size.width,
+        intrinsicHeight: size.height,
       );
     }
-
-    final longerEdge = math.max(intrinsicWidth, intrinsicHeight);
-    var scale = longerEdge > budget ? budget / longerEdge : 1.0;
-
-    final scaledPixels = (intrinsicWidth * scale) * (intrinsicHeight * scale);
-    if (scaledPixels > kAcpMaxImageDecodePixels) {
-      scale *= math.sqrt(kAcpMaxImageDecodePixels / scaledPixels);
-    }
-
-    final width = math.max(1, (intrinsicWidth * scale).round());
-    final height = math.max(1, (intrinsicHeight * scale).round());
-    return (width, height);
+    _set(_ImageState.ready, bytes: bytes, size: target);
   }
 
   String get _label => widget.image.label ?? 'Image';
@@ -727,7 +610,7 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
     // image widget is empty until its bitmap decodes, so sizing to it would
     // collapse the box for a frame and then grow it.
     final reserved = switch (_state) {
-      _ImageState.ready => (_decodeWidth!, _decodeHeight!),
+      _ImageState.ready => _bitmapSize,
       _ImageState.loading => _expectedSize,
       _ => null,
     };
@@ -742,11 +625,11 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
         : ConstrainedBox(
             // Like the image itself: scaled down to fit, never up.
             constraints: BoxConstraints(
-              maxWidth: math.min(widget.maxWidth, reserved.$1.toDouble()),
-              maxHeight: math.min(widget.maxHeight, reserved.$2.toDouble()),
+              maxWidth: math.min(widget.maxWidth, reserved.width.toDouble()),
+              maxHeight: math.min(widget.maxHeight, reserved.height.toDouble()),
             ),
             child: AspectRatio(
-              aspectRatio: reserved.$1 / reserved.$2,
+              aspectRatio: reserved.width / reserved.height,
               child: framed,
             ),
           );
@@ -773,8 +656,8 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
     return Image.memory(
       _bytes!,
       fit: BoxFit.contain,
-      cacheWidth: _decodeWidth,
-      cacheHeight: _decodeHeight,
+      cacheWidth: _bitmapSize?.width,
+      cacheHeight: _bitmapSize?.height,
       errorBuilder: (context, error, stack) {
         // The header was readable but the bitmap is not. The box is sized for
         // the image, which can be too small for the error row, so leave the

@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../domain/models/terminal_theme.dart' show legibleColor;
+
 /// All window status indicators share a baseline, including inferred activity.
 const muxWindowStatusPadding = EdgeInsets.symmetric(horizontal: 5, vertical: 3);
 
@@ -35,42 +37,15 @@ double muxRoutineStatusWidth(BuildContext context) {
   return width;
 }
 
-/// Minimum contrast for a pill's label against its fill: the WCAG AA level
-/// for small text, which every status pill label is.
-const statusPillMinContrast = 4.5;
-
-/// WCAG contrast ratio between two opaque colors.
-double statusPillContrast(Color a, Color b) {
-  final la = a.computeLuminance();
-  final lb = b.computeLuminance();
-  final (lighter, darker) = la > lb ? (la, lb) : (lb, la);
-  return (lighter + 0.05) / (darker + 0.05);
-}
-
 /// Returns [foreground] and a [background] it can be read on.
 ///
 /// Theme container colors were not chosen for 10 px labels: white on the
-/// default Alert Red is about 3.3:1. When the pair falls below
-/// [statusPillMinContrast], the background is shaded away from the label
-/// (darker under a light label, lighter under a dark one) only as far as it
-/// takes, so the hue stays recognizable on every theme.
-(Color, Color) legiblePillColors(Color foreground, Color background) {
-  if (statusPillContrast(foreground, background) >= statusPillMinContrast) {
-    return (foreground, background);
-  }
-  final towards =
-      statusPillContrast(foreground, Colors.black) >=
-          statusPillContrast(foreground, Colors.white)
-      ? Colors.black
-      : Colors.white;
-  for (var step = 1; step <= 20; step++) {
-    final shaded = Color.lerp(background, towards, step / 20)!;
-    if (statusPillContrast(foreground, shaded) >= statusPillMinContrast) {
-      return (foreground, shaded);
-    }
-  }
-  return (foreground, towards);
-}
+/// default Alert Red is about 3.3:1. When the pair falls below 4.5:1, WCAG AA
+/// for small text, the background is shaded away from the label (darker under
+/// a light label, lighter under a dark one) only as far as it takes, so the
+/// hue stays recognizable on every theme.
+(Color, Color) legiblePillColors(Color foreground, Color background) =>
+    (foreground, legibleColor(background, background: foreground));
 
 /// Shared visual treatment for native and terminal MonkeyMux status pills.
 class MuxWindowStatusBadge extends StatelessWidget {

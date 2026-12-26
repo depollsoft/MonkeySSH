@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/app_metadata.dart';
-import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/push/push_messaging_gateway.dart';
@@ -43,22 +42,15 @@ String settingsBiometricSubtitle({
 String settingsTelemetrySubtitle({
   required TelemetryServiceStatus status,
   required bool enabled,
-}) {
-  if (status != TelemetryServiceStatus.ready) {
-    return switch (status) {
-      TelemetryServiceStatus.disabledByBuild => 'Not available in this build.',
-      TelemetryServiceStatus.unsupportedPlatform =>
-        'Not available on this platform.',
-      TelemetryServiceStatus.initializationFailed =>
-        'Unavailable because Firebase could not initialize.',
-      TelemetryServiceStatus.ready => '',
-    };
-  }
-  if (!enabled) {
-    return 'Off. When on, MonkeySSH shares anonymous feature usage and sanitized crash reports.';
-  }
-  return 'On. Never includes hostnames, usernames, commands, terminal output, paths, clipboard, or credentials.';
-}
+}) => switch (status) {
+  TelemetryServiceStatus.disabledByBuild => 'Not available in this build.',
+  TelemetryServiceStatus.unsupportedPlatform =>
+    'Not available on this platform.',
+  TelemetryServiceStatus.initializationFailed =>
+    'Unavailable because Firebase could not initialize.',
+  TelemetryServiceStatus.ready when !enabled => 'Off. When on, MonkeySSH shares anonymous feature usage and sanitized crash reports.',
+  TelemetryServiceStatus.ready => 'On. Never includes hostnames, usernames, commands, terminal output, paths, clipboard, or credentials.',
+};
 
 String settingsCursorStyleLabel(String style) => switch (style) {
   'block' => 'Block',
@@ -123,10 +115,6 @@ String settingsTerminalSummary({
   ];
   return parts.take(3).join(' · ');
 }
-
-/// Concise summary shown on the Agents row of the Settings hub.
-String settingsAgentsSummary({required AgentWindowModePreference windowMode}) =>
-    windowMode.label;
 
 /// Concise summary shown on the Notifications row of the Settings hub.
 String settingsNotificationsSummary({

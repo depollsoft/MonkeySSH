@@ -9,19 +9,6 @@ final RegExp _whitespaceRun = RegExp(r'\s+');
 final RegExp _trailingLinePattern = RegExp(r':\d+$');
 final RegExp _hunkRange = RegExp(r'^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@');
 
-const List<String> _subjectKeys = <String>[
-  'command',
-  'cmd',
-  'file_path',
-  'filePath',
-  'path',
-  'abs_path',
-  'notebook_path',
-  'url',
-  'pattern',
-  'query',
-];
-
 const List<String> _subjectKeyPrefixes = <String>[
   'command:',
   'cmd:',
@@ -131,27 +118,6 @@ acpToolCallHeaderText(
 }
 
 String? _extractRawInputTarget(String rawInput) {
-  final trimmedInput = rawInput.trimLeft();
-  if (trimmedInput.startsWith('{')) {
-    try {
-      final decoded = jsonDecode(trimmedInput);
-      if (decoded is Map) {
-        for (final key in _subjectKeys) {
-          final value = decoded[key];
-          if (value is String && value.trim().isNotEmpty) {
-            return value.trim();
-          }
-          if (value is List &&
-              value.isNotEmpty &&
-              value.every((item) => item is String || item is num)) {
-            return value.join(' ');
-          }
-        }
-      }
-    } on FormatException {
-      // Fall through to line-based extraction for partial/YAML-like payloads.
-    }
-  }
   String? firstNonEmptyLine;
   for (final rawLine in LineSplitter.split(rawInput)) {
     var trimmed = rawLine.trim();
@@ -370,22 +336,6 @@ final class AcpToolGroupSummary {
 
 /// Summarizes a run of [entries] into counts, diff totals, and display copy.
 AcpToolGroupSummary acpSummarizeToolCallGroup(List<AcpToolCallEntry> entries) {
-  if (entries.isEmpty) {
-    return const AcpToolGroupSummary(
-      totalCount: 0,
-      completedCount: 0,
-      runningCount: 0,
-      pendingCount: 0,
-      failedCount: 0,
-      cancelledCount: 0,
-      totalAdditions: 0,
-      totalDeletions: 0,
-      additionalActiveCount: 0,
-      headline: '0 tools',
-      semanticsLabel: '0 tools',
-    );
-  }
-
   var completedCount = 0;
   var runningCount = 0;
   var pausedCount = 0;

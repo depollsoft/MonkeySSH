@@ -87,7 +87,7 @@ class _EditorHarness {
             onPressed: () async {
               final popped = await Navigator.of(context).push<Object?>(
                 MaterialPageRoute(
-                  builder: (_) => buildRemoteTextEditorScreenForTesting(
+                  builder: (_) => RemoteTextEditorScreen(
                     fileName: 'notes.txt',
                     controller: controller,
                     onSave: host.save,

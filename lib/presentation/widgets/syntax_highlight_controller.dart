@@ -1,9 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/widgets.dart';
-import 'package:highlight/highlight.dart' show highlight;
 
-import 'highlight_nodes.dart';
+import 'acp_code_block.dart' show buildAcpHighlightSpans;
 
 /// Maximum text length (in characters) for which syntax highlighting is
 /// applied.
@@ -50,7 +49,6 @@ class SyntaxHighlightController extends TextEditingController {
   String? _cachedText;
   List<TextSpan>? _cachedChildren;
   Timer? _throttleTimer;
-  bool _hasPendingHighlight = false;
   bool _disposed = false;
 
   @override
@@ -58,16 +56,11 @@ class SyntaxHighlightController extends TextEditingController {
     _disposed = true;
     _throttleTimer?.cancel();
     _throttleTimer = null;
-    _hasPendingHighlight = false;
     super.dispose();
   }
 
   void _onThrottleExpired() {
     _throttleTimer = null;
-    if (_disposed || !_hasPendingHighlight) {
-      return;
-    }
-    _hasPendingHighlight = false;
     if (text != _cachedText) {
       notifyListeners();
     }
@@ -119,43 +112,22 @@ class SyntaxHighlightController extends TextEditingController {
     final isLargeFile = source.length > _largeFileHighlightThrottleChars;
     if (isLargeFile) {
       if (_throttleTimer != null) {
-        _hasPendingHighlight = true;
         return TextSpan(style: style, text: source);
       }
     } else {
       _throttleTimer?.cancel();
       _throttleTimer = null;
-      _hasPendingHighlight = false;
     }
 
-    try {
-      final result = highlight.parse(source, language: resolvedLanguage);
-      final nodes = result.nodes;
-      if (nodes == null || nodes.isEmpty) {
-        return super.buildTextSpan(
-          context: context,
-          style: style,
-          withComposing: withComposing,
-        );
-      }
-
-      final highlightedChildren = convertHighlightNodes(nodes, theme);
-      final highlighted = TextSpan(style: style, children: highlightedChildren);
-
-      _cachedText = source;
-      _cachedChildren = highlightedChildren;
-      if (isLargeFile && !_disposed) {
-        _hasPendingHighlight = false;
-        _throttleTimer = Timer(_largeFileHighlightThrottle, _onThrottleExpired);
-      }
-      return highlighted;
-    } on Object {
-      // If the highlighter fails for any reason, fall through to plain text.
-      return super.buildTextSpan(
-        context: context,
-        style: style,
-        withComposing: withComposing,
-      );
+    final children = _cachedChildren = buildAcpHighlightSpans(
+      source,
+      theme: theme,
+      language: resolvedLanguage,
+    );
+    _cachedText = source;
+    if (isLargeFile && !_disposed) {
+      _throttleTimer = Timer(_largeFileHighlightThrottle, _onThrottleExpired);
     }
+    return TextSpan(style: style, children: children);
   }
 }

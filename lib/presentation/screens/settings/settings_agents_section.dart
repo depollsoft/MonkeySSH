@@ -24,9 +24,7 @@ class AgentsSettingsBody extends ConsumerWidget {
     final agentWindowMode = ref.watch(
       agentWindowModePreferenceNotifierProvider,
     );
-    final agentAccess =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final agentAccess = currentMonetizationState(ref.watch);
     final canManageAgents = agentAccess.allowsFeature(
       MonetizationFeature.agentManagement,
     );
@@ -115,8 +113,6 @@ class AgentsSettingsBody extends ConsumerWidget {
                           'adds a line and ⌘ + Enter sends'
                     : 'Shift or Alt + Enter adds a line; otherwise Enter '
                           'adds a line and Ctrl + Enter sends',
-                setEnabled: (notifier, {required enabled}) =>
-                    notifier.setEnabled(enabled: enabled),
               ).forSetting(SettingsControl.chatEnterSends),
             ],
           ),

@@ -27,6 +27,7 @@ import '../browser/browser_file_picker.dart';
 import '../browser/socks_browser_panels.dart';
 import '../browser/socks_browser_store_binder.dart';
 import '../widgets/brand_error_state.dart';
+import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/system_vertical_bar.dart';
 
 /// Group used to prioritize and separate forwarded browser tabs.
@@ -1192,7 +1193,7 @@ class _PortForwardBrowserScreenState
 
     final permissionLabel = _webPermissionLabel(request.types);
     final allowed = await _confirmPagePermission(
-      origin: 'Current tab: ${_displayOrigin(tab.currentUri)}',
+      origin: 'Current tab: ${portForwardBrowserDisplayOrigin(tab.currentUri)}',
       title: 'Allow $permissionLabel?',
       message:
           'Web content in this tab wants to use your $permissionLabel. '
@@ -1263,7 +1264,9 @@ class _PortForwardBrowserScreenState
     }
 
     final allowed = await _confirmPagePermission(
-      origin: _displayOrigin(Uri.tryParse(request.origin) ?? tab.currentUri),
+      origin: portForwardBrowserDisplayOrigin(
+        Uri.tryParse(request.origin) ?? tab.currentUri,
+      ),
       title: 'Allow location?',
       message:
           'This page wants to use your approximate location. '
@@ -1300,29 +1303,13 @@ class _PortForwardBrowserScreenState
     required String origin,
     required String title,
     required String message,
-  }) async {
-    if (!mounted) {
-      return false;
-    }
-    return await showDialog<bool>(
-          context: context,
-          builder: (context) => AlertDialog(
-            title: Text(title),
-            content: Text('$message\n\n$origin'),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(false),
-                child: const Text('Not now'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.of(context).pop(true),
-                child: const Text('Allow'),
-              ),
-            ],
-          ),
-        ) ??
-        false;
-  }
+  }) => showConfirmationDialog(
+    context,
+    title: title,
+    message: '$message\n\n$origin',
+    confirmLabel: 'Allow',
+    cancelLabel: 'Not now',
+  );
 
   String _webPermissionLabel(Set<WebViewPermissionResourceType> types) {
     final hasCamera = types.contains(WebViewPermissionResourceType.camera);
@@ -1429,10 +1416,8 @@ class _PortForwardBrowserScreenState
   String _displayRequestOrigin(String url) {
     final fallbackUri = _tabs.isEmpty ? null : _selectedTab.currentUri;
     final uri = Uri.tryParse(url) ?? fallbackUri;
-    return uri == null ? 'This page' : _displayOrigin(uri);
+    return uri == null ? 'This page' : portForwardBrowserDisplayOrigin(uri);
   }
-
-  String _displayOrigin(Uri uri) => portForwardBrowserDisplayOrigin(uri);
 
   Widget _buildBottomChrome(
     BuildContext context,

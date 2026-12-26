@@ -105,7 +105,6 @@ class AcpElicitationSheetFooter extends StatelessWidget {
   const AcpElicitationSheetFooter({
     required this.secondary,
     required this.primary,
-    this.notice,
     super.key,
   });
 
@@ -114,9 +113,6 @@ class AcpElicitationSheetFooter extends StatelessWidget {
 
   /// The trailing primary action.
   final Widget primary;
-
-  /// Optional explanation shown above the actions.
-  final String? notice;
 
   @override
   Widget build(BuildContext context) => DecoratedBox(
@@ -134,17 +130,7 @@ class AcpElicitationSheetFooter extends StatelessWidget {
           FluttyTheme.spacingLg,
           FluttyTheme.spacingSm,
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (notice case final text?) ...[
-              AcpElicitationNotice(icon: Icons.info_outline, text: text),
-              const SizedBox(height: FluttyTheme.spacingSm),
-            ],
-            Row(children: [secondary, const Spacer(), primary]),
-          ],
-        ),
+        child: Row(children: [secondary, const Spacer(), primary]),
       ),
     ),
   );

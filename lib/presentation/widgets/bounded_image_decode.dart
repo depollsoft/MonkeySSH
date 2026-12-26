@@ -35,12 +35,13 @@ Future<ImagePixelSize?> readEncodedImageSize(Uint8List bytes) async {
 /// declares so many pixels it should not be decoded at all.
 ///
 /// A small compressed file can declare an enormous bitmap. The result keeps
-/// the aspect ratio and stays within [kAcpMaxImageDecodeDimension] on the
-/// longer edge, [kAcpMaxImageDecodePixels] in total, and [maxWidth] when one
-/// is given, the same limits inline chat images use.
+/// the aspect ratio and stays within [maxEdge], at most
+/// [kAcpMaxImageDecodeDimension], on the longer edge,
+/// [kAcpMaxImageDecodePixels] in total, and [maxWidth] when one is given.
 ImagePixelSize? boundedImageDecodeSize(
   ImagePixelSize source, {
   double? maxWidth,
+  int maxEdge = kAcpMaxImageDecodeDimension,
 }) {
   final width = source.width;
   final height = source.height;
@@ -54,7 +55,7 @@ ImagePixelSize? boundedImageDecodeSize(
   var scale = 1.0;
   scale = math.min(
     scale,
-    kAcpMaxImageDecodeDimension / math.max(width, height),
+    math.min(maxEdge, kAcpMaxImageDecodeDimension) / math.max(width, height),
   );
   scale = math.min(scale, math.sqrt(kAcpMaxImageDecodePixels / pixels));
   if (maxWidth != null && maxWidth > 0) {

@@ -154,7 +154,7 @@ class _SetupSuggestion extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final hasPreset = ref.watch(
       agentLaunchPresetMapProvider.select(
-        (presets) => presets.asData?.value.containsKey('$hostId'),
+        (presets) => presets.asData?.value.containsKey(hostId),
       ),
     );
     if (hasPreset != false ||

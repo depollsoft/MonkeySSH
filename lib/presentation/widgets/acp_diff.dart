@@ -135,30 +135,25 @@ List<_DiffLineKind> _classifyDiffLines(
 /// background tint (never colour alone), avoiding nested cards and coloured
 /// side stripes per the design system. Long lines scroll horizontally.
 ///
-/// Large diffs are bounded: only [initialLineCap] lines are built initially,
-/// with an accessible show-more/show-less control to reveal further pages, so
-/// a huge diff never eagerly builds an unbounded number of line widgets.
+/// Large diffs are bounded: only [kAcpDiffInitialLineCap] lines are built
+/// initially, with an accessible show-more/show-less control to reveal further
+/// pages, so a huge diff never eagerly builds an unbounded number of line
+/// widgets.
 class AcpDiffView extends StatefulWidget {
   /// Creates a diff view.
   const AcpDiffView({
     required this.diff,
     super.key,
-    this.initialLineCap = kAcpDiffInitialLineCap,
     this.maxSourceChars = kAcpDiffMaxSourceChars,
     this.headerTrailing,
     this.semanticsLabel,
     this.bodyOnly = false,
     this.embedded = false,
-    this.showHeader = true,
-    this.showStats = true,
     this.onTapPath,
   });
 
   /// The diff to render.
   final AcpDiff diff;
-
-  /// Number of lines shown before the show-more control appears.
-  final int initialLineCap;
 
   /// Maximum number of source characters split into lines; longer source is
   /// truncated to this bounded prefix with a visible truncation notice.
@@ -179,12 +174,6 @@ class AcpDiffView extends StatefulWidget {
   /// Whether this diff sits inside an enclosing card surface, omitting the
   /// outer card border to prevent nested cards.
   final bool embedded;
-
-  /// Whether to render the path header bar above the diff lines.
-  final bool showHeader;
-
-  /// Whether to show `+N -M` line change statistics in the header bar.
-  final bool showStats;
 
   /// Optional callback when the diff's file path header is tapped.
   final ValueChanged<String>? onTapPath;
@@ -211,7 +200,6 @@ class _AcpDiffViewState extends State<AcpDiffView> {
   void didUpdateWidget(AcpDiffView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.diff != widget.diff ||
-        oldWidget.initialLineCap != widget.initialLineCap ||
         oldWidget.maxSourceChars != widget.maxSourceChars ||
         oldWidget.bodyOnly != widget.bodyOnly) {
       _prepareSource();
@@ -250,14 +238,15 @@ class _AcpDiffViewState extends State<AcpDiffView> {
     _visibleCount = _initialCount;
   }
 
-  int get _cap => math.max(1, widget.initialLineCap);
-
   int get _cappedChars => math.max(1, widget.maxSourceChars);
 
-  int get _initialCount => math.min(_cap, _lines.length);
+  int get _initialCount => math.min(kAcpDiffInitialLineCap, _lines.length);
 
   void _showMore() => setState(
-    () => _visibleCount = math.min(_visibleCount + _cap, _lines.length),
+    () => _visibleCount = math.min(
+      _visibleCount + kAcpDiffInitialLineCap,
+      _lines.length,
+    ),
   );
 
   void _showLess() => setState(() => _visibleCount = _initialCount);
@@ -334,7 +323,7 @@ class _AcpDiffViewState extends State<AcpDiffView> {
     }
 
     final remaining = _lines.length - visible;
-    final truncated = _lines.length > _cap;
+    final truncated = _lines.length > kAcpDiffInitialLineCap;
     final isPatchless = widget.diff.isPatchless;
     final changes = widget.diff.changes;
     final singleChange = changes.length == 1 ? changes.single : null;
@@ -380,8 +369,7 @@ class _AcpDiffViewState extends State<AcpDiffView> {
               child: rawHeaderText,
             ),
           );
-    final showStats =
-        widget.showStats && (_addedLines > 0 || _removedLines > 0);
+    final showStats = _addedLines > 0 || _removedLines > 0;
     final showMoveStrip =
         !isPatchless &&
         singleChange != null &&
@@ -396,45 +384,43 @@ class _AcpDiffViewState extends State<AcpDiffView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (widget.showHeader) ...[
-          Container(
-            width: double.infinity,
-            color: headerBg,
-            padding: EdgeInsets.symmetric(
-              horizontal: widget.embedded ? 10 : FluttyTheme.spacingSm,
-              vertical: headerTrailing == null ? 6 : 0,
-            ),
-            child: Row(
-              children: [
-                if (singleChange != null &&
-                    singleChange.operation.isNotEmpty) ...[
-                  _DiffOperationBadge(
-                    operation: singleChange.operation,
-                    surface: headerBg,
-                    additionColor: additionColor,
-                    deletionColor: deletionColor,
-                  ),
-                  const SizedBox(width: 6),
-                ],
-                Expanded(child: headerText),
-                if (showSingleFileTypeInHeader) ...[
-                  const SizedBox(width: 6),
-                  AcpToolMetaPill(label: singleChange.fileType!),
-                ],
-                if (showStats) ...[
-                  const SizedBox(width: FluttyTheme.spacingSm),
-                  AcpDiffStatBadge(
-                    addedLines: _addedLines,
-                    removedLines: _removedLines,
-                    surface: headerBg,
-                  ),
-                ],
-                ?headerTrailing,
-              ],
-            ),
+        Container(
+          width: double.infinity,
+          color: headerBg,
+          padding: EdgeInsets.symmetric(
+            horizontal: widget.embedded ? 10 : FluttyTheme.spacingSm,
+            vertical: headerTrailing == null ? 6 : 0,
           ),
-          Divider(height: 1, color: surfaces.divider),
-        ],
+          child: Row(
+            children: [
+              if (singleChange != null &&
+                  singleChange.operation.isNotEmpty) ...[
+                _DiffOperationBadge(
+                  operation: singleChange.operation,
+                  surface: headerBg,
+                  additionColor: additionColor,
+                  deletionColor: deletionColor,
+                ),
+                const SizedBox(width: 6),
+              ],
+              Expanded(child: headerText),
+              if (showSingleFileTypeInHeader) ...[
+                const SizedBox(width: 6),
+                AcpToolMetaPill(label: singleChange.fileType!),
+              ],
+              if (showStats) ...[
+                const SizedBox(width: FluttyTheme.spacingSm),
+                AcpDiffStatBadge(
+                  addedLines: _addedLines,
+                  removedLines: _removedLines,
+                  surface: headerBg,
+                ),
+              ],
+              ?headerTrailing,
+            ],
+          ),
+        ),
+        Divider(height: 1, color: surfaces.divider),
         if (showMoveStrip) ...[
           ColoredBox(
             color: surfaces.subHeader,

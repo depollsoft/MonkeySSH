@@ -280,16 +280,6 @@ void main() {
   });
 
   group('acpSummarizeToolCallGroup', () {
-    test('handles empty groups', () {
-      final summary = acpSummarizeToolCallGroup(const []);
-      expect(summary.totalCount, 0);
-      expect(summary.headline, '0 tools');
-      expect(summary.semanticsLabel, '0 tools');
-      expect(summary.isActive, isFalse);
-      expect(summary.allCancelled, isFalse);
-      expect(summary.diffTally, isNull);
-    });
-
     test('formats homogeneous headlines for every AcpToolKind', () {
       const expected = <AcpToolKind, String>{
         AcpToolKind.read: '2 reads',

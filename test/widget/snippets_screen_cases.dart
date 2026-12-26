@@ -10,8 +10,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
+import 'package:monkeyssh/presentation/screens/home_screen.dart';
 import 'package:monkeyssh/presentation/screens/snippet_edit_screen.dart';
-import 'package:monkeyssh/presentation/screens/snippets_screen.dart';
 import 'package:monkeyssh/presentation/widgets/brand_error_state.dart';
 
 import '../helpers/mocks.dart';
@@ -53,6 +53,10 @@ SnippetFolder _buildFolder({
   createdAt: DateTime(2026),
 );
 
+const _snippetsScreen = Scaffold(
+  body: SafeArea(bottom: false, child: SnippetsPanel()),
+);
+
 /// Registers tests from snippets_screen_test.dart.
 void registerWidgetSnippetsScreenTests() {
   group('snippets_screen', () {
@@ -61,7 +65,7 @@ void registerWidgetSnippetsScreenTests() {
       registerFallbackValue(SnippetFoldersCompanion.insert(name: 'fallback'));
     });
 
-    group('SnippetsScreen', () {
+    group('SnippetsPanel', () {
       testWidgets('shows imported snippets after the stream updates', (
         tester,
       ) async {
@@ -79,7 +83,7 @@ void registerWidgetSnippetsScreenTests() {
             overrides: [
               snippetRepositoryProvider.overrideWithValue(snippetRepository),
             ],
-            child: const MaterialApp(home: SnippetsScreen()),
+            child: const MaterialApp(home: _snippetsScreen),
           ),
         );
 
@@ -114,7 +118,7 @@ void registerWidgetSnippetsScreenTests() {
               overrides: [
                 snippetRepositoryProvider.overrideWithValue(snippetRepository),
               ],
-              child: const MaterialApp(home: SnippetsScreen()),
+              child: const MaterialApp(home: _snippetsScreen),
             ),
           );
           await tester.pumpAndSettle();
@@ -152,7 +156,7 @@ void registerWidgetSnippetsScreenTests() {
                 routes: [
                   GoRoute(
                     path: '/',
-                    builder: (context, state) => const SnippetsScreen(),
+                    builder: (context, state) => _snippetsScreen,
                   ),
                   GoRoute(
                     path: '/snippets/add',
@@ -198,7 +202,7 @@ void registerWidgetSnippetsScreenTests() {
             overrides: [
               snippetRepositoryProvider.overrideWithValue(snippetRepository),
             ],
-            child: const MaterialApp(home: SnippetsScreen()),
+            child: const MaterialApp(home: _snippetsScreen),
           ),
         );
         snippetsController.add(const <Snippet>[]);
@@ -243,7 +247,7 @@ void registerWidgetSnippetsScreenTests() {
             overrides: [
               snippetRepositoryProvider.overrideWithValue(snippetRepository),
             ],
-            child: const MaterialApp(home: SnippetsScreen()),
+            child: const MaterialApp(home: _snippetsScreen),
           ),
         );
         snippetsController.add([
@@ -818,7 +822,7 @@ void registerWidgetSnippetsScreenTests() {
             overrides: [
               snippetRepositoryProvider.overrideWithValue(snippetRepository),
             ],
-            child: const MaterialApp(home: SnippetsScreen()),
+            child: const MaterialApp(home: _snippetsScreen),
           ),
         );
         await tester.pumpAndSettle();
@@ -870,7 +874,7 @@ void registerWidgetSnippetsScreenTests() {
             overrides: [
               snippetRepositoryProvider.overrideWithValue(snippetRepository),
             ],
-            child: const MaterialApp(home: SnippetsScreen()),
+            child: const MaterialApp(home: _snippetsScreen),
           ),
         );
         await tester.pumpAndSettle();

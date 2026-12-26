@@ -88,10 +88,6 @@ class _DelayedConnection extends ActiveSessionsNotifier {
   SshConnectionCancellationToken? token;
   Object _owner = Object();
   @override
-  bool cancelConnectionAttempt(int hostId) =>
-      fail('Must not cancel the whole host');
-
-  @override
   Object connectionProgressOwner(int hostId) => _owner;
 
   void failNewerAttempt(int hostId) {

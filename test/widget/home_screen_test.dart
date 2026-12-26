@@ -486,7 +486,7 @@ void main() {
       // Badge tests control presets independently of Drift's stream lifecycle.
       if (stubLaunchPresets)
         agentLaunchPresetMapProvider.overrideWith(
-          (ref) => Stream.value(const <String, AgentLaunchPreset>{}),
+          (ref) => Stream.value(const <int, AgentLaunchPreset>{}),
         ),
       transferIntentServiceProvider.overrideWith(
         (ref) => NoopTransferIntentService(),
@@ -2914,7 +2914,7 @@ void main() {
         final cliLaunchPreferencesService =
             MockHostCliLaunchPreferencesService();
         final tmuxService = MockTmuxService();
-        final presetCompleter = Completer<Map<String, AgentLaunchPreset>>();
+        final presetCompleter = Completer<Map<int, AgentLaunchPreset>>();
         final cancellation = Completer<void>();
         var cancelling = false;
         final changes = StreamController<TmuxWindowChangeEvent>(
@@ -2965,7 +2965,7 @@ void main() {
                   presetLoadStarted = true;
                   return Stream.fromFuture(
                     duringCancellation
-                        ? Future.value(const <String, AgentLaunchPreset>{})
+                        ? Future.value(const <int, AgentLaunchPreset>{})
                         : presetCompleter.future,
                   );
                 }),
@@ -3372,7 +3372,7 @@ void main() {
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       addTearDown(db.close);
       final tmuxService = MockTmuxService();
-      final preferences = StreamController<Map<String, AgentLaunchPreset>>();
+      final preferences = StreamController<Map<int, AgentLaunchPreset>>();
       final oldWindows = Completer<List<TmuxWindow>>();
       final oldSubscriptionCancellation = Completer<void>();
       final windowChangeControllers =
@@ -3441,7 +3441,7 @@ void main() {
         // A saved tool change starts a query while the old windows load.
         currentSessionName = 'new-session';
         preferences.add(const {
-          '1': AgentLaunchPreset(tool: AgentLaunchTool.codex),
+          1: AgentLaunchPreset(tool: AgentLaunchTool.codex),
         });
         await tester.pump();
         await tester.pump();

@@ -38,14 +38,15 @@ void registerWidgetMessageOfTheDayTests() {
       expect(MessageOfTheDay.messages, contains(widget.message));
     });
 
-    test('selection rotates across days', () {
-      final seen = <String>{
-        for (var day = 0; day < MessageOfTheDay.messages.length; day++)
-          MessageOfTheDay(date: DateTime(2026, 6, 15).add(Duration(days: day)))
-              .message,
-      };
-      // Distinct days within one cycle should cover the whole pool.
-      expect(seen.length, MessageOfTheDay.messages.length);
+    test('selection rotates every day, also when the clocks change', () {
+      final messages = [
+        for (var day = 1; day <= 365; day++)
+          MessageOfTheDay(date: DateTime(2026, 1, day)).message,
+      ];
+      const pool = MessageOfTheDay.messages;
+      for (final (index, message) in messages.indexed) {
+        expect(message, pool[index % pool.length], reason: 'day ${index + 1}');
+      }
     });
   });
 }

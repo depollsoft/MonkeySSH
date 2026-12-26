@@ -83,15 +83,13 @@ class AcpAgentWorkSheet extends StatefulWidget {
 
 class _AcpAgentWorkSheetState extends State<AcpAgentWorkSheet> {
   final GlobalKey _tasksSectionKey = GlobalKey();
-  bool _scrolledInitialSection = false;
 
   @override
   void initState() {
     super.initState();
     if (widget.initialSection == AcpAgentWorkSection.tasks) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || _scrolledInitialSection) return;
-        _scrolledInitialSection = true;
+        if (!mounted) return;
         final ctx = _tasksSectionKey.currentContext;
         if (ctx != null) {
           Scrollable.ensureVisible(

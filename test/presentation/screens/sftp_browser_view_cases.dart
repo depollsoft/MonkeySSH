@@ -198,7 +198,7 @@ void registerPresentationScreensSftpBrowserViewTests() {
         await store.save(1, const SftpBrowserViewSettings());
 
         expect(
-          await SettingsService(db).getJson(sftpBrowserViewsSettingKey),
+          await SettingsService(db).getJson(SettingKeys.sftpBrowserViews),
           isNull,
         );
       });

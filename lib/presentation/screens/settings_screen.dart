@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/app_metadata.dart';
 import '../../app/routes.dart';
 import '../../app/theme.dart';
+import '../../domain/models/host_cli_launch_preferences.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/diagnostics_log_service.dart';
@@ -575,9 +576,7 @@ class _SubscriptionCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final state = currentMonetizationState(ref.watch);
 
     return SettingsGroupCard(
       children: [
@@ -636,9 +635,7 @@ class _HubCategories extends ConsumerWidget {
     final authState = ref.watch(authStateProvider);
     final telemetryService = ref.watch(telemetryServiceProvider);
     final telemetryEnabled = ref.watch(telemetryCollectionNotifierProvider);
-    final monetizationState =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetizationState = currentMonetizationState(ref.watch);
     final hasTransferAccess = monetizationState.allowsFeature(
       MonetizationFeature.migrationImportExport,
     );
@@ -690,7 +687,7 @@ class _HubCategories extends ConsumerWidget {
             ),
             buildCategoryTile(
               SettingsCategory.agents,
-              summary: settingsAgentsSummary(windowMode: agentWindowMode),
+              summary: agentWindowMode.label,
             ),
             buildCategoryTile(
               SettingsCategory.notifications,

@@ -585,36 +585,20 @@ class AcpToolLiveActivityRow extends StatelessWidget {
 /// Keeps its child mounted while collapsing so folding cards never flash an
 /// empty box, and unmounts the child once fully collapsed.
 class AcpToolExpandTransition extends StatefulWidget {
-  /// Creates an expand/collapse transition wrapper around [child].
-  const AcpToolExpandTransition({
-    required this.expanded,
-    required Widget this.child,
-    this.duration = const Duration(milliseconds: 150),
-    this.alignment = Alignment.topCenter,
-    super.key,
-  }) : childBuilder = null;
-
   /// Creates an expand/collapse transition wrapper that only calls
   /// [childBuilder] while expanded or animating closed.
   const AcpToolExpandTransition.builder({
     required this.expanded,
-    required WidgetBuilder this.childBuilder,
-    this.duration = const Duration(milliseconds: 150),
+    required this.childBuilder,
     this.alignment = Alignment.topCenter,
     super.key,
-  }) : child = null;
+  });
 
   /// Whether the content is currently revealed.
   final bool expanded;
 
-  /// Content revealed when [expanded] is true or collapsing.
-  final Widget? child;
-
   /// Lazy builder for content revealed when [expanded] is true or collapsing.
-  final WidgetBuilder? childBuilder;
-
-  /// Expand and collapse animation duration.
-  final Duration duration;
+  final WidgetBuilder childBuilder;
 
   /// Alignment passed to [SizeTransition].
   ///
@@ -632,7 +616,7 @@ class _AcpToolExpandTransitionState extends State<AcpToolExpandTransition>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller = AnimationController(
     vsync: this,
-    duration: widget.duration,
+    duration: const Duration(milliseconds: 150),
     value: widget.expanded ? 1.0 : 0.0,
   );
   late final CurvedAnimation _animation = CurvedAnimation(
@@ -673,9 +657,6 @@ class _AcpToolExpandTransitionState extends State<AcpToolExpandTransition>
   @override
   void didUpdateWidget(covariant AcpToolExpandTransition oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.duration != oldWidget.duration) {
-      _controller.duration = widget.duration;
-    }
     if (widget.expanded != oldWidget.expanded) {
       if (_snapTransitions) {
         _controller.value = widget.expanded ? 1.0 : 0.0;
@@ -695,14 +676,11 @@ class _AcpToolExpandTransitionState extends State<AcpToolExpandTransition>
     super.dispose();
   }
 
-  Widget _buildContent(BuildContext context) =>
-      widget.child ?? widget.childBuilder!(context);
-
   @override
   Widget build(BuildContext context) {
     if (_reduceMotion) {
       return widget.expanded
-          ? _buildContent(context)
+          ? widget.childBuilder(context)
           : const SizedBox(width: double.infinity);
     }
     if (!widget.expanded && _controller.isDismissed) {
@@ -712,7 +690,7 @@ class _AcpToolExpandTransitionState extends State<AcpToolExpandTransition>
       ignoring: !widget.expanded,
       child: ExcludeSemantics(
         excluding: !widget.expanded,
-        child: _buildContent(context),
+        child: widget.childBuilder(context),
       ),
     );
     return ClipRect(

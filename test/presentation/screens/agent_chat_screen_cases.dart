@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -38,8 +39,8 @@ void registerPresentationScreensAgentChatScreenTests() {
         setConfigOption: (id, value) async => selected.add((id, value)),
         setModel: (value) async => selected.add(('model', value)),
         setMode: (value) async => selected.add(('mode', value)),
-        setAutoApprovePermissions: ({required enabled}) async =>
-            selected.add(('autoApprove', enabled)),
+        setPermissionPolicy: (policy) async =>
+            selected.add(('permissionPolicy', policy)),
         sendPrompt: (command) async {
           selected.add(('prompt', command));
           return promptStopReason;
@@ -206,7 +207,7 @@ void registerPresentationScreensAgentChatScreenTests() {
         ],
       );
       await result.single.onSelected('yolo');
-      expect(selected, [('autoApprove', true)]);
+      expect(selected, [('permissionPolicy', AcpPermissionPolicy.yolo)]);
     });
 
     test(

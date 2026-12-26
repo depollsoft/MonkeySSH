@@ -30,7 +30,6 @@ class TerminalThemePicker extends ConsumerStatefulWidget {
     required this.onThemeSelected,
     this.currentSelectionLabel,
     this.onThemePreviewed,
-    this.previewOnTap = false,
     this.scrollController,
     super.key,
   });
@@ -45,10 +44,9 @@ class TerminalThemePicker extends ConsumerStatefulWidget {
   final String? currentSelectionLabel;
 
   /// Called when a theme should be previewed without closing the picker.
+  ///
+  /// When null, tapping an installed theme selects it.
   final ValueChanged<TerminalThemeData>? onThemePreviewed;
-
-  /// Whether tapping an installed theme previews it instead of selecting it.
-  final bool previewOnTap;
 
   /// Optional scroll controller supplied by a surrounding draggable sheet.
   final ScrollController? scrollController;
@@ -90,7 +88,6 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
         ? ref.watch(itermColorSchemeSearchProvider(_liveSearchQuery))
         : null;
 
-    // Get the currently selected theme for the preview
     final currentTheme = widget.selectedThemeId != null
         ? TerminalThemes.getById(
             widget.selectedThemeId!,
@@ -101,7 +98,6 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
     return NestedScrollView(
       controller: widget.scrollController,
       headerSliverBuilder: (context, innerBoxIsScrolled) => [
-        // Currently selected preview (always visible)
         if (currentTheme != null)
           SliverToBoxAdapter(
             child: Padding(
@@ -113,7 +109,6 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
             ),
           ),
 
-        // Collapsible search and filter bar
         SliverAppBar(
           floating: true,
           snap: true,
@@ -126,7 +121,6 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                // Search field
                 TextField(
                   controller: _searchController,
                   decoration: InputDecoration(
@@ -144,7 +138,6 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
                   onChanged: _handleSearchChanged,
                 ),
                 const SizedBox(height: 12),
-                // Filter chips
                 Row(
                   children: [
                     _FilterChip(
@@ -246,7 +239,6 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
   List<TerminalThemeData> _filterThemes(List<TerminalThemeData> themes) {
     var result = themes;
 
-    // Apply type filter
     if (_filter == _ThemeFilter.dark) {
       result = result.where((t) => t.isDark).toList();
     } else if (_filter == _ThemeFilter.light) {
@@ -270,11 +262,9 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
     required List<TerminalThemeData> installedThemes,
     required AsyncValue<List<ItermColorSchemeMetadata>>? liveResultsAsync,
   }) {
-    // Separate custom themes
     final builtInThemes = themes.where((t) => !t.isCustom).toList();
     final customThemes = themes.where((t) => t.isCustom).toList();
 
-    // Group built-in by dark/light
     final darkThemes = builtInThemes.where((t) => t.isDark).toList();
     final lightThemes = builtInThemes.where((t) => !t.isDark).toList();
 
@@ -373,11 +363,7 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
   void _handleThemeActivated(TerminalThemeData theme) {
     _livePreviewGeneration++;
     setState(() => _previewingScheme = null);
-    if (!widget.previewOnTap) {
-      widget.onThemeSelected(theme);
-      return;
-    }
-    widget.onThemePreviewed?.call(theme);
+    (widget.onThemePreviewed ?? widget.onThemeSelected)(theme);
   }
 
   static const _searchingMessage = _LiveThemeMessage(
@@ -445,7 +431,7 @@ class _TerminalThemePickerState extends ConsumerState<TerminalThemePicker> {
     final previewGeneration = _livePreviewGeneration + 1;
     _livePreviewGeneration = previewGeneration;
     setState(() => _previewingScheme = scheme);
-    if (!widget.previewOnTap || widget.onThemePreviewed == null) {
+    if (widget.onThemePreviewed == null) {
       return;
     }
     unawaited(_loadLiveThemePreview(scheme, previewGeneration));
@@ -1044,7 +1030,6 @@ class _CurrentSelectionPreview extends StatelessWidget {
       ),
       child: Row(
         children: [
-          // Mini preview
           Container(
             width: 60,
             height: 44,
@@ -1087,7 +1072,6 @@ class _CurrentSelectionPreview extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 12),
-          // Info
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1107,7 +1091,6 @@ class _CurrentSelectionPreview extends StatelessWidget {
               ],
             ),
           ),
-          // Check icon
           Icon(Icons.check_circle, color: colorScheme.primary, size: 24),
         ],
       ),
@@ -1224,8 +1207,9 @@ class _TerminalThemePickerBottomSheetState
                           ? 'Currently Selected'
                           : 'Previewing',
                       onThemeSelected: _selectTheme,
-                      onThemePreviewed: _previewThemeInTerminal,
-                      previewOnTap: _usesLivePreview,
+                      onThemePreviewed: _usesLivePreview
+                          ? _previewThemeInTerminal
+                          : null,
                       scrollController: scrollController,
                     ),
                   ),

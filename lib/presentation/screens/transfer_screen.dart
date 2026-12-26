@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -12,9 +13,11 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../app/app_metadata.dart';
 import '../../app/theme.dart';
+import '../../domain/models/monetization.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/secure_transfer_service.dart';
 import '../widgets/file_picker_helpers.dart';
+import '../widgets/premium_access.dart';
 
 /// File extension used for encrypted MonkeySSH transfer packages.
 const monkeySshTransferFileExtension = 'monkeysshx';
@@ -617,4 +620,100 @@ List<String> _keyTransferDetails(TransferPayload payload) {
 String _displayTransferValue(Object? value) {
   final text = value?.toString().trim();
   return text == null || text.isEmpty ? 'Not provided' : text;
+}
+
+/// Exports an encrypted file behind Pro access, local authentication and a
+/// passphrase; hosts, keys and app data differ in the copy and [buildPayload].
+Future<void> exportEncryptedTransfer(
+  BuildContext context,
+  WidgetRef ref, {
+  required MonetizationFeature feature,
+  required String blockedAction,
+  required String blockedOutcome,
+  required bool requiresAuthorization,
+  required String authorizationReason,
+  required String authorizationRequiredMessage,
+  required String passphraseTitle,
+  required String defaultFileName,
+  required String errorLibrary,
+  required String errorContext,
+  required Future<String> Function(
+    SecureTransferService service,
+    String transferPassphrase,
+  )
+  buildPayload,
+}) async {
+  final hasAccess = await requireMonetizationFeatureAccess(
+    context: context,
+    ref: ref,
+    feature: feature,
+    blockedAction: blockedAction,
+    blockedOutcome: blockedOutcome,
+  );
+  if (!hasAccess || !context.mounted) {
+    return;
+  }
+  if (requiresAuthorization) {
+    final container = ProviderScope.containerOf(context, listen: false);
+    final isAuthorized = await authorizeSensitiveTransferExport(
+      context: context,
+      authService: ref.read(authServiceProvider),
+      readAuthState: () => context.mounted
+          ? container.read(authStateProvider)
+          : AuthState.locked,
+      reason: authorizationReason,
+    );
+    if (!context.mounted) {
+      return;
+    }
+    if (!isAuthorized) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(authorizationRequiredMessage)));
+      return;
+    }
+  }
+
+  final transferPassphrase = await showTransferPassphraseDialog(
+    context: context,
+    title: passphraseTitle,
+  );
+  if (!context.mounted || transferPassphrase == null) {
+    return;
+  }
+
+  try {
+    final payload = await buildPayload(
+      ref.read(secureTransferServiceProvider),
+      transferPassphrase,
+    );
+    if (!context.mounted) {
+      return;
+    }
+    await saveTransferPayloadToFile(
+      context: context,
+      payload: payload,
+      defaultFileName: sanitizeTransferFileBaseName(defaultFileName),
+      sharePositionOrigin: shareOriginFromContext(context),
+    );
+  } on FormatException catch (error) {
+    if (!context.mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(error.message)));
+  } on Exception catch (error) {
+    FlutterError.reportError(
+      FlutterErrorDetails(
+        exception: error,
+        library: errorLibrary,
+        context: ErrorDescription(errorContext),
+      ),
+    );
+    if (!context.mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Export failed. Try again.')));
+  }
 }

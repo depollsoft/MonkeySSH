@@ -36,11 +36,12 @@ class MessageOfTheDay extends StatelessWidget {
   /// The line shown for [date] (or today): stable per calendar day.
   String get message {
     final today = date ?? DateTime.now();
-    final dayNumber = DateTime(
+    // UTC days are all 24 hours long, also when the clocks change.
+    final dayNumber = DateTime.utc(
       today.year,
       today.month,
       today.day,
-    ).difference(DateTime(today.year)).inDays;
+    ).difference(DateTime.utc(today.year)).inDays;
     return messages[dayNumber % messages.length];
   }
 

@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -7,6 +5,7 @@ import '../../domain/models/agent_launch_preset.dart';
 import '../../domain/models/monetization.dart';
 import '../../domain/models/remote_multiplexer.dart';
 import '../../domain/models/terminal_themes.dart';
+import '../../domain/services/agent_launch_preset_service.dart';
 import '../../domain/services/home_screen_shortcut_service.dart';
 import '../../domain/services/monetization_service.dart';
 import '../../domain/services/settings_service.dart';
@@ -39,7 +38,6 @@ final class HostRowData {
     required this.isConnectionStarting,
     required this.previewEntries,
     required this.isPinnedToHomeScreen,
-    required this.hasHostThemeAccess,
     this.connectionAttemptMessage,
   });
 
@@ -63,9 +61,6 @@ final class HostRowData {
   /// Whether this host is pinned to the OS home screen (iOS/macOS shortcuts).
   final bool isPinnedToHomeScreen;
 
-  /// Whether the current plan allows per-host terminal theme overrides.
-  final bool hasHostThemeAccess;
-
   /// Convenience: number of active connections.
   int get connectionCount => connectionIds.length;
 
@@ -78,8 +73,7 @@ final class HostRowData {
         other.isConnectionStarting == isConnectionStarting &&
         other.connectionAttemptMessage == connectionAttemptMessage &&
         listEquals(other.previewEntries, previewEntries) &&
-        other.isPinnedToHomeScreen == isPinnedToHomeScreen &&
-        other.hasHostThemeAccess == hasHostThemeAccess;
+        other.isPinnedToHomeScreen == isPinnedToHomeScreen;
   }
 
   @override
@@ -90,7 +84,6 @@ final class HostRowData {
     connectionAttemptMessage,
     Object.hashAll(previewEntries),
     isPinnedToHomeScreen,
-    hasHostThemeAccess,
   );
 }
 
@@ -212,9 +205,7 @@ final connectionPreviewProvider = Provider.autoDispose
       final liveConnection = ref
           .read(activeSessionsProvider.notifier)
           .getActiveConnection(args.connectionId);
-      final monetizationState =
-          ref.watch(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
+      final monetizationState = currentMonetizationState(ref.watch);
       final hasHostThemeAccess = monetizationState.allowsFeature(
         MonetizationFeature.hostSpecificThemes,
       );
@@ -294,14 +285,6 @@ final hostRowDataProvider = Provider.autoDispose
         }),
       );
 
-      // Monetization: whether per-host theme overrides are unlocked.
-      final monetizationState =
-          ref.watch(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
-      final hasHostThemeAccess = monetizationState.allowsFeature(
-        MonetizationFeature.hostSpecificThemes,
-      );
-
       // Home-screen pin state for this specific host.
       final pinnedIds =
           ref.watch(pinnedHomeScreenShortcutHostIdsProvider).asData?.value ??
@@ -329,37 +312,14 @@ final hostRowDataProvider = Provider.autoDispose
         connectionAttemptMessage: status.message,
         previewEntries: previewEntries,
         isPinnedToHomeScreen: isPinnedToHomeScreen,
-        hasHostThemeAccess: hasHostThemeAccess,
       );
     });
 
 /// Saved launch presets, decoded once for all visible host badges.
 final agentLaunchPresetMapProvider =
-    StreamProvider.autoDispose<Map<String, AgentLaunchPreset>>(
-      (ref) => ref
-          .watch(settingsServiceProvider)
-          .watchString(SettingKeys.agentLaunchPresets)
-          .distinct()
-          .map(_decodeAgentLaunchPresets),
+    StreamProvider.autoDispose<Map<int, AgentLaunchPreset>>(
+      (ref) => ref.watch(agentLaunchPresetServiceProvider).watchAllPresets(),
     );
-
-Map<String, AgentLaunchPreset> _decodeAgentLaunchPresets(String? value) {
-  if (value == null) return const {};
-  try {
-    final decoded = jsonDecode(value);
-    if (decoded is! Map<String, dynamic>) return const {};
-    final presets = <String, AgentLaunchPreset>{};
-    for (final entry in decoded.entries) {
-      final value = entry.value;
-      if (value is! Map<String, dynamic>) continue;
-      final preset = AgentLaunchPreset.tryFromJson(value);
-      if (preset != null) presets[entry.key] = preset;
-    }
-    return presets;
-  } on FormatException {
-    return const {};
-  }
-}
 
 /// Value-equal preset fields that affect a host's mux badge.
 typedef HostAgentBadgePreferences = ({
@@ -374,7 +334,7 @@ final hostAgentBadgePreferencesProvider = Provider.autoDispose
       (ref, hostId) => ref.watch(
         agentLaunchPresetMapProvider.select(
           (presets) => presets.whenData((presets) {
-            final preset = presets[hostId.toString()];
+            final preset = presets[hostId];
             final sessionName = preset?.tmuxSessionName?.trim();
             final hasSessionName = sessionName?.isNotEmpty ?? false;
             return (

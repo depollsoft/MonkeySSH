@@ -53,17 +53,6 @@ void registerTerminalScreenLayoutTests() {
         );
       });
 
-      test('native mode hides only terminal-viewport menu actions', () {
-        expect(
-          resolveShowTerminalViewportMenuActions(nativeAgentActive: false),
-          isTrue,
-        );
-        expect(
-          resolveShowTerminalViewportMenuActions(nativeAgentActive: true),
-          isFalse,
-        );
-      });
-
       test(
         'scaffold background matches the active terminal or chat canvas',
         () {
@@ -394,7 +383,7 @@ void registerTerminalScreenLayoutTests() {
 
         final displayedWindows = resolveTmuxBarDisplayedWindows(
           windows,
-          pendingSelectedWindowIndex: 1,
+          pendingSelectedWindowKey: '#1',
         );
 
         expect(
@@ -423,7 +412,7 @@ void registerTerminalScreenLayoutTests() {
 
         final displayedWindows = resolveTmuxBarDisplayedWindows(
           windows,
-          pendingSelectedWindowIndex: 1,
+          pendingSelectedWindowKey: '#1',
         );
 
         expect(
@@ -439,27 +428,6 @@ void registerTerminalScreenLayoutTests() {
         expect(
           resolveTmuxBarActiveWindowTool(displayedWindows),
           AgentLaunchTool.copilotCli,
-        );
-      });
-
-      test('clears optimistic selection once tmux confirms it', () {
-        const windows = <TmuxWindow>[
-          TmuxWindow(index: 0, name: 'shell', isActive: false),
-          TmuxWindow(
-            index: 1,
-            name: 'copilot',
-            isActive: true,
-            currentCommand: 'copilot',
-            paneTitle: '✨ Editing main.dart',
-          ),
-        ];
-
-        expect(
-          resolveTmuxBarPendingSelectedWindowIndex(
-            windows,
-            pendingSelectedWindowIndex: 1,
-          ),
-          isNull,
         );
       });
 
@@ -805,20 +773,25 @@ void registerTerminalScreenLayoutTests() {
       });
 
       test('defaults missing remote mux backend to automatic startup', () {
-        expect(resolveRemoteMuxStartupBackend(null), RemoteMuxBackend.auto);
-        expect(resolveRemoteMuxStartupBackend(''), RemoteMuxBackend.auto);
+        expect(resolveRemoteMuxBackendForStartup(), RemoteMuxBackend.auto);
         expect(
-          resolveRemoteMuxStartupBackend(RemoteMuxBackend.tmux.storageValue),
+          resolveRemoteMuxBackendForStartup(storedBackend: ''),
+          RemoteMuxBackend.auto,
+        );
+        expect(
+          resolveRemoteMuxBackendForStartup(
+            storedBackend: RemoteMuxBackend.tmux.storageValue,
+          ),
           RemoteMuxBackend.tmux,
         );
         expect(
-          resolveRemoteMuxStartupBackend(
-            RemoteMuxBackend.monkeyMux.storageValue,
+          resolveRemoteMuxBackendForStartup(
+            storedBackend: RemoteMuxBackend.monkeyMux.storageValue,
           ),
           RemoteMuxBackend.monkeyMux,
         );
         expect(
-          resolveRemoteMuxStartupBackend(null, tmuxExtraFlags: '-S /tmp/tmux'),
+          resolveRemoteMuxBackendForStartup(tmuxExtraFlags: '-S /tmp/tmux'),
           RemoteMuxBackend.tmux,
         );
       });

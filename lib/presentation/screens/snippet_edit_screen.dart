@@ -363,7 +363,6 @@ class _SnippetEditScreenState extends ConsumerState<SnippetEditScreen> {
                       ],
                       const SizedBox(height: 24),
 
-                      // Variable preview
                       _buildVariablePreview(),
                     ],
                   ),
@@ -504,7 +503,6 @@ class _SnippetEditScreenState extends ConsumerState<SnippetEditScreen> {
           : _descriptionController.text;
 
       if (widget.snippetId != null && _existingSnippet != null) {
-        // Update existing snippet
         await repo.update(
           _existingSnippet!.copyWith(
             name: _nameController.text,
@@ -514,7 +512,6 @@ class _SnippetEditScreenState extends ConsumerState<SnippetEditScreen> {
           ),
         );
       } else {
-        // Create new snippet
         await repo.insert(
           SnippetsCompanion.insert(
             name: _nameController.text,

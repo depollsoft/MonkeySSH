@@ -39,13 +39,11 @@ class TelemetryRouteObserver extends NavigatorObserver {
 String? _featureForRouteName(String? routeName) => switch (routeName) {
   Routes.home => 'home',
   Routes.authSetup || Routes.lock => 'auth',
-  Routes.hosts => 'hosts',
   Routes.hostAdd || Routes.hostEdit => 'host_editor',
   Routes.keys => 'keys',
   Routes.keyAdd => 'key_editor',
   Routes.terminal => 'terminal',
   Routes.sftp => 'sftp',
-  Routes.snippets => 'snippets',
   Routes.snippetAdd || Routes.snippetEdit => 'snippet_editor',
   Routes.portForwards => 'port_forwards',
   Routes.portForwardAdd || Routes.portForwardEdit => 'port_forward_editor',

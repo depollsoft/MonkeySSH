@@ -259,6 +259,21 @@ void registerTmuxWindowLoaderTests() {
       });
     });
 
+    test('keeps the last windows for three empty reloads in a row', () {
+      fakeAsync((async) {
+        final state = _LoaderState(() => Future.value(const []))
+          ..windows = windows;
+        unawaited(state.loader.load());
+        async.flushMicrotasks();
+        for (var retry = 0; retry < 3; retry++) {
+          expect(state.windows, windows);
+          async.elapse(resolveTmuxWindowReloadRetryDelay(retry));
+        }
+        expect(state.windows, isNull);
+        state.loader.dispose();
+      });
+    });
+
     test('contains SSH channel errors while loading windows', () {
       fakeAsync((async) {
         var calls = 0;

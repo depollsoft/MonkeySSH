@@ -44,32 +44,24 @@ class TerminalSettingsBody extends ConsumerWidget {
               icon: Icons.screen_lock_portrait_outlined,
               title: 'Keep screen awake',
               subtitle: 'Hold a wake lock while a terminal is active',
-              setEnabled: (notifier, {required enabled}) =>
-                  notifier.setEnabled(enabled: enabled),
             ).forSetting(SettingsControl.keepAwake),
             SettingsSwitchRow(
               provider: autoReconnectOpenHostsNotifierProvider,
               icon: Icons.sync_rounded,
               title: 'Reconnect open hosts',
               subtitle: 'Reconnect hosts that were still open after an unexpected close',
-              setEnabled: (notifier, {required enabled}) =>
-                  notifier.setEnabled(enabled: enabled),
             ).forSetting(SettingsControl.autoReconnectOpenHosts),
             SettingsSwitchRow(
               provider: confirmMuxWindowCloseNotifierProvider,
               icon: Icons.warning_amber_rounded,
               title: 'Confirm before closing mux windows',
               subtitle: 'Ask before closing a tmux or MonkeyMux window',
-              setEnabled: (notifier, {required enabled}) =>
-                  notifier.setEnabled(enabled: enabled),
             ).forSetting(SettingsControl.confirmClose),
             SettingsSwitchRow(
               provider: shellCompletionsNotifierProvider,
               icon: Icons.auto_awesome_motion_outlined,
               title: 'Shell completion popups',
               subtitle: 'Suggest commands and paths while typing at a prompt',
-              setEnabled: (notifier, {required enabled}) =>
-                  notifier.setEnabled(enabled: enabled),
             ).forSetting(SettingsControl.shellCompletions),
             if (BackgroundSshService.supportsBatteryOptimizationControls)
               const _AndroidBatteryOptimizationTile().forSetting(
@@ -132,8 +124,6 @@ class TerminalSettingsBody extends ConsumerWidget {
                 icon: Icons.language,
                 title: 'Preview HTML by default',
                 subtitle: 'Open SFTP HTML files in the browser with local JavaScript enabled',
-                setEnabled: (notifier, {required enabled}) =>
-                    notifier.setEnabled(enabled: enabled),
               ).forSetting(SettingsControl.htmlPreview),
             SettingsSwitchRow(
               provider: portForwardBrowserLinksNotifierProvider,
@@ -141,8 +131,6 @@ class TerminalSettingsBody extends ConsumerWidget {
               title: 'Open forwarded links in app',
               subtitle:
                   'Keep SSH alive in-app; turn off to use the system browser',
-              setEnabled: (notifier, {required enabled}) =>
-                  notifier.setEnabled(enabled: enabled),
             ).forSetting(SettingsControl.openLinks),
           ],
         ),
@@ -226,8 +214,6 @@ class TerminalSettingsBody extends ConsumerWidget {
               title: 'Tap to show keyboard',
               subtitle:
                   'Show keyboard on terminal tap; otherwise use the toolbar',
-              setEnabled: (notifier, {required enabled}) =>
-                  notifier.setEnabled(enabled: enabled),
             ).forSetting(SettingsControl.tapKeyboard),
             if (hasShortcutScheme)
               const KeyboardShortcutsSettingsTile().forSetting(

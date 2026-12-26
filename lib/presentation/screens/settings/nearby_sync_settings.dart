@@ -10,6 +10,7 @@ import '../../../domain/models/monetization.dart';
 import '../../../domain/services/auth_service.dart';
 import '../../../domain/services/nearby_group.dart';
 import '../../../domain/services/nearby_sync_controller.dart';
+import '../../widgets/delete_confirmation_dialog.dart';
 import '../../widgets/premium_access.dart';
 import '../../widgets/premium_badge.dart';
 import '../../widgets/public_key_share_sheet.dart';
@@ -133,27 +134,14 @@ class NearbySyncSettings extends ConsumerWidget {
   }
 
   Future<void> _leave(BuildContext context, NearbySyncController sync) async {
-    final leave = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        scrollable: true,
-        title: const Text('Stop syncing this device?'),
-        content: const Text(
-          'Your data stays on this device. Other devices can still sync with each other. To revoke a lost code, start a new group on all your remaining devices.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Leave group'),
-          ),
-        ],
-      ),
+    final leave = await showConfirmationDialog(
+      context,
+      scrollable: true,
+      title: 'Stop syncing this device?',
+      message: 'Your data stays on this device. Other devices can still sync with each other. To revoke a lost code, start a new group on all your remaining devices.',
+      confirmLabel: 'Leave group',
     );
-    if (leave == true && context.mounted) {
+    if (leave && context.mounted) {
       try {
         await sync.forget();
       } on Object {
@@ -262,27 +250,14 @@ class NearbySyncSettings extends ConsumerWidget {
         ).push(route);
         await route.completed;
         if (joiningCode == null || !context.mounted) return;
-        final confirmed = await showDialog<bool>(
-          context: context,
-          builder: (context) => AlertDialog(
-            scrollable: true,
-            title: const Text('Trust this group?'),
-            content: const Text(
-              'Only join if you got the code directly from MonkeySSH on your own device. Everyone with this code can read and change your saved credentials and private keys after you join. Previewing sends none of your records.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(context, true),
-                child: const Text('Preview libraries'),
-              ),
-            ],
-          ),
+        final confirmed = await showConfirmationDialog(
+          context,
+          scrollable: true,
+          title: 'Trust this group?',
+          message: 'Only join if you got the code directly from MonkeySSH on your own device. Everyone with this code can read and change your saved credentials and private keys after you join. Previewing sends none of your records.',
+          confirmLabel: 'Preview libraries',
         );
-        if (confirmed != true || !context.mounted) return;
+        if (!confirmed || !context.mounted) return;
       }
       final authorized = await authorizeSensitiveTransferExport(
         context: context,

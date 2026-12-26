@@ -804,13 +804,6 @@ String describeAppShortcutChordForSemantics(
   }
 }
 
-/// Index of the window numbered [number] in a switcher whose rows show
-/// [shownNumbers], or null when no row has that number.
-int? resolveAppShortcutWindowNumber(int number, List<int> shownNumbers) {
-  final index = shownNumbers.indexOf(number);
-  return index < 0 ? null : index;
-}
-
 /// Index [delta] steps from [activeIndex] in a list of [count] entries,
 /// wrapping at both ends. With no active entry, forward starts at the first
 /// entry and backward at the last.

@@ -1642,7 +1642,6 @@ class ConnectionAttemptStatus {
     required this.state,
     required this.latestMessage,
     required this.logLines,
-    this.cancelRequested = false,
     this.cancelled = false,
   });
 
@@ -1658,14 +1657,8 @@ class ConnectionAttemptStatus {
   /// Rolling log of recent connection progress messages.
   final List<String> logLines;
 
-  /// Whether the user asked to abandon this attempt.
-  final bool cancelRequested;
-
   /// Whether the attempt finished because the user cancelled it.
   final bool cancelled;
-
-  /// Whether a cancellation request is still being wound down.
-  bool get isCancelling => cancelRequested && !cancelled && isInProgress;
 
   /// Whether the connection attempt is still actively progressing.
   bool get isInProgress =>
@@ -8921,7 +8914,6 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       ),
       owner: cancellationToken,
       resetLog: true,
-      cancelRequested: false,
     );
 
     final result = await _sshService.connectToHost(
@@ -10311,7 +10303,6 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     int hostId,
     ConnectionProgressUpdate update, {
     bool resetLog = false,
-    bool? cancelRequested,
     bool cancelled = false,
     SshConnectionCancellationToken? owner,
   }) {
@@ -10333,8 +10324,6 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       state: update.state,
       latestMessage: update.message,
       logLines: List.unmodifiable(nextLogLines),
-      cancelRequested:
-          cancelRequested ?? (existing?.cancelRequested ?? false) || cancelled,
       cancelled: cancelled,
     );
     DiagnosticsLogService.instance.info(
@@ -10343,39 +10332,6 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
       fields: {'hostId': hostId, 'state': update.state},
     );
     state = {...state};
-  }
-
-  /// Abandon the in-flight connection attempt(s) for [hostId].
-  ///
-  /// Returns `true` when at least one cancellable attempt was found. Every
-  /// concurrent attempt for the host is cancelled, and each resolves with a
-  /// cancelled [SshConnectionResult] shortly afterwards.
-  bool cancelConnectionAttempt(int hostId) {
-    final tokens = _connectionCancellationTokens[hostId];
-    final cancellable =
-        tokens?.where((token) => !token.isCancelled).toList(growable: false) ??
-        const <SshConnectionCancellationToken>[];
-    if (cancellable.isEmpty) {
-      return false;
-    }
-    DiagnosticsLogService.instance.info(
-      'ssh.active',
-      'attempt_cancel_requested',
-      fields: {'hostId': hostId, 'attemptCount': cancellable.length},
-    );
-    final existing = _connectionAttempts[hostId];
-    _updateConnectionAttempt(
-      hostId,
-      ConnectionProgressUpdate(
-        state: existing?.state ?? SshConnectionState.connecting,
-        message: 'Cancelling connection…',
-      ),
-      cancelRequested: true,
-    );
-    for (final token in cancellable) {
-      token.cancel();
-    }
-    return true;
   }
 
   /// Surface an unexpected connection failure in the shared attempt state.

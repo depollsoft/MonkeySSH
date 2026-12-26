@@ -14,16 +14,6 @@ import 'package:xterm/src/terminal.dart';
 /// semantic prompts specification, for which the terminal sends the cursor
 /// keys that walk the shell's cursor to the clicked cell.
 extension TerminalPromptClick on Terminal {
-  /// Moves the shell's cursor to [position], a cell in absolute buffer rows,
-  /// by writing [promptClickInput] to [onOutput]. Returns whether anything
-  /// was written.
-  bool clickPrompt(CellOffset position) {
-    final input = promptClickInput(position);
-    if (input == null || input.isEmpty) return false;
-    onOutput?.call(input);
-    return true;
-  }
-
   /// The input that moves the shell's cursor to [position], a cell in absolute
   /// buffer rows. It is null unless the cursor is at a prompt that asked for
   /// clicks to be handled and whose command hasn't started (`OSC 133 ; C`

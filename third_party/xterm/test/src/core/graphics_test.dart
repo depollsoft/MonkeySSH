@@ -703,28 +703,28 @@ void main() {
     },
   );
 
-  testWidgets('decodeTerminalImage downscales an oversized image', (
+  testWidgets('first-frame decode downscales an oversized image', (
     tester,
   ) async {
     await tester.runAsync(() async {
       // A 2400x1200 PNG must come back capped to 1280 on its longest side with
       // aspect ratio preserved (so it can't blow up decoded memory on mobile).
       final pngBytes = base64.decode(await _buildPngBase64(2400, 1200));
-      final image = await decodeTerminalImage(pngBytes, format: 100);
-      expect(image, isNotNull);
-      expect(image!.width, 1280);
+      final decoded = await decodeTerminalImageFirstFrameSequence(pngBytes);
+      final image = decoded!.frames.first.image;
+      expect(image.width, 1280);
       expect(image.height, 640);
     });
   });
 
-  testWidgets('decodeTerminalImage leaves a small image untouched', (
+  testWidgets('first-frame decode leaves a small image untouched', (
     tester,
   ) async {
     await tester.runAsync(() async {
       final pngBytes = base64.decode(await _buildPngBase64(320, 200));
-      final image = await decodeTerminalImage(pngBytes, format: 100);
-      expect(image, isNotNull);
-      expect(image!.width, 320);
+      final decoded = await decodeTerminalImageFirstFrameSequence(pngBytes);
+      final image = decoded!.frames.first.image;
+      expect(image.width, 320);
       expect(image.height, 200);
     });
   });
@@ -768,16 +768,16 @@ void main() {
     });
   });
 
-  testWidgets('decodeTerminalImage keeps first-frame compatibility for GIF', (
+  testWidgets('first-frame decode draws the first frame of a GIF', (
     tester,
   ) async {
     await tester.runAsync(() async {
-      final image = await decodeTerminalImage(
+      final decoded = await decodeTerminalImageFirstFrameSequence(
         base64.decode(_animatedGifBase64),
       );
 
-      expect(image, isNotNull);
-      expect(await _pixelColor(image!, 0, 0), const Color(0xFFFF0000));
+      final image = decoded!.frames.first.image;
+      expect(await _pixelColor(image, 0, 0), const Color(0xFFFF0000));
     });
   });
 

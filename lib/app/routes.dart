@@ -6,9 +6,6 @@ abstract final class Routes {
   /// Lock screen route.
   static const lock = 'lock';
 
-  /// Hosts list route.
-  static const hosts = 'hosts';
-
   /// Add host route.
   static const hostAdd = 'host-add';
 
@@ -29,9 +26,6 @@ abstract final class Routes {
 
   /// Add key route.
   static const keyAdd = 'key-add';
-
-  /// Snippets route.
-  static const snippets = 'snippets';
 
   /// Full-screen ACP agent chat route.
   static const agentChat = 'agent-chat';

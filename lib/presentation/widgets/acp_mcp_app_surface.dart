@@ -25,10 +25,6 @@ McpUiHostContext buildMcpUiHostContext(
   required McpUiAttachment attachment,
   required McpUiDisplayMode displayMode,
   BoxConstraints? constraints,
-  List<McpUiDisplayMode> availableDisplayModes = const <McpUiDisplayMode>[
-    McpUiDisplayMode.inline,
-    McpUiDisplayMode.fullscreen,
-  ],
 }) {
   final theme = Theme.of(context);
   final scheme = theme.colorScheme;
@@ -128,7 +124,6 @@ McpUiHostContext buildMcpUiHostContext(
     theme: theme.brightness == Brightness.dark ? 'dark' : 'light',
     styleVariables: styleVariables,
     displayMode: displayMode,
-    availableDisplayModes: availableDisplayModes,
     containerDimensions: dimensions,
     safeAreaInsets: McpUiSafeAreaInsets(
       top: padding.top,
@@ -211,14 +206,10 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
 
   McpUiHostBridge? _bridge;
   String? _hostShellHtml;
-  bool? _hostShellDarkTheme;
   McpUiHostContext? _pendingHostContext;
   var _hostContextUpdateScheduled = false;
 
   AcpMcpAppHostMessageDeliverer? _deliverer;
-  final List<(Map<String, Object?>, String)> _pendingOutbound =
-      <(Map<String, Object?>, String)>[];
-  var _disposed = false;
 
   AcpMcpAppActionsData? get _actions =>
       widget.actions ?? AcpMcpAppActions.maybeOf(context);
@@ -307,8 +298,6 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
       oldBridge.dispose();
     }
     _hostShellHtml = null;
-    _hostShellDarkTheme = null;
-    _pendingOutbound.clear();
     _payload = payload;
     _loadError = null;
     _loading = false;
@@ -328,9 +317,7 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
       oldBridge.dispose();
     }
     _hostShellHtml = null;
-    _hostShellDarkTheme = null;
     _deliverer = null;
-    _pendingOutbound.clear();
     _payload = widget.initialPayload ?? widget.attachment.inlineResource;
     _loadError = null;
     _loading = false;
@@ -358,7 +345,6 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
 
   @override
   void dispose() {
-    _disposed = true;
     final bridge = _bridge;
     _bridge = null;
     if (bridge != null) {
@@ -366,7 +352,6 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
       bridge.dispose();
     }
     _deliverer = null;
-    _pendingOutbound.clear();
     super.dispose();
   }
 
@@ -415,27 +400,21 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
       );
       setState(() {
         _loading = false;
-        _loadError = _safeLoadErrorMessage(error);
+        _loadError = 'Could not load this MCP App resource.';
       });
     }
   }
-
-  String _safeLoadErrorMessage(Object error) =>
-      'Could not load this MCP App resource.';
 
   void _ensureBridgeInitialized(
     McpUiResourcePayload payload,
     McpUiHostContext hostContext,
     bool isDarkTheme,
   ) {
-    if (_hostShellHtml == null) {
-      _hostShellDarkTheme = isDarkTheme;
-      _hostShellHtml = buildMcpUiHostShellHtml(
-        guestHtml: payload.html!,
-        csp: payload.meta.csp,
-        isDarkTheme: isDarkTheme,
-      );
-    }
+    _hostShellHtml ??= buildMcpUiHostShellHtml(
+      guestHtml: payload.html!,
+      csp: payload.meta.csp,
+      isDarkTheme: isDarkTheme,
+    );
     if (_bridge != null) {
       if (hostContext != _bridge!.hostContext) {
         _scheduleHostContextUpdate(hostContext);
@@ -462,7 +441,7 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
               actions?.readResourceRaw != null
           ? _handleReadResource
           : null,
-      onRequestDisplayMode: _handleRequestDisplayMode,
+      onRequestDisplayMode: widget.onRequestDisplayMode,
       onSizeChanged: widget.onSizeChanged,
       onRequestTeardown: widget.onRequestTeardown,
     );
@@ -496,16 +475,6 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
     });
   }
 
-  void _registerDeliverer(AcpMcpAppHostMessageDeliverer? deliverer) {
-    _deliverer = deliverer;
-    if (deliverer == null || _pendingOutbound.isEmpty) return;
-    final queued = List<(Map<String, Object?>, String)>.of(_pendingOutbound);
-    _pendingOutbound.clear();
-    for (final (message, js) in queued) {
-      deliverer(message, js);
-    }
-  }
-
   void _unregisterDeliverer(AcpMcpAppHostMessageDeliverer deliverer) {
     if (identical(_deliverer, deliverer)) {
       _deliverer = null;
@@ -514,18 +483,7 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
 
   void _sendMessageToView(Map<String, Object?> message) {
     final js = buildMcpUiHostDeliverJavaScript(message);
-    final deliverer = _deliverer;
-    if (deliverer == null) {
-      if (!_disposed && _pendingOutbound.length < 128) {
-        _pendingOutbound.add((message, js));
-      }
-      return;
-    }
-    try {
-      deliverer(message, js);
-    } on Object {
-      // Best-effort delivery when WebView is tearing down.
-    }
+    _deliverer?.call(message, js);
   }
 
   Future<void> _handleGuestMessage(String rawJson) async {
@@ -642,20 +600,6 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
     return McpUiBridgeRpcException(code: -32603, message: safeMessage);
   }
 
-  Future<McpUiDisplayMode> _handleRequestDisplayMode(
-    McpUiDisplayMode requested,
-  ) async {
-    final handler = widget.onRequestDisplayMode;
-    if (handler != null) {
-      return handler(requested);
-    }
-    if (requested == McpUiDisplayMode.inline ||
-        requested == McpUiDisplayMode.fullscreen) {
-      return requested;
-    }
-    return widget.displayMode;
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -753,8 +697,6 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
       final canRetry =
           widget.attachment.canFetchRemoteResource &&
           _actions?.readResource != null;
-      final inspectableSource =
-          _payload?.html ?? _payload?.externalUrl?.toString();
       return ColoredBox(
         color: surfaceBg,
         child: Center(
@@ -802,58 +744,28 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
                       height: 1.4,
                     ),
                   ),
-                  if (canRetry || inspectableSource != null) ...[
+                  if (canRetry) ...[
                     const SizedBox(height: 12),
-                    Wrap(
-                      alignment: WrapAlignment.center,
-                      spacing: FluttyTheme.spacingSm,
-                      runSpacing: FluttyTheme.spacingXs,
-                      children: [
-                        if (canRetry)
-                          OutlinedButton.icon(
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: scheme.onSurface,
-                              minimumSize: const Size(0, 44),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 10,
-                              ),
-                              side: BorderSide(color: scheme.outline),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              textStyle: const TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                            onPressed: () => unawaited(_loadRemoteResource()),
-                            icon: const Icon(Icons.refresh_rounded, size: 15),
-                            label: const Text('Retry'),
-                          ),
-                        if (inspectableSource != null)
-                          TextButton.icon(
-                            style: TextButton.styleFrom(
-                              foregroundColor: scheme.onSurfaceVariant,
-                              minimumSize: const Size(0, 44),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                            ),
-                            onPressed: () => unawaited(
-                              showMcpUiResourceSourceSheet(
-                                context,
-                                attachment: widget.attachment,
-                                sourceText: inspectableSource,
-                                mimeType: _payload?.mimeType,
-                                customInspector: _actions?.inspectResourceText,
-                              ),
-                            ),
-                            icon: const Icon(Icons.code_rounded, size: 15),
-                            label: const Text('Inspect source'),
-                          ),
-                      ],
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: scheme.onSurface,
+                        minimumSize: const Size(0, 44),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        side: BorderSide(color: scheme.outline),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        textStyle: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      onPressed: () => unawaited(_loadRemoteResource()),
+                      icon: const Icon(Icons.refresh_rounded, size: 15),
+                      label: const Text('Retry'),
                     ),
                   ],
                 ],
@@ -957,9 +869,8 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
           attachment: widget.attachment,
           payload: payload,
           hostShellHtml: _hostShellHtml!,
-          isDarkTheme: _hostShellDarkTheme ?? isDarkTheme,
           onGuestMessage: _handleGuestMessage,
-          onRegisterDeliverer: _registerDeliverer,
+          onRegisterDeliverer: (deliverer) => _deliverer = deliverer,
           onUnregisterDeliverer: _unregisterDeliverer,
         );
 
@@ -1041,11 +952,8 @@ class _DefaultMcpAppWebViewState extends State<_DefaultMcpAppWebView> {
 
   void _deliverToWebView(Map<String, Object?> _, String javaScript) {
     if (!mounted) return;
-    try {
-      unawaited(_controller.runJavaScript(javaScript));
-    } on Object {
-      // Best-effort delivery when WebView is tearing down.
-    }
+    // The WebView may be tearing down.
+    _controller.runJavaScript(javaScript).ignore();
   }
 
   @override
@@ -1152,27 +1060,6 @@ class _AcpMcpAppSheetState extends State<AcpMcpAppSheet> {
         _loadedPayload = next.inlineResource;
       }
     });
-  }
-
-  @override
-  void didUpdateWidget(covariant AcpMcpAppSheet oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.attachmentListenable != widget.attachmentListenable) {
-      oldWidget.attachmentListenable?.removeListener(_handleAttachmentChanged);
-      widget.attachmentListenable?.addListener(_handleAttachmentChanged);
-    }
-    final next = widget.attachmentListenable?.value ?? widget.attachment;
-    final previous = _attachment;
-    _attachment = next;
-    if (previous.id != next.id || previous.resourceUri != next.resourceUri) {
-      _loadedPayload = widget.initialPayload ?? next.inlineResource;
-    } else if (next.inlineResource != null &&
-        next.inlineResource != previous.inlineResource) {
-      _loadedPayload = next.inlineResource;
-    } else if (widget.initialPayload != null &&
-        widget.initialPayload != oldWidget.initialPayload) {
-      _loadedPayload = widget.initialPayload;
-    }
   }
 
   @override

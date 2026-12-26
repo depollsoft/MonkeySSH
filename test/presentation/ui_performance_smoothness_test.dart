@@ -403,8 +403,6 @@ void main() {
               controller: controller,
               horizontalScrollController: horizontalController,
               onSave: (_) async {},
-              fontFamily: 'monospace',
-              initialFontSize: 14,
             ),
           ),
         );
@@ -434,8 +432,6 @@ void main() {
               fileName: 'example.dart',
               controller: controller,
               onSave: (_) async {},
-              fontFamily: 'monospace',
-              initialFontSize: 14,
             ),
           ),
         );

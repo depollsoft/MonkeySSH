@@ -185,16 +185,13 @@ class AcpSessionLinkChip extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (link.agentLabel != null || link.agentProviderId != null)
-            AgentToolIcon(
-              tool: agentTool,
-              toolName: link.agentLabel,
-              size: 16,
-              color: iconColor,
-              fallbackIcon: Icons.account_tree_outlined,
-            )
-          else
-            Icon(Icons.account_tree_outlined, size: 16, color: iconColor),
+          AgentToolIcon(
+            tool: agentTool,
+            toolName: link.agentLabel,
+            size: 16,
+            color: iconColor,
+            fallbackIcon: Icons.account_tree_outlined,
+          ),
           const SizedBox(width: FluttyTheme.spacingSm),
           Flexible(
             child: Column(

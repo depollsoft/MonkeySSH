@@ -232,7 +232,7 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
               .height;
           expect(barHeight, terminalSearchBarObscuredHeight(media));
           if (scale == 1.0) {
-            expect(barHeight, TerminalScrollbackSearchBar.height);
+            expect(barHeight, 60.0);
           }
           // The options badge shows both labels in full.
           final badge = tester.renderObject<RenderParagraph>(find.text('Aa.*'));
@@ -540,7 +540,7 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
                 height: 200,
                 child: MonkeyTerminalView(
                   terminal,
-                  autoResize: false,
+                  resizeTerminalToViewport: false,
                   hardwareKeyboardOnly: true,
                   searchHits: search,
                 ),
@@ -691,7 +691,7 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
                     terminal,
                     key: viewKey,
                     scrollController: scrollController,
-                    autoResize: false,
+                    resizeTerminalToViewport: false,
                     hardwareKeyboardOnly: true,
                     searchHits: search,
                   ),
@@ -752,7 +752,7 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
                           terminal,
                           key: viewKey,
                           scrollController: scrollController,
-                          autoResize: false,
+                          resizeTerminalToViewport: false,
                           hardwareKeyboardOnly: true,
                           searchHits: search,
                           bottomScrollClearance: clearance,

@@ -149,23 +149,16 @@ List<AcpSwitcherEntry> buildAcpSwitcherEntries({
 ///
 /// A recent entry has no live session, so its provider label comes from the
 /// built-in provider catalogue by id.
-String acpSwitcherEntrySubtitle(
-  AcpSwitcherEntry entry, {
-  String? hostLabel,
-  DateTime? now,
-  bool includeTime = true,
-}) {
+String acpSwitcherEntrySubtitle(AcpSwitcherEntry entry, {String? hostLabel}) {
   final session = entry.session;
   final recent = entry.recent;
   final provider =
       session?.providerLabel ?? acpAppDefinedProviderLabel(recent!.providerId);
-  final activity = session?.lastActivityAt ?? recent!.lastActivityAt;
   final trimmedHost = hostLabel?.trim();
   return [
     if (trimmedHost != null && trimmedHost.isNotEmpty) trimmedHost,
     ?provider,
     acpCwdSummary(session?.cwd ?? recent?.cwd),
-    if (includeTime) acpRelativeTime(activity, now: now),
   ].join(' · ');
 }
 
@@ -449,7 +442,6 @@ class AcpSessionTile extends StatelessWidget {
     final locationSubtitle = acpSwitcherEntrySubtitle(
       entry,
       hostLabel: hostLabel,
-      includeTime: false,
     );
     return Semantics(
       selected: selected,

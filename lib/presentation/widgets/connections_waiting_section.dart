@@ -445,8 +445,6 @@ class _ConnectionsWaitingSectionState
 
 String _status(WaitingEntry item) => switch (item) {
   WaitingOnYouItem(alsoNeedsInput: true) => 'Review and answer',
-  WaitingOnYouItem(request: AcpRequestFocus(kind: AcpDecisionKind.browser)) =>
-    'Continue in browser',
   WaitingOnYouItem(reason: AttentionReason.blocked) => 'Subagent needs input',
   _ => switch (item.reason) {
     AttentionReason.permission || AttentionReason.hostRequest => 'Needs review',

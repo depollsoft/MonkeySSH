@@ -37,6 +37,9 @@ extension RemoteMuxBackendPresentation on RemoteMuxBackend {
 }
 
 /// Resolves the remote multiplexer backend a host should use at startup.
+///
+/// Missing values intentionally use automatic MonkeyMux-first behavior unless a
+/// legacy tmux host has custom tmux flags that MonkeyMux cannot honor.
 RemoteMuxBackend resolveRemoteMuxBackendForStartup({
   String? storedBackend,
   String? tmuxExtraFlags,

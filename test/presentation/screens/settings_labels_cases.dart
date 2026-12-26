@@ -3,7 +3,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/app_metadata.dart';
-import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
@@ -209,12 +208,6 @@ void registerPresentationScreensSettingsLabelsTests() {
           sharedClipboard: false,
         ),
         'Links · Keyboard',
-      );
-      expect(
-        settingsAgentsSummary(
-          windowMode: AgentWindowModePreference.preferNative,
-        ),
-        'Prefer native chat',
       );
       expect(
         settingsNotificationsSummary(

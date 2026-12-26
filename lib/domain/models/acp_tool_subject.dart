@@ -37,7 +37,10 @@ String? acpToolCallSubject(AcpToolCallUpdate toolCall) {
   final collapsed = firstLine.replaceAll(RegExp(r'\s+'), ' ');
   final multiline = raw.contains('\n');
   if (collapsed.length > kAcpToolSubjectMaxCharacters) {
-    return '${collapsed.substring(0, kAcpToolSubjectMaxCharacters - 1)}…';
+    var end = kAcpToolSubjectMaxCharacters - 1;
+    // Never cut an emoji in half.
+    if ((collapsed.codeUnitAt(end - 1) & 0xFC00) == 0xD800) end--;
+    return '${collapsed.substring(0, end)}…';
   }
   return multiline ? '$collapsed …' : collapsed;
 }

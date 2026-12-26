@@ -1420,12 +1420,6 @@ final class _SubagentRuntimeResolver {
     return root.modelLabel;
   }
 
-  static String? _normalizeProviderModelLabel(
-    String? providerId,
-    String rawId,
-    String? resolved,
-  ) => normalizeAcpProviderModelLabel(providerId, rawId, resolved);
-
   ({
     _ResolvedSubagentRuntime root,
     Map<String, String> modelNamesById,
@@ -1435,73 +1429,19 @@ final class _SubagentRuntimeResolver {
     final cached = _rootInfo;
     if (cached != null) return cached;
 
-    final byId = <String, String>{};
-    final byLowerId = <String, String>{};
-    void recordModel(String id, String name) {
-      final trimmedId = id.trim();
-      if (trimmedId.isEmpty) return;
-      final display = name.trim().isEmpty ? trimmedId : name.trim();
-      byId.putIfAbsent(trimmedId, () => display);
-      byLowerId.putIfAbsent(trimmedId.toLowerCase(), () => display);
-    }
-
-    String? currentModelLabel;
-    d.AcpSelectConfigOption? modelOption;
-    for (final option in _state.configOptions) {
-      if (option is! d.AcpSelectConfigOption) continue;
-      final category = (option.category ?? '').trim().toLowerCase();
-      if (category == 'model') {
-        modelOption = option;
-        break;
-      }
-      if (modelOption == null && option.id.trim().toLowerCase() == 'model') {
-        modelOption = option;
-      }
-    }
-    if (modelOption != null) {
-      for (final item in modelOption.options) {
-        recordModel(item.value, item.name);
-      }
-      for (final group in modelOption.groups) {
-        for (final item in group.options) {
-          recordModel(item.value, item.name);
-        }
-      }
-      final current = modelOption.currentValue.trim();
-      if (current.isNotEmpty) {
-        currentModelLabel = _normalizeProviderModelLabel(
-          _state.key.providerId,
-          current,
-          byId[current] ?? byLowerId[current.toLowerCase()] ?? current,
-        );
-      }
-    }
-
-    final legacyModels = _state.modelState;
-    if (legacyModels != null) {
-      for (final model in legacyModels.availableModels) {
-        recordModel(model.id, model.name);
-      }
-      if (currentModelLabel == null) {
-        final current = legacyModels.currentModelId.trim();
-        if (current.isNotEmpty) {
-          currentModelLabel = _normalizeProviderModelLabel(
-            _state.key.providerId,
-            current,
-            byId[current] ?? byLowerId[current.toLowerCase()] ?? current,
-          );
-        }
-      }
-    }
-
+    final names = acpSessionModelNames(_state.configOptions, _state.modelState);
     return _rootInfo = (
       root: (
         agentLabel: _nonBlankText(_state.providerLabel),
         agentProviderId: _nonBlankText(_state.key.providerId),
-        modelLabel: currentModelLabel,
+        modelLabel: resolveAcpSessionModel(
+          providerId: _state.key.providerId,
+          configOptions: _state.configOptions,
+          modelState: _state.modelState,
+        )?.label,
       ),
-      modelNamesById: byId,
-      modelNamesByLowerId: byLowerId,
+      modelNamesById: names.byId,
+      modelNamesByLowerId: names.byLowerId,
     );
   }
 
@@ -3122,73 +3062,30 @@ List<AcpDiff> _mapV2ToolDiff(d.AcpToolDiff diff) {
   }
 
   final sections = _splitV2PatchSections(boundedPatch);
-  if (sections.length <= 1) {
-    final section = sections.isEmpty ? boundedPatch : sections.single;
-    final extractedPath = _extractV2PatchPath(section);
-    if (changes.length <= 1) {
-      final resolvedPath = changes.isNotEmpty && changes.first.path.isNotEmpty
-          ? changes.first.path
-          : (extractedPath ?? fallbackPath);
-      return <AcpDiff>[
-        AcpDiff(
-          path: resolvedPath,
-          unifiedDiff: section,
-          changes: changes,
-          patchFormat: patchFormat,
-        ),
-      ];
-    }
-    final matched = <AcpDiffChange>[];
-    final unmatched = <AcpDiffChange>[];
-    for (final change in changes) {
-      if (extractedPath != null &&
-          _v2ChangeMatchesPath(change, extractedPath)) {
-        matched.add(change);
-      } else {
-        unmatched.add(change);
-      }
-    }
-    final resolvedPath = matched.isNotEmpty && matched.first.path.isNotEmpty
-        ? matched.first.path
-        : (extractedPath ?? fallbackPath);
-    return <AcpDiff>[
-      AcpDiff(
-        path: resolvedPath,
-        unifiedDiff: section,
-        changes: List<AcpDiffChange>.unmodifiable(
-          matched.isNotEmpty ? matched : changes,
-        ),
-        patchFormat: patchFormat,
-      ),
-      if (matched.isNotEmpty && unmatched.isNotEmpty)
-        AcpDiff(
-          path: unmatched.length == 1
-              ? unmatched.first.path
-              : '${unmatched.length} files changed',
-          unifiedDiff: '',
-          changes: List<AcpDiffChange>.unmodifiable(unmatched),
-        ),
-    ];
-  }
-
+  // The only section of a patch covers every change unless its path picks some.
+  final isSole = sections.length == 1;
   final matchedChangeIndices = <int>{};
   final result = <AcpDiff>[];
   for (final section in sections) {
     final extractedPath = _extractV2PatchPath(section);
     final sectionChanges = <AcpDiffChange>[];
-    if (extractedPath != null) {
-      for (var i = 0; i < changes.length; i++) {
-        if (matchedChangeIndices.contains(i)) continue;
-        if (_v2ChangeMatchesPath(changes[i], extractedPath)) {
-          matchedChangeIndices.add(i);
-          sectionChanges.add(changes[i]);
-        }
+    for (var i = 0; i < changes.length; i++) {
+      if (matchedChangeIndices.contains(i)) continue;
+      if ((isSole && changes.length == 1) ||
+          (extractedPath != null &&
+              _v2ChangeMatchesPath(changes[i], extractedPath))) {
+        matchedChangeIndices.add(i);
+        sectionChanges.add(changes[i]);
       }
     }
     final resolvedPath =
         sectionChanges.isNotEmpty && sectionChanges.first.path.isNotEmpty
         ? sectionChanges.first.path
         : (extractedPath ?? fallbackPath);
+    if (isSole && sectionChanges.isEmpty) {
+      matchedChangeIndices.addAll(Iterable.generate(changes.length));
+      sectionChanges.addAll(changes);
+    }
     result.add(
       AcpDiff(
         path: resolvedPath,

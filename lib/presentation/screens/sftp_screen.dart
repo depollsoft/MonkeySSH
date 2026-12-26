@@ -529,9 +529,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       session = connectionId == null
           ? null
           : sessionsNotifier.getSession(connectionId);
-      final monetizationState =
-          ref.read(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
+      final monetizationState = currentMonetizationState(ref.read);
       final useHostThemeOverrides = monetizationState.allowsFeature(
         MonetizationFeature.hostSpecificThemes,
       );
@@ -634,8 +632,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         return;
       }
       await _openFallbackDirectory(preferredPath: _fallbackDirectoryPath);
-    } on SSHError catch (e) {
-      _handleConnectFailure(e, pendingSftp, session);
     } on Object catch (e) {
       if (e is! Exception && !isExpectedSshOperationError(e)) {
         rethrow;
@@ -817,7 +813,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     });
 
     try {
-      final items = await listSftpDirectoryWithProgressTimeout(_sftp!, path);
+      final items = await SftpClient.listdirWithPageTimeout(
+        _sftp!,
+        path,
+        pageTimeout: sftpOperationTimeout,
+      );
       if (!mounted || request != _directoryRequest) {
         return false;
       }
@@ -877,9 +877,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     bool allowReconnect = true,
     bool showRefreshProgress = true,
   }) async {
-    if (!mounted || request != _directoryRequest) {
-      return false;
-    }
     if (allowReconnect && _shouldReconnectSftpAfterDirectoryError(error)) {
       final reconnected = await _reconnectSftpAndLoadDirectory(
         path,
@@ -897,9 +894,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       'list_failed',
       fields: {'errorType': error.runtimeType},
     );
-    if (!mounted || request != _directoryRequest) {
-      return false;
-    }
     setState(() {
       _isLoading = false;
       if (showError) {
@@ -1022,7 +1016,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     if (_currentPath == '/') {
       return;
     }
-    final parentPath = parentRemotePath(_currentPath);
+    final parentPath = parentSftpPath(_currentPath);
     await _loadDirectory(
       parentPath,
       nextHistory: pushSftpPathHistory(_pathHistory, parentPath),
@@ -1055,11 +1049,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     };
   }
 
-  Future<bool> _openRequestedPath(String requestedPath) async {
+  Future<void> _openRequestedPath(String requestedPath) async {
     final request = ++_directoryRequest;
     final homeDirectory = await _resolveHomeDirectoryPath();
     if (!mounted || request != _directoryRequest) {
-      return false;
+      return;
     }
     final normalizedPath = resolveRequestedSftpPath(
       requestedPath,
@@ -1070,7 +1064,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       _closeRequestedPathWithError(
         'Could not open "$requestedPath" in SFTP: could not resolve path',
       );
-      return false;
+      return;
     }
 
     if (widget.openInEditor && !_isSelectionMode) {
@@ -1084,21 +1078,21 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         nextHistory: [normalizedPath],
         showError: false,
       )) {
-        return true;
+        return;
       }
       if (!mounted || request != _directoryRequest) {
-        return false;
+        return;
       }
       _closeRequestedPathWithError(
         'Could not open "$normalizedPath" in SFTP: failed to list directory',
       );
-      return false;
+      return;
     }
 
     final sftp = _sftp;
     if (sftp == null) {
       _closeRequestedPathWithError('Could not open "$requestedPath" in SFTP');
-      return false;
+      return;
     }
 
     late final SftpFileAttrs requestedPathStat;
@@ -1108,28 +1102,28 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           .timeout(_requestedPathLookupTimeout);
     } on TimeoutException {
       if (!mounted || request != _directoryRequest) {
-        return false;
+        return;
       }
       _closeRequestedPathWithError(
         'Timed out opening "$normalizedPath" in SFTP',
       );
-      return false;
+      return;
     } on SftpStatusError catch (error) {
       if (!mounted || request != _directoryRequest) {
-        return false;
+        return;
       }
       if (error.code == SftpStatusCode.noSuchFile) {
         _closeRequestedPathWithError(
           'Could not open "$normalizedPath" in SFTP: path does not exist',
         );
-        return false;
+        return;
       }
       _closeRequestedPathWithError('Could not open "$normalizedPath" in SFTP');
-      return false;
+      return;
     }
 
     if (!mounted || request != _directoryRequest) {
-      return false;
+      return;
     }
     final navigationTarget = resolveRequestedSftpNavigationTarget(
       normalizedPath,
@@ -1143,7 +1137,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     )) {
       final fileName = navigationTarget.highlightedFileName;
       if (fileName == null) {
-        return true;
+        return;
       }
 
       SftpName? matchingEntry;
@@ -1157,22 +1151,21 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         _closeRequestedPathWithError(
           'Could not open "$normalizedPath" in SFTP: path does not exist',
         );
-        return false;
+        return;
       }
 
       if (!mounted || request != _directoryRequest) {
-        return true;
+        return;
       }
       _highlightFile(navigationTarget.directoryPath, fileName);
       await _openFileFromRequestedPath(matchingEntry);
-      return true;
+      return;
     }
 
     if (!mounted || request != _directoryRequest) {
-      return false;
+      return;
     }
     _closeRequestedPathWithError('Could not open "$normalizedPath" in SFTP');
-    return false;
   }
 
   static final RegExp _windowsSftpDriveRootPattern = RegExp(r'^/[A-Za-z]:$');
@@ -1253,29 +1246,23 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
-  Future<bool> _openRequestedPathInEditor(
+  Future<void> _openRequestedPathInEditor(
     String normalizedPath,
     int request,
   ) async {
     final sftp = _sftp;
     if (sftp == null) {
       _closeRequestedPathWithError('Could not open "$normalizedPath" in SFTP');
-      return false;
+      return;
     }
     if (_isRemoteRootDirectory(normalizedPath)) {
       _closeRequestedPathWithError(
         'Could not open "$normalizedPath" in SFTP editor: path is a directory',
       );
-      return false;
+      return;
     }
     final parentDir = path.posix.dirname(normalizedPath);
     final fileName = path.posix.basename(normalizedPath);
-    if (fileName.isEmpty || fileName == '.' || fileName == '..') {
-      _closeRequestedPathWithError(
-        'Could not open "$normalizedPath" in SFTP editor',
-      );
-      return false;
-    }
 
     SftpFileAttrs? existingStat;
     try {
@@ -1284,27 +1271,27 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           .timeout(_requestedPathLookupTimeout);
     } on TimeoutException {
       if (!mounted || request != _directoryRequest) {
-        return false;
+        return;
       }
       _closeRequestedPathWithError(
         'Timed out opening "$normalizedPath" in SFTP',
       );
-      return false;
+      return;
     } on SftpStatusError catch (error) {
       if (!mounted || request != _directoryRequest) {
-        return false;
+        return;
       }
       if (error.code != SftpStatusCode.noSuchFile) {
         _closeRequestedPathWithError(
           'Could not open "$normalizedPath" in SFTP',
         );
-        return false;
+        return;
       }
       if (!widget.createIfMissing) {
         _closeRequestedPathWithError(
           'Could not open "$normalizedPath" in SFTP: path does not exist',
         );
-        return false;
+        return;
       }
       try {
         final parentError = await _validateParentDirectoryForCreation(
@@ -1312,44 +1299,43 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           parentDir,
         );
         if (!mounted || request != _directoryRequest) {
-          return false;
+          return;
         }
         if (parentError != null) {
           _closeRequestedPathWithError(
             'Could not create "$normalizedPath": $parentError',
           );
-          return false;
+          return;
         }
       } on TimeoutException {
         if (!mounted || request != _directoryRequest) {
-          return false;
+          return;
         }
         _closeRequestedPathWithError(
           'Timed out opening "$normalizedPath" in SFTP',
         );
-        return false;
+        return;
       }
     }
 
     if (!mounted || request != _directoryRequest) {
-      return false;
+      return;
     }
 
     String? savedMessage;
-    var openedEditor = false;
     if (existingStat != null) {
       if (existingStat.isDirectory) {
         _closeRequestedPathWithError(
           'Could not open "$normalizedPath" in SFTP editor: path is a directory',
         );
-        return false;
+        return;
       }
       final preflightMessage = resolveSftpTextEditBlockMessage(
         byteCount: existingStat.size ?? 0,
       );
       if (preflightMessage != null) {
         _closeRequestedPathWithError(preflightMessage);
-        return false;
+        return;
       }
       final editSession = RemoteFileEditSession(
         remotePath: normalizedPath,
@@ -1361,7 +1347,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           maxBytes: maxSftpEditableBytes + 1,
         );
         if (!mounted || request != _directoryRequest) {
-          return false;
+          return;
         }
         final bytes = snapshot.bytes;
         final loadedMessage = resolveSftpTextEditBlockMessage(
@@ -1370,10 +1356,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         );
         if (loadedMessage != null) {
           _closeRequestedPathWithError(loadedMessage);
-          return false;
+          return;
         }
         editSession.accept(snapshot);
-        openedEditor = true;
         savedMessage = await _openRemoteTextEditorWithMessage(
           fileName: fileName,
           directory: parentDir,
@@ -1390,19 +1375,18 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
           rethrow;
         }
         if (!mounted || request != _directoryRequest) {
-          return false;
+          return;
         }
         _closeRequestedPathWithError(
           'Could not open "$fileName" in SFTP editor. Check permissions and try again.',
         );
-        return false;
+        return;
       }
     } else {
       final editSession = RemoteFileEditSession(
         remotePath: normalizedPath,
         service: ref.read(remoteFileServiceProvider),
       )..acceptNewFile();
-      openedEditor = true;
       savedMessage = await _openRemoteTextEditorWithMessage(
         fileName: fileName,
         directory: parentDir,
@@ -1418,12 +1402,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
 
     if (!mounted || request != _directoryRequest) {
-      return openedEditor;
+      return;
     }
     final navigator = Navigator.of(context);
     if (navigator.canPop()) {
       navigator.pop(savedMessage);
-      return true;
+      return;
     }
     if (savedMessage != null) {
       _showMessage(savedMessage);
@@ -1438,20 +1422,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         await _openFallbackDirectory(preferredPath: _fallbackDirectoryPath);
       }
     }
-    return true;
   }
 
   Future<void> _openFileFromRequestedPath(SftpName file) async {
     if (_isSelectionMode) {
-      _toggleRemoteFileSelection(file, announceDisabled: false);
-      if (!mounted) {
-        return;
-      }
+      _toggleRemoteFileSelection(file);
       _highlightFile(_currentPath, file.filename);
-      final disabledReason = _selectionDisabledReasonForFile(file);
-      if (disabledReason != null) {
-        _showMessage(disabledReason);
-      }
       return;
     }
 
@@ -1610,45 +1586,21 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
   }
 
-  String? _selectionDisabledReasonForFile(SftpName file) {
-    final constraints = _activeSelectionConstraints;
-    if (constraints == null || file.attr.isDirectory) {
-      return null;
-    }
-    return resolveRemoteFileSelectionDisabledReason(
-      constraints: constraints,
-      currentSelection: _selectedFiles,
-      candidate: _remoteFileSelectionFor(file),
-    );
-  }
-
   String _selectionSummaryText() {
     final constraints = widget.selectionConstraints;
     if (constraints == null) {
       return '';
     }
     final selectedCount = _selectedFiles.length;
-    final maxSelectionCount = constraints.allowMultiple
-        ? constraints.maxSelectionCount
-        : 1;
     if (selectedCount == 0) {
-      if (!constraints.allowMultiple) {
-        return 'Choose 1 file to continue.';
-      }
-      if (maxSelectionCount == null) {
-        return 'Choose one or more files to continue.';
-      }
-      return maxSelectionCount == 1
-          ? 'Choose up to 1 file to continue.'
-          : 'Choose up to $maxSelectionCount files to continue.';
+      return constraints.allowMultiple
+          ? 'Choose one or more files to continue.'
+          : 'Choose 1 file to continue.';
     }
-
-    final noun = selectedCount == 1 ? 'file' : 'files';
-    if (maxSelectionCount == null) {
-      return '$selectedCount $noun selected';
+    if (!constraints.allowMultiple) {
+      return '$selectedCount of 1 file selected';
     }
-    final totalNoun = maxSelectionCount == 1 ? 'file' : 'files';
-    return '$selectedCount of $maxSelectionCount $totalNoun selected';
+    return '$selectedCount ${selectedCount == 1 ? 'file' : 'files'} selected';
   }
 
   void _showMessage(String message) {
@@ -1658,20 +1610,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
   }
 
-  void _toggleRemoteFileSelection(
-    SftpName file, {
-    bool announceDisabled = true,
-  }) {
+  void _toggleRemoteFileSelection(SftpName file) {
     final constraints = _activeSelectionConstraints;
     if (constraints == null || file.attr.isDirectory) {
-      return;
-    }
-
-    final disabledReason = _selectionDisabledReasonForFile(file);
-    if (disabledReason != null) {
-      if (announceDisabled) {
-        _showMessage(disabledReason);
-      }
       return;
     }
 
@@ -2031,18 +1972,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (!_isConnectingSession) {
         return const BrandListSkeleton();
       }
-      final isCancelling =
-          ref.watch(connectionAttemptProvider(widget.hostId))?.isCancelling ??
-          false;
       return Column(
         children: [
           const Expanded(child: BrandListSkeleton()),
           Padding(
             padding: const EdgeInsets.only(bottom: 12),
             child: TextButton.icon(
-              onPressed: isCancelling ? null : _cancelConnectionAttempt,
+              onPressed: _cancelConnectionAttempt,
               icon: const Icon(Icons.close),
-              label: Text(isCancelling ? 'Cancelling…' : 'Cancel connection'),
+              label: const Text('Cancel connection'),
             ),
           ),
         ],
@@ -2179,7 +2117,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             );
           }
           final file = visibleFiles[index];
-          final selectionDisabledReason = _selectionDisabledReasonForFile(file);
           final isSelected = _selectionActive && _isRemoteFileSelected(file);
           return _FileListTile(
             file: file,
@@ -2193,11 +2130,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
             onShowOptions: _selectionActive
                 ? null
                 : () => _showFileOptions(file),
-            disabledReason: selectionDisabledReason,
             trailingIcon: !_selectionActive || file.attr.isDirectory
                 ? null
-                : selectionDisabledReason != null
-                ? Icons.block_outlined
                 : isSelected
                 ? Icons.check_circle
                 : Icons.radio_button_unchecked,
@@ -2206,7 +2140,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                     isDirectory: file.attr.isDirectory,
                     fileName: file.filename,
                     isSelected: isSelected,
-                    disabledReason: selectionDisabledReason,
                   )
                 : null,
             semanticsLabel: _selectionActive
@@ -2214,14 +2147,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
                     isDirectory: file.attr.isDirectory,
                     fileName: file.filename,
                     isSelected: isSelected,
-                    disabledReason: selectionDisabledReason,
                   )
                 : null,
             semanticsHint: _selectionActive
                 ? remoteFileSelectionSemanticsHint(
                     isDirectory: file.attr.isDirectory,
                     isSelected: isSelected,
-                    disabledReason: selectionDisabledReason,
                   )
                 : null,
           );
@@ -2534,22 +2465,14 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
 
-    final validationMessage = validateSftpDirectoryName(name);
-    if (validationMessage != null) {
-      _showMessage(validationMessage);
-      return;
-    }
-
     final remotePath = joinRemotePath(_currentPath, name.trim());
     try {
       await _sftp!.mkdir(remotePath);
       await _loadDirectory(_currentPath);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(sftpCreatedDirectorySnackBarMessage(remotePath)),
-          ),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Created folder "$remotePath"')));
       }
     } on Object catch (e) {
       if (e is! Exception && !isExpectedSshOperationError(e)) {
@@ -2750,9 +2673,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         deferAutomaticForwarding: true,
       );
       try {
-        final plan =
-            ref.read(monetizationStateProvider).asData?.value ??
-            ref.read(monetizationServiceProvider).currentState;
+        final plan = currentMonetizationState(ref.read);
         final result = await connect(
           cancellationToken: token,
           forceNew: true,
@@ -3350,7 +3271,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return;
     }
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(sftpCopyPathSnackBarMessage(remotePath))),
+      SnackBar(content: Text('Copied shell-safe path for "$remotePath"')),
     );
   }
 
@@ -3591,24 +3512,16 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       cancelToken: cancelToken,
     );
 
-    _RemoteVideoCacheDialogResult? dialogResult;
-    try {
-      dialogResult = await showDialog<_RemoteVideoCacheDialogResult>(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) => _RemoteVideoCachingDialog(
-          fileName: file.filename,
-          progressListenable: progress,
-          downloadFuture: downloadFuture,
-          onCancel: cancelToken.cancel,
-        ),
-      );
-    } on Object {
-      cancelToken.cancel();
-      await _discardRemoteVideoDownload(downloadFuture);
-      progress.dispose();
-      rethrow;
-    }
+    final dialogResult = await showDialog<_RemoteVideoCacheDialogResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => _RemoteVideoCachingDialog(
+        fileName: file.filename,
+        progressListenable: progress,
+        downloadFuture: downloadFuture,
+        onCancel: cancelToken.cancel,
+      ),
+    );
 
     if (!mounted || dialogResult == null) {
       cancelToken.cancel();
@@ -3784,22 +3697,20 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     return 'Try downloading the file to play it locally.';
   }
 
-  /// Opens a brand-new remote text file named [fileName] in the editor and
-  /// returns whether it was saved.
-  Future<bool> _createAndEditTextFile(
+  /// Opens a brand-new remote text file named [fileName] in the editor.
+  Future<void> _createAndEditTextFile(
     String fileName, {
-    String? directory,
+    required String directory,
   }) async {
     if (_sftp == null || _batchRunning) {
-      return false;
+      return;
     }
-    directory ??= _currentPath;
     final remotePath = joinRemotePath(directory, fileName);
     final editSession = RemoteFileEditSession(
       remotePath: remotePath,
       service: ref.read(remoteFileServiceProvider),
     )..acceptNewFile();
-    return _openRemoteTextEditor(
+    await _openRemoteTextEditorWithMessage(
       fileName: fileName,
       directory: directory,
       remotePath: remotePath,
@@ -3870,16 +3781,17 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
       editSession.accept(snapshot);
 
-      return await _openRemoteTextEditor(
-        previewBuilder: previewBuilder,
-        fileName: file.filename,
-        directory: directory,
-        remotePath: remotePath,
-        initialText: utf8.decode(bytes),
-        initialByteLength: bytes.length,
-        editSession: editSession,
-        isNewFile: false,
-      );
+      return (await _openRemoteTextEditorWithMessage(
+            previewBuilder: previewBuilder,
+            fileName: file.filename,
+            directory: directory,
+            remotePath: remotePath,
+            initialText: utf8.decode(bytes),
+            initialByteLength: bytes.length,
+            editSession: editSession,
+            isNewFile: false,
+          )) !=
+          null;
     } on Object catch (e) {
       if (e is! Exception && !isExpectedSshOperationError(e)) {
         rethrow;
@@ -3892,28 +3804,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return false;
     }
   }
-
-  Future<bool> _openRemoteTextEditor({
-    required String fileName,
-    required String directory,
-    required String remotePath,
-    required String initialText,
-    required int initialByteLength,
-    required RemoteFileEditSession editSession,
-    required bool isNewFile,
-    RemoteEditorPreviewBuilder? previewBuilder,
-  }) async =>
-      (await _openRemoteTextEditorWithMessage(
-        previewBuilder: previewBuilder,
-        fileName: fileName,
-        directory: directory,
-        remotePath: remotePath,
-        initialText: initialText,
-        initialByteLength: initialByteLength,
-        editSession: editSession,
-        isNewFile: isNewFile,
-      )) !=
-      null;
 
   Future<String?> _openRemoteTextEditorWithMessage({
     required String fileName,
@@ -3949,9 +3839,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       final session = preferredConnectionId == null
           ? null
           : sessionsNotifier.getSession(preferredConnectionId);
-      final monetizationState =
-          ref.read(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
+      final monetizationState = currentMonetizationState(ref.read);
       final useHostThemeOverrides = monetizationState.allowsFeature(
         MonetizationFeature.hostSpecificThemes,
       );
@@ -4074,7 +3962,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       final savedMessage = result is RemoteEditorSavedCopy
           ? 'Saved your edits as "${result.fileName}"'
           : isNewFile
-          ? sftpCreatedFileSnackBarMessage(fileName)
+          ? 'Created "$fileName"'
           : 'Saved "$fileName"';
       if (showSavedMessage) {
         _showMessage(savedMessage);
@@ -4285,7 +4173,6 @@ class _FileListTile extends StatelessWidget {
     this.onLongPress,
     this.onShowOptions,
     this.isHighlighted = false,
-    this.disabledReason,
     this.trailingIcon,
     this.trailingTooltip,
     this.semanticsLabel,
@@ -4298,7 +4185,6 @@ class _FileListTile extends StatelessWidget {
   final VoidCallback? onLongPress;
   final VoidCallback? onShowOptions;
   final bool isHighlighted;
-  final String? disabledReason;
   final IconData? trailingIcon;
   final String? trailingTooltip;
   final String? semanticsLabel;
@@ -4308,7 +4194,6 @@ class _FileListTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDirectory = file.attr.isDirectory;
-    final isDisabled = disabledReason != null;
     final iconColor = isHighlighted
         ? theme.colorScheme.onPrimaryContainer
         : theme.colorScheme.onSurfaceVariant;
@@ -4324,29 +4209,6 @@ class _FileListTile extends StatelessWidget {
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
     );
-    final subtitle = isDirectory
-        ? null
-        : !isDisabled
-        ? sizeLabel
-        : Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (file.attr.size != null) sizeLabel,
-              Text(
-                disabledReason!,
-                style: FluttyTheme.monoStyle.copyWith(
-                  fontSize: 12,
-                  color: isHighlighted
-                      ? theme.colorScheme.onPrimaryContainer
-                      : theme.colorScheme.error,
-                ),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ],
-          );
-
     Widget? trailingIconWidget;
     if (trailingIcon != null) {
       trailingIconWidget = Icon(
@@ -4369,9 +4231,7 @@ class _FileListTile extends StatelessWidget {
           )
         : FluttyTheme.monoStyle.copyWith(
             fontSize: 14,
-            color: isDisabled
-                ? theme.colorScheme.onSurface.withAlpha(170)
-                : theme.colorScheme.onSurface,
+            color: theme.colorScheme.onSurface,
           );
     final matchColors = resolveSftpTintedAccentColors(
       theme,
@@ -4410,7 +4270,6 @@ class _FileListTile extends StatelessWidget {
           );
     final showInlineSize =
         !isDirectory &&
-        !isDisabled &&
         trailingIcon == null &&
         MediaQuery.sizeOf(context).width >= 360 &&
         MediaQuery.textScalerOf(context).scale(14) <= 18;
@@ -4430,7 +4289,7 @@ class _FileListTile extends StatelessWidget {
         color: iconColor,
       ),
       title: titleWidget,
-      subtitle: showInlineSize ? null : subtitle,
+      subtitle: showInlineSize || isDirectory ? null : sizeLabel,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [

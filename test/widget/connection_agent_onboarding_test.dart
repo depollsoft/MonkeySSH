@@ -269,7 +269,7 @@ void main() {
           agentLaunchPresetMapProvider.overrideWith(
             (ref) => Stream.value({
               if (preset)
-                '1': const AgentLaunchPreset(tool: AgentLaunchTool.claudeCode),
+                1: const AgentLaunchPreset(tool: AgentLaunchTool.claudeCode),
             }),
           ),
           sshServiceProvider.overrideWithValue(ssh),

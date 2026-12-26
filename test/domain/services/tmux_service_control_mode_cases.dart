@@ -3149,41 +3149,62 @@ void registerDomainServicesTmuxServiceControlModeTests() {
       );
     });
 
-    group('decideTmuxHeartbeatAction', () {
-      const heartbeat = Duration(seconds: 5);
+    test(
+      'a control channel silent for five seconds asks for a reload',
+      () async {
+        final client = _MockSshClient();
+        final session = _buildSession(client, connectionId: 77);
+        var now = DateTime(2026);
+        final service = TmuxService(now: () => now);
+        final output = StreamController<Uint8List>();
+        _queueExec(client, [
+          _buildOpenExecSession(stdout: 'zsh\n/usr/bin/tmux\n${_doneMarker()}'),
+          _buildInteractiveExecSession(stdoutController: output),
+        ]);
+        final events = <TmuxWindowChangeEvent>[];
+        void Function()? checkSilence;
+        final subscription = runZoned(
+          () => service.watchWindowChanges(session, 'main').listen(events.add),
+          zoneSpecification: ZoneSpecification(
+            createPeriodicTimer: (self, parent, zone, period, callback) {
+              final timer = parent.createPeriodicTimer(zone, period, callback);
+              if (period == const Duration(seconds: 5)) {
+                checkSilence = () => callback(timer);
+              }
+              return timer;
+            },
+          ),
+        );
+        addTearDown(() async {
+          await subscription.cancel();
+          await service.clearCache(77);
+          await output.close();
+        });
+        await _waitUntil(() => checkSilence != null);
+        await pumpEventQueue();
 
-      test('noop while control-mode notifications are flowing', () {
-        for (final silence in [
-          Duration.zero,
-          const Duration(milliseconds: 4999),
-        ]) {
-          expect(
-            decideTmuxHeartbeatAction(
-              silence: silence,
-              heartbeatInterval: heartbeat,
-            ),
-            TmuxControlHeartbeatAction.noop,
-          );
+        Future<void> checkAfter(Duration elapsed) async {
+          now = now.add(elapsed);
+          checkSilence!();
+          await Future<void>.delayed(const Duration(milliseconds: 200));
         }
-      });
 
-      test('synthesizes a refresh once the channel has been silent for the '
-          'heartbeat interval', () {
-        for (final silence in [
-          heartbeat,
-          const Duration(seconds: 20),
-          const Duration(minutes: 5),
-        ]) {
-          expect(
-            decideTmuxHeartbeatAction(
-              silence: silence,
-              heartbeatInterval: heartbeat,
-            ),
-            TmuxControlHeartbeatAction.refresh,
-          );
-        }
-      });
-    });
+        now = now.add(const Duration(seconds: 4));
+        output.add(_utf8Bytes('%output %1 text\n'));
+        await pumpEventQueue();
+        await checkAfter(const Duration(milliseconds: 4999));
+        expect(events, isEmpty);
+
+        await checkAfter(const Duration(milliseconds: 1));
+        expect(events, [
+          isA<TmuxWindowReloadEvent>().having(
+            (event) => event.isRoutineCheck,
+            'isRoutineCheck',
+            isTrue,
+          ),
+        ]);
+      },
+    );
 
     group('tmuxCommandNeedsLoginProfile', () {
       test(

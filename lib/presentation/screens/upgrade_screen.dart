@@ -54,9 +54,7 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
         return;
       }
       final monetizationService = ref.read(monetizationServiceProvider);
-      final state =
-          ref.read(monetizationStateProvider).asData?.value ??
-          monetizationService.currentState;
+      final state = currentMonetizationState(ref.read);
       if (!state.isLoading &&
           state.offers.isEmpty &&
           !state.isLifetimeUnlocked) {
@@ -182,9 +180,7 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
   }
 
   String _productTypeForOffer(String offerId) {
-    final state =
-        ref.read(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final state = currentMonetizationState(ref.read);
     for (final offer in state.offers) {
       if (offer.id == offerId) {
         return offer.billingPeriod.name;
@@ -250,9 +246,7 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final manageSubscriptionUrl = _manageSubscriptionUrl();
-    final state =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final state = currentMonetizationState(ref.watch);
     final isLifetimeUnlocked = state.isLifetimeUnlocked;
     final isCatalogLoading = state.isLoading && state.offers.isEmpty;
     final isBusy = state.isLoading || _restoreInProgress;
@@ -421,10 +415,6 @@ class _UpgradeScreenState extends ConsumerState<UpgradeScreen> {
                         child: _PlanOfferCard(
                           offer: offer,
                           isCurrentPlan: state.isActiveOffer(offer),
-                          isBestValue:
-                              annualSavingsPercent != null &&
-                              offer.billingPeriod ==
-                                  MonetizationBillingPeriod.annual,
                           savingsPercent:
                               offer.billingPeriod ==
                                   MonetizationBillingPeriod.annual
@@ -618,7 +608,6 @@ class _PlanOfferCard extends StatelessWidget {
   const _PlanOfferCard({
     required this.offer,
     required this.isCurrentPlan,
-    required this.isBestValue,
     required this.savingsPercent,
     required this.hasAnyActiveSubscription,
     required this.isBusy,
@@ -629,13 +618,14 @@ class _PlanOfferCard extends StatelessWidget {
 
   final MonetizationOffer offer;
   final bool isCurrentPlan;
-  final bool isBestValue;
   final int? savingsPercent;
   final bool hasAnyActiveSubscription;
   final bool isBusy;
   final bool canManageSubscription;
   final VoidCallback onSelect;
   final VoidCallback onManage;
+
+  bool get isBestValue => savingsPercent != null;
 
   @override
   Widget build(BuildContext context) {
@@ -706,9 +696,7 @@ class _PlanOfferCard extends StatelessWidget {
                       children: [
                         if (isBestValue)
                           _PlanPill(
-                            label: savingsPercent == null
-                                ? 'Best value'
-                                : 'Best value - Save $savingsPercent%',
+                            label: 'Best value - Save $savingsPercent%',
                             backgroundColor: colorScheme.secondaryContainer,
                             foregroundColor: colorScheme.onSecondaryContainer,
                           ),

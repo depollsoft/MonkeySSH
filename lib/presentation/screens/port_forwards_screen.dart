@@ -81,7 +81,6 @@ class PortForwardsScreen extends ConsumerWidget {
       );
     }
 
-    // Group port forwards by host
     final hostMap = {for (final h in hosts) h.id: h};
     final grouped = <int, List<PortForward>>{};
     for (final pf in portForwards) {

@@ -148,6 +148,7 @@ import '../widgets/agent_worktree_removal.dart';
 import '../widgets/brand_error_state.dart';
 import '../widgets/connection_attempt_dialog.dart';
 import '../widgets/cursor_block.dart';
+import '../widgets/delete_confirmation_dialog.dart';
 import '../widgets/device_debug_sheet.dart';
 import '../widgets/display_fold.dart';
 import '../widgets/incoming_share.dart';
@@ -175,6 +176,7 @@ import '../widgets/terminal_prompt_tail.dart' show scanPromptTail;
 import '../widgets/terminal_scrollback_export.dart';
 import '../widgets/terminal_scrollback_search.dart';
 import '../widgets/terminal_scrollback_search_bar.dart';
+import '../widgets/terminal_tap_tracker.dart';
 import '../widgets/terminal_text_input_handler.dart';
 import '../widgets/terminal_text_style.dart';
 import '../widgets/terminal_theme_picker.dart';
@@ -508,11 +510,6 @@ class _MonkeyMuxReconnectException implements Exception {
 
 enum _AutoConnectReviewDecision { skip, runOnce, trustAndRun }
 
-/// Chooses the platform keyboard appearance that best matches a terminal theme.
-@visibleForTesting
-Brightness resolveTerminalKeyboardAppearance(TerminalThemeData theme) =>
-    theme.isDark ? Brightness.dark : Brightness.light;
-
 /// Builds terminal selection context menu items with terminal-aware callbacks.
 @visibleForTesting
 List<ContextMenuButtonItem> buildTerminalSelectionContextMenuButtonItems({
@@ -660,7 +657,6 @@ bool shouldApplyRemoteClipboardTextToLocal({
   required String? recentLocalClipboardText,
   required DateTime? recentLocalClipboardAt,
   required DateTime now,
-  Duration recentLocalClipboardProtection = _recentLocalClipboardProtection,
 }) {
   if (remoteText == null || remoteText.isEmpty) {
     return false;
@@ -672,7 +668,8 @@ bool shouldApplyRemoteClipboardTextToLocal({
   }
   if (recentLocalClipboardText != null && recentLocalClipboardAt != null) {
     final isProtectedRecentLocalWrite =
-        now.difference(recentLocalClipboardAt) < recentLocalClipboardProtection;
+        now.difference(recentLocalClipboardAt) <
+        _recentLocalClipboardProtection;
     if (remoteText == recentLocalClipboardText || isProtectedRecentLocalWrite) {
       return false;
     }
@@ -1220,18 +1217,11 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   bool _terminalTargetTapOpenedByPointer = false;
   final Set<_TerminalExclusiveAction> _exclusiveTerminalActions =
       <_TerminalExclusiveAction>{};
-  int? _pendingTerminalDoubleTapPointer;
-  Offset? _pendingTerminalDoubleTapDownPosition;
-  Duration? _pendingTerminalDoubleTapDownTimestamp;
-  int? _terminalDoubleTapConsumedPointer;
-  Offset? _lastTerminalTapPosition;
-  Duration? _lastTerminalTapTimestamp;
-  int? _pendingTerminalMouseTapPointer;
-  Offset? _pendingTerminalMouseTapDownPosition;
-  Duration? _pendingTerminalMouseTapDownTimestamp;
-  // A selection the tap found, which the tap dismisses rather than moving the
-  // shell's cursor in its prompt.
-  bool _pendingTerminalMouseTapHadSelection = false;
+  late final _tapTracker = TerminalTapTracker(
+    viewKey: _terminalViewKey,
+    textInputController: _terminalTextInputController,
+    hasSelection: () => _isNativeSelectionMode || _hasActiveSystemSelection,
+  );
   final Set<int> _terminalOutputPauseTouchPointers = <int>{};
   TerminalTextUnderline? _hoveredTerminalPathUnderline;
   List<({String path, TerminalTextUnderline underline, Rect touchRect})>
@@ -1443,7 +1433,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
   }
 
-  // Theme state
   Host? _host;
   AgentLaunchPreset? _autoConnectAgentPreset;
   bool _hasUnsupportedAutoConnectAgentPreset = false;
@@ -1961,9 +1950,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     menuChildren: menuChildren,
   );
 
-  Widget _terminalOverflowMenuDivider(BuildContext context) =>
-      TerminalMenuStyles.sectionDivider(context);
-
   List<Widget> _terminalPastingMenuItems(BuildContext context) => [
     _terminalOverflowMenuItem(
       context: context,
@@ -2177,7 +2163,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ...lifecycleItems,
             if (lifecycleItems.isNotEmpty &&
                 (submenuRefreshAuthItem != null || signOutItem != null))
-              _terminalOverflowMenuDivider(context),
+              TerminalMenuStyles.sectionDivider(context),
             ?submenuRefreshAuthItem,
             ?signOutItem,
           ],
@@ -2243,12 +2229,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       if (_isTmuxActive && _activeMuxBackend == RemoteMuxBackend.monkeyMux)
         const AgentUsageRingsMenuItem(),
       if (inputItems.isNotEmpty) ...[
-        _terminalOverflowMenuDivider(context),
+        TerminalMenuStyles.sectionDivider(context),
         TerminalMenuStyles.sectionHeader(context, 'input'),
         ...inputItems,
       ],
       if (reloadState.visible) ...[
-        _terminalOverflowMenuDivider(context),
+        TerminalMenuStyles.sectionDivider(context),
         TerminalMenuStyles.sectionHeader(context, 'recovery'),
         _terminalOverflowMenuItem(
           context: context,
@@ -2317,11 +2303,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (snapshot == null) {
       return insertedText;
     }
-    return applyTerminalCursorInsertion(
-      currentText: snapshot.text,
-      cursorOffset: snapshot.cursorOffset,
-      insertedText: insertedText,
-    );
+    final offset = snapshot.cursorOffset;
+    return snapshot.text.replaceRange(offset, offset, insertedText);
   }
 
   String _terminalCommandAfterInputDelta(
@@ -2647,7 +2630,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         terminalCursorMayFollowSensitivePrompt(_terminal) &&
         terminalTextLooksLikeSensitiveInputPrompt(
           terminalSensitivePromptTextBeforeCursor(_terminal),
-          stripEscapeSequences: false,
         );
     final sensitiveKeyboardPromptChanged =
         detectedSensitiveKeyboardPrompt != _detectedSensitiveKeyboardPrompt;
@@ -3059,9 +3041,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   bool _terminalPasteModeCanUseResolvedState(_TerminalPasteMode pasteMode) =>
       _terminalPasteModeIsReliable(pasteMode) ||
-      (pasteMode.isMuxActive &&
-          pasteMode.muxBackend == RemoteMuxBackend.monkeyMux &&
-          pasteMode.bracketedPasteModeKnown &&
+      (pasteMode.bracketedPasteModeKnown &&
           pasteMode.activeWindowKey != null &&
           _terminalPasteModeTargetsCurrentWindow(pasteMode));
 
@@ -3233,10 +3213,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
-  SshConnectionState _selectTrackedConnectionState(
-    Map<int, SshConnectionState> states,
-  ) => _sessionController.selectTrackedConnectionState(states);
-
   Future<String> _runRemoteCommand(SshSession session, String command) async =>
       (await _activeTerminalConnectionBackend(
         session,
@@ -3267,16 +3243,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _scheduleScrollTerminalPathUnderlineRefresh();
   }
 
-  /// Throttles the visible-path underline refresh while scrolling.
-  ///
-  /// A scroll notification fires many times per fling, and each refresh scans
-  /// the visible rows for file paths and — when the set changes — calls
-  /// `setState`, rebuilding the whole terminal screen. Running that on every
-  /// scroll frame is the dominant build-thread cost while scrolling an active
-  /// window. The visible underlines themselves are row/column anchored, so they
-  /// still track the scroll between refreshes; only new-path detection and the
-  /// tap target rects lag by up to the throttle window, which is imperceptible
-  /// mid-fling. Leading + trailing edges keep the settled position accurate.
   bool _terminalPathUnderlineCooldownPending = false;
 
   void _scheduleThrottledTerminalPathUnderlineRefresh() {
@@ -3302,6 +3268,12 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
+  /// Throttles the visible-path underline refresh while scrolling.
+  ///
+  /// Each refresh scans the visible rows for file paths and can rebuild the
+  /// whole terminal screen, too much for every scroll frame. The underlines are
+  /// row anchored, so they still follow the scroll in between, and the trailing
+  /// refresh keeps the settled position accurate.
   void _scheduleScrollTerminalPathUnderlineRefresh() {
     const throttleMs = 120;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -3346,10 +3318,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   void _handleTerminalUserInput() {
     _terminalUserInputGeneration++;
     _followLiveOutput();
-  }
-
-  void _followNextLiveOutputWithoutScrolling() {
-    _setShouldFollowLiveOutput(true);
   }
 
   void _handleTerminalOutputForShellCompletion(String rawOutput) {
@@ -3859,13 +3827,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
-  Rect? _resolveTerminalCursorGlobalRect() {
-    final terminalViewState = _terminalViewKey.currentState;
-    if (terminalViewState == null) {
-      return null;
-    }
-    return terminalViewState.globalCursorRect;
-  }
+  Rect? _resolveTerminalCursorGlobalRect() =>
+      _terminalViewKey.currentState?.globalCursorRect;
 
   bool _filterVisibleShellCompletionsForCurrentInput() {
     final sourceInvocation =
@@ -4187,9 +4150,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final brightness = _resolveTerminalThemeBrightness();
     _lastThemeDependencyBrightness = brightness;
     final themeService = ref.read(terminalThemeServiceProvider);
-    final monetizationState =
-        ref.read(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetizationState = currentMonetizationState(ref.read);
     final theme = await themeService.getThemeForHost(
       _host,
       brightness,
@@ -4216,8 +4177,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
     if (didThemeChange) {
       setState(() => _currentTheme = theme);
-    } else {
-      _currentTheme = theme;
     }
     _applyTerminalThemeToSession(
       theme,
@@ -4269,8 +4228,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
     if (_sessionThemeOverride != resolvedTheme) {
       setState(() => _sessionThemeOverride = resolvedTheme);
-    } else {
-      _sessionThemeOverride = resolvedTheme;
     }
     _applyTerminalThemeToSession(
       resolvedTheme,
@@ -4402,9 +4359,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     while (true) {
-      final monetizationState =
-          ref.read(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
+      final monetizationState = currentMonetizationState(ref.read);
 
       if (!mounted || !isCurrentConnect()) return;
       final useHostThemeOverrides = monetizationState.allowsFeature(
@@ -4831,7 +4786,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return true;
       }
 
-      // Start port forwards
       await _startPortForwards(session);
       if (!stillOwnsSession()) {
         _completePendingOrchestratorAttach(connectionId: session.connectionId);
@@ -5033,11 +4987,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _focusOpenedTerminal();
   }
 
-  /// Wire terminal onOutput/onResize callbacks for this screen instance.
   void _wireTerminalCallbacks(SshSession session) {
     _clearOwnedTerminalCallbacks();
 
-    // Listen for shell close events.
     _doneSubscription = session.shellDoneStream.listen((_) {
       DiagnosticsLogService.instance.warning(
         'terminal',
@@ -5515,7 +5467,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   void _refreshTerminalAfterWindowsMonkeyMuxResume() {
     _monkeyMuxResizeRedrawFollowUpTimer?.cancel();
     _monkeyMuxResizeRedrawFollowUpTimer = null;
-    _followNextLiveOutputWithoutScrolling();
+    _setShouldFollowLiveOutput(true);
     _scheduleTerminalSizeRefresh(
       forceDisplayRefresh: true,
       suppressMonkeyMuxResizeSync: true,
@@ -5555,7 +5507,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // that replay and can expose old alternate-screen output as visible scroll.
     _monkeyMuxResizeRedrawFollowUpTimer?.cancel();
     _monkeyMuxResizeRedrawFollowUpTimer = null;
-    _followNextLiveOutputWithoutScrolling();
+    _setShouldFollowLiveOutput(true);
     _scheduleTerminalSizeRefresh(
       forceDisplayRefresh: true,
       suppressMonkeyMuxResizeSync: true,
@@ -5581,7 +5533,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             _connectionId != session.connectionId) {
           return;
         }
-        _followNextLiveOutputWithoutScrolling();
+        _setShouldFollowLiveOutput(true);
         _scheduleTerminalSizeRefresh(
           forceDisplayRefresh: true,
           suppressMonkeyMuxResizeSync: true,
@@ -6010,9 +5962,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required String reason,
     Duration? delay,
   }) {
-    if (!mounted || _connectionId != connectionId) {
-      return;
-    }
     DiagnosticsLogService.instance.debug(
       'monkeymux.redraw',
       'display_refresh',
@@ -6020,7 +5969,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         'connectionId': connectionId,
         'reason': reason,
         if (delay != null) 'delayMs': delay.inMilliseconds,
-        'revealLatestOutput': false,
       },
     );
     _suppressMonkeyMuxResizeSyncFromTerminalRefresh = true;
@@ -6189,11 +6137,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     // with the helper's SIGWINCH tty readings.
     final cellSize = _localTerminalViewportCellSize();
     final pixelSize = _localTerminalViewportPixelSize();
-    if (pixelSize != null &&
-        cellSize.columns > 0 &&
-        cellSize.rows > 0 &&
-        pixelSize.width > 0 &&
-        pixelSize.height > 0) {
+    if (pixelSize != null && cellSize.columns > 0 && cellSize.rows > 0) {
       final width = pixelSize.width ~/ cellSize.columns;
       final height = pixelSize.height ~/ cellSize.rows;
       if (width > 0 && height > 0) {
@@ -6312,7 +6256,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           'columns': terminalColumns,
           'rows': terminalRows,
           'redraw': refreshVisibleTerminal,
-          'refreshedVisibleTerminal': refreshVisibleTerminal,
         },
       );
       if (generation == _monkeyMuxRefreshAndResizeGeneration) {
@@ -6401,7 +6344,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return !tail.endsAtLineStart && (tail.promptMarkerLength ?? 0) > 0;
   }
 
-  /// Starts auto-start port forwards for this host.
   Future<void> _startPortForwards(
     SshSession session, {
     bool confirmed = false,
@@ -7132,7 +7074,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     String sessionName, {
     required String unavailableEvent,
     required bool allowRecovery,
-    String? declinedEvent,
     RemoteMuxBackend? telemetryBackend,
     void Function(MonkeyMuxInstallation installation)? onInstalled,
   }) async {
@@ -7228,16 +7169,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             failureCategory: 'declined',
           ),
         );
-        if (declinedEvent != null) {
-          DiagnosticsLogService.instance.info(
-            'monkeymux.install',
-            declinedEvent,
-            fields: {
-              'connectionId': session.connectionId,
-              'configuredBackend': telemetryBackend.storageValue,
-            },
-          );
-        }
+        DiagnosticsLogService.instance.info(
+          'monkeymux.install',
+          'attach_declined',
+          fields: {
+            'connectionId': session.connectionId,
+            'configuredBackend': telemetryBackend.storageValue,
+          },
+        );
       }
       return null;
     } on Object catch (error) {
@@ -7348,7 +7287,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         allowRecovery:
             _continuationTarget == null &&
             (!existingOnly || _monkeyMuxReconnectSessionName == sessionName),
-        declinedEvent: 'attach_declined',
         unavailableEvent: 'attach_unavailable',
         telemetryBackend: configuredBackend,
       );
@@ -7524,7 +7462,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         'connectionId': session.connectionId,
         'supportsShutdown': status.supportsShutdown,
         'installedDuringCall': installation.installedDuringCall,
-        'bundledVersionIsNewer': false,
       },
     );
     _showMonkeyMuxVersionMismatchNotice(
@@ -7867,17 +7804,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   >
   _confirmMonkeyMuxInstall(
     MonkeyMuxInstallRequest request, {
-    Future<MonkeyMuxServerStatus?> Function()? resolveRunningStatus,
+    required Future<MonkeyMuxServerStatus?> Function() resolveRunningStatus,
   }) async {
     if (!mounted) {
       return (install: false, updatePolicy: null, reuseInstallation: null);
     }
-    MonkeyMuxServerStatus? runningStatus;
-    if (resolveRunningStatus != null) {
-      runningStatus = await resolveRunningStatus();
-      if (!mounted) {
-        return (install: false, updatePolicy: null, reuseInstallation: null);
-      }
+    final runningStatus = await resolveRunningStatus();
+    if (!mounted) {
+      return (install: false, updatePolicy: null, reuseInstallation: null);
     }
     final updateStatus =
         runningStatus != null && runningStatus.needsUpdate(request.version)
@@ -8469,8 +8403,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (sessionName == null || sessionName.trim().isEmpty) {
       return null;
     }
-    return resolveRemoteMuxStartupBackend(
-      host?.remoteMuxBackend,
+    return resolveRemoteMuxBackendForStartup(
+      storedBackend: host?.remoteMuxBackend,
       tmuxExtraFlags: host?.tmuxExtraFlags,
     );
   }
@@ -9153,9 +9087,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _monkeyMuxForegroundFalseProbeCount = 0;
 
         final sessionName = candidateSessionName ?? foregroundSessionName;
-        if (!isCurrentDetection()) {
-          return false;
-        }
         if (sessionName == null) {
           DiagnosticsLogService.instance.debug(
             'tmux.ui',
@@ -9218,18 +9149,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         var tmuxLaunchCwd = preferredWorkingDirectory;
         var tmuxCwd = preferredWorkingDirectory;
         String? tmuxCurrentCommand;
-        try {
-          final activeWindow = activeTmuxWindow(windows);
-          tmuxLaunchCwd ??= activeWindow?.currentPath;
-          tmuxCwd ??= activeWindow?.currentPath;
-          tmuxCurrentCommand = activeWindow?.currentCommand;
-        } on Object {
-          // Non-critical — path resolution will fall back to OSC 7.
-        }
-
-        if (!isCurrentDetection()) {
-          return false;
-        }
+        final activeWindow = activeTmuxWindow(windows);
+        tmuxLaunchCwd ??= activeWindow?.currentPath;
+        tmuxCwd ??= activeWindow?.currentPath;
+        tmuxCurrentCommand = activeWindow?.currentCommand;
 
         setState(() {
           _isTmuxActive = true;
@@ -10234,7 +10157,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     );
   }
 
-  /// Builds the tmux expandable bar for the active terminal layout.
   Widget _buildTmuxExpandableBar(
     ThemeData theme,
     double availableHeight, {
@@ -10250,9 +10172,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final session = _sessionsNotifier?.getSession(connectionId);
     if (session == null) return const SizedBox.shrink();
 
-    final monetizationState =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetizationState = currentMonetizationState(ref.watch);
     final isProUser = monetizationState.allowsFeature(
       MonetizationFeature.agentLaunchPresets,
     );
@@ -10770,9 +10690,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       return false;
     }
     if (ref.read(authStateProvider) == AuthState.locked) return false;
-    final monetization =
-        ref.read(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetization = currentMonetizationState(ref.read);
     return monetization.allowsFeature(
       MonetizationFeature.concurrentAcpSessions,
     );
@@ -10785,7 +10703,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted) {
       return;
     }
-    final isSidebar = _tmuxBarKey.currentState?.isSidebar ?? _isTmuxBarSidebar;
+    final isSidebar = _tmuxBarKey.currentState?._isSidebar ?? _isTmuxBarSidebar;
     if (!expanded) {
       _handleTmuxBarCollapsedForKeyboard();
     }
@@ -10853,7 +10771,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// sidebar or a fold-pinned page) instead of an overlay covering it.
   bool get _isTmuxBarDocked =>
       _tmuxNavigatorPinned ||
-      (_tmuxBarKey.currentState?.isSidebar ?? _isTmuxBarSidebar);
+      (_tmuxBarKey.currentState?._isSidebar ?? _isTmuxBarSidebar);
 
   /// Collapses the tmux bar only when it overlays the viewport on a narrow
   /// layout. Docked sidebars and fold-pinned navigators stay open across
@@ -10884,7 +10802,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     return true;
   }
 
-  /// Handles an action from the draggable tmux panel.
   Future<void> _handleTmuxAction(TmuxNavigatorAction action) async {
     final connectionId = _connectionId;
     if (connectionId == null) return;
@@ -10970,9 +10887,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         final session = _sessionsNotifier?.getSession(connectionId);
         if (session == null) return;
 
-        final monetizationState =
-            ref.read(monetizationStateProvider).asData?.value ??
-            ref.read(monetizationServiceProvider).currentState;
+        final monetizationState = currentMonetizationState(ref.read);
         final isProUser = monetizationState.allowsFeature(
           MonetizationFeature.agentLaunchPresets,
         );
@@ -11582,36 +11497,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   Future<void> _startNativeAcpSession(
     SshSession session, {
-    String? providerId,
+    required String providerId,
     String? workingDirectory,
     String? resumeSessionId,
     List<String> additionalDirectories = const <String>[],
     bool unarchiveFirst = false,
   }) async {
     if (_activeMuxBackend != RemoteMuxBackend.monkeyMux) {
-      return _performNativeAcpSessionStart(
-        session,
-        providerId: providerId,
-        workingDirectory: workingDirectory,
-        resumeSessionId: resumeSessionId,
-        additionalDirectories: additionalDirectories,
-        unarchiveFirst: unarchiveFirst,
-      );
-    }
-    if (providerId == null) {
-      final navigationGeneration = _beginNativeAcpNavigation(session);
-      try {
-        await _performNativeAcpSessionStart(
-          session,
-          providerId: providerId,
-          workingDirectory: workingDirectory,
-          resumeSessionId: resumeSessionId,
-          additionalDirectories: additionalDirectories,
-          unarchiveFirst: unarchiveFirst,
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Native agent sessions require MonkeyMux.'),
+          ),
         );
-      } finally {
-        _nativeAcpPendingNavigationGenerations.remove(navigationGeneration);
-        await _retryPendingNativeAcpCloseRecovery();
       }
       return;
     }
@@ -11674,44 +11572,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
   Future<void> _performNativeAcpSessionStart(
     SshSession session, {
-    String? providerId,
+    required String providerId,
+    required int launchGeneration,
     String? workingDirectory,
     String? resumeSessionId,
     List<String> additionalDirectories = const <String>[],
     bool unarchiveFirst = false,
-    int? launchGeneration,
     ValueChanged<AcpSessionKey>? onPublished,
     VoidCallback? onSettled,
   }) async {
-    if (_activeMuxBackend != RemoteMuxBackend.monkeyMux) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Native agent sessions require MonkeyMux.'),
-          ),
-        );
-      }
-      return;
-    }
-
-    // The generic native-provider action still needs a picker. A tool chosen
-    // from the MonkeyMux new-window menu already supplies its provider and
-    // should launch immediately, exactly like a terminal mux window.
-    if (providerId == null) {
-      if (!mounted) return;
-      final launch = await showAcpNewSessionSheet(
-        context,
-        initialHostId: session.hostId,
-        initialWorkingDirectory: workingDirectory,
-        lockHost: true,
-      );
-      if (!mounted || launch == null) return;
-      _openNativeAcpSession(launch.key);
-      final settle = _nativeAcpLaunchSettler();
-      unawaited(launch.outcome.then((result) => settle(launch.key, result)));
-      return;
-    }
-
     final navigationGeneration = _nativeAcpNavigationGeneration;
     AcpSessionKey? publishedKey;
     bool userIsHere() => _isOnNativeAcpLaunch(
@@ -11725,12 +11594,10 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       userIsHere: userIsHere,
     );
     if (!mounted || adapterLaunch == null) return;
-    if (launchGeneration != null) {
-      _updateNativeAcpLaunchPhase(
-        launchGeneration,
-        _NativeAcpLaunchPhase.startingSession,
-      );
-    }
+    _updateNativeAcpLaunchPhase(
+      launchGeneration,
+      _NativeAcpLaunchPhase.startingSession,
+    );
     if (adapterLaunch.terminal) {
       final tool = agentToolForBuiltinAcpProviderId(providerId);
       if (tool != null) {
@@ -13318,7 +13185,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted || connectionId == null) {
       return;
     }
-    final next = clampTerminalFontSize(fontSize);
+    final next = clampFontSize(fontSize);
     setState(() => _sessionFontSizeOverride = next);
     ref
         .read(activeSessionsProvider.notifier)
@@ -14432,7 +14299,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         );
         return;
       }
-      hasForegroundClient = false;
     }
     if (!mounted || hasForegroundClient) {
       DiagnosticsLogService.instance.info(
@@ -14681,16 +14547,14 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!stillOwnsSession()) {
       return null;
     }
-    if (mounted) {
-      setState(() {
-        _isUsingAltBuffer = _terminal.isUsingAltBuffer;
-        _terminalReportsMouseWheel = _terminal.mouseMode.reportScroll;
-      });
-      if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
-        _refreshTerminalAfterMonkeyMuxWindowChange(session);
-      } else {
-        _scheduleTerminalSizeRefresh();
-      }
+    setState(() {
+      _isUsingAltBuffer = _terminal.isUsingAltBuffer;
+      _terminalReportsMouseWheel = _terminal.mouseMode.reportScroll;
+    });
+    if (_activeMuxBackend == RemoteMuxBackend.monkeyMux) {
+      _refreshTerminalAfterMonkeyMuxWindowChange(session);
+    } else {
+      _scheduleTerminalSizeRefresh();
     }
     return shell;
   }
@@ -15021,21 +14885,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _nativeAcpWindowRequestGeneration++;
     _nativeAcpLaunchGeneration++;
     _cancelNativeAcpWindowOpen(abandon: true);
-    if (mounted) {
-      setState(() {
-        _clearTmuxState();
-        _nativeAcpLaunchState = null;
-        _isConnecting = true;
-        _connectionCancelled = false;
-        _error = null;
-      });
-    } else {
+    setState(() {
       _clearTmuxState();
       _nativeAcpLaunchState = null;
       _isConnecting = true;
       _connectionCancelled = false;
       _error = null;
-    }
+    });
 
     final previousConnectionId = _connectionId;
     _connectionId = null;
@@ -15283,7 +15139,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         (_) => _resumeDefaultNativeWindow(),
       );
     }
-    // Reload theme when system brightness changes
     final brightness = _resolveTerminalThemeBrightness();
     final didBrightnessChange = _lastThemeDependencyBrightness != brightness;
     _lastThemeDependencyBrightness = brightness;
@@ -15638,7 +15493,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           first: railOverflowMenuItems.isEmpty,
         ),
         ..._terminalNativeChatMenuItems(context: context, isMobile: isMobile),
-        _terminalOverflowMenuDivider(context),
+        TerminalMenuStyles.sectionDivider(context),
       ] else if (showsTerminalViewportMenuActions) ...[
         TerminalMenuStyles.sectionHeader(
           context,
@@ -15730,7 +15585,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Export scrollback',
           action: 'export_scrollback',
         ),
-        _terminalOverflowMenuDivider(context),
+        TerminalMenuStyles.sectionDivider(context),
       ],
       TerminalMenuStyles.sectionHeader(
         context,
@@ -15795,7 +15650,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
               deviceDebugController != null &&
               connectionState == SshConnectionState.connected,
         ),
-      _terminalOverflowMenuDivider(context),
+      TerminalMenuStyles.sectionDivider(context),
       _terminalOverflowSubmenuButton(
         context: context,
         isMobile: isMobile,
@@ -15808,7 +15663,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           nativeAgentActive: showsNativeAgent,
         ),
       ),
-      _terminalOverflowMenuDivider(context),
+      TerminalMenuStyles.sectionDivider(context),
       _terminalOverflowMenuItem(
         context: context,
         icon: Icons.link_off_rounded,
@@ -15843,11 +15698,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Widget build(BuildContext context) {
     // Keep the mux bar and shortcuts out of reach until selection succeeds.
     if (_continuationTarget != null) {
-      return Scaffold(body: SafeArea(child: _connectionProgress(false)));
+      return Scaffold(body: SafeArea(child: _connectionProgress()));
     }
     return AppShortcutScope(
       handlers: _appShortcutHandlers(
-        ref.watch(activeSessionsProvider.select(_selectTrackedConnectionState)),
+        ref.watch(
+          activeSessionsProvider.select(
+            _sessionController.selectTrackedConnectionState,
+          ),
+        ),
       ),
       child: _buildScreen(context),
     );
@@ -15861,7 +15720,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     }
 
     ref.listen<SshConnectionState>(
-      activeSessionsProvider.select(_selectTrackedConnectionState),
+      activeSessionsProvider.select(
+        _sessionController.selectTrackedConnectionState,
+      ),
       _handleTrackedConnectionStateChange,
     );
     ref.listen(authStateProvider, (previous, next) {
@@ -15874,7 +15735,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         _nativeAcpLaunchState == null && _activeNativeAcpSessionKey == null;
     final theme = Theme.of(context);
     final connectionState = ref.watch(
-      activeSessionsProvider.select(_selectTrackedConnectionState),
+      activeSessionsProvider.select(
+        _sessionController.selectTrackedConnectionState,
+      ),
     );
     final isMobile =
         defaultTargetPlatform == TargetPlatform.android ||
@@ -15904,9 +15767,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final activeSession = _connectionId == null
         ? null
         : ref.read(activeSessionsProvider.notifier).getSession(_connectionId!);
-    final agentAccess =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final agentAccess = currentMonetizationState(ref.watch);
     final canManageAgents = agentAccess.allowsFeature(
       MonetizationFeature.agentManagement,
     );
@@ -15927,10 +15788,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ).isNotEmpty;
     final showsNativeAgent =
         _activeNativeAcpSessionKey != null || _nativeAcpLaunchState != null;
-    final showsTerminalViewportMenuActions =
-        resolveShowTerminalViewportMenuActions(
-          nativeAgentActive: showsNativeAgent,
-        );
+    final showsTerminalViewportMenuActions = !showsNativeAgent;
     // Keep the user-selected theme as the session base. Remote OSC color
     // setters are applied only to the session's effective terminal theme.
     final configuredTerminalTheme = _resolveEffectiveTerminalTheme();
@@ -16255,7 +16113,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         ),
     ];
     if (railOverflowMenuItems.isNotEmpty) {
-      railOverflowMenuItems.add(_terminalOverflowMenuDivider(context));
+      railOverflowMenuItems.add(TerminalMenuStyles.sectionDivider(context));
     }
     final overflowMenu = _buildTerminalOverflowMenu(
       context: context,
@@ -16908,7 +16766,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     });
   }
 
-  /// Toggles the system keyboard visibility on mobile platforms.
   void _toggleSystemKeyboard(bool isVisible) {
     unawaited(
       ref
@@ -17312,9 +17169,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     if (!mounted) {
       return;
     }
-    final monetizationState =
-        ref.read(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetizationState = currentMonetizationState(ref.read);
     final hasHostThemeAccess = monetizationState.allowsFeature(
       MonetizationFeature.hostSpecificThemes,
     );
@@ -17348,7 +17203,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       reason: 'theme_picker',
     );
 
-    // Show option to save to host
     if (_host != null) {
       final scaffoldMessenger = ScaffoldMessenger.of(context);
 
@@ -17524,10 +17378,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ],
   );
 
-  Widget _connectionProgress(
-    bool isCancellingConnection, {
-    bool resolvingWindow = false,
-  }) {
+  Widget _connectionProgress({bool resolvingWindow = false}) {
     final theme = Theme.of(context);
     return SafeArea(
       top: false,
@@ -17541,9 +17392,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ValueListenableBuilder<bool>(
               valueListenable: _creatingWorktree,
               builder: (context, creatingWorktree, _) => Text(
-                isCancellingConnection
-                    ? 'cancelling…'
-                    : creatingWorktree
+                creatingWorktree
                     ? AgentWorktreeCreatingIndicator.label
                     : _continuationTarget != null
                     ? 'resuming…'
@@ -17555,9 +17404,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ),
             const SizedBox(height: 16),
             TextButton.icon(
-              onPressed: isCancellingConnection || resolvingWindow
-                  ? null
-                  : _cancelConnectionAttempt,
+              onPressed: resolvingWindow ? null : _cancelConnectionAttempt,
               icon: const Icon(Icons.close),
               label: const Text('Cancel'),
             ),
@@ -17600,11 +17447,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         hasOverlayMessage: overlayMessage != null,
         isMobile: isMobile,
       );
-      final isCancellingConnection = connectionAttempt?.isCancelling ?? false;
-      return _connectionProgress(
-        isCancellingConnection,
-        resolvingWindow: resolvingWindow,
-      );
+      return _connectionProgress(resolvingWindow: resolvingWindow);
     }
 
     if (overlayMessage != null && _connectionId == null) {
@@ -17700,7 +17543,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       sessionFontSize: _sessionFontSizeOverride,
     );
 
-    // Get font family from host (if set) or global settings
     final hostFont = _host?.terminalFontFamily;
     final globalFont = ref.watch(fontFamilyNotifierProvider);
     final fontFamily = hostFont ?? globalFont;
@@ -17735,7 +17577,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         });
       }
     }
-    final keyboardAppearance = resolveTerminalKeyboardAppearance(terminalTheme);
+    final keyboardAppearance = terminalTheme.isDark
+        ? Brightness.dark
+        : Brightness.light;
     final clipsMonkeyMuxSharedGrid =
         _activeMuxBackend == RemoteMuxBackend.monkeyMux &&
         ((_observedSession ?? _activeSession())
@@ -17760,7 +17604,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           ? (_) => _onSelectionChanged()
           : null,
       focusNode: _terminalFocusNode,
-      cursorFocusNode: isMobile ? _terminalFocusNode : null,
       theme: terminalTheme.toXtermTheme(),
       textStyle: terminalTextStyle,
       inlineUnderlinesListenable: showsTerminalPathUnderlines
@@ -17771,7 +17614,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       keyboardAppearance: keyboardAppearance,
       padding: terminalViewportPadding,
       resizeTerminalToViewport: !clipsMonkeyMuxSharedGrid,
-      notifyPixelSizeChanges: !clipsMonkeyMuxSharedGrid,
       deleteDetection: !isMobile,
       autofocus: !isMobile,
       readOnly: _isRestartingActiveTerminalWindow,
@@ -18077,7 +17919,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   TextStyle? _terminalStyleSource;
   TerminalStyle? _terminalStyle;
 
-  /// Resolves the terminal text style for the given font family and size.
   TextStyle _getTerminalFlutterTextStyle(String fontFamily, double fontSize) =>
       resolveMonospaceTextStyle(
         fontFamily,
@@ -18114,25 +17955,15 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         sftpBrowserLastPathsProvider,
       )[(hostId: widget.hostId, connectionId: connectionId)];
       final initialPath = rememberedPath ?? cwd;
-      final shouldRestoreKeyboard = _temporarilyDismissTerminalKeyboard();
-      try {
-        _pathVerifier.disposeTerminalPathVerificationSftp();
-        await context.pushNamed<String>(
-          Routes.sftp,
-          pathParameters: {'hostId': widget.hostId.toString()},
-          queryParameters: _buildSftpBrowserQueryParameters(
-            connectionId: connectionId,
-            initialPath: initialPath,
-            workingDirectory: cwd,
-            tmuxPaneDirectory: tmuxPaneDirectory,
-          ),
-        );
-      } finally {
-        _restoreTemporarilyDismissedTerminalKeyboard(shouldRestoreKeyboard);
-        _resetTerminalScrollAfterSftpBrowserClosed(
-          focusAlreadyRestored: shouldRestoreKeyboard,
-        );
-      }
+      _pathVerifier.disposeTerminalPathVerificationSftp();
+      await _pushSftpBrowser(
+        _buildSftpBrowserQueryParameters(
+          connectionId: connectionId,
+          initialPath: initialPath,
+          workingDirectory: cwd,
+          tmuxPaneDirectory: tmuxPaneDirectory,
+        ),
+      );
     },
   );
 
@@ -18393,15 +18224,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         );
       case TerminalCommandBlockAction.rerun:
         if (resolvedBlock == null) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
-                  'The active terminal pane changed before rerunning.',
-                ),
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'The active terminal pane changed before rerunning.',
               ),
-            );
-          }
+            ),
+          );
           return;
         }
         await _rerunCommandBlock(
@@ -18430,78 +18259,46 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     final command = block.command.trimRight();
     if (command.trim().isEmpty) return;
     if (block.isCommandTruncated) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Command was truncated and cannot be rerun safely.'),
-          ),
-        );
-      }
-      return;
-    }
-    if (!_matchesCommandBlockOrigin(
-      originConnectionId: originConnectionId,
-      originGeneration: originGeneration,
-      originMuxWindowGeneration: originMuxWindowGeneration,
-    )) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('The active terminal pane changed before rerunning.'),
-          ),
-        );
-      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Command was truncated and cannot be rerun safely.'),
+        ),
+      );
       return;
     }
     final session = _sessionController.observedSession ?? _activeSession();
     if (session == null || !_isReadyForShellRerun()) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Wait for the shell prompt before rerunning.'),
-          ),
-        );
-      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Wait for the shell prompt before rerunning.'),
+        ),
+      );
       return;
     }
     if (session.terminalCommandMarkTracker.hasMultilinePendingPromptInput) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Clear or cancel the multiline input at the shell prompt before '
-              'rerunning.',
-            ),
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Clear or cancel the multiline input at the shell prompt before '
+            'rerunning.',
           ),
-        );
-      }
+        ),
+      );
       return;
     }
     final hasExistingInput =
         session.terminalCommandMarkTracker.hasPendingPromptInput;
     if (hasExistingInput) {
-      final replace = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: const Text('Replace current input?'),
-          content: const Text(
+      final replace = await showConfirmationDialog(
+        context,
+        title: 'Replace current input?',
+        message:
             'There is unfinished input at the shell prompt. Replace it and '
             'rerun this command?',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('Replace & Rerun'),
-            ),
-          ],
-        ),
+        confirmLabel: 'Replace & Rerun',
       );
       if (!mounted ||
-          replace != true ||
+          !replace ||
           !_matchesCommandBlockOrigin(
             originConnectionId: originConnectionId,
             originGeneration: originGeneration,
@@ -18881,21 +18678,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   void _syncTerminalBaselines() {
-    if (_terminalMuxWindows.isNotEmpty) {
-      _terminalBaselineTracker.syncWindows(
-        _terminalMuxWindows,
-        installedVersionForTool: _installedVersionForTerminalTool,
-      );
-      return;
-    }
-    final active = _activeTerminalMuxWindow;
-    if (active == null) return;
-    final tool = confirmedLiveTerminalAgentTool(active);
-    _terminalBaselineTracker.syncWindow(
-      active,
-      installedVersion: tool == null
-          ? null
-          : _installedVersionForTerminalTool(tool),
+    _terminalBaselineTracker.syncWindows(
+      _terminalMuxWindows,
+      installedVersionForTool: _installedVersionForTerminalTool,
     );
   }
 
@@ -18946,10 +18731,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             previous.copyWith(paneTitle: active?.paneTitle) != active ||
             previous.foregroundAgentTool != active?.foregroundAgentTool);
     _activeTerminalMuxWindow = active;
-    _terminalBaselineTracker.syncWindows(
-      windows,
-      installedVersionForTool: _installedVersionForTerminalTool,
-    );
+    _syncTerminalBaselines();
     _evaluateAndProbeActiveTerminalWindow(session, active);
     if (activeChanged && mounted && _connectionId == session.connectionId) {
       setState(() {});
@@ -18965,7 +18747,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _terminalIdleOfferTimer = null;
     if (!_hasCurrentTerminalOutdatedSnapshot(session) ||
         active == null ||
-        active.isNativeAcp ||
         !isTerminalWindowResumableForRestart(active) ||
         !_canRestartTerminalWindow(session, active)) {
       _terminalOutdatedRefreshTimer?.cancel();
@@ -19102,7 +18883,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         sessionName == null ||
         sessionName.trim().isEmpty ||
         active == null ||
-        active.isNativeAcp ||
         currentOffer == null ||
         currentOffer.dismissalKey != offer.dismissalKey ||
         _restartingTerminalWindowTarget?.connectionId == session.connectionId) {
@@ -19177,10 +18957,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not restart ${offer.agentLabel}.')),
       );
-    } finally {
-      if (_restartingTerminalWindowTarget == target) {
-        _restartingTerminalWindowTarget = null;
-      }
     }
   }
 

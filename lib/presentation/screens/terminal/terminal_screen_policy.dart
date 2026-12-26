@@ -19,6 +19,7 @@ import '../../../domain/models/terminal_program_status.dart';
 import '../../../domain/models/tmux_state.dart';
 import '../../../domain/services/local_notification_service.dart';
 import '../../../domain/services/remote_file_service.dart';
+import '../../../domain/services/settings_service.dart';
 import '../../../domain/services/shell_completion_service.dart';
 import '../../../domain/services/ssh_service.dart';
 import '../../models/app_platform_file.dart';
@@ -26,7 +27,9 @@ import '../../widgets/display_fold.dart';
 import '../../widgets/monkey_terminal_view.dart';
 import '../../widgets/system_bottom_inset.dart';
 import '../../widgets/system_vertical_bar.dart';
-import '../../widgets/terminal_selection_text.dart' as terminal_selection_text;
+import '../../widgets/terminal_selection_text.dart';
+
+export '../../widgets/terminal_selection_text.dart';
 
 /// Minimum tmux handle touch target used by the collapsed window bar.
 const double tmuxHandleMinTouchExtent = 44;
@@ -167,19 +170,17 @@ String _tmuxAlertNotificationLabel(String value) =>
 /// Resolves how much vertical space the tmux bar can safely expand into.
 double resolveTmuxBarMaxContentHeight(
   double availableHeight, {
-  double handleHeight = tmuxHandleMinTouchExtent,
-  double reservedPadding = 8,
   double fallbackAvailableHeight = 0,
 }) {
   const maxHeightFactor = 0.68;
   const maxHeightCap = 400.0;
-  final minimumExpandableHeight = handleHeight + reservedPadding;
+  const minimumExpandableHeight = tmuxHandleMinTouchExtent + 8;
   final effectiveAvailableHeight = availableHeight > minimumExpandableHeight
       ? availableHeight
       : fallbackAvailableHeight;
   final rawHeight = max(
     0,
-    effectiveAvailableHeight - handleHeight - reservedPadding,
+    effectiveAvailableHeight - minimumExpandableHeight,
   ).toDouble();
   return min(
     rawHeight,
@@ -201,12 +202,9 @@ const _tmuxDetectionRetrySchedule = <Duration>[
 List<Duration> resolveTmuxDetectionRetrySchedule({bool skipDelay = false}) =>
     skipDelay ? const <Duration>[Duration.zero] : _tmuxDetectionRetrySchedule;
 
-/// Returns whether tmux detection should keep the terminal's current tmux UI.
-///
-/// A clean inactive result can clear the bar, but transient detection failures
-/// should not hide a bar whose attached client was already confirmed to belong
-/// to this SSH connection. State that was only primed from host settings has no
-/// confirmed client yet, so it must never survive a failed probe.
+/// Returns whether MonkeyMux chrome should stay up after a failed attach probe:
+/// while its server is being replaced, or for the first few failures while an
+/// established native agent is on screen.
 bool shouldPreserveMonkeyMuxChromeAfterAttachProbe({
   required RemoteMuxBackend backend,
   required bool serverReplacementPending,
@@ -228,6 +226,11 @@ bool shouldRetryTerminalThemeWhenViewMounts({
 }) => !nativeAgentActive && routeIsCurrent && attempt < 3;
 
 /// Returns whether tmux detection should keep the terminal's current tmux UI.
+///
+/// A clean inactive result can clear the bar, but transient detection failures
+/// should not hide a bar whose attached client was already confirmed to belong
+/// to this SSH connection. State that was only primed from host settings has no
+/// confirmed client yet, so it must never survive a failed probe.
 bool shouldPreserveTerminalTmuxStateAfterDetectionFailure({
   required bool preserveExistingTmuxState,
   required bool hadConfirmedTmuxState,
@@ -299,18 +302,6 @@ bool shouldPreserveTmuxBarSnapshotOnUpdate({
   required bool backendChanged,
   required bool recoveryChanged,
 }) => recoveryChanged && !sessionChanged && !backendChanged;
-
-/// Resolves a stored remote multiplexer backend for startup.
-///
-/// Missing values intentionally use automatic MonkeyMux-first behavior unless a
-/// legacy tmux host has custom tmux flags that MonkeyMux cannot honor.
-RemoteMuxBackend resolveRemoteMuxStartupBackend(
-  String? storedBackend, {
-  String? tmuxExtraFlags,
-}) => resolveRemoteMuxBackendForStartup(
-  storedBackend: storedBackend,
-  tmuxExtraFlags: tmuxExtraFlags,
-);
 
 /// A live connection as [resolveMuxSessionConnection] sees it.
 typedef MuxSessionConnection = ({
@@ -893,12 +884,6 @@ bool resolveTerminalKeyboardButtonOpen({
   required bool nativeComposerFocused,
 }) => nativeAgent ? nativeComposerFocused : systemKeyboardVisible;
 
-/// Whether actions that read or mutate terminal viewport state belong in the
-/// overflow menu for the current content mode.
-bool resolveShowTerminalViewportMenuActions({
-  required bool nativeAgentActive,
-}) => !nativeAgentActive;
-
 /// Resolves the connection screen's [Scaffold.backgroundColor].
 ///
 /// When the system keyboard lifts the body, the [Scaffold]'s own [Material]
@@ -931,22 +916,12 @@ double resolveTmuxSidebarWidth({
 }
 
 /// Resolves the tmux bar's vertical offset from the animated bottom padding.
-double resolveTmuxBarRevealBottomOffset(
-  double terminalBottomPadding, {
-  double handleHeight = tmuxHandleMinTouchExtent,
-}) => terminalBottomPadding - handleHeight;
+double resolveTmuxBarRevealBottomOffset(double terminalBottomPadding) =>
+    terminalBottomPadding - tmuxHandleMinTouchExtent;
 
 /// Resolves the tmux bar's reveal opacity from the animated bottom padding.
-double resolveTmuxBarRevealOpacity(
-  double terminalBottomPadding, {
-  double handleHeight = tmuxHandleMinTouchExtent,
-}) {
-  if (handleHeight <= 0) {
-    return terminalBottomPadding > 0 ? 1 : 0;
-  }
-
-  return (terminalBottomPadding / handleHeight).clamp(0.0, 1.0);
-}
+double resolveTmuxBarRevealOpacity(double terminalBottomPadding) =>
+    (terminalBottomPadding / tmuxHandleMinTouchExtent).clamp(0.0, 1.0);
 
 /// Resolves the active tmux window title to show in the collapsed bar handle.
 String? resolveTmuxBarActiveWindowTitle(Iterable<TmuxWindow>? windows) {
@@ -1223,18 +1198,14 @@ activeTmuxWindowTerminalModeSignature(Iterable<TmuxWindow>? windows) {
 /// optimistic selection while the tmux snapshot is still catching up.
 List<TmuxWindow>? resolveTmuxBarDisplayedWindows(
   Iterable<TmuxWindow>? windows, {
-  int? pendingSelectedWindowIndex,
   String? pendingSelectedWindowKey,
 }) {
   final windowList = windows?.toList(growable: false);
-  if (windowList == null ||
-      (pendingSelectedWindowKey == null &&
-          pendingSelectedWindowIndex == null)) {
+  if (windowList == null || pendingSelectedWindowKey == null) {
     return windowList;
   }
-  bool matchesPending(TmuxWindow window) => pendingSelectedWindowKey != null
-      ? window.stableKey == pendingSelectedWindowKey
-      : window.index == pendingSelectedWindowIndex;
+  bool matchesPending(TmuxWindow window) =>
+      window.stableKey == pendingSelectedWindowKey;
   if (!windowList.any(matchesPending)) {
     return windowList;
   }
@@ -1251,25 +1222,6 @@ List<TmuxWindow>? resolveTmuxBarDisplayedWindows(
     displayedWindows.add(window);
   }
   return didChangeActiveWindow ? displayedWindows : windowList;
-}
-
-/// Resolves whether the tmux bar should keep or clear its optimistic selection
-/// after tmux reports a new window list.
-int? resolveTmuxBarPendingSelectedWindowIndex(
-  Iterable<TmuxWindow>? windows, {
-  int? pendingSelectedWindowIndex,
-}) {
-  if (pendingSelectedWindowIndex == null || windows == null) {
-    return pendingSelectedWindowIndex;
-  }
-  final windowList = windows.toList(growable: false);
-  if (!windowList.any((window) => window.index == pendingSelectedWindowIndex)) {
-    return null;
-  }
-  if (activeTmuxWindow(windowList)?.index == pendingSelectedWindowIndex) {
-    return null;
-  }
-  return pendingSelectedWindowIndex;
 }
 
 /// Resolves whether the tmux bar should keep or clear its key-based optimistic
@@ -1384,25 +1336,12 @@ final _terminalPasswordPolicyPromptPattern = RegExp(
 );
 
 /// Returns whether the visible terminal text appears to be requesting a secret.
-///
-/// Pass `stripEscapeSequences: false` for text read from buffer cells, which
-/// cannot contain escape sequences.
-bool terminalTextLooksLikeSensitiveInputPrompt(
-  String? textBeforeCursor, {
-  bool stripEscapeSequences = true,
-}) {
+bool terminalTextLooksLikeSensitiveInputPrompt(String? textBeforeCursor) {
   if (textBeforeCursor == null) {
     return false;
   }
 
-  final sanitizedText = stripEscapeSequences
-      ? stripTerminalPromptEscapeSequences(textBeforeCursor)
-      : textBeforeCursor;
-  if (sanitizedText.trimRight().isEmpty) {
-    return false;
-  }
-
-  final lastLine = sanitizedText.split(_lineBreakPattern).last.trimRight();
+  final lastLine = textBeforeCursor.split(_lineBreakPattern).last.trimRight();
   if (lastLine.isEmpty || lastLine.length > 220) {
     return false;
   }
@@ -1587,15 +1526,7 @@ String? terminalTextBeforeCursor(Terminal terminal) {
   return builder.toString().substring(0, cursorOffset);
 }
 
-const _minTerminalFontSize = 8.0;
-
-const _maxTerminalFontSize = 32.0;
-
 const _terminalFollowOutputTolerance = 1.0;
-
-const _terminalPathTouchHorizontalPadding = 10.0;
-
-const _terminalPathTouchVerticalPadding = 8.0;
 
 const _maxTerminalFilePathVerificationCandidates = 12;
 
@@ -1706,20 +1637,9 @@ typedef NormalizedTerminalPathSnapshot = ({
 /// like tmux can use the full available width and height.
 const terminalViewportPadding = EdgeInsets.zero;
 
-/// Clamps a terminal font size into the supported zoom range.
-double clampTerminalFontSize(num size) {
-  // `num.clamp` does not sanitize NaN consistently across Dart versions, so
-  // guard non-finite inputs explicitly to avoid a NaN font size propagating
-  // into the painter (which crashes layout/paint integer math).
-  if (!size.isFinite) {
-    return _minTerminalFontSize;
-  }
-  return size.clamp(_minTerminalFontSize, _maxTerminalFontSize).toDouble();
-}
-
 /// Scales a terminal font size while keeping it within the supported range.
 double scaleTerminalFontSize(double baseSize, double scale) =>
-    clampTerminalFontSize(baseSize * scale);
+    clampFontSize(baseSize * scale);
 
 /// Applies an incremental pinch delta to the currently displayed font size.
 double applyTerminalScaleDelta(
@@ -1730,7 +1650,7 @@ double applyTerminalScaleDelta(
   // Ignore degenerate gesture frames (e.g. coincident focal points producing a
   // zero or non-finite scale) so a bad frame can't drive the font size to NaN.
   if (!nextScale.isFinite || nextScale <= 0) {
-    return clampTerminalFontSize(currentFontSize);
+    return clampFontSize(currentFontSize);
   }
   final safePreviousScale = (previousScale.isFinite && previousScale > 0)
       ? previousScale
@@ -1744,14 +1664,6 @@ double resolveTerminalFontSize({
   double? sessionFontSize,
   double? pinchFontSize,
 }) => pinchFontSize ?? sessionFontSize ?? globalFontSize;
-
-/// Trims terminal cell padding from the end of a rendered line.
-String trimTerminalLinePadding(String line) =>
-    terminal_selection_text.trimTerminalLinePadding(line);
-
-/// Trims per-line terminal padding from copied or overlaid terminal text.
-String trimTerminalSelectionText(String text) =>
-    terminal_selection_text.trimTerminalSelectionText(text);
 
 /// Keeps the Pro upsell snackbar tucked just above the visible bottom chrome.
 ///
@@ -1800,7 +1712,6 @@ Future<int?> resolvePickedTerminalUploadLength(PlatformFile file) async {
   FileType pickerType,
   String itemLabelSingular,
   String itemLabelPlural,
-  bool allowMultiple,
   String failureContext,
 })
 resolveTerminalUploadPickerRequest({required bool media}) => (
@@ -1810,7 +1721,6 @@ resolveTerminalUploadPickerRequest({required bool media}) => (
   pickerType: media ? FileType.media : FileType.any,
   itemLabelSingular: media ? 'image or video' : 'file',
   itemLabelPlural: media ? 'images or videos' : 'files',
-  allowMultiple: true,
   failureContext: media ? 'Media picker upload' : 'File picker upload',
 );
 
@@ -2062,10 +1972,6 @@ bool hasAmbiguousTerminalFilePathParsing(String path) {
 }
 
 bool _isTerminalFilePathVerificationSuffixCharacter(String character) {
-  if (character.isEmpty) {
-    return false;
-  }
-
   final codeUnit = character.codeUnitAt(0);
   return (codeUnit >= 48 && codeUnit <= 57) ||
       (codeUnit >= 65 && codeUnit <= 90) ||
@@ -2254,7 +2160,6 @@ List<CellOffset> resolveForgivingTerminalTapOffsets(
   ({int first, int last})? shownRows,
 }) {
   final offsets = <CellOffset>[];
-  final seen = <String>{};
 
   void addOffset(int dx, int dy) {
     final candidate = CellOffset(offset.x + dx, offset.y + dy);
@@ -2262,10 +2167,7 @@ List<CellOffset> resolveForgivingTerminalTapOffsets(
         (candidate.y < shownRows.first || candidate.y > shownRows.last)) {
       return;
     }
-    final key = '${candidate.x}:${candidate.y}';
-    if (seen.add(key)) {
-      offsets.add(candidate);
-    }
+    offsets.add(candidate);
   }
 
   addOffset(0, 0);
@@ -2310,9 +2212,9 @@ Rect? resolveTerminalPathTouchTargetRect({
   required Offset lineEndOffset,
   required double lineHeight,
   required double viewportHeight,
-  double horizontalPadding = _terminalPathTouchHorizontalPadding,
-  double verticalPadding = _terminalPathTouchVerticalPadding,
 }) {
+  const horizontalPadding = 10.0;
+  const verticalPadding = 8.0;
   final width = lineEndOffset.dx - lineTopLeft.dx;
   if (width <= 0 || lineHeight <= 0 || viewportHeight <= 0) {
     return null;
@@ -2365,7 +2267,6 @@ bool isRelativeTerminalFilePathCandidate(String path) {
 }
 
 bool _isTerminalFilePathBodyCharacter(String character) =>
-    character.isNotEmpty &&
     !_isTerminalFilePathBodyStopCharacter(character) &&
     !_isTerminalPathContinuationDecorationCharacter(character);
 
@@ -2381,9 +2282,6 @@ bool _isTerminalFilePathBodyStopCharacter(String character) {
 }
 
 bool _isTerminalPathContinuationDecorationCharacter(String character) {
-  if (character.isEmpty) {
-    return false;
-  }
   if (character == ' ' || character == '\t' || character == '|') {
     return true;
   }
@@ -3340,13 +3238,6 @@ String? resolveTerminalFileLinkPath(String link) {
   return isSupportedTerminalFilePath(path) ? path : './$path';
 }
 
-/// Applies pasted or rendered text at the terminal cursor within a wrapped line.
-String applyTerminalCursorInsertion({
-  required String currentText,
-  required int cursorOffset,
-  required String insertedText,
-}) => currentText.replaceRange(cursorOffset, cursorOffset, insertedText);
-
 /// Applies terminal-style backspaces before inserting newly committed text.
 String applyTerminalInputDelta({
   required String currentText,
@@ -3475,23 +3366,17 @@ bool shouldForceSgrTouchScroll({
     (activeWindowReportsMouseWheel ?? false) &&
     (activeWindowMouseReportSgr ?? false);
 
-/// Whether terminal tap links should be resolved for the current overlay state.
-bool shouldResolveTerminalTapLinks({
-  required bool showsNativeSelectionOverlay,
-}) => !showsNativeSelectionOverlay;
-
 /// Whether live terminal output should keep following the current viewport.
 bool shouldFollowTerminalOutput({
   required bool hasScrollClients,
   required double currentOffset,
   required double maxScrollExtent,
-  double tolerance = _terminalFollowOutputTolerance,
 }) {
   if (!hasScrollClients) {
     return true;
   }
 
-  return currentOffset >= maxScrollExtent - tolerance;
+  return currentOffset >= maxScrollExtent - _terminalFollowOutputTolerance;
 }
 
 /// Whether terminal scroll policy state changed enough to require a rebuild.

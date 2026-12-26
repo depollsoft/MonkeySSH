@@ -3,15 +3,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../../domain/services/remote_file_service.dart';
 import '../../widgets/terminal_overlay_focus.dart';
 
-/// Directory under a project or user home that stores MonkeyMux instructions.
-const monkeyMuxCustomInstructionsDirName = '.agents';
-
-/// Markdown file name read by MonkeyMux for custom agent instructions.
-const monkeyMuxCustomInstructionsFileName = 'monkeymux.md';
-
 /// Relative path to MonkeyMux custom instructions from a workspace or home dir.
-const monkeyMuxCustomInstructionsRelativePath =
-    '$monkeyMuxCustomInstructionsDirName/$monkeyMuxCustomInstructionsFileName';
+const monkeyMuxCustomInstructionsRelativePath = '.agents/monkeymux.md';
 
 /// Home-relative path to user-level MonkeyMux custom instructions.
 const monkeyMuxUserCustomInstructionsPath =

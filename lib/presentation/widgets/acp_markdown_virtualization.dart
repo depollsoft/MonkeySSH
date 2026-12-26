@@ -194,7 +194,8 @@ final class AcpMarkdownVirtualSplitState {
   /// Unmodifiable list of renderable Markdown segments.
   final List<String> chunks;
 
-  /// Unmodifiable start offset in normalized source for each segment in [chunks].
+  /// Unmodifiable start offset in normalized source of each segment's own text
+  /// in [chunks], ignoring the fence lines added to keep segments valid.
   final List<int> sourceStarts;
 
   /// Leading prefix of [chunks] guaranteed immutable under suffix appends.
@@ -208,7 +209,9 @@ final class AcpMarkdownVirtualSplitState {
   final bool _safeReopenFence;
 }
 
-/// Splits a large Markdown document into independently renderable segments.
+/// Splits a large Markdown document into independently renderable segments,
+/// reusing finalized prefix segments from [previous] when [source] appends to
+/// [previous.rawSource].
 ///
 /// Short documents retain their original identity. Long documents prefer
 /// blank-line boundaries and preserve fenced code validity by closing and
@@ -216,28 +219,9 @@ final class AcpMarkdownVirtualSplitState {
 /// long lines are split near whitespace so provider output cannot bypass the
 /// rendering bound with one giant paragraph.
 ///
-/// When [sourceStarts] is given, it receives, for each segment, the offset in
-/// [normalizeAcpMarkdownDataImages]`(source)` where the segment's own text
-/// begins, ignoring the fence lines added to keep segments valid.
-List<String> splitAcpMarkdownForVirtualization(
-  String source, {
-  int targetChars = kAcpMarkdownVirtualChunkChars,
-  List<int>? sourceStarts,
-}) {
-  final state = splitAcpMarkdownForVirtualizationIncremental(
-    source,
-    targetChars: targetChars,
-  );
-  sourceStarts?.addAll(state.sourceStarts);
-  return state.chunks;
-}
-
-/// Splits [source] into virtual Markdown segments, reusing finalized prefix
-/// segments from [previous] when [source] appends to [previous.rawSource].
-///
-/// Produces bit-for-bit identical segments and offsets to
-/// [splitAcpMarkdownForVirtualization], while avoiding O(N) full-document
-/// rescans on every streaming update.
+/// Resuming from [previous] produces bit-for-bit identical segments and offsets
+/// to a full split, while avoiding O(N) full-document rescans on every
+/// streaming update.
 AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
   String source, {
   AcpMarkdownVirtualSplitState? previous,
@@ -247,7 +231,6 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
 
   if (previous != null &&
       previous.targetChars == targetChars &&
-      source.length == previous.rawSource.length &&
       source == previous.rawSource) {
     return previous;
   }
@@ -263,8 +246,6 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
       previous.targetChars == targetChars &&
       !previous.hasDataImage &&
       previous.safeChunkCount > 0 &&
-      previous.safeResumeOffset > 0 &&
-      source.length >= previous.rawSource.length &&
       source.startsWith(previous.rawSource) &&
       source.indexOf(dataImageMarker, markerOverlapStart) < 0;
 

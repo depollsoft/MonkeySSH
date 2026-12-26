@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
 import 'package:in_app_purchase/in_app_purchase.dart';
 import 'package:in_app_purchase_android/billing_client_wrappers.dart';
 import 'package:in_app_purchase_android/in_app_purchase_android.dart';
@@ -1358,6 +1359,16 @@ final monetizationStateProvider = StreamProvider<MonetizationState>((ref) {
   unawaited(service.initialize());
   return service.states;
 });
+
+/// The current [MonetizationState], read from the service until
+/// [monetizationStateProvider] first emits.
+///
+/// [read] is `ref.watch` to rebuild on changes, or `ref.read`.
+MonetizationState currentMonetizationState(
+  T Function<T>(ProviderListenable<T> provider) read,
+) =>
+    read(monetizationStateProvider).asData?.value ??
+    read(monetizationServiceProvider).currentState;
 
 /// Builds normalized MonkeySSH Pro offers from raw store product details.
 @visibleForTesting

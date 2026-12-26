@@ -7,7 +7,6 @@ import '../../domain/services/ssh_service.dart';
 bool isExpectedConnectionAttemptFailure(Object error, StackTrace stackTrace) =>
     isExpectedSshOperationError(error, stackTrace) ||
     error is SocketException ||
-    error is HandshakeException ||
     error is TlsException ||
     error is OSError ||
     error is SshConnectionCancelledException;

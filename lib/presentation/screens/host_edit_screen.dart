@@ -303,10 +303,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
         autoConnectMode: _selectedAutoConnectMode,
       );
       if (preset != null) {
-        final presetCommand = _tryBuildAgentLaunchCommand(
-          preset,
-          startInYoloMode: cliLaunchPreferences.startInYoloMode,
-        );
+        final presetCommand = _tryBuildAgentLaunchCommand(preset);
         _selectedAgentLaunchTool = preset.tool;
         _selectedAgentMuxBackend = preset.effectiveRemoteMuxBackend;
         _agentWorkingDirectoryController.text = preset.workingDirectory ?? '';
@@ -435,9 +432,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     final keysAsync = ref.watch(allKeysProvider);
     final hostsAsync = ref.watch(allHostsProvider);
     final snippetsAsync = ref.watch(allSnippetsProvider);
-    final monetizationState =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final monetizationState = currentMonetizationState(ref.watch);
     final hasAutomationAccess = monetizationState.allowsFeature(
       MonetizationFeature.autoConnectAutomation,
     );
@@ -686,7 +681,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                                   () => ref.invalidate(allKeysProvider),
                                 ),
                                 data: (keys) {
-                                  // Validate selected key still exists
                                   final validKeyId =
                                       _selectedKeyId != null &&
                                           keys.any(
@@ -695,7 +689,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                                       ? _selectedKeyId
                                       : null;
                                   if (validKeyId != _selectedKeyId) {
-                                    // Schedule state update for next frame
                                     WidgetsBinding.instance
                                         .addPostFrameCallback((_) {
                                           if (mounted) {
@@ -781,14 +774,12 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                         ),
                         const SizedBox(height: 24),
 
-                        // Advanced section
                         ExpansionTile(
                           key: const Key('host-advanced-tile'),
                           title: const Text('Advanced'),
                           initiallyExpanded: _selectedJumpHostId != null,
                           children: [
                             const SizedBox(height: 8),
-                            // Jump host dropdown
                             hostsAsync.when(
                               loading: () => const LinearProgressIndicator(),
                               error: (_, _) => _buildInlineLoadError(
@@ -796,11 +787,9 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                                 () => ref.invalidate(allHostsProvider),
                               ),
                               data: (hosts) {
-                                // Filter out current host from jump host options
                                 final availableHosts = hosts
                                     .where((h) => h.id != widget.hostId)
                                     .toList();
-                                // Validate selected jump host still exists
                                 final validJumpHostId =
                                     _selectedJumpHostId != null &&
                                         availableHosts.any(
@@ -860,7 +849,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                               ),
                             ],
                             const SizedBox(height: 24),
-                            // Terminal theme section
                             Row(
                               children: [
                                 Text(
@@ -884,7 +872,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                               ),
                               const SizedBox(height: 12),
                             ],
-                            // Light mode theme
                             _ThemeSelectionTile(
                               label: 'Light Mode Theme',
                               themeId: _selectedLightThemeId,
@@ -900,7 +887,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                               },
                             ),
                             const SizedBox(height: 8),
-                            // Dark mode theme
                             _ThemeSelectionTile(
                               label: 'Dark Mode Theme',
                               themeId: _selectedDarkThemeId,
@@ -916,7 +902,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                               },
                             ),
                             const SizedBox(height: 16),
-                            // Terminal font section
                             _FontSelectionTile(
                               fontFamily: _selectedFontFamily,
                               defaultLabel: 'Use default',
@@ -937,7 +922,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                         ),
                         const SizedBox(height: 32),
 
-                        // Port Forwards section
                         _buildPortForwardsSection(context, isEditing),
                       ],
                     ),
@@ -1051,7 +1035,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
         ],
         switch (_selectedStartupMode) {
           HostStartupMode.none => const SizedBox.shrink(),
-          HostStartupMode.muxAuto ||
           HostStartupMode.monkeyMux ||
           HostStartupMode.tmux => _buildMuxStartupFields(context),
           HostStartupMode.agent => _buildAgentStartupFields(
@@ -1096,19 +1079,12 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
 
   Widget _buildMuxStartupFields(BuildContext context) {
     final isTmuxMode = _selectedStartupMode == HostStartupMode.tmux;
-    final isMonkeyMuxMode =
-        _selectedStartupMode == HostStartupMode.monkeyMux ||
-        _selectedStartupMode == HostStartupMode.muxAuto;
     final sessionLabel = isTmuxMode
         ? 'tmux session name'
         : 'MonkeyMux workspace name';
-    final sessionHelperText = switch (_selectedStartupMode) {
-      HostStartupMode.muxAuto =>
-        'Legacy automatic mode. New edits use MonkeyMux or tmux explicitly.',
-      HostStartupMode.monkeyMux => 'Uses MonkeySSH\'s bundled helper to keep windows alive across reconnects and report window changes over a backchannel.',
-      HostStartupMode.tmux => 'Uses tmux already installed on the remote host. Choose this when you want tmux-compatible sessions or shared tmux clients.',
-      _ => '',
-    };
+    final sessionHelperText = isTmuxMode
+        ? 'Uses tmux already installed on the remote host. Choose this when you want tmux-compatible sessions or shared tmux clients.'
+        : 'Uses MonkeySSH\'s bundled helper to keep windows alive across reconnects and report window changes over a backchannel.';
     final effectiveTmuxExtraFlags = resolveTmuxExtraFlags(
       extraFlags: _tmuxExtraFlagsController.text,
       disableStatusBar: _disableTmuxStatusBar,
@@ -1141,9 +1117,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
             autocorrect: false,
             onChanged: (_) => setState(() => _sessionNameFollowsLabel = false),
             validator: (value) {
-              if (!_selectedStartupMode.usesRemoteMultiplexer) {
-                return null;
-              }
               if (value == null || value.trim().isEmpty) {
                 return _selectedStartupMode == HostStartupMode.tmux
                     ? 'Enter a tmux session name'
@@ -1193,7 +1166,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
               _updateDirtyState();
             },
           ),
-        ] else if (isMonkeyMuxMode) ...[
+        ] else ...[
           const SizedBox(height: 4),
           Text(
             'MonkeyMux passes the terminal stream through directly. Window names, activity, switching, and close events use the backchannel instead of extra SSH sessions.',
@@ -1337,9 +1310,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
             prefixIcon: Icon(Icons.folder_outlined),
           ),
           autocorrect: false,
-          onChanged: hasAgentPresetAccess
-              ? (_) => _handleAgentPresetFieldChanged()
-              : null,
+          onChanged: (_) => _handleAgentPresetFieldChanged(),
         ),
         const SizedBox(height: 12),
         KeyedSubtree(
@@ -1373,9 +1344,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
               errorMaxLines: _hostFieldHelperMaxLines,
             ),
             autocorrect: false,
-            onChanged: hasAgentPresetAccess
-                ? (_) => _handleAgentPresetFieldChanged()
-                : null,
+            onChanged: (_) => _handleAgentPresetFieldChanged(),
           ),
         ),
         if (isAgentTmuxBackend) ...[
@@ -1415,9 +1384,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
               autovalidateMode: AutovalidateMode.onUserInteraction,
               autocorrect: false,
               validator: _validateAgentTmuxExtraFlags,
-              onChanged: hasAgentPresetAccess
-                  ? (_) => _handleAgentPresetFieldChanged()
-                  : null,
+              onChanged: (_) => _handleAgentPresetFieldChanged(),
             ),
           ),
         ] else ...[
@@ -1438,9 +1405,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
             prefixIcon: Icon(Icons.tune_outlined),
           ),
           autocorrect: false,
-          onChanged: hasAgentPresetAccess
-              ? (_) => _handleAgentPresetFieldChanged()
-              : null,
+          onChanged: (_) => _handleAgentPresetFieldChanged(),
         ),
         if (_startClisInYoloMode &&
             !_selectedAgentLaunchTool.supportsYoloMode) ...[
@@ -1511,9 +1476,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
               readOnly: !hasAutomationAccess,
               autocorrect: false,
               validator: (value) {
-                if (_selectedStartupMode != HostStartupMode.customCommand) {
-                  return null;
-                }
                 if (value == null || value.trim().isEmpty) {
                   return 'Enter a command or choose "Do nothing"';
                 }
@@ -1594,9 +1556,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
                         }
                       : null,
                   validator: (value) {
-                    if (_selectedStartupMode != HostStartupMode.snippet) {
-                      return null;
-                    }
                     if (value == null) {
                       return 'Choose a snippet or select "Do nothing"';
                     }
@@ -1668,9 +1627,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
 
     setState(() => _isBusy = true);
     try {
-      final monetizationState =
-          ref.read(monetizationStateProvider).asData?.value ??
-          ref.read(monetizationServiceProvider).currentState;
+      final monetizationState = currentMonetizationState(ref.read);
       final hasAutomationAccess = monetizationState.allowsFeature(
         MonetizationFeature.autoConnectAutomation,
       );
@@ -1682,11 +1639,9 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       await ref
           .read(hostEditViewModelProvider(widget.hostId).notifier)
           .save(
-            HostEditSaveRequest(
-              draft: draft,
-              hasAutomationAccess: hasAutomationAccess,
-              hasAgentPresetAccess: hasAgentPresetAccess,
-            ),
+            draft: draft,
+            hasAutomationAccess: hasAutomationAccess,
+            hasAgentPresetAccess: hasAgentPresetAccess,
           );
       unawaited(_applySavedAutomaticPortForwarding());
       if (widget.hostId == null) {
@@ -1930,7 +1885,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
       _carryWindowConfigAcrossModeChange(previousMode, value);
       switch (value) {
         case HostStartupMode.none:
-        case HostStartupMode.muxAuto:
         case HostStartupMode.monkeyMux:
         case HostStartupMode.tmux:
           _selectedAutoConnectMode = AutoConnectCommandMode.none;
@@ -2324,17 +2278,11 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   String? _validateAgentTmuxExtraFlags(String? value) =>
       validateAgentTmuxExtraFlags(value, _currentDraft());
 
-  String? _tryBuildAgentLaunchCommand(
-    AgentLaunchPreset? preset, {
-    bool? startInYoloMode,
-  }) {
-    if (preset == null) {
-      return null;
-    }
+  String? _tryBuildAgentLaunchCommand(AgentLaunchPreset preset) {
     try {
       return buildAgentLaunchCommand(
         preset,
-        startInYoloMode: startInYoloMode ?? _startClisInYoloMode,
+        startInYoloMode: _startClisInYoloMode,
       );
     } on FormatException {
       return null;
@@ -2553,12 +2501,12 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
   }
 
   Future<void> _showAddEditPortForwardDialog(PortForward? existing) async {
-    final result = await showHostPortForwardEditorSheet(
+    final message = await showHostPortForwardEditorSheet(
       context: context,
       hostId: widget.hostId!,
       existing: existing,
     );
-    if (result == null || !mounted) {
+    if (message == null || !mounted) {
       return;
     }
 
@@ -2568,7 +2516,7 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
     if (mounted) {
       setState(() => _portForwards = updated);
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(result.message)));
+          .showSnackBar(SnackBar(content: Text(message)));
     }
   }
 
@@ -2607,7 +2555,6 @@ class _HostEditScreenState extends ConsumerState<HostEditScreen> {
         return;
       }
 
-      // Reload port forwards
       final updated = await repo.getByHostId(widget.hostId!);
       if (mounted) {
         setState(() => _portForwards = updated);
@@ -2787,7 +2734,6 @@ class _FontSelectionTile extends StatelessWidget {
   }
 }
 
-/// A tile displaying a single port forward with edit/delete actions.
 class _PortForwardTile extends StatelessWidget {
   const _PortForwardTile({
     required this.portForward,
@@ -2795,13 +2741,10 @@ class _PortForwardTile extends StatelessWidget {
     required this.onDelete,
   });
 
-  /// The port forward to display.
   final PortForward portForward;
 
-  /// Called when the edit button is tapped.
   final VoidCallback onEdit;
 
-  /// Called when the delete button is tapped.
   final VoidCallback onDelete;
 
   @override

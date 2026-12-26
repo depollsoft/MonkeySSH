@@ -742,15 +742,15 @@ class _TerminalPortForwardsSheetState
       );
 
   Future<void> _openEditor({PortForward? existing}) async {
-    final result = await showHostPortForwardEditorSheet(
+    final message = await showHostPortForwardEditorSheet(
       context: context,
       hostId: widget.hostId,
       existing: existing,
       preferredConnectionId: widget.connectionId,
       requestFocus: terminalOverlayRouteRequestFocus(context),
     );
-    if (result != null && mounted) {
-      _showMessage(result.message);
+    if (message != null && mounted) {
+      _showMessage(message);
     }
   }
 

@@ -85,7 +85,8 @@ void registerAcpTranscriptSearchTests() {
       ].join();
       final entries = [AcpAssistantMessageEntry(id: 'long', markdown: long)];
       final match = searchAcpTranscript(entries, 'needle').matches.single;
-      final segments = splitAcpMarkdownForVirtualization(long);
+      final segments = splitAcpMarkdownForVirtualizationIncremental(long)
+          .chunks;
       expect(segments.length, greaterThan(1));
       expect(match.childKey, 'long-markdown-part-${segments.length - 1}');
     });
@@ -301,7 +302,7 @@ void registerAcpTranscriptSearchTests() {
     test('a long code block split for display has no phantom fences', () {
       final markdown = '```text\n${'line of code\n' * 1500}```\n';
       expect(
-        splitAcpMarkdownForVirtualization(markdown).length,
+        splitAcpMarkdownForVirtualizationIncremental(markdown).chunks.length,
         greaterThan(1),
       );
       final entries = [

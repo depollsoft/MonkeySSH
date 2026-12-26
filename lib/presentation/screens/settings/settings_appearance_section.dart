@@ -77,8 +77,6 @@ class AppearanceSettingsBody extends ConsumerWidget {
               title: 'Use terminal themes for app',
               subtitle:
                   'Apply your terminal light and dark palettes to app chrome',
-              setEnabled: (notifier, {required enabled}) =>
-                  notifier.setEnabled(enabled: enabled),
             ).forSetting(SettingsControl.terminalPalette),
             ListTile(
               leading: Icon(

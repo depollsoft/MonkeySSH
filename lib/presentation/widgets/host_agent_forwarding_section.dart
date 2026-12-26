@@ -158,9 +158,7 @@ class _HostAgentForwardingSectionState
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final hostId = widget.hostId;
-    final access =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.watch(monetizationServiceProvider).currentState;
+    final access = currentMonetizationState(ref.watch);
     final hasAccess = access.allowsFeature(MonetizationFeature.agentForwarding);
     final saved = hostId == null
         ? null

@@ -672,7 +672,6 @@ void main() {
 
       expect(find.text('MonkeyMux'), findsOneWidget);
       expect(find.text('tmux'), findsOneWidget);
-      expect(find.text('Automatic windows'), findsNothing);
     });
 
     testWidgets('keeps app-wide agent window mode out of host settings', (

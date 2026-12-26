@@ -284,9 +284,6 @@ double resolveFloatingChatBottomSafeInset(
   return math.max(0, remaining - dockBottomPadding);
 }
 
-/// Clamps native agent text to the same supported range as terminal text.
-double clampAgentChatFontSize(num size) => clampFontSize(size);
-
 /// Full-screen agent chat for one ACP session.
 class AgentChatScreen extends ConsumerStatefulWidget {
   /// Creates an agent chat screen from its opaque session identifiers.
@@ -728,23 +725,17 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           return;
         }
       }
-      var appliedAny = false;
       for (final attachment in pending.attachments) {
         if (!_composer.addAttachment(attachment)) {
           return;
         }
-        appliedAny = true;
       }
       final prompt = pending.promptText.trim();
       if (prompt.isNotEmpty) {
         final existing = _composer.text.trim();
         final merged = existing.isEmpty ? prompt : '$existing\n\n$prompt';
         _composer.setText(merged);
-        if (_composer.text.trim().isNotEmpty) {
-          appliedAny = true;
-        }
       }
-      if (!appliedAny) return;
       notifier.consume(_key);
       (widget.composerFocusController ?? _ownComposerFocusController)
           .requestFocus();
@@ -1001,26 +992,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           AcpSessionLaunchFailed(),
           final AcpSessionKey key,
         )) {
-          notifyNativeAcpSetupFailed(
-            openChats: _openChats,
+          _notifySetupFailed(
+            key,
             manager: manager,
-            key: key,
-            show: () {
-              if (openEmbedded != null && mounted) {
-                openEmbedded(key);
-                return;
-              }
-              unawaited(
-                router?.push<void>(
-                  buildAgentChatLocation(
-                    hostId: key.hostId,
-                    providerId: key.providerId,
-                    bridgeId: key.bridgeId,
-                    acpSessionId: key.acpSessionId,
-                  ),
-                ),
-              );
-            },
+            openEmbedded: openEmbedded,
+            router: router,
           );
         }
         if (mounted) {
@@ -1048,6 +1024,35 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       );
     }
   }
+
+  /// Says that the session under [key] could not be set up, unless its chat is
+  /// on screen. Its **Show** action works after the user left this chat too.
+  void _notifySetupFailed(
+    AcpSessionKey key, {
+    required AcpSessionManager manager,
+    required ValueChanged<AcpSessionKey>? openEmbedded,
+    required GoRouter? router,
+  }) => notifyNativeAcpSetupFailed(
+    openChats: _openChats,
+    manager: manager,
+    key: key,
+    show: () {
+      if (openEmbedded != null && mounted) {
+        openEmbedded(key);
+        return;
+      }
+      unawaited(
+        router?.push<void>(
+          buildAgentChatLocation(
+            hostId: key.hostId,
+            providerId: key.providerId,
+            bridgeId: key.bridgeId,
+            acpSessionId: key.acpSessionId,
+          ),
+        ),
+      );
+    },
+  );
 
   /// Runs the sign-in the failed setup asked for, then starts it again.
   Future<void> _signInAndRetry(AcpTerminalAuthLaunch launch) async {
@@ -1765,7 +1770,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   void _onScroll() {
-    if (!_scroll.hasClients) return;
     // Programmatic jumps while a lazy Markdown list is still discovering its
     // extent are not evidence that the user left the tail. Only explicit user
     // scroll notifications in [_handleTranscriptScroll] may disable follow.
@@ -1865,8 +1869,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   Future<List<AcpAttachmentCandidate>> _pickPhotos(BuildContext context) async {
-    // Pick images and videos together, preserving the existing XFile adapter
-    // and the composer's size/count limits.
     final files = await ImagePicker().pickMultipleMedia();
     return [
       for (final file in files) await acpAttachmentCandidateFromXFile(file),
@@ -1874,9 +1876,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   Future<List<AcpAttachmentCandidate>> _pickFiles(BuildContext context) async {
-    // pickFiles selects multiple files by default in the current file_picker
-    // (the explicit allowMultiple flag is deprecated); adapters/limits are
-    // preserved by the shared PlatformFile adapter below.
+    // pickFiles selects multiple files by default.
     final files = await FilePicker.pickFiles();
     return [
       for (final file in files)
@@ -2127,10 +2127,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// SFTP up to the shared inline image byte cap; `http(s)`/unknown URIs are
   /// never fetched and resolve to `null`.
   Future<Uint8List?> _resolveChatImage(ui.AcpImageContent image) async {
-    final inline = image.bytes;
-    if (inline != null) {
-      return inline;
-    }
     final uri = image.uri;
     if (uri == null || uri.isEmpty || uri.startsWith('data:')) {
       return null;
@@ -2151,10 +2147,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           ? _readRemoteImageBytes(path)
           : null;
     }
-    if (uri.startsWith('/') && !uri.startsWith('//')) {
-      return _readRemoteImageBytes(uri);
-    }
-    if (RegExp('^[A-Za-z]:/').hasMatch(uri)) {
+    if ((uri.startsWith('/') && !uri.startsWith('//')) ||
+        RegExp('^[A-Za-z]:/').hasMatch(uri)) {
       return _readRemoteImageBytes(uri);
     }
     // http(s) and unknown schemes are never fetched implicitly.
@@ -2645,15 +2639,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final hasVerticalFold = fold != null && fold.isVertical;
     final isWide =
         hasVerticalFold || screenSize.width >= kAgentChatWideBreakpoint;
-    Widget buildScopedConversation({
-      required bool showBack,
-      required bool isWide,
-    }) => Consumer(
+    Widget buildScopedConversation({required bool isWide}) => Consumer(
       builder: (context, ref, _) {
         final session = ref.watch(sessionProvider);
         return _buildConversation(
           session,
-          showBack: showBack,
           isWide: isWide,
           contentWrapper: wrapContent,
         );
@@ -2668,13 +2658,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                   width: hasVerticalFold ? fold.leadingPageExtent : null,
                 ),
                 if (hasVerticalFold) SizedBox(width: fold.thickness),
-                Expanded(
-                  child: buildScopedConversation(showBack: true, isWide: true),
-                ),
+                Expanded(child: buildScopedConversation(isWide: true)),
               ],
             ),
           )
-        : buildScopedConversation(showBack: !widget.embedded, isWide: false);
+        : buildScopedConversation(isWide: false);
     // An already visible chat receives the share without pushing a route,
     // so the bridge has no navigation future to discard it on Back.
     final share = IncomingShareScope.maybeOf(context);
@@ -2827,7 +2815,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   Widget _buildConversation(
     AcpSessionState? session, {
-    required bool showBack,
     required bool isWide,
     required Widget Function(Widget child) contentWrapper,
   }) {
@@ -2873,10 +2860,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         appBar: widget.embedded
             ? null
             : VerticalBarAppBar(
-                AppBar(
-                  automaticallyImplyLeading: showBack,
-                  title: Text('Agent', style: FluttyTheme.displayMono()),
-                ),
+                AppBar(title: Text('Agent', style: FluttyTheme.displayMono())),
               ),
         body: SafeArea(
           top: false,
@@ -2948,7 +2932,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
     final standaloneAppBar = widget.embedded
         ? null
-        : _buildAppBar(session, activity, showBack: showBack, isWide: isWide);
+        : _buildAppBar(session, activity, isWide: isWide);
     final verticalBarFreeBand = widget.embedded
         ? VerticalBarRailSpaceScope.maybeOf(context)
         : VerticalBarAppBar.resolveFreeBand(context, standaloneAppBar!);
@@ -3297,7 +3281,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                                                 ),
                                         onSteerFallbackToQueue:
                                             _notifySteerFallbackIfQueued,
-                                        useBottomSafeArea: false,
                                       ),
                                     ),
                                   ),
@@ -3438,12 +3421,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   AppBar _buildAppBar(
     AcpSessionState session,
     AcpStatusDisplay activity, {
-    required bool showBack,
     required bool isWide,
   }) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final canTapTitle = !widget.embedded && !isWide;
+    final canTapTitle = !isWide;
     final scaler = MediaQuery.textScalerOf(context);
     final titleHeight = scaler.scale(15) * 1.3;
     final subtitleHeight = scaler.scale(12) * 1.3;
@@ -3455,12 +3437,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       background: theme.scaffoldBackgroundColor,
     );
     return AppBar(
-      automaticallyImplyLeading: showBack,
       toolbarHeight: math.max(
         kToolbarHeight,
         titleHeight + subtitleHeight + 14,
       ),
-      leadingWidth: showBack ? 48 : null,
+      leadingWidth: 48,
       titleSpacing: 0,
       title: Tooltip(
         message: canTapTitle ? 'Switch agent session' : '',
@@ -3564,12 +3545,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           icon: const Icon(Icons.search),
           onPressed: _openSearch,
         ),
-        if (!widget.embedded)
-          IconButton(
-            tooltip: 'MonkeyMux windows',
-            icon: const Icon(Icons.window_outlined),
-            onPressed: _openMonkeyMuxWindows,
-          ),
+        IconButton(
+          tooltip: 'MonkeyMux windows',
+          icon: const Icon(Icons.window_outlined),
+          onPressed: _openMonkeyMuxWindows,
+        ),
         _buildOverflowMenu(session),
       ],
     );
@@ -3655,12 +3635,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         icon: Icons.lock_outline,
         tone: AcpStatusTone.warning,
         transitioning: _refreshingAuth,
-        secondaryActionIcon: Icons.refresh,
-        secondaryActionTooltip: 'Refresh sign-in status',
         secondaryActionBusy: _refreshingAuth,
-        onSecondaryAction: _refreshingAuth
-            ? null
-            : () => unawaited(_refreshAuth(session)),
+        onSecondaryAction: () => unawaited(_refreshAuth(session)),
         actionLabel: 'Sign in',
         onAction: _refreshingAuth ? null : () => unawaited(_signIn(session)),
       );
@@ -3869,9 +3845,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final commit = widget.onFontSizeCommitted;
     return Consumer(
       builder: (context, ref, _) => _AgentChatZoomSurface(
-        fontSize: clampAgentChatFontSize(
-          size ?? ref.watch(fontSizeNotifierProvider),
-        ),
+        fontSize: clampFontSize(size ?? ref.watch(fontSizeNotifierProvider)),
         fontFamily:
             family ?? ref.watch(fontFamilyNotifierProvider) ?? 'monospace',
         onFontSizeCommitted:
@@ -4574,10 +4548,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       icon: needsSignIn ? Icons.lock_outline : icon,
       tone: needsSignIn ? AcpStatusTone.warning : tone,
       transitioning: transitioning || (needsSignIn && _refreshingAuth),
-      secondaryActionIcon: needsSignIn ? Icons.refresh : null,
-      secondaryActionTooltip: needsSignIn ? 'Refresh sign-in status' : null,
       secondaryActionBusy: needsSignIn && _refreshingAuth,
-      onSecondaryAction: needsSignIn && !_refreshingAuth
+      onSecondaryAction: needsSignIn
           ? () => unawaited(_refreshAuth(session))
           : null,
       actionLabel: needsSignIn
@@ -4631,10 +4603,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   void _openMonkeyMuxWindows() {
-    if (widget.embedded) {
-      widget.onExitEmbedded?.call();
-      return;
-    }
     if (context.canPop()) {
       context.pop();
       return;
@@ -4699,9 +4667,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           await _restartLiveSessionAfterSignIn(
             session.providerLabel,
             requireRestart: true,
-            successMessage: 'Refreshed ${session.providerLabel} sign-in.',
-            blockedMessage:
-                'Could not refresh sign-in while another session is active.',
           );
         } finally {
           if (mounted) setState(() => _refreshingAuth = false);
@@ -4819,9 +4784,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       await _restartLiveSessionAfterSignIn(
         session.providerLabel,
         requireRestart: true,
-        successMessage: 'Refreshed ${session.providerLabel} sign-in.',
-        blockedMessage:
-            'Could not refresh sign-in while another session is active.',
       );
       return;
     }
@@ -4869,8 +4831,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   Future<void> _restartLiveSessionAfterSignIn(
     String providerLabel, {
     bool requireRestart = false,
-    String? successMessage,
-    String? blockedMessage,
   }) async {
     final manager = ref.read(acpSessionManagerProvider);
     final key = _key;
@@ -4892,7 +4852,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           });
           if (widget.embedded) widget.onSessionChanged?.call(next);
         }
-        _showSnack(successMessage ?? 'Signed in to $providerLabel.');
+        _showSnack(
+          requireRestart
+              ? 'Refreshed $providerLabel sign-in.'
+              : 'Signed in to $providerLabel.',
+        );
       case AcpSessionLaunchFailed(key: final next, :final error):
         if (next != null && next != _key) {
           setState(() {
@@ -4915,36 +4879,26 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         }
       case AcpSessionLaunchBlocked():
         _showSnack(
-          blockedMessage ?? 'Signed in. Reopen this chat to continue.',
+          requireRestart
+              ? 'Could not refresh sign-in while another session is active.'
+              : 'Signed in. Reopen this chat to continue.',
         );
     }
   }
 
   Future<void> _signOut(AcpSessionState session) async {
     final label = session.providerLabel;
-    final confirmed = await showDialog<bool>(
-      context: context,
+    final confirmed = await showConfirmationDialog(
+      context,
       requestFocus: terminalOverlayRouteRequestFocus(context),
-      builder: (dialogContext) => AlertDialog(
-        title: Text('Sign out of $label?'),
-        content: Text(
+      title: 'Sign out of $label?',
+      message:
           '$label signs out on this host. New sessions will ask you to sign '
           'in again, and this chat may need you to sign in before it '
           'continues.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Sign out'),
-          ),
-        ],
-      ),
+      confirmLabel: 'Sign out',
     );
-    if (!(confirmed ?? false) || !mounted) return;
+    if (!confirmed || !mounted) return;
     final error = await ref.read(acpSessionManagerProvider).logout(_key);
     if (!mounted) return;
     _showSnack(
@@ -5243,30 +5197,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         .requestFocus();
   }
 
-  Future<bool> _confirmArchiveSession() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      requestFocus: terminalOverlayRouteRequestFocus(context),
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Archive session?'),
-        content: const Text(
-          'This ends the active session and moves it to archived sessions. '
-          'You can unarchive or resume it later.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Archive session'),
-          ),
-        ],
-      ),
-    );
-    return confirmed ?? false;
-  }
+  Future<bool> _confirmArchiveSession() => showConfirmationDialog(
+    context,
+    requestFocus: terminalOverlayRouteRequestFocus(context),
+    title: 'Archive session?',
+    message:
+        'This ends the active session and moves it to archived sessions. '
+        'You can unarchive or resume it later.',
+    confirmLabel: 'Archive session',
+  );
 
   Future<bool> _confirmDeleteSession() => showDeleteConfirmationDialog(
     context,
@@ -5302,29 +5241,15 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         : '${session.providerLabel} still has active monitors or scheduled '
               'tasks on the remote host. Stopping ends them and shuts down the '
               'remote session.';
-    final confirmed = await showDialog<bool>(
-      context: context,
+    return showConfirmationDialog(
+      context,
       requestFocus: terminalOverlayRouteRequestFocus(context),
-      builder: (dialogContext) => AlertDialog(
-        title: Text('Stop $title?'),
-        content: Text(message),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Keep running'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(dialogContext).colorScheme.error,
-              foregroundColor: Theme.of(dialogContext).colorScheme.onError,
-            ),
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Stop session'),
-          ),
-        ],
-      ),
+      title: 'Stop $title?',
+      message: message,
+      confirmLabel: 'Stop session',
+      cancelLabel: 'Keep running',
+      destructive: true,
     );
-    return confirmed ?? false;
   }
 
   Future<void> _handleAction(
@@ -5552,30 +5477,18 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     final composer = _composer;
     final manager = ref.read(acpSessionManagerProvider);
     final cursor = _shownCursor(edit.cursorId);
-    final confirmed = await showDialog<bool>(
-      context: context,
+    final confirmed = await showConfirmationDialog(
+      context,
       requestFocus: terminalOverlayRouteRequestFocus(context),
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Edit this message?'),
-        content: Text(
+      title: 'Edit this message?',
+      message:
           'This removes the message and everything after it from the chat, '
           'and stops background work. Files the agent changed stay changed.'
           '${edit.attachments > 0 ? '\n\nOnly the text comes back. Add the '
                     'attachments again if you still need them.' : ''}',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Edit message'),
-          ),
-        ],
-      ),
+      confirmLabel: 'Edit message',
     );
-    if (!(confirmed ?? false) ||
+    if (!confirmed ||
         !mounted ||
         _key != key ||
         _sessionChanging ||
@@ -6127,26 +6040,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         AcpSessionLaunchFailed(),
         final AcpSessionKey nextKey,
       )) {
-        notifyNativeAcpSetupFailed(
-          openChats: _openChats,
+        _notifySetupFailed(
+          nextKey,
           manager: manager,
-          key: nextKey,
-          show: () {
-            if (openEmbedded != null && mounted) {
-              openEmbedded(nextKey);
-              return;
-            }
-            unawaited(
-              router?.push<void>(
-                buildAgentChatLocation(
-                  hostId: nextKey.hostId,
-                  providerId: nextKey.providerId,
-                  bridgeId: nextKey.bridgeId,
-                  acpSessionId: nextKey.acpSessionId,
-                ),
-              ),
-            );
-          },
+          openEmbedded: openEmbedded,
+          router: router,
         );
       }
     }
@@ -6242,7 +6140,6 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       context: context,
       toolName: toolName,
       tool: tool,
-      title: 'Resume $toolName session',
       currentSessionId: _key.acpSessionId,
       supportsArchive: pickerConfig.supportsArchive,
       querySessionStatus: pickerConfig.querySessionStatus,
@@ -6991,8 +6888,6 @@ class _SessionStatusBanner extends StatelessWidget {
     this.tone = AcpStatusTone.neutral,
     this.progressFraction,
     this.indeterminateProgress = false,
-    this.secondaryActionIcon,
-    this.secondaryActionTooltip,
     this.secondaryActionBusy = false,
     this.onSecondaryAction,
     this.actionLabel,
@@ -7006,8 +6901,6 @@ class _SessionStatusBanner extends StatelessWidget {
   final AcpStatusTone tone;
   final double? progressFraction;
   final bool indeterminateProgress;
-  final IconData? secondaryActionIcon;
-  final String? secondaryActionTooltip;
   final bool secondaryActionBusy;
   final VoidCallback? onSecondaryAction;
   final String? actionLabel;
@@ -7063,9 +6956,9 @@ class _SessionStatusBanner extends StatelessWidget {
                       ],
                     ),
                   ),
-                  if (secondaryActionIcon != null)
+                  if (onSecondaryAction != null)
                     IconButton(
-                      tooltip: secondaryActionTooltip,
+                      tooltip: 'Refresh sign-in status',
                       visualDensity: VisualDensity.compact,
                       onPressed: secondaryActionBusy ? null : onSecondaryAction,
                       icon: secondaryActionBusy
@@ -7074,7 +6967,7 @@ class _SessionStatusBanner extends StatelessWidget {
                               height: 16,
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
-                          : Icon(secondaryActionIcon, size: 18),
+                          : const Icon(Icons.refresh, size: 18),
                     ),
                   if (actionLabel != null)
                     TextButton(onPressed: onAction, child: Text(actionLabel!)),
@@ -7337,7 +7230,7 @@ class _AgentChatZoomSurfaceState extends State<_AgentChatZoomSurface> {
     if (base == null || !scale.isFinite || scale <= 0) {
       return;
     }
-    final next = clampAgentChatFontSize(base * scale);
+    final next = clampFontSize(base * scale);
     if (_localFontSize == next) {
       return;
     }
@@ -7360,7 +7253,7 @@ class _AgentChatZoomSurfaceState extends State<_AgentChatZoomSurface> {
 
   @override
   Widget build(BuildContext context) {
-    final fontSize = clampAgentChatFontSize(_localFontSize ?? widget.fontSize);
+    final fontSize = clampFontSize(_localFontSize ?? widget.fontSize);
     final mediaQuery = MediaQuery.of(context);
     final inheritedScale = mediaQuery.textScaler.scale(14) / 14;
     final textScaler = TextScaler.linear(inheritedScale * fontSize / 14);

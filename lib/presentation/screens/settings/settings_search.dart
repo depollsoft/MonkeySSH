@@ -48,14 +48,7 @@ class SettingsSearchEntry {
   /// Returns whether this entry matches all whitespace-separated tokens in
   /// [query].
   bool matches(String query) {
-    final tokens = query
-        .trim()
-        .toLowerCase()
-        .split(RegExp(r'\s+'))
-        .where((token) => token.isNotEmpty);
-    if (tokens.isEmpty) {
-      return true;
-    }
+    final tokens = query.trim().toLowerCase().split(RegExp(r'\s+'));
     final haystack = [
       title,
       subtitle,

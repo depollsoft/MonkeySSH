@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_logic.dart';
 
@@ -15,19 +16,10 @@ class _MockXFile extends Mock implements XFile {}
 /// Registers tests from sftp_browser_logic_test.dart.
 void registerPresentationScreensSftpBrowserLogicTests() {
   group('sftp_browser_logic', () {
-    test('parentRemotePath resolves POSIX parents', () {
-      expect(parentRemotePath('/tmp/monkeyssh'), '/tmp');
-      expect(parentRemotePath('/tmp'), '/');
-      expect(parentRemotePath('/'), '/');
-    });
-
-    test('parentRemotePath resolves Windows drive parents', () {
-      expect(parentRemotePath('C:/Users/demo'), 'C:/Users');
-      expect(parentRemotePath('C:/Users'), 'C:/');
-      expect(parentRemotePath('C:/'), 'C:/');
-      expect(parentRemotePath('/C:/Users/demo'), '/C:/Users');
-      expect(parentRemotePath('/C:/Users'), '/C:/');
-      expect(parentRemotePath('/C:/'), '/C:/');
+    test('parentSftpPath resolves POSIX parents', () {
+      expect(parentSftpPath('/tmp/monkeyssh'), '/tmp');
+      expect(parentSftpPath('/tmp'), '/');
+      expect(parentSftpPath('/'), '/');
     });
 
     test('breadcrumbs preserve Windows drive roots', () {
@@ -219,48 +211,6 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       );
     });
 
-    test(
-      'describes disabled remote file selections from filters and limits',
-      () {
-        const alpha = RemoteFileSelection(
-          remotePath: '/home/demo/alpha.txt',
-          displayName: 'alpha.txt',
-        );
-        const beta = RemoteFileSelection(
-          remotePath: '/home/demo/beta.txt',
-          displayName: 'beta.txt',
-        );
-        const blocked = RemoteFileSelection(
-          remotePath: '/home/demo/blocked.png',
-          displayName: 'blocked.png',
-        );
-        final constraints = RemoteFilePickerConstraints(
-          allowMultiple: true,
-          maxSelectionCount: 1,
-          selectionAvailability: (file) => file.displayName.endsWith('.png')
-              ? 'Only text attachments are supported.'
-              : null,
-        );
-
-        expect(
-          resolveRemoteFileSelectionDisabledReason(
-            constraints: constraints,
-            currentSelection: const [alpha],
-            candidate: beta,
-          ),
-          'You can select up to 1 file.',
-        );
-        expect(
-          resolveRemoteFileSelectionDisabledReason(
-            constraints: constraints,
-            currentSelection: const [alpha],
-            candidate: blocked,
-          ),
-          'Only text attachments are supported.',
-        );
-      },
-    );
-
     test('builds selection semantics labels, hints, and touch tooltips', () {
       expect(
         remoteFileSelectionSemanticsLabel(
@@ -293,15 +243,6 @@ void registerPresentationScreensSftpBrowserLogicTests() {
           isSelected: true,
         ),
         'Deselect notes.txt',
-      );
-      expect(
-        remoteFileSelectionTooltip(
-          isDirectory: false,
-          fileName: 'blocked.png',
-          isSelected: false,
-          disabledReason: 'Only text attachments are supported.',
-        ),
-        'blocked.png is unavailable: Only text attachments are supported.',
       );
     });
 
@@ -582,18 +523,6 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       );
       expect(describeSftpEditorCapabilities('notes.txt'), isNull);
       expect(describeSftpEditorCapabilities(''), isNull);
-    });
-
-    test('includes remote paths in copy and create feedback', () {
-      expect(
-        sftpCopyPathSnackBarMessage('/var/www/site config'),
-        'Copied shell-safe path for "/var/www/site config"',
-      );
-      expect(
-        sftpCreatedDirectorySnackBarMessage('/var/www/releases'),
-        'Created folder "/var/www/releases"',
-      );
-      expect(sftpCreatedFileSnackBarMessage('notes.md'), 'Created "notes.md"');
     });
 
     test('bounds stale SFTP operations with a timeout', () async {

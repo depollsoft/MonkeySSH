@@ -17,19 +17,13 @@ List<SSHCompressionType> get defaultSSHCompressionAlgorithms =>
 abstract class SSHPacketCompressor {
   /// Compresses one SSH packet payload and flushes (`Z_SYNC_FLUSH`).
   Uint8List compress(Uint8List payload);
-
-  /// Releases native resources if any.
-  void close() {}
 }
 
 /// Stateful per-packet zlib decompressor (RFC 4253 §6.2 / `zlib@openssh.com`).
 abstract class SSHPacketDecompressor {
-  /// Decompresses one SSH packet payload, enforcing [maxDecompressedBytes] to
-  /// protect against zip-bomb packets.
-  Uint8List decompress(Uint8List compressed, {int maxDecompressedBytes});
-
-  /// Releases native resources if any.
-  void close() {}
+  /// Decompresses one SSH packet payload, rejecting output above OpenSSH's
+  /// 256 KiB packet maximum to protect against zip-bomb packets.
+  Uint8List decompress(Uint8List compressed);
 }
 
 /// Creates a compressor for [type], or returns `null` for [SSHCompressionType.none].

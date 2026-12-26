@@ -54,22 +54,15 @@ List<AgentLaunchTool> orderedAgentLaunchTools(
 
 /// Filters detected tools in display order, using no tools on detection failure.
 Future<List<AgentLaunchTool>> resolveTmuxNewWindowTools(
-  Future<Set<AgentLaunchTool>>? installedToolsFuture, {
+  Future<Set<AgentLaunchTool>> installedToolsFuture, {
   AgentLaunchTool? preferredTool,
 }) async {
   Iterable<AgentLaunchTool> availableTools;
-  if (installedToolsFuture == null) {
-    availableTools = [
-      ...AgentLaunchTool.activeDisplayOrder,
-      if (preferredTool != null && preferredTool.isDeprecated) preferredTool,
-    ];
-  } else {
-    try {
-      final installed = await installedToolsFuture;
-      availableTools = AgentLaunchTool.uiDisplayOrder.where(installed.contains);
-    } on Object {
-      availableTools = const <AgentLaunchTool>[];
-    }
+  try {
+    final installed = await installedToolsFuture;
+    availableTools = AgentLaunchTool.uiDisplayOrder.where(installed.contains);
+  } on Object {
+    availableTools = const <AgentLaunchTool>[];
   }
   return orderedAgentLaunchTools(availableTools, preferredTool: preferredTool);
 }

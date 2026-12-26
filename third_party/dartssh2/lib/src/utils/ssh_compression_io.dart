@@ -60,10 +60,7 @@ class _NativeZlibPacketDecompressor extends SSHPacketDecompressor {
   final RawZLibFilter _filter = RawZLibFilter.inflateFilter();
 
   @override
-  Uint8List decompress(
-    Uint8List compressed, {
-    int maxDecompressedBytes = _defaultMaxDecompressedBytes,
-  }) {
+  Uint8List decompress(Uint8List compressed) {
     try {
       _filter.process(compressed, 0, compressed.length);
       List<int>? first;
@@ -74,9 +71,10 @@ class _NativeZlibPacketDecompressor extends SSHPacketDecompressor {
         if (chunk == null) break;
         if (chunk.isEmpty) continue;
         total += chunk.length;
-        if (total > maxDecompressedBytes) {
+        if (total > _defaultMaxDecompressedBytes) {
           throw SSHPacketError(
-            'Decompressed packet exceeds maximum size ($maxDecompressedBytes bytes)',
+            'Decompressed packet exceeds maximum size '
+            '($_defaultMaxDecompressedBytes bytes)',
           );
         }
         if (first == null) {
@@ -94,8 +92,6 @@ class _NativeZlibPacketDecompressor extends SSHPacketDecompressor {
       }
       return first is Uint8List ? first : Uint8List.fromList(first);
     } on FormatException catch (e) {
-      throw SSHPacketError('Decompression failed: $e');
-    } on FileSystemException catch (e) {
       throw SSHPacketError('Decompression failed: $e');
     }
   }

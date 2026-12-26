@@ -82,8 +82,6 @@ class AcpDebouncedOngoingActivity extends StatefulWidget {
     required this.builder,
     this.board = AcpTaskBoard.empty,
     this.earliestToolStartedAt,
-    this.appearDelay = kAcpOngoingToolActivityAppearDelay,
-    this.hideDelay = kAcpOngoingToolActivityHideDelay,
     this.now,
     super.key,
   });
@@ -102,13 +100,6 @@ class AcpDebouncedOngoingActivity extends StatefulWidget {
 
   /// Earliest observed start time among active foreground tools, when known.
   final DateTime? earliestToolStartedAt;
-
-  /// Dwell duration before showing ephemeral foreground tool/terminal activity.
-  final Duration appearDelay;
-
-  /// Grace duration before hiding visible activity across brief gaps during an
-  /// active turn.
-  final Duration hideDelay;
 
   /// Optional clock override for deterministic tests.
   final DateTime Function()? now;
@@ -162,8 +153,7 @@ class _AcpDebouncedOngoingActivityState
   }
 
   Duration _remainingAppearDelay({required bool isInitialMount}) {
-    final delay = widget.appearDelay;
-    if (delay <= Duration.zero) return Duration.zero;
+    const delay = kAcpOngoingToolActivityAppearDelay;
     final startedAt = widget.earliestToolStartedAt;
     if (startedAt == null) {
       return isInitialMount ? Duration.zero : delay;
@@ -190,12 +180,11 @@ class _AcpDebouncedOngoingActivityState
 
   void _armHideTimer() {
     if (_hideTimer != null) return;
-    final delay = widget.hideDelay;
-    if (delay <= Duration.zero || !widget.turnActive) {
+    if (!widget.turnActive) {
       _shown = false;
       return;
     }
-    _hideTimer = Timer(delay, () {
+    _hideTimer = Timer(kAcpOngoingToolActivityHideDelay, () {
       _hideTimer = null;
       if (!mounted || !_shown || _hasActivity) return;
       setState(() => _shown = false);
@@ -255,8 +244,7 @@ class _AcpDebouncedOngoingActivityState
           _pendingEphemeralIds.intersection(currentIds).isEmpty;
       if (_appearTimer != null &&
           oldWidget.earliestToolStartedAt == widget.earliestToolStartedAt &&
-          !replacedUntimestamped &&
-          oldWidget.appearDelay == widget.appearDelay) {
+          !replacedUntimestamped) {
         return;
       }
       final remaining = _remainingAppearDelay(isInitialMount: false);
@@ -367,14 +355,13 @@ TextSpan buildAcpActivitySummarySpan({
   required TextStyle monoStyle,
   String? counter,
   bool counterLeads = false,
-  Color? counterColor,
 }) {
   final count = counter;
   if (count == null || count.isEmpty) {
     return TextSpan(text: label, style: labelStyle);
   }
   final resolvedMono = monoStyle.copyWith(
-    color: counterColor ?? labelStyle.color,
+    color: labelStyle.color,
     fontWeight: FontWeight.w600,
   );
   if (label.isEmpty) {
@@ -490,94 +477,13 @@ AcpOngoingActivitySummary? resolveAcpOngoingActivitySummary({
   return null;
 }
 
-/// Sheet header displaying [summary] with AA-legible accent color and
-/// segment-aware line wrapping so middle dots never dangle at line ends.
-class AcpOngoingActivitySheetHeader extends StatelessWidget {
-  /// Creates a modal sheet header for ongoing activity.
-  const AcpOngoingActivitySheetHeader({
-    required this.summary,
-    this.surfaceColor,
-    super.key,
-  });
-
-  /// Summary returned by [resolveAcpOngoingActivitySummary].
-  final AcpOngoingActivitySummary summary;
-
-  /// Background fill behind the header for WCAG AA contrast.
-  final Color? surfaceColor;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final background =
-        surfaceColor ??
-        theme.bottomSheetTheme.backgroundColor ??
-        colors.surface;
-    final accentColor = summary.muted
-        ? colors.onSurfaceVariant
-        : legibleColor(
-            summary.needsInput ? colors.error : colors.primary,
-            background: background,
-          );
-    final titleStyle = (theme.textTheme.titleSmall ?? const TextStyle())
-        .copyWith(fontWeight: FontWeight.w600, color: colors.onSurface);
-    final hasCounter = summary.counter != null && summary.counter!.isNotEmpty;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-        AcpCardMetrics.inset + 6,
-        0,
-        AcpCardMetrics.inset + 6,
-        FluttyTheme.spacingSm,
-      ),
-      child: Row(
-        children: [
-          AcpCardLeading(
-            child: Icon(
-              summary.icon,
-              size: AcpCardMetrics.leadingExtent,
-              color: accentColor,
-            ),
-          ),
-          const SizedBox(width: AcpCardMetrics.leadingGap),
-          Expanded(
-            child: hasCounter
-                ? Text.rich(
-                    buildAcpActivitySummarySpan(
-                      label: summary.label,
-                      counter: summary.counter,
-                      counterLeads: summary.counterLeads,
-                      labelStyle: titleStyle,
-                      monoStyle: AcpChatTypography.monoStyleOf(context)
-                          .copyWith(fontSize: 13),
-                    ),
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                  )
-                : _SummarySegmentsText(
-                    label: summary.label,
-                    maxLines: 3,
-                    style: titleStyle,
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 /// Packs ` · `-delimited summary segments onto whole lines so a separator dot
 /// never trails a line and count/label pairs never split across lines.
 class _SummarySegmentsText extends StatelessWidget {
-  const _SummarySegmentsText({
-    required this.label,
-    required this.style,
-    this.maxLines = 2,
-  });
+  const _SummarySegmentsText({required this.label, required this.style});
 
   final String label;
   final TextStyle? style;
-  final int maxLines;
 
   @override
   Widget build(BuildContext context) {
@@ -585,7 +491,7 @@ class _SummarySegmentsText extends StatelessWidget {
     if (segments.length <= 1) {
       return Text(
         label,
-        maxLines: maxLines,
+        maxLines: 2,
         overflow: TextOverflow.ellipsis,
         style: style,
       );
@@ -599,7 +505,7 @@ class _SummarySegmentsText extends StatelessWidget {
         if (!maxWidth.isFinite || maxWidth <= 0) {
           return Text(
             label,
-            maxLines: maxLines,
+            maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: style,
           );
@@ -645,7 +551,7 @@ class _SummarySegmentsText extends StatelessWidget {
         ].join('\n');
         return Text(
           formatted,
-          maxLines: maxLines,
+          maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: style,
         );
@@ -666,7 +572,6 @@ class AcpOngoingActivityList extends StatefulWidget {
     this.childPlanProgress = const <String, ({int done, int total})>{},
     this.onStop,
     this.maxHeight,
-    this.shrinkWrap = true,
     this.physics,
     this.padding = EdgeInsets.zero,
     this.surfaceColor,
@@ -694,9 +599,6 @@ class AcpOngoingActivityList extends StatefulWidget {
 
   /// Optional maximum height constraint for the list.
   final double? maxHeight;
-
-  /// Whether the list should shrink-wrap its contents.
-  final bool shrinkWrap;
 
   /// Optional scroll physics (e.g. [NeverScrollableScrollPhysics] when nested
   /// inside a parent scroll view).
@@ -840,7 +742,7 @@ class _AcpOngoingActivityListState extends State<AcpOngoingActivityList> {
     final list = ListView.separated(
       controller: _scrollController,
       primary: false,
-      shrinkWrap: widget.shrinkWrap,
+      shrinkWrap: true,
       physics: widget.physics,
       padding: widget.padding,
       itemCount: sections.length,
@@ -1085,13 +987,6 @@ Widget _topLevelDetailText(
       item.subtitle != null &&
       item.subtitle!.isNotEmpty) {
     monoSegment = item.subtitle;
-  } else if (item.kind == AcpActivityKind.background &&
-      !item.titleIsCommand &&
-      raw.startsWith('Background command · ')) {
-    final candidate = raw.substring('Background command · '.length);
-    if (candidate.isNotEmpty && candidate != 'Running') {
-      monoSegment = candidate;
-    }
   }
   if (monoSegment != null) {
     final start = raw.indexOf(monoSegment);

@@ -14,18 +14,18 @@ import '../../domain/models/terminal_theme.dart';
 import '../../domain/services/diagnostics_log_service.dart';
 import '../../domain/services/remote_file_edit_session.dart';
 import '../../domain/services/remote_file_service.dart';
+import '../../domain/services/settings_service.dart';
 import '../widgets/system_vertical_bar.dart';
 import '../widgets/terminal_pinch_zoom_gesture_handler.dart';
 import '../widgets/terminal_text_style.dart';
 import '../widgets/unsaved_changes_guard.dart';
 import 'remote_text_editor_conflict.dart';
 import 'sftp_browser_logic.dart' show isHtmlFileName, maxSftpWholeTextBytes;
+import 'terminal/terminal_screen_policy.dart' show applyTerminalScaleDelta;
 
 part 'remote_text_editor_pages.dart';
 
 const _unwrappedEditorTrailingSlack = 24.0;
-const _minRemoteEditorFontSize = 8.0;
-const _maxRemoteEditorFontSize = 32.0;
 const _remoteEditorFontStep = 1.0;
 const _remoteEditorGutterDigitSlots = 4;
 const _remoteEditorGutterLeftPadding = 4.0;
@@ -38,36 +38,6 @@ const _remoteTextEditorSurfaceKey = ValueKey<String>('remoteTextEditorSurface');
 const _remoteTextEditorContentTransformKey = ValueKey<String>(
   'remoteTextEditorContentTransform',
 );
-
-/// Resolves the effective text style for the remote editor.
-@visibleForTesting
-TextStyle resolveRemoteEditorTextStyle(
-  String fontFamily, {
-  required TargetPlatform platform,
-  double? fontSize,
-}) => resolveMonospaceTextStyle(
-  fontFamily,
-  platform: platform,
-  fontSize: fontSize,
-);
-
-/// Clamps the remote editor font size into the supported zoom range.
-@visibleForTesting
-double clampRemoteEditorFontSize(num size) =>
-    size.clamp(_minRemoteEditorFontSize, _maxRemoteEditorFontSize).toDouble();
-
-/// Applies an incremental pinch delta to the displayed remote editor font size.
-@visibleForTesting
-double applyRemoteEditorScaleDelta(
-  double currentFontSize,
-  double previousScale,
-  double nextScale,
-) {
-  final safePreviousScale = previousScale <= 0 ? 1.0 : previousScale;
-  return clampRemoteEditorFontSize(
-    currentFontSize * (nextScale / safePreviousScale),
-  );
-}
 
 /// Resolves the transient visual scale applied while a pinch is active.
 @visibleForTesting
@@ -140,34 +110,6 @@ String describeRemoteEditorFailure(Object error, {required String action}) {
       : 'Could not $action. Check permissions and try again.';
 }
 
-/// Builds the remote text editor screen for widget and integration tests.
-@visibleForTesting
-Widget buildRemoteTextEditorScreenForTesting({
-  required String fileName,
-  required TextEditingController controller,
-  required Future<void> Function(String text) onSave,
-  String? filePath,
-  bool isNewFile = false,
-  RemoteEditorConflictHandler? conflictHandler,
-  ScrollController? horizontalScrollController,
-  TerminalThemeData? terminalTheme,
-  String fontFamily = 'monospace',
-  double initialFontSize = 14,
-  RemoteEditorPreviewBuilder? previewBuilder,
-}) => RemoteTextEditorScreen(
-  fileName: fileName,
-  filePath: filePath,
-  isNewFile: isNewFile,
-  controller: controller,
-  onSave: onSave,
-  conflictHandler: conflictHandler,
-  horizontalScrollController: horizontalScrollController,
-  terminalTheme: terminalTheme,
-  fontFamily: fontFamily,
-  initialFontSize: initialFontSize,
-  previewBuilder: previewBuilder,
-);
-
 /// Returns the cached selection caret X from [state], or null if not yet
 /// computed. For use in tests to verify cache hit/miss behaviour.
 @visibleForTesting
@@ -197,8 +139,8 @@ class RemoteTextEditorScreen extends StatefulWidget {
     required this.fileName,
     required this.controller,
     required this.onSave,
-    required this.fontFamily,
-    required this.initialFontSize,
+    this.fontFamily = 'monospace',
+    this.initialFontSize = 14,
     this.filePath,
     this.isNewFile = false,
     this.conflictHandler,
@@ -256,8 +198,8 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   late bool _isNewFile;
   late FocusNode _editorFocusNode;
   late double _fontSize;
-  late ScrollController _horizontalScrollController;
-  late bool _ownsHorizontalScrollController;
+  late final ScrollController _horizontalScrollController;
+  late final bool _ownsHorizontalScrollController;
   final ScrollController _editorScrollController = ScrollController();
   final ScrollController _lineNumberScrollController = ScrollController();
   bool _selectionVisibilityUpdateScheduled = false;
@@ -321,7 +263,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     super.initState();
     _isNewFile = widget.isNewFile;
     _editorFocusNode = FocusNode();
-    _fontSize = clampRemoteEditorFontSize(widget.initialFontSize);
+    _fontSize = clampFontSize(widget.initialFontSize);
     _horizontalScrollController =
         widget.horizontalScrollController ?? ScrollController();
     _ownsHorizontalScrollController = widget.horizontalScrollController == null;
@@ -339,43 +281,6 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
         _editorFocusNode.requestFocus();
       }
     });
-  }
-
-  @override
-  void didUpdateWidget(covariant RemoteTextEditorScreen oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.removeListener(_handleControllerChanged);
-      _loadDocument(widget.controller.text);
-      _isNewFile = widget.isNewFile;
-      widget.controller.addListener(_handleControllerChanged);
-      _cachedText = null;
-      _cachedSelection = null;
-      _cachedMeasuredWidthText = null;
-      _cachedMeasuredWidth = null;
-      _cachedCaretX = null;
-      _refreshCachedMetrics();
-      _lastHasUnsavedChanges = _hasUnsavedChanges;
-      _lastLineCount = _lineCount;
-      _lastLongestLine = _cachedLongestLine;
-      _lastLongestNonAsciiLine = _cachedLongestNonAsciiLine;
-      _scheduleSelectionVisibilityUpdate();
-    }
-    if (oldWidget.initialFontSize != widget.initialFontSize &&
-        _pinchFontSize == null) {
-      _fontSize = clampRemoteEditorFontSize(widget.initialFontSize);
-    }
-    if (oldWidget.horizontalScrollController !=
-        widget.horizontalScrollController) {
-      if (_ownsHorizontalScrollController) {
-        _horizontalScrollController.dispose();
-      }
-      _horizontalScrollController =
-          widget.horizontalScrollController ?? ScrollController();
-      _ownsHorizontalScrollController =
-          widget.horizontalScrollController == null;
-      _scheduleSelectionVisibilityUpdate();
-    }
   }
 
   void _loadDocument(String text, {bool reload = false}) {
@@ -847,7 +752,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   }
 
   void _changeFontSize(double delta) {
-    final nextFontSize = clampRemoteEditorFontSize(_fontSize + delta);
+    final nextFontSize = clampFontSize(_fontSize + delta);
     if ((_fontSize - nextFontSize).abs() < 0.01) {
       return;
     }
@@ -869,7 +774,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   void _handleEditorScaleUpdate(double scale) {
     final displayedFontSize = _pinchFontSize ?? _fontSize;
     final previousScale = _lastPinchScale ?? 1;
-    final nextPinchFontSize = applyRemoteEditorScaleDelta(
+    final nextPinchFontSize = applyTerminalScaleDelta(
       displayedFontSize,
       previousScale,
       scale,
@@ -887,7 +792,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
   }
 
   void _handleEditorScaleEnd() {
-    final nextFontSize = clampRemoteEditorFontSize(_pinchFontSize ?? _fontSize);
+    final nextFontSize = clampFontSize(_pinchFontSize ?? _fontSize);
     final didChange = (_fontSize - nextFontSize).abs() >= 0.01;
     setState(() {
       _fontSize = nextFontSize;
@@ -923,7 +828,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
     TerminalThemeData? terminalTheme,
   ) {
     final colors = _resolveEditorColors(theme, terminalTheme);
-    return resolveRemoteEditorTextStyle(
+    return resolveMonospaceTextStyle(
       widget.fontFamily,
       platform: theme.platform,
       fontSize: _fontSize,
@@ -1275,7 +1180,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                     ),
                   if (!previewing && _showDesktopZoomButtons(theme.platform))
                     IconButton(
-                      onPressed: _fontSize <= _minRemoteEditorFontSize
+                      onPressed: _fontSize <= minFontSize
                           ? null
                           : () => _changeFontSize(-_remoteEditorFontStep),
                       icon: const Icon(Icons.zoom_out),
@@ -1298,7 +1203,7 @@ class _RemoteTextEditorScreenState extends State<RemoteTextEditorScreen> {
                     ),
                   if (!previewing && _showDesktopZoomButtons(theme.platform))
                     IconButton(
-                      onPressed: _fontSize >= _maxRemoteEditorFontSize
+                      onPressed: _fontSize >= maxFontSize
                           ? null
                           : () => _changeFontSize(_remoteEditorFontStep),
                       icon: const Icon(Icons.zoom_in),

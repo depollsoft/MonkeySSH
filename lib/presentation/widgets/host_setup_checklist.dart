@@ -139,15 +139,6 @@ class _HostSetupChecklistSheetState
   }
 
   @override
-  void didUpdateWidget(HostSetupChecklistSheet oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.hostId != oldWidget.hostId ||
-        widget.forAgentChat != oldWidget.forAgentChat) {
-      _error = null;
-    }
-  }
-
-  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
@@ -393,7 +384,7 @@ class _HostSetupChecklistSheetState
   Future<void> _run(Host host, HostSetupStep step) async {
     final initialId = ref.read(hostConnectedConnectionIdProvider(host.id));
     void fail(String message, [int? sourceId]) {
-      if (!mounted || widget.hostId != host.id) return;
+      if (!mounted) return;
       // The SSH helper can select a different connection while resolving the
       // host. Keep the attempted channel separate from the one on screen.
       final visibleOn = ref.read(hostConnectedConnectionIdProvider(host.id));
@@ -417,7 +408,18 @@ class _HostSetupChecklistSheetState
       fields: {'hostId': host.id, 'step': step.storageValue},
     );
     try {
-      await runHostSetupStep(context, ref, host, step, onFailure: fail);
+      switch (step) {
+        case HostSetupStep.keyLogin:
+          await showKeyInstallSheet(context, host);
+        case HostSetupStep.monkeyMux:
+          await _installMonkeyMux(context, ref, host);
+        case HostSetupStep.agents:
+          await _openAgentManagement(context, ref, host);
+        case HostSetupStep.agentSignIn:
+          await _startAgentChat(context, ref, host);
+      }
+    } on _StepFailure catch (error) {
+      fail(error.message, error.connectionId);
     } on Object catch (error) {
       DiagnosticsLogService.instance.warning(
         'onboarding.checklist',
@@ -572,37 +574,6 @@ class _StepFailure implements Exception {
   const _StepFailure(this.message, {this.connectionId});
   final String message;
   final int? connectionId;
-}
-
-/// Runs [step] for [host] through its existing flow. Expected failures go to
-/// [onFailure] with the attempted connection, or to the caller's messenger.
-Future<void> runHostSetupStep(
-  BuildContext context,
-  WidgetRef ref,
-  Host host,
-  HostSetupStep step, {
-  void Function(String message, int? connectionId)? onFailure,
-}) async {
-  try {
-    switch (step) {
-      case HostSetupStep.keyLogin:
-        await showKeyInstallSheet(context, host);
-      case HostSetupStep.monkeyMux:
-        await _installMonkeyMux(context, ref, host);
-      case HostSetupStep.agents:
-        await _openAgentManagement(context, ref, host);
-      case HostSetupStep.agentSignIn:
-        await _startAgentChat(context, ref, host);
-    }
-  } on _StepFailure catch (error) {
-    if (!context.mounted) return;
-    if (onFailure != null) {
-      onFailure(error.message, error.connectionId);
-    } else {
-      ScaffoldMessenger.maybeOf(context)
-          ?.showSnackBar(SnackBar(content: Text(error.message)));
-    }
-  }
 }
 
 Future<SshSession?> _connectedSession(

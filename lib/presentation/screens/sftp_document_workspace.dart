@@ -105,7 +105,7 @@ extension _SftpDocuments on _SftpScreenState {
           onBack: leaveFor,
           onUp: isSftpPathRoot(path)
               ? null
-              : () => unawaited(browse(parentRemotePath(path))),
+              : () => unawaited(browse(parentSftpPath(path))),
           onRefresh: () => unawaited(browse(path)),
           onOptions: (file) {
             if (!isCurrent(request) || loading || path != _currentPath) return;

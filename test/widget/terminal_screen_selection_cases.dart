@@ -550,7 +550,6 @@ void registerTerminalScreenSelectionTests() {
           expect(request.pickerType, FileType.media);
           expect(request.itemLabelSingular, 'image or video');
           expect(request.itemLabelPlural, 'images or videos');
-          expect(request.allowMultiple, isTrue);
           expect(request.failureContext, 'Media picker upload');
         },
       );
@@ -562,7 +561,6 @@ void registerTerminalScreenSelectionTests() {
         expect(request.pickerType, FileType.any);
         expect(request.itemLabelSingular, 'file');
         expect(request.itemLabelPlural, 'files');
-        expect(request.allowMultiple, isTrue);
         expect(request.failureContext, 'File picker upload');
       });
     });
@@ -3034,47 +3032,6 @@ void registerTerminalScreenSelectionTests() {
           ]),
           isNull,
         );
-      });
-    });
-
-    group('shouldResolveTerminalTapLinks', () {
-      test('allows link taps when the native selection overlay is hidden', () {
-        expect(
-          shouldResolveTerminalTapLinks(showsNativeSelectionOverlay: false),
-          isTrue,
-        );
-      });
-
-      test(
-        'blocks link taps while the native selection overlay is visible',
-        () {
-          expect(
-            shouldResolveTerminalTapLinks(showsNativeSelectionOverlay: true),
-            isFalse,
-          );
-        },
-      );
-    });
-
-    group('applyTerminalCursorInsertion', () {
-      test('appends inserted text at the current cursor offset', () {
-        final nextValue = applyTerminalCursorInsertion(
-          currentText: 'echo ready &',
-          cursorOffset: 12,
-          insertedText: ' echo done',
-        );
-
-        expect(nextValue, 'echo ready & echo done');
-      });
-
-      test('inserts text in the middle of the current terminal input', () {
-        final nextValue = applyTerminalCursorInsertion(
-          currentText: 'echo done',
-          cursorOffset: 5,
-          insertedText: 'ready && ',
-        );
-
-        expect(nextValue, 'echo ready && done');
       });
     });
 

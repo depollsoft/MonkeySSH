@@ -207,7 +207,7 @@ final class MarkdownRemoteImageSource extends MarkdownImageSource {
   @override
   String get cacheKey => rootRelativeFrom == null
       ? 'sftp:$path'
-      : 'sftp:$path@${_directoryOf(rootRelativeFrom!)}';
+      : 'sftp:$path@${parentSftpPath(rootRelativeFrom!)}';
 
   @override
   bool operator ==(Object other) =>
@@ -305,8 +305,6 @@ MarkdownImageSource? resolveMarkdownImageSource(
     rootRelativeFrom: decoded.startsWith('/') ? documentPath : null,
   );
 }
-
-String _directoryOf(String remotePath) => parentSftpPath(remotePath);
 
 final _malformedPercentEscape = RegExp('%(?![0-9a-fA-F]{2})');
 

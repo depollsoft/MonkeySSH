@@ -608,6 +608,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         setConfigOption: (_, _) async {},
         setModel: (_) async {},
         setMode: (_) async {},
+        setPermissionPolicy: (_) async {},
       );
       expect(selectors.map((s) => s.label), contains('Model'));
       expect(

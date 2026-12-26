@@ -68,7 +68,7 @@ class SshConfigImportScreen extends ConsumerStatefulWidget {
     this.maxBytes = sshConfigImportMaxBytes,
   });
 
-  /// Config text to start with, for tests and deep links.
+  /// Config text to start with, for tests.
   final String? initialText;
 
   /// Maximum accepted config size in UTF-8 bytes.

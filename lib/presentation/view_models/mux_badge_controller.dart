@@ -62,6 +62,20 @@ class MuxBadgeController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _publishWindows(
+    List<TmuxWindow> next,
+    String sessionName,
+    RemoteMuxBackend muxBackend,
+  ) {
+    _change(() {
+      windows = next;
+      this.sessionName = sessionName;
+      this.muxBackend = muxBackend;
+      queried = true;
+    });
+    onWindowsChanged(next);
+  }
+
   bool _isCurrentTmuxQuery(int generation) =>
       mounted && generation == _tmuxQueryGeneration;
 
@@ -101,7 +115,6 @@ class MuxBadgeController extends ChangeNotifier {
   bool _muxSessionEnding = false;
   int _windowReloadGeneration = 0;
   List<TmuxWindowSnapshotEvent>? _snapshotsDuringReload;
-  int _windowEventGeneration = 0;
   int _tmuxQueryGeneration = 0;
   int _retryAttempt = 0;
 
@@ -177,7 +190,6 @@ class MuxBadgeController extends ChangeNotifier {
     if (!_isCurrentTmuxQuery(queryGeneration)) {
       return;
     }
-    final generation = ++_windowEventGeneration;
     _windowChangeSubscription = mux
         .watchWindowChanges(
           session,
@@ -190,7 +202,6 @@ class MuxBadgeController extends ChangeNotifier {
             session,
             sessionName,
             event,
-            generation,
             muxBackend,
             queryGeneration,
           );
@@ -207,12 +218,9 @@ class MuxBadgeController extends ChangeNotifier {
     SshSession session,
     String sessionName,
     TmuxWindowChangeEvent event,
-    int generation,
     RemoteMuxBackend muxBackend,
     int queryGeneration,
   ) {
-    if (!mounted || !_isCurrentTmuxQuery(queryGeneration)) return;
-    if (generation != _windowEventGeneration) return;
     if (event is TmuxWindowReloadEvent) {
       _refreshTmuxWindows(
         session,
@@ -227,13 +235,7 @@ class MuxBadgeController extends ChangeNotifier {
       _tmuxRetryTimer?.cancel();
       _tmuxRetryTimer = null;
       if (event.windows.isEmpty && muxBackend == RemoteMuxBackend.monkeyMux) {
-        _change(() {
-          windows = const <TmuxWindow>[];
-          this.sessionName = sessionName;
-          this.muxBackend = muxBackend;
-          queried = true;
-        });
-        onWindowsChanged(const <TmuxWindow>[]);
+        _publishWindows(const <TmuxWindow>[], sessionName, muxBackend);
         unawaited(disconnectEndedMonkeyMuxSession(session));
         return;
       }
@@ -246,13 +248,7 @@ class MuxBadgeController extends ChangeNotifier {
           this.muxBackend == muxBackend) {
         return;
       }
-      _change(() {
-        windows = nextWindows;
-        this.sessionName = sessionName;
-        this.muxBackend = muxBackend;
-        queried = true;
-      });
-      onWindowsChanged(nextWindows);
+      _publishWindows(nextWindows, sessionName, muxBackend);
       return;
     }
     final currentWindows = windows;
@@ -276,13 +272,7 @@ class MuxBadgeController extends ChangeNotifier {
         this.muxBackend == muxBackend) {
       return;
     }
-    _change(() {
-      windows = nextWindows;
-      this.sessionName = sessionName;
-      this.muxBackend = muxBackend;
-      queried = true;
-    });
-    onWindowsChanged(nextWindows);
+    _publishWindows(nextWindows, sessionName, muxBackend);
   }
 
   Future<void> _refreshTmuxWindows(
@@ -316,13 +306,7 @@ class MuxBadgeController extends ChangeNotifier {
       if (windows.isEmpty && muxBackend == RemoteMuxBackend.monkeyMux) {
         _tmuxRetryTimer?.cancel();
         _tmuxRetryTimer = null;
-        _change(() {
-          this.windows = const <TmuxWindow>[];
-          this.sessionName = sessionName;
-          this.muxBackend = muxBackend;
-          queried = true;
-        });
-        onWindowsChanged(const <TmuxWindow>[]);
+        _publishWindows(const <TmuxWindow>[], sessionName, muxBackend);
         await disconnectEndedMonkeyMuxSession(session);
         return;
       }
@@ -338,13 +322,7 @@ class MuxBadgeController extends ChangeNotifier {
           this.muxBackend == muxBackend) {
         return;
       }
-      _change(() {
-        this.windows = windows;
-        this.sessionName = sessionName;
-        this.muxBackend = muxBackend;
-        queried = true;
-      });
-      onWindowsChanged(windows);
+      _publishWindows(windows, sessionName, muxBackend);
     } on Object {
       if (!_isCurrentTmuxQuery(queryGeneration)) {
         return;

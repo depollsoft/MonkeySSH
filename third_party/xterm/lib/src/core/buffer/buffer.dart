@@ -961,7 +961,7 @@ class Buffer {
             graphics.removePlacementsInRows(lastIndex, lastIndex);
             graphics.removeGraphicsAnchoredToLine(lines[lastIndex]);
             lines.pop();
-          } else if (_cursorY > 0) {
+          } else {
             // Once no rows remain below the cursor, the no-history host drops
             // rows from the top and moves the cursor up with them. Commit that
             // trim here instead of deferring it to clearScrollback(): resize
@@ -972,10 +972,6 @@ class Buffer {
             lines.trimStart(1);
             lines[0].isWrapped = false;
             _cursorY--;
-          } else {
-            graphics.removePlacementsInRows(lastIndex, lastIndex);
-            graphics.removeGraphicsAnchoredToLine(lines[lastIndex]);
-            lines.pop();
           }
           continue;
         }

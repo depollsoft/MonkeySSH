@@ -232,9 +232,7 @@ class _AgentManagementScreenState extends ConsumerState<AgentManagementScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final access =
-        ref.watch(monetizationStateProvider).asData?.value ??
-        ref.read(monetizationServiceProvider).currentState;
+    final access = currentMonetizationState(ref.watch);
     if (!access.allowsFeature(MonetizationFeature.agentManagement)) {
       return Scaffold(
         appBar: VerticalBarAppBar(

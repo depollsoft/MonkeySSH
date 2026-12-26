@@ -751,14 +751,7 @@ void registerPresentationShortcutsAppShortcutsTests() {
       expect(activator.accepts(repeat, chord), isFalse);
     });
 
-    test('resolves window numbers and wraps adjacent windows', () {
-      expect(resolveAppShortcutWindowNumber(1, [0, 1, 2]), 1);
-      expect(resolveAppShortcutWindowNumber(0, [0, 1, 2]), 0);
-      // Gaps after a closed window: numbers follow the badges.
-      expect(resolveAppShortcutWindowNumber(3, [1, 3, 4]), 1);
-      expect(resolveAppShortcutWindowNumber(2, [1, 3, 4]), isNull);
-      expect(resolveAppShortcutWindowNumber(1, []), isNull);
-
+    test('wraps adjacent windows', () {
       expect(
         resolveAppShortcutAdjacentWindow(activeIndex: 0, delta: 1, count: 3),
         1,

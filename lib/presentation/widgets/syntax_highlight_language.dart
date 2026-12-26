@@ -2,8 +2,7 @@ import 'package:path/path.dart' as p;
 
 /// Maps common file extensions to highlight.js language identifiers.
 ///
-/// Returns `null` when no mapping exists, allowing the caller to fall back to
-/// auto-detection via `highlight.parse(code)`.
+/// Returns `null` when no mapping exists.
 String? detectLanguageFromFilename(String filename) {
   final ext = p.extension(filename).toLowerCase();
   if (ext.isEmpty) {

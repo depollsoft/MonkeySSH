@@ -735,7 +735,7 @@ class AcpInlineTerminalSession extends ChangeNotifier {
 
     _process = process;
     _decodeSink = const Utf8Decoder(allowMalformed: true)
-        .startChunkedConversion(_TerminalStringSink(_onDecodedOutput));
+        .startChunkedConversion(TerminalStringSink(_onDecodedOutput));
     final outputDrained = Completer<void>();
     _outputSubscription = process.output.listen(
       (bytes) => _decodeSink?.addSlice(bytes, 0, bytes.length, false),
@@ -899,8 +899,10 @@ class AcpInlineTerminalSession extends ChangeNotifier {
   }
 }
 
-final class _TerminalStringSink implements Sink<String> {
-  _TerminalStringSink(this._write);
+/// Adapts a chunked UTF-8 decoder to a terminal writer.
+final class TerminalStringSink implements Sink<String> {
+  /// Creates a sink that calls [_write] with each piece of decoded text.
+  TerminalStringSink(this._write);
 
   final void Function(String text) _write;
 

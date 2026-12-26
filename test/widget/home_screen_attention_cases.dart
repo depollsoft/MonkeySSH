@@ -326,7 +326,7 @@ void registerWidgetHomeScreenAttentionTests() {
           overrides: [
             databaseProvider.overrideWithValue(db),
             agentLaunchPresetMapProvider.overrideWith(
-              (ref) => Stream.value(const <String, AgentLaunchPreset>{}),
+              (ref) => Stream.value(const <int, AgentLaunchPreset>{}),
             ),
             transferIntentServiceProvider.overrideWith(
               (ref) => NoopTransferIntentService(),

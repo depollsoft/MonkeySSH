@@ -4,8 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
-// xterm 4.0.0 does not expose keyToTerminalKey via a public API.
-// Pinned to xterm 4.0.0.
+// xterm does not export keyToTerminalKey.
 // ignore: implementation_imports
 import 'package:xterm/src/ui/input_map.dart';
 import 'package:xterm/xterm.dart';
@@ -148,13 +147,6 @@ class _AndroidTerminalImeKeyBridge {
     _pendingPhysicalEvents.removeAt(index);
     return true;
   }
-
-  static void debugRecordPhysicalEvent(
-    TerminalKey key,
-    TerminalKeyEventType type,
-  ) {
-    _recordPhysicalEvent(key, type);
-  }
 }
 
 /// Overrides the modifier chord clock in tests.
@@ -274,7 +266,7 @@ class TerminalTextInputHandlerController extends ChangeNotifier {
     TerminalKey key,
     TerminalKeyEventType type,
   ) {
-    _AndroidTerminalImeKeyBridge.debugRecordPhysicalEvent(key, type);
+    _AndroidTerminalImeKeyBridge._recordPhysicalEvent(key, type);
   }
 }
 
@@ -438,15 +430,6 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
   LogicalKeyboardKey? _hardwareRepeatingLogicalKey;
   final Set<LogicalKeyboardKey> _textInputHandledHardwareKeys =
       <LogicalKeyboardKey>{};
-  ({
-    TerminalKey key,
-    bool ctrl,
-    bool alt,
-    bool shift,
-    bool meta,
-    bool hasShortcutModifier,
-  })?
-  _hardwareRepeatInput;
   bool _isInputConnectionShown = false;
   final _appShortcutKeyFilter = AppShortcutKeyFilter();
 
@@ -525,8 +508,7 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
 
   @override
   Widget build(BuildContext context) {
-    // Platform and read-only state are read live in HEAD; keep the engine's
-    // snapshot current on every build, not only on didUpdateWidget.
+    // Every build, since the platform can change without a didUpdateWidget.
     _ime.options = _imeOptions;
     return Listener(
       behavior: HitTestBehavior.translucent,
@@ -687,44 +669,25 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
   }) {
     _stopHardwareKeyRepeat();
     _hardwareRepeatingLogicalKey = logicalKey;
-    _hardwareRepeatInput = (
-      key: key,
+    void sendRepeat() => _ime.sendHardwareTerminalKey(
+      key,
       ctrl: ctrl,
       alt: alt,
       shift: shift,
       meta: meta,
       hasShortcutModifier: hasShortcutModifier,
+      type: TerminalKeyEventType.repeat,
     );
-    bool dispatchRepeat() {
-      if (!mounted) {
-        _stopHardwareKeyRepeat();
-        return false;
-      }
-      final repeatInput = _hardwareRepeatInput;
-      if (repeatInput == null) {
-        return false;
-      }
-      _ime.sendHardwareTerminalKey(
-        repeatInput.key,
-        ctrl: repeatInput.ctrl,
-        alt: repeatInput.alt,
-        shift: repeatInput.shift,
-        meta: repeatInput.meta,
-        hasShortcutModifier: repeatInput.hasShortcutModifier,
-        type: TerminalKeyEventType.repeat,
-      );
-      return true;
-    }
 
     _hardwareKeyRepeatStartTimer = Timer(
       terminalIosHardwareKeyRepeatStartDelay,
       () {
-        if (dispatchRepeat()) {
-          _hardwareKeyRepeatTimer = Timer.periodic(
-            terminalIosHardwareKeyRepeatInterval,
-            (_) => dispatchRepeat(),
-          );
-        }
+        // Set before the first repeat, so a stop that it causes cancels it.
+        _hardwareKeyRepeatTimer = Timer.periodic(
+          terminalIosHardwareKeyRepeatInterval,
+          (_) => sendRepeat(),
+        );
+        sendRepeat();
       },
     );
   }
@@ -738,7 +701,6 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
     _hardwareKeyRepeatStartTimer = null;
     _hardwareKeyRepeatTimer = null;
     _hardwareRepeatingLogicalKey = null;
-    _hardwareRepeatInput = null;
     if (logicalKey == null) {
       _ime.cancelAndroidBackspace();
       _textInputHandledHardwareKeys.clear();
@@ -890,8 +852,6 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
       toolbarModifiers: widget.resolveTerminalKeyModifiers?.call(),
     );
   }
-
-  // -- Hardware key event handling --
 
   KeyEventResult _leaveKeyToTextInput(TerminalKey key, KeyEvent event) {
     if (key == TerminalKey.space && event is! KeyUpEvent) {
@@ -1061,8 +1021,6 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
     _ime.handleExternalTerminalOutput();
   }
 
-  // -- Public API --
-
   /// Whether a text input connection is currently active.
   bool get hasInputConnection => _connection != null && _connection!.attached;
 
@@ -1078,8 +1036,6 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
   void _suppressNextTouchKeyboardRequest() {
     _skipNextTouchKeyboardRequest = true;
   }
-
-  // -- Focus handling --
 
   void _onFocusChange() {
     if (widget.focusNode.hasFocus) {
@@ -1098,8 +1054,6 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
     }
     _reconcileAndroidImeKeyBridge();
   }
-
-  // -- Input connection management --
 
   bool get _shouldCreateInputConnection => kIsWeb || !widget.readOnly;
 
@@ -1158,8 +1112,6 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
     _closeInputConnectionIfNeeded();
     _openInputConnection(show: shouldShow);
   }
-
-  // -- Editing state --
 
   @override
   void performPrivateCommand(String action, Map<String, dynamic> data) {}

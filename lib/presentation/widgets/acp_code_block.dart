@@ -282,13 +282,6 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
       return;
     }
     _hasPendingStreamHighlight = false;
-    if (_highlightedCode == widget.code &&
-        _highlightedLanguage == widget.language) {
-      if (!identical(_spans, _highlightedSpans)) {
-        setState(() => _spans = _highlightedSpans);
-      }
-      return;
-    }
     setState(() => _highlightNow(_brightness!));
     if (widget.isStreaming) {
       _startStreamThrottleCooldown();

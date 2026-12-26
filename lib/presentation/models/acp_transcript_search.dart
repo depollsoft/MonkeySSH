@@ -400,8 +400,9 @@ List<_EntryText> _buildEntryTexts(List<AcpThreadChild> children) {
     // starts in it.
     final markdown = acpThreadMarkdown(entry);
     if (markdown != null && keys.length > 1) {
-      final sourceStarts = <int>[];
-      splitAcpMarkdownForVirtualization(markdown, sourceStarts: sourceStarts);
+      final sourceStarts = splitAcpMarkdownForVirtualizationIncremental(
+        markdown,
+      ).sourceStarts;
       final hasHeader = entry is AcpStatusEntry;
       if (sourceStarts.length + (hasHeader ? 1 : 0) == keys.length) {
         final prefix = hasHeader ? '${_segmentText(children[first])}\n' : '';

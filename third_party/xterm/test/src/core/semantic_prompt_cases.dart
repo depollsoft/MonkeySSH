@@ -359,14 +359,6 @@ void registerSemanticPromptTests() {
       expect(terminal.buffer.semanticPrompt.handlesClicks, isFalse);
     });
 
-    test('clickPrompt writes the input through onOutput', () {
-      final out = <String>[];
-      final terminal = prompt('cl=line', 'ab')..onOutput = out.add;
-      expect(terminal.clickPrompt(const CellOffset(2, 0)), isTrue);
-      expect(out, ['\x1b[D\x1b[D']);
-      expect(terminal.clickPrompt(const CellOffset(4, 0)), isFalse);
-    });
-
     test('a wide glyph is one press, from either half', () {
       // "\$ a界b" with the cursor after "b".
       final terminal = prompt('cl=line', 'a界b');
