@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../domain/models/acp_content.dart' show AcpTextContent;
 import '../../domain/models/acp_json.dart';
 import '../../domain/models/acp_session_cursors.dart';
 import '../../domain/models/acp_session_keys.dart';
@@ -802,12 +803,39 @@ class AcpChatHistory extends ChangeNotifier {
     _changed();
   }
 
+  /// A main message without an ID can guide placement, never a merge.
+  /// Only use complete, unambiguous text from the same role.
+  static (domain.AcpMessageRole, String)? _anonymousMessage(
+    domain.AcpTimelineEntry entry,
+  ) {
+    if (entry is! domain.AcpMessageEntry ||
+        entry.parentToolCallId != null ||
+        (entry.messageId != null && !entry.isLocalPrompt) ||
+        !entry.isInFull) {
+      return null;
+    }
+    if (entry.content case [AcpTextContent(:final text)] when text.isNotEmpty) {
+      return (entry.role, text);
+    }
+    return null;
+  }
+
   void _listPaged() {
     _paged = [for (final page in _pages) ...page.timeline.entries];
     _pagedPlaces = {
       for (final (place, entry) in _paged.indexed)
         ?domain.acpTimelineEntryIdentity(entry): place,
     };
+    final ambiguous = <Object>{};
+    for (final (place, entry) in _paged.indexed) {
+      final key = _anonymousMessage(entry);
+      if (key == null) continue;
+      if (_pagedPlaces.containsKey(key)) ambiguous.add(key);
+      _pagedPlaces[key] = place;
+    }
+    for (final key in ambiguous) {
+      _pagedPlaces.remove(key);
+    }
     _pagedCursors = joinAcpSessionCursors(
       _pages.map((page) => page.timeline.cursors),
     );
@@ -1089,14 +1117,26 @@ class AcpChatHistory extends ChangeNotifier {
 
     // Shared main rows guide placement but are already in the page. Only
     // the child updates need merging before the join.
+    final anonymous = <Object>{};
+    final repeated = <Object>{};
+    for (final entry in prefix) {
+      final key = _anonymousMessage(entry);
+      if (key != null && !anonymous.add(key)) repeated.add(key);
+    }
+    var lastShared = -1;
     for (final entry in prefix) {
       if (_isChildUpdate(entry)) {
         final place = merge(entry);
         overlap?.add(place);
         livePlaces?.add(place);
-      } else if (places[domain.acpTimelineEntryIdentity(entry)]
-          case final place?) {
-        overlap?.add(place);
+      } else {
+        final key =
+            domain.acpTimelineEntryIdentity(entry) ?? _anonymousMessage(entry);
+        final place = places[key];
+        if (place != null && place > lastShared && !repeated.contains(key)) {
+          overlap?.add(place);
+          lastShared = place;
+        }
       }
     }
     for (final entry in since) {
@@ -1192,19 +1232,39 @@ class AcpChatHistory extends ChangeNotifier {
         dropped.followedBy(live.entries),
         livePlaces: livePlaces,
       );
-      // The child window includes the entire available branch. It still
-      // needs local answers placed before their matching replies.
+      // A late tool completion patches history in place. Only move local
+      // answers, and only to a reply from the same child on the page.
+      final answers = <String, List<int>>{};
+      final overlap = <int>{};
+      for (final place in livePlaces) {
+        final entry = entries[place];
+        final owner = domain.acpTimelineEntryOwner(entry);
+        if (owner == null) continue;
+        if (entry is domain.AcpQuestionResponseEntry) {
+          (answers[owner] ??= []).add(place);
+        } else if (entry is domain.AcpMessageEntry &&
+            entry.role == domain.AcpMessageRole.agent) {
+          final pending = answers.remove(owner);
+          if (pending != null && place < paged.length) {
+            overlap
+              ..addAll(pending)
+              ..add(place);
+          }
+        }
+      }
       final rows = mapAcpSessionTimeline(
         session.copyWith(
           timeline: _timelineOf(
             pages,
-            _alignOverlap(
-              entries,
-              paged.length,
-              livePlaces,
-              livePlaces,
-              (_) => true,
-            ),
+            overlap.isEmpty
+                ? entries
+                : _alignOverlap(
+                    entries,
+                    paged.length,
+                    livePlaces,
+                    overlap,
+                    (_) => true,
+                  ),
             live: live,
           ),
         ),

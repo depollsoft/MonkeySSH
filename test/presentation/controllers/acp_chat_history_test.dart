@@ -1500,6 +1500,64 @@ void main() {
       },
     );
 
+    test('a local child answer stays above an anonymous main reply', () async {
+      const reply = {
+        'sessionUpdate': 'agent_message_chunk',
+        'content': {'type': 'text', 'text': 'Main reply without an id'},
+      };
+      start(then: (host) => host.replaceUpdate(119, reply));
+      live = domain.AcpTimelineBuilder()
+        ..appendQuestionResponse([
+          (question: 'Where?', answer: 'Here', note: null),
+        ], childSessionId: 'Scout');
+      comes([reply, ...host.addTurn()]);
+      final tail = rowsOf(view());
+      await settle();
+      reads('Prompt 40', nearStart: true);
+      await settle();
+      final rows = rowsOf(view());
+      expect(rows.skip(rows.length - tail.length), tail);
+    });
+
+    test(
+      'a late completion leaves the newest child reply last in its window',
+      () async {
+        const tool = {
+          '_child': 'Scout',
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'inspect',
+          'title': 'Inspect',
+          'status': 'in_progress',
+        };
+        start(
+          turns: 10,
+          then: (host) {
+            host
+              ..replaceUpdate(29, tool)
+              ..addSubagentAnswer(title: 'Scout', answer: 'Archived');
+            for (var i = 0; i < 5; i++) {
+              host.addTurn();
+            }
+          },
+        );
+        view();
+        await settle();
+        reads('Prompt 10', nearStart: true);
+        await settle();
+        comes([
+          ...host.addSubagentAnswer(title: 'Scout', answer: 'Newest'),
+          {...tool, 'status': 'completed'},
+        ]);
+        final window = history.subagent(domain.acpChildGroup('Scout'))!;
+        final entries = window(session)!.entries;
+        expect(entries.map(describe), ['Inspect', 'Archived', 'Newest']);
+        expect(
+          (entries.first as AcpToolCallEntry).toolCall.status,
+          AcpToolStatus.completed,
+        );
+      },
+    );
+
     test('history inside a nested worker holds its launch in place', () async {
       const launch = {
         'sessionUpdate': 'tool_call',
