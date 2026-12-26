@@ -257,13 +257,7 @@ func TestStartWindowSizedReportsPixelSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		<-done
-		_ = windowPty.Close()
-	})
+	reapWindowCommand(t, cmd, windowPty)
 
 	assertPtyPixelSize(t, windowPty, 80, 24, 800, 480)
 }
@@ -279,13 +273,7 @@ func TestServerStartsWindowWithCellPixelSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		<-done
-		_ = windowPty.Close()
-	})
+	reapWindowCommand(t, cmd, windowPty)
 
 	assertPtyPixelSize(t, windowPty, 90, 30, 900, 600)
 }

@@ -31,6 +31,22 @@ func (p *attachTransitionPty) size() (int, int) {
 	return p.width, p.height
 }
 
+// startTestAttach runs handleAttach with input as what the client sends after
+// its hello. The returned channel closes when handleAttach returns.
+func startTestAttach(
+	server *muxServer,
+	conn net.Conn,
+	input io.Reader,
+	hello controlMessage,
+) chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.handleAttach(conn, bufio.NewReader(input), hello)
+	}()
+	return done
+}
+
 func TestAttachWaitsForForwardingBeforePublishingRequestedViewport(
 	t *testing.T,
 ) {
@@ -47,21 +63,12 @@ func TestAttachWaitsForForwardingBeforePublishingRequestedViewport(
 	server.windows = []*muxWindow{window}
 	server.activeID = window.id
 	conn := &recordingConn{}
-	attached := make(chan struct{})
-
-	go func() {
-		server.handleAttach(
-			conn,
-			bufio.NewReader(strings.NewReader("")),
-			controlMessage{
-				ClientID:     "phone",
-				Width:        69,
-				Height:       55,
-				ClipViewport: true,
-			},
-		)
-		close(attached)
-	}()
+	attached := startTestAttach(server, conn, strings.NewReader(""), controlMessage{
+		ClientID:     "phone",
+		Width:        69,
+		Height:       55,
+		ClipViewport: true,
+	})
 
 	time.Sleep(20 * time.Millisecond)
 	if got := conn.String(); got != "" {
@@ -131,21 +138,12 @@ func TestAttachBarrierLetsIncompleteOutputReachGroundBeforeReplay(t *testing.T) 
 	server.windows = []*muxWindow{window}
 	server.activeID = window.id
 	conn := &recordingConn{}
-	attached := make(chan struct{})
-
-	go func() {
-		server.handleAttach(
-			conn,
-			bufio.NewReader(strings.NewReader("")),
-			controlMessage{
-				ClientID:     "phone",
-				Width:        69,
-				Height:       55,
-				ClipViewport: true,
-			},
-		)
-		close(attached)
-	}()
+	attached := startTestAttach(server, conn, strings.NewReader(""), controlMessage{
+		ClientID:     "phone",
+		Width:        69,
+		Height:       55,
+		ClipViewport: true,
+	})
 
 	time.Sleep(20 * time.Millisecond)
 	server.handleWindowOutput(window.id, []byte("0m"))
@@ -169,16 +167,7 @@ func TestAttachBarrierDoesNotHoldResizeLockWhileWaiting(t *testing.T) {
 	}
 	server.windows = []*muxWindow{window}
 	server.activeID = window.id
-	attached := make(chan struct{})
-
-	go func() {
-		server.handleAttach(
-			&recordingConn{},
-			bufio.NewReader(strings.NewReader("")),
-			controlMessage{Width: 69, Height: 55},
-		)
-		close(attached)
-	}()
+	attached := startTestAttach(server, &recordingConn{}, strings.NewReader(""), controlMessage{Width: 69, Height: 55})
 
 	time.Sleep(20 * time.Millisecond)
 	resizeLockAcquired := make(chan struct{})
@@ -246,16 +235,7 @@ func TestAttachBarrierAbortsWhenServerCloses(t *testing.T) {
 	}
 	server.windows = []*muxWindow{window}
 	server.activeID = window.id
-	attached := make(chan struct{})
-
-	go func() {
-		server.handleAttach(
-			&recordingConn{},
-			bufio.NewReader(strings.NewReader("")),
-			controlMessage{Width: 69, Height: 55},
-		)
-		close(attached)
-	}()
+	attached := startTestAttach(server, &recordingConn{}, strings.NewReader(""), controlMessage{Width: 69, Height: 55})
 
 	time.Sleep(20 * time.Millisecond)
 	server.mu.Lock()
@@ -309,15 +289,7 @@ func TestAttachTransitionLockReleasesWhileClientRemainsConnected(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	secondAttached := make(chan struct{})
-	go func() {
-		server.handleAttach(
-			&recordingConn{},
-			bufio.NewReader(strings.NewReader("")),
-			controlMessage{ClientID: "second", Width: 69, Height: 55},
-		)
-		close(secondAttached)
-	}()
+	secondAttached := startTestAttach(server, &recordingConn{}, strings.NewReader(""), controlMessage{ClientID: "second", Width: 69, Height: 55})
 	awaitSignal(t, secondAttached, time.Second, "second attach blocked behind connected first client")
 }
 
@@ -382,11 +354,7 @@ func TestAttachBarrierDeadlineReleasesDisconnectedAndQueuedAttaches(t *testing.T
 	firstConn, peer := net.Pipe()
 	defer firstConn.Close()
 	defer peer.Close()
-	firstDone := make(chan struct{})
-	go func() {
-		server.handleAttach(firstConn, bufio.NewReader(firstConn), controlMessage{Width: 69, Height: 55})
-		close(firstDone)
-	}()
+	firstDone := startTestAttach(server, firstConn, firstConn, controlMessage{Width: 69, Height: 55})
 	deadline := time.Now().Add(time.Second)
 	for {
 		server.mu.Lock()
@@ -402,12 +370,8 @@ func TestAttachBarrierDeadlineReleasesDisconnectedAndQueuedAttaches(t *testing.T
 	}
 	_ = peer.Close()
 	secondConn := &recordingConn{}
-	secondDone := make(chan struct{})
 	started := time.Now()
-	go func() {
-		server.handleAttach(secondConn, bufio.NewReader(strings.NewReader("")), controlMessage{Width: 69, Height: 55})
-		close(secondDone)
-	}()
+	secondDone := startTestAttach(server, secondConn, strings.NewReader(""), controlMessage{Width: 69, Height: 55})
 	for _, done := range []chan struct{}{firstDone, secondDone} {
 		awaitSignal(t, done, time.Until(started.Add(transitionTimeout+time.Second)), "incomplete OSC retained an attach beyond its absolute deadline")
 	}

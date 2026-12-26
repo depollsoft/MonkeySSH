@@ -3072,15 +3072,20 @@ func TestExpiredTerminalResponseWindowsAreNotRevived(t *testing.T) {
 	}
 }
 
-func TestRenewedTerminalResponseDeadlineReschedulesHeldPrefix(t *testing.T) {
-	t.Parallel()
+// newPassthroughTestClient returns a client and the input it passes through.
+func newPassthroughTestClient() (*attachClient, <-chan []byte) {
 	passthrough := make(chan []byte, 1)
-	client := &attachClient{
+	return &attachClient{
 		done: make(chan struct{}),
 		inputPassthrough: func(data []byte) {
 			passthrough <- append([]byte(nil), data...)
 		},
-	}
+	}, passthrough
+}
+
+func TestRenewedTerminalResponseDeadlineReschedulesHeldPrefix(t *testing.T) {
+	t.Parallel()
+	client, passthrough := newPassthroughTestClient()
 	client.expectTerminalResponses("@1", 1)
 	client.activityMu.Lock()
 	client.terminalResponseUntil = time.Now().Add(40 * time.Millisecond)
@@ -3109,13 +3114,7 @@ func TestRenewedTerminalResponseDeadlineReschedulesHeldPrefix(t *testing.T) {
 
 func TestResponseCarryFragmentRenewsInactivityDeadline(t *testing.T) {
 	t.Parallel()
-	passthrough := make(chan []byte, 1)
-	client := &attachClient{
-		done: make(chan struct{}),
-		inputPassthrough: func(data []byte) {
-			passthrough <- append([]byte(nil), data...)
-		},
-	}
+	client, passthrough := newPassthroughTestClient()
 	client.expectTerminalResponses("@1", 1)
 	client.activityMu.Lock()
 	client.terminalResponseUntil = time.Now().Add(20 * time.Millisecond)
@@ -3203,13 +3202,7 @@ func TestStreamingResponseFragmentsRenewInactivityDeadline(t *testing.T) {
 
 func TestExpiredHeldResponsePrefixIsPassedThroughBeforeRenewal(t *testing.T) {
 	t.Parallel()
-	passthrough := make(chan []byte, 1)
-	client := &attachClient{
-		done: make(chan struct{}),
-		inputPassthrough: func(data []byte) {
-			passthrough <- append([]byte(nil), data...)
-		},
-	}
+	client, passthrough := newPassthroughTestClient()
 	client.expectTerminalResponses("@1", 1)
 	if routing := client.routeInput([]byte{'\x1b'}); len(routing.actions) != 0 {
 		t.Fatalf("held prefix actions = %#v", routing.actions)
@@ -3723,13 +3716,7 @@ func TestSplitPasteStartAfterUserInputActivatesOpaquePaste(t *testing.T) {
 
 func TestPasteStartCarryFlushesOnResponseDeadline(t *testing.T) {
 	t.Parallel()
-	passthrough := make(chan []byte, 1)
-	client := &attachClient{
-		done: make(chan struct{}),
-		inputPassthrough: func(data []byte) {
-			passthrough <- append([]byte(nil), data...)
-		},
-	}
+	client, passthrough := newPassthroughTestClient()
 	client.expectTerminalResponses("@1", 1)
 	enterStreamingTerminalResponseContinuation(t, client)
 	client.activityMu.Lock()
@@ -5358,17 +5345,25 @@ func TestAttachSignalsResizeAfterReplay(t *testing.T) {
 	}
 }
 
-func TestResizeOnlyUpdatesActiveWindowPty(t *testing.T) {
-	t.Parallel()
-	server := newMuxServer("test")
-	activePty := openTestPty(t)
-	inactivePty := openTestPty(t)
+// newTwoPtyTestServer returns a server with an active window and an inactive
+// one whose pty is 80x24.
+func newTwoPtyTestServer(t *testing.T) (server *muxServer, activePty, inactivePty muxPty) {
+	t.Helper()
+	server = newMuxServer("test")
+	activePty = openTestPty(t)
+	inactivePty = openTestPty(t)
 	setPtySize(t, inactivePty, 80, 24)
 	server.windows = []*muxWindow{
 		{id: "@1", index: 0, pty: activePty, lastActivity: time.Now()},
 		{id: "@2", index: 1, pty: inactivePty, lastActivity: time.Now()},
 	}
 	server.activeID = "@1"
+	return server, activePty, inactivePty
+}
+
+func TestResizeOnlyUpdatesActiveWindowPty(t *testing.T) {
+	t.Parallel()
+	server, activePty, inactivePty := newTwoPtyTestServer(t)
 
 	server.resizeWithRedraw(132, 43, false, false, "")
 
@@ -5377,15 +5372,7 @@ func TestResizeOnlyUpdatesActiveWindowPty(t *testing.T) {
 }
 
 func TestSelectWindowResizesSelectedWindowToLatestTerminalSize(t *testing.T) {
-	server := newMuxServer("test")
-	activePty := openTestPty(t)
-	inactivePty := openTestPty(t)
-	setPtySize(t, inactivePty, 80, 24)
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, pty: activePty, lastActivity: time.Now()},
-		{id: "@2", index: 1, pty: inactivePty, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	server, _, inactivePty := newTwoPtyTestServer(t)
 
 	originalSignalForegroundResize := signalForegroundResize
 	originalForegroundProcessGroupForWindow := foregroundProcessGroupForWindow
@@ -5408,15 +5395,7 @@ func TestSelectWindowResizesSelectedWindowToLatestTerminalSize(t *testing.T) {
 
 func TestAttachOnlyUpdatesActiveWindowPty(t *testing.T) {
 	t.Parallel()
-	server := newMuxServer("test")
-	activePty := openTestPty(t)
-	inactivePty := openTestPty(t)
-	setPtySize(t, inactivePty, 80, 24)
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, pty: activePty, lastActivity: time.Now()},
-		{id: "@2", index: 1, pty: inactivePty, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	server, activePty, inactivePty := newTwoPtyTestServer(t)
 
 	server.handleAttach(
 		&recordingConn{},

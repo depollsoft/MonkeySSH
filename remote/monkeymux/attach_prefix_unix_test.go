@@ -9,6 +9,26 @@ import (
 	"time"
 )
 
+// attachWindowInputPipe attaches a client to a server with one window. It
+// returns the read end of the pipe that takes the window's input.
+func attachWindowInputPipe(t *testing.T) (*os.File, *muxServer, *attachClient) {
+	t.Helper()
+	inputReader, inputWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = inputReader.Close()
+		_ = inputWriter.Close()
+	})
+	server := newMuxServer("test")
+	server.windows = []*muxWindow{
+		{id: "@1", index: 0, pty: wrapPty(t, inputWriter), lastActivity: time.Now()},
+	}
+	server.activeID = "@1"
+	return inputReader, server, registerTestAttachClient(t, server, &recordingConn{}, "keys", 80, 24)
+}
+
 func TestAttachPrefixDetachesWithEnhancedKeyboardEncodings(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -26,20 +46,7 @@ func TestAttachPrefixDetachesWithEnhancedKeyboardEncodings(t *testing.T) {
 		{"legacy prefix with kitty command", []string{"\x02", "\x1b[100u"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			inputReader, inputWriter, err := os.Pipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				_ = inputReader.Close()
-				_ = inputWriter.Close()
-			})
-			server := newMuxServer("test")
-			server.windows = []*muxWindow{
-				{id: "@1", index: 0, pty: wrapPty(t, inputWriter), lastActivity: time.Now()},
-			}
-			server.activeID = "@1"
-			client := registerTestAttachClient(t, server, &recordingConn{}, "keys", 80, 24)
+			_, server, client := attachWindowInputPipe(t)
 			detached := false
 			for _, chunk := range test.input {
 				detached = server.handleAttachInput(client, []byte(chunk))
@@ -152,20 +159,7 @@ func TestAttachPrefixRecognizesKeysSplitAcrossReads(t *testing.T) {
 		{"command key", []string{"\x1b[98;5u\x1b[10", "0u"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			inputReader, inputWriter, err := os.Pipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				_ = inputReader.Close()
-				_ = inputWriter.Close()
-			})
-			server := newMuxServer("test")
-			server.windows = []*muxWindow{
-				{id: "@1", index: 0, pty: wrapPty(t, inputWriter), lastActivity: time.Now()},
-			}
-			server.activeID = "@1"
-			client := registerTestAttachClient(t, server, &recordingConn{}, "keys", 80, 24)
+			_, server, client := attachWindowInputPipe(t)
 			detached := false
 			for _, chunk := range test.input {
 				detached = server.handleAttachInputSerialized(client, attachInputAction{data: []byte(chunk)})
@@ -179,20 +173,7 @@ func TestAttachPrefixRecognizesKeysSplitAcrossReads(t *testing.T) {
 
 func TestAttachHeldPartialKeyIsFlushedWhenNothingCompletesIt(t *testing.T) {
 	t.Parallel()
-	inputReader, inputWriter, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = inputReader.Close()
-		_ = inputWriter.Close()
-	})
-	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, pty: wrapPty(t, inputWriter), lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
-	client := registerTestAttachClient(t, server, &recordingConn{}, "keys", 80, 24)
+	inputReader, server, client := attachWindowInputPipe(t)
 
 	// A lone ESC read on its own is the Escape key, already held upstream for
 	// the paste marker, so it goes straight through.

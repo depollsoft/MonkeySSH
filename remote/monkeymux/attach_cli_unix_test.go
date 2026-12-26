@@ -19,6 +19,46 @@ import (
 	"golang.org/x/term"
 )
 
+// serveTestAttachSession listens as session "audit" and calls serve for each
+// connection that has sent its hello. The returned stop closes the listener and
+// waits for the connections. It also runs when the test ends.
+func serveTestAttachSession(
+	t *testing.T,
+	serve func(conn net.Conn, decoder *json.Decoder, hello controlMessage),
+) (stop func()) {
+	t.Helper()
+	t.Setenv("XDG_RUNTIME_DIR", shortUnixSocketDir(t))
+	path, err := socketPath("audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			workers.Go(func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				decoder := json.NewDecoder(conn)
+				var hello controlMessage
+				if decoder.Decode(&hello) == nil {
+					serve(conn, decoder, hello)
+				}
+			})
+		}
+	})
+	stop = func() { listener.Close(); workers.Wait() }
+	t.Cleanup(stop)
+	return stop
+}
+
 func TestAttachCLI(t *testing.T) {
 	if os.Getenv("MONKEYMUX_ATTACH_TEST") == "1" {
 		attachCommand([]string{"--quiet", "--existing", "--width", "120", "--height", "40", "audit"})
@@ -52,52 +92,21 @@ func TestAttachCLI(t *testing.T) {
 	} {
 		failingOutput := test.failingOutput
 		t.Run(test.name, func(t *testing.T) {
-			dir := shortUnixSocketDir(t)
-			t.Setenv("XDG_RUNTIME_DIR", dir)
-			path, err := socketPath("audit")
-			if err != nil {
-				t.Fatal(err)
-			}
-			listener, err := net.Listen("unix", path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var workers sync.WaitGroup
 			messages := make(chan controlMessage, 10)
-			workers.Add(1)
-			go func() {
-				defer workers.Done()
-				for {
-					conn, err := listener.Accept()
-					if err != nil {
-						return
-					}
-					workers.Add(1)
-					go func() {
-						defer workers.Done()
-						defer conn.Close()
-						_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-						dec := json.NewDecoder(conn)
-						var hello controlMessage
-						if dec.Decode(&hello) != nil {
-							return
-						}
-						messages <- hello
-						if hello.Role == "attach" {
-							_, _ = io.WriteString(conn, test.output)
-							return
-						}
-						enc := json.NewEncoder(conn)
-						_ = enc.Encode(controlResponse{Type: "hello", Status: "ok", Version: monkeyMuxVersion})
-						var request controlMessage
-						if dec.Decode(&request) == nil {
-							messages <- request
-							_ = enc.Encode(controlResponse{ID: request.ID, Status: "ok"})
-						}
-					}()
+			stop := serveTestAttachSession(t, func(conn net.Conn, dec *json.Decoder, hello controlMessage) {
+				messages <- hello
+				if hello.Role == "attach" {
+					_, _ = io.WriteString(conn, test.output)
+					return
 				}
-			}()
-			defer func() { listener.Close(); workers.Wait() }()
+				enc := json.NewEncoder(conn)
+				_ = enc.Encode(controlResponse{Type: "hello", Status: "ok", Version: monkeyMuxVersion})
+				var request controlMessage
+				if dec.Decode(&request) == nil {
+					messages <- request
+					_ = enc.Encode(controlResponse{ID: request.ID, Status: "ok"})
+				}
+			})
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAttachCLI$")
@@ -126,9 +135,8 @@ func TestAttachCLI(t *testing.T) {
 				defer sink.Close()
 				cmd.Stdin, cmd.Stdout = tty, sink
 			}
-			err = cmd.Run()
-			listener.Close()
-			workers.Wait()
+			err := cmd.Run()
+			stop()
 			if failingOutput {
 				if err == nil || !bytes.Contains(stderr.Bytes(), []byte("bad file descriptor")) {
 					t.Fatalf("attach error = %v, stderr = %q", err, stderr.String())
@@ -172,74 +180,43 @@ func TestAttachCLIReportsDeliveryToAServerThatTakesIt(t *testing.T) {
 		os.Exit(0)
 	}
 	const output = "attached output"
-	dir := shortUnixSocketDir(t)
-	t.Setenv("XDG_RUNTIME_DIR", dir)
-	path, err := socketPath("audit")
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var workers sync.WaitGroup
 	attachHellos := make(chan controlMessage, 1)
 	reports := make(chan controlMessage, 16)
 	allDelivered := make(chan struct{})
 	var allDeliveredOnce sync.Once
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
+	serveTestAttachSession(t, func(conn net.Conn, dec *json.Decoder, hello controlMessage) {
+		if hello.Role == "attach" {
+			attachHellos <- hello
+			_, _ = io.WriteString(conn, output)
+			// Stay attached until the terminal's copy is reported.
+			select {
+			case <-allDelivered:
+			case <-time.After(3 * time.Second):
+			}
+			return
+		}
+		enc := json.NewEncoder(conn)
+		_ = enc.Encode(controlResponse{
+			Type:         "hello",
+			Status:       "ok",
+			Version:      monkeyMuxVersion,
+			Capabilities: []string{attachOutputDeliveryCapability},
+		})
 		for {
-			conn, err := listener.Accept()
-			if err != nil {
+			var request controlMessage
+			if dec.Decode(&request) != nil {
 				return
 			}
-			workers.Add(1)
-			go func() {
-				defer workers.Done()
-				defer conn.Close()
-				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-				dec := json.NewDecoder(conn)
-				var hello controlMessage
-				if dec.Decode(&hello) != nil {
-					return
+			if request.Type == attachDeliveredRequest {
+				reports <- request
+				if request.Delivered == uint64(len(output)) {
+					allDeliveredOnce.Do(func() { close(allDelivered) })
 				}
-				if hello.Role == "attach" {
-					attachHellos <- hello
-					_, _ = io.WriteString(conn, output)
-					// Stay attached until the terminal's copy is reported.
-					select {
-					case <-allDelivered:
-					case <-time.After(3 * time.Second):
-					}
-					return
-				}
-				enc := json.NewEncoder(conn)
-				_ = enc.Encode(controlResponse{
-					Type:         "hello",
-					Status:       "ok",
-					Version:      monkeyMuxVersion,
-					Capabilities: []string{attachOutputDeliveryCapability},
-				})
-				for {
-					var request controlMessage
-					if dec.Decode(&request) != nil {
-						return
-					}
-					if request.Type == attachDeliveredRequest {
-						reports <- request
-						if request.Delivered == uint64(len(output)) {
-							allDeliveredOnce.Do(func() { close(allDelivered) })
-						}
-						continue
-					}
-					_ = enc.Encode(controlResponse{ID: request.ID, Status: "ok"})
-				}
-			}()
+				continue
+			}
+			_ = enc.Encode(controlResponse{ID: request.ID, Status: "ok"})
 		}
-	}()
-	defer func() { listener.Close(); workers.Wait() }()
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -324,64 +301,33 @@ func TestAttachCLIEndsCleanlyWhenItsReporterIsLost(t *testing.T) {
 		{name: "session_stays", wantStdout: "first output"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			dir := shortUnixSocketDir(t)
-			t.Setenv("XDG_RUNTIME_DIR", dir)
-			path, err := socketPath("audit")
-			if err != nil {
-				t.Fatal(err)
-			}
-			listener, err := net.Listen("unix", path)
-			if err != nil {
-				t.Fatal(err)
-			}
 			clientLeft := make(chan struct{})
-			var workers sync.WaitGroup
-			workers.Add(1)
-			go func() {
-				defer workers.Done()
-				for {
-					conn, err := listener.Accept()
-					if err != nil {
-						return
-					}
-					workers.Add(1)
-					go func() {
-						defer workers.Done()
-						defer conn.Close()
-						_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-						dec := json.NewDecoder(conn)
-						var hello controlMessage
-						if dec.Decode(&hello) != nil {
-							return
-						}
-						if hello.Role != "attach" {
-							// Answer the hello, then hang up on the reporter
-							// and on the --existing check alike.
-							_ = json.NewEncoder(conn).Encode(controlResponse{
-								Type:         "hello",
-								Status:       "ok",
-								Version:      monkeyMuxVersion,
-								Capabilities: []string{attachOutputDeliveryCapability},
-							})
-							return
-						}
-						_, _ = io.WriteString(conn, "first output")
-						if test.sessionEnd {
-							time.Sleep(300 * time.Millisecond)
-							_, _ = io.WriteString(conn, ", last output")
-							return
-						}
-						// Stay up until the client leaves, as the server does. A
-						// read that ends on the deadline is not the client
-						// leaving.
-						_, _ = io.Copy(io.Discard, dec.Buffered())
-						if _, err := io.Copy(io.Discard, conn); err == nil {
-							close(clientLeft)
-						}
-					}()
+			serveTestAttachSession(t, func(conn net.Conn, dec *json.Decoder, hello controlMessage) {
+				if hello.Role != "attach" {
+					// Answer the hello, then hang up on the reporter
+					// and on the --existing check alike.
+					_ = json.NewEncoder(conn).Encode(controlResponse{
+						Type:         "hello",
+						Status:       "ok",
+						Version:      monkeyMuxVersion,
+						Capabilities: []string{attachOutputDeliveryCapability},
+					})
+					return
 				}
-			}()
-			defer func() { listener.Close(); workers.Wait() }()
+				_, _ = io.WriteString(conn, "first output")
+				if test.sessionEnd {
+					time.Sleep(300 * time.Millisecond)
+					_, _ = io.WriteString(conn, ", last output")
+					return
+				}
+				// Stay up until the client leaves, as the server does. A
+				// read that ends on the deadline is not the client
+				// leaving.
+				_, _ = io.Copy(io.Discard, dec.Buffered())
+				if _, err := io.Copy(io.Discard, conn); err == nil {
+					close(clientLeft)
+				}
+			})
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
