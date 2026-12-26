@@ -1015,3 +1015,17 @@ func TestAcpBackgroundWorkEndsCommandOnDisplayTerminalExit(t *testing.T) {
 		}
 	})
 }
+
+func TestAcpExtractOutputPathWhenLowercasingChangesTheLength(t *testing.T) {
+	t.Parallel()
+	// Lowercasing makes U+023A and an invalid byte longer, and U+0130 shorter.
+	for _, before := range []string{"", "Ⱥ", "ȺȺȺȺ ", "\xff\xff ", "İ "} {
+		if got := acpExtractOutputPath(before + "Output is being written to:"); got != "" {
+			t.Errorf("path after %q and no path = %q", before, got)
+		}
+		text := before + "OUTPUT is being written to: /tmp/tasks/Out.log. You will be notified."
+		if got, want := acpExtractOutputPath(text), "/tmp/tasks/Out.log"; got != want {
+			t.Errorf("path after %q = %q, want %q", before, got, want)
+		}
+	}
+}

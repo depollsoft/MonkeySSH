@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.356"
+	monkeyMuxVersion                  = "0.1.358"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -1086,6 +1086,9 @@ type muxServer struct {
 	// idleShutdownDeferred records that the last window closed while a start
 	// was pending; that start failing re-runs the idle shutdown decision.
 	idleShutdownDeferred bool
+	// superseded is set while a newer server owns this workspace. See
+	// startSupersededCheck.
+	superseded atomic.Bool
 	// nextWindowOrder assigns strictly increasing stable ordering tokens to
 	// windows so overlapping in-place restarts always restore each replacement
 	// to its original relative slot regardless of completion order.
@@ -1184,6 +1187,7 @@ type muxWindow struct {
 	// for.
 	foregroundCommandPid         int
 	foregroundCommand            string
+	foregroundAgent              foregroundAgent
 	lastForegroundCommandRefresh time.Time
 	lastProcessStartRefresh      time.Time
 	paneTitle                    string
@@ -4663,7 +4667,7 @@ func processTableSnapshot(now time.Time, force bool) map[int]processInfo {
 		return commandProcessTableCache.processes
 	}
 	started := time.Now()
-	processes := readProcessTable()
+	processes := processTableForCommandNames()
 	commandProcessTableCache.processes = processes
 	commandProcessTableCache.loadedAt = now
 	if processes == nil {
@@ -5243,6 +5247,7 @@ func serveSession(
 	server.startSocketRepublisher()
 	server.startAgentSessionTitleRefresher()
 	server.startPushLoop()
+	server.startSupersededCheck()
 
 	for {
 		conn, err := server.acceptConnection()
@@ -19028,13 +19033,18 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		w.lastForegroundCommandRefresh.IsZero() ||
 		now.Sub(w.lastForegroundCommandRefresh) >= processCommandRecheckInterval
 	existingCommand := w.foregroundCommand
+	existingAgent := w.foregroundAgent
 	s.mu.Unlock()
 
 	command := existingCommand
+	var agent foregroundAgent
 	if needCommandLookup {
-		if force {
+		switch {
+		case force:
 			command = commandNameForProcessGroupWithProcesses(pgrp, refreshCachedProcessTable(now))
-		} else {
+		case agentToolFromCommandName(existingCommand) != "":
+			command, agent = recheckAgentCommand(pgrp, existingCommand, existingAgent)
+		default:
 			command = commandNameForProcessGroup(pgrp)
 		}
 	}
@@ -19138,6 +19148,7 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 	if command != "" {
 		if needCommandLookup {
 			w.lastForegroundCommandRefresh = now
+			w.foregroundAgent = agent
 		}
 		w.noteForegroundCommandLocked(pgrp, command)
 		w.resetWheelGovernorIfInactiveLocked()

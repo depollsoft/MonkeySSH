@@ -2304,7 +2304,7 @@ final class _ModePreservingSftp implements SftpClient {
   Future<SftpFile> open(
     String path, {
     SftpFileOpenMode mode = SftpFileOpenMode.read,
-  }) async => _ModePreservingFile();
+  }) async => _ModePreservingFile(this);
 
   @override
   Future<void> setStat(String path, SftpFileAttrs attrs) async {
@@ -2322,10 +2322,18 @@ final class _ModePreservingSftp implements SftpClient {
 }
 
 final class _ModePreservingFile implements SftpFile {
+  _ModePreservingFile(this._sftp);
+
+  final _ModePreservingSftp _sftp;
   var _closed = false;
 
   @override
   bool get isClosed => _closed;
+
+  @override
+  Future<void> setStat(SftpFileAttrs attrs) async {
+    _sftp.appliedModes.add(attrs.mode);
+  }
 
   @override
   Future<void> close() async {
