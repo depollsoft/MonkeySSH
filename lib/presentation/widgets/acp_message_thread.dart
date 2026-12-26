@@ -39,8 +39,8 @@ import 'widget_memo.dart';
 
 export 'acp_thread_projection.dart' show acpUserPromptSummary;
 
-/// Identifies the transcript child at the viewport's scroll origin (`0.0`) so a
-/// remounted thread can restore the same scroll offset without jumping.
+/// Identifies a transcript child. A thread that opens there has it at the
+/// viewport's scroll origin (`0.0`).
 @immutable
 final class AcpThreadScrollAnchor {
   /// Creates an anchor pointing to [childKey] within [entryId].
@@ -49,7 +49,7 @@ final class AcpThreadScrollAnchor {
   /// Stable identifier of the top-level entry owning [childKey].
   final String entryId;
 
-  /// Key of the first child placed in the forward sliver.
+  /// Key of the child.
   final String childKey;
 
   @override
@@ -437,7 +437,7 @@ class AcpMessageThread extends StatefulWidget {
     this.initialTargetAtTop = false,
     this.onTargetAtTopChanged,
     this.initialScrollAnchor,
-    this.onScrollAnchorChanged,
+    this.onReaderMoved,
     this.initialExpandedActivities = const <String>{},
     this.onExpandedActivitiesChanged,
     this.entryActions,
@@ -587,13 +587,15 @@ class AcpMessageThread extends StatefulWidget {
   /// [initialTargetAtTop]. It can be called during a build.
   final ValueChanged<bool>? onTargetAtTopChanged;
 
-  /// Center anchor from an earlier thread for this conversation, so restoring
-  /// a retained scroll offset aligns with the same origin.
+  /// The row an earlier thread for this conversation last told
+  /// [onReaderMoved]. The thread starts its list there, so a [controller] that
+  /// starts at the offset told with it shows the same place, however far that
+  /// is from the messages the earlier thread had started at.
   final AcpThreadScrollAnchor? initialScrollAnchor;
 
-  /// Reports the current center anchor whenever it changes. It can be called
-  /// during a build.
-  final ValueChanged<AcpThreadScrollAnchor?>? onScrollAnchorChanged;
+  /// Tells the topmost row on screen, and the scroll offset that shows the
+  /// same place in a thread with that row as its [initialScrollAnchor].
+  final void Function(AcpThreadScrollAnchor row, double offset)? onReaderMoved;
 
   /// Activity and large-prompt disclosure keys expanded in an earlier thread
   /// for this conversation, so restoring a retained scroll offset lays out the
@@ -702,6 +704,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   bool _stickyPromptFits = true;
   int _handledUnreadJumpSerial = 0;
   (int, String)? _reportedLastVisibleRow;
+  (AcpThreadScrollAnchor, double)? _reportedPlace;
   bool? _reportedStickyPromptVisible;
   AcpUnreadDividerPosition? _reportedUnreadDividerPosition;
   bool _hasReportedUnreadDividerPosition = false;
@@ -1761,9 +1764,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             entryId: first.entry.id,
             childKey: first.keyValue,
           );
-    if (_scrollAnchor == next) return;
     _scrollAnchor = next;
-    widget.onScrollAnchorChanged?.call(next);
   }
 
   /// What stands below the last entry.
@@ -1976,6 +1977,29 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     );
     _reportLastVisibleEntry();
     _reportVisibleRows();
+    _reportPlace();
+  }
+
+  /// Tells the owner where the reader is.
+  void _reportPlace() {
+    final report = widget.onReaderMoved;
+    if (report == null || widget.shrinkWrap) return;
+    final (row, box) = _rowsOnScreen().firstOrNull ?? (null, null);
+    final viewport = RenderAbstractViewport.maybeOf(box);
+    if (row == null || box == null || viewport == null) return;
+    // In a thread that starts at the first row, the padding is above it.
+    final start = row.entryIndex == 0 && row.isFirstChildOfEntry
+        ? widget.padding.resolve(Directionality.of(context)).top
+        : 0.0;
+    final place = (
+      AcpThreadScrollAnchor(entryId: row.entry.id, childKey: row.keyValue),
+      start +
+          _controller.position.pixels -
+          viewport.getOffsetToReveal(box, 0).offset,
+    );
+    if (place == _reportedPlace) return;
+    _reportedPlace = place;
+    report(place.$1, place.$2);
   }
 
   /// Rows between the reader and an end of the thread from which on more is

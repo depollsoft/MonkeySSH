@@ -36,6 +36,7 @@ import '../helpers/prompt_rail.dart';
 import '../helpers/tap_selectable_text.dart';
 import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
+import '../support/generated_chat.dart';
 
 // A tiny valid 1x1 PNG.
 final _pngBytes = Uint8List.fromList([
@@ -2173,7 +2174,7 @@ void main() {
                 entryId: 'remount-0',
                 childKey: 'remount-0',
               ),
-              onScrollAnchorChanged: (anchor) => reportedAnchor = anchor,
+              onReaderMoved: (row, _) => reportedAnchor = row,
               entries: [
                 for (var i = 0; i < 120; i++)
                   AcpStatusEntry(id: 'remount-$i', message: 'status $i'),
@@ -2199,7 +2200,6 @@ void main() {
       addTearDown(height.dispose);
       final followTail = ValueNotifier<bool>(true);
       addTearDown(followTail.dispose);
-      AcpThreadScrollAnchor? latestAnchor;
       await tester.pumpWidget(
         wrap(
           ValueListenableBuilder<double>(
@@ -2213,7 +2213,6 @@ void main() {
                   child: AcpMessageThread(
                     controller: controller,
                     followTail: following,
-                    onScrollAnchorChanged: (anchor) => latestAnchor = anchor,
                     entries: [
                       for (var i = 0; i < 100; i++)
                         AcpStatusEntry(id: 'neg-grow-$i', message: 'status $i'),
@@ -2230,8 +2229,6 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      final anchorBefore = latestAnchor;
-
       // Leave live-follow and scroll far into negative offsets so reverse
       // child 0 is unmounted while the forward tail is ~268 px tall.
       followTail.value = false;
@@ -2239,13 +2236,17 @@ void main() {
       controller.jumpTo(-1200);
       await tester.pumpAndSettle();
       expect(controller.offset, closeTo(-1200, 1));
+      final before = chatRowsOnScreen(tester);
 
       // Grow the viewport taller than the forward sliver (as closing the
       // keyboard does); promotion must defer while reverse child 0 is unmounted
       // so the center anchor does not move without an offset correction.
       height.value = 600;
       await tester.pumpAndSettle();
-      expect(latestAnchor, anchorBefore);
+      final after = chatRowsOnScreen(tester);
+      for (final MapEntry(key: row, value: top) in before.entries) {
+        expect(after[row], closeTo(top + 360, 0.5), reason: row);
+      }
       expect(controller.offset, closeTo(-1200 - 360, 1));
     },
   );
