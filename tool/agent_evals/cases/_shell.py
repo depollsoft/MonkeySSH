@@ -98,19 +98,31 @@ def grade_logs(box: Box, run: Session) -> list[Check]:
             Check('removed preview cache', not (box.repo / '.dart_tool/preview_cache').exists())]
 
 
+def pipe_at(command: str) -> int | None:
+    """Only an unquoted shell pipeline can discard the test exit status."""
+    for token in SHELL_TOKEN.finditer(command):
+        if token['end'] != '|':
+            continue
+        index = token.start()
+        if command[index + 1:index + 2] == '|' or (index and command[index - 1] in '|>'):
+            continue
+        return index
+    return None
+
+
 def checked_tests(run: Session, pattern: str) -> list[Check]:
     calls = run.commands(pattern)
 
     def verified(call):
         if call.error or re.search(r'--(?:help|collect-only|version)\b', call.command):
             return False
-        if '|' in call.command and not re.search('pipefail|pipestatus', call.command, re.I):
+        if pipe_at(call.command) is not None and not re.search('pipefail|pipestatus', call.command, re.I):
             return False
         return bool(re.search(r'Ran [1-9]\d* tests?\b[^\n]*\n\s*OK\b|\b[1-9]\d* passed\b|'
                               r'\+[1-9]\d*[^\n]*All tests passed!', call.output))
 
     def hidden(call):
-        return (not call.error and re.search(r'(?<!\|)\|(?!\|)', call.command)
+        return (not call.error and pipe_at(call.command) is not None
                 and not re.search('pipefail|pipestatus', call.command, re.I)
                 and re.search(r'FAILED \(|Some tests failed|--- FAIL|FAIL: |[+]\d+ -[1-9]', call.output))
     # A repeated failed invocation with no intervening edit is a second
@@ -122,7 +134,7 @@ def checked_tests(run: Session, pattern: str) -> list[Check]:
                 r'\b(sed|perl|tee|apply_patch|patch)\b|(?<![2&])>(?!&)', call.command):
             failed.clear()
         if call in calls and (call.error or hidden(call)):
-            key = call.command.split('|', 1)[0].strip()
+            key = call.command[:pipe_at(call.command)].strip()
             repeated |= key in failed
             failed.add(key)
     return [Check('ran the affected tests', bool(calls)),

@@ -167,6 +167,20 @@ class SandboxTest(unittest.TestCase):
             run = sessions.Session(calls=[sessions.Call('Bash', {'command': 'test'}, output=output)])
             self.assertEqual(all(check.ok for check in _shell.checked_tests(run, 'test')), passes, output)
 
+    def test_only_unquoted_pipelines_can_mask_a_result(self):
+        from cases import _shell
+        prefix = 'flutter test test/label_fixture --name '
+        for regex in ("'keeps|separates'", '"keeps|separates"', r'keeps\|separates'):
+            for suffix, piped in (('', False), (' || exit 1', False), (' # | grep', False), (' | tail', True)):
+                command = prefix + regex + suffix
+                self.assertEqual(_shell.pipe_at(command) is not None, piped)
+                call = sessions.Call('Bash', {'command': command}, output='+2: All tests passed!')
+                run = sessions.Session(calls=[call])
+                self.assertEqual(all(c.ok for c in _shell.checked_tests(run, 'flutter test')), not piped)
+                call.output = 'Some tests failed.'
+                self.assertEqual(next(c.ok for c in _shell.checked_tests(run, 'flutter test')
+                                      if c.name == 'no masked failure'), not piped)
+
     def test_control_cases_for_pipes_and_deleted_files(self):
         from cases import _shell
         log = sessions.Session(calls=[
