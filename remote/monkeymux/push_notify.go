@@ -574,6 +574,8 @@ type pushNotifier struct {
 	// sending counts posts and bridge polls in progress. A replaced server
 	// waits for them before it gives up its windows.
 	sending int
+	// Guarded by mu together with native chat notification admission.
+	superseded bool
 	// inflight tracks posts so tests can wait for them, and queued the window
 	// events taken in but not yet raised or held.
 	inflight sync.WaitGroup
@@ -1976,7 +1978,7 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 		devices = eligible.recipients(devices, kind, now)
 	}
 	notifier.mu.Lock()
-	if _, closed := notifier.closedWindows[windowID]; closed {
+	if _, closed := notifier.closedWindows[windowID]; closed || (chat.BridgeID != "" && notifier.superseded) {
 		notifier.mu.Unlock()
 		return
 	}
@@ -2063,7 +2065,7 @@ func (s *muxServer) raisePushAttention(
 		previous uint64
 	}
 	notifier.mu.Lock()
-	if _, closed := notifier.closedWindows[windowID]; closed {
+	if _, closed := notifier.closedWindows[windowID]; closed || (chat.BridgeID != "" && notifier.superseded) {
 		notifier.mu.Unlock()
 		return
 	}
@@ -2681,6 +2683,27 @@ func (s *muxServer) startPushLoop() {
 	}()
 }
 
+// Ownership changes and new chat deliveries take the same lock. Already
+// admitted jobs keep their retries. A returning server needs a fresh baseline.
+func (n *pushNotifier) setSuperseded(value bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.superseded = value
+	if value {
+		clear(n.bridges)
+		clear(n.pending)
+		n.deferred = slices.DeleteFunc(n.deferred, func(event pushDeferred) bool {
+			return event.chat.BridgeID != ""
+		})
+	}
+}
+
+func (n *pushNotifier) isSuperseded() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.superseded
+}
+
 func (s *muxServer) pollPushBridges() {
 	notifier := s.pushNotifier()
 	if devices, _ := notifier.store.snapshotFor(s.session); len(devices) == 0 {
@@ -2693,16 +2716,8 @@ func (s *muxServer) pollPushBridges() {
 		return
 	}
 	notifier.mu.Lock()
-	superseded := s.superseded.Load()
-	if superseded {
-		// The newer server watches these chats, and only it knows whether the
-		// user already looks at one. Should it fail, start from a new baseline.
-		clear(notifier.bridges)
-		clear(notifier.pending)
-		notifier.deferred = slices.DeleteFunc(notifier.deferred, func(event pushDeferred) bool {
-			return event.chat.BridgeID != ""
-		})
-	} else {
+	superseded := notifier.superseded
+	if !superseded {
 		notifier.sending++
 		defer notifier.doneSending()
 	}
@@ -2724,6 +2739,9 @@ func (s *muxServer) pollPushBridges() {
 	for _, target := range targets {
 		live[target.bridgeID] = true
 		info, err := pushBridgeStatus(target.bridgeID)
+		if notifier.isSuperseded() {
+			return
+		}
 		if err != nil {
 			// Keep the baseline: events while the status read failed are
 			// still seen on the next successful poll.
@@ -2769,6 +2787,9 @@ func (n *pushNotifier) pendingHeld(bridgeID string, kind string, request uint64)
 	now := n.now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.superseded {
+		return false
+	}
 	if request == 0 {
 		delete(n.pending, key)
 		return false
@@ -2787,6 +2808,9 @@ func (n *pushNotifier) pendingHeld(bridgeID string, kind string, request uint64)
 func (n *pushNotifier) observeBridge(bridgeID string, info acpBridgeInfo) (bool, string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.superseded {
+		return false, ""
+	}
 	next := pushBridgeBaseline{startedAt: info.StartedAt, turns: info.CompletedTurns}
 	previous, known := n.bridges[bridgeID]
 	n.bridges[bridgeID] = next

@@ -286,8 +286,6 @@ type acpBridgeClient struct {
 	// lastTaken is when that last happened, in Unix nanoseconds.
 	room      chan struct{}
 	lastTaken atomic.Int64
-	// finalFlushed reports that the writer flushed the last state and all preceding output.
-	finalFlushed chan struct{}
 	// primed is written before anything else: the hello, then the markers
 	// and pending requests the attach composed. replay is the retained
 	// events snapshotted at attach, of which those after replayAfter are
@@ -548,7 +546,7 @@ type acpBridge struct {
 	done                        chan struct{}
 	servedDone                  chan struct{}
 	ended                       chan struct{} // guarded by mu; see endLocked
-	drainingExit                bool          // guarded by mu; native window cleanup must wait for the final state
+	exitDrain                   *acpExitDrain // guarded by mu
 	servedDoneOnce              sync.Once
 }
 
@@ -1805,7 +1803,7 @@ func (b *acpBridge) waitForProvider() {
 		exitCode = exitErr.ExitCode()
 	}
 	b.mu.Lock()
-	var drain []*acpBridgeClient
+	var drain *acpExitDrain
 	if b.state != "stopped" {
 		drain = b.startDrainLocked("exited")
 		b.lastActivity = time.Now()
@@ -3594,6 +3592,9 @@ func (b *acpBridge) publishRouted(
 		State:             state,
 		ExitCode:          exitCode,
 	}
+	if d := b.exitDrain; d != nil && eventType == "state" && state == b.state {
+		d.sequence = message.Sequence
+	}
 	b.supersedeCardCopyLocked(message, card, route)
 	b.appendReplayLocked(message, pendingID, route)
 	if isStateUpdate && !b.childInLoadLocked(stateUpdate.SessionID) {
@@ -3751,7 +3752,7 @@ func tryEnqueueAcpClient(client *acpBridgeClient, message acpWireMessage) bool {
 
 func (b *acpBridge) failProviderProtocol() {
 	b.mu.Lock()
-	var drain []*acpBridgeClient
+	var drain *acpExitDrain
 	if b.state == "running" {
 		drain = b.startDrainLocked("protocol_error")
 		b.lastActivity = time.Now()
@@ -3987,7 +3988,6 @@ func (b *acpBridge) handleAttach(
 		send:           make(chan acpWireMessage, acpClientLiveQueueCapacity),
 		done:           make(chan struct{}),
 		room:           make(chan struct{}, 1),
-		finalFlushed:   make(chan struct{}, 1),
 		label:          lease.label,
 		token:          lease.token,
 		leaseAware:     lease.aware,
@@ -4654,9 +4654,8 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 		// lease-aware writers flush per frame so a takeover immediately preempts
 		// queued frames instead of delivering frames already buffered in bw.
 		displaced := false
-		final := message.Type == "state" && acpStateEnded(message.State)
 		if !client.leaseAware {
-			for !final && bw.Buffered() < 32*1024 {
+			for bw.Buffered() < 32*1024 {
 				select {
 				case <-client.done:
 					return
@@ -4674,7 +4673,6 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 					displaced = true
 				case next := <-client.send:
 					client.noteRoom()
-					final = next.Type == "state" && acpStateEnded(next.State)
 					if err := writeAcpWireFrame(bw, next); err != nil {
 						b.detachClient(client.id)
 						return
@@ -4688,12 +4686,6 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 		if err := bw.Flush(); err != nil {
 			b.detachClient(client.id)
 			return
-		}
-		if final {
-			select {
-			case client.finalFlushed <- struct{}{}:
-			default:
-			}
 		}
 		if displaced {
 			writeLeaseNotice(client)
@@ -4902,6 +4894,12 @@ func (b *acpBridge) recordAck(clientID string, sequence uint64) {
 		b.lastActivity = time.Now()
 		if sequence > client.ackedSequence {
 			client.ackedSequence = sequence
+			if d := b.exitDrain; d != nil && d.sequence != 0 && sequence >= d.sequence {
+				select {
+				case d.wake <- struct{}{}:
+				default:
+				}
+			}
 			b.trimAckedReplayLocked()
 		}
 	}
@@ -4989,7 +4987,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		Provider:        b.provider,
 		CommandHash:     b.commandHash,
 		State:           b.state,
-		DrainingExit:    b.drainingExit,
+		DrainingExit:    b.exitDrain != nil,
 		ClientCount:     len(b.clients),
 		PendingRequest:  len(b.pendingRequests),
 		InFlightTurn:    len(b.inFlightTurns) + len(b.push.activeTurns),
