@@ -7470,9 +7470,10 @@ void registerTerminalScreenTests({
         when(() => files.resolveInitialDirectory(sftp))
             .thenAnswer((_) async => '/home/test');
         when(
-          () => files.ensureDirectoryExists(
+          () => files.ensureUploadDirectories(
             sftp,
-            any(),
+            parent: any(named: 'parent'),
+            directory: any(named: 'directory'),
             mode: any(named: 'mode'),
           ),
         ).thenAnswer((_) async {});
@@ -7482,6 +7483,7 @@ void registerTerminalScreenTests({
             remotePath: any(named: 'remotePath'),
             stream: any(named: 'stream'),
             applyPrivateMode: any(named: 'applyPrivateMode'),
+            expectNew: true,
             onProgress: any(named: 'onProgress'),
           ),
         ).thenAnswer((_) async {});
