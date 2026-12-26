@@ -549,13 +549,6 @@ func TestWheelGovernorHermesQueuesWheelInputWhileResolving(t *testing.T) {
 	processWheelProfileWait = 5 * time.Second
 	t.Cleanup(func() { processWheelProfileWait = 250 * time.Millisecond })
 	server, window, pty := newWheelTestWindow("hermes", true)
-	tui := newHermesTestTUI(1)
-	read := 0
-	receive := func() {
-		output := pty.String()
-		tui.receive(t, []byte(output[read:]), clock.now)
-		read = len(output)
-	}
 
 	// Keystrokes never wait.
 	if err := server.writeWindowData(window.id, []byte("ls"), false, false); err != nil {
@@ -565,7 +558,8 @@ func TestWheelGovernorHermesQueuesWheelInputWhileResolving(t *testing.T) {
 	if pty.String() != "ls" {
 		t.Fatalf("PTY input=%q, want the keystrokes at once", pty.String())
 	}
-	read = len(pty.String())
+	tui := newHermesTestTUI(1)
+	receive := clock.ptyReader(t, pty, tui.receive)
 
 	// A drag that starts before the resolution lands waits for it, even
 	// when its first report is split after ESC [.
@@ -601,13 +595,7 @@ func TestWheelGovernorHermesQueuesWheelInputWhileResolving(t *testing.T) {
 		receive()
 		requested--
 	}
-	for i := 0; i < len(clock.timers); i++ {
-		if timer := clock.timers[i]; timer.due.After(clock.now) {
-			clock.now = timer.due
-		}
-		clock.timers[i].action()
-		receive()
-	}
+	clock.settle(t, receive)
 	if tui.rows != requested || tui.enteredWheelMode {
 		t.Fatalf("moved %d rows, wheel mode %v; want %d and no wheel mode", tui.rows, tui.enteredWheelMode, requested)
 	}
@@ -717,12 +705,7 @@ func TestWheelGovernorHermesUsesResultLandingAsWaitExpires(t *testing.T) {
 	server, window, pty := newWheelTestWindow("hermes", true)
 	onWheelProfileWaitExpired = <-started
 	tui := newHermesTestTUI(1)
-	read := 0
-	receive := func() {
-		output := pty.String()
-		tui.receive(t, []byte(output[read:]), clock.now)
-		read = len(output)
-	}
+	receive := clock.ptyReader(t, pty, tui.receive)
 	write := func(data string) {
 		t.Helper()
 		if err := server.writeWindowData(window.id, []byte(data), false, false); err != nil {
@@ -736,17 +719,7 @@ func TestWheelGovernorHermesUsesResultLandingAsWaitExpires(t *testing.T) {
 		clock.now = clock.now.Add(16 * time.Millisecond)
 		write(wheelUp)
 	}
-	initialTimers := len(clock.timers)
-	for i := 0; i < len(clock.timers); i++ {
-		if i > initialTimers+12 {
-			t.Fatal("flush failed to settle debt")
-		}
-		if timer := clock.timers[i]; timer.due.After(clock.now) {
-			clock.now = timer.due
-		}
-		clock.timers[i].action()
-		receive()
-	}
+	clock.settle(t, receive)
 	if tui.rows != 1 || tui.enteredWheelMode {
 		t.Fatalf("moved %d rows, wheel mode %v; want 1 and no wheel mode", tui.rows, tui.enteredWheelMode)
 	}

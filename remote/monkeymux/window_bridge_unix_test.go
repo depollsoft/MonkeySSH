@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwd(t *testing.T) {
@@ -17,64 +16,13 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwd(t *testing.T) {
 	setTestHomeDir(t, home)
 	t.Setenv("SHELL", "/bin/sh")
 
-	binDir := filepath.Join(home, "bin")
-	if err := os.MkdirAll(binDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	workDir := filepath.Join(home, "project")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	logPath := filepath.Join(home, "launch.log")
-	claudePath := filepath.Join(binDir, "claude")
-	writeFakeClaudeBinary(t, claudePath, "1.0.0", logPath)
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	claudePath, logPath := installFakeClaude(t, home, "1.0.0")
 
-	origStart := startAcpBridgeForPromote
-	origArgs := nativeAcpWindowArguments
-	origStop := stopNativeAcpBridgeForWindow
-	t.Cleanup(func() {
-		startAcpBridgeForPromote = origStart
-		nativeAcpWindowArguments = origArgs
-		stopNativeAcpBridgeForWindow = origStop
-	})
-	const promotedBridgeID = "abcdef0123456789abcdef0123456789"
-	reqCtx, cancelReq := context.WithCancel(context.Background())
-	defer cancelReq()
-	var startedProviderID, startedCwd string
-	var startedBridge *acpBridge
-	startAcpBridgeForPromote = func(
-		startCtx context.Context,
-		providerID string,
-		provider string,
-		_ string,
-		cwd string,
-		configure func(*acpBridge),
-	) (*acpBridge, error) {
-		cancelReq()
-		if err := startCtx.Err(); err != nil {
-			t.Errorf("startAcpBridgeForPromote context canceled by caller disconnect: %v", err)
-		}
-		startedProviderID = providerID
-		startedCwd = cwd
-		bridge := &acpBridge{
-			id:         promotedBridgeID,
-			providerID: providerID,
-			provider:   provider,
-			cwd:        cwd,
-			state:      "running",
-			servedDone: make(chan struct{}),
-		}
-		if configure != nil {
-			configure(bridge)
-		}
-		startedBridge = bridge
-		return bridge, nil
-	}
-	nativeAcpWindowArguments = func(string) ([]string, error) {
-		return []string{"/bin/sh", "-c", "sleep 60"}, nil
-	}
-	stopNativeAcpBridgeForWindow = func(string) error { return nil }
+	start := stubBridgeForPromote(t, "/bin/sh", "-c", "sleep 60")
 
 	server := newMuxServer("promote-inplace")
 	t.Cleanup(server.close)
@@ -83,7 +31,6 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create w0: %v", err)
 	}
-	const sessionUUID = "11111111-1111-4111-8111-111111111111"
 	w1, err := server.createWindow(createWindowOptions{
 		name:                      "claude",
 		cwd:                       workDir,
@@ -91,7 +38,7 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwd(t *testing.T) {
 		pinned:                    true,
 		agentTool:                 "claude",
 		agentToolConfirmed:        true,
-		agentSessionID:            sessionUUID,
+		agentSessionID:            promotedSessionID,
 		agentSessionIdentityExact: true,
 	})
 	if err != nil {
@@ -104,70 +51,9 @@ func TestPromoteWindowToAcpPreservesWindowIDOrderPinAndCwd(t *testing.T) {
 	if err := server.selectWindow(w1.id); err != nil {
 		t.Fatalf("select w1: %v", err)
 	}
-	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
-		data, _ := os.ReadFile(logPath)
-		return strings.Contains(string(data), "1.0.0|")
-	}, func() {
-		t.Fatalf("timed out waiting for fake claude to start")
-	})
+	waitForLog(t, logPath, "1.0.0|")
 
-	promoted, bridgeID, tool, sessionID, err := server.promoteWindowToAcp(reqCtx, controlMessage{
-		ID:         "req-promote",
-		Type:       "promote_window_to_acp",
-		WindowID:   w1.id,
-		ProviderID: "builtin:claude-agent-acp",
-		Provider:   "Claude Code",
-		Command:    "claude-agent-acp",
-		Cwd:        workDir,
-	})
-	if err != nil {
-		t.Fatalf("promoteWindowToAcp failed: %v", err)
-	}
-	if promoted.id != w1.id {
-		t.Fatalf("promoted window ID = %q, want preserved %q", promoted.id, w1.id)
-	}
-	if bridgeID != promotedBridgeID || tool != "claude" || sessionID != sessionUUID {
-		t.Fatalf("promoted metadata = (%q, %q, %q), want (%q, claude, %q)",
-			bridgeID, tool, sessionID, promotedBridgeID, sessionUUID)
-	}
-	if startedProviderID != "builtin:claude-agent-acp" || startedCwd != workDir {
-		t.Fatalf("bridge started with (%q, %q), want (builtin:claude-agent-acp, %q)",
-			startedProviderID, startedCwd, workDir)
-	}
-	server.mu.Lock()
-	_, trackedInProcess := server.inProcessBridges[promotedBridgeID]
-	server.mu.Unlock()
-	if !trackedInProcess {
-		t.Fatalf("promoted bridge %q was not registered in server.inProcessBridges", promotedBridgeID)
-	}
-	if startedBridge == nil || startedBridge.resumeSessionID != sessionUUID {
-		t.Fatalf("promoted bridge resumeSessionID = %q, want %q", startedBridge.resumeSessionID, sessionUUID)
-	}
-
-	// Give the old process exit goroutine time to run and confirm it does NOT
-	// close the replacement window sharing the same @N ID.
-	time.Sleep(150 * time.Millisecond)
-
-	snaps := server.snapshots()
-	if len(snaps) != 3 {
-		t.Fatalf("window count = %d, want 3", len(snaps))
-	}
-	if snaps[0].ID != w0.id || snaps[1].ID != w1.id || snaps[2].ID != w2.id {
-		t.Fatalf("window order = [%s, %s, %s], want [%s, %s, %s]",
-			snaps[0].ID, snaps[1].ID, snaps[2].ID, w0.id, w1.id, w2.id)
-	}
-	if !snaps[1].Pinned || !snaps[1].Active || snaps[1].Index != 1 {
-		t.Fatalf("promoted snapshot = %+v, want pinned=true active=true index=1", snaps[1])
-	}
-	if snaps[1].NativeAcpBridgeID != promotedBridgeID || snaps[1].NativeAcpProviderID != "builtin:claude-agent-acp" {
-		t.Fatalf("promoted ACP fields = (%q, %q)", snaps[1].NativeAcpBridgeID, snaps[1].NativeAcpProviderID)
-	}
-	if snaps[1].NativeAcpSessionID != sessionUUID {
-		t.Fatalf("promoted NativeAcpSessionID = %q, want %q", snaps[1].NativeAcpSessionID, sessionUUID)
-	}
-	if normalizedMetadataPath(snaps[1].CurrentPath) != normalizedMetadataPath(workDir) {
-		t.Fatalf("promoted cwd = %q, want %q", snaps[1].CurrentPath, workDir)
-	}
+	promoteClaudeWindow(t, server, start, workDir, w0, w1, w2)
 }
 
 func TestPromoteWindowToAcpRejectsUnverifiedAndMismatchedProvider(t *testing.T) {
@@ -175,14 +61,7 @@ func TestPromoteWindowToAcpRejectsUnverifiedAndMismatchedProvider(t *testing.T) 
 	setTestHomeDir(t, home)
 	t.Setenv("SHELL", "/bin/sh")
 
-	binDir := filepath.Join(home, "bin")
-	if err := os.MkdirAll(binDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	logPath := filepath.Join(home, "launch.log")
-	claudePath := filepath.Join(binDir, "claude")
-	writeFakeClaudeBinary(t, claudePath, "1.0.0", logPath)
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	claudePath, logPath := installFakeClaude(t, home, "1.0.0")
 
 	server := newMuxServer("promote-guards")
 	t.Cleanup(server.close)
@@ -199,12 +78,7 @@ func TestPromoteWindowToAcpRejectsUnverifiedAndMismatchedProvider(t *testing.T) 
 	if err != nil {
 		t.Fatalf("create unverified window: %v", err)
 	}
-	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
-		data, _ := os.ReadFile(logPath)
-		return strings.Contains(string(data), "1.0.0|")
-	}, func() {
-		t.Fatalf("timed out waiting for fake claude")
-	})
+	waitForLog(t, logPath, "1.0.0|")
 
 	if _, _, _, _, err := server.promoteWindowToAcp(context.Background(), controlMessage{
 		ID:         "req-unverified",
@@ -271,18 +145,11 @@ func TestDemoteAcpWindowToTerminalPreservesWindowIDOrderPinAndCwd(t *testing.T) 
 	setTestHomeDir(t, home)
 	t.Setenv("SHELL", "/bin/sh")
 
-	binDir := filepath.Join(home, "bin")
-	if err := os.MkdirAll(binDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	workDir := filepath.Join(home, "repo")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	logPath := filepath.Join(home, "demote.log")
-	claudePath := filepath.Join(binDir, "claude")
-	writeFakeClaudeBinary(t, claudePath, "2.0.0", logPath)
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, logPath := installFakeClaude(t, home, "2.0.0")
 
 	origStop := stopNativeAcpBridgeIfIdleForDemote
 	t.Cleanup(func() { stopNativeAcpBridgeIfIdleForDemote = origStop })
@@ -361,14 +228,7 @@ func TestDemoteAcpWindowToTerminalPreservesWindowIDOrderPinAndCwd(t *testing.T) 
 		t.Fatalf("demoted agent snapshot = %+v", snaps[1])
 	}
 
-	waitUntil(t, 5*time.Second, 20*time.Millisecond, func() bool {
-		data, _ := os.ReadFile(logPath)
-		text := string(data)
-		return strings.Contains(text, "2.0.0|") && strings.Contains(text, "--resume "+parentSessionUUID)
-	}, func() {
-		data, _ := os.ReadFile(logPath)
-		t.Fatalf("timed out waiting for demoted claude --resume; log=%q", string(data))
-	})
+	waitForLog(t, logPath, "2.0.0|", "--resume "+parentSessionUUID)
 }
 
 func TestDemoteAcpWindowRejectsNonResumableAgentWithoutStoppingBridge(t *testing.T) {

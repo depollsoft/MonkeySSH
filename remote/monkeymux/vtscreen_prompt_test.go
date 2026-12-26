@@ -97,6 +97,14 @@ func runSemanticParityCase(c semanticParityCase) *terminalScreen {
 	return s
 }
 
+// requireSameDump fails with problem and both dumps when they differ.
+func requireSameDump(t testing.TB, problem string, got, want []string) {
+	t.Helper()
+	if got, want := strings.Join(got, "\n"), strings.Join(want, "\n"); got != want {
+		t.Fatalf("%s\n got:\n%s\nwant:\n%s", problem, got, want)
+	}
+}
+
 // TestSemanticPromptParityWithClient runs the cases the client's
 // semantic_prompt_parity_test.dart runs and expects the same marks, cell
 // contents, scrollback and prompt state.
@@ -112,11 +120,7 @@ func TestSemanticPromptParityWithClient(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.Name, func(t *testing.T) {
-			got := dumpSemanticPrompt(runSemanticParityCase(c))
-			if strings.Join(got, "\n") != strings.Join(c.Expect, "\n") {
-				t.Fatalf("model differs from the client\n got:\n%s\nwant:\n%s",
-					strings.Join(got, "\n"), strings.Join(c.Expect, "\n"))
-			}
+			requireSameDump(t, "model differs from the client", dumpSemanticPrompt(runSemanticParityCase(c)), c.Expect)
 			if c.Frame == "" {
 				return
 			}
@@ -129,10 +133,7 @@ func TestSemanticPromptParityWithClient(t *testing.T) {
 			replica := newTerminalScreen(c.Size[0], c.Size[1])
 			replica.Write([]byte(c.Frame))
 			runSemanticParitySteps(replica, c, c.ReplayAfter, len(c.Steps))
-			if got := dumpSemanticPrompt(replica); strings.Join(got, "\n") != strings.Join(c.Expect, "\n") {
-				t.Fatalf("a model painted from the frame differs\n got:\n%s\nwant:\n%s",
-					strings.Join(got, "\n"), strings.Join(c.Expect, "\n"))
-			}
+			requireSameDump(t, "a model painted from the frame differs", dumpSemanticPrompt(replica), c.Expect)
 		})
 	}
 }
@@ -275,10 +276,7 @@ func TestRenderFrameReemitsTheCurrentPromptMarks(t *testing.T) {
 			s := newTerminalScreen(c.size[0], c.size[1])
 			s.Write([]byte(osc133("C") + "out\r\n" + osc133("D;0") + c.output))
 			want := dumpSemanticPrompt(s)
-			got := dumpSemanticPrompt(replayFrame(s))
-			if strings.Join(got, "\n") != strings.Join(want, "\n") {
-				t.Fatalf("frame lost the prompt\n got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-			}
+			requireSameDump(t, "frame lost the prompt", dumpSemanticPrompt(replayFrame(s)), want)
 		})
 	}
 }
@@ -294,10 +292,7 @@ func TestRenderFrameKeepsInputRestoredFromScrollback(t *testing.T) {
 		t.Fatalf("restored row cell content = %d, want input", got)
 	}
 	want := dumpSemanticPrompt(s)
-	got := dumpSemanticPrompt(replayFrame(s))
-	if strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("frame lost the restored input\n got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
+	requireSameDump(t, "frame lost the restored input", dumpSemanticPrompt(replayFrame(s)), want)
 }
 
 // A frame carries the marks and cell contents of every prompt in what it
@@ -326,18 +321,14 @@ func TestRenderFrameCarriesEveryPrompt(t *testing.T) {
 			s.Write([]byte(c.output))
 			want := dumpSemanticPrompt(s)
 			replica := replayFrame(s)
-			if got := dumpSemanticPrompt(replica); strings.Join(got, "\n") != strings.Join(want, "\n") {
-				t.Fatalf("frame lost marks\n got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-			}
+			requireSameDump(t, "frame lost marks", dumpSemanticPrompt(replica), want)
 			if got, want := replica.shell, s.shell; got != want {
 				t.Fatalf("shell state %+v, want %+v", got, want)
 			}
 			if s.altActive {
 				replica.Write([]byte("\x1b[?1049l"))
 				s.Write([]byte("\x1b[?1049l"))
-				if got, want := dumpSemanticPrompt(replica), dumpSemanticPrompt(s); strings.Join(got, "\n") != strings.Join(want, "\n") {
-					t.Fatalf("main screen behind the frame lost marks\n got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-				}
+				requireSameDump(t, "main screen behind the frame lost marks", dumpSemanticPrompt(replica), dumpSemanticPrompt(s))
 			}
 		})
 	}
@@ -589,9 +580,7 @@ func TestRenderFrameStartsACommandOnItsInputRow(t *testing.T) {
 				t.Fatalf("the command does not start on its input row: %q", replay)
 			}
 			want := dumpSemanticPrompt(s)
-			if got := dumpSemanticPrompt(replayFrame(s)); strings.Join(got, "\n") != strings.Join(want, "\n") {
-				t.Fatalf("frame lost marks\n got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-			}
+			requireSameDump(t, "frame lost marks", dumpSemanticPrompt(replayFrame(s)), want)
 		})
 	}
 }
@@ -629,9 +618,7 @@ func TestRenderFrameStartsTheRunningCommandAfterEarlierOnes(t *testing.T) {
 			if !strings.Contains(replay, c.want) {
 				t.Fatalf("the running command does not start after its input: %q", replay)
 			}
-			if got, want := dumpSemanticPrompt(replayFrame(s)), dumpSemanticPrompt(s); strings.Join(got, "\n") != strings.Join(want, "\n") {
-				t.Fatalf("frame lost marks\n got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-			}
+			requireSameDump(t, "frame lost marks", dumpSemanticPrompt(replayFrame(s)), dumpSemanticPrompt(s))
 		})
 	}
 }
@@ -653,9 +640,7 @@ func TestRenderFrameKeepsTheCommandMarkWithTheCursorOnItsInput(t *testing.T) {
 	}
 	want := dumpSemanticPrompt(s)
 	want[0] = strings.TrimSuffix(want[0], "i") + "o"
-	if got := dumpSemanticPrompt(replayFrame(s)); strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("frame lost marks\n got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
+	requireSameDump(t, "frame lost marks", dumpSemanticPrompt(replayFrame(s)), want)
 }
 
 // However the frame paints the running command's screen, the app ends at
@@ -701,9 +686,7 @@ func TestRenderFrameKeepsTheCommandRunning(t *testing.T) {
 			if c.mark != "" && strings.Count(replay, osc133("C")) != strings.Count(replay, c.mark+osc133("C")) {
 				t.Fatalf("a C lands off the command's row: %q", replay)
 			}
-			if got, want := dumpSemanticPrompt(replayFrame(s)), dumpSemanticPrompt(s); strings.Join(got, "\n") != strings.Join(want, "\n") {
-				t.Fatalf("frame lost marks\n got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-			}
+			requireSameDump(t, "frame lost marks", dumpSemanticPrompt(replayFrame(s)), dumpSemanticPrompt(s))
 		})
 	}
 }

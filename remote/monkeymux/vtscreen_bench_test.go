@@ -28,34 +28,26 @@ func benchTUIFrames(width, height, n int) []byte {
 	return b.Bytes()
 }
 
-func BenchmarkVTScreenWriteTranscript(b *testing.B) {
-	data := benchTranscript(1 << 20)
+func benchWrite(b *testing.B, data []byte) {
+	b.Helper()
 	b.SetBytes(int64(len(data)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		s := newTerminalScreen(80, 24)
 		s.Write(data)
 	}
+}
+
+func BenchmarkVTScreenWriteTranscript(b *testing.B) {
+	benchWrite(b, benchTranscript(1<<20))
 }
 
 func BenchmarkVTScreenWriteTUI(b *testing.B) {
-	data := benchTUIFrames(80, 24, 1<<20)
-	b.SetBytes(int64(len(data)))
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		s := newTerminalScreen(80, 24)
-		s.Write(data)
-	}
+	benchWrite(b, benchTUIFrames(80, 24, 1<<20))
 }
 
 func BenchmarkVTScreenWritePlainCat(b *testing.B) {
-	data := bytes.Repeat([]byte(strings.Repeat("x", 79)+"\r\n"), 1<<20/81)
-	b.SetBytes(int64(len(data)))
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		s := newTerminalScreen(80, 24)
-		s.Write(data)
-	}
+	benchWrite(b, bytes.Repeat([]byte(strings.Repeat("x", 79)+"\r\n"), 1<<20/81))
 }
 
 func BenchmarkVTScreenRenderFrame(b *testing.B) {

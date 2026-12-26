@@ -332,3 +332,131 @@ func TestWriteAttachOutputIfActiveForWindowSkipsReplacedInstance(t *testing.T) {
 
 	waitForRecordedOutput(t, attach, "FRESH")
 }
+
+const (
+	promotedBridgeID  = "abcdef0123456789abcdef0123456789"
+	promotedSessionID = "11111111-1111-4111-8111-111111111111"
+)
+
+// promotedBridgeStart records the bridge that a promotion started.
+type promotedBridgeStart struct {
+	// requestCtx ends as the bridge starts, as when the caller disconnects.
+	requestCtx context.Context
+
+	providerID string
+	cwd        string
+	bridge     *acpBridge
+}
+
+// stubBridgeForPromote makes a promotion start a fake bridge and run
+// windowArgs in the promoted window.
+func stubBridgeForPromote(t testing.TB, windowArgs ...string) *promotedBridgeStart {
+	t.Helper()
+	origStart := startAcpBridgeForPromote
+	origArgs := nativeAcpWindowArguments
+	origStop := stopNativeAcpBridgeForWindow
+	t.Cleanup(func() {
+		startAcpBridgeForPromote = origStart
+		nativeAcpWindowArguments = origArgs
+		stopNativeAcpBridgeForWindow = origStop
+	})
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	t.Cleanup(cancelRequest)
+	start := &promotedBridgeStart{requestCtx: requestCtx}
+	startAcpBridgeForPromote = func(
+		startCtx context.Context,
+		providerID string,
+		provider string,
+		_ string,
+		cwd string,
+		configure func(*acpBridge),
+	) (*acpBridge, error) {
+		cancelRequest()
+		if err := startCtx.Err(); err != nil {
+			t.Errorf("startAcpBridgeForPromote context canceled by caller disconnect: %v", err)
+		}
+		start.providerID = providerID
+		start.cwd = cwd
+		start.bridge = &acpBridge{
+			id:         promotedBridgeID,
+			providerID: providerID,
+			provider:   provider,
+			cwd:        cwd,
+			state:      "running",
+			servedDone: make(chan struct{}),
+		}
+		if configure != nil {
+			configure(start.bridge)
+		}
+		return start.bridge, nil
+	}
+	nativeAcpWindowArguments = func(string) ([]string, error) { return windowArgs, nil }
+	stopNativeAcpBridgeForWindow = func(string) error { return nil }
+	return start
+}
+
+// promoteClaudeWindow promotes w1, the pinned and active Claude window between
+// w0 and w2, and checks that the native window keeps its ID, place, pin,
+// session and directory.
+func promoteClaudeWindow(
+	t testing.TB, server *muxServer, start *promotedBridgeStart, workDir string, w0, w1, w2 *muxWindow,
+) {
+	t.Helper()
+	promoted, bridgeID, tool, sessionID, err := server.promoteWindowToAcp(start.requestCtx, controlMessage{
+		ID:         "req-promote",
+		Type:       "promote_window_to_acp",
+		WindowID:   w1.id,
+		ProviderID: "builtin:claude-agent-acp",
+		Provider:   "Claude Code",
+		Command:    "claude-agent-acp",
+		Cwd:        workDir,
+	})
+	if err != nil {
+		t.Fatalf("promoteWindowToAcp failed: %v", err)
+	}
+	if promoted.id != w1.id {
+		t.Fatalf("promoted window ID = %q, want preserved %q", promoted.id, w1.id)
+	}
+	if bridgeID != promotedBridgeID || tool != "claude" || sessionID != promotedSessionID {
+		t.Fatalf("promoted metadata = (%q, %q, %q), want (%q, claude, %q)",
+			bridgeID, tool, sessionID, promotedBridgeID, promotedSessionID)
+	}
+	if start.providerID != "builtin:claude-agent-acp" || start.cwd != workDir {
+		t.Fatalf("bridge started with (%q, %q), want (builtin:claude-agent-acp, %q)",
+			start.providerID, start.cwd, workDir)
+	}
+	server.mu.Lock()
+	_, trackedInProcess := server.inProcessBridges[promotedBridgeID]
+	server.mu.Unlock()
+	if !trackedInProcess {
+		t.Fatalf("promoted bridge %q was not registered in server.inProcessBridges", promotedBridgeID)
+	}
+	if start.bridge == nil || start.bridge.resumeSessionID != promotedSessionID {
+		t.Fatalf("promoted bridge resumeSessionID = %q, want %q", start.bridge.resumeSessionID, promotedSessionID)
+	}
+
+	// Give the old process exit goroutine time to run and confirm it does NOT
+	// close the replacement window sharing the same @N ID.
+	time.Sleep(150 * time.Millisecond)
+
+	snaps := server.snapshots()
+	if len(snaps) != 3 {
+		t.Fatalf("window count = %d, want 3", len(snaps))
+	}
+	if snaps[0].ID != w0.id || snaps[1].ID != w1.id || snaps[2].ID != w2.id {
+		t.Fatalf("window order = [%s, %s, %s], want [%s, %s, %s]",
+			snaps[0].ID, snaps[1].ID, snaps[2].ID, w0.id, w1.id, w2.id)
+	}
+	if !snaps[1].Pinned || !snaps[1].Active || snaps[1].Index != 1 {
+		t.Fatalf("promoted snapshot = %+v, want pinned=true active=true index=1", snaps[1])
+	}
+	if snaps[1].NativeAcpBridgeID != promotedBridgeID || snaps[1].NativeAcpProviderID != "builtin:claude-agent-acp" {
+		t.Fatalf("promoted ACP fields = (%q, %q)", snaps[1].NativeAcpBridgeID, snaps[1].NativeAcpProviderID)
+	}
+	if snaps[1].NativeAcpSessionID != promotedSessionID {
+		t.Fatalf("promoted NativeAcpSessionID = %q, want %q", snaps[1].NativeAcpSessionID, promotedSessionID)
+	}
+	if normalizedMetadataPath(snaps[1].CurrentPath) != normalizedMetadataPath(workDir) {
+		t.Fatalf("promoted cwd = %q, want %q", snaps[1].CurrentPath, workDir)
+	}
+}
