@@ -1407,6 +1407,41 @@ void main() {
         await settle();
         expect(describe(subagents().single.entries.single), 'Visible');
         expect(rowsOf(view()).where((row) => row == 'Prompt 20'), hasLength(1));
+        liveTurn();
+        expect(describe(subagents().single.entries.single), 'Visible');
+        expect(rowsOf(view()).last, 'Answer 25');
+      },
+    );
+
+    test(
+      'a full live buffer keeps the order of rows overlapping a page',
+      () async {
+        start(
+          turns: 20,
+          liveTurns: 68,
+          liveMaxEntries: 202,
+          then: (host) {
+            host.addSubagentAnswer(title: 'Scout', answer: 'Visible');
+            for (var i = 0; i < 67; i++) {
+              host.addTurn();
+            }
+          },
+        );
+        // The anchor skips the first ten live rows to survive a trim.
+        final tail = rowsOf(view());
+        expect(tail.first, 'AcpSubagentTranscriptEntry');
+        await settle();
+        reads('Prompt 20', nearStart: true);
+        await settle();
+        expect(rowsOf(view()), hasLength(greaterThan(tail.length)));
+        for (var i = 0; i < 6; i++) {
+          if (i > 0) liveTurn();
+          final rows = rowsOf(view());
+          expect(rows.skip(rows.indexOf(tail.first)), [
+            ...tail,
+            ...turns(87, 87 + i),
+          ]);
+        }
       },
     );
 

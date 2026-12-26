@@ -146,8 +146,9 @@ class AcpChatHistory extends ChangeNotifier {
   /// Whether what follows the pages is the live timeline.
   var _joined = true;
 
-  /// Order of the first live entry after the pages. While it is set, what the
-  /// live timeline drops from there on moves to [_dropped].
+  /// Order of the first live entry after the pages. While it is set,
+  /// [_dropped] keeps trimmed child updates from before the join, then
+  /// everything from the join onward.
   int? _liveFrom;
   final _dropped = <domain.AcpTimelineEntry>[];
 
@@ -475,6 +476,9 @@ class AcpChatHistory extends ChangeNotifier {
 
   var _promptsWithIndex = 0;
 
+  static bool _isChildUpdate(domain.AcpTimelineEntry entry) =>
+      domain.acpTimelineEntryOwner(entry) != null;
+
   /// Keeps what the live timeline dropped since [previous] from between the
   /// pages and what is left of it.
   void _keepDropped(
@@ -489,6 +493,7 @@ class AcpChatHistory extends ChangeNotifier {
     final start = previous.indexWhere((entry) => entry.order == from);
     // What came in between was dropped too.
     if (gone < 0 || start < 0) return _liveReplaced();
+    _dropped.addAll(previous.take(math.min(start, gone)).where(_isChildUpdate));
     if (start < gone) {
       _dropped.addAll(previous.getRange(start, gone));
       _liveFrom = first.order;
@@ -976,6 +981,7 @@ class AcpChatHistory extends ChangeNotifier {
     }
     var entries = _paged;
     final livePlaces = _atStart && !startsMidway ? null : <int>{};
+    final overlap = <int>{};
     if (_joined) {
       final start = math.max(
         0,
@@ -983,20 +989,21 @@ class AcpChatHistory extends ChangeNotifier {
       );
       // The join point belongs to the main conversation. A child update
       // before it may still be visible even if its launch isn't on a page.
-      final prefix = live.entries
-          .take(start)
-          .where((entry) => domain.acpTimelineEntryOwner(entry) != null);
+      final prefix = live.entries.take(start).where(_isChildUpdate);
       entries = _goneOn(
         _paged,
         _pagedPlaces,
-        prefix.followedBy(_dropped).followedBy(live.entries.skip(start)),
+        _dropped.followedBy(prefix).followedBy(live.entries.skip(start)),
         livePlaces: livePlaces,
+        overlap: overlap,
       );
     }
     final shown = session.copyWith(
       timeline: _timelineOf(
         _pages,
-        livePlaces == null ? entries : _withOwnersHere(entries, livePlaces),
+        livePlaces == null
+            ? entries
+            : _withOwnersHere(entries, livePlaces, overlap),
         live: live,
         cursors: _cursorsWith(live.cursors),
         queuedPrompts: _joined ? live.queuedPrompts : const [],
@@ -1046,6 +1053,7 @@ class AcpChatHistory extends ChangeNotifier {
     Map<Object, int> places,
     Iterable<domain.AcpTimelineEntry> since, {
     Set<int>? livePlaces,
+    Set<int>? overlap,
   }) {
     bool isOwnMessage(domain.AcpTimelineEntry entry) =>
         entry is domain.AcpMessageEntry &&
@@ -1057,13 +1065,18 @@ class AcpChatHistory extends ChangeNotifier {
     final entries = List.of(paged);
     final placesSince = <Object, int>{};
     var lastPrompt = paged.lastIndexWhere(isPrompt);
+    // The join always starts with a main-chat entry. Child updates before
+    // it overlap the page itself, so retain their order among its replies.
+    var beforeJoin = overlap != null;
     for (final entry in since) {
+      if (beforeJoin && !_isChildUpdate(entry)) beforeJoin = false;
       final identity = domain.acpTimelineEntryIdentity(entry);
       final place = placesSince[identity] ?? places[identity];
       // The agent can use the ID of a message of its own again, for another
       // one after the next prompt.
       if (place != null && (place >= lastPrompt || !isOwnMessage(entry))) {
         // What came since the page did belongs where the entry began.
+        if (beforeJoin && place < paged.length) overlap?.add(place);
         livePlaces?.add(place);
         entries[place] = _continued(entries[place], entry);
         continue;
@@ -1173,6 +1186,7 @@ class AcpChatHistory extends ChangeNotifier {
   List<domain.AcpTimelineEntry> _withOwnersHere(
     List<domain.AcpTimelineEntry> entries,
     Set<int> livePlaces,
+    Set<int> overlap,
   ) {
     final owners = <String, String?>{
       for (final entry in entries)
@@ -1205,10 +1219,12 @@ class AcpChatHistory extends ChangeNotifier {
     }
 
     return [
-      for (final entry in entries.take(_paged.length))
-        if (isHere(entry)) entry,
+      for (var i = 0; i < _paged.length; i++)
+        if (overlap.contains(i) || isHere(entries[i])) entries[i],
       for (final place in livePlaces)
-        if (place >= _paged.length || !isHere(entries[place])) entries[place],
+        if (place >= _paged.length ||
+            (!overlap.contains(place) && !isHere(entries[place])))
+          entries[place],
     ];
   }
 
