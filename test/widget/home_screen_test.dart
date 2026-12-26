@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
@@ -301,25 +302,101 @@ typedef _DuoPose = ({
   List<DisplayFeature> features,
 });
 
-SshSession _badgeSession({int hostId = 1}) => SshSession(
-  connectionId: 7,
+SshSession _badgeSession({
+  int hostId = 1,
+  int connectionId = 7,
+  MockSshClient? client,
+}) => SshSession(
+  connectionId: connectionId,
   hostId: hostId,
-  client: MockSshClient(),
-  config: buildActiveConnection(connectionId: 7, hostId: hostId).config,
+  client: client ?? MockSshClient(),
+  config: buildActiveConnection(
+    connectionId: connectionId,
+    hostId: hostId,
+  ).config,
+);
+
+/// A Pro user on [host] with [session] open.
+List<Override> _aiSessionsOverrides(
+  Host host,
+  SshSession session,
+  TmuxService tmuxService,
+  AgentSessionDiscoveryService discoveryService, [
+  MonkeyMuxService? monkeyMuxService,
+]) {
+  final monetizationService = createMockMonetizationService(
+    state: proMonetizationState,
+  );
+  when(() => monetizationService.states)
+      .thenAnswer((_) => Stream.value(proMonetizationState));
+  when(monetizationService.initialize).thenAnswer((_) => Future<void>.value());
+  when(() => monetizationService.canUseFeature(any()))
+      .thenAnswer((_) async => true);
+  return [
+    monetizationServiceProvider.overrideWithValue(monetizationService),
+    monetizationStateProvider.overrideWith(
+      (ref) => Stream.value(proMonetizationState),
+    ),
+    activeSessionsProvider.overrideWith(
+      () => MutableActiveSessionsNotifier(
+        initialConnections: [
+          buildActiveConnection(
+            connectionId: session.connectionId,
+            hostId: host.id,
+          ),
+        ],
+        initialSessions: [session],
+      ),
+    ),
+    allHostsProvider.overrideWith((ref) => Stream.value([host])),
+    tmuxServiceProvider.overrideWithValue(tmuxService),
+    if (monkeyMuxService != null)
+      monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+    agentSessionDiscoveryServiceProvider.overrideWithValue(discoveryService),
+  ];
+}
+
+/// Finds [codexSession] when asked for Codex, and nothing for other tools.
+void _stubCodexSession(
+  AgentSessionDiscoveryService discoveryService,
+  SshSession session,
+  ToolSessionInfo codexSession,
+) {
+  when(
+    () => discoveryService.discoverSessionsStream(
+      session,
+      workingDirectory: any(named: 'workingDirectory'),
+      maxPerTool: any(named: 'maxPerTool'),
+      toolName: any(named: 'toolName'),
+      tools: any(named: 'tools'),
+    ),
+  ).thenAnswer((invocation) {
+    final toolName = invocation.namedArguments[#toolName] as String?;
+    return Stream<DiscoveredSessionsResult>.value(
+      DiscoveredSessionsResult(
+        sessions: toolName == 'Codex' ? [codexSession] : const [],
+        attemptedTools: [?toolName],
+      ),
+    );
+  });
+}
+
+const _livePiWindow = TmuxWindow(
+  index: 0,
+  name: 'pi',
+  isActive: true,
+  currentCommand: 'pi',
+  currentPath: '/home/dev/project',
+  agentTool: AgentLaunchTool.pi,
+  activeAgentSessionId: 'pi-live-99',
+  activeAgentSessionConfidence: AgentSessionConfidence.high,
+  agentSessionTitle: 'Live Pi work',
 );
 
 TerminalPreviewSnapshot _buildStyledPreviewSnapshot() {
   final terminal = Terminal(maxLines: 100)..write('\x1b[31mready\x1b[0m');
   return SshSession.buildTerminalPreviewSnapshot(terminal)!;
 }
-
-const _proMonetizationState = MonetizationState(
-  billingAvailability: MonetizationBillingAvailability.available,
-  entitlements: MonetizationEntitlements.pro(),
-  offers: [],
-  debugUnlockAvailable: false,
-  debugUnlocked: false,
-);
 
 void main() {
   setUpAll(() {
@@ -415,7 +492,7 @@ void main() {
         when(createPayload)
             .thenAnswer((_) async => throw FormatException(message));
         final billing = MockMonetizationService();
-        when(() => billing.currentState).thenReturn(_proMonetizationState);
+        when(() => billing.currentState).thenReturn(proMonetizationState);
         when(
           () => billing.canUseFeature(MonetizationFeature.encryptedTransfers),
         ).thenAnswer((_) async => true);
@@ -437,7 +514,7 @@ void main() {
                 ),
                 monetizationServiceProvider.overrideWithValue(billing),
                 monetizationStateProvider.overrideWith(
-                  (ref) => Stream.value(_proMonetizationState),
+                  (ref) => Stream.value(proMonetizationState),
                 ),
               ],
             ),
@@ -3377,7 +3454,6 @@ void main() {
       );
       final tmuxService = MockTmuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
-      final monetizationService = MockMonetizationService();
 
       final host = _buildHost(
         id: 1,
@@ -3386,12 +3462,6 @@ void main() {
         tmuxSessionName: 'work',
       );
       final session = _badgeSession(hostId: host.id);
-      final sessionsNotifier = MutableActiveSessionsNotifier(
-        initialConnections: [
-          buildActiveConnection(connectionId: 7, hostId: host.id),
-        ],
-        initialSessions: [session],
-      );
       const codexSession = ToolSessionInfo(
         toolName: 'Codex',
         sessionId: 'codex-session',
@@ -3399,14 +3469,6 @@ void main() {
         summary: 'Resume codex work',
       );
 
-      when(() => monetizationService.currentState)
-          .thenReturn(_proMonetizationState);
-      when(() => monetizationService.states)
-          .thenAnswer((_) => Stream.value(_proMonetizationState));
-      when(monetizationService.initialize)
-          .thenAnswer((_) => Future<void>.value());
-      when(() => monetizationService.canUseFeature(any()))
-          .thenAnswer((_) async => true);
       when(() => tmuxService.watchWindowChanges(session, 'work'))
           .thenAnswer((_) => _idleWindowChanges());
       when(() => tmuxService.listWindows(session, 'work')).thenAnswer(
@@ -3427,25 +3489,7 @@ void main() {
       when(
         () => tmuxService.detectInstalledAgentTools(session),
       ).thenAnswer((_) async => const <AgentLaunchTool>{AgentLaunchTool.codex});
-      when(
-        () => discoveryService.discoverSessionsStream(
-          session,
-          workingDirectory: any(named: 'workingDirectory'),
-          maxPerTool: any(named: 'maxPerTool'),
-          toolName: any(named: 'toolName'),
-          tools: any(named: 'tools'),
-        ),
-      ).thenAnswer((invocation) {
-        final toolName = invocation.namedArguments[#toolName] as String?;
-        return Stream<DiscoveredSessionsResult>.value(
-          DiscoveredSessionsResult(
-            sessions: toolName == 'Codex'
-                ? const <ToolSessionInfo>[codexSession]
-                : const <ToolSessionInfo>[],
-            attemptedTools: toolName == null ? const <String>[] : [toolName],
-          ),
-        );
-      });
+      _stubCodexSession(discoveryService, session, codexSession);
       when(
         () => discoveryService.buildResumeCommand(
           codexSession,
@@ -3458,14 +3502,10 @@ void main() {
           db: db,
           overrides: [
             settingsServiceProvider.overrideWithValue(settingsService),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
-            ),
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith((ref) => Stream.value([host])),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            agentSessionDiscoveryServiceProvider.overrideWithValue(
+            ..._aiSessionsOverrides(
+              host,
+              session,
+              tmuxService,
               discoveryService,
             ),
           ],
@@ -3524,10 +3564,8 @@ void main() {
     tester,
   ) async {
     final db = openTestDatabase();
-    final settingsService = SettingsService(db);
     final tmuxService = MockTmuxService();
     final discoveryService = MockAgentSessionDiscoveryService();
-    final monetizationService = MockMonetizationService();
 
     final host = _buildHost(
       id: 1,
@@ -3538,18 +3576,7 @@ void main() {
     final client = MockSshClient();
     when(() => client.remoteVersion)
         .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-    final session = SshSession(
-      connectionId: 7,
-      hostId: host.id,
-      client: client,
-      config: buildActiveConnection(connectionId: 7, hostId: host.id).config,
-    );
-    final sessionsNotifier = MutableActiveSessionsNotifier(
-      initialConnections: [
-        buildActiveConnection(connectionId: 7, hostId: host.id),
-      ],
-      initialSessions: [session],
-    );
+    final session = _badgeSession(hostId: host.id, client: client);
     const codexSession = ToolSessionInfo(
       toolName: 'Codex',
       sessionId: 'win-codex-session',
@@ -3557,14 +3584,6 @@ void main() {
       summary: 'Resume Windows codex work',
     );
 
-    when(() => monetizationService.currentState)
-        .thenReturn(_proMonetizationState);
-    when(() => monetizationService.states)
-        .thenAnswer((_) => Stream.value(_proMonetizationState));
-    when(monetizationService.initialize)
-        .thenAnswer((_) => Future<void>.value());
-    when(() => monetizationService.canUseFeature(any()))
-        .thenAnswer((_) async => true);
     when(() => tmuxService.watchWindowChanges(session, 'work'))
         .thenAnswer((_) => _idleWindowChanges());
     when(() => tmuxService.listWindows(session, 'work')).thenAnswer(
@@ -3585,25 +3604,7 @@ void main() {
     when(
       () => tmuxService.detectInstalledAgentTools(session),
     ).thenAnswer((_) async => const <AgentLaunchTool>{AgentLaunchTool.codex});
-    when(
-      () => discoveryService.discoverSessionsStream(
-        session,
-        workingDirectory: any(named: 'workingDirectory'),
-        maxPerTool: any(named: 'maxPerTool'),
-        toolName: any(named: 'toolName'),
-        tools: any(named: 'tools'),
-      ),
-    ).thenAnswer((invocation) {
-      final toolName = invocation.namedArguments[#toolName] as String?;
-      return Stream<DiscoveredSessionsResult>.value(
-        DiscoveredSessionsResult(
-          sessions: toolName == 'Codex'
-              ? const <ToolSessionInfo>[codexSession]
-              : const <ToolSessionInfo>[],
-          attemptedTools: toolName == null ? const <String>[] : [toolName],
-        ),
-      );
-    });
+    _stubCodexSession(discoveryService, session, codexSession);
     when(
       () => discoveryService.buildResumeCommand(
         codexSession,
@@ -3615,19 +3616,12 @@ void main() {
     await tester.pumpWidget(
       buildMobileHomeScreen(
         db: db,
-        overrides: [
-          settingsServiceProvider.overrideWithValue(settingsService),
-          monetizationServiceProvider.overrideWithValue(monetizationService),
-          monetizationStateProvider.overrideWith(
-            (ref) => Stream.value(_proMonetizationState),
-          ),
-          activeSessionsProvider.overrideWith(() => sessionsNotifier),
-          allHostsProvider.overrideWith((ref) => Stream.value([host])),
-          tmuxServiceProvider.overrideWithValue(tmuxService),
-          agentSessionDiscoveryServiceProvider.overrideWithValue(
-            discoveryService,
-          ),
-        ],
+        overrides: _aiSessionsOverrides(
+          host,
+          session,
+          tmuxService,
+          discoveryService,
+        ),
       ),
     );
     await tester.pump();
@@ -3675,10 +3669,8 @@ void main() {
     'Connections tab AI Sessions shows only installed resumable agents and retries after failure',
     (tester) async {
       final db = openTestDatabase();
-      final settingsService = SettingsService(db);
       final tmuxService = MockTmuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
-      final monetizationService = MockMonetizationService();
 
       final host = _buildHost(
         id: 1,
@@ -3686,27 +3678,8 @@ void main() {
         sortOrder: 0,
         tmuxSessionName: 'work',
       );
-      final session = SshSession(
-        connectionId: 9,
-        hostId: host.id,
-        client: MockSshClient(),
-        config: buildActiveConnection(connectionId: 9, hostId: host.id).config,
-      );
-      final sessionsNotifier = MutableActiveSessionsNotifier(
-        initialConnections: [
-          buildActiveConnection(connectionId: 9, hostId: host.id),
-        ],
-        initialSessions: [session],
-      );
+      final session = _badgeSession(hostId: host.id, connectionId: 9);
 
-      when(() => monetizationService.currentState)
-          .thenReturn(_proMonetizationState);
-      when(() => monetizationService.states)
-          .thenAnswer((_) => Stream.value(_proMonetizationState));
-      when(monetizationService.initialize)
-          .thenAnswer((_) => Future<void>.value());
-      when(() => monetizationService.canUseFeature(any()))
-          .thenAnswer((_) async => true);
       when(() => tmuxService.watchWindowChanges(session, 'work'))
           .thenAnswer((_) => _idleWindowChanges());
       when(() => tmuxService.listWindows(session, 'work')).thenAnswer(
@@ -3755,19 +3728,12 @@ void main() {
       await tester.pumpWidget(
         buildMobileHomeScreen(
           db: db,
-          overrides: [
-            settingsServiceProvider.overrideWithValue(settingsService),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
-            ),
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith((ref) => Stream.value([host])),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            agentSessionDiscoveryServiceProvider.overrideWithValue(
-              discoveryService,
-            ),
-          ],
+          overrides: _aiSessionsOverrides(
+            host,
+            session,
+            tmuxService,
+            discoveryService,
+          ),
         ),
       );
       await tester.pumpAndSettle();
@@ -3833,11 +3799,9 @@ void main() {
     'Connections tab AI Sessions surfaces a live MonkeyMux session when history scan is empty',
     (tester) async {
       final db = openTestDatabase();
-      final settingsService = SettingsService(db);
       final tmuxService = MockTmuxService();
       final monkeyMuxService = _homeMonkeyMuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
-      final monetizationService = MockMonetizationService();
 
       final host = _buildHost(
         id: 1,
@@ -3846,50 +3810,14 @@ void main() {
         tmuxSessionName: 'work',
         remoteMuxBackend: RemoteMuxBackend.monkeyMux,
       );
-      final session =
-          SshSession(
-              connectionId: 10,
-              hostId: host.id,
-              client: MockSshClient(),
-              config: buildActiveConnection(
-                connectionId: 10,
-                hostId: host.id,
-              ).config,
-            )
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
-      final sessionsNotifier = MutableActiveSessionsNotifier(
-        initialConnections: [
-          buildActiveConnection(connectionId: 10, hostId: host.id),
-        ],
-        initialSessions: [session],
-      );
+      final session = _badgeSession(hostId: host.id, connectionId: 10)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work';
 
-      when(() => monetizationService.currentState)
-          .thenReturn(_proMonetizationState);
-      when(() => monetizationService.states)
-          .thenAnswer((_) => Stream.value(_proMonetizationState));
-      when(monetizationService.initialize)
-          .thenAnswer((_) => Future<void>.value());
-      when(() => monetizationService.canUseFeature(any()))
-          .thenAnswer((_) async => true);
       when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
           .thenAnswer((_) => _idleWindowChanges());
-      when(() => monkeyMuxService.listWindows(session, 'work')).thenAnswer(
-        (_) async => const <TmuxWindow>[
-          TmuxWindow(
-            index: 0,
-            name: 'pi',
-            isActive: true,
-            currentCommand: 'pi',
-            currentPath: '/home/dev/project',
-            agentTool: AgentLaunchTool.pi,
-            activeAgentSessionId: 'pi-live-99',
-            activeAgentSessionConfidence: AgentSessionConfidence.high,
-            agentSessionTitle: 'Live Pi work',
-          ),
-        ],
-      );
+      when(() => monkeyMuxService.listWindows(session, 'work'))
+          .thenAnswer((_) async => [_livePiWindow]);
       when(() => tmuxService.detectInstalledAgentTools(session))
           .thenAnswer((_) async => const <AgentLaunchTool>{});
       when(
@@ -3909,20 +3837,13 @@ void main() {
       await tester.pumpWidget(
         buildMobileHomeScreen(
           db: db,
-          overrides: [
-            settingsServiceProvider.overrideWithValue(settingsService),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
-            ),
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith((ref) => Stream.value([host])),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-            agentSessionDiscoveryServiceProvider.overrideWithValue(
-              discoveryService,
-            ),
-          ],
+          overrides: _aiSessionsOverrides(
+            host,
+            session,
+            tmuxService,
+            discoveryService,
+            monkeyMuxService,
+          ),
         ),
       );
       await tester.pumpAndSettle();
@@ -3989,11 +3910,9 @@ void main() {
     >
     startResume(WidgetTester tester, {required bool initiallyPaused}) async {
       final db = openTestDatabase();
-      final settingsService = SettingsService(db);
       final tmuxService = MockTmuxService();
       final monkeyMuxService = _homeMonkeyMuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
-      final monetizationService = MockMonetizationService();
       final createGate = Completer<void>();
       final opened = <String>[];
       final navigationSnapshots =
@@ -4007,53 +3926,17 @@ void main() {
         remoteMuxBackend: RemoteMuxBackend.monkeyMux,
       );
       final nativeKey = fakeAcpKey(hostId: host.id);
-      final session =
-          SshSession(
-              connectionId: 10,
-              hostId: host.id,
-              client: MockSshClient(),
-              config: buildActiveConnection(
-                connectionId: 10,
-                hostId: host.id,
-              ).config,
-            )
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work'
-            ..activeNativeAcpSessionKey = nativeKey
-            ..hasExplicitTerminalSelection = false
-            ..setTerminalParsingPaused(paused: initiallyPaused);
-      final sessionsNotifier = MutableActiveSessionsNotifier(
-        initialConnections: [
-          buildActiveConnection(connectionId: 10, hostId: host.id),
-        ],
-        initialSessions: [session],
-      );
+      final session = _badgeSession(hostId: host.id, connectionId: 10)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work'
+        ..activeNativeAcpSessionKey = nativeKey
+        ..hasExplicitTerminalSelection = false
+        ..setTerminalParsingPaused(paused: initiallyPaused);
 
-      when(() => monetizationService.currentState)
-          .thenReturn(_proMonetizationState);
-      when(() => monetizationService.states)
-          .thenAnswer((_) => Stream.value(_proMonetizationState));
-      when(monetizationService.initialize)
-          .thenAnswer((_) => Future<void>.value());
-      when(() => monetizationService.canUseFeature(any()))
-          .thenAnswer((_) async => true);
       when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
           .thenAnswer((_) => _idleWindowChanges());
-      when(() => monkeyMuxService.listWindows(session, 'work')).thenAnswer(
-        (_) async => const <TmuxWindow>[
-          TmuxWindow(
-            index: 0,
-            name: 'pi',
-            isActive: true,
-            currentCommand: 'pi',
-            currentPath: '/home/dev/project',
-            agentTool: AgentLaunchTool.pi,
-            activeAgentSessionId: 'pi-live-99',
-            activeAgentSessionConfidence: AgentSessionConfidence.high,
-            agentSessionTitle: 'Live Pi work',
-          ),
-        ],
-      );
+      when(() => monkeyMuxService.listWindows(session, 'work'))
+          .thenAnswer((_) async => [_livePiWindow]);
       when(
         () => monkeyMuxService.createWindow(
           session,
@@ -4117,20 +4000,13 @@ void main() {
       await tester.pumpWidget(
         buildMobileHomeScreen(
           db: db,
-          overrides: [
-            settingsServiceProvider.overrideWithValue(settingsService),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
-            ),
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith((ref) => Stream.value([host])),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-            agentSessionDiscoveryServiceProvider.overrideWithValue(
-              discoveryService,
-            ),
-          ],
+          overrides: _aiSessionsOverrides(
+            host,
+            session,
+            tmuxService,
+            discoveryService,
+            monkeyMuxService,
+          ),
           child: MaterialApp.router(routerConfig: router),
         ),
       );
@@ -4747,7 +4623,7 @@ void main() {
             ),
           ),
         );
-        monetizationController.add(_proMonetizationState);
+        monetizationController.add(proMonetizationState);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
 
