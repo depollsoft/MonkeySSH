@@ -53,7 +53,6 @@ class _Connector extends FakeAcpBridgeConnector {
       );
 
   Map<String, FakeAcpTransport> get agents => transports;
-  List<String> get stopped => stoppedBridges;
 
   @override
   Future<List<MonkeyMuxAcpBridgeMetadata>> listBridges(
@@ -143,7 +142,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
 
       final session = manager.state.sessions.single;
       expect(session.providerLabel, 'Goose');
-      // Notifications and telemetry never see the user-chosen label or id.
+      // Notifications never show the user-chosen label.
       expect(acpSafeAgentDisplayLabel(session), acpGenericAgentLabel);
       expect(telemetry.events, ['featureOpened', 'sessionOpened:goose:false']);
     });
@@ -365,7 +364,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
           (result as AcpSessionLaunchFailed).error.kind,
           AcpSessionErrorKind.commandNotApproved,
         );
-        expect(connector.stopped, isEmpty);
+        expect(connector.stoppedBridges, isEmpty);
         expect(connector.runningLabels, contains(otherKey.bridgeId));
       });
     });
@@ -418,7 +417,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
 
           expect(result, isA<AcpSessionLaunchStarted>());
           expect(connector.started, hasLength(1));
-          expect(connector.stopped, isEmpty);
+          expect(connector.stoppedBridges, isEmpty);
         },
       );
 
@@ -461,7 +460,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
           ),
         );
         expect(connector.started, hasLength(1));
-        expect(connector.stopped, isEmpty);
+        expect(connector.stoppedBridges, isEmpty);
         expect(
           manager.state.byKeyValue(key.value)!.status,
           AcpConnectionStatus.authenticationRequired,

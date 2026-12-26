@@ -131,9 +131,6 @@ class _FakeAcpServer implements AcpTransport {
   /// When true, `session/prompt` fails with `auth_required` while signed out.
   final bool promptRequiresAuthentication;
 
-  /// Optional gate holding the `authenticate` response.
-  Completer<void>? authenticateGate;
-
   /// Method ids sent to `authenticate`, in order.
   final List<String> authenticatedMethodIds = <String>[];
 
@@ -142,13 +139,11 @@ class _FakeAcpServer implements AcpTransport {
   final bool supportsLoad;
   final List<Map<String, Object?>> authMethods;
 
-  /// When true, `session/new` replies with a JSON-RPC error.
   final bool failNewSession;
 
   /// When true, `initialize` rejects the client metadata.
   final bool rejectInitialize;
 
-  /// When true, `session/resume` rejects reconnect setup.
   final bool rejectResume;
 
   /// An invalid-params response to session/resume, including v2 history loads.
@@ -160,16 +155,12 @@ class _FakeAcpServer implements AcpTransport {
   /// Optional session id named by the already-loaded error response.
   final String? alreadyLoadedSessionId;
 
-  /// When true, `session/delete` returns a provider error.
   bool failDelete = false;
 
-  /// JSON-RPC error code returned when session creation is rejected.
   final int newSessionErrorCode;
 
-  /// JSON-RPC error message returned when session creation is rejected.
   final String newSessionErrorMessage;
 
-  /// JSON-RPC error `data` returned when session creation is rejected.
   final Object? newSessionErrorData;
 
   /// When set, session/prompt returns this remote error message.
@@ -451,7 +442,6 @@ class _FakeAcpServer implements AcpTransport {
       case 'authenticate':
         final params = (message['params']! as Map).cast<String, Object?>();
         authenticatedMethodIds.add(params['methodId']! as String);
-        if (authenticateGate != null) await authenticateGate!.future;
         if (authenticateErrorMessage != null) {
           _replyError(id, -32603, authenticateErrorMessage!);
         } else {
@@ -559,7 +549,7 @@ class _FakeAcpServer implements AcpTransport {
   }) {
     final id = _heldPromptIds.removeFirst();
     final msgId = messageId ?? 'v2-msg-${++_v2MessageCounter}';
-    _pushChunk([
+    pushRawChunk([
       {
         'jsonrpc': '2.0',
         'id': id,
@@ -583,10 +573,6 @@ class _FakeAcpServer implements AcpTransport {
 
   /// Removes and returns the oldest held JSON-RPC prompt request ID.
   Object takeNextHeldPromptId() => _heldPromptIds.removeFirst();
-
-  /// Emits multiple JSON-RPC frames in a single transport chunk.
-  void pushRawChunk(List<Map<String, Object?>> messages) =>
-      _pushChunk(messages);
 
   /// Answers the oldest held prompt with `-32800` (cancelled before insertion).
   void cancelNextHeldPrompt() {
@@ -675,7 +661,8 @@ class _FakeAcpServer implements AcpTransport {
     _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
   }
 
-  void _pushChunk(List<Map<String, Object?>> messages) {
+  /// Emits multiple JSON-RPC frames in a single transport chunk.
+  void pushRawChunk(List<Map<String, Object?>> messages) {
     if (closed) return;
     final payload = messages.map((m) => '${jsonEncode(m)}\n').join();
     _incoming.add(utf8.encode(payload));
@@ -782,7 +769,6 @@ class _FakeConnector
   final Map<String, List<int>> openSessionsToldAfter = <String, List<int>>{};
   final Map<String, bool> isTransportConnectedByBridge = <String, bool>{};
   final List<({String bridgeId, bool resetAttempts})> reconnectNowCalls = [];
-  bool reconnectNowResult = true;
 
   @override
   Future<MonkeyMuxAcpBridgeStartResult> startBridge({
@@ -990,7 +976,7 @@ class _FakeConnector
           bridgeId: bridgeId,
           resetAttempts: resetAttempts,
         ));
-        return reconnectNowResult;
+        return true;
       },
       waitForReplay: () async {
         try {
@@ -11040,7 +11026,6 @@ void registerDomainServicesAcpSessionManagerTests() {
           expect(terminals.processes.single.killed, isTrue);
           expect(server.permissionResponses[writeRequest], isNotNull);
           expect(server.closed, isTrue);
-          // The unrelated second session is untouched.
           expect(
             manager.state.byKeyValue(second.value)!.status,
             AcpConnectionStatus.ready,
@@ -11726,7 +11711,6 @@ void registerDomainServicesAcpSessionManagerTests() {
         final forkKey = (result as AcpSessionLaunchStarted).key;
         expect(forkKey.acpSessionId, isNot(key.acpSessionId));
         expect(forkKey.bridgeId, key.bridgeId);
-        // The original remains tracked and live.
         expect(manager.state.byKeyValue(key.value)!.isLive, isTrue);
         expect(manager.state.byKeyValue(forkKey.value)!.isLive, isTrue);
         expect(
@@ -11758,11 +11742,9 @@ void registerDomainServicesAcpSessionManagerTests() {
           connector.pushOverflow(key.bridgeId);
           await _pump();
           final state = manager.state.byKeyValue(key.value)!;
-          // Surfaced as a distinct warning, not a fatal error.
           expect(state.warning, isNotNull);
           expect(state.warning!.kind, AcpSessionErrorKind.replayOverflow);
           expect(state.error, isNull);
-          // The session keeps running and stays live.
           expect(state.status, AcpConnectionStatus.ready);
           expect(state.isLive, isTrue);
           // The message is content-free.
@@ -11816,7 +11798,6 @@ void registerDomainServicesAcpSessionManagerTests() {
           // cleanly.
           expect(authConnector.startedBridges, hasLength(1));
           expect(authConnector.stoppedBridges, authConnector.startedBridges);
-          // No session or attachment is left tracked.
           expect(authManager.state.sessions, isEmpty);
           expect(authManager.liveSessionKeyValues, isEmpty);
         },
@@ -13883,7 +13864,6 @@ void registerDomainServicesAcpSessionManagerTests() {
         expect(failure.error.message, contains('Session creation failed'));
         expect(failure.error.message, isNot(contains('connection setup')));
         expect(failure.error.message.length, lessThanOrEqualTo(240));
-        // The orphaned bridge was best-effort stopped.
         expect(failConnector.startedBridges, hasLength(1));
         expect(failConnector.stoppedBridges, failConnector.startedBridges);
       });

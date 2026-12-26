@@ -108,8 +108,6 @@ class _Connector extends FakeAcpBridgeConnector {
   }
 }
 
-Future<void> _pump() => pumpAcpEventLoop();
-
 final _stdio = AcpMcpServerConfig(
   id: 'mcp-stdio',
   name: 'filesystem',
@@ -200,7 +198,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         );
         final manager = build(connector);
         final key = await start(manager);
-        await _pump();
+        await pumpAcpEventLoop();
         final wire = connector.transports[key.bridgeId]!;
         expect(
           wire.responses['earlier-terminal']?['error'],
@@ -248,7 +246,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
             'sessionId': 'nested',
             'path': path,
           });
-          await _pump();
+          await pumpAcpEventLoop();
           return wire.responses[id]!.containsKey('result');
         }
 
@@ -358,7 +356,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
           'state': {'state': 'idle'},
         });
         tool('tool_call_update', {'status': 'completed'});
-        await _pump();
+        await pumpAcpEventLoop();
         expect(state().liveTools, isEmpty);
         expect(state().childStates['child']?.status, 'idle');
       },
@@ -390,7 +388,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'title': 'Quota running low',
       });
       transport.requestPermission('child', id: 'approval');
-      await _pump();
+      await pumpAcpEventLoop();
       final permission = state().pendingPermissions.single;
       expect(permission.sessionId, 'child');
       expect(state().notice?.title, 'Quota running low');
@@ -400,7 +398,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'severity': 'warning',
         'title': notice.title,
       });
-      await _pump();
+      await pumpAcpEventLoop();
       manager.dismissNotice(key, notice);
       expect(state().notice, isNotNull);
       manager.dismissNotice(key, state().notice!);
@@ -411,7 +409,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'sessionId': 'child',
         'state': {'state': 'idle', 'stopReason': 'cancelled'},
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(state().pendingPermissions.single.sessionId, key.acpSessionId);
       expect(state().childStates['child']?.status, 'idle');
       await manager.respondToPermission(
@@ -419,7 +417,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         state().pendingPermissions.single.requestKey,
         'allow',
       );
-      await _pump();
+      await pumpAcpEventLoop();
       expect(state().pendingPermissions, isEmpty);
     });
 
@@ -646,7 +644,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'sessionId': 'old',
         'command': 'pwd',
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(terminals.lastCommand, contains('/repo'));
       await manager.detachSession(key);
       expect(manager.state.byKeyValue(key.value)!.childStates, isEmpty);
@@ -733,7 +731,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'sessionId': key.acpSessionId,
         'path': '/etc/passwd',
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect((agent.responses[allowed]!['result']! as Map)['content'], 'guide');
       expect(agent.responses[refused]!.containsKey('error'), isTrue);
     });
@@ -772,7 +770,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'sessionId': key.acpSessionId,
         'path': '/docs/guide.md',
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(
         (agent.responses[cwdRead]!['result']! as Map)['content'],
         'readme',
@@ -904,7 +902,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
             },
           });
         }
-        await _pump();
+        await pumpAcpEventLoop();
         expect(state().notices.map((n) => n.title), [
           'Notice 2',
           'Notice 3',
@@ -1004,7 +1002,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
           'category': 'rate_limited',
           'detail': 'Attempt 1',
         });
-      await _pump();
+      await pumpAcpEventLoop();
 
       expect(state().notices.map((n) => n.title), [
         'Protocol notice 1',
@@ -1018,7 +1016,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'category': 'timed_out',
         'detail': 'Attempt 2',
       });
-      await _pump();
+      await pumpAcpEventLoop();
 
       expect(state().notices.map((n) => n.title), [
         'Protocol notice 1',

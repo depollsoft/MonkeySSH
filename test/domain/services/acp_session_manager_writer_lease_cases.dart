@@ -148,8 +148,6 @@ class _Connector extends FakeAcpBridgeConnector {
   };
 }
 
-Future<void> _pump() => pumpAcpEventLoop();
-
 List<String> _timelineTexts(AcpSessionState state) => [
   for (final entry in state.timeline.entries)
     if (entry is AcpMessageEntry)
@@ -244,7 +242,7 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
             'content': {'type': 'text', 'text': 'kept'},
           },
         });
-        await _pump();
+        await pumpAcpEventLoop();
         expect(_timelineTexts(stateOf(first)), ['kept']);
         await manager.detachSession(
           first,
@@ -373,7 +371,7 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
       connector.promptDeliveries[key.acpSessionId] = AcpInputDelivery.delivered;
       final sent = manager.prompt(key, const [AcpTextContent('kept')]);
       unawaited(sent.then<void>((_) {}, onError: (Object _) {}));
-      await _pump();
+      await pumpAcpEventLoop();
       takenBy(
         key,
         MonkeyMuxAcpRemoteWriter(
@@ -382,7 +380,7 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
           leaseLost: true,
         ),
       );
-      await _pump();
+      await pumpAcpEventLoop();
       return key;
     }
 
@@ -546,12 +544,12 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
         connector.promptDeliveries[key.acpSessionId] = AcpInputDelivery.notSent;
         final sent = manager.prompt(key, const [AcpTextContent('late')]);
         final sentError = expectLater(sent, throwsUnsent);
-        await _pump();
+        await pumpAcpEventLoop();
         expect(_timelineTexts(stateOf(key)), ['late']);
 
         takenBy(key, ipad);
         await sentError;
-        await _pump();
+        await pumpAcpEventLoop();
 
         expect(_timelineTexts(stateOf(key)), isEmpty);
       },
@@ -566,11 +564,11 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
         connector.promptDeliveries[key.acpSessionId] = AcpInputDelivery.unknown;
         final sent = manager.prompt(key, const [AcpTextContent('stalled')]);
         final sentError = expectLater(sent, throwsUnsent);
-        await _pump();
+        await pumpAcpEventLoop();
 
         takenBy(key, ipad);
         await sentError;
-        await _pump();
+        await pumpAcpEventLoop();
 
         final state = stateOf(key);
         expect(state.remoteWriter, ipad);
@@ -609,14 +607,14 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
             ),
           ),
         );
-        await _pump();
+        await pumpAcpEventLoop();
         expect(agent.heldPromptIds, hasLength(1));
         agent.requestPermission(
           key.acpSessionId,
           id: 'permission-1',
           toolCallId: 'tool-1',
         );
-        await _pump();
+        await pumpAcpEventLoop();
         expect(stateOf(key).pendingPermissions, hasLength(1));
         final methodsBefore = List<String>.of(agent.methods);
 
@@ -628,7 +626,7 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
         takenBy(key, iphone);
         await deliveredError;
         await queuedError;
-        await _pump();
+        await pumpAcpEventLoop();
 
         final state = stateOf(key);
         expect(state.remoteWriter, iphone);
