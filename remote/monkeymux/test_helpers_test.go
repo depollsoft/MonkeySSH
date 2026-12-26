@@ -178,17 +178,21 @@ func waitForRecordedOutput(t *testing.T, conn *recordingConn, want string) {
 	})
 }
 
+// waitForRecordedContains returns the recorded output that first had want in it.
 func waitForRecordedContains(
 	t *testing.T,
 	conn *recordingConn,
 	want string,
-) {
+) string {
 	t.Helper()
-	waitUntil(t, time.Second, time.Millisecond, func() bool {
-		return strings.Contains(conn.String(), want)
+	var got string
+	waitUntil(t, 2*time.Second, time.Millisecond, func() bool {
+		got = conn.String()
+		return strings.Contains(got, want)
 	}, func() {
-		t.Fatalf("recorded output = %q, want it to contain %q", conn.String(), want)
+		t.Fatalf("recorded output = %q, want it to contain %q", got, want)
 	})
+	return got
 }
 
 // waitForWindowReplies waits until every reply the output reader queued for

@@ -1,10 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"encoding/base64"
 	"io"
 	"math/rand"
+	"net"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -46,16 +46,28 @@ func newKittyClipboardTestServer(t *testing.T) (*muxServer, *muxWindow, *muxWind
 	return server, first, second, attach
 }
 
-func waitForAttachOutput(t *testing.T, attach *recordingConn, want string) string {
-	t.Helper()
-	var got string
-	waitUntil(t, 2*time.Second, time.Millisecond, func() bool {
-		got = attach.String()
-		return strings.Contains(got, want)
-	}, func() {
-		t.Fatalf("attach output %q never contained %q", got, want)
-	})
-	return got
+func attachedClient(server *muxServer, conn net.Conn) *attachClient {
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	return server.attachClients[conn]
+}
+
+// showWindow puts a window on screen without the rest of a window switch.
+func showWindow(server *muxServer, windowID string) {
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	server.activeID = windowID
+}
+
+// pauseRedraw begins redraw pause 1 of window with conn as its primary client,
+// and returns that client.
+func pauseRedraw(server *muxServer, window *muxWindow, conn net.Conn) *attachClient {
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	window.redrawForwardingPaused = true
+	window.redrawForwardingGeneration = 1
+	window.redrawForwardingPrimaryConn = conn
+	return server.attachClients[conn]
 }
 
 func windowPtyOutput(t *testing.T, window *muxWindow) string {
@@ -104,17 +116,15 @@ func TestKittyClipboardRequestFromOnScreenWindowIsTaggedForPrimaryOnly(t *testin
 
 	server.handleWindowOutput("@1", []byte("a\x1b]5522;type=read:id=x1;Lg==\x1b\\b"))
 
-	waitForAttachOutput(t, attach, "\x1b]5522;type=read:id="+kittyClipboardTagWindow1+".1;Lg==\x1b\\")
-	got := waitForAttachOutput(t, secondary, "ab")
+	waitForRecordedContains(t, attach, "\x1b]5522;type=read:id="+kittyClipboardTagWindow1+".1;Lg==\x1b\\")
+	got := waitForRecordedContains(t, secondary, "ab")
 	if strings.Contains(got, "5522") {
 		t.Fatalf("secondary client got %q, want the request withheld", got)
 	}
 	if out := windowPtyOutput(t, first); out != "" {
 		t.Fatalf("window got %q, want no local answer for a forwarded request", out)
 	}
-	server.mu.Lock()
-	client := server.attachClients[attach]
-	server.mu.Unlock()
+	client := attachedClient(server, attach)
 	if !kittyClipboardRepliesOwed(client) {
 		t.Fatal("replies were not marked owed after a forwarded request")
 	}
@@ -158,7 +168,7 @@ func TestKittyClipboardWhileChatPausesTerminal(t *testing.T) {
 				t.Fatal("paused parser still owes a clipboard reply")
 			}
 			server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=new;Lg==\x07"))
-			waitForAttachOutput(t, attach, "5522;type=read:id="+kittyClipboardTagWindow1)
+			waitForRecordedContains(t, attach, "5522;type=read:id="+kittyClipboardTagWindow1)
 		})
 	}
 }
@@ -198,7 +208,7 @@ func TestKittyClipboardRequestIsAnsweredBusyWithoutCapableClient(t *testing.T) {
 	registerTestAttachClient(t, server, attach, "plain", 80, 24)
 	window.pty.(*recordingPty).Reset()
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=z;Lg==\x1b\\x"))
-	waitForAttachOutput(t, attach, "x")
+	waitForRecordedContains(t, attach, "x")
 	if got := windowPtyOutput(t, window); got != "\x1b]5522;type=read:status=EBUSY:id=z\x1b\\" {
 		t.Fatalf("window with a plain client got %q", got)
 	}
@@ -224,7 +234,7 @@ func TestKittyClipboardWriteForwardsWholeTransaction(t *testing.T) {
 	}
 	server.handleWindowOutput("@1", []byte(commit))
 
-	waitForAttachOutput(t, attach,
+	waitForRecordedContains(t, attach,
 		"\x1b]5522;type=write:id="+kittyClipboardTagWindow1+".1\x1b\\"+
 			"\x1b]5522;type=walias:mime=dGV4dC9wbGFpbg==;VEVYVA==\x1b\\"+
 			"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\"+
@@ -244,11 +254,9 @@ func TestKittyClipboardWriteInterruptedBySwitchIsAnsweredBusy(t *testing.T) {
 	t.Parallel()
 	server, first, _, attach := newKittyClipboardTestServer(t)
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=w\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\"))
-	waitForAttachOutput(t, attach, "aGk=")
+	waitForRecordedContains(t, attach, "aGk=")
 
-	server.mu.Lock()
-	server.activeID = "@2"
-	server.mu.Unlock()
+	showWindow(server, "@2")
 	// Output without any clipboard packet is enough: a large data packet
 	// could have passed the scan unseen.
 	server.handleWindowOutput("@1", []byte("plain"))
@@ -257,12 +265,10 @@ func TestKittyClipboardWriteInterruptedBySwitchIsAnsweredBusy(t *testing.T) {
 	}
 
 	// The rest of the write is dropped even once the window is back.
-	server.mu.Lock()
-	server.activeID = "@1"
-	server.mu.Unlock()
+	showWindow(server, "@1")
 	attach.Reset()
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\\x1b]5522;type=wdata\x1b\\done"))
-	if got := waitForAttachOutput(t, attach, "done"); got != "done" {
+	if got := waitForRecordedContains(t, attach, "done"); got != "done" {
 		t.Fatalf("attach got %q, want the rejected write's packets dropped", got)
 	}
 	server.mu.Lock()
@@ -277,15 +283,13 @@ func TestKittyClipboardSecondWriterTakesTheClientSlot(t *testing.T) {
 	t.Parallel()
 	server, first, second, attach := newKittyClipboardTestServer(t)
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=one\x1b\\"))
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".1")
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+".1")
 
 	// Window 2 comes on screen and starts its own write before window 1
 	// writes again.
-	server.mu.Lock()
-	server.activeID = "@2"
-	server.mu.Unlock()
+	showWindow(server, "@2")
 	server.handleWindowOutput("@2", []byte("\x1b]5522;type=write:id=two\x1b\\"))
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow2+".1")
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow2+".1")
 
 	if got := windowPtyOutput(t, first); got != "\x1b]5522;type=write:status=EBUSY:id=one\x1b\\" {
 		t.Fatalf("displaced writer got %q", got)
@@ -328,12 +332,10 @@ func TestKittyClipboardReplyIsResolvedByItsTag(t *testing.T) {
 	server, first, _, attach := newKittyClipboardTestServer(t)
 	server.handleWindowOutput("@1", []byte(
 		"\x1b]5522;type=read:id=x;Lg==\x1b\\\x1b]5522;type=write\x1b\\"))
-	waitForAttachOutput(t, attach, "type=write:id="+kittyClipboardTagWindow1+".2")
+	waitForRecordedContains(t, attach, "type=write:id="+kittyClipboardTagWindow1+".2")
 	tag := kittyClipboardTagWindow1 + ".1"
 
-	server.mu.Lock()
-	client := server.attachClients[attach]
-	server.mu.Unlock()
+	client := attachedClient(server, attach)
 	take := func(reply string) string {
 		return string(server.takeKittyClipboardReply(client, "@1", []byte(reply)))
 	}
@@ -437,19 +439,15 @@ func TestKittyClipboardAmbiguousCarryIsReleasedAfterTimeout(t *testing.T) {
 		t.Fatalf("input = %q, want the lone ESC held while replies are owed", input)
 	}
 
-	deadline := time.Now().Add(carryTimeout + 2*time.Second)
-	for {
-		action, ok := nextQueuedInputAction(client)
-		if ok {
-			if !action.userInput || string(action.data) != "\x1b" {
-				t.Fatalf("released action = %+v, want the ESC as user input", action)
-			}
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("held ESC was never released")
-		}
-		time.Sleep(5 * time.Millisecond)
+	var action attachInputAction
+	waitUntil(t, carryTimeout+2*time.Second, 5*time.Millisecond, func() (released bool) {
+		action, released = nextQueuedInputAction(client)
+		return released
+	}, func() {
+		t.Fatal("held ESC was never released")
+	})
+	if !action.userInput || string(action.data) != "\x1b" {
+		t.Fatalf("released action = %+v, want the ESC as user input", action)
 	}
 }
 
@@ -464,6 +462,36 @@ func nextQueuedInputAction(client *attachClient) (attachInputAction, bool) {
 	return action, true
 }
 
+// startKittyClipboardTestAttach attaches a client that takes clipboard requests
+// through the attach read loop, which reads what writer is given. Defer stop
+// after stubbing the resize hooks, so that the attach ends before their restore.
+func startKittyClipboardTestAttach(
+	t *testing.T,
+	server *muxServer,
+) (client *attachClient, attach *recordingConn, writer *io.PipeWriter, stop func()) {
+	t.Helper()
+	input, writer := io.Pipe()
+	attach = &recordingConn{}
+	done := startTestAttach(server, attach, input, controlMessage{
+		Width:          80,
+		Height:         24,
+		CapabilityHint: kittyClipboardHintFixture,
+	})
+	stop = func() {
+		_ = writer.Close()
+		_ = input.Close()
+		<-done
+	}
+	waitUntil(t, 2*time.Second, time.Millisecond, func() bool {
+		client = attachedClient(server, attach)
+		return client != nil
+	}, func() {
+		stop()
+		t.Fatal("attach never became primary")
+	})
+	return client, attach, writer, stop
+}
+
 func TestKittyClipboardRepliesRouteBackThroughAttach(t *testing.T) {
 	restore := stubForegroundResize(t)
 	defer restore()
@@ -473,44 +501,15 @@ func TestKittyClipboardRepliesRouteBackThroughAttach(t *testing.T) {
 	server.windows = []*muxWindow{first, second}
 	server.activeID = "@1"
 
-	input, writer := io.Pipe()
-	attach := &recordingConn{}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleAttach(attach, bufio.NewReader(input), controlMessage{
-			Width:          80,
-			Height:         24,
-			CapabilityHint: kittyClipboardHintFixture,
-		})
-	}()
-	defer func() {
-		_ = writer.Close()
-		_ = input.Close()
-		<-done
-	}()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		server.mu.Lock()
-		attached := server.attachConn != nil
-		server.mu.Unlock()
-		if attached {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("attach never became primary")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	_, attach, writer, stop := startKittyClipboardTestAttach(t, server)
+	defer stop()
 
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=r;dGV4dC9wbGFpbg==\x1b\\"))
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".1")
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+".1")
 
 	// The user switches windows before the client answers: the answer still
 	// goes to the window that asked, never to the one on screen.
-	server.mu.Lock()
-	server.activeID = "@2"
-	server.mu.Unlock()
+	showWindow(server, "@2")
 	reply := "\x1b]5522;type=read:status=OK:id=" + kittyClipboardTagWindow1 + ".1\x1b\\" +
 		"\x1b]5522;type=read:status=DATA:id=" + kittyClipboardTagWindow1 + ".1:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\" +
 		"\x1b]5522;type=read:status=DONE:id=" + kittyClipboardTagWindow1 + ".1\x1b\\"
@@ -521,13 +520,7 @@ func TestKittyClipboardRepliesRouteBackThroughAttach(t *testing.T) {
 	want := "\x1b]5522;type=read:status=OK:id=r\x1b\\" +
 		"\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==:id=r;aGk=\x1b\\" +
 		"\x1b]5522;type=read:status=DONE:id=r\x1b\\"
-	deadline = time.Now().Add(2 * time.Second)
-	for first.pty.(*recordingPty).String() != want {
-		if time.Now().After(deadline) {
-			t.Fatalf("asking window got %q, want %q", first.pty.(*recordingPty).String(), want)
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitForWindowPtyOutput(t, first, want)
 	if got := second.pty.(*recordingPty).String(); strings.Contains(got, "5522") {
 		t.Fatalf("window on screen got %q, want none of the reply", got)
 	}
@@ -624,7 +617,7 @@ func TestKittyClipboardLargeWriteSurvivesArbitraryReadSplits(t *testing.T) {
 			server.handleWindowOutput("@1", []byte(input[offset:end]))
 			offset = end
 		}
-		got := waitForAttachOutput(t, attach, "\x1b]5522;type=wdata\x1b\\")
+		got := waitForRecordedContains(t, attach, "\x1b]5522;type=wdata\x1b\\")
 		if got != want {
 			t.Fatalf("round %d: client got %d bytes, want %d identical bytes", round, len(got), len(want))
 		}
@@ -690,17 +683,15 @@ func TestKittyClipboardWriteCommittedInOneReadDisplacesOpenWrite(t *testing.T) {
 	t.Parallel()
 	server, first, second, attach := newKittyClipboardTestServer(t)
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=one\x1b\\"))
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".1")
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+".1")
 
-	server.mu.Lock()
-	server.activeID = "@2"
-	server.mu.Unlock()
+	showWindow(server, "@2")
 	server.handleWindowOutput("@2", []byte(
 		"\x1b]5522;type=write:id=two\x1b\\"+
 			"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\"+
 			"\x1b]5522;type=wdata\x1b\\",
 	))
-	waitForAttachOutput(t, attach, "\x1b]5522;type=wdata\x1b\\")
+	waitForRecordedContains(t, attach, "\x1b]5522;type=wdata\x1b\\")
 
 	if got := windowPtyOutput(t, first); got != "\x1b]5522;type=write:status=EBUSY:id=one\x1b\\" {
 		t.Fatalf("displaced writer got %q", got)
@@ -717,12 +708,10 @@ func TestKittyClipboardWriteCommittedInOneReadDisplacesOpenWrite(t *testing.T) {
 	}
 
 	// Back on screen, the displaced window's packets go nowhere.
-	server.mu.Lock()
-	server.activeID = "@1"
-	server.mu.Unlock()
+	showWindow(server, "@1")
 	attach.Reset()
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\\x1b]5522;type=wdata\x1b\\done"))
-	if got := waitForAttachOutput(t, attach, "done"); got != "done" {
+	if got := waitForRecordedContains(t, attach, "done"); got != "done" {
 		t.Fatalf("attach got %q, want the displaced write's packets dropped", got)
 	}
 }
@@ -750,17 +739,15 @@ func TestKittyClipboardSplitPacketOfRejectedWriterIsDropped(t *testing.T) {
 		if got := windowPtyOutput(t, second); got != "\x1b]5522;type=write:status=EBUSY:id=two\x1b\\" {
 			t.Fatalf("round %d: background writer got %q", round, got)
 		}
-		waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".1")
+		waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+".1")
 
-		server.mu.Lock()
-		server.activeID = "@2"
-		server.mu.Unlock()
+		showWindow(server, "@2")
 		packet := maxKittyClipboardDataPacket(random)
 		split := oscBufferLimitBytes + 1 + random.Intn(len(packet)-oscBufferLimitBytes-1)
 		server.handleWindowOutput("@2", []byte("a"+packet[:split]))
 		server.handleWindowOutput("@2", []byte(packet[split:]+"b"))
 
-		got := waitForAttachOutput(t, attach, "b")
+		got := waitForRecordedContains(t, attach, "b")
 		if strings.Contains(got, "type=wdata") {
 			t.Fatalf("round %d (split %d): the rejected writer's data reached the client", round, split)
 		}
@@ -780,7 +767,7 @@ func TestKittyClipboardOversizedPacketIsDropped(t *testing.T) {
 	t.Parallel()
 	server, first, _, attach := newKittyClipboardTestServer(t)
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=big\x1b\\"))
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".1")
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+".1")
 	attach.Reset()
 
 	huge := "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;" +
@@ -790,7 +777,7 @@ func TestKittyClipboardOversizedPacketIsDropped(t *testing.T) {
 	}
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=wdata\x1b\\after"))
 
-	if got := waitForAttachOutput(t, attach, "after"); got != "after" {
+	if got := waitForRecordedContains(t, attach, "after"); got != "after" {
 		t.Fatalf("attach got %d bytes ending %q, want only the output after the packet", len(got), got[len(got)-min(len(got), 40):])
 	}
 	if got := windowPtyOutput(t, first); got != "\x1b]5522;type=write:status=EFBIG:id=big\x1b\\" {
@@ -834,7 +821,7 @@ func TestKittyClipboardOversizedPacketEndsAtSplitTerminator(t *testing.T) {
 				server.handleWindowOutput("@1", []byte(second))
 				server.handleWindowOutput("@1", []byte("tail"))
 
-				got := waitForAttachOutput(t, attach, "tail")
+				got := waitForRecordedContains(t, attach, "tail")
 				if got != "beforeafter\x1b[1mboldtail" {
 					t.Fatalf("terminator %q, carried %v, split %d: attach got %q",
 						terminator, carried, split-len(body), got[max(0, len(got)-60):])
@@ -854,7 +841,7 @@ func TestKittyClipboardOversizedCancelledPacketKeepsFollowingOutput(t *testing.T
 	server.handleWindowOutput("@1", []byte(cancelled))
 	server.handleWindowOutput("@1", []byte("tail"))
 
-	got := waitForAttachOutput(t, attach, "tail")
+	got := waitForRecordedContains(t, attach, "tail")
 	if !strings.HasSuffix(got, strings.Repeat("x", 64)+"tail") {
 		t.Fatalf("attach lost the output after the cancelling ESC: %q", got[max(0, len(got)-60):])
 	}
@@ -914,7 +901,7 @@ func TestKittyClipboardPacketCancelledByCanOrSubKeepsFollowingOutput(t *testing.
 			strings.Repeat("QUFB", kittyClipboardPacketLimitBytes/4+16)))
 		server.handleWindowOutput("@1", []byte("QUFB"+cancel+"VISIBLE\r\n"))
 		server.handleWindowOutput("@1", []byte("tail"))
-		if got := waitForAttachOutput(t, attach, "tail"); got != "VISIBLE\r\ntail" {
+		if got := waitForRecordedContains(t, attach, "tail"); got != "VISIBLE\r\ntail" {
 			t.Fatalf("cancel %q: attach got %q", cancel, got[max(0, len(got)-60):])
 		}
 		if out := windowPtyOutput(t, first); out != "" {
@@ -924,7 +911,7 @@ func TestKittyClipboardPacketCancelledByCanOrSubKeepsFollowingOutput(t *testing.
 		// Short, and terminated later: the cancelled request is no request.
 		server, first, _, attach = newKittyClipboardTestServer(t)
 		server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=r;dGV4dC9wbGFpbg=="+cancel+"VISIBLE\x1b\\tail"))
-		if got := waitForAttachOutput(t, attach, "tail"); got != "VISIBLE\x1b\\tail" {
+		if got := waitForRecordedContains(t, attach, "tail"); got != "VISIBLE\x1b\\tail" {
 			t.Fatalf("cancel %q: attach got %q", cancel, got)
 		}
 		if out := windowPtyOutput(t, first); out != "" {
@@ -939,7 +926,7 @@ func TestKittyClipboardPacketCancelledByCanOrSubKeepsFollowingOutput(t *testing.
 		server.mu.Unlock()
 		server.handleWindowOutput("@2", []byte("\x1b]5522;type=write:id=w"))
 		server.handleWindowOutput("@2", []byte(cancel+"VISIBLE\x1b\\tail"))
-		if got := waitForAttachOutput(t, attach, "tail"); got != "VISIBLE\x1b\\tail" {
+		if got := waitForRecordedContains(t, attach, "tail"); got != "VISIBLE\x1b\\tail" {
 			t.Fatalf("cancel %q: attach got %q", cancel, got)
 		}
 		if out := windowPtyOutput(t, second); out != "" {
@@ -978,14 +965,14 @@ func TestKittyClipboardWriteStaysWithTheClientItWentTo(t *testing.T) {
 
 	// A receives the start of a query, then B takes focus.
 	server.handleWindowOutput("@1", []byte("\x1b[>"))
-	waitForAttachOutput(t, attachA, "\x1b[>")
+	waitForRecordedContains(t, attachA, "\x1b[>")
 	server.focusAttachClient(clientB, 0, 0, false)
 
 	server.handleWindowOutput("@1", []byte("c\x1b]5522;type=write:id=w\x1b\\"))
-	waitForAttachOutput(t, attachA, "c\x1b]5522;type=write:id="+kittyClipboardTagWindow1+".1\x1b\\")
+	waitForRecordedContains(t, attachA, "c\x1b]5522;type=write:id="+kittyClipboardTagWindow1+".1\x1b\\")
 	server.handleWindowOutput("@1", []byte(
 		"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\\x1b]5522;type=wdata\x1b\\done"))
-	waitForAttachOutput(t, attachB, "done")
+	waitForRecordedContains(t, attachB, "done")
 
 	for name, attach := range map[string]*recordingConn{"A": attachA, "B": attachB} {
 		if got := attach.String(); strings.Contains(got, "wdata") {
@@ -1002,9 +989,7 @@ func TestKittyClipboardWriteStaysWithTheClientItWentTo(t *testing.T) {
 // departure is noticed once they have.
 func startKittyClipboardInputWorker(t *testing.T, server *muxServer, attach *recordingConn) *attachClient {
 	t.Helper()
-	server.mu.Lock()
-	client := server.attachClients[attach]
-	server.mu.Unlock()
+	client := attachedClient(server, attach)
 	go server.runAttachInputActions(client)
 	return client
 }
@@ -1031,7 +1016,7 @@ func TestKittyClipboardRequestsOfADepartedClientAreAnsweredBusy(t *testing.T) {
 	server.handleWindowOutput("@1", []byte(
 		"\x1b]5522;type=read:mime=dGV4dC9wbGFpbg==:id=r1\x1b\\"+
 			"\x1b]5522;type=write:id=w\x1b\\\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\"))
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".1")
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+".1")
 
 	server.removeAttachClient(client)
 	waitForWindowPtyOutput(t, first,
@@ -1056,16 +1041,13 @@ func TestKittyClipboardDepartedClientRepliesComeFirst(t *testing.T) {
 	server.handleWindowOutput("@1", []byte(
 		"\x1b]5522;type=read:mime=dGV4dC9wbGFpbg==:id=done\x1b\\"+
 			"\x1b]5522;type=read:mime=dGV4dC9wbGFpbg==:id=half\x1b\\"))
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".2")
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+".2")
 
 	tag := ":id=" + kittyClipboardTagWindow1
-	client.inputDispatchMu.Lock()
-	_, replies := client.splitKittyClipboardRepliesLocked([]byte(
+	sendKittyClipboardReply(client,
 		"\x1b]5522;type=read:status=OK"+tag+".1\x1b\\"+
 			"\x1b]5522;type=read:status=DONE"+tag+".1\x1b\\"+
-			"\x1b]5522;type=read:status=OK"+tag+".2\x1b\\"), time.Now())
-	client.enqueueInputActions(replies)
-	client.inputDispatchMu.Unlock()
+			"\x1b]5522;type=read:status=OK"+tag+".2\x1b\\")
 	server.removeAttachClient(client)
 
 	waitForWindowPtyOutput(t, first,
@@ -1082,19 +1064,13 @@ func TestKittyClipboardAnsweredWriteIsNotAnsweredAgain(t *testing.T) {
 	server, first, _, attach := newKittyClipboardTestServer(t)
 	client := startKittyClipboardInputWorker(t, server, attach)
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=w\x1b\\"))
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".1")
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+".1")
 
-	client.inputDispatchMu.Lock()
-	_, replies := client.splitKittyClipboardRepliesLocked([]byte(
-		"\x1b]5522;type=write:status=EPERM:id="+kittyClipboardTagWindow1+".1\x1b\\"), time.Now())
-	client.enqueueInputActions(replies)
-	client.inputDispatchMu.Unlock()
+	sendKittyClipboardReply(client, "\x1b]5522;type=write:status=EPERM:id="+kittyClipboardTagWindow1+".1\x1b\\")
 	want := "\x1b]5522;type=write:status=EPERM:id=w\x1b\\"
 	waitForWindowPtyOutput(t, first, want)
 
-	server.mu.Lock()
-	server.activeID = "@2"
-	server.mu.Unlock()
+	showWindow(server, "@2")
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\"))
 	server.removeAttachClient(client)
 	time.Sleep(20 * time.Millisecond)
@@ -1113,35 +1089,8 @@ func TestKittyClipboardEscapeIsNotHeldOnceRepliesAreDone(t *testing.T) {
 	window := &muxWindow{id: "@1", pty: &recordingPty{}, lastActivity: time.Now()}
 	server.windows = []*muxWindow{window}
 	server.activeID = "@1"
-	input, writer := io.Pipe()
-	attach := &recordingConn{}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleAttach(attach, bufio.NewReader(input), controlMessage{
-			Width:          80,
-			Height:         24,
-			CapabilityHint: kittyClipboardHintFixture,
-		})
-	}()
-	defer func() {
-		_ = writer.Close()
-		_ = input.Close()
-		<-done
-	}()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		server.mu.Lock()
-		attached := server.attachConn != nil
-		server.mu.Unlock()
-		if attached {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("attach never became primary")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	_, attach, writer, stop := startKittyClipboardTestAttach(t, server)
+	defer stop()
 	waitForEscape := func(prefix string, within time.Duration) {
 		t.Helper()
 		if _, err := writer.Write([]byte("\x1b")); err != nil {
@@ -1158,20 +1107,14 @@ func TestKittyClipboardEscapeIsNotHeldOnceRepliesAreDone(t *testing.T) {
 	}
 
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=r;dGV4dC9wbGFpbg==\x1b\\"))
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".1")
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+".1")
 	reply := "\x1b]5522;type=read:status=OK:id=" + kittyClipboardTagWindow1 + ".1\x1b\\" +
 		"\x1b]5522;type=read:status=DONE:id=" + kittyClipboardTagWindow1 + ".1\x1b\\"
 	if _, err := writer.Write([]byte(reply)); err != nil {
 		t.Fatal(err)
 	}
 	answered := "\x1b]5522;type=read:status=OK:id=r\x1b\\\x1b]5522;type=read:status=DONE:id=r\x1b\\"
-	deadline = time.Now().Add(2 * time.Second)
-	for window.pty.(*recordingPty).String() != answered {
-		if time.Now().After(deadline) {
-			t.Fatalf("window got %q, want %q", window.pty.(*recordingPty).String(), answered)
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitForWindowPtyOutput(t, window, answered)
 	waitForEscape(answered, kittyClipboardAmbiguousCarryTimeout/2)
 }
 
@@ -1180,18 +1123,8 @@ func TestKittyClipboardEscapeIsNotHeldOnceRepliesAreDone(t *testing.T) {
 func TestKittyClipboardRepliesAreOwedOnlyWhileARequestIsOpen(t *testing.T) {
 	t.Parallel()
 	server, _, _, attach := newKittyClipboardTestServer(t)
-	server.mu.Lock()
-	client := server.attachClients[attach]
-	server.mu.Unlock()
-	finish := func(reply string) {
-		t.Helper()
-		client.inputDispatchMu.Lock()
-		_, replies := client.splitKittyClipboardRepliesLocked([]byte(reply), time.Now())
-		client.inputDispatchMu.Unlock()
-		for _, action := range replies {
-			server.takeKittyClipboardReply(client, action.windowID, action.data)
-		}
-	}
+	client := attachedClient(server, attach)
+	finish := func(reply string) { answerKittyClipboardRequest(server, client, reply) }
 	tag := ":id=" + kittyClipboardTagWindow1
 
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=r;dGV4dC9wbGFpbg==\x1b\\"))
@@ -1246,9 +1179,7 @@ func TestKittyClipboardRepliesAreOwedOnlyWhileARequestIsOpen(t *testing.T) {
 func TestKittyClipboardReadBeingAnsweredOwesItsRestPastTheGrace(t *testing.T) {
 	t.Parallel()
 	server, first, _, attach := newKittyClipboardTestServer(t)
-	server.mu.Lock()
-	client := server.attachClients[attach]
-	server.mu.Unlock()
+	client := attachedClient(server, attach)
 	split := func(data string, now time.Time) string {
 		t.Helper()
 		client.inputDispatchMu.Lock()
@@ -1332,7 +1263,7 @@ func TestKittyClipboardRequestFailedOverBelongsToTheClientThatGotIt(t *testing.T
 	}()
 
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=r;dGV4dC9wbGFpbg==\x1b\\\x1b[c"))
-	got := waitForAttachOutput(t, attachB, "\x1b[c")
+	got := waitForRecordedContains(t, attachB, "\x1b[c")
 	<-departed
 	tag := forwardedKittyClipboardTag(t, server, first, "r")
 	if !strings.Contains(got, "id="+tag+";") {
@@ -1370,7 +1301,7 @@ func TestKittyClipboardLateReplyLeavesAnotherClientsRequest(t *testing.T) {
 
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=w\x1b\\"))
 	tagA := forwardedKittyClipboardTag(t, server, first, "w")
-	waitForAttachOutput(t, attachA, "id="+tagA)
+	waitForRecordedContains(t, attachA, "id="+tagA)
 	// Focus moves to B, so A's write is refused at its next packet.
 	server.focusAttachClient(clientB, 0, 0, false)
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\"))
@@ -1380,7 +1311,7 @@ func TestKittyClipboardLateReplyLeavesAnotherClientsRequest(t *testing.T) {
 	// The program retries through B with the same id.
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=w\x1b\\"))
 	tagB := forwardedKittyClipboardTag(t, server, first, "w")
-	waitForAttachOutput(t, attachB, "id="+tagB)
+	waitForRecordedContains(t, attachB, "id="+tagB)
 	if tagA == tagB {
 		t.Fatalf("both requests were tagged %q", tagA)
 	}
@@ -1410,7 +1341,7 @@ func TestKittyClipboardRequestHeldByARedrawPauseIsDelivered(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server, first, _, attach := newKittyClipboardTestServer(t)
 			server.handleWindowOutput("@1", []byte("hello\r\n"))
-			waitForAttachOutput(t, attach, "hello")
+			waitForRecordedContains(t, attach, "hello")
 			attach.Reset()
 			server.mu.Lock()
 			first.redrawForwardingPaused = true
@@ -1439,10 +1370,8 @@ func TestKittyClipboardRequestHeldByARedrawPauseIsDelivered(t *testing.T) {
 			server.resumePausedAttachForwarding("@1", generation)
 
 			tag := forwardedKittyClipboardTag(t, server, first, "r")
-			waitForAttachOutput(t, attach, "\x1b]5522;type=read:id="+tag+";dGV4dC9wbGFpbg==\x1b\\")
-			server.mu.Lock()
-			client := server.attachClients[attach]
-			server.mu.Unlock()
+			waitForRecordedContains(t, attach, "\x1b]5522;type=read:id="+tag+";dGV4dC9wbGFpbg==\x1b\\")
+			client := attachedClient(server, attach)
 			if got := client.kittyClipboardInput.outstanding.Load(); got != 1 {
 				t.Fatalf("client owes %d replies, want 1", got)
 			}
@@ -1458,16 +1387,9 @@ func TestKittyClipboardRequestHeldByARedrawPauseIsDelivered(t *testing.T) {
 func TestKittyClipboardRequestThatReachesNoClientIsAnsweredBusy(t *testing.T) {
 	t.Parallel()
 	server, first, _, attach := newKittyClipboardTestServer(t)
-	server.mu.Lock()
-	first.redrawForwardingPaused = true
-	first.redrawForwardingGeneration = 1
-	first.redrawForwardingPrimaryConn = attach
-	client := server.attachClients[attach]
-	server.mu.Unlock()
+	client := pauseRedraw(server, first, attach)
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=r;dGV4dC9wbGFpbg==\x1b\\"))
-	server.mu.Lock()
-	server.activeID = "@2"
-	server.mu.Unlock()
+	showWindow(server, "@2")
 
 	server.resumePausedAttachForwarding("@1", 1)
 
@@ -1492,7 +1414,7 @@ func TestKittyClipboardRequestInReplayedOutputIsDelivered(t *testing.T) {
 	server.handleWindowOutput("@1", []byte("text\x1b]5522;type=read:id=r;dGV4dC9wbGFpbg==\x1b\\"))
 
 	packet := "\x1b]5522;type=read:id=" + kittyClipboardTagWindow1 + ".1;dGV4dC9wbGFpbg==\x1b\\"
-	if got := waitForAttachOutput(t, attach, packet); got != packet {
+	if got := waitForRecordedContains(t, attach, packet); got != packet {
 		t.Fatalf("attach got %q, want only the request", got)
 	}
 	if out := windowPtyOutput(t, first); out != "" {
@@ -1508,12 +1430,10 @@ func TestKittyClipboardOldestRequestPastTheLimitIsAnsweredBusy(t *testing.T) {
 	for index := 0; index <= maxTrackedKittyClipboardRequests; index++ {
 		server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=r"+strconv.Itoa(index)+";Lg==\x1b\\"))
 	}
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+"."+strconv.Itoa(maxTrackedKittyClipboardRequests+1))
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+"."+strconv.Itoa(maxTrackedKittyClipboardRequests+1))
 	busy := "\x1b]5522;type=read:status=EBUSY:id=r0\x1b\\"
 	waitForWindowPtyOutput(t, first, busy)
-	server.mu.Lock()
-	client := server.attachClients[attach]
-	server.mu.Unlock()
+	client := attachedClient(server, attach)
 	if reply := server.takeKittyClipboardReply(client, "@1", []byte(
 		"\x1b]5522;type=read:status=DONE:id="+kittyClipboardTagWindow1+".1\x1b\\")); reply != nil {
 		t.Fatalf("late reply = %q, want it dropped", reply)
@@ -1532,18 +1452,11 @@ func TestKittyClipboardWriteContinuationThatReachesNoClientIsAnsweredBusy(t *tes
 	t.Parallel()
 	server, first, _, attach := newKittyClipboardTestServer(t)
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=w\x1b\\"))
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".1")
-	server.mu.Lock()
-	first.redrawForwardingPaused = true
-	first.redrawForwardingGeneration = 1
-	first.redrawForwardingPrimaryConn = attach
-	client := server.attachClients[attach]
-	server.mu.Unlock()
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+".1")
+	client := pauseRedraw(server, first, attach)
 	server.handleWindowOutput("@1", []byte(
 		"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\\x1b]5522;type=wdata\x1b\\"))
-	server.mu.Lock()
-	server.activeID = "@2"
-	server.mu.Unlock()
+	showWindow(server, "@2")
 
 	server.resumePausedAttachForwarding("@1", 1)
 
@@ -1568,18 +1481,13 @@ func TestKittyClipboardWriteContinuationHeldByARedrawPauseIsLeftToItsClient(t *t
 	t.Parallel()
 	server, first, _, attach := newKittyClipboardTestServer(t)
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=w\x1b\\"))
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".1")
-	server.mu.Lock()
-	first.redrawForwardingPaused = true
-	first.redrawForwardingGeneration = 1
-	first.redrawForwardingPrimaryConn = attach
-	client := server.attachClients[attach]
-	server.mu.Unlock()
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+".1")
+	client := pauseRedraw(server, first, attach)
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=wdata\x1b\\"))
 
 	server.resumePausedAttachForwarding("@1", 1)
 
-	waitForAttachOutput(t, attach, "\x1b]5522;type=wdata\x1b\\")
+	waitForRecordedContains(t, attach, "\x1b]5522;type=wdata\x1b\\")
 	if got := client.kittyClipboardInput.outstanding.Load(); got != 1 {
 		t.Fatalf("client owes %d replies, want 1", got)
 	}
@@ -1624,7 +1532,7 @@ func TestKittyClipboardReadStaysWithTheClientAnsweringIt(t *testing.T) {
 		defer close(delivered)
 		server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=r;dGV4dC9wbGFpbg==\x1b\\\x1b[c"))
 	}()
-	waitForAttachOutput(t, &attachA.recordingConn, "\x1b[c")
+	waitForRecordedContains(t, &attachA.recordingConn, "\x1b[c")
 	tag := forwardedKittyClipboardTag(t, server, first, "r")
 	started := "\x1b]5522;type=read:status=OK:id=r\x1b\\" +
 		"\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==:id=r;QQ==\x1b\\"
@@ -1634,7 +1542,7 @@ func TestKittyClipboardReadStaysWithTheClientAnsweringIt(t *testing.T) {
 	waitForWindowPtyOutput(t, first, started)
 	close(attachA.release)
 	<-delivered
-	waitForAttachOutput(t, attachB, "id="+tag+";")
+	waitForRecordedContains(t, attachB, "id="+tag+";")
 	sendKittyClipboardReply(clientB,
 		"\x1b]5522;type=read:status=OK:id="+tag+"\x1b\\"+
 			"\x1b]5522;type=read:status=DATA:id="+tag+":mime=dGV4dC9wbGFpbg==;Qg==\x1b\\"+
@@ -1705,7 +1613,7 @@ func TestKittyClipboardReplyFromAClientTheRequestLeftIsDropped(t *testing.T) {
 		defer close(delivered)
 		server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=r;dGV4dC9wbGFpbg==\x1b\\\x1b[c"))
 	}()
-	waitForAttachOutput(t, &attachA.recordingConn, "\x1b[c")
+	waitForRecordedContains(t, &attachA.recordingConn, "\x1b[c")
 	tag := forwardedKittyClipboardTag(t, server, first, "r")
 	sendKittyClipboardReply(clientA,
 		"\x1b]5522;type=read:status=OK:id="+tag+"\x1b\\"+
@@ -1713,7 +1621,7 @@ func TestKittyClipboardReplyFromAClientTheRequestLeftIsDropped(t *testing.T) {
 			"\x1b]5522;type=read:status=DONE:id="+tag+"\x1b\\")
 	close(attachA.release)
 	<-delivered
-	waitForAttachOutput(t, attachB, "id="+tag+";")
+	waitForRecordedContains(t, attachB, "id="+tag+";")
 
 	departed := make(chan struct{})
 	go func() {
@@ -1725,9 +1633,7 @@ func TestKittyClipboardReplyFromAClientTheRequestLeftIsDropped(t *testing.T) {
 		t.Fatalf("window got %q from the client the request left", out)
 	}
 
-	server.mu.Lock()
-	clientB := server.attachClients[attachB]
-	server.mu.Unlock()
+	clientB := attachedClient(server, attachB)
 	sendKittyClipboardReply(clientB, "\x1b]5522;type=read:status=EPERM:id="+tag+"\x1b\\")
 	waitForWindowPtyOutput(t, first, "\x1b]5522;type=read:status=EPERM:id=r\x1b\\")
 }
@@ -1795,9 +1701,7 @@ var answerKittyClipboardRequestInPlaceOf = []struct {
 	{"write left the screen", func(t *testing.T, server *muxServer, first *muxWindow, client *attachClient) (string, *attachClient) {
 		server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=w\x1b\\"))
 		tag := forwardedKittyClipboardTag(t, server, first, "w")
-		server.mu.Lock()
-		server.activeID = "@2"
-		server.mu.Unlock()
+		showWindow(server, "@2")
 		server.handleWindowOutput("@1", []byte("\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\"))
 		return "\x1b]5522;type=write:status=EPERM:id=" + tag + "\x1b\\", client
 	}},
@@ -1806,9 +1710,7 @@ var answerKittyClipboardRequestInPlaceOf = []struct {
 		// one the client has without a reply from MonkeyMux.
 		server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=w\x1b\\"))
 		tag := forwardedKittyClipboardTag(t, server, first, "w")
-		server.mu.Lock()
-		server.activeID = "@2"
-		server.mu.Unlock()
+		showWindow(server, "@2")
 		server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=v\x1b\\"))
 		return "\x1b]5522;type=write:status=EPERM:id=" + tag + "\x1b\\", client
 	}},
@@ -1823,7 +1725,7 @@ var answerKittyClipboardRequestInPlaceOf = []struct {
 			defer close(delivered)
 			server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=r;Lg==\x1b\\\x1b[c"))
 		}()
-		waitForAttachOutput(t, &stalled.recordingConn, "\x1b[c")
+		waitForRecordedContains(t, &stalled.recordingConn, "\x1b[c")
 		tag := forwardedKittyClipboardTag(t, server, first, "r")
 		close(stalled.release)
 		<-delivered
@@ -1841,7 +1743,7 @@ var answerKittyClipboardRequestInPlaceOf = []struct {
 			defer close(delivered)
 			server.handleWindowOutput("@1", []byte("\x1b]5522;type=read:id=r;Lg==\x1b\\\x1b[c"))
 		}()
-		waitForAttachOutput(t, &stalled.recordingConn, "\x1b[c")
+		waitForRecordedContains(t, &stalled.recordingConn, "\x1b[c")
 		tag := forwardedKittyClipboardTag(t, server, first, "r")
 		answerKittyClipboardRequest(server, answering, "\x1b]5522;type=read:status=OK:id="+tag+"\x1b\\")
 		close(stalled.release)
@@ -1860,9 +1762,7 @@ func TestKittyClipboardSplitReplyToAnAnsweredRequestIsNotInput(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			for cut := 1; ; cut++ {
 				server, first, _, attach := newKittyClipboardTestServer(t)
-				server.mu.Lock()
-				client := server.attachClients[attach]
-				server.mu.Unlock()
+				client := attachedClient(server, attach)
 				reply, replier := scenario.answer(t, server, first, client)
 				if cut >= len(reply) {
 					break
@@ -1888,9 +1788,7 @@ func TestKittyClipboardAnsweredRequestHoldsInputOnlyWhileItsReplyCanCome(t *test
 	for _, scenario := range answerKittyClipboardRequestInPlaceOf {
 		t.Run(scenario.name, func(t *testing.T) {
 			server, first, _, attach := newKittyClipboardTestServer(t)
-			server.mu.Lock()
-			client := server.attachClients[attach]
-			server.mu.Unlock()
+			client := attachedClient(server, attach)
 			if got := passKittyClipboardInput(t, server, client, "\x1b]", time.Now()); got != "\x1b]" {
 				t.Fatalf("Alt+] before any request = %q, want it at once", got)
 			}
@@ -1917,9 +1815,7 @@ func TestKittyClipboardAnsweredRequestHoldsInputOnlyWhileItsReplyCanCome(t *test
 
 			// A client that does reply holds nothing back once its reply ends.
 			server, first, _, attach = newKittyClipboardTestServer(t)
-			server.mu.Lock()
-			client = server.attachClients[attach]
-			server.mu.Unlock()
+			client = attachedClient(server, attach)
 			reply, replier = scenario.answer(t, server, first, client)
 			if got := passKittyClipboardInput(t, server, replier, reply, time.Now()); got != "" {
 				t.Fatalf("reply = %q, want it dropped", got)
@@ -1944,33 +1840,8 @@ func TestKittyClipboardAltBracketAroundALateSplitReplyThroughAttach(t *testing.T
 	second := &muxWindow{id: "@2", index: 1, pty: &recordingPty{}, lastActivity: time.Now()}
 	server.windows = []*muxWindow{first, second}
 	server.activeID = "@1"
-	input, writer := io.Pipe()
-	attach := &recordingConn{}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		server.handleAttach(attach, bufio.NewReader(input), controlMessage{
-			Width:          80,
-			Height:         24,
-			CapabilityHint: kittyClipboardHintFixture,
-		})
-	}()
-	defer func() {
-		_ = writer.Close()
-		_ = input.Close()
-		<-done
-	}()
-	var client *attachClient
-	deadline := time.Now().Add(2 * time.Second)
-	for client == nil {
-		server.mu.Lock()
-		client = server.attachClients[attach]
-		server.mu.Unlock()
-		if time.Now().After(deadline) {
-			t.Fatal("attach never became primary")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	client, attach, writer, stop := startKittyClipboardTestAttach(t, server)
+	defer stop()
 	const carryTimeout = 300 * time.Millisecond
 	client.inputDispatchMu.Lock()
 	client.kittyClipboardInput.ambiguousCarryTimeout = carryTimeout
@@ -1996,10 +1867,8 @@ func TestKittyClipboardAltBracketAroundALateSplitReplyThroughAttach(t *testing.T
 
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=write:id=w\x1b\\"))
 	tag := forwardedKittyClipboardTag(t, server, first, "w")
-	waitForAttachOutput(t, attach, "id="+tag)
-	server.mu.Lock()
-	server.activeID = "@2"
-	server.mu.Unlock()
+	waitForRecordedContains(t, attach, "id="+tag)
+	showWindow(server, "@2")
 	server.handleWindowOutput("@1", []byte("\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGk=\x1b\\"))
 	busy := "\x1b]5522;type=write:status=EBUSY:id=w\x1b\\"
 	waitForWindowPtyOutput(t, first, busy)
@@ -2011,19 +1880,13 @@ func TestKittyClipboardAltBracketAroundALateSplitReplyThroughAttach(t *testing.T
 
 	write("\x1b]")
 	write("5522;type=write:status=EPERM:id=" + tag + "\x1b\\")
-	deadline = time.Now().Add(2 * time.Second)
-	for {
+	waitUntil(t, 2*time.Second, time.Millisecond, func() bool {
 		client.kittyClipboardInput.answeredMu.Lock()
-		waiting := len(client.kittyClipboardInput.answered)
-		client.kittyClipboardInput.answeredMu.Unlock()
-		if waiting == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the client's reply never ended the wait for it")
-		}
-		time.Sleep(time.Millisecond)
-	}
+		defer client.kittyClipboardInput.answeredMu.Unlock()
+		return len(client.kittyClipboardInput.answered) == 0
+	}, func() {
+		t.Fatal("the client's reply never ended the wait for it")
+	})
 	write("\x1b]")
 	waitForSecond("\x1b]\x1b]", carryTimeout/2)
 	if got := windowPtyOutput(t, first); got != busy {
@@ -2055,7 +1918,7 @@ func TestKittyClipboardC1RequestIsRoutedInTheSevenBitForm(t *testing.T) {
 					server.handleWindowOutput("@1", []byte("a"+request[:cut]))
 					server.handleWindowOutput("@1", []byte(request[cut:]+"!end"))
 				}
-				if got := waitForAttachOutput(t, attach, "!end"); got != want {
+				if got := waitForRecordedContains(t, attach, "!end"); got != want {
 					t.Fatalf("request %q split at %d: attach got %q, want %q", request, cut, got, want)
 				}
 				if out := windowPtyOutput(t, first); out != "" {
@@ -2072,7 +1935,7 @@ func TestKittyClipboardC1RequestIsRoutedInTheSevenBitForm(t *testing.T) {
 	if got := windowPtyOutput(t, second); got != "\x1b]5522;type=read:status=EBUSY:id=q\x1b\\" {
 		t.Fatalf("background window got %q", got)
 	}
-	if got := waitForAttachOutput(t, attach, "!end"); got != "!end" {
+	if got := waitForRecordedContains(t, attach, "!end"); got != "!end" {
 		t.Fatalf("attach got %q, want nothing from the background window", got)
 	}
 
@@ -2081,7 +1944,7 @@ func TestKittyClipboardC1RequestIsRoutedInTheSevenBitForm(t *testing.T) {
 	text := "\xe2\x80\x9d5522;type=read:id=t;Lg==\a"
 	server.handleWindowOutput("@1", []byte("c"+text+"d\xe2\x80"))
 	server.handleWindowOutput("@1", []byte(text[2:]+"!end"))
-	if got := waitForAttachOutput(t, attach, "!end"); got != "c"+text+"d"+text+"!end" {
+	if got := waitForRecordedContains(t, attach, "!end"); got != "c"+text+"d"+text+"!end" {
 		t.Fatalf("attach got %q, want the text unchanged", got)
 	}
 	server.mu.Lock()
@@ -2104,14 +1967,14 @@ func TestKittyClipboardSplitC1PacketIsHeldWholeOrDropped(t *testing.T) {
 	split := oscBufferLimitBytes + 1 + random.Intn(len(packet)-oscBufferLimitBytes-1)
 	server.handleWindowOutput("@1", []byte(packet[:split]))
 	server.handleWindowOutput("@1", []byte(packet[split:]+"\x9d5522;type=wdata\x9c"))
-	got := waitForAttachOutput(t, attach, "\x1b]5522;type=wdata\x1b\\")
+	got := waitForRecordedContains(t, attach, "\x1b]5522;type=wdata\x1b\\")
 	if !strings.Contains(got, sevenBit+"\x1b]5522;type=wdata\x1b\\") {
 		t.Fatal("the open write's split C1 packet did not reach the client whole")
 	}
 
 	attach.Reset()
 	server.handleWindowOutput("@1", []byte("\x9d5522;type=write:id=big\x9c"))
-	waitForAttachOutput(t, attach, "id="+kittyClipboardTagWindow1+".2")
+	waitForRecordedContains(t, attach, "id="+kittyClipboardTagWindow1+".2")
 	attach.Reset()
 	huge := "\x9d5522;type=wdata:mime=dGV4dC9wbGFpbg==;" +
 		strings.Repeat("QUFB", kittyClipboardPacketLimitBytes) + "\x9c"
@@ -2119,7 +1982,7 @@ func TestKittyClipboardSplitC1PacketIsHeldWholeOrDropped(t *testing.T) {
 		server.handleWindowOutput("@1", []byte(huge[offset:min(offset+16*1024, len(huge))]))
 	}
 	server.handleWindowOutput("@1", []byte("\x9d5522;type=wdata\x9cafter"))
-	if got := waitForAttachOutput(t, attach, "after"); got != "after" {
+	if got := waitForRecordedContains(t, attach, "after"); got != "after" {
 		t.Fatalf("attach got %d bytes ending %q, want only the output after the packet", len(got), got[len(got)-min(len(got), 40):])
 	}
 	if got := windowPtyOutput(t, first); got != "\x1b]5522;type=write:status=EFBIG:id=big\x1b\\" {

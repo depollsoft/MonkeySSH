@@ -64,12 +64,7 @@ func selectWindowReplayReads(t *testing.T, window *muxWindow, stream, redraw str
 	server.activeID = "@1"
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
-	originalSignal, originalSimulate := signalForegroundResize, simulateForegroundResize
-	t.Cleanup(func() {
-		signalForegroundResize, simulateForegroundResize = originalSignal, originalSimulate
-	})
-	signalForegroundResize = func(int) {}
-	simulateForegroundResize = func(*muxWindow, int, int) {}
+	t.Cleanup(stubForegroundResize(t))
 
 	server.mu.Lock()
 	window.recordScreenGeometryLocked(80, 40)
@@ -273,6 +268,24 @@ func TestMainScreenReplayKeepsTheAlternateScreensImageData(t *testing.T) {
 	}
 }
 
+// replayOfNewWindow gives window to a new 80x40 server, writes stream to it and
+// returns its replay and the image follow-up.
+func replayOfNewWindow(window *muxWindow, stream string) (string, string) {
+	server := newMuxServerWithSize("test", 80, 40)
+	server.windows = []*muxWindow{window}
+	server.activeID = window.id
+	server.mu.Lock()
+	window.recordScreenGeometryLocked(80, 40)
+	window.screenWidth, window.screenHeight = 80, 40
+	server.mu.Unlock()
+	server.handleWindowOutput(window.id, []byte(stream))
+
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	replay, followUp := server.replayBytesWithImageFollowUpLocked(window, nil)
+	return string(replay), string(followUp)
+}
+
 // TestForegroundReplaySendsMainScreenImagesToTheMainScreen: the client keeps
 // an image store per screen, so the images the main screen's placements show
 // are sent while it is the screen shown, before the frame places them, and a
@@ -284,19 +297,7 @@ func TestForegroundReplaySendsMainScreenImagesToTheMainScreen(t *testing.T) {
 	stream := "\x1b[2;3H\x1b_Ga=T,i=5,C=1," + kittyPixelRoot + "\x1b\\" +
 		"\x1b[3;3H\x1b_Ga=T,i=8,C=1,f=100;" + big + "\x1b\\" +
 		"\x1b[?1049h\x1b[10;1Halternate"
-	server := newMuxServerWithSize("test", 80, 40)
-	server.windows = []*muxWindow{window}
-	server.activeID = window.id
-	server.mu.Lock()
-	window.recordScreenGeometryLocked(80, 40)
-	window.screenWidth, window.screenHeight = 80, 40
-	server.mu.Unlock()
-	server.handleWindowOutput(window.id, []byte(stream))
-
-	server.mu.Lock()
-	replay, _ := server.replayBytesWithImageFollowUpLocked(window, nil)
-	server.mu.Unlock()
-	got := string(replay)
+	got, _ := replayOfNewWindow(window, stream)
 	image := strings.Index(got, "\x1b_Ga=t,i=5,")
 	placed := strings.Index(got, "\x1b[2;3H\x1b_Ga=p,i=5,C=1,q=2\x1b\\")
 	enter := strings.LastIndex(got, "\x1b[?1049h")
@@ -554,19 +555,7 @@ func TestMainScreenReplayLeavesOutCleanlyAnImageOverItsBudget(t *testing.T) {
 	stream := strings.Repeat("earlier output\r\n", 60) +
 		"\x1b_Ga=T,i=8,C=1,f=100;" + big + "\x1b\\\r\n$ vim\r\n" +
 		"\x1b[?1049h\x1b[H\x1b[2J\x1b[10;1Halternate"
-	server := newMuxServerWithSize("test", 80, 40)
-	server.windows = []*muxWindow{window}
-	server.activeID = window.id
-	server.mu.Lock()
-	window.recordScreenGeometryLocked(80, 40)
-	window.screenWidth, window.screenHeight = 80, 40
-	server.mu.Unlock()
-	server.handleWindowOutput(window.id, []byte(stream))
-
-	server.mu.Lock()
-	replay, followUp := server.replayBytesWithImageFollowUpLocked(window, nil)
-	server.mu.Unlock()
-	got := string(replay)
+	got, followUp := replayOfNewWindow(window, stream)
 	deleted := strings.Index(got, kittyVisiblePlacementsDelete)
 	frame := strings.Index(got, "earlier output")
 	enter := strings.LastIndex(got, "\x1b[?1049h")
@@ -574,7 +563,7 @@ func TestMainScreenReplayLeavesOutCleanlyAnImageOverItsBudget(t *testing.T) {
 		t.Fatalf("client's main-screen placements not deleted before the main screen is painted (delete %d, frame %d, 1049h %d): %.400q",
 			deleted, frame, enter, got)
 	}
-	if strings.Contains(got, "i=8") || strings.Contains(string(followUp), "i=8") {
+	if strings.Contains(got, "i=8") || strings.Contains(followUp, "i=8") {
 		t.Fatalf("replay places an image it does not carry: %.400q", got)
 	}
 }
