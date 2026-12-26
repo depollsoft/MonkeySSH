@@ -64,6 +64,7 @@ var (
 	mcpUiToolCallTimeout     = 60 * time.Second
 	mcpProxyDialTimeout      = 5 * time.Second
 	mcpProxyChildStopGrace   = 500 * time.Millisecond
+	mcpProxyDrainTimeout     = 5 * time.Second
 
 	// mcpProxyCommandSpec returns the executable and argv used to wrap a stdio
 	// MCP server. Tests may override it to invoke the test binary helper.
@@ -2979,7 +2980,14 @@ func runMcpStdioProxy(
 		<-childDone
 	}
 
-	<-childStdoutDone
+	// The agent gets the server's last output. A process the server left behind
+	// can go on writing to the same pipe, so that does not last for ever.
+	select {
+	case <-childStdoutDone:
+	case <-time.After(mcpProxyDrainTimeout):
+		_ = childStdout.Close()
+		<-childStdoutDone
+	}
 	<-bridgeDone
 	return nil
 }
