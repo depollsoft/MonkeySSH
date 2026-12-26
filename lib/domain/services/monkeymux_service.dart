@@ -400,13 +400,13 @@ const _macAttachScript =
     r'[[ -f $pin && ! -L $pin ]] || exit 126; '
     r'exec "$exe" "$@"';
 
-String _attachExecutable(String path, {required bool windows}) {
-  final match = windows ? null : _signedMacArchive.firstMatch(path);
+String _posixAttachExecutable(String path) {
+  final match = _signedMacArchive.firstMatch(path);
   final version = _parseMonkeyMuxSemver(match?[2]);
   if (match == null ||
       version == null ||
       _compareMonkeyMuxSemver(version, (0, 1, 312)) < 0) {
-    return _helperExecutable(path, windows: windows);
+    return shellEscapePosix(path);
   }
   final current = '${match[1]}/current/${match[3]}/monkeymux';
   return '/bin/zsh -fc ${shellEscapePosix(_macAttachScript)} monkeymux '
@@ -516,7 +516,6 @@ String buildMonkeyMuxAttachCommand({
   final themeHint = terminalThemeReports?.trim();
   final capabilityHint = terminalCapabilityReports?.trim();
   final parts = <String>[
-    _attachExecutable(executablePath, windows: windows),
     'attach',
     '--quiet',
     if (clientId != null && clientId.trim().isNotEmpty) ...[
@@ -563,7 +562,12 @@ String buildMonkeyMuxAttachCommand({
     ],
     _monkeyMuxQuoteArg(sessionName, windows: windows),
   ];
-  return parts.join(' ');
+  return _helperCommand(
+    executablePath,
+    parts.join(' '),
+    windows: windows,
+    attach: true,
+  );
 }
 
 /// Outcome of a retained-image recovery request.
@@ -2932,9 +2936,11 @@ class MonkeyMuxService
     if (installation == null) {
       return false;
     }
-    final command =
-        '${_helperExecutable(installation.executablePath, windows: installation.isWindows)} '
-        'set-orchestrator-mcp ${_orchestratorMode(enabled, unverified, installation.version)}';
+    final command = _helperCommand(
+      installation.executablePath,
+      'set-orchestrator-mcp ${_orchestratorMode(enabled, unverified, installation.version)}',
+      windows: installation.isWindows,
+    );
     final exitCode = await session.runQueuedExec(() async {
       final channel = await openSshExec(
         session.execute(command),
@@ -3251,9 +3257,11 @@ class MonkeyMuxService
       return null;
     }
     final windows = installation.isWindows;
-    final command =
-        '${_helperExecutable(installation.executablePath, windows: windows)} '
-        'recovery-info ${_monkeyMuxQuoteArg(sessionName, windows: windows)}';
+    final command = _helperCommand(
+      installation.executablePath,
+      'recovery-info ${_monkeyMuxQuoteArg(sessionName, windows: windows)}',
+      windows: windows,
+    );
     // Only an explicit null means it is safe to start fresh. A banner,
     // malformed output, or a lost channel says nothing about saved windows.
     return session.runQueuedExec(
@@ -3284,9 +3292,11 @@ class MonkeyMuxService
     MonkeyMuxInstallation installation, {
     SshExecPriority priority = SshExecPriority.normal,
   }) async {
-    final command =
-        '${_helperExecutable(installation.executablePath, windows: installation.isWindows)} '
-        'version';
+    final command = _helperCommand(
+      installation.executablePath,
+      'version',
+      windows: installation.isWindows,
+    );
     try {
       final version = await session.runQueuedExec(
         () => _readHelperOutput(session, command),
@@ -5879,16 +5889,46 @@ AgentLaunchTool? _agentToolFromMonkeyMuxMetadata(String? value) =>
 String _monkeyMuxQuoteArg(String value, {required bool windows}) =>
     windows ? _windowsQuoteArg(value) : shellEscapePosix(value);
 
-/// The start of a command that runs the helper at [path].
-///
-/// A Windows host's default shell is cmd.exe or PowerShell, and nothing tells
-/// which. PowerShell only runs a quoted path after its `&` operator, while
-/// cmd.exe reads `&` as a separator and rejects it at the start of a command.
-/// Both accept it after `pushd;`, which prints nothing in a new shell and stays
-/// in the same folder.
-String _helperExecutable(String path, {required bool windows}) {
-  final quoted = _monkeyMuxQuoteArg(path, windows: windows);
-  return windows && quoted.startsWith('"') ? 'pushd;& $quoted' : quoted;
+// The Windows runtime and PowerShell parse a backslash before a quote
+// differently. Shells can also expand variables inside double quotes.
+final _windowsHelperExpansion = RegExp(r'[$`%!\r\n\u201c-\u201f]');
+
+String _helperCommand(
+  String path,
+  String arguments, {
+  required bool windows,
+  bool attach = false,
+}) {
+  if (!windows) {
+    final executable = attach
+        ? _posixAttachExecutable(path)
+        : shellEscapePosix(path);
+    return '$executable $arguments';
+  }
+  if (arguments.contains(r'\"') ||
+      _windowsHelperExpansion.hasMatch(arguments) ||
+      _windowsHelperExpansion.hasMatch(path)) {
+    // Pass the Windows-quoted arguments directly to the helper. The child
+    // inherits stdin and stdout, including on a control connection.
+    final command = buildCompactWindowsPowerShellCommand(
+      r"$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';"
+      r'$i=[Diagnostics.ProcessStartInfo]::new();$i.UseShellExecute=$false;'
+      '\$i.FileName=${powerShellSingleQuote(path)};'
+      '\$i.Arguments=${powerShellSingleQuote(arguments)};'
+      r'$p=[Diagnostics.Process]::Start($i);$p.WaitForExit();exit $p.ExitCode',
+    );
+    if (command.length > windowsCommandMaxLength) {
+      throw const FormatException('Windows helper command is too long');
+    }
+    return command;
+  }
+
+  // Keep the common path free of an extra process. PowerShell needs & to
+  // invoke a quoted path. cmd.exe accepts it as a separator after pushd;.
+  final quoted = _windowsQuoteArg(path);
+  return quoted.startsWith('"')
+      ? 'pushd;& $quoted $arguments'
+      : '$quoted $arguments';
 }
 
 /// Whitespace, plus the characters that cmd.exe or PowerShell reads as syntax
@@ -5947,7 +5987,9 @@ String _buildMonkeyMuxControlCommand(
   String sessionName,
 ) {
   final windows = installation.isWindows;
-  return '${_helperExecutable(installation.executablePath, windows: windows)} '
-      'control --json '
-      '${_monkeyMuxQuoteArg(sessionName, windows: windows)}';
+  return _helperCommand(
+    installation.executablePath,
+    'control --json ${_monkeyMuxQuoteArg(sessionName, windows: windows)}',
+    windows: windows,
+  );
 }

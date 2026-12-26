@@ -24,6 +24,7 @@ import 'package:monkeyssh/domain/services/user_engagement.dart';
 import '../../helpers/host_script_shell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/powershell_test_helpers.dart';
 
 /// Registers tests from monkeymux_service_test.dart.
 void registerDomainServicesMonkeymuxServiceTests() {
@@ -366,16 +367,43 @@ exit 17
           windows: true,
         );
 
-        // Values with spaces are wrapped in double quotes; a trailing backslash
-        // before the closing quote is doubled and embedded quotes are
-        // backslash-escaped so CommandLineToArgvW recovers the exact argument.
+        final script = decodeEncodedPowerShell(command);
         expect(
-          command,
-          r'pushd;& "C:\Program Files\mm\monkeymux.exe" attach --quiet '
-          '--update-policy never '
-          r'--cwd "C:\src\my app\\" --name "Codex agent" '
-          r'--command "python -c \"print(1)\"" workspace',
+          script,
+          contains(r"$i.FileName='C:\Program Files\mm\monkeymux.exe';"),
         );
+        expect(
+          script,
+          contains(
+            r"$i.Arguments='attach --quiet --update-policy never "
+            r'--cwd "C:\src\my app\\" --name "Codex agent" '
+            r'--command "python -c \"print(1)\"" workspace',
+          ),
+        );
+        expect(script, contains(r'$p.WaitForExit();exit $p.ExitCode'));
+      });
+
+      test('protects Windows expansion characters without changing simple attaches', () {
+        String build(String directory) => buildMonkeyMuxAttachCommand(
+          executablePath: r'C:\Program Files\mm\monkeymux.exe',
+          sessionName: 'work',
+          workingDirectory: directory,
+          windows: true,
+        );
+        expect(
+          build(r'C:\R&D'),
+          r'pushd;& "C:\Program Files\mm\monkeymux.exe" attach --quiet --cwd "C:\R&D" work',
+        );
+        for (final directory in [
+          r'C:\src\my app\',
+          r'C:\%TEMP%',
+          r'C:\$HOME',
+          r'C:\a`b',
+        ]) {
+          final script = decodeEncodedPowerShell(build(directory));
+          expect(script, contains('ProcessStartInfo'));
+          expect(script, contains(directory));
+        }
       });
 
       test('leaves space-free Windows arguments unquoted', () {
