@@ -82,14 +82,8 @@ String? validatePortProxyName(String? value) {
 }
 
 /// Builds a stable generated proxy prefix from a host label and database ID.
-String generatedPortProxyName(
-  String hostLabel, {
-  int? hostId,
-  bool includeHostId = false,
-}) {
-  final suffix = includeHostId && hostId != null ? '-$hostId' : '';
-  return '${generatedPortProxySlug(hostLabel)}$suffix';
-}
+String generatedPortProxyName(String hostLabel, {required int hostId}) =>
+    '${generatedPortProxySlug(hostLabel)}-$hostId';
 
 /// Rewrites a loopback [uri] for one forwarded service's browser-only relay.
 ///

@@ -9127,11 +9127,7 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     );
     var resolvedProxyName = customProxyName;
     if (customProxyName == null) {
-      resolvedProxyName = generatedPortProxyName(
-        host.label,
-        hostId: host.id,
-        includeHostId: true,
-      );
+      resolvedProxyName = generatedPortProxyName(host.label, hostId: host.id);
     }
     try {
       resolvedProxyName = await ref

@@ -224,24 +224,13 @@ void registerUnitDomainServicesPortForwardBrowserServiceTests() {
 
       group('proxy names', () {
         test('generates a stable DNS-safe host-scoped name', () {
-          expect(generatedPortProxyName('Dev Box!', hostId: 42), 'dev-box');
-          expect(
-            generatedPortProxyName('Dev Box!', hostId: 42),
-            generatedPortProxyName('Dev Box!', hostId: 42),
-          );
+          expect(generatedPortProxyName('Dev Box!', hostId: 42), 'dev-box-42');
           expect(
             generatedPortProxyName(
               'OVH davidpollforlasd com production workspace',
               hostId: 57,
             ),
-            'ovh-davidpol',
-          );
-        });
-
-        test('adds the saved host ID only for duplicate generated labels', () {
-          expect(
-            generatedPortProxyName('Dev Box', hostId: 42, includeHostId: true),
-            'dev-box-42',
+            'ovh-davidpol-57',
           );
         });
 
