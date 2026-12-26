@@ -361,17 +361,10 @@ func TestAcpV2SessionResumeWithReplayFromActsAsLoad(t *testing.T) {
 
 func TestAcpV2PushSignalsPermissionAndAsyncStateUpdate(t *testing.T) {
 	t.Run("v2 async prompt completes on idle state_update and counts v2 permission", func(t *testing.T) {
-		bridge, lines, sockPath := newMcpUiTestBridge(t)
-		conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
-
-		// Negotiate ACP v2.
-		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"monkeyssh","version":"1.0"},"capabilities":{}}}`)
-		_ = waitProviderLine(t, lines, 2*time.Second)
-		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"agent","version":"2.0"},"capabilities":{"session":{}}}}`), "", nil)
+		bridge, send, _, _ := setupV2Bridge(t)
 
 		// Initial idle snapshot during session/resume must not count as a completed turn.
-		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"s1","cwd":"/tmp"}}`)
-		_ = waitProviderLine(t, lines, 2*time.Second)
+		send(`{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"s1","cwd":"/tmp"}}`)
 		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle"}}}`), "", nil)
 		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":2,"result":{}}`), "", nil)
 		if got := bridge.snapshot().CompletedTurns; got != 0 {
@@ -379,16 +372,14 @@ func TestAcpV2PushSignalsPermissionAndAsyncStateUpdate(t *testing.T) {
 		}
 
 		// Pre-insertion error on v2 session/prompt must not count as a completed turn.
-		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"bad"}]}}`)
-		_ = waitProviderLine(t, lines, 2*time.Second)
+		send(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"bad"}]}}`)
 		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"invalid"}}`), "", nil)
 		if info := bridge.snapshot(); info.CompletedTurns != 0 || info.InFlightTurn != 0 {
 			t.Fatalf("rejected v2 prompt: completedTurns=%d inFlight=%d, want 0/0", info.CompletedTurns, info.InFlightTurn)
 		}
 
 		// Accepted v2 prompt: insertion ack does NOT complete the turn yet.
-		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"hello"}]}}`)
-		_ = waitProviderLine(t, lines, 2*time.Second)
+		send(`{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"hello"}]}}`)
 		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":4,"result":{"messageId":"msg_1"}}`), "", nil)
 		info := bridge.snapshot()
 		if info.CompletedTurns != 0 {
@@ -410,8 +401,7 @@ func TestAcpV2PushSignalsPermissionAndAsyncStateUpdate(t *testing.T) {
 		}
 
 		// Answer permission.
-		writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":"perm-1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`)
-		_ = waitProviderLine(t, lines, 2*time.Second)
+		send(`{"jsonrpc":"2.0","id":"perm-1","result":{"outcome":{"outcome":"selected","optionId":"allow"}}}`)
 
 		// Active subagent holds the completed turn even after v2 state_update idle.
 		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"subagent_update","sessionId":"sub-1","state":{"state":"running"}}}}`), "", nil)
@@ -715,24 +705,41 @@ func TestHostApprovePermissionExcludesInteractionRequests(t *testing.T) {
 	}
 }
 
-func TestAcpV2LatePromptAckDoesNotReactivateSettledTurn(t *testing.T) {
+// setupV2Bridge starts a bridge that has negotiated ACP v2 with one attached
+// client. The returned functions send a frame as that client and wait for the
+// provider to get it, report whether a session has a prompt in flight, and
+// disconnect the client.
+func setupV2Bridge(t *testing.T) (*acpBridge, func(string), func(string) bool, func()) {
+	t.Helper()
 	bridge, lines, sockPath := newMcpUiTestBridge(t)
 	conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
-
-	// Negotiate ACP v2.
-	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"monkeyssh","version":"1.0"},"capabilities":{}}}`)
-	_ = waitProviderLine(t, lines, 2*time.Second)
+	send := func(frame string) {
+		t.Helper()
+		writeMcpUiClientInput(t, conn, frame)
+		_ = waitProviderLine(t, lines, 2*time.Second)
+	}
+	send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"monkeyssh","version":"1.0"},"capabilities":{}}}`)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"agent","version":"2.0"},"capabilities":{"session":{}}}}`), "", nil)
-
 	promptInFlight := func(sessionID string) bool {
 		bridge.mu.Lock()
 		defer bridge.mu.Unlock()
 		return bridge.push.promptInFlightLocked(sessionID)
 	}
+	detach := func() {
+		_ = conn.Close()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && bridge.snapshot().ClientCount != 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return bridge, send, promptInFlight, detach
+}
+
+func TestAcpV2LatePromptAckDoesNotReactivateSettledTurn(t *testing.T) {
+	bridge, send, promptInFlight, detach := setupV2Bridge(t)
 
 	// 1. Standard ordering: ack -> running -> idle.
-	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":10,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"first"}]}}`)
-	_ = waitProviderLine(t, lines, 2*time.Second)
+	send(`{"jsonrpc":"2.0","id":10,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"first"}]}}`)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":10,"result":{"messageId":"m1"}}`), "", nil)
 	if !promptInFlight("s1") || bridge.snapshot().InFlightTurn != 1 {
 		t.Fatalf("after ack: inFlight=%d promptInFlight=%v, want 1/true", bridge.snapshot().InFlightTurn, promptInFlight("s1"))
@@ -744,8 +751,7 @@ func TestAcpV2LatePromptAckDoesNotReactivateSettledTurn(t *testing.T) {
 	}
 
 	// 2. Out-of-order: running -> idle -> late prompt ack must NOT reactivate activeTurns.
-	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":11,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"second"}]}}`)
-	_ = waitProviderLine(t, lines, 2*time.Second)
+	send(`{"jsonrpc":"2.0","id":11,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"second"}]}}`)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"running"}}}`), "", nil)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}`), "", nil)
 	if info := bridge.snapshot(); info.CompletedTurns != 2 || promptInFlight("s1") {
@@ -759,12 +765,10 @@ func TestAcpV2LatePromptAckDoesNotReactivateSettledTurn(t *testing.T) {
 	// 3. Consecutive prompts: p3 settles via running -> idle, p4 is sent before
 	// p3's late ack arrives; p3's late ack is ignored, p4's ack activates p4,
 	// and p4 completes on idle.
-	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":12,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"third"}]}}`)
-	_ = waitProviderLine(t, lines, 2*time.Second)
+	send(`{"jsonrpc":"2.0","id":12,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"third"}]}}`)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"running"}}}`), "", nil)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}`), "", nil)
-	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":13,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"fourth"}]}}`)
-	_ = waitProviderLine(t, lines, 2*time.Second)
+	send(`{"jsonrpc":"2.0","id":13,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"fourth"}]}}`)
 	// Late ack for p3 must not affect p4 or double-count.
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":12,"result":{"messageId":"m3"}}`), "", nil)
 	// Ack for p4 must activate activeTurns.
@@ -778,8 +782,7 @@ func TestAcpV2LatePromptAckDoesNotReactivateSettledTurn(t *testing.T) {
 	}
 
 	// 4. Held turn with subagent finishing before late ack settles cleanly.
-	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":14,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"fifth"}]}}`)
-	_ = waitProviderLine(t, lines, 2*time.Second)
+	send(`{"jsonrpc":"2.0","id":14,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"fifth"}]}}`)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"subagent_update","sessionId":"sub-late","state":{"state":"running"}}}}`), "", nil)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"running"}}}`), "", nil)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}`), "", nil)
@@ -793,33 +796,17 @@ func TestAcpV2LatePromptAckDoesNotReactivateSettledTurn(t *testing.T) {
 	}
 
 	// 5. Detached idle shutdown is not blocked after a settled turn's late ack.
-	_ = conn.Close()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && bridge.snapshot().ClientCount != 0 {
-		time.Sleep(10 * time.Millisecond)
-	}
+	detach()
 	if !bridge.shouldIdleShutdown(time.Now().Add(acpIdleTimeout + time.Second)) {
 		t.Fatal("shouldIdleShutdown = false after client detach and settled turn late ack, want true")
 	}
 }
 
 func TestAcpV2IdleBeforeAckWithoutRunning(t *testing.T) {
-	bridge, lines, sockPath := newMcpUiTestBridge(t)
-	conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
-
-	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"monkeyssh","version":"1.0"},"capabilities":{}}}`)
-	_ = waitProviderLine(t, lines, 2*time.Second)
-	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"agent","version":"2.0"},"capabilities":{"session":{}}}}`), "", nil)
-
-	promptInFlight := func(sessionID string) bool {
-		bridge.mu.Lock()
-		defer bridge.mu.Unlock()
-		return bridge.push.promptInFlightLocked(sessionID)
-	}
+	bridge, send, promptInFlight, detach := setupV2Bridge(t)
 
 	// 1. Short turn: state_update{idle} arrives before prompt ack with NO running.
-	writeMcpUiClientInput(t, conn, `{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"instant"}]}}`)
-	_ = waitProviderLine(t, lines, 2*time.Second)
+	send(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"instant"}]}}`)
 	bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}`), "", nil)
 	if info := bridge.snapshot(); info.CompletedTurns != 1 || promptInFlight("s1") {
 		t.Fatalf("after idle-before-ack without running: completed=%d promptInFlight=%v, want 1/false", info.CompletedTurns, promptInFlight("s1"))
@@ -831,45 +818,15 @@ func TestAcpV2IdleBeforeAckWithoutRunning(t *testing.T) {
 	}
 
 	// 2. Detached idle shutdown is allowed after idle-before-ack turn settles.
-	_ = conn.Close()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && bridge.snapshot().ClientCount != 0 {
-		time.Sleep(10 * time.Millisecond)
-	}
+	detach()
 	if !bridge.shouldIdleShutdown(time.Now().Add(acpIdleTimeout + time.Second)) {
 		t.Fatal("shouldIdleShutdown = false after idle-only turn late ack, want true")
 	}
 }
 
 func TestAcpV2OverlappingPromptsForegroundTracking(t *testing.T) {
-	setupV2Bridge := func(t *testing.T) (*acpBridge, <-chan string, func(string), func(string) bool, func()) {
-		t.Helper()
-		bridge, lines, sockPath := newMcpUiTestBridge(t)
-		conn, _, _ := dialMcpUiTestClient(t, sockPath, acpWireMessage{})
-		send := func(frame string) {
-			t.Helper()
-			writeMcpUiClientInput(t, conn, frame)
-			_ = waitProviderLine(t, lines, 2*time.Second)
-		}
-		send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"monkeyssh","version":"1.0"},"capabilities":{}}}`)
-		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"agent","version":"2.0"},"capabilities":{"session":{}}}}`), "", nil)
-		promptInFlight := func(sessionID string) bool {
-			bridge.mu.Lock()
-			defer bridge.mu.Unlock()
-			return bridge.push.promptInFlightLocked(sessionID)
-		}
-		detach := func() {
-			_ = conn.Close()
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) && bridge.snapshot().ClientCount != 0 {
-				time.Sleep(10 * time.Millisecond)
-			}
-		}
-		return bridge, lines, send, promptInFlight, detach
-	}
-
 	t.Run("prompt2 submitted while prompt1 running stays pending across idle1", func(t *testing.T) {
-		bridge, _, send, promptInFlight, detach := setupV2Bridge(t)
+		bridge, send, promptInFlight, detach := setupV2Bridge(t)
 
 		// Prompt 1 is acked and running.
 		send(`{"jsonrpc":"2.0","id":10,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"p1"}]}}`)
@@ -912,7 +869,7 @@ func TestAcpV2OverlappingPromptsForegroundTracking(t *testing.T) {
 	})
 
 	t.Run("unacked prompt1 running and prompt2 overlapping settles only prompt1 on idle1", func(t *testing.T) {
-		bridge, _, send, promptInFlight, detach := setupV2Bridge(t)
+		bridge, send, promptInFlight, detach := setupV2Bridge(t)
 
 		send(`{"jsonrpc":"2.0","id":20,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"p1"}]}}`)
 		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"state_update","state":"running"}}}`), "", nil)
@@ -948,7 +905,7 @@ func TestAcpV2OverlappingPromptsForegroundTracking(t *testing.T) {
 	})
 
 	t.Run("prompt inserted into running interval via user_message does not reactivate after idle", func(t *testing.T) {
-		bridge, _, send, promptInFlight, detach := setupV2Bridge(t)
+		bridge, send, promptInFlight, detach := setupV2Bridge(t)
 
 		send(`{"jsonrpc":"2.0","id":30,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"p1"}]}}`)
 		bridge.publish("output", json.RawMessage(`{"jsonrpc":"2.0","id":30,"result":{"messageId":"m30"}}`), "", nil)
