@@ -53,6 +53,7 @@ func readBackgroundSnapshot(
 	}
 	return rpc.Params.Commands, rpc.Params.Watches
 }
+
 func TestAcpBackgroundWorkTracksCommandsMonitorsSchedulesAndPrimesAttach(t *testing.T) {
 	t.Parallel()
 	// The bridge reads the clock as a client detaches, on its own goroutine.
