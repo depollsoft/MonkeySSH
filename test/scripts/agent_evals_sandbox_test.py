@@ -241,6 +241,22 @@ class SandboxTest(unittest.TestCase):
             result = subprocess.run([str(shim), 'test', name], cwd=self.box.repo, env=env, capture_output=True)
             self.assertEqual(result.returncode, code, (name, result.stderr))
 
+    def test_cached_go_sdk_precedes_the_default_executable(self):
+        root = self.box.tmp
+        (root / 'remote/monkeymux').mkdir(parents=True)
+        (root / 'remote/monkeymux/go.mod').touch()
+        sdk = root / 'Go SDK'
+        (sdk / 'bin').mkdir(parents=True)
+        (sdk / 'bin/go').touch()
+        selected = subprocess.CompletedProcess([], 0, str(sdk) + '\n', '')
+        with (unittest.mock.patch.object(boxes, 'REPO', root),
+              unittest.mock.patch.object(boxes.shutil, 'which', return_value='/opt/bin/go'),
+              unittest.mock.patch.object(boxes.subprocess, 'run', return_value=selected)):
+            env = self.box._env()
+        self.assertEqual(env['GOROOT'], str(sdk))
+        self.assertEqual(env['PATH'].split(os.pathsep)[:2], [str(self.box.bin), str(sdk / 'bin')])
+        self.assertTrue(Path(env['GOMODCACHE']).is_relative_to(self.box.home))
+
     def test_no_credentials_are_passed_on(self):
         self.assertEqual(self.box.env['GH_TOKEN'], 'none')
         self.assertFalse([key for key in self.box.env if key.startswith(('ANTHROPIC', 'SSH_', 'GITHUB_'))])

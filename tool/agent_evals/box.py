@@ -246,6 +246,18 @@ class Box:
             part for part in env.get(path_key, '').split(os.pathsep)
             if part and not any(word in part.lower() for word in BLOCKED_PATH_PARTS)
         ]
+        # Go can install a newer SDK alongside modules. Resolve it offline
+        # against the trusted checkout before giving tools a fresh module cache.
+        module = REPO / 'remote/monkeymux'
+        go = shutil.which('go')
+        if go and (module / 'go.mod').is_file():
+            selected = subprocess.run(
+                [go, 'env', 'GOROOT'], cwd=module, capture_output=True, text=True,
+                env={**os.environ, 'GOPROXY': 'off', 'GOWORK': 'off'}, check=False)
+            sdk = Path(selected.stdout.strip()) if not selected.returncode else None
+            if sdk and sdk.is_absolute() and (sdk / 'bin' / Path(go).name).is_file():
+                kept.insert(0, str(sdk / 'bin'))
+                env['GOROOT'] = str(sdk)
         env[path_key] = os.pathsep.join([str(self.bin), *dict.fromkeys(kept)])
         env['HOME'] = str(self.home)
         env.update(
