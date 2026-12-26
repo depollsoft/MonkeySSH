@@ -23,6 +23,7 @@ import 'host_cli_launch_preferences_service.dart';
 import 'host_key_verification.dart';
 import 'key_service.dart';
 import 'monkeymux_offer_service.dart';
+import 'pbkdf2_hmac_sha256.dart';
 import 'port_forward_browser_service.dart';
 import 'settings_json_list.dart';
 import 'settings_service.dart';
@@ -1893,7 +1894,13 @@ Future<SecretKey> _deriveEnvelopeKey({
     if (iterations <= 0 || iterations > _maxPbkdf2Iterations) {
       throw const FormatException('Invalid transfer envelope');
     }
-    return _derivePbkdf2Key(transferPassphrase, salt, iterations: iterations);
+    return SecretKey(
+      pbkdf2HmacSha256(
+        password: utf8.encode(transferPassphrase),
+        salt: salt,
+        iterations: iterations,
+      ),
+    );
   }
 
   final iterations =
@@ -1915,22 +1922,6 @@ Future<SecretKey> _deriveEnvelopeKey({
     iterations: iterations,
     memoryKiB: memoryKiB,
     lanes: lanes,
-  );
-}
-
-Future<SecretKey> _derivePbkdf2Key(
-  String passphrase,
-  List<int> salt, {
-  required int iterations,
-}) {
-  final pbkdf2 = Pbkdf2(
-    macAlgorithm: Hmac.sha256(),
-    iterations: iterations,
-    bits: 256,
-  );
-  return pbkdf2.deriveKey(
-    secretKey: SecretKey(utf8.encode(passphrase)),
-    nonce: salt,
   );
 }
 
