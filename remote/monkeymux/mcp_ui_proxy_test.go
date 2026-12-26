@@ -722,6 +722,18 @@ func TestMcpUiServersOfASessionThatEndedDuringItsSetupAreStale(t *testing.T) {
 	if !ended.stale || reopened.stale {
 		t.Fatalf("stale: the ended setup's server %t, the later one's %t", ended.stale, reopened.stale)
 	}
+
+	// The agent may answer the end only after it has set the session up again.
+	bridge.noteSessionEndRequestedLocked("close", "chat")
+	bridge.mu.Unlock()
+	latest := begin("latest")
+	bridge.mu.Lock()
+	bridge.noteSessionOpenLocked("latest", "chat")
+	bridge.completeMcpUiSessionSetupLocked("latest", "", "chat", true)
+	bridge.finishSessionEndLocked("close", true)
+	if !reopened.stale || latest.stale {
+		t.Fatalf("stale: the ended session's server %t, the new one's %t", reopened.stale, latest.stale)
+	}
 }
 
 func TestMcpUiSessionThatHoldsEverySlotIsWrappedAgain(t *testing.T) {
