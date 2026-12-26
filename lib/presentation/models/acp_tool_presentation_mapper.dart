@@ -548,13 +548,14 @@ final _codexPatchStart = RegExp(
 AcpDiff? _singleUnifiedDiff(String section) {
   if (!RegExp(r'^@@\s', multiLine: true).hasMatch(section)) return null;
   String? path;
+  // `diff -u` writes a tab and a time stamp after the path.
   final newFile = RegExp(
-    r'^\+\+\+\s+(?:b/)?(.+)$',
+    r'^\+\+\+\s+(?:b/)?([^\t\r\n]+)',
     multiLine: true,
   ).firstMatch(section)?.group(1)?.trim();
   if (newFile != null && newFile != '/dev/null') path = newFile;
   path ??= RegExp(
-    r'^---\s+(?:a/)?(.+)$',
+    r'^---\s+(?:a/)?([^\t\r\n]+)',
     multiLine: true,
   ).firstMatch(section)?.group(1)?.trim();
   if (path == '/dev/null') path = null;

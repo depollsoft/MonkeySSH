@@ -104,10 +104,11 @@ void registerAcpAttachmentStripTests() {
       expect(indicator.value, 0.4);
     });
 
-    testWidgets('exposes a retry action for failed attachments', (
+    testWidgets('a failed attachment can be retried or removed', (
       tester,
     ) async {
       final retried = <String>[];
+      final removed = <String>[];
       await _pump(
         tester,
         attachments: [
@@ -121,11 +122,15 @@ void registerAcpAttachmentStripTests() {
           ),
         ],
         onRetry: retried.add,
+        onRemove: removed.add,
       );
       expect(find.text('Failed — tap retry'), findsOneWidget);
       await tester.tap(findTooltip('Retry x.bin'));
       await tester.pump();
       expect(retried, ['a']);
+      await tester.tap(findTooltip('Remove x.bin'));
+      await tester.pump();
+      expect(removed, ['a']);
     });
 
     testWidgets('grows with large text and keeps each tile to two lines', (

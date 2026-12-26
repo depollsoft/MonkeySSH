@@ -2193,13 +2193,15 @@ void main() {
       activeServer.emitNotification('_session/retrying', {
         'sessionId': 'sess-1',
         'category': 'rate_limited',
-        'detail': 'SECRET_TOKEN_123 retry in 5s',
+        'detail':
+            '${'SECRET_TOKEN_123 retry in 5s'.padRight(238, '.')}😀 and more',
       });
       await _settle();
       final notice = manager.state.byKeyValue(key.value)!.notice;
       expect(notice, isNotNull);
       expect(notice!.severity, 'warning');
       expect(notice.title, contains('Rate limited'));
+      expect(notice.description, endsWith('.…'));
       expect(
         diagnostics.entries.any(
           (e) => e.fields.values.any((v) => '$v'.contains('SECRET_TOKEN_123')),

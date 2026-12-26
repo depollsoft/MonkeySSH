@@ -7120,7 +7120,6 @@ class _SessionStatusBanner extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      label: message,
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: scheme.surfaceContainerHigh,
@@ -7258,7 +7257,6 @@ class _DisconnectRecoveryCard extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      label: '$message Reconnect to resume this session.',
       child: AcpFloatingSurface(
         borderColor: errorInk.withValues(alpha: 0.55),
         child: Padding(

@@ -761,6 +761,22 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
     });
 
     test(
+      'cuts a long subagent title before an emoji, not through it',
+      () async {
+        final (:manager, connector: _, :wire) = build();
+        final key = await start(manager);
+        announce(wire(key.bridgeId), key.acpSessionId, 'child', {
+          'title': '${'x' * 254}😀 and more',
+          'state': {'state': 'running'},
+        });
+        await _pump();
+
+        final state = manager.state.byKeyValue(key.value)!;
+        expect(state.childStates['child']?.title, '${'x' * 254}…');
+      },
+    );
+
+    test(
       'idle subagent_update clears lingering liveTools for that child only',
       () async {
         final (:manager, connector: _, :wire) = build();

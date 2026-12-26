@@ -1884,7 +1884,9 @@ void registerAgentChatScreenTests({required int slice}) {
 
     // If setup completes offline, the ongoing outage is now actionable.
     await show(retry.copyWith(restoringSession: false));
-    expect(find.text('reattaching session'), findsOneWidget);
+    final banner = find.text('reattaching session');
+    expect(banner, findsOneWidget);
+    expect(tester.getSemantics(banner).label, 'reattaching session');
     expect(find.text('Reconnecting to the agent…'), findsOneWidget);
   });
 
