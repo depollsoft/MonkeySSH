@@ -227,6 +227,7 @@ final class SftpAcpAttachmentUploader implements AcpAttachmentUploader {
         remotePath: remotePath,
         stream: progressStream,
         applyPrivateMode: !isWindows,
+        expectNew: true,
       );
       cancellationToken._throwIfCancelled();
       _diagnostics.info(

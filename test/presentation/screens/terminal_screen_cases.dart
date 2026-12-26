@@ -6780,6 +6780,7 @@ void registerTerminalScreenTests({
               remotePath: any(named: 'remotePath'),
               stream: any(named: 'stream'),
               applyPrivateMode: any(named: 'applyPrivateMode'),
+              expectNew: true,
               onProgress: any(named: 'onProgress'),
             ),
           ).thenAnswer((invocation) async {
