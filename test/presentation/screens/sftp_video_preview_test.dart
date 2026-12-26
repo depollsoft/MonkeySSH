@@ -557,6 +557,83 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  for (final repaired in [false, true]) {
+    testWidgets(
+      'leaving full screen ${repaired ? 'for a repair' : 'after a failure'} '
+      'does not answer a prompt in front of it',
+      (tester) async {
+        await pump(tester, pushed: true);
+        final player = players.single;
+        await play(tester);
+        await tester.tap(findTooltip('Full screen'));
+        await tester.pumpAndSettle();
+        var answered = false;
+        unawaited(
+          showDialog<bool>(
+            context: tester.element(find.byType(FullScreenVideoScreen)),
+            builder: (_) => const Text('Allow signing?'),
+          ).then((_) => answered = true),
+        );
+        await tester.pumpAndSettle();
+        if (repaired) {
+          source.serving = false;
+          move(tester, [AppLifecycleState.inactive, AppLifecycleState.resumed]);
+        } else {
+          source.failure.value = SftpAbortError('SFTP channel closed');
+          player.value = player.value.copyWith(isBuffering: true);
+        }
+        await tester.pump();
+        await tester.pump();
+        // It goes at once, before anything draws a player that is gone.
+        expect(
+          find.byType(FullScreenVideoScreen, skipOffstage: false),
+          findsNothing,
+        );
+        await tester.pump(const Duration(seconds: 1));
+        expect(player.disposed, repaired);
+        expect(find.text('Allow signing?'), findsOneWidget);
+        expect(answered, isFalse);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets('a stall after a lost connection can be paused', (tester) async {
+    // A phone held upright, with room for the message and the controls.
+    tester.view
+      ..physicalSize = const Size(400, 800)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await pump(tester);
+    final player = players.single;
+    await play(tester);
+    // ExoPlayer, waiting for data.
+    player
+      ..value = player.value.copyWith(isBuffering: true)
+      ..value = player.value.copyWith(isPlaying: false);
+    source.failure.value = SftpAbortError('SFTP channel closed');
+    await tester.pump();
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    await tester.tap(findTooltip('Pause'));
+    await tester.pump();
+    expect(findTooltip('Play'), findsOneWidget);
+    source.failure.value = null;
+    move(tester, leave);
+    move(tester, comeBack);
+    await tester.pump();
+    expect(player.value.isPlaying, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a broken video stops loading', (tester) async {
+    await pump(tester);
+    players.single.value = const VideoPlayerValue.erroneous('codec');
+    await tester.pumpAndSettle();
+    expect(find.text('Could not play video preview'), findsOneWidget);
+    expect(source.stops, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('a host lost while the server restarts can be reached again', (
     tester,
   ) async {
@@ -834,6 +911,22 @@ void main() {
       source.waits.single.ready.complete();
       await tester.pump();
       expect(player.value.isPlaying, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('gives a new place its own time to load', (tester) async {
+      await pump(tester);
+      source.fast = false;
+      final player = players.single;
+      await play(tester);
+      player.value = player.value.copyWith(isBuffering: true);
+      await tester.pump(const Duration(milliseconds: 1400));
+      await tester.tapAt(tester.getCenter(find.byType(Slider)));
+      await tester.pump(const Duration(milliseconds: 1400));
+      expect(source.waits, isEmpty);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(source.waits, hasLength(1));
+      expect(source.waits.single.from, closeTo(0.5, 0.01));
       await tester.pumpWidget(const SizedBox.shrink());
     });
 

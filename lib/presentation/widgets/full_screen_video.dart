@@ -188,7 +188,7 @@ class _VideoPlaybackControlsState extends State<VideoPlaybackControls> {
             : null,
       ),
     );
-    final isPlaying = value.isPlaying || widget.wait == VideoWait.buffering;
+    final isPlaying = value.isPlaying || widget.wait.playsOn;
     final playPause = IconButton.filled(
       onPressed: widget.onPlayPause,
       color: Theme.of(context).colorScheme.onPrimary,
@@ -252,9 +252,16 @@ enum VideoWait {
   /// The player waits for the next part of the video.
   buffering,
 
+  /// The player waits for a part that cannot arrive any more.
+  stalled,
+
   /// Playback is held until a slow connection has brought enough to play the
   /// rest without a stop.
-  loadingAhead,
+  loadingAhead;
+
+  /// Whether the player goes on by itself as soon as it has data, so that the
+  /// button to press is Pause.
+  bool get playsOn => this == buffering || this == stalled;
 }
 
 /// The video of [controller], with a spinner over it while playback waits for
@@ -280,9 +287,11 @@ class VideoWithBuffering extends StatelessWidget {
       VideoPlayer(controller),
       ValueListenableBuilder<VideoWait>(
         valueListenable: wait,
-        builder: (context, wait, _) => wait == VideoWait.none
-            ? const SizedBox.shrink()
-            : _BufferingIndicator(ahead: wait == VideoWait.loadingAhead),
+        builder: (context, wait, _) => switch (wait) {
+          VideoWait.none || VideoWait.stalled => const SizedBox.shrink(),
+          VideoWait.buffering => const _BufferingIndicator(ahead: false),
+          VideoWait.loadingAhead => const _BufferingIndicator(ahead: true),
+        },
       ),
     ],
   );
@@ -345,7 +354,7 @@ String _formatVideoDuration(Duration duration) {
 /// Playback carries on where it was, because the page shares the caller's
 /// controller and never disposes it. The system bars hide, a phone turns to
 /// landscape for a wide video, and the controls fade out while the video
-/// plays. Push it with [FullScreenVideoScreen.open].
+/// plays. Push it with [FullScreenVideoScreen.route].
 class FullScreenVideoScreen extends ConsumerStatefulWidget {
   /// Creates a full-screen page for [controller].
   const FullScreenVideoScreen({
@@ -356,28 +365,25 @@ class FullScreenVideoScreen extends ConsumerStatefulWidget {
     super.key,
   });
 
-  /// Opens [controller]'s video full screen. Completes when the user leaves,
-  /// or when playback fails, so that the caller can show the error.
-  static Future<void> open(
-    BuildContext context, {
+  /// The page that shows [controller]'s video full screen. It ends when the
+  /// user leaves, or when playback fails, so that the caller can show the error.
+  static Route<void> route({
     required VideoPlayerController controller,
     required ValueListenable<VideoWait> wait,
     required VoidCallback onPlayPause,
     required Future<void> Function(Duration position) onSeek,
-  }) => Navigator.of(context).push<void>(
-    PageRouteBuilder<void>(
-      fullscreenDialog: true,
-      pageBuilder: (context, _, _) => FullScreenVideoScreen(
-        controller: controller,
-        wait: wait,
-        onPlayPause: onPlayPause,
-        onSeek: onSeek,
-      ),
-      transitionDuration: _fadeDuration,
-      reverseTransitionDuration: _fadeDuration,
-      transitionsBuilder: (context, animation, _, child) =>
-          FadeTransition(opacity: animation, child: child),
+  }) => PageRouteBuilder<void>(
+    fullscreenDialog: true,
+    pageBuilder: (context, _, _) => FullScreenVideoScreen(
+      controller: controller,
+      wait: wait,
+      onPlayPause: onPlayPause,
+      onSeek: onSeek,
     ),
+    transitionDuration: _fadeDuration,
+    reverseTransitionDuration: _fadeDuration,
+    transitionsBuilder: (context, animation, _, child) =>
+        FadeTransition(opacity: animation, child: child),
   );
 
   static const _fadeDuration = Duration(milliseconds: 200);

@@ -4775,7 +4775,6 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
 
   _VideoStage _stage = _Opening();
   RemoteVideoSource? _source;
-  ModalRoute<Object?>? _route;
 
   /// Where a video that has to load again carries on.
   var _position = Duration.zero;
@@ -4790,7 +4789,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
   /// What the controls and the full-screen page show of all this.
   final _wait = ValueNotifier(VideoWait.none);
   Timer? _bufferingTimer;
-  var _fullScreen = false;
+  Route<void>? _fullScreen;
 
   /// The Save or Share under way, which needs the cache file until it ends.
   Future<void>? _export;
@@ -4811,12 +4810,6 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
     }
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _route = ModalRoute.of(context);
-  }
-
   static VideoPlayerController? _controllerOf(_VideoStage stage) =>
       stage is _Showing ? stage.controller : null;
 
@@ -4826,6 +4819,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
     final old = _controllerOf(last);
     final controller = _controllerOf(stage);
     _stage = stage;
+    if (stage is _Failed) _source?.stopLoadingAhead();
     if (!identical(old, controller)) {
       if (old != null) {
         _leaveFullScreen();
@@ -5028,10 +5022,12 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
     }
   }
 
+  /// Takes away the full-screen page and nothing else: a prompt in front of
+  /// it, such as one for an SSH signature, is not this page's to answer. It
+  /// goes without an animation, which would still draw a player that is gone.
   void _leaveFullScreen() {
-    final route = _route;
-    if (!_fullScreen || route == null || !route.isActive) return;
-    Navigator.of(context).popUntil((candidate) => candidate == route);
+    final route = _fullScreen;
+    if (route != null && route.isActive) route.navigator?.removeRoute(route);
   }
 
   /// Full screen shows no message, so leave it once the part of the video that
@@ -5053,7 +5049,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
     _position = value.position;
     if (value.isCompleted) _wantsPlay = false;
     _watchBuffering();
-    if (_fullScreen) {
+    if (_fullScreen != null) {
       // It covers this page, so the position can wait.
       _leaveFullScreenWhenStalled();
     } else {
@@ -5085,7 +5081,7 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
       return;
     }
     final value = controller.value;
-    final playing = value.isPlaying || _wait.value == VideoWait.buffering;
+    final playing = value.isPlaying || _wait.value.playsOn;
     if (!playing && value.position >= value.duration) {
       // The player would rewind first, and then play whatever happened since.
       try {
@@ -5105,13 +5101,15 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
   /// Playing on from another place starts the measurement over.
   Future<void> _seekTo(VideoPlayerController controller, Duration position) {
     _source?.stopLoadingAhead();
+    _bufferingTimer?.cancel();
+    _bufferingTimer = null;
     final seek = controller.seekTo(position);
     switch (_stage) {
       case _Holding() || _Ready(mayHold: false)
           when identical(controller, _controllerOf(_stage)):
         _enter(_Ready(controller));
       case _:
-        break;
+        _watchBuffering();
     }
     return seek;
   }
@@ -5121,16 +5119,15 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
   void _watchBuffering() {
     final stage = _stage;
     final buffering =
-        stage is _Ready &&
-        _wantsPlay &&
-        stage.controller.value.isBuffering &&
-        _lost == null;
+        stage is _Ready && _wantsPlay && stage.controller.value.isBuffering;
     _wait.value = stage is _Holding
         ? VideoWait.loadingAhead
         : buffering
-        ? VideoWait.buffering
+        ? _lost == null
+              ? VideoWait.buffering
+              : VideoWait.stalled
         : VideoWait.none;
-    if (buffering && stage.mayHold && !_hidden) {
+    if (buffering && _lost == null && stage.mayHold && !_hidden) {
       _bufferingTimer ??= Timer(_bufferingPatience, () {
         _bufferingTimer = null;
         unawaited(_hold());
@@ -5163,18 +5160,17 @@ class _RemoteVideoViewerScreenState extends State<_RemoteVideoViewerScreen>
   }
 
   Future<void> _openFullScreen(VideoPlayerController controller) async {
-    if (_fullScreen) {
+    if (_fullScreen != null) {
       return;
     }
-    _fullScreen = true;
-    await FullScreenVideoScreen.open(
-      context,
+    final route = _fullScreen = FullScreenVideoScreen.route(
       controller: controller,
       wait: _wait,
       onPlayPause: () => unawaited(_togglePlayback(controller)),
       onSeek: (position) => _seekTo(controller, position),
     );
-    _fullScreen = false;
+    await Navigator.of(context).push(route);
+    _fullScreen = null;
     if (mounted) {
       setState(() {});
     }
