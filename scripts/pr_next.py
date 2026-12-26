@@ -52,7 +52,8 @@ query($owner: String!, $repo: String!, $number: Int!, $threads: String, $checks:
         } } }
       }
       labels(first: 100) { nodes { name } }
-      reviews(last: 60) { nodes { author { login } commit { oid } } }
+      # GitHub's author filter uses the bot suffix, but author.login omits it.
+      reviews(last: 60, author: "copilot-pull-request-reviewer[bot]") { nodes { author { login } commit { oid } } }
       reviewThreads(first: 100, after: $threads) {
         pageInfo { hasNextPage endCursor }
         nodes { id isResolved path line comments(first: 30) { nodes { author { login } body } } }

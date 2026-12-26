@@ -266,6 +266,11 @@ class FetchTest(unittest.TestCase):
         jobs = [dict(check('Tests', conclusion='CANCELLED'), startedAt=None), check('CI')]
         self.assertIn('--add-label', pr_next.assess(pull(checks=jobs), 7).next)
 
+    def test_newer_human_reviews_cannot_displace_the_copilot_review(self):
+        status = self.look([self.page([], [])])
+        self.assertIn('--add-label', status.next)
+        self.assertIn('author: "copilot-pull-request-reviewer[bot]"', self.asked[0][3])
+
     def test_reads_every_page_of_threads(self):
         thread = pull(threads=1)['reviewThreads']['nodes'][0]
         first = self.page([{**thread, 'isResolved': True}] * 100, passed(), {'hasNextPage': True, 'endCursor': 'abc'})
