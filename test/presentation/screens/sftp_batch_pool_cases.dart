@@ -813,13 +813,36 @@ void registerPresentationScreensSftpBatchPoolTests() {
       expect(host.directories, {'/', '/home/demo', '/to'});
     });
 
-    test('a file that another program made meanwhile stays', () async {
+    for (final replaces in [false, true]) {
+      test('a file that another program made meanwhile stays '
+          '(plain renames ${replaces ? 'replace' : 'refuse'})', () async {
+        final host = emptyHost();
+        host.afterWrite = (_) => host.files.putIfAbsent(
+          '/to/a.txt',
+          () => Uint8List.fromList('theirs'.codeUnits),
+        );
+        final report = await upload(
+          DistantSftpClient(host)..plainRenameReplaces = replaces,
+          [local('a.txt', 'ours'), local('b.txt', 'b')],
+        );
+        expect(_results(report), [
+          'a.txt: failed A file with this name is already here',
+          'b.txt: done',
+        ]);
+        expect(contentOf(host), {'/to/a.txt': 'theirs', '/to/b.txt': 'b'});
+      });
+    }
+
+    test('a file made while a complete one gets its name stays', () async {
       final host = emptyHost();
-      host.afterWrite = (_) => host.files.putIfAbsent(
-        '/to/a.txt',
-        () => Uint8List.fromList('theirs'.codeUnits),
-      );
-      final report = await upload(DistantSftpClient(host), [
+      final sftp = DistantSftpClient(host);
+      sftp.onRequest = (_) {
+        // The next request after both files are closed is the first rename.
+        if (sftp.openFiles == 0 && host.files.length == 2) {
+          host.writeFile('/to/a.txt', 'theirs'.codeUnits);
+        }
+      };
+      final report = await upload(sftp, [
         local('a.txt', 'ours'),
         local('b.txt', 'b'),
       ]);
@@ -828,6 +851,80 @@ void registerPresentationScreensSftpBatchPoolTests() {
         'b.txt: done',
       ]);
       expect(contentOf(host), {'/to/a.txt': 'theirs', '/to/b.txt': 'b'});
+    });
+
+    test('a file that changed before the second try stays', () async {
+      final host = emptyHost()
+        ..posixRename = false
+        ..writeFile('/to/a.txt', 'old'.codeUnits)
+        ..writeFile('/to/b.txt', 'old'.codeUnits);
+      host.onRefusedRename = (_, newPath) {
+        if (newPath == '/to/a.txt') {
+          host.writeFile('/to/a.txt', 'theirs'.codeUnits);
+        }
+      };
+      final report = await upload(DistantSftpClient(host), [
+        local('b.txt', 'b'),
+        local('a.txt', 'ours'),
+      ]);
+      expect(_results(report), [
+        'b.txt: done',
+        'a.txt: failed The file here has changed',
+      ]);
+      expect(contentOf(host), {'/to/a.txt': 'theirs', '/to/b.txt': 'b'});
+    });
+
+    test('goes one at a time where temporary names are refused', () async {
+      final host = emptyHost();
+      final sftp = DistantSftpClient(host)..refusesTemporaryNames = true;
+      final report = await upload(sftp, [
+        for (var i = 0; i < 40; i++) local('$i.txt', '$i'),
+      ]);
+      expect(report.allDone, isTrue);
+      expect(sftp.mostOpenFiles, 1);
+      expect(contentOf(host), {
+        for (var i = 0; i < 40; i++) '/to/$i.txt': '$i',
+      });
+    });
+
+    test('uploads where files can be neither renamed nor removed', () async {
+      final host = emptyHost();
+      final denied = SftpStatusError(
+        SftpStatusCode.permissionDenied,
+        'refused',
+      );
+      final sftp = DistantSftpClient(host)
+        ..plainRenameFailure = denied
+        // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+        ..onRemove = () => throw denied;
+      final report = await upload(sftp, [
+        for (var i = 0; i < 40; i++) local('$i.txt', '$i'),
+      ]);
+      expect(report.allDone, isTrue);
+      final content = contentOf(host);
+      for (var i = 0; i < 40; i++) {
+        expect(content.remove('/to/$i.txt'), '$i');
+      }
+      // Only those of the first group stay behind.
+      expect(content, hasLength(16));
+      expect(content.keys, everyElement(startsWith('/to/.monkeyssh-upload-')));
+    });
+
+    test('a removal that is never answered does not hold up the batch', () {
+      final host = emptyHost();
+      final sftp = DistantSftpClient(host)
+        ..plainRenameFailure = _refusal
+        ..onRemove = () => Completer<void>().future;
+      final took = _timeFor(() async {
+        final report = await upload(sftp, [
+          local('a.txt', 'a'),
+          local('b.txt', 'b'),
+        ]);
+        expect(report.allDone, isTrue);
+      });
+      expect(took, const Duration(seconds: 10));
+      expect(contentOf(host), containsPair('/to/a.txt', 'a'));
+      expect(contentOf(host), containsPair('/to/b.txt', 'b'));
     });
 
     for (final posixRename in [true, false]) {

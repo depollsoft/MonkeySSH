@@ -42,6 +42,12 @@ class DistantSftpClient extends Fake implements SftpClient {
   /// Answers plain renames with this error when set.
   SftpStatusError? plainRenameFailure;
 
+  /// Refuses every request that names a temporary file of the app.
+  bool refusesTemporaryNames = false;
+
+  /// What becomes of requests to remove a file, instead of removing it.
+  Future<void> Function()? onRemove;
+
   /// Errors by path, for every request that names it.
   final failures = <String, SftpStatusError>{};
 
@@ -109,6 +115,10 @@ class DistantSftpClient extends Fake implements SftpClient {
       try {
         // ignore: only_throw_errors, dartssh2 models protocol errors this way.
         if (failures[path] case final failure?) throw failure;
+        if (refusesTemporaryNames && path != null && path.contains('/.')) {
+          // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+          throw SftpStatusError(SftpStatusCode.permissionDenied, 'refused');
+        }
         value = await carryOut();
       } on SftpStatusError catch (error) {
         refusal = error;
@@ -148,7 +158,7 @@ class DistantSftpClient extends Fake implements SftpClient {
 
   @override
   Future<void> remove(String filename) =>
-      _request(filename, () => host.remove(_found(filename)));
+      _request(filename, onRemove ?? () => host.remove(_found(filename)));
 
   Future<void> _plainRename(String oldPath, String newPath) {
     final (from, to) = (_found(oldPath), _found(newPath));
@@ -161,7 +171,7 @@ class DistantSftpClient extends Fake implements SftpClient {
   @override
   Future<void> rename(String oldPath, String newPath) => _request(
     oldPath,
-    () => host.posixRename
+    () => host.posixRename || !plainRenameReplaces
         ? host.rename(_found(oldPath), _found(newPath))
         : _plainRename(oldPath, newPath),
   );
