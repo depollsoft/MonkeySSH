@@ -279,7 +279,13 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     this.agentLabel,
     this.agentProviderId,
     this.modelLabel,
-  }) : entries = List.unmodifiable(entries);
+    String? anchorEntryId,
+  }) : anchorEntryId = anchorEntryId ?? owner?.id,
+       entries = List.unmodifiable(entries);
+
+  /// The entry that positions this summary in the conversation. This is
+  /// the launch, or the first remaining child update if the launch was trimmed.
+  final String? anchorEntryId;
 
   /// ACP workspace used by this agent's relative paths and terminals.
   final String? sessionId;
@@ -355,6 +361,7 @@ final class AcpSubagentTranscriptEntry extends AcpTimelineEntry {
     id,
     parentToolCallId,
     launchToolCallId,
+    anchorEntryId,
     owner,
     entries,
     sessionId,

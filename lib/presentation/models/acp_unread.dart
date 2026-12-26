@@ -586,6 +586,7 @@ AcpUnreadState? computeAcpUnreadState({
   }
 
   final newIds = <String>{};
+  final continuedIds = <String>{};
   final finishedIds = <String>{};
   for (final entry in domainEntries) {
     // Filter our own answers before grouping, including nested replies.
@@ -596,7 +597,9 @@ AcpUnreadState? computeAcpUnreadState({
         ? entry.order
         : (entry.order == anchor ? marker.order : null);
     if (entry.order > anchor || _bodyChanged(marker, seenOrder, entry)) {
-      newIds.add(acpPresentationEntryId(entry));
+      final id = acpPresentationEntryId(entry);
+      newIds.add(id);
+      if (entry.order <= anchor) continuedIds.add(id);
     } else if (entry case d.AcpToolCallEntry(:final toolCallId, :final status)
         when _isTerminal(status) &&
             marker.runningToolIds.contains(toolCallId)) {
@@ -607,13 +610,26 @@ AcpUnreadState? computeAcpUnreadState({
 
   final counter = _DigestCounter(newIds: newIds, finishedIds: finishedIds);
   int? firstNew;
+  int? firstUpdatedSubagent;
   int? firstFinished;
   for (var index = 0; index < entries.length; index++) {
-    final (isNew, isFinished) = counter.visitTopLevel(entries[index]);
-    if (isNew) firstNew ??= index;
+    final entry = entries[index];
+    final (isNew, isFinished) = counter.visitTopLevel(entry);
+    if (isNew) {
+      // New work inside a previously seen summary can be far above where
+      // the reader left. Prefer a new top-level row, even if the summary's
+      // first message kept streaming while the reader was away.
+      if (entry is AcpSubagentTranscriptEntry &&
+          (!newIds.contains(entry.anchorEntryId) ||
+              continuedIds.contains(entry.anchorEntryId))) {
+        firstUpdatedSubagent ??= index;
+      } else {
+        firstNew ??= index;
+      }
+    }
     if (isFinished) firstFinished ??= index;
   }
-  final dividerIndex = firstNew ?? firstFinished;
+  final dividerIndex = firstNew ?? firstUpdatedSubagent ?? firstFinished;
   if (dividerIndex == null) return stateOnly;
   return AcpUnreadState(
     dividerEntryIndex: dividerIndex,

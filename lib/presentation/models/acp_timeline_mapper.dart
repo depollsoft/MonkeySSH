@@ -1842,6 +1842,7 @@ List<AcpTimelineEntry> _nestSubagentEntries(
         AcpSubagentTranscriptEntry(
           id: 'subagent-orphan-$parent',
           launchToolCallId: parent,
+          anchorEntryId: entry.id,
           sessionId: childId,
           toolActivity: liveActivity[parent],
           agentLabel: runtime.agentLabel,
