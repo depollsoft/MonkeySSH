@@ -417,6 +417,7 @@ class TerminalImeEngine {
     required bool meta,
     required bool hasShortcutModifier,
     TerminalKeyEventType type = TerminalKeyEventType.press,
+    String? character,
   }) {
     final isEnter = key == TerminalKey.enter || key == TerminalKey.numpadEnter;
     final handled = isEnter
@@ -435,6 +436,7 @@ class TerminalImeEngine {
             shift: shift,
             meta: meta,
             type: type,
+            character: character,
           );
     if (key == TerminalKey.space && type != TerminalKeyEventType.release) {
       // A Space the terminal leaves unhandled goes on to the IME, which

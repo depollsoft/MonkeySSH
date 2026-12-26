@@ -327,7 +327,9 @@ class EscapeParser {
       return true;
     }
 
-    final csiHandler = _csiHandlers[_csi.finalByte];
+    final isPlain = _csi.prefix == null && _csi.intermediate == null;
+    final csiHandler =
+        isPlain || _hasPrivateForm() ? _csiHandlers[_csi.finalByte] : null;
 
     if (csiHandler == null) {
       handler.unknownCSI(_csi.finalByte);
@@ -336,6 +338,41 @@ class EscapeParser {
     }
 
     return true;
+  }
+
+  /// Whether the last parsed CSI, which carries a private prefix or an
+  /// intermediate byte, may go to the handler of its final byte. Such a form is
+  /// a different sequence that only shares that byte, so by default it is
+  /// unknown. Run as the plain one, `CSI ? 2 ; 1 ; 0 S` (XTSMGRAPHICS) would
+  /// scroll two rows, and `CSI > 4 ; 2 m` (XTMODKEYS), which TUIs send on
+  /// startup, would leave all later text underlined.
+  bool _hasPrivateForm() {
+    switch (_csi.finalByte) {
+      // DECRQM, DECSTR, DECRQCRA and XTCHECKSUM. These handlers and the next
+      // ones tell the forms apart themselves.
+      case Ascii.p:
+      case Ascii.y:
+        return true;
+      // DA2, DA3, DECXCPR and XTVERSION.
+      case Ascii.c:
+      case Ascii.n:
+      case Ascii.q:
+        return _csi.intermediate == null;
+      // A resize from the host is the only private window operation.
+      case Ascii.t:
+        return _csi.prefix == Ascii.questionMark &&
+            _csi.intermediate == null &&
+            _csi.params.firstOrNull == 8;
+      // DECSET, DECRST, and DECSED and DECSEL, which erase like ED and EL
+      // because no character is ever protected.
+      case Ascii.h:
+      case Ascii.l:
+      case Ascii.J:
+      case Ascii.K:
+        return _csi.prefix == Ascii.questionMark && _csi.intermediate == null;
+      default:
+        return false;
+    }
   }
 
   bool _handleKittyKeyboardProtocol() {
@@ -492,10 +529,12 @@ class EscapeParser {
   }
 
   late final _csiHandlers = FastLookupTable<_CsiHandler>({
-    // 'a'.codeUnitAt(0): _csiHandleCursorHorizontalRelative,
+    '`'.codeUnitAt(0): _csiHandleCursorHorizontalAbsolute,
+    'a'.codeUnitAt(0): _csiHandleCursorForward,
     'b'.codeUnitAt(0): _csiHandleRepeatPreviousCharacter,
     'c'.codeUnitAt(0): _csiHandleSendDeviceAttributes,
     'd'.codeUnitAt(0): _csiHandleLinePositionAbsolute,
+    'e'.codeUnitAt(0): _csiHandleCursorDown,
     'f'.codeUnitAt(0): _csiHandleCursorPosition,
     'g'.codeUnitAt(0): _csiHandelClearTabStop,
     'h'.codeUnitAt(0): _csiHandleMode,
@@ -530,23 +569,9 @@ class EscapeParser {
     '@'.codeUnitAt(0): _csiHandleInsertBlankCharacters,
   });
 
-  /// `ESC [ Ps a` Cursor Horizontal Position Relative (HPR)
-  ///
-  /// https://terminalguide.namepad.de/seq/csi_sa/
-  // void _csiHandleCursorHorizontalRelative() {
-  //   if (_csi.params.isEmpty) {
-  //     handler.cursorHorizontal(1);
-  //   } else {
-  //     handler.cursorHorizontal(_csi.params[0]);
-  //   }
-  // }
-
   /// `ESC [ s` Save Cursor (SCOSC). Without left and right margins xterm
   /// runs DECSC here, so SCOSC and DECSC share one saved cursor.
   void _csiHandleSaveCursor() {
-    if (_csi.prefix != null || _csi.intermediate != null) {
-      return handler.unknownCSI(_csi.finalByte);
-    }
     handler.saveCursor();
   }
 
@@ -554,9 +579,6 @@ class EscapeParser {
   /// keyboard requests that share the final byte carry a prefix and are
   /// handled before this.
   void _csiHandleRestoreCursor() {
-    if (_csi.prefix != null || _csi.intermediate != null) {
-      return handler.unknownCSI(_csi.finalByte);
-    }
     handler.restoreCursor();
   }
 
@@ -698,20 +720,6 @@ class EscapeParser {
   ///
   /// https://terminalguide.namepad.de/seq/csi_sm/
   void _csiHandleSgr() {
-    // Real SGR is `CSI Ps m` and never carries a private marker. Several
-    // sequences share the `m` final byte while carrying one and are not SGR --
-    // most notably XTMODKEYS `CSI > Ps ; Ps m` (modifyOtherKeys), which xterm,
-    // OpenCode and other TUIs emit on startup/attach. Dispatching on the final
-    // byte alone read `CSI > 4 ; 2 m` as SGR 4 (underline) + 2 (faint), and
-    // since nothing resets it every cell drawn afterwards stayed underlined.
-    //
-    // [_Csi.prefix] only ever holds `<`, `=`, `>` or `?` (see [_consumeCsi]),
-    // so a leading `;` for an omitted first parameter -- legal SGR, e.g.
-    // `CSI ; 1 m` -- still reaches the handler below.
-    if (_csi.prefix != null) {
-      return handler.unknownCSI(_csi.finalByte);
-    }
-
     final params = _csi.params;
 
     if (params.isEmpty) {
@@ -1129,14 +1137,16 @@ class EscapeParser {
     handler.moveCursorY(-_countParam());
   }
 
-  /// `ESC [ Ps B` Cursor Down (CUD)
+  /// `ESC [ Ps B` Cursor Down (CUD) and `ESC [ Ps e` Line Position Relative
+  /// (VPR)
   ///
   /// https://terminalguide.namepad.de/seq/csi_cb/
   void _csiHandleCursorDown() {
     handler.moveCursorY(_countParam());
   }
 
-  /// `ESC [ Ps C` Cursor Right (CUF)
+  /// `ESC [ Ps C` Cursor Right (CUF) and `ESC [ Ps a` Character Position
+  /// Relative (HPR)
   ///
   /// Cursor Right (CUF)
   void _csiHandleCursorForward() {
@@ -1164,6 +1174,8 @@ class EscapeParser {
     handler.cursorPrecedingLine(_countParam());
   }
 
+  /// `ESC [ Ps G` Cursor Character Absolute (CHA) and ``ESC [ Ps ` ``
+  /// Character Position Absolute (HPA)
   void _csiHandleCursorHorizontalAbsolute() {
     handler.setCursorX(_countParam() - 1);
   }
@@ -1908,10 +1920,9 @@ class _Csi {
   int? prefix;
 
   /// The last intermediate byte (range `0x20`-`0x2F`) seen before the final
-  /// byte, or `null` when the sequence had no intermediate. Most sequences
-  /// ignore intermediates, but a few finals are disambiguated by them — for
-  /// example `CSI Ps $ p` (DECRQM) versus `CSI ! p` (DECSTR), which share the
-  /// `p` final but differ by their `$` / `!` intermediate.
+  /// byte, or `null` when the sequence had no intermediate. It tells sequences
+  /// with the same final byte apart: `CSI Ps $ p` (DECRQM) versus `CSI ! p`
+  /// (DECSTR).
   int? intermediate;
 
   List<int> params;
