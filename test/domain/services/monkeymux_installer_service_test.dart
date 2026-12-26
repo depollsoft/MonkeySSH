@@ -1714,6 +1714,7 @@ void main() {
       ('empty', ''),
       ('relative', 'relative'),
       ('multi-line', '/tmp/a\nb'),
+      ('marker-like', '/tmp/a\n__monkeymux_helper_check__:linux-arm64:1'),
       ('carriage return', null),
       ('trailing slash', null),
     ]) {

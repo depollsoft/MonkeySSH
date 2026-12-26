@@ -1196,10 +1196,11 @@ class MonkeyMuxInstallerService {
         output = '';
       }
     }
+    // $HOME can contain a line that looks like the marker; the real one is last.
     final marker = RegExp(
       '^$_helperCheckMarker:([a-z0-9-]+):([0-9]+)\$\n?',
       multiLine: true,
-    ).firstMatch(output);
+    ).allMatches(output).lastOrNull;
     final host = marker == null ? output : output.substring(0, marker.start);
     final platform = _parsePosixPlatform(host);
     if (platform != null) {
