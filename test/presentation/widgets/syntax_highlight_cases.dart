@@ -16,7 +16,6 @@ void _expectChildrenDoNotSetFontSize(TextSpan span, double fontSize) {
   }
 }
 
-/// Registers tests from syntax_highlight_test.dart.
 void registerPresentationWidgetsSyntaxHighlightTests() {
   group('SyntaxHighlightController', () {
     late SyntaxHighlightController controller;

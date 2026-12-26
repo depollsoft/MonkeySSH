@@ -44,7 +44,6 @@ AcpPendingPermission permission(DateTime requestedAt) => AcpPendingPermission(
   requestedAt: requestedAt,
 );
 
-/// Registers tests from connection_attention_test.dart.
 void registerDomainModelsConnectionAttentionTests() {
   group('connection_attention', () {
     group('acpSessionWaitingReason', () {

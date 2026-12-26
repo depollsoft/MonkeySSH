@@ -478,7 +478,6 @@ class _Harness {
   }
 }
 
-/// Registers tests from push_notification_service_test.dart.
 void registerDomainServicesPushPushNotificationServiceTests() {
   group('push_notification_service', () {
     late _Harness h;

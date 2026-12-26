@@ -37,7 +37,6 @@ Future<String?> _findFixtureBash() async {
   return null;
 }
 
-/// Registers tests from official_agent_installers_test.dart.
 void registerDomainServicesOfficialAgentInstallersTests() {
   group('official_agent_installers', () {
     final fixtureBash = _findFixtureBash();

@@ -16,7 +16,6 @@ SshSession _session(int id) => testSshSession(
   username: 'test',
 );
 
-/// Registers tests from terminal_session_controller_test.dart.
 void registerPresentationControllersTerminalSessionControllerTests() {
   group('terminal_session_controller', () {
     group('terminal_session_controller', () {

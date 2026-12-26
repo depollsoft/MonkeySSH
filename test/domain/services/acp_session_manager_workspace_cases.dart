@@ -136,7 +136,6 @@ final _sse = AcpMcpServerConfig(
   url: 'https://events.example.com/sse',
 );
 
-/// Registers tests from acp_session_manager_workspace_test.dart.
 void registerDomainServicesAcpSessionManagerWorkspaceTests() {
   group('acp_session_manager_workspace', () {
     late AppDatabase database;

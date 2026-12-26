@@ -52,7 +52,6 @@ SnippetFolder _buildFolder({
   createdAt: DateTime(2026),
 );
 
-/// Registers tests from snippets_screen_test.dart.
 void registerWidgetSnippetsScreenTests() {
   group('snippets_screen', () {
     setUpAll(() {

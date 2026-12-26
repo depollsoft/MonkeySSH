@@ -82,7 +82,6 @@ Widget _buildHostsScreen({
   child: const MaterialApp(home: HostsScreen()),
 );
 
-/// Registers tests from hosts_screen_test.dart.
 void registerWidgetHostsScreenTests() {
   group('hosts_screen', () {
     late AppDatabase db;

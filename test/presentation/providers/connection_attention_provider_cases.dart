@@ -236,7 +236,6 @@ void _stop(
   unawaited(manager.dispose());
 }
 
-/// Registers tests from connection_attention_provider_test.dart.
 void registerPresentationProvidersConnectionAttentionProviderTests() {
   group('connection_attention_provider', () {
     TestWidgetsFlutterBinding.ensureInitialized();

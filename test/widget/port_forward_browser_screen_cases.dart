@@ -100,7 +100,6 @@ Future<PreviewWebView> _pumpBrowser(
   return platform;
 }
 
-/// Registers tests from port_forward_browser_screen_test.dart.
 void registerWidgetPortForwardBrowserScreenTests() {
   group('port_forward_browser_screen', () {
     testWidgets('closing the selected tab loads its unvisited replacement', (

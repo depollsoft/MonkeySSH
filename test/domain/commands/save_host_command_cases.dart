@@ -38,7 +38,6 @@ SaveHostInput _minimalInput({
 // Test suite
 // ---------------------------------------------------------------------------
 
-/// Registers tests from save_host_command_test.dart.
 void registerDomainCommandsSaveHostCommandTests() {
   group('save_host_command', () {
     group('save_host_command', () {

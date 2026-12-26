@@ -15,7 +15,6 @@ Iterable<md.Element> elements(List<md.Node> nodes, String tag) sync* {
   }
 }
 
-/// Registers tests from acp_markdown_paths_test.dart.
 void registerPresentationWidgetsAcpMarkdownPathsTests() {
   group('acp_markdown_paths', () {
     for (final (source, path) in [

@@ -15,7 +15,6 @@ import 'package:monkeyssh/domain/services/push/push_tap_payload.dart';
 
 import '../../../helpers/memory_push_context_store.dart';
 
-/// Registers tests from push_background_message_test.dart.
 void registerDomainServicesPushPushBackgroundMessageTests() {
   group('push_background_message', () {
     final seed = List<int>.generate(32, (index) => index + 1);

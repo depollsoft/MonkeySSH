@@ -3,7 +3,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_summary.dart';
 
-/// Registers tests from agent_usage_summary_test.dart.
 void registerWidgetAgentUsageSummaryTests() {
   group('agent_usage_summary', () {
     final now = DateTime.utc(2026, 9, 10, 12);

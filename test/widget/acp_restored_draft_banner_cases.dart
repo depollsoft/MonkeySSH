@@ -49,7 +49,6 @@ Future<void> _pump(
   );
 }
 
-/// Registers tests from acp_restored_draft_banner_test.dart.
 void registerWidgetAcpRestoredDraftBannerTests() {
   group('acp_restored_draft_banner', () {
     setUp(() => FluttyTheme.debugUseSystemFonts = true);

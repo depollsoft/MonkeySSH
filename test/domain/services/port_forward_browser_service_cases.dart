@@ -6,7 +6,6 @@ import 'package:monkeyssh/domain/services/port_forward_browser_service.dart';
 
 import '../../helpers/test_fixtures.dart';
 
-/// Registers tests from port_forward_browser_service_test.dart.
 void registerUnitDomainServicesPortForwardBrowserServiceTests() {
   group('port_forward_browser_service', () {
     group('canOpenPortForwardInBrowser', () {

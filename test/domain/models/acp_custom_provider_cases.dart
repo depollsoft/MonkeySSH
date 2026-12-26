@@ -20,7 +20,6 @@ AcpCustomProviderDefinition _goose({
   now: DateTime.utc(2026),
 );
 
-/// Registers tests from acp_custom_provider_test.dart.
 void registerDomainModelsAcpCustomProviderTests() {
   group('acp_custom_provider', () {
     group('validators', () {

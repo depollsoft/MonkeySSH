@@ -42,7 +42,6 @@ Future<bool> _press(
   return handled;
 }
 
-/// Registers tests from app_shortcuts_host_test.dart.
 void registerPresentationShortcutsAppShortcutsHostTests() {
   group('app_shortcuts_host', () {
     final ios = TargetPlatformVariant.only(TargetPlatform.iOS);

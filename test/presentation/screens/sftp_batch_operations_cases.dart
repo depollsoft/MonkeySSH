@@ -25,7 +25,6 @@ Widget _selectionBar(Size size, double scale) => MediaQuery(
   ),
 );
 
-/// Registers tests from sftp_batch_operations_test.dart.
 void registerPresentationScreensSftpBatchOperationsTests() {
   group('sftp_batch_operations', () {
     group('runSftpBatch', () {

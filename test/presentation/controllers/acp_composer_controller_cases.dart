@@ -237,7 +237,6 @@ _queuedPrompt() async {
   );
 }
 
-/// Registers tests from acp_composer_controller_test.dart.
 void registerPresentationControllersAcpComposerControllerTests() {
   group('acp_composer_controller', () {
     test('cannot send without content or when disconnected', () {

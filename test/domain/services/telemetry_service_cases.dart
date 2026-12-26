@@ -16,7 +16,6 @@ import '../../helpers/recording_diagnostics_logger.dart';
 import '../../helpers/telemetry_test_fakes.dart';
 import '../../helpers/test_fixtures.dart';
 
-/// Registers tests from telemetry_service_test.dart.
 void registerDomainServicesTelemetryServiceTests() {
   group('telemetry_service', () {
     group('absorbed crash reporting', () {

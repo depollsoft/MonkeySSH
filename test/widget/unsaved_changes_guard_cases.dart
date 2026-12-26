@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/unsaved_changes_guard.dart';
 
-/// Registers tests from unsaved_changes_guard_test.dart.
 void registerWidgetUnsavedChangesGuardTests() {
   group('unsaved_changes_guard', () {
     group('UnsavedChangesGuard', () {

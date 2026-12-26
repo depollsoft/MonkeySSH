@@ -19,7 +19,6 @@ Widget _wrap(Widget child, {TextScaler? textScaler}) => MaterialApp(
   home: Scaffold(body: child),
 );
 
-/// Registers tests from ai_session_picker_test.dart.
 void registerWidgetAiSessionPickerTests() {
   group('ai_session_picker', () {
     test('Pi subtitle identifies the session directory or named subtree', () {

@@ -8,7 +8,6 @@ import '../../helpers/test_png.dart';
 
 final _pngBytes = buildTestPng(1, 1);
 
-/// Registers tests from acp_thread_projection_test.dart.
 void registerPresentationWidgetsAcpThreadProjectionTests() {
   group('acp_thread_projection', () {
     test('tail projection bounds short history and handles no entries', () {

@@ -19,7 +19,6 @@ String _decodeUtf16le(String base64Text) {
   return buffer.toString();
 }
 
-/// Registers tests from windows_remote_powershell_test.dart.
 void registerDomainServicesWindowsRemotePowershellTests() {
   group('windows_remote_powershell', () {
     group('encodePowerShellCommand', () {

@@ -27,7 +27,6 @@ Future<void> _insertKeysWithSecrets(KeyRepository repo, int count) async {
   }
 }
 
-/// Registers tests from decrypt_cost_characterization_test.dart.
 void registerDataRepositoriesDecryptCostCharacterizationTests() {
   group('decrypt_cost_characterization', () {
     test('clear during a key list decrypt also rejects later rows', () async {

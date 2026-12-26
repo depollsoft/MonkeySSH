@@ -101,7 +101,6 @@ class _PendingHistoryExec {
   }
 }
 
-/// Registers tests from shell_completion_service_test.dart.
 void registerDomainServicesShellCompletionServiceTests() {
   group('shell_completion_service', () {
     TestWidgetsFlutterBinding.ensureInitialized();

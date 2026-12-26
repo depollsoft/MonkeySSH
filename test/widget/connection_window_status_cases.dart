@@ -82,7 +82,6 @@ ConnectionWindowEntry _single(
   now: _now,
 ).single;
 
-/// Registers tests from connection_window_status_test.dart.
 void registerWidgetConnectionWindowStatusTests() {
   group('connection_window_status', () {
     group('buildConnectionWindowEntries', () {

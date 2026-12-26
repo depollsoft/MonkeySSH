@@ -76,7 +76,6 @@ const _previewKey = ValueKey<String>('editor-preview');
 Widget _previewText(BuildContext context, String text) =>
     Text('preview of $text', key: _previewKey);
 
-/// Registers tests from remote_text_editor_screen_test.dart.
 void registerPresentationScreensRemoteTextEditorScreenTests() {
   group('remote_text_editor_screen', () {
     group('clampRemoteEditorFontSize', () {

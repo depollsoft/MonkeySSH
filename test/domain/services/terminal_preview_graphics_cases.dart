@@ -6,7 +6,6 @@ import 'package:xterm/xterm.dart';
 
 import '../../helpers/terminal_graphics.dart';
 
-/// Registers tests from terminal_preview_graphics_test.dart.
 void registerDomainServicesTerminalPreviewGraphicsTests() {
   group('terminal_preview_graphics', () {
     TestWidgetsFlutterBinding.ensureInitialized();

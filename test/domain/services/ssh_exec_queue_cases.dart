@@ -9,7 +9,6 @@ import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import 'ssh_exec_queue_crashlytics_cases.dart';
 
-/// Registers tests from ssh_exec_queue_test.dart.
 void registerDomainServicesSshExecQueueTests() {
   group('ssh_exec_queue', () {
     group('ssh_exec_queue', () {

@@ -57,7 +57,6 @@ class _TransferFilePicker extends FilePickerPlatform {
   }) => save!(bytes);
 }
 
-/// Registers tests from transfer_screen_test.dart.
 void registerPresentationScreensTransferScreenTests() {
   group('transfer_screen', () {
     late MockAuthService authService;

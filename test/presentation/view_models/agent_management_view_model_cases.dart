@@ -11,7 +11,6 @@ import 'package:monkeyssh/presentation/view_models/agent_management_view_model.d
 
 import '../../helpers/mocks.dart';
 
-/// Registers tests from agent_management_view_model_test.dart.
 void registerPresentationViewModelsAgentManagementViewModelTests() {
   group('agent_management_view_model', () {
     late MockAgentManagementService service;

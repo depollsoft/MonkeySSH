@@ -62,7 +62,6 @@ Future<_FakeController> _pump(
   return controller;
 }
 
-/// Registers tests from host_notifications_section_test.dart.
 void registerPresentationWidgetsHostNotificationsSectionTests() {
   group('host_notifications_section', () {
     testWidgets('mute expires on screen without changing the switches', (

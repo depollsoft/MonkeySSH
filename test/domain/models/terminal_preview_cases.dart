@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/terminal_preview.dart';
 import 'package:xterm/xterm.dart';
 
-/// Registers tests from terminal_preview_test.dart.
 void registerDomainModelsTerminalPreviewTests() {
   group('terminal_preview', () {
     BufferLine cellsOf(String text) {

@@ -4,7 +4,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 
-/// Registers tests from agent_worktree_test.dart.
 void registerDomainModelsAgentWorktreeTests() {
   group('agent_worktree', () {
     const values = AgentWorktreeTemplateValues(

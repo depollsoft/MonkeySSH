@@ -20,7 +20,6 @@ import '../helpers/tooltip_finder.dart';
 Host _buildHost({required int id, required String label}) =>
     testHost(id: id, label: label, hostname: 'example.com', username: 'user');
 
-/// Registers tests from port_forwards_screen_test.dart.
 void registerWidgetPortForwardsScreenTests() {
   group('port_forwards_screen', () {
     late MockPortForwardRepository portForwardRepository;

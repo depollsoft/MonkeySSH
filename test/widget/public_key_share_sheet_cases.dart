@@ -18,7 +18,6 @@ SshKey _key({String publicKey = _publicKey}) => SshKey(
   createdAt: DateTime(2026),
 );
 
-/// Registers tests from public_key_share_sheet_test.dart.
 void registerWidgetPublicKeyShareSheetTests() {
   group('public_key_share_sheet', () {
     late List<Object?> clipboard;

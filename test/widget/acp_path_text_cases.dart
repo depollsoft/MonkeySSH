@@ -17,7 +17,6 @@ List<TextSpan> spansOf(WidgetTester tester) => tester
     .children!
     .cast<TextSpan>();
 
-/// Registers tests from acp_path_text_test.dart.
 void registerWidgetAcpPathTextTests() {
   group('acp_path_text', () {
     for (final brightness in Brightness.values) {

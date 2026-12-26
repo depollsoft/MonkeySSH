@@ -1,7 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/pi_model_scope_metadata_service.dart';
 
-/// Registers tests from pi_model_scope_metadata_service_test.dart.
 void registerDomainServicesPiModelScopeMetadataServiceTests() {
   group('pi_model_scope_metadata_service', () {
     group('decodePiEnabledModels', () {

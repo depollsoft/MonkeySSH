@@ -36,7 +36,6 @@ Future<String?> _which(String name) async {
   return path.isEmpty ? null : path;
 }
 
-/// Registers tests from monkeymux_login_shell_command_test.dart.
 void registerDomainServicesMonkeymuxLoginShellCommandTests() {
   group('monkeymux_login_shell_command', () {
     test('user bytes never reach the login shell in plain text', () {

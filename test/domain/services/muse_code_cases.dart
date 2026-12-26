@@ -13,7 +13,6 @@ import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 import '../../helpers/powershell_test_helpers.dart';
 import '../../helpers/test_directory.dart';
 
-/// Registers tests from muse_code_test.dart.
 void registerDomainServicesMuseCodeTests() {
   group('muse_code', () {
     const id = '01a0ac67-804e-7f22-8d0d-9a4e2ea626c9';

@@ -23,7 +23,6 @@ const _hidden = '\x1b[?999;2n';
 SshSession _session(int connectionId) =>
     testSshSession(MockSshClient(), connectionId: connectionId);
 
-/// Registers tests from terminal_visibility_controller_test.dart.
 void registerPresentationControllersTerminalVisibilityControllerTests() {
   group('terminal_visibility_controller', () {
     group('TerminalVisibilityController', () {

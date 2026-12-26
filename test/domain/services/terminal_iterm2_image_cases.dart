@@ -11,7 +11,6 @@ const _pngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUB'
     'AScY42YAAAAASUVORK5CYII=';
 
-/// Registers tests from terminal_iterm2_image_test.dart.
 void registerDomainServicesTerminalIterm2ImageTests() {
   group('terminal_iterm2_image', () {
     test('displays an iTerm2 inline file through terminal graphics', () async {

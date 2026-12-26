@@ -11,7 +11,6 @@ import 'package:monkeyssh/presentation/screens/sftp_browser_logic.dart';
 
 import '../../helpers/mocks.dart';
 
-/// Registers tests from sftp_browser_logic_test.dart.
 void registerPresentationScreensSftpBrowserLogicTests() {
   group('sftp_browser_logic', () {
     test('parentRemotePath resolves POSIX parents', () {

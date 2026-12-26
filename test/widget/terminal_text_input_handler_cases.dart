@@ -155,7 +155,6 @@ Map<dynamic, dynamic> _latestTextInputSetClientConfiguration(
   return _textInputConfigurationFromCall(call);
 }
 
-/// Registers tests from terminal_text_input_handler_test.dart.
 void registerWidgetTerminalTextInputHandlerTests() {
   group('terminal_text_input_handler', () {
     for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {

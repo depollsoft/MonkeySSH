@@ -17,7 +17,6 @@ import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
 
-/// Registers tests from acp_client_capability_service_test.dart.
 void registerDomainServicesAcpClientCapabilityServiceTests() {
   group('acp_client_capability_service', () {
     group('AcpClientCapabilityService', () {

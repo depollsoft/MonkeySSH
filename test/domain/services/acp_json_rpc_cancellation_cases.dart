@@ -14,7 +14,6 @@ extension on RecordingAcpTransport {
 
 Future<void> _settle() => Future<void>.delayed(Duration.zero);
 
-/// Registers tests from acp_json_rpc_cancellation_test.dart.
 void registerDomainServicesAcpJsonRpcCancellationTests() {
   group('acp_json_rpc_cancellation', () {
     group(r'inbound $/cancel_request', () {

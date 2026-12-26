@@ -4,7 +4,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_data_images.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_virtualization.dart';
 
-/// Registers tests from acp_markdown_virtualization_test.dart.
 void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
   group('acp_markdown_virtualization', () {
     test('keeps short Markdown as one unchanged segment', () {

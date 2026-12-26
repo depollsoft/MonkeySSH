@@ -11,7 +11,6 @@ import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/test_fixtures.dart';
 
-/// Registers tests from terminal_mode_report_runtime_test.dart.
 void registerDomainServicesTerminalModeReportRuntimeTests() {
   group('terminal_mode_report_runtime', () {
     TestWidgetsFlutterBinding.ensureInitialized();

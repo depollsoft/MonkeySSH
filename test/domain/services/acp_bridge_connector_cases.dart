@@ -46,7 +46,6 @@ SshSession _sshSession(MockSshClient client, int id) {
   );
 }
 
-/// Registers tests from acp_bridge_connector_test.dart.
 void registerDomainServicesAcpBridgeConnectorTests() {
   group('acp_bridge_connector', () {
     test(

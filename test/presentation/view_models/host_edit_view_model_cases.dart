@@ -100,7 +100,6 @@ _createStore() {
   return (database: database, repository: repository, container: container);
 }
 
-/// Registers tests from host_edit_view_model_test.dart.
 void registerPresentationViewModelsHostEditViewModelTests() {
   group('host_edit_view_model', () {
     group('host_edit_view_model', () {

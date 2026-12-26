@@ -12,7 +12,6 @@ import 'host_key_prompt_cases.dart';
 import 'host_key_trust_dialog_cases.dart';
 import 'known_hosts_repository_cases.dart';
 
-/// Registers tests from host_key_verification_test.dart.
 void registerDomainServicesHostKeyVerificationTests() {
   group('host_key_verification', () {
     group('host_key_verification', () {

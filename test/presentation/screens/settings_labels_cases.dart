@@ -10,7 +10,6 @@ import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/presentation/screens/settings_labels.dart';
 
-/// Registers tests from settings_labels_test.dart.
 void registerPresentationScreensSettingsLabelsTests() {
   group('settings_labels', () {
     test('subscription labels distinguish free, subscribed, and lifetime', () {

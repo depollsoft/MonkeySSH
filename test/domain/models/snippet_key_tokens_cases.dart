@@ -18,7 +18,6 @@ SnippetKeyStep _key(
   ),
 );
 
-/// Registers tests from snippet_key_tokens_test.dart.
 void registerDomainModelsSnippetKeyTokensTests() {
   group('snippet_key_tokens', () {
     group('parseSnippetKeySequence', () {

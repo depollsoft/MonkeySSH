@@ -131,7 +131,6 @@ void _pasteSnippet(WidgetTester tester, KeyboardToolbarSnippet snippet) {
   unawaited(Future<void>.sync(() => toolbar.onSnippetPasteRequested!(snippet)));
 }
 
-/// Registers tests from acp_sign_in_terminal_test.dart.
 void registerWidgetAcpSignInTerminalTests() {
   group('acp_sign_in_terminal', () {
     test('SSH sign-in keeps output sent before the terminal listens', () async {

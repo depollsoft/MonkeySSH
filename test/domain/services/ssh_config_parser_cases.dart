@@ -8,7 +8,6 @@ SshConfigImportPlan _plan(String text) =>
 SshConfigImportEntry _entry(SshConfigImportPlan plan, String label) =>
     plan.entries.singleWhere((entry) => entry.label == label);
 
-/// Registers tests from ssh_config_parser_test.dart.
 void registerDomainServicesSshConfigParserTests() {
   group('ssh_config_parser', () {
     group('splitSshConfigArguments', () {

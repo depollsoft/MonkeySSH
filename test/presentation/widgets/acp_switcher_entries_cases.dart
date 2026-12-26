@@ -8,7 +8,6 @@ import 'package:monkeyssh/presentation/widgets/acp_session_switcher.dart';
 
 import '../../support/fake_acp_session_manager.dart';
 
-/// Registers tests from acp_switcher_entries_test.dart.
 void registerPresentationWidgetsAcpSwitcherEntriesTests() {
   group('acp_switcher_entries', () {
     group('buildAcpSwitcherEntries', () {

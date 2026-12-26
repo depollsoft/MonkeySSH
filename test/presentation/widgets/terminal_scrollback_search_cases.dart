@@ -51,7 +51,6 @@ Future<void> _settle(TerminalScrollbackSearchController search) async {
   return (terminal, search);
 }
 
-/// Registers tests from terminal_scrollback_search_test.dart.
 void registerPresentationWidgetsTerminalScrollbackSearchTests() {
   group('terminal_scrollback_search', () {
     group('TerminalScrollbackSearchController', () {

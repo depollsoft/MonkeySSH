@@ -25,7 +25,6 @@ Future<void> _pump(WidgetTester tester, double width) => tester.pumpWidget(
   ),
 );
 
-/// Registers tests from adaptive_button_row_test.dart.
 void registerWidgetAdaptiveButtonRowTests() {
   group('adaptive_button_row', () {
     testWidgets('sits side by side at equal size when the labels fit', (

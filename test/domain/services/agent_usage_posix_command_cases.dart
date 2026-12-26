@@ -7,7 +7,6 @@ import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/services/agent_usage_parser.dart';
 import 'package:monkeyssh/domain/services/agent_usage_posix_command.dart';
 
-/// Registers tests from agent_usage_posix_command_test.dart.
 void registerDomainServicesAgentUsagePosixCommandTests() {
   group('agent_usage_posix_command', () {
     test(

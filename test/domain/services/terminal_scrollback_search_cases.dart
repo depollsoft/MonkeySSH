@@ -11,7 +11,6 @@ TerminalTextLine _line(String text) => TerminalTextLine(
   text: text,
 );
 
-/// Registers tests from terminal_scrollback_search_test.dart.
 void registerDomainServicesTerminalScrollbackSearchTests() {
   group('terminal_scrollback_search', () {
     group('buildTerminalSearchPattern', () {

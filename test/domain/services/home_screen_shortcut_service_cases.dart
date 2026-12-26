@@ -27,7 +27,6 @@ Host _buildHost({
   sortOrder: sortOrder,
 );
 
-/// Registers tests from home_screen_shortcut_service_test.dart.
 void registerDomainServicesHomeScreenShortcutServiceTests() {
   group('home_screen_shortcut_service', () {
     TestWidgetsFlutterBinding.ensureInitialized();

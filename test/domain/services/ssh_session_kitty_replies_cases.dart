@@ -7,7 +7,6 @@ import '../../helpers/test_fixtures.dart';
 
 SshSession _session() => testSshSession(MockSshClient());
 
-/// Registers tests from ssh_session_kitty_replies_test.dart.
 void registerDomainServicesSshSessionKittyRepliesTests() {
   group('ssh_session_kitty_replies', () {
     test('Kitty graphics acknowledgements are off behind a multiplexer', () {

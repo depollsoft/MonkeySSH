@@ -36,7 +36,6 @@ SshAgentForwarding _forwarding({
   diagnostics: RecordingDiagnosticsLogger(),
 );
 
-/// Registers tests from agent_signature_dialog_test.dart.
 void registerWidgetAgentSignatureDialogTests() {
   group('agent_signature_dialog', () {
     group('AgentSignatureDialog', () {

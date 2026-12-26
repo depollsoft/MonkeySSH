@@ -56,7 +56,6 @@ When<Future<TerminalClientCommandResult>> _whenClientCommand(
   ),
 );
 
-/// Registers tests from tmux_service_agent_detection_test.dart.
 void registerDomainServicesTmuxServiceAgentDetectionTests() {
   group('tmux_service_agent_detection', () {
     group('parseTmuxPanePids', () {

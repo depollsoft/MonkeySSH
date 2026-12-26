@@ -58,7 +58,6 @@ Future<Finder> _openSubmenu(
   return row;
 }
 
-/// Registers tests for terminal_overflow_submenu_button.dart.
 void registerPresentationWidgetsTerminalOverflowSubmenuButtonTests() {
   group('terminal_overflow_submenu_button', () {
     // The terminal screen's own tests cover a menu at the end of the screen,

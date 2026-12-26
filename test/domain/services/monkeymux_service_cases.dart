@@ -26,7 +26,6 @@ import '../../helpers/monkeymux_control_session.dart';
 import '../../helpers/test_directory.dart';
 import '../../helpers/test_fixtures.dart';
 
-/// Registers tests from monkeymux_service_test.dart.
 void registerDomainServicesMonkeymuxServiceTests() {
   group('monkeymux_service', () {
     setUpAll(() {

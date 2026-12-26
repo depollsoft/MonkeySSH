@@ -34,7 +34,6 @@ Future<ProcessResult?> _tryRunProcess(
   }
 }
 
-/// Registers tests from tmux_service_control_mode_test.dart.
 void registerDomainServicesTmuxServiceControlModeTests() {
   group('tmux_service_control_mode', () {
     test('keeps production exec channel backoff schedule', () {

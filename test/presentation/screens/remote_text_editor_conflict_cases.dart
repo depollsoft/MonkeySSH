@@ -131,7 +131,6 @@ Future<void> _save(WidgetTester tester) async {
 bool _editorIsEditable(WidgetTester tester) =>
     !tester.widget<TextField>(find.byType(TextField)).readOnly;
 
-/// Registers tests from remote_text_editor_conflict_test.dart.
 void registerPresentationScreensRemoteTextEditorConflictTests() {
   group('remote_text_editor_conflict', () {
     group('remote editor save conflicts', () {

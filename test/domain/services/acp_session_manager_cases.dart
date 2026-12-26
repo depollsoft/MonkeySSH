@@ -1024,7 +1024,6 @@ class _FakeConnector
   ) async => capabilityBinding;
 }
 
-/// Registers tests from acp_session_manager_test.dart.
 void registerDomainServicesAcpSessionManagerTests() {
   group('acp_session_manager', () {
     late AppDatabase database;

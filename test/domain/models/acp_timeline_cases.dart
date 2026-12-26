@@ -39,7 +39,6 @@ AcpTimeline _run(AcpTimelineBuilder builder, List<AcpSessionUpdate> updates) {
   return builder.snapshot();
 }
 
-/// Registers tests from acp_timeline_test.dart.
 void registerDomainModelsAcpTimelineTests() {
   group('acp_timeline', () {
     test('snapshots carry their builder as a source outside equality', () {

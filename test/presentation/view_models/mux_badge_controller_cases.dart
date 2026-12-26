@@ -15,7 +15,6 @@ import '../../helpers/test_fixtures.dart';
 
 class _Mux extends Mock implements RemoteMultiplexerService {}
 
-/// Registers tests from mux_badge_controller_test.dart.
 void registerPresentationViewModelsMuxBadgeControllerTests() {
   group('MuxBadgeController', () {
     late _Mux mux;

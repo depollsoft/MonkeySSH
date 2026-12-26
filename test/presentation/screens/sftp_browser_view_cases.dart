@@ -45,7 +45,6 @@ List<String> _names(
   alwaysShow: alwaysShow,
 ).map((entry) => entry.filename).toList();
 
-/// Registers tests from sftp_browser_view_test.dart.
 void registerPresentationScreensSftpBrowserViewTests() {
   group('sftp_browser_view', () {
     group('applySftpBrowserView', () {

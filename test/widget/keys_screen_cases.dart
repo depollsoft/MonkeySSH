@@ -72,7 +72,6 @@ Future<void> _openKeyDetails(
   await tester.pumpAndSettle();
 }
 
-/// Registers tests from keys_screen_test.dart.
 void registerWidgetKeysScreenTests() {
   group('keys_screen', () {
     group('KeysScreen', () {

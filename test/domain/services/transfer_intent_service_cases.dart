@@ -2,7 +2,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/transfer_intent_service.dart';
 
-/// Registers tests from transfer_intent_service_test.dart.
 void registerDomainServicesTransferIntentServiceTests() {
   group('transfer_intent_service', () {
     TestWidgetsFlutterBinding.ensureInitialized();

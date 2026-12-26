@@ -135,7 +135,6 @@ Future<void> _until(bool Function() condition, Duration timeout) async {
   }
 }
 
-/// Registers tests from ssh_agent_channel_flood_test.dart.
 void registerDomainServicesSshAgentChannelFloodTests() {
   group('ssh_agent_channel_flood', () {
     late List<SshAgentKey> keys;

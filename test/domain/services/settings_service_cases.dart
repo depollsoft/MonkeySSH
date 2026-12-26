@@ -42,7 +42,6 @@ class _GatedCustomThemesSettingsService extends SettingsService {
   }
 }
 
-/// Registers tests from settings_service_test.dart.
 void registerDomainServicesSettingsServiceTests() {
   group('settings_service', () {
     late AppDatabase db;

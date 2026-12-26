@@ -53,7 +53,6 @@ SshConfigImportPlan _plan(String text) =>
 String _idFor(SshConfigImportPlan plan, String label) =>
     plan.entries.singleWhere((entry) => entry.label == label).id;
 
-/// Registers tests from ssh_config_import_service_test.dart.
 void registerDomainServicesSshConfigImportServiceTests() {
   group('ssh_config_import_service', () {
     late AppDatabase db;

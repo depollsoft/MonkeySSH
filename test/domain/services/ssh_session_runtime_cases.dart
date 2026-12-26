@@ -14,7 +14,6 @@ import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/test_fixtures.dart';
 
-/// Registers tests from ssh_session_runtime_test.dart.
 void registerDomainServicesSshSessionRuntimeTests() {
   group('ssh_session_runtime', () {
     testWidgets('Windows detection opening times out and closes a late probe', (

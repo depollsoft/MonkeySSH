@@ -108,7 +108,6 @@ const _form = <String, Object?>{
   },
 };
 
-/// Registers tests from acp_session_manager_elicitation_test.dart.
 void registerDomainServicesAcpSessionManagerElicitationTests() {
   group('acp_session_manager_elicitation', () {
     late AppDatabase database;

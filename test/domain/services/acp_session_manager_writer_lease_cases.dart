@@ -157,7 +157,6 @@ List<String> _timelineTexts(AcpSessionState state) => [
         if (block is AcpTextContent) block.text,
 ];
 
-/// Registers tests from acp_session_manager_writer_lease_test.dart.
 void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
   group('acp_session_manager_writer_lease', () {
     late AppDatabase database;

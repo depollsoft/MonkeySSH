@@ -10,7 +10,6 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
-/// Registers tests from acp_custom_provider_service_test.dart.
 void registerDomainServicesAcpCustomProviderServiceTests() {
   group('acp_custom_provider_service', () {
     late AppDatabase database;

@@ -36,7 +36,6 @@ const _outerUprightCorners = BorderRadius.only(
 /// measured in from either edge.
 double _diagonalInset(double radius) => radius * (1 - math.sqrt1_2);
 
-/// Registers tests from display_fold_test.dart.
 void registerPresentationWidgetsDisplayFoldTests() {
   group('display_fold', () {
     group('resolveDisplayFold', () {

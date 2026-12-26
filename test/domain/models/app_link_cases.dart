@@ -5,7 +5,6 @@ AppLink _parse(String link) => parseAppLinkString(link);
 
 Matcher _rejected(AppLinkRejection reason) => equals(RejectedAppLink(reason));
 
-/// Registers tests from app_link_test.dart.
 void registerDomainModelsAppLinkTests() {
   group('app_link', () {
     group('isAppLinkUri', () {

@@ -52,7 +52,6 @@ class _DelayedEntitlementSettings extends SettingsService {
   }
 }
 
-/// Registers tests from monetization_service_test.dart.
 void registerDomainServicesMonetizationServiceTests() {
   group('monetization_service', () {
     group('monetization_service', () {

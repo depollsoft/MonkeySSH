@@ -17,7 +17,6 @@ Matcher _failsWith(String code) => throwsA(
   isA<SocksBrowserProxyException>().having((error) => error.code, 'code', code),
 );
 
-/// Registers tests from socks_browser_proxy_service_test.dart.
 void registerDomainServicesSocksBrowserProxyServiceTests() {
   group('socks_browser_proxy_service', () {
     TestWidgetsFlutterBinding.ensureInitialized();

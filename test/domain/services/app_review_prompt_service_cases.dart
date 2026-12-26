@@ -8,7 +8,6 @@ import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
 import '../../helpers/telemetry_test_fakes.dart';
 
-/// Registers tests from app_review_prompt_service_test.dart.
 void registerDomainServicesAppReviewPromptServiceTests() {
   group('app_review_prompt_service', () {
     late AppDatabase db;

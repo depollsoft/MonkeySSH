@@ -79,7 +79,6 @@ AcpRecentSessionRef _chat({
   lastActivityAt: DateTime(2026),
 );
 
-/// Registers tests from app_link_handler_test.dart.
 void registerAppAppLinkHandlerTests() {
   group('app_link_handler', () {
     late MockHostRepository hosts;

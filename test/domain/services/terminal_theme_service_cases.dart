@@ -13,7 +13,6 @@ import '../../helpers/test_fixtures.dart';
 import 'iterm_color_scheme_service_cases.dart';
 import 'terminal_osc_color_overrides_cases.dart';
 
-/// Registers tests from terminal_theme_service_test.dart.
 void registerDomainServicesTerminalThemeServiceTests() {
   group('terminal_theme_service', () {
     group('terminal_theme_service', () {

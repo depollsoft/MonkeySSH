@@ -9,7 +9,6 @@ import 'package:monkeyssh/domain/services/tmux_service.dart';
 
 import '../../helpers/host_script_shell.dart';
 
-/// Registers tests from codex_active_session_metadata_test.dart.
 void registerDomainServicesCodexActiveSessionMetadataTests() {
   group('codex_active_session_metadata', () {
     group('Codex active session identity', () {

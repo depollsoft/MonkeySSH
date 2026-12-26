@@ -7,7 +7,6 @@ import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/services/agent_usage_parser.dart';
 
-/// Registers tests from agent_usage_parser_test.dart.
 void registerDomainServicesAgentUsageParserTests() {
   group('agent_usage_parser', () {
     final now = DateTime.utc(2026, 9, 10);

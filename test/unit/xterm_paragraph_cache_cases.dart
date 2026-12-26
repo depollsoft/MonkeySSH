@@ -7,7 +7,6 @@ import 'package:xterm/src/ui/paragraph_cache.dart';
 Paragraph _layout(ParagraphCache cache, String text, int key) => cache
     .performAndCacheLayout(text, const TextStyle(), TextScaler.noScaling, key);
 
-/// Registers tests from xterm_paragraph_cache_test.dart.
 void registerUnitXtermParagraphCacheTests() {
   group('xterm_paragraph_cache', () {
     test('clear releases native paragraphs and allows reuse', () {

@@ -111,7 +111,6 @@ const _localTunnel = ActiveTunnelInfo(
   isLocal: true,
 );
 
-/// Registers tests from port_forward_runtime_service_test.dart.
 void registerDomainServicesPortForwardRuntimeServiceTests() {
   group('port_forward_runtime_service', () {
     group('activatePortForwardOnConnectedSession', () {

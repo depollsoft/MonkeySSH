@@ -7,7 +7,6 @@ import 'package:monkeyssh/presentation/widgets/terminal_scrollback_export.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:xterm/xterm.dart';
 
-/// Registers tests from terminal_scrollback_export_test.dart.
 void registerWidgetTerminalScrollbackExportTests() {
   group('terminal_scrollback_export', () {
     test('the menu icon says whether the export shares or saves', () {

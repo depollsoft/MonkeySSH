@@ -68,7 +68,6 @@ AcpSessionState _heldSession(MonkeyMuxAcpRemoteWriter writer) {
 Widget _chat(FakeAcpSessionManager manager) =>
     agentChatApp(manager, connected: true, media: null);
 
-/// Registers tests from acp_writer_lease_banner_test.dart.
 void registerWidgetAcpWriterLeaseBannerTests() {
   group('acp_writer_lease_banner', () {
     setUpAll(() => FluttyTheme.debugUseSystemFonts = true);

@@ -156,7 +156,6 @@ class RecordingRingCanvas extends Fake implements Canvas {
   }
 }
 
-/// Registers tests from agent_usage_rings_test.dart.
 void registerWidgetAgentUsageRingsTests() {
   group('agent_usage_rings', () {
     Future<RecordingRingCanvas> draw(

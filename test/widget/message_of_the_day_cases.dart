@@ -3,7 +3,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 import 'package:monkeyssh/presentation/widgets/message_of_the_day.dart';
 
-/// Registers tests from message_of_the_day_test.dart.
 void registerWidgetMessageOfTheDayTests() {
   group('message_of_the_day', () {
     Widget wrap(Widget child) => MaterialApp(home: Scaffold(body: child));

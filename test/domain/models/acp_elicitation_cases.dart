@@ -31,7 +31,6 @@ Matcher _refused({bool unsupportedMode = false}) => throwsA(
   ),
 );
 
-/// Registers tests from acp_elicitation_test.dart.
 void registerDomainModelsAcpElicitationTests() {
   group('acp_elicitation', () {
     group('AcpElicitationRequest.parse', () {

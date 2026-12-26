@@ -33,7 +33,6 @@ bool _showsCodexComposer(Terminal terminal) =>
     Iterable<int>.generate(terminal.viewHeight)
         .any((index) => _row(terminal, index).contains('›'));
 
-/// Registers tests from synchronized_output_hold_test.dart.
 void registerDomainServicesSynchronizedOutputHoldTests() {
   group('synchronized_output_hold', () {
     TestWidgetsFlutterBinding.ensureInitialized();

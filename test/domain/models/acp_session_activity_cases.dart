@@ -21,7 +21,6 @@ AcpSessionState _sessionWithChildren(
   },
 );
 
-/// Registers tests for acp_session_activity.dart.
 void registerDomainModelsAcpSessionActivityTests() {
   group('acp_session_activity', () {
     test('a prompt in flight is active work', () {

@@ -263,7 +263,6 @@ final _otherForward = testSocksForward(id: 8, hostId: 43, name: 'Lab');
 const _proxyChannel = MethodChannel(SocksBrowserProxyService.channelName);
 const _sinkPort = 9;
 
-/// Registers tests from port_forward_browser_socks_test.dart.
 void registerWidgetPortForwardBrowserSocksTests() {
   group('port_forward_browser_socks', () {
     late _WebViewPlatform platform;

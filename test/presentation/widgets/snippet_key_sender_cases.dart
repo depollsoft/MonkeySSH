@@ -47,7 +47,6 @@ String _hardwareKey(TerminalKey key, {bool alt = false}) {
 // encoder issue, so exact Ctrl bytes are checked with `CSI > 1 u`.
 const _kittyAgent = '\x1b[>5u';
 
-/// Registers tests from snippet_key_sender_test.dart.
 void registerPresentationWidgetsSnippetKeySenderTests() {
   group('snippet_key_sender', () {
     group('sendSnippetKey', () {

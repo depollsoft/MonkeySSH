@@ -6,7 +6,6 @@ import 'package:monkeyssh/domain/models/terminal_themes.dart';
 Color _compositeOver(Color foreground, Color background) =>
     Color.alphaBlend(foreground, background);
 
-/// Registers tests from terminal_theme_test.dart.
 void registerDomainModelsTerminalThemeTests() {
   group('terminal_theme', () {
     group('TerminalThemeData', () {

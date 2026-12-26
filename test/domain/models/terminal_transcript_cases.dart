@@ -1,7 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/terminal_transcript.dart';
 
-/// Registers tests from terminal_transcript_test.dart.
 void registerDomainModelsTerminalTranscriptTests() {
   group('TerminalTranscript', () {
     test('a spinner reads as its last frame across split escapes', () {

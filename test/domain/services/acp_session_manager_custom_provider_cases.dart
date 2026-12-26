@@ -86,7 +86,6 @@ AcpCustomProviderDefinition _goose({
   cwdPolicy: cwdPolicy,
 );
 
-/// Registers tests from acp_session_manager_custom_provider_test.dart.
 void registerDomainServicesAcpSessionManagerCustomProviderTests() {
   group('acp_session_manager_custom_provider', () {
     late AppDatabase database;

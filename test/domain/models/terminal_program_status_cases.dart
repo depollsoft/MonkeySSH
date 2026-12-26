@@ -11,7 +11,6 @@ TerminalProgramStatus? _single(String body) {
   return records.summary;
 }
 
-/// Registers tests from terminal_program_status_test.dart.
 void registerDomainModelsTerminalProgramStatusTests() {
   group('terminal_program_status', () {
     group('TerminalProgramStatusRecords', () {

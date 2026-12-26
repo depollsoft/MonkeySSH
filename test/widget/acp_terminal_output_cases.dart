@@ -20,7 +20,6 @@ Widget _wrap(Widget child) => MaterialApp(
   home: Scaffold(body: SingleChildScrollView(child: child)),
 );
 
-/// Registers tests from acp_terminal_output_test.dart.
 void registerWidgetAcpTerminalOutputTests() {
   group('acp_terminal_output', () {
     setUp(() => FluttyTheme.debugUseSystemFonts = true);

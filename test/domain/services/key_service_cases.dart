@@ -22,7 +22,6 @@ class _GenerationOnlyKeyService extends KeyService {
   }) => throw StateError('Generation must not decrypt PEM through importKey');
 }
 
-/// Registers tests from key_service_test.dart.
 void registerDomainServicesKeyServiceTests() {
   group('key_service', () {
     late AppDatabase db;

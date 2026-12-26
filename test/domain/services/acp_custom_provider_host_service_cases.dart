@@ -108,7 +108,6 @@ SshSession _session(MockSshClient client) => SshSession(
   config: const SshConnectionConfig(hostname: 'host', port: 22, username: 'u'),
 );
 
-/// Registers tests from acp_custom_provider_host_service_test.dart.
 void registerDomainServicesAcpCustomProviderHostServiceTests() {
   group('acp_custom_provider_host_service', () {
     group('environment probe', () {

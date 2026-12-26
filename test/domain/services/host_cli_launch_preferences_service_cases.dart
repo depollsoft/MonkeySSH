@@ -5,7 +5,6 @@ import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
-/// Registers tests from host_cli_launch_preferences_service_test.dart.
 void registerDomainServicesHostCliLaunchPreferencesServiceTests() {
   group('host_cli_launch_preferences_service', () {
     late AppDatabase database;

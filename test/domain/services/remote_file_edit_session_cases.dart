@@ -82,7 +82,6 @@ Future<RemoteFileEditSession> _openSession(
   return session;
 }
 
-/// Registers tests from remote_file_edit_session_test.dart.
 void registerDomainServicesRemoteFileEditSessionTests() {
   group('remote_file_edit_session', () {
     group('RemoteFileEditSession', () {

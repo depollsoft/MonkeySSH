@@ -102,7 +102,6 @@ Host _savedHost({String username = 'secret-user'}) => testHost(
   username: username,
 );
 
-/// Registers tests from authorized_key_install_service_test.dart.
 void registerDomainServicesAuthorizedKeyInstallServiceTests() {
   group('authorized_key_install_service', () {
     group('buildAuthorizedKeyLine', () {

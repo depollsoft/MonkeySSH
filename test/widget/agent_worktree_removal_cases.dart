@@ -106,7 +106,6 @@ Future<bool? Function()> _open(
   return () => result;
 }
 
-/// Registers tests from agent_worktree_removal_test.dart.
 void registerWidgetAgentWorktreeRemovalTests() {
   group('agent_worktree_removal', () {
     testWidgets('refuses a dirty worktree with an explanation', (tester) async {

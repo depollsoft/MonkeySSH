@@ -5,7 +5,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_key_input.dart';
 import 'package:xterm/xterm.dart';
 
-/// Registers tests from terminal_key_input_test.dart.
 void registerPresentationWidgetsTerminalKeyInputTests() {
   group('terminal_key_input', () {
     group('sendTerminalEnterInput', () {

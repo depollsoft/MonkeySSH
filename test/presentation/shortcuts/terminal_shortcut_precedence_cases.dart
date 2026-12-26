@@ -138,7 +138,6 @@ Future<FocusNode> _pumpBesideOtherField(
   return elsewhere;
 }
 
-/// Registers tests from terminal_shortcut_precedence_test.dart.
 void registerPresentationShortcutsTerminalShortcutPrecedenceTests() {
   group('terminal_shortcut_precedence', () {
     final ios = TargetPlatformVariant.only(TargetPlatform.iOS);

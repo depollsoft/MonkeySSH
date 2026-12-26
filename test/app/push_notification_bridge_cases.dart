@@ -207,7 +207,6 @@ Future<(FakePushMessagingGateway, _Controller, GoRouter)> _pump(
   return (gateway, controller, router);
 }
 
-/// Registers tests from push_notification_bridge_test.dart.
 void registerAppPushNotificationBridgeTests() {
   group('push_notification_bridge', () {
     const target = PushNavigationTarget(

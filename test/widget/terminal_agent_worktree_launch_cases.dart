@@ -27,7 +27,6 @@ const _preset = AgentLaunchPreset(
   worktree: AgentWorktreeLaunchOptions(),
 );
 
-/// Registers tests from terminal_agent_worktree_launch_test.dart.
 void registerWidgetTerminalAgentWorktreeLaunchTests() {
   group('terminal_agent_worktree_launch', () {
     late FakeAgentWorktreeService service;

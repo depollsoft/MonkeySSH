@@ -98,7 +98,6 @@ Widget _harness({
 
 final _chevron = find.byKey(const ValueKey('waiting-on-you-chevron'));
 
-/// Registers tests from connections_waiting_section_test.dart.
 void registerWidgetConnectionsWaitingSectionTests() {
   group('connections_waiting_section', () {
     testWidgets('renders nothing when no session is waiting', (tester) async {

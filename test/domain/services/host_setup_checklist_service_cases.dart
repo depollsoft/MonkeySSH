@@ -33,7 +33,6 @@ HostSetupChecklist _checklist({
   hasAgentSession: hasAgentSession,
 );
 
-/// Registers tests from host_setup_checklist_service_test.dart.
 void registerDomainServicesHostSetupChecklistServiceTests() {
   group('host_setup_checklist_service', () {
     group('computeHostSetupChecklist', () {

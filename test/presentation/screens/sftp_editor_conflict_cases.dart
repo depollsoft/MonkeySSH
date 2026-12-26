@@ -65,7 +65,6 @@ Future<void> _tapSave(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
-/// Registers tests from sftp_editor_conflict_test.dart.
 void registerPresentationScreensSftpEditorConflictTests() {
   group('sftp_editor_conflict', () {
     group('SFTP editor save conflicts', () {

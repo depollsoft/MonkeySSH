@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 
-/// Registers tests from agent_launch_preset_test.dart.
 void registerDomainModelsAgentLaunchPresetTests() {
   group('agent_launch_preset', () {
     group('buildAgentToolCommand', () {

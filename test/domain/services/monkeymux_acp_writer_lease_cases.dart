@@ -159,7 +159,6 @@ Future<MonkeyMuxAcpTransportState> _held(MonkeyMuxAcpTransport transport) =>
   return (transport: transport, channels: channels);
 }
 
-/// Registers tests from monkeymux_acp_writer_lease_test.dart.
 void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
   group('monkeymux_acp_writer_lease', () {
     tearDown(resetQueuedSshExecsForTesting);

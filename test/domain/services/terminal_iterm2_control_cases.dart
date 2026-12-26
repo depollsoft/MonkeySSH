@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/terminal_iterm2_control.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 
-/// Registers tests from terminal_iterm2_control_test.dart.
 void registerDomainServicesTerminalIterm2ControlTests() {
   group('terminal_iterm2_control', () {
     test('reports formatted iTerm2 cell dimensions', () {

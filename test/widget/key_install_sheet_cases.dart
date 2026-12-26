@@ -123,7 +123,6 @@ Host _host() => testHost(
   lastConnectedAt: DateTime(2026, 10),
 );
 
-/// Registers tests from key_install_sheet_test.dart.
 void registerWidgetKeyInstallSheetTests() {
   group('key_install_sheet', () {
     late AppDatabase db;

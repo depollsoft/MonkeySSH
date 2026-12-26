@@ -66,7 +66,6 @@ Matcher _failsWith(AcpAttachmentFailure failure) => throwsA(
   ),
 );
 
-/// Registers tests from acp_attachment_service_test.dart.
 void registerDomainServicesAcpAttachmentServiceTests() {
   group('acp_attachment_service', () {
     setUpAll(() {

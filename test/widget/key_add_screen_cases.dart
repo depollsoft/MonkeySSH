@@ -49,7 +49,6 @@ Future<void> _pumpFilledForm(
   }
 }
 
-/// Registers tests from key_add_screen_test.dart.
 void registerWidgetKeyAddScreenTests() {
   group('key_add_screen', () {
     for (final importing in [false, true]) {

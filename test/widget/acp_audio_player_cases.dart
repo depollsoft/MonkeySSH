@@ -67,7 +67,6 @@ Finder _toggle([Key? player]) => player == null
         matching: find.byKey(const ValueKey('acp-audio-play-toggle')),
       );
 
-/// Registers tests from acp_audio_player_test.dart.
 void registerWidgetAcpAudioPlayerTests() {
   group('acp_audio_player', () {
     testWidgets('shows metadata and decodes nothing until play is pressed', (

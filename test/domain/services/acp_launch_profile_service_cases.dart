@@ -11,7 +11,6 @@ import '../../helpers/test_directory.dart';
 import 'acp_connection_support_cases.dart';
 import 'acp_launch_profile_picker_cases.dart';
 
-/// Registers tests from acp_launch_profile_service_test.dart.
 void registerDomainServicesAcpLaunchProfileServiceTests() {
   group('acp_launch_profile_service', () {
     group('acp_launch_profile_service', () {

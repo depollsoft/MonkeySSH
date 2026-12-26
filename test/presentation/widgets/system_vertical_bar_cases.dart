@@ -22,7 +22,6 @@ const _bar = SystemVerticalBar(
 );
 const _outerPadding = EdgeInsets.only(right: 84, bottom: 34);
 
-/// Registers tests from system_vertical_bar_test.dart.
 void registerPresentationWidgetsSystemVerticalBarTests() {
   group('system_vertical_bar', () {
     void useOuterDisplay(WidgetTester tester) {

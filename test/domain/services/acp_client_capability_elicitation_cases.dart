@@ -60,7 +60,6 @@ const _urlParams = <String, Object?>{
   'message': 'Connect your account',
 };
 
-/// Registers tests from acp_client_capability_elicitation_test.dart.
 void registerDomainServicesAcpClientCapabilityElicitationTests() {
   group('acp_client_capability_elicitation', () {
     late RecordingAcpTransport transport;

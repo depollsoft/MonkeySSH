@@ -132,7 +132,6 @@ class _FailingSettings extends SettingsService {
   }) => throw StateError('closed');
 }
 
-/// Registers tests from acp_composer_draft_store_test.dart.
 void registerDomainServicesAcpComposerDraftStoreTests() {
   group('acp_composer_draft_store', () {
     late AppDatabase db;

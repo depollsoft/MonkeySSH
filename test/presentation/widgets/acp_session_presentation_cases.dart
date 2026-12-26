@@ -19,7 +19,6 @@ const _halfDonePlan = [
   ),
 ];
 
-/// Registers tests from acp_session_presentation_test.dart.
 void registerPresentationWidgetsAcpSessionPresentationTests() {
   group('acp_session_presentation', () {
     group('acpCwdSummary', () {

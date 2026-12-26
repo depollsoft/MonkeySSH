@@ -3,7 +3,6 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 
-/// Registers tests from acp_session_state_test.dart.
 void registerDomainModelsAcpSessionStateTests() {
   group('acp_session_state', () {
     AcpSessionState base({

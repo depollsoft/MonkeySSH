@@ -38,7 +38,6 @@ Future<AgentPresetWorkspaceFormState> _pump(
   return state;
 }
 
-/// Registers tests from agent_preset_workspace_fields_test.dart.
 void registerWidgetAgentPresetWorkspaceFieldsTests() {
   group('agent_preset_workspace_fields', () {
     testWidgets('turning on worktrees shows the settings and a preview', (

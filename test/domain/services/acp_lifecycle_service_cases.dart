@@ -118,7 +118,6 @@ AcpPendingPermission _pendingPermission(String id, {DateTime? requestedAt}) =>
       requestedAt: requestedAt ?? DateTime(2026),
     );
 
-/// Registers tests from acp_lifecycle_service_test.dart.
 void registerDomainServicesAcpLifecycleServiceTests() {
   group('acp_lifecycle_service', () {
     late AppDatabase database;

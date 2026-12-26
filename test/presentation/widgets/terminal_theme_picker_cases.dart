@@ -27,7 +27,6 @@ final _remoteTheme = TerminalThemes.dracula.copyWith(
   isCustom: true,
 );
 
-/// Registers tests from terminal_theme_picker_test.dart.
 void registerPresentationWidgetsTerminalThemePickerTests() {
   group('terminal_theme_picker', () {
     setUpAll(() => registerFallbackValue(_remoteTheme));

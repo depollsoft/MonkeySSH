@@ -139,7 +139,6 @@ void _mockShares(
 Iterable<String> _savedDraftKeys(MemorySettingsService settings) =>
     settings.values.keys.where(SettingKeys.isAcpComposerDraft);
 
-/// Registers tests from agent_chat_screen_draft_test.dart.
 void registerWidgetAgentChatScreenDraftTests() {
   group('agent_chat_screen_draft', () {
     setUp(() => FluttyTheme.debugUseSystemFonts = true);

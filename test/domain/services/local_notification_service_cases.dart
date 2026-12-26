@@ -15,7 +15,6 @@ import '../../helpers/permission_channel_test_helper.dart';
 import 'acp_notification_location_cases.dart';
 import 'acp_notification_target_cases.dart';
 
-/// Registers tests from local_notification_service_test.dart.
 void registerDomainServicesLocalNotificationServiceTests() {
   group('local_notification_service', () {
     group('local_notification_service', () {

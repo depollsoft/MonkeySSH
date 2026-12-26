@@ -6,7 +6,6 @@ import 'open_hosts_restore_controller_cases.dart';
 import 'router_cases.dart';
 import 'theme_cases.dart';
 
-/// Registers tests from app_shell_test.dart.
 void registerAppAppShellTests() {
   registerAppTests();
   registerAuthLifecycleControllerTests();

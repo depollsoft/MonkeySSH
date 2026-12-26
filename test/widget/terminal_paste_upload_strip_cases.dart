@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_paste_upload_strip.dart';
 
-/// Registers tests from terminal_paste_upload_strip_test.dart.
 void registerWidgetTerminalPasteUploadStripTests() {
   group('terminal_paste_upload_strip', () {
     group('TerminalPasteUploadProgress', () {

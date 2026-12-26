@@ -114,7 +114,6 @@ class _SlowForwardingService extends HostAgentForwardingService {
   }
 }
 
-/// Registers tests from host_agent_forwarding_section_test.dart.
 void registerWidgetHostAgentForwardingSectionTests() {
   group('host_agent_forwarding_section', () {
     group('HostAgentForwardingSection', () {

@@ -10,7 +10,6 @@ List<String> _replies(String input) {
   return responses;
 }
 
-/// Registers tests from terminal_query_response_test.dart.
 void registerUnitTerminalQueryResponseTests() {
   group('terminal_query_response', () {
     group('terminal capability query responses', () {

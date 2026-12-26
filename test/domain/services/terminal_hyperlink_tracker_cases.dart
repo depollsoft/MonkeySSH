@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/terminal_hyperlink_tracker.dart';
 import 'package:xterm/xterm.dart';
 
-/// Registers tests from terminal_hyperlink_tracker_test.dart.
 void registerDomainServicesTerminalHyperlinkTrackerTests() {
   group('terminal_hyperlink_tracker', () {
     group('TerminalHyperlinkTracker', () {

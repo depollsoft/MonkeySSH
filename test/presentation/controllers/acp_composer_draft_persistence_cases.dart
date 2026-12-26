@@ -116,7 +116,6 @@ class _Harness {
   }
 }
 
-/// Registers tests from acp_composer_draft_persistence_test.dart.
 void registerPresentationControllersAcpComposerDraftPersistenceTests() {
   group('acp_composer_draft_persistence', () {
     group('restoring', () {

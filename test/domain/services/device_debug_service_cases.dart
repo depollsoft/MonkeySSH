@@ -24,7 +24,6 @@ const _notPaired = RemoteAdbCommandResult(
   output: "failed to connect to '127.0.0.1:41002'",
 );
 
-/// Registers tests from device_debug_service_test.dart.
 void registerDomainServicesDeviceDebugServiceTests() {
   group('device_debug_service', () {
     testWidgets(

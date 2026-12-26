@@ -225,7 +225,6 @@ _pumpGatedUploadSteer(WidgetTester tester, {String draft = ''}) async {
   );
 }
 
-/// Registers tests from acp_composer_test.dart.
 void registerWidgetAcpComposerTests() {
   group('acp_composer', () {
     test('share admission honors only an existing upload approval and waits for Send', () async {

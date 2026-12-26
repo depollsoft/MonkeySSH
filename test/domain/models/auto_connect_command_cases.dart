@@ -1,7 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/auto_connect_command.dart';
 
-/// Registers tests from auto_connect_command_test.dart.
 void registerDomainModelsAutoConnectCommandTests() {
   group('auto_connect_command', () {
     group('auto connect command helpers', () {

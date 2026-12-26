@@ -17,7 +17,6 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 
 import 'app_review_demo_ssh_service_cases.dart';
 
-/// Registers tests from app_review_demo_service_test.dart.
 void registerDomainServicesAppReviewDemoServiceTests() {
   group('app_review_demo_service', () {
     group('app_review_demo_service', () {

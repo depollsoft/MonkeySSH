@@ -22,7 +22,6 @@ class _FailingChecklist extends HostSetupChecklistStore {
   }
 }
 
-/// Registers tests from acp_recent_sessions_service_test.dart.
 void registerDomainServicesAcpRecentSessionsServiceTests() {
   group('acp_recent_sessions_service', () {
     late AppDatabase database;

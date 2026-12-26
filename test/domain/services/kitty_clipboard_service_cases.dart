@@ -99,7 +99,6 @@ Future<String> _sendPasteEvent(_Harness harness) async {
   return password;
 }
 
-/// Registers tests from kitty_clipboard_service_test.dart.
 void registerDomainServicesKittyClipboardServiceTests() {
   group('kitty_clipboard_service', () {
     group('writes', () {

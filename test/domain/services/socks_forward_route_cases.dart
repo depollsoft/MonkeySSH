@@ -8,7 +8,6 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/test_fixtures.dart';
 
-/// Registers tests from socks_forward_route_test.dart.
 void registerDomainServicesSocksForwardRouteTests() {
   group('socks_forward_route', () {
     TestWidgetsFlutterBinding.ensureInitialized();

@@ -232,7 +232,6 @@ class _ClosableChannel implements SSHForwardChannel {
   Future<void> flush() async {}
 }
 
-/// Registers tests from ssh_dynamic_forward_test.dart.
 void registerDomainServicesSshDynamicForwardTests() {
   group('ssh_dynamic_forward', () {
     TestWidgetsFlutterBinding.ensureInitialized();

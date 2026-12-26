@@ -319,7 +319,6 @@ const _zipVerboseHeader =
     'Archive:  /srv/project.zip\n'
     'Zip file size: 1234 bytes, number of entries: 2\n';
 
-/// Registers tests from remote_archive_service_test.dart.
 void registerDomainServicesRemoteArchiveServiceTests() {
   group('remote_archive_service', () {
     group('remoteArchiveKindForName', () {

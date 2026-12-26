@@ -22,7 +22,6 @@ List<int> _bytes(Object? value) {
   return decoded!;
 }
 
-/// Registers tests from push_crypto_test.dart.
 void registerDomainServicesPushPushCryptoTests() {
   group('push_crypto', () {
     final vector = _vectors()['payload']! as Map<String, Object?>;

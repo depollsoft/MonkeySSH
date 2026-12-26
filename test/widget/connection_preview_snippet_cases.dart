@@ -14,7 +14,6 @@ import 'package:xterm/xterm.dart' hide TerminalThemes;
 
 import '../helpers/terminal_graphics.dart';
 
-/// Registers tests from connection_preview_snippet_test.dart.
 void registerWidgetConnectionPreviewSnippetTests() {
   group('connection_preview_snippet', () {
     const defaultThemes = TerminalThemeSettings(

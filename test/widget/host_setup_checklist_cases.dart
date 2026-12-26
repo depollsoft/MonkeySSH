@@ -149,7 +149,6 @@ Host _host({int? keyId, String? password = 'secret'}) => testHost(
   lastConnectedAt: DateTime(2026, 10),
 );
 
-/// Registers tests from host_setup_checklist_test.dart.
 void registerWidgetHostSetupChecklistTests() {
   group('host_setup_checklist', () {
     late AppDatabase db;

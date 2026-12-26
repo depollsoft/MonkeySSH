@@ -4,7 +4,6 @@ import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 
-/// Registers tests from tmux_state_test.dart.
 void registerDomainModelsTmuxStateTests() {
   group('tmux_state', () {
     group('TmuxWindow', () {

@@ -162,7 +162,6 @@ Future<_FakeController> _pump(
   return controller;
 }
 
-/// Registers tests from push_notification_settings_section_test.dart.
 void registerPresentationWidgetsPushNotificationSettingsSectionTests() {
   group('push_notification_settings_section', () {
     for (final enabled in [false, true]) {

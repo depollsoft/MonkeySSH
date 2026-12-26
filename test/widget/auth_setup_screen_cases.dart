@@ -73,7 +73,6 @@ Future<void> _pumpSetup(WidgetTester tester, AuthService service) async {
   await tester.pumpAndSettle();
 }
 
-/// Registers tests from auth_setup_screen_test.dart.
 void registerWidgetAuthSetupScreenTests() {
   group('auth_setup_screen', () {
     testWidgets('finishing a PIN save after leaving setup refreshes auth', (

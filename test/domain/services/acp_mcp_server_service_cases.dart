@@ -82,7 +82,6 @@ class _ServerRowReads extends QueryInterceptor {
   }
 }
 
-/// Registers tests from acp_mcp_server_service_test.dart.
 void registerDomainServicesAcpMcpServerServiceTests() {
   group('acp_mcp_server_service', () {
     group('AcpMcpServerConfig.toAcpJson', () {

@@ -40,7 +40,6 @@ bool _containsBytes(List<int> haystack, List<int> needle) {
   return false;
 }
 
-/// Registers tests from monkeymux_assets_test.dart.
 void registerDomainServicesMonkeymuxAssetsTests() {
   group('monkeymux_assets', () {
     TestWidgetsFlutterBinding.ensureInitialized();

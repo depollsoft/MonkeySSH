@@ -4,7 +4,6 @@ import 'acp_protocol_cases.dart';
 import 'acp_recent_session_cases.dart';
 import 'acp_session_keys_cases.dart';
 
-/// Registers tests from acp_models_test.dart.
 void registerDomainModelsAcpModelsTests() {
   registerAcpCopilotFusionTests();
   registerAcpJsonTests();

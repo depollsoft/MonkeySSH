@@ -70,7 +70,6 @@ AppShortcut? _match(
   platform: platform,
 );
 
-/// Registers tests from app_shortcuts_test.dart.
 void registerPresentationShortcutsAppShortcutsTests() {
   group('app_shortcuts', () {
     const ios = TargetPlatform.iOS;

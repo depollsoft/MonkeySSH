@@ -32,7 +32,6 @@ TerminalScrollbackSearchController _controller(Terminal terminal) =>
       typingDebounce: Duration.zero,
     );
 
-/// Registers tests from terminal_scrollback_search_bar_test.dart.
 void registerWidgetTerminalScrollbackSearchBarTests() {
   group('terminal_scrollback_search_bar', () {
     group('TerminalScrollbackSearchBar', () {

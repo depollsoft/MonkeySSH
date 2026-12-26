@@ -3,7 +3,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/swipe_snack_bar_messenger.dart';
 
-/// Registers tests from swipe_snack_bar_messenger_test.dart.
 void registerAppSwipeSnackBarMessengerTests() {
   group('swipe_snack_bar_messenger', () {
     for (final (direction, offset) in [

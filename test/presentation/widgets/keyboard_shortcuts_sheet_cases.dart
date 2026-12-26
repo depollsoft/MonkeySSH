@@ -12,7 +12,6 @@ const _settingsTileApp = MaterialApp(
   home: Scaffold(body: Column(children: [KeyboardShortcutsSettingsTile()])),
 );
 
-/// Registers tests from keyboard_shortcuts_sheet_test.dart.
 void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
   group('keyboard_shortcuts_sheet', () {
     test('lists iPadOS chords, grouping the numbered windows', () {

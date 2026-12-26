@@ -73,7 +73,6 @@ Future<_ListHarness> _pumpList(
   return harness;
 }
 
-/// Registers tests from keyboard_list_navigation_test.dart.
 void registerPresentationWidgetsKeyboardListNavigationTests() {
   group('keyboard_list_navigation', () {
     testWidgets('arrows move between rows and skip trailing buttons', (

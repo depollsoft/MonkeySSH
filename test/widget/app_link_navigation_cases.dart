@@ -79,7 +79,6 @@ Host _host(int id) => testHost(
   username: 'deploy',
 );
 
-/// Registers tests from app_link_navigation_test.dart.
 void registerWidgetAppLinkNavigationTests() {
   group('app_link_navigation', () {
     late AppLinkService links;

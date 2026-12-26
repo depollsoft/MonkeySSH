@@ -172,7 +172,6 @@ class _SilentSshSocket implements SSHSocket {
   }
 }
 
-/// Registers tests from ssh_transport_perf_test.dart.
 void registerDomainServicesSshTransportPerfTests() {
   group('ssh_transport_perf', () {
     group('FastAesGcm correctness', () {

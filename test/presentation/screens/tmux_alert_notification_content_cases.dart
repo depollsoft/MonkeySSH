@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 
-/// Registers tests from tmux_alert_notification_content_test.dart.
 void registerPresentationScreensTmuxAlertNotificationContentTests() {
   group('tmux_alert_notification_content', () {
     group('resolveTmuxAlertNotificationContent', () {

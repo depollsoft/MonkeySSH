@@ -60,7 +60,6 @@ SshAgentSignatureRequest _request({
   isConnectionClosed: isConnectionClosed ?? () => false,
 );
 
-/// Registers tests from host_agent_forwarding_service_test.dart.
 void registerDomainServicesHostAgentForwardingServiceTests() {
   group('host_agent_forwarding_service', () {
     group('HostAgentForwardingService', () {

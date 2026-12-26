@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 
-/// Registers tests from acp_provider_test.dart.
 void registerDomainModelsAcpProviderTests() {
   group('acp_provider', () {
     group('AcpLaunchCommand', () {

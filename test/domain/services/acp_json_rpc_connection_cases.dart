@@ -90,7 +90,6 @@ final class _RejectingTransport extends _MemoryTransport {
   Future<void> write(List<int> bytes) async => throw error;
 }
 
-/// Registers tests from acp_json_rpc_connection_test.dart.
 void registerDomainServicesAcpJsonRpcConnectionTests() {
   group('acp_json_rpc_connection', () {
     group('acp_json_rpc_connection', () {

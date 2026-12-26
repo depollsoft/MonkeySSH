@@ -5,7 +5,6 @@ import 'permission_platform_configuration_cases.dart';
 import 'socks_browser_webkit_start_cases.dart';
 import 'wifi_platform_configuration_cases.dart';
 
-/// Registers tests from native_project_configuration_test.dart.
 void registerUnitNativeProjectConfigurationTests() {
   registerAndroidSshServiceCrashRegressionTests();
   registerBiometricPlatformConfigurationTests();

@@ -16,7 +16,6 @@ const _legacyMasterKeyStorageEntry =
     'secret'
     '_key_v1';
 
-/// Registers tests from secret_encryption_service_test.dart.
 void registerUnitSecretEncryptionServiceTests() {
   group('secret_encryption_service', () {
     setUpAll(() {

@@ -61,7 +61,6 @@ AcpFormElicitation _codex() => formElicitation(
   },
 );
 
-/// Registers tests from acp_elicitation_questions_test.dart.
 void registerAcpElicitationQuestionsTests() {
   group('acp elicitation questions', () {
     test(

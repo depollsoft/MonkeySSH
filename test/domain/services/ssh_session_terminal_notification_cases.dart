@@ -17,7 +17,6 @@ const _inlinePngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUB'
     'AScY42YAAAAASUVORK5CYII=';
 
-/// Registers tests from ssh_session_terminal_notification_test.dart.
 void registerDomainServicesSshSessionTerminalNotificationTests() {
   group('ssh_session_terminal_notification', () {
     test('routes OSC 1337 inline images into terminal graphics', () async {

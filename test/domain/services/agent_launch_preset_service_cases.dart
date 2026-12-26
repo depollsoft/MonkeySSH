@@ -5,7 +5,6 @@ import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
-/// Registers tests from agent_launch_preset_service_test.dart.
 void registerDomainServicesAgentLaunchPresetServiceTests() {
   group('agent_launch_preset_service', () {
     late AppDatabase database;

@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/command_output_marker_reader.dart';
 
-/// Registers tests from command_output_marker_reader_test.dart.
 void registerDomainServicesCommandOutputMarkerReaderTests() {
   group('command_output_marker_reader', () {
     test('preserves newlines and ignores marker text inside output', () async {

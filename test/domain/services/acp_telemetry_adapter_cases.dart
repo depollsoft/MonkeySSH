@@ -6,7 +6,6 @@ import 'package:monkeyssh/domain/services/telemetry_service.dart';
 
 import '../../helpers/telemetry_test_fakes.dart';
 
-/// Registers tests from acp_telemetry_adapter_test.dart.
 void registerDomainServicesAcpTelemetryAdapterTests() {
   group('acp_telemetry_adapter', () {
     group('AcpTelemetryAdapter', () {

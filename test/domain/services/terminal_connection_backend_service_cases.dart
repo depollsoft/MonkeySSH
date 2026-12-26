@@ -19,7 +19,6 @@ import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/test_fixtures.dart';
 
-/// Registers tests from terminal_connection_backend_service_test.dart.
 void registerDomainServicesTerminalConnectionBackendServiceTests() {
   group('terminal_connection_backend_service', () {
     for (final useTmux in [false, true]) {

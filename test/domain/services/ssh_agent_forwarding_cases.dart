@@ -119,7 +119,6 @@ bool _verifyRsa(
   return signer.verifySignature(data, pc.RSASignature(signature));
 }
 
-/// Registers tests from ssh_agent_forwarding_test.dart.
 void registerDomainServicesSshAgentForwardingTests() {
   group('ssh_agent_forwarding', () {
     late OpenSSHEd25519KeyPair ed25519;

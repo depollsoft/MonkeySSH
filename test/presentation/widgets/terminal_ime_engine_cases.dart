@@ -670,7 +670,6 @@ TextEditingValue _iosBackspaceRunwayComposingValue(
   );
 }
 
-/// Registers tests from terminal_ime_engine_test.dart.
 void registerPresentationWidgetsTerminalImeEngineTests() {
   group('terminal_ime_engine', () {
     for (final key in [TerminalKey.enter, TerminalKey.numpadEnter]) {

@@ -39,7 +39,6 @@ Widget _guarded(
   ),
 );
 
-/// Registers tests from system_bottom_inset_test.dart.
 void registerWidgetSystemBottomInsetTests() {
   group('system_bottom_inset', () {
     group('PlatformKeyboardInsetMediaQuery', () {

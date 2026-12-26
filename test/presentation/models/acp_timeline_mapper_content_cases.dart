@@ -33,7 +33,6 @@ AcpMessageEntry _message(
   content: [for (final block in json) AcpContentBlock.fromJson(block)],
 );
 
-/// Registers tests from acp_timeline_mapper_content_test.dart.
 void registerPresentationModelsAcpTimelineMapperContentTests() {
   group('acp_timeline_mapper_content', () {
     test('reuses diffs, formatted payloads and images across tool updates', () {

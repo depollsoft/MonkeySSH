@@ -64,7 +64,6 @@ Future<List<bool>> _openSheet(
   return answers;
 }
 
-/// Registers tests from app_link_preset_sheet_test.dart.
 void registerWidgetAppLinkPresetSheetTests() {
   group('app_link_preset_sheet', () {
     testWidgets('shows the host, agent, workspace and exact command', (
