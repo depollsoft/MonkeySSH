@@ -19,8 +19,16 @@ import '../presentation/providers/continue_session.dart' show canContinue;
 /// Maximum number of open hosts persisted for unexpected-close recovery.
 const maxPersistedOpenHosts = 16;
 
-/// Maximum number of startup auto-reconnect attempts run in parallel.
+/// Maximum number of startup auto-reconnect attempts that work in parallel.
 const _maxConcurrentStartupReconnects = 4;
+
+/// How long opening a socket counts as work. Hosts that nobody answers for
+/// would otherwise hold back the reachable ones until they time out.
+const _startupReconnectSocketAllowance = Duration(seconds: 1);
+
+/// Maximum number of startup auto-reconnect attempts that sign in to one server
+/// at a time, stalled ones included. OpenSSH starts to refuse them at 10.
+const _maxStartupLoginsPerServer = 8;
 
 /// Coordinates persisting currently open hosts and reconnecting them on launch
 /// when the app closed without an explicit disconnect or app exit.
@@ -643,33 +651,25 @@ class OpenHostsRestoreController {
       MonetizationFeature.hostSpecificThemes,
     );
 
-    var nextIndex = 0;
-    final workerCount =
-        entriesToReconnect.length < _maxConcurrentStartupReconnects
-        ? entriesToReconnect.length
-        : _maxConcurrentStartupReconnects;
-
-    Future<void> runWorker() async {
-      while (nextIndex < entriesToReconnect.length) {
-        if (!_isStartupRestoreActive(generation)) {
-          return;
-        }
-        final entry = entriesToReconnect[nextIndex++];
-        await _reconnectHost(
-          entry,
-          generation: generation,
-          useHostThemeOverrides: useHostThemeOverrides,
-        );
-      }
-    }
-
-    await Future.wait(List.generate(workerCount, (_) => runWorker()));
+    final queue = _RestoreQueue();
+    await Future.wait([
+      for (final entry in entriesToReconnect)
+        queue.run(
+          (pacer) => _reconnectHost(
+            entry,
+            generation: generation,
+            useHostThemeOverrides: useHostThemeOverrides,
+            pacer: pacer,
+          ),
+        ),
+    ]);
   }
 
   Future<void> _reconnectHost(
     _StoredOpenHost entry, {
     required int generation,
     required bool useHostThemeOverrides,
+    required SshConnectionPacer pacer,
   }) async {
     if (!_isStartupRestoreActive(generation)) return;
     final hostId = entry.hostId;
@@ -693,6 +693,7 @@ class OpenHostsRestoreController {
 
     final token = SshConnectionCancellationToken.forAutoRestore(
       expectedHostIdentity: entry.identity,
+      pacer: pacer,
     );
     final restore = _InFlightRestore(token: token);
     _inFlightRestores[hostId] = restore;
@@ -763,5 +764,120 @@ class OpenHostsRestoreController {
       if (result.length >= maxPersistedOpenHosts) break;
     }
     return result;
+  }
+}
+
+enum _RestorePhase {
+  /// Preparing, or opening a socket.
+  starting,
+
+  /// Has waited for its socket longer than [_startupReconnectSocketAllowance],
+  /// or waits for others that sign in to the same server.
+  stalled,
+
+  /// Has a socket and waits to start the handshake on it.
+  waiting,
+  handshaking,
+}
+
+/// Lets [_maxConcurrentStartupReconnects] startup reconnects work at a time,
+/// in order.
+///
+/// A stalled attempt does not count. The handshakes, which cost CPU time, have
+/// the same limit of their own, so sockets that open late on a slow link do
+/// not all start one at once.
+class _RestoreQueue {
+  /// The running attempts, in the order they started.
+  final _attempts = <_RestoreAttempt>[];
+  var _changed = Completer<void>();
+
+  /// Runs [reconnect] when it is its turn.
+  Future<void> run(
+    Future<void> Function(SshConnectionPacer pacer) reconnect,
+  ) async {
+    while (_isFull) {
+      await _changed.future;
+    }
+    final attempt = _RestoreAttempt(this);
+    _attempts.add(attempt);
+    try {
+      await reconnect(attempt);
+    } finally {
+      _attempts.remove(attempt);
+      _notify();
+    }
+  }
+
+  bool get _isFull =>
+      _count((attempt) => attempt._phase != _RestorePhase.stalled) >=
+      _maxConcurrentStartupReconnects;
+
+  int _count(bool Function(_RestoreAttempt attempt) test) =>
+      _attempts.where(test).length;
+
+  void _notify() {
+    final changed = _changed;
+    _changed = Completer<void>();
+    changed.complete();
+  }
+}
+
+class _RestoreAttempt implements SshConnectionPacer {
+  _RestoreAttempt(this._queue);
+
+  final _RestoreQueue _queue;
+  var _phase = _RestorePhase.starting;
+
+  /// The server this attempt is signing in to.
+  String? _server;
+
+  @override
+  Future<void> beforeSocket(String server) async {
+    // The last login is over: a jump host's succeeded, or this is a second try.
+    _server = null;
+    bool isServerFull() =>
+        _queue._count((attempt) => attempt._server == server) >=
+        _maxStartupLoginsPerServer;
+    if (isServerFull()) {
+      _enter(_RestorePhase.stalled);
+      do {
+        await _queue._changed.future;
+      } while (isServerFull() || _queue._isFull);
+    }
+    _server = server;
+    _enter(_RestorePhase.starting);
+  }
+
+  @override
+  Future<void> beforeHandshake(Future<void> opening) async {
+    final allowance = Timer(
+      _startupReconnectSocketAllowance,
+      () => _enter(_RestorePhase.stalled),
+    );
+    try {
+      await opening;
+    } on Object {
+      return; // The attempt handles it.
+    } finally {
+      allowance.cancel();
+    }
+    _enter(_RestorePhase.waiting);
+    while (_queue._attempts.contains(this) && !_isNextToShakeHands) {
+      await _queue._changed.future;
+    }
+    _enter(_RestorePhase.handshaking);
+  }
+
+  bool get _isNextToShakeHands =>
+      _queue._count((attempt) => attempt._phase == _RestorePhase.handshaking) <
+          _maxConcurrentStartupReconnects &&
+      _queue._attempts.firstWhere(
+            (attempt) => attempt._phase == _RestorePhase.waiting,
+          ) ==
+          this;
+
+  void _enter(_RestorePhase phase) {
+    _phase = phase;
+    _queue._notify();
   }
 }

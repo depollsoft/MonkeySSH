@@ -47,14 +47,41 @@ abstract class Ascii {
   /// At sign '@'
   static const atSign = 64;
 
+  /// Capital letter J , majuscule J
+  static const J = 74;
+
+  /// Capital letter K , majuscule K
+  static const K = 75;
+
   /// Backslash , reverse slash '\\'
   static const backslash = 92;
+
+  /// Lowercase letter c , minuscule c
+  static const c = 99;
 
   /// Lowercase letter h , minuscule h
   static const h = 104;
 
+  /// Lowercase letter l , minuscule l
+  static const l = 108;
+
+  /// Lowercase letter n , minuscule n
+  static const n = 110;
+
+  /// Lowercase letter p , minuscule p
+  static const p = 112;
+
+  /// Lowercase letter q , minuscule q
+  static const q = 113;
+
+  /// Lowercase letter t , minuscule t
+  static const t = 116;
+
   /// Lowercase letter u , minuscule u
   static const u = 117;
+
+  /// Lowercase letter y , minuscule y
+  static const y = 121;
 
   /// Tilde ; swung dash '~'
   static const tilde = 126;

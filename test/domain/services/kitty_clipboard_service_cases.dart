@@ -20,6 +20,7 @@ class _FakePlatform implements KittyClipboardPlatform {
   final stored = <String, Uint8List>{};
   bool failWrite = false;
   bool throwOnRead = false;
+  String? throwOnReadOf;
   Future<Uint8List?>? pendingRead;
   void Function()? onRead;
   final written = <List<KittyClipboardEntry>>[];
@@ -30,7 +31,7 @@ class _FakePlatform implements KittyClipboardPlatform {
   @override
   Future<Uint8List?> read(String mime) async {
     onRead?.call();
-    if (throwOnRead) {
+    if (throwOnRead || mime == throwOnReadOf) {
       throw PlatformException(code: 'denied');
     }
     final pending = pendingRead;
@@ -508,6 +509,20 @@ void registerDomainServicesKittyClipboardServiceTests() {
         final packets = await harness.packets();
         expect(packets.first, status('write', 'DONE'));
         expect(packets, contains(contains(b64('fresh'))));
+      });
+
+      test('serve the other types when one cannot be read', () async {
+        final harness = _Harness();
+        harness.platform
+          ..stored['text/plain'] = utf8.encode('caption')
+          ..throwOnReadOf = 'image/png';
+        harness.osc('type=read;${b64('image/png text/plain')}');
+
+        expect(await harness.packets(), [
+          status('read', 'OK'),
+          dataPacket('text/plain', 'caption'),
+          status('read', 'DONE'),
+        ]);
       });
 
       test('serve what was read before a platform failure', () async {

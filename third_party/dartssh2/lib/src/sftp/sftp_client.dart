@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:convert/convert.dart';
 import 'package:meta/meta.dart';
 import 'package:dartssh2/src/sftp/sftp_errors.dart';
@@ -12,6 +13,7 @@ import 'package:dartssh2/src/sftp/sftp_packet.dart';
 import 'package:dartssh2/src/sftp/sftp_packet_ext.dart';
 import 'package:dartssh2/src/sftp/sftp_request_id.dart';
 import 'package:dartssh2/src/sftp/sftp_statvfs.dart';
+import 'package:dartssh2/src/sftp/sftp_status_code.dart';
 import 'package:dartssh2/src/sftp/sftp_stream_io.dart';
 import 'package:dartssh2/src/ssh_channel.dart';
 import 'package:dartssh2/src/ssh_transport.dart';
@@ -21,6 +23,7 @@ import 'package:dartssh2/src/utils/pending_requests.dart';
 import 'package:dartssh2/src/utils/terminal_state.dart';
 
 part 'sftp_file.dart';
+part 'sftp_listing.dart';
 
 const _kVersion = 3;
 const _kReadChunkSize = 64 * 1024;
@@ -42,13 +45,18 @@ class SftpClient {
   /// (as opposed to a mock/fake test implementation).
   static bool isRealClient(SftpClient client) => _liveStates[client] != null;
 
-  /// Lists [path] with a per-request [pageTimeout] so large directories over
-  /// high-RTT links keep making progress while stalled requests cancel their
-  /// reply waiter and close any opened directory handle promptly.
+  /// Lists [path] and gives up once the server is silent for [pageTimeout], so
+  /// large directories over high-RTT links keep making progress while stalled
+  /// requests cancel their reply waiters and close any opened directory handle
+  /// promptly.
+  ///
+  /// [stillWanted] is asked at every reply. Once it returns false, the listing
+  /// stops, closes the directory and throws a [SftpAbortError].
   static Future<List<SftpName>> listdirWithPageTimeout(
     SftpClient client,
     String path, {
     required Duration pageTimeout,
+    bool Function()? stillWanted,
   }) {
     if (!isRealClient(client)) {
       return client.listdir(path).timeout(
@@ -57,7 +65,7 @@ class SftpClient {
                 throw TimeoutException('SFTP operation timed out', pageTimeout),
           );
     }
-    return client._listdirWithPageTimeout(path, pageTimeout: pageTimeout);
+    return client._list(path, timeout: pageTimeout, stillWanted: stillWanted);
   }
 
   /// Returns whether [client] is a real [SftpClient] whose underlying channel
@@ -71,7 +79,14 @@ class SftpClient {
 
   final SSHPrintHandler? printTrace;
 
-  SftpClient(this._channel, {this.printDebug, this.printTrace}) {
+  final SftpServerTraits _server;
+
+  SftpClient(
+    this._channel, {
+    this.printDebug,
+    this.printTrace,
+    SftpServerTraits? server,
+  }) : _server = server ?? SftpServerTraits() {
     _liveStates[this] = _terminalState;
     _handshake.future.ignore();
     _channel.stream.listen(
@@ -177,33 +192,9 @@ class SftpClient {
     }
   }
 
-  /// List the items of a directory. This is a convenience method wrapping
-  /// [readdir].
-  Future<List<SftpName>> listdir(String path) async {
-    final result = <SftpName>[];
-    await for (final names in readdir(path)) {
-      result.addAll(names);
-    }
-    return result;
-  }
-
-  Future<List<SftpName>> _listdirWithPageTimeout(
-    String path, {
-    required Duration pageTimeout,
-  }) async {
-    final dir = await _opendir(path, timeout: pageTimeout);
-    final result = <SftpName>[];
-    try {
-      while (true) {
-        final names = await _readdir(dir, timeout: pageTimeout);
-        if (names == null) break;
-        result.addAll(names);
-      }
-      return result;
-    } finally {
-      _close(dir, timeout: pageTimeout).ignore();
-    }
-  }
+  /// List the items of a directory. Unlike [readdir] this asks for several
+  /// chunks at a time.
+  Future<List<SftpName>> listdir(String path) => _list(path);
 
   /// Remove a file whose name is [filename]. This can only be used to remove
   /// files. Use [rmdir] to remove a directory.
@@ -364,10 +355,10 @@ class SftpClient {
     Duration? timeout,
   }) async {
     final reply = await _sendReadDir(handle, timeout: timeout);
+    if (_endsFolder(reply)) return null;
     if (reply is SftpNamePacket) return reply.names;
     if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-    SftpStatusError.check(reply);
-    return null;
+    throw SftpStatusError.fromStatus(reply);
   }
 
   Future<void> _close(Uint8List handle, {Duration? timeout}) async {

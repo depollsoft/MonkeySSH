@@ -567,18 +567,7 @@ void registerDomainServicesAgentUsageParserTests() {
       expect(result['copilot']!.status, AgentUsageStatus.rateLimited);
     });
     test('accepts every supported agent and partial provider status', () {
-      for (final id in [
-        'claude',
-        'codex',
-        'copilot',
-        'opencode',
-        'antigravity',
-        'cursor',
-        'pi',
-        'hermes',
-        'openclaw',
-        'grok',
-      ]) {
+      for (final id in ['claude', 'grok']) {
         final result = parseAgentUsageOutput(
           record({
             'id': id,

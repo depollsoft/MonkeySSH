@@ -52,21 +52,13 @@ var (
 	preferredConPty   *conPtyBackend
 )
 
-func systemConPtyBackend() *conPtyBackend {
-	return &conPtyBackend{
-		name: "system",
-		create: func(
-			size windows.Coord,
-			input windows.Handle,
-			output windows.Handle,
-			flags uint32,
-			hpcon *windows.Handle,
-		) error {
-			return windows.CreatePseudoConsole(size, input, output, flags, hpcon)
-		},
-		resize: windows.ResizePseudoConsole,
-		close:  windows.ClosePseudoConsole,
-	}
+// systemConPty is a single value, so that startConPtyWithFallback can tell
+// that it is already the preferred backend.
+var systemConPty = &conPtyBackend{
+	name:   "system",
+	create: windows.CreatePseudoConsole,
+	resize: windows.ResizePseudoConsole,
+	close:  windows.ClosePseudoConsole,
 }
 
 func preferredConPtyBackend() *conPtyBackend {
@@ -77,7 +69,7 @@ func preferredConPtyBackend() *conPtyBackend {
 				"bundled ConPTY unavailable; falling back to the system backend: %v",
 				err,
 			)
-			preferredConPty = systemConPtyBackend()
+			preferredConPty = systemConPty
 			return
 		}
 		preferredConPty = backend
@@ -433,7 +425,7 @@ func startConPty(
 ) {
 	return startConPtyWithFallback(
 		preferredConPtyBackend(),
-		systemConPtyBackend(),
+		systemConPty,
 		commandLine,
 		env,
 		workdir,

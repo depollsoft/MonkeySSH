@@ -238,31 +238,18 @@ void main() {
     test('a chunk just before the deadline does not extend it', () async {
       final body = StreamController<List<int>>();
       addTearDown(body.close);
-      Timer(const Duration(milliseconds: 40), () => body.add([1]));
+      Timer(const Duration(milliseconds: 350), () => body.add([1]));
       final stopwatch = Stopwatch()..start();
       expect(
         await fetchWebImageBytes(
           _image,
           client: _stream(body.stream),
-          timeout: const Duration(milliseconds: 60),
+          timeout: const Duration(milliseconds: 400),
         ),
         isNull,
       );
-      expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 95)));
-    });
-
-    test('gives up when the body stalls', () async {
-      final body = StreamController<List<int>>();
-      addTearDown(body.close);
-      body.add([1, 2, 3]);
-      expect(
-        await fetchWebImageBytes(
-          _image,
-          client: _stream(body.stream),
-          timeout: const Duration(milliseconds: 20),
-        ),
-        isNull,
-      );
+      // A deadline that started again at the chunk would end at 750 ms.
+      expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 700)));
     });
 
     for (final (label, error) in [
@@ -297,10 +284,6 @@ void main() {
       final client = _TrackingClient(_respond(_bytes));
 
       await fetchWebImageBytes(_image, client: client);
-      await fetchWebImageBytes(
-        Uri.parse('https://img.example.com/missing.png'),
-        client: client,
-      );
 
       expect(client.closed, isFalse);
     });

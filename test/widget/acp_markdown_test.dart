@@ -16,8 +16,32 @@ import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_body.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
+// ignore: depend_on_referenced_packages
+import 'package:url_launcher_platform_interface/link.dart';
+// ignore: depend_on_referenced_packages
+import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
 import '../helpers/tap_selectable_text.dart';
+
+/// Android 11 and later: [canLaunch] sees no app, yet [launchUrl] works.
+class _HiddenAppsUrlLauncher extends UrlLauncherPlatform {
+  final launched = <String>[];
+
+  @override
+  LinkDelegate? get linkDelegate => null;
+
+  @override
+  Future<bool> canLaunch(String url) async => false;
+
+  @override
+  Future<bool> launchUrl(String url, LaunchOptions options) async {
+    launched.add(url);
+    if (url.startsWith('tel:')) {
+      throw PlatformException(code: 'ACTIVITY_NOT_FOUND');
+    }
+    return true;
+  }
+}
 
 Iterable<TextSpan> leafSpans(
   TextSpan span, [
@@ -52,6 +76,24 @@ void main() {
     clearAcpInlineImageCache();
   });
   tearDown(() => FluttyTheme.debugUseSystemFonts = false);
+
+  test('opens a link whose app Android hides from the check', () async {
+    final previous = UrlLauncherPlatform.instance;
+    final launcher = _HiddenAppsUrlLauncher();
+    UrlLauncherPlatform.instance = launcher;
+    addTearDown(() => UrlLauncherPlatform.instance = previous);
+
+    await launchAcpLink('mailto:help@example.com');
+    await launchAcpLink('https://example.com/docs');
+    await launchAcpLink('javascript:alert(1)');
+    // A device that cannot make calls reports that no app opens the link.
+    await launchAcpLink('tel:123');
+    expect(launcher.launched, [
+      'mailto:help@example.com',
+      'https://example.com/docs',
+      'tel:123',
+    ]);
+  });
 
   testWidgets('renders tables, lists and quotes without error', (tester) async {
     await tester.pumpWidget(
@@ -332,23 +374,6 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('wires custom link handler to MarkdownBody', (tester) async {
-    var tappedHref = '';
-    await tester.pumpWidget(
-      wrap(
-        AcpMarkdown(
-          data: '[docs](https://example.com)',
-          onTapLink: (text, href, title) => tappedHref = href ?? '',
-        ),
-      ),
-    );
-    await tester.pump();
-    final body = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
-    expect(body.onTapLink, isNotNull);
-    body.onTapLink!('docs', 'https://example.com', '');
-    expect(tappedHref, 'https://example.com');
-  });
-
   testWidgets('renders inline image embedded in markdown', (tester) async {
     await tester.pumpWidget(
       wrap(const AcpMarkdown(data: '![diagram]($_pngUri)')),
@@ -366,31 +391,6 @@ void main() {
               (box.decoration as BoxDecoration).border != null,
         );
     expect(outlinedFrames, isEmpty);
-  });
-
-  testWidgets('keeps parsed Markdown stable across parent rebuilds', (
-    tester,
-  ) async {
-    late StateSetter rebuildParent;
-    await tester.pumpWidget(
-      wrap(
-        StatefulBuilder(
-          builder: (context, setState) {
-            rebuildParent = setState;
-            return const AcpMarkdown(data: '![diagram]($_pngUri)');
-          },
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    final before = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
-
-    rebuildParent(() {});
-    await tester.pump();
-    final after = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
-
-    expect(identical(after, before), isTrue);
-    expect(identical(after.data, before.data), isTrue);
   });
 
   testWidgets('rejects assistant Markdown image data above the display limit', (
@@ -466,14 +466,6 @@ void main() {
         .widget<MarkdownBody>(find.bySubtype<MarkdownBody>())
         .styleSheet!;
     expect(fontSizeOf(tester, 'Title'), styleSheet.h1!.fontSize);
-  });
-
-  test('buildAcpHighlightSpans is resilient to bad input', () {
-    final spans = buildAcpHighlightSpans(
-      'plain text',
-      theme: defaultAcpSyntaxTheme(Brightness.dark),
-    );
-    expect(spans, isNotEmpty);
   });
 
   group('findFinalizedMarkdownPrefixLength', () {

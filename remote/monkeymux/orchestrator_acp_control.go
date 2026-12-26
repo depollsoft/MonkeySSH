@@ -374,12 +374,33 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 				var answer struct {
 					ConfigOptions []json.RawMessage `json:"configOptions"`
 				}
+				kept, reported := false, false
 				if json.Unmarshal(raw, &answer) == nil && len(answer.ConfigOptions) > 0 {
 					b.mu.Lock()
 					cur := b.sessionOptions[sessionID]
 					cur.mergeConfigOptions(answer.ConfigOptions)
 					b.sessionOptions[sessionID] = cur
 					b.mu.Unlock()
+					if _, value, isBool, ok := findHandoffConfigOptionCurrent(answer.ConfigOptions, opt.id); ok && isBool {
+						kept, reported = value, true
+					}
+				}
+				// One limit for the whole wait: other options may keep changing.
+				waitCtx, stopWaiting := context.WithTimeout(ctx, handoffModelUpdateWait)
+				for seen := beforeSeq; !reported && b.waitOptionsUpdate(waitCtx, seen); {
+					b.mu.Lock()
+					seen = b.optionsSeq
+					report := b.boolOptionReports[acpSessionOptionID{sessionID, opt.id}]
+					b.mu.Unlock()
+					kept, reported = report.value, report.seq > beforeSeq
+					if waitCtx.Err() != nil {
+						break
+					}
+				}
+				stopWaiting()
+				if reported && kept != boolVal {
+					return fmt.Errorf("%s did not set config option %q to %t (kept %t)",
+						label, handoffClip(opt.id, handoffMaxModelLabelClip), boolVal, kept)
 				}
 				b.mu.Lock()
 				cur := b.sessionOptions[sessionID]

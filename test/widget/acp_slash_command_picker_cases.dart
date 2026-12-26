@@ -92,6 +92,7 @@ void registerAcpSlashCommandPickerTests() {
         await tester.pumpWidget(
           MaterialApp(
             theme: theme,
+            themeAnimationStyle: AnimationStyle.noAnimation,
             home: Scaffold(
               body: AcpSlashCommandPicker(
                 commands: _commands,
@@ -101,7 +102,7 @@ void registerAcpSlashCommandPickerTests() {
             ),
           ),
         );
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(seconds: 1));
 
         // The highlight is painted over the picker's fill.
         final surface = tester.widget<DecoratedBox>(

@@ -1,4 +1,3 @@
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr/qr.dart';
 import 'package:share_plus/share_plus.dart';
@@ -7,6 +6,7 @@ import '../../app/theme.dart';
 import '../../data/database/database.dart';
 import '../../domain/services/authorized_key_install_service.dart';
 import 'adaptive_button_row.dart';
+import 'copy_button.dart';
 
 /// Renders [data] as a QR code: dark modules on white with a quiet zone, in
 /// every theme, so cameras can read it.
@@ -191,17 +191,12 @@ class PublicKeyShareSheet extends StatelessWidget {
           const SizedBox(height: FluttyTheme.spacingSm),
           AdaptiveButtonRow(
             children: [
-              OutlinedButton.icon(
-                onPressed: () => _copy(context, publicKey, 'Public key copied'),
-                icon: const Icon(Icons.copy),
-                label: const Text('Copy Key'),
-              ),
+              CopyButton(text: publicKey, label: 'Copy Key'),
               if (command != null)
-                OutlinedButton.icon(
-                  onPressed: () =>
-                      _copy(context, command, 'Install command copied'),
-                  icon: const Icon(Icons.terminal),
-                  label: const Text('Copy Command'),
+                CopyButton(
+                  text: command,
+                  label: 'Copy Command',
+                  icon: Icons.terminal,
                 ),
             ],
           ),
@@ -215,11 +210,5 @@ class PublicKeyShareSheet extends StatelessWidget {
     final box = context.findRenderObject() as RenderBox?;
     if (box == null || !box.hasSize) return null;
     return box.localToGlobal(Offset.zero) & box.size;
-  }
-
-  Future<void> _copy(BuildContext context, String text, String message) async {
-    final messenger = ScaffoldMessenger.of(context);
-    await Clipboard.setData(ClipboardData(text: text));
-    messenger.showSnackBar(SnackBar(content: Text(message)));
   }
 }

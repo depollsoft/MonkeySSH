@@ -230,6 +230,9 @@ class _Connector extends FakeAcpBridgeConnector {
   /// How large the bridges say the conversations are.
   int replayedBytes = 0;
 
+  /// Answers requests for parts of the conversation, if the bridges take them.
+  Future<String> Function()? history;
+
   /// Runs once the bridge was looked up and before the app attaches to it.
   void Function()? beforeConnect;
 
@@ -285,6 +288,9 @@ class _Connector extends FakeAcpBridgeConnector {
       replayedBytes: (_) => replayedBytes,
       waitForReplay: () => attachment._attaching,
       sharesAttach: () => shares,
+      pagesHistory: () => history != null,
+      sendsRewoundHistory: () => history != null,
+      requestHistory: (_) => history!(),
       isTransportConnected: () => identical(bridge.attached, attachment),
       onClose: () async {
         if (identical(bridge.attached, attachment)) bridge.attached = null;
@@ -879,6 +885,63 @@ void registerDomainServicesAcpSessionManagerSavedChatTests() {
       expect((await store.read(key))!.chat.sequence, 1);
       await manager.detachSession(key);
       expect((await store.read(key))!.chat.sequence, 3);
+    });
+
+    test('saves what a rewind on another device left', () async {
+      await manager.dispose();
+      startApp(delay: Duration.zero);
+      final left = Completer<String>();
+      host
+        ..history = (() => left.future)
+        // Not saved before the answer comes.
+        ..shares = false;
+      bridge.says('Removed', id: 'two');
+      await open();
+      bridge.update(const {
+        'sessionUpdate': 'session_rewound',
+        'cursorId': 'out-of-sight',
+      });
+      await pumpAcpEventLoop();
+      expect(conversation(), ['agent: Removed']);
+
+      host.shares = true;
+      left.complete(
+        base64Encode(
+          gzip.encode(
+            utf8.encode(
+              jsonEncode({
+                'epoch': 2,
+                'from': 4,
+                'to': 5,
+                'frames': [
+                  {
+                    'jsonrpc': '2.0',
+                    'method': 'session/update',
+                    'params': {
+                      'sessionId': 'session-1',
+                      'update': {
+                        'sessionUpdate': 'agent_message_chunk',
+                        'messageId': 'one',
+                        'content': {'type': 'text', 'text': 'Left'},
+                      },
+                    },
+                  },
+                ],
+              }),
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 100 && await store.read(key) == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(conversation(), ['agent: Left']);
+      expect((await store.read(key))?.chat.sequence, 2);
+
+      await manager.dispose();
+      startApp();
+      await open();
+      expect(conversation(), ['agent: Left']);
     });
 
     test('does not save what a restart would lose', () async {

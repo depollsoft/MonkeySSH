@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import 'acp_chat_typography.dart';
+import 'acp_markdown_virtualization.dart';
 import 'acp_path_text.dart';
 import 'highlight_nodes.dart';
 import 'syntax_highlight_controller.dart' show syntaxHighlightSizeLimit;
@@ -104,6 +105,119 @@ Map<String, TextStyle> defaultAcpSyntaxTheme(Brightness brightness) =>
     ? defaultDarkSyntaxTheme
     : defaultLightSyntaxTheme;
 
+/// Joins the visible slices of one virtualized fence across transcript rows.
+class AcpCodeBlockSlice extends InheritedWidget {
+  /// Provides the enclosing fence to the code block in this row.
+  const AcpCodeBlockSlice({
+    required this.part,
+    required this.scroll,
+    required super.child,
+    super.key,
+  });
+
+  /// Which edges and actions this slice owns.
+  final AcpMarkdownFencePart? part;
+
+  /// Shared horizontal offset for this fence only.
+  final AcpCodeBlockScrollGroup? scroll;
+
+  /// The current slice, or null for a self-contained code block.
+  static AcpCodeBlockSlice? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<AcpCodeBlockSlice>();
+
+  @override
+  bool updateShouldNotify(AcpCodeBlockSlice oldWidget) =>
+      part != oldWidget.part || scroll != oldWidget.scroll;
+}
+
+typedef _WidthInputs = (TextStyle, TextScaler, Object?);
+typedef _Measurement = ({_WidthInputs inputs, double width});
+
+/// The horizontal pan and last measured width, without any mounted views.
+class AcpCodeBlockScrollState {
+  /// Starts at [offset] before any slices have reported their widths.
+  const AcpCodeBlockScrollState(this.offset) : _measurement = null;
+
+  const AcpCodeBlockScrollState._(this.offset, this._measurement);
+
+  /// Distance from the leading edge in logical pixels.
+  final double offset;
+  final _Measurement? _measurement;
+}
+
+/// Keeps columns aligned across independently mounted rows of one fence.
+class AcpCodeBlockScrollGroup {
+  /// Releases the group when the last visible slice leaves the transcript.
+  AcpCodeBlockScrollGroup(this._onEmpty, {AcpCodeBlockScrollState? initial})
+    : _offset = initial?.offset ?? 0,
+      _measurement = ValueNotifier(initial?._measurement);
+
+  final ValueChanged<AcpCodeBlockScrollState> _onEmpty;
+  final _controllers = <ScrollController>{};
+  final ValueNotifier<_Measurement?> _measurement;
+  double _offset;
+  bool _syncing = false;
+
+  ScrollController _join() {
+    final controller = ScrollController(
+      initialScrollOffset: _offset,
+      keepScrollOffset: false,
+    );
+    _controllers.add(controller);
+    controller.addListener(() {
+      if (_syncing || !controller.position.hasContentDimensions) return;
+      _offset = controller.offset.clamp(
+        0.0,
+        controller.position.maxScrollExtent,
+      );
+      _align();
+    });
+    return controller;
+  }
+
+  void _align() {
+    if (_syncing) return;
+    _syncing = true;
+    try {
+      for (final peer in _controllers) {
+        if (!peer.hasClients || !peer.position.hasContentDimensions) continue;
+        final target = _offset.clamp(0.0, peer.position.maxScrollExtent);
+        if (peer.offset != target) peer.jumpTo(target);
+      }
+    } finally {
+      _syncing = false;
+    }
+  }
+
+  void _leave(ScrollController controller) {
+    _controllers.remove(controller);
+    controller.dispose();
+    if (_controllers.isEmpty) {
+      _onEmpty(AcpCodeBlockScrollState._(_offset, _measurement.value));
+      _measurement.dispose();
+    }
+  }
+
+  // A short row must scroll as far as the widest row. Learn the width from
+  // mounted slices only, without laying out the rest of the fence.
+  bool _measure(ScrollMetricsNotification notification, _WidthInputs inputs) {
+    final metrics = notification.metrics;
+    if (notification.depth == 0 &&
+        metrics.axis == Axis.horizontal &&
+        metrics.maxScrollExtent > 0) {
+      final width = metrics.viewportDimension + metrics.maxScrollExtent;
+      final old = _measurement.value;
+      if (old == null || old.inputs != inputs || width > old.width) {
+        _measurement.value = (inputs: inputs, width: width);
+      }
+      // The narrower slices may have clamped to zero for the frame in
+      // which we dropped the minimum. Restore the pan as they grow again.
+      _align();
+    }
+    return false;
+  }
+}
+
 /// A read-only, syntax-highlighted, horizontally scrollable code block with a
 /// copy action.
 ///
@@ -150,6 +264,8 @@ class AcpCodeBlock extends StatefulWidget {
 
 class _AcpCodeBlockState extends State<AcpCodeBlock> {
   bool _copied = false;
+  AcpCodeBlockScrollGroup? _scrollGroup;
+  ScrollController? _horizontal;
   // Highlighting is tokenised once per (code, language, brightness) so the
   // copied badge, theme refreshes and unrelated ancestor rebuilds cost nothing.
   Brightness? _brightness;
@@ -163,6 +279,12 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final group = AcpCodeBlockSlice.maybeOf(context)?.scroll;
+    if (_scrollGroup != group) {
+      _scrollGroup?._leave(_horizontal!);
+      _scrollGroup = group;
+      _horizontal = group?._join();
+    }
     final brightness = Theme.of(context).brightness;
     if (brightness != _brightness) {
       _brightness = brightness;
@@ -298,12 +420,14 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
   @override
   void dispose() {
     _cancelStreamThrottle();
+    _scrollGroup?._leave(_horizontal!);
     super.dispose();
   }
 
-  Future<void> _copy() async {
-    await Clipboard.setData(ClipboardData(text: widget.code));
-    widget.onCopy?.call(widget.code);
+  Future<void> _copy(String Function()? fullCode) async {
+    final code = fullCode?.call() ?? widget.code;
+    await Clipboard.setData(ClipboardData(text: code));
+    widget.onCopy?.call(code);
     if (!mounted) {
       return;
     }
@@ -314,6 +438,48 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
     }
   }
 
+  Widget _scrollableCode(TextStyle style, Object? sourceVersion) {
+    final text = AcpPathText(
+      text: widget.code,
+      style: style,
+      spans: _spans,
+      onTapPath: widget.onTapPath,
+      deferPathDetection: widget.isStreaming,
+    );
+    final group = _scrollGroup;
+    final inputs = (style, MediaQuery.textScalerOf(context), sourceVersion);
+    final view = SingleChildScrollView(
+      controller: _horizontal,
+      // Bouncing just the touched slice would pull the columns apart.
+      physics: group == null ? null : const ClampingScrollPhysics(),
+      scrollDirection: Axis.horizontal,
+      child: group == null
+          ? text
+          : ValueListenableBuilder(
+              valueListenable: group._measurement,
+              // Remeasure without the old minimum when the text is replaced
+              // or its typography changes. It could now be narrower.
+              builder: (context, size, child) => ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: size?.inputs == inputs ? size!.width : 0,
+                ),
+                child: child,
+              ),
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                widthFactor: 1,
+                child: text,
+              ),
+            ),
+    );
+    return group == null
+        ? view
+        : NotificationListener<ScrollMetricsNotification>(
+            onNotification: (event) => group._measure(event, inputs),
+            child: view,
+          );
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -321,46 +487,54 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
         .copyWith(color: scheme.onSurface, height: 1.4);
     final language = widget.language;
 
+    final part = AcpCodeBlockSlice.maybeOf(context)?.part;
+    final first = part?.first ?? true;
+    final last = part?.last ?? true;
+    final side = BorderSide(color: scheme.outline);
+    const radius = Radius.circular(FluttyTheme.radiusMd);
     return Semantics(
-      label: language != null && language.isNotEmpty
+      label: !first
+          ? null
+          : language != null && language.isNotEmpty
           ? 'Code block, $language'
           : 'Code block',
       container: true,
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: scheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(FluttyTheme.radiusMd),
-          border: Border.all(color: scheme.outline),
+          borderRadius: BorderRadius.vertical(
+            top: first ? radius : Radius.zero,
+            bottom: last ? radius : Radius.zero,
+          ),
+          border: Border(
+            left: side,
+            right: side,
+            top: first ? side : BorderSide.none,
+            bottom: last ? side : BorderSide.none,
+          ),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
-            _CodeBlockHeader(
-              language: language,
-              copied: _copied,
-              onCopy: _copy,
-            ),
-            Divider(height: 1, color: scheme.outlineVariant),
+            if (first) ...[
+              _CodeBlockHeader(
+                language: language,
+                copied: _copied,
+                onCopy: () => _copy(part?.fullCode),
+              ),
+              Divider(height: 1, color: scheme.outlineVariant),
+            ],
             Padding(
-              padding: const EdgeInsets.fromLTRB(
+              padding: EdgeInsets.fromLTRB(
                 FluttyTheme.spacingMd,
-                12,
+                first ? 12 : 0,
                 FluttyTheme.spacingMd,
-                FluttyTheme.spacingMd,
+                last ? FluttyTheme.spacingMd : 0,
               ),
               child: _HorizontalOverflowFade(
                 enabled: widget.fadeOverflow,
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: AcpPathText(
-                    text: widget.code,
-                    style: baseStyle,
-                    spans: _spans,
-                    onTapPath: widget.onTapPath,
-                    deferPathDetection: widget.isStreaming,
-                  ),
-                ),
+                child: _scrollableCode(baseStyle, part?.sourceVersion),
               ),
             ),
           ],

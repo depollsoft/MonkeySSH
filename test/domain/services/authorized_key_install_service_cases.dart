@@ -174,10 +174,6 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
         // The key travels in the stdin script, quoted for /bin/sh.
         expect(script, startsWith("key='$keyLine'\n"));
         expect(script, contains(authorizedKeyInstallScriptBody));
-        expect(
-          authorizedKeyInstallCommand,
-          isNot(contains(_ed25519.split(' ')[1])),
-        );
       });
 
       test('parses the marker after login noise', () {

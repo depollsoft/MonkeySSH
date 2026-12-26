@@ -1,5 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
+import 'dart:math' as math;
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/presentation/widgets/scroll_anchoring_sliver_list.dart';
@@ -527,4 +529,206 @@ void main() {
       expect(controller.offset, -850 - 160);
     },
   );
+
+  group('a jump far away', () {
+    late List<double> heights;
+    late int built;
+    const earlierKey = GlobalObjectKey('earlier');
+    const laterKey = GlobalObjectKey('later');
+    const center = ValueKey('center');
+
+    /// A list of [heights], [earlier] of which grow up from the center.
+    Future<void> pumpLong(WidgetTester tester, {int earlier = 0}) async {
+      Widget row(int index) {
+        built++;
+        return SizedBox(height: heights[index], child: Text('$index'));
+      }
+
+      built = 0;
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: 300,
+              height: 400,
+              child: CustomScrollView(
+                controller: controller,
+                center: center,
+                slivers: [
+                  if (earlier > 0)
+                    ScrollAnchoringSliverList(
+                      key: earlierKey,
+                      delegate: SliverChildBuilderDelegate(
+                        (_, index) => row(earlier - 1 - index),
+                        childCount: earlier,
+                      ),
+                    ),
+                  SliverPadding(
+                    key: center,
+                    padding: const EdgeInsets.only(top: 12, bottom: 20),
+                    sliver: ScrollAnchoringSliverList(
+                      key: laterKey,
+                      delegate: SliverChildBuilderDelegate(
+                        (_, index) => row(earlier + index),
+                        childCount: heights.length - earlier,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    /// The rows on screen and where they start, from the top down.
+    Map<int, double> onScreen(WidgetTester tester) {
+      final rows = [
+        for (final element in find.byType(Text).evaluate())
+          (
+            int.parse((element.widget as Text).data!),
+            tester.getRect(
+              find
+                  .ancestor(
+                    of: find.byElementPredicate((it) => it == element),
+                    matching: find.byType(SizedBox),
+                  )
+                  .first,
+            ),
+          ),
+      ]..sort((a, b) => a.$2.top.compareTo(b.$2.top));
+      return {
+        for (final (index, rect) in rows)
+          if (rect.bottom > 0 && rect.top < 400) index: rect.top,
+      };
+    }
+
+    /// Checks that the rows on screen follow each other without a gap.
+    void expectFilled(WidgetTester tester) {
+      final rows = onScreen(tester);
+      expect(rows.values.first, lessThanOrEqualTo(12));
+      final last = rows.keys.last;
+      expect(rows[last]! + heights[last], greaterThanOrEqualTo(380 - 0.01));
+      var end = rows.values.first;
+      for (final MapEntry(key: row, value: top) in rows.entries) {
+        expect(top, anyOf(closeTo(end, 0.01), closeTo(end + 12, 0.01)));
+        end = top + heights[row];
+      }
+    }
+
+    for (var seed = 0; seed < 4; seed++) {
+      testWidgets('lays out only what is there, seed $seed', (tester) async {
+        final random = math.Random(seed);
+        heights = List.generate(
+          4000,
+          (_) => random.nextInt(8) == 0
+              ? 300.0 + random.nextInt(900)
+              : 20.0 + random.nextInt(80),
+        );
+        await pumpLong(tester, earlier: seed.isEven ? 0 : 2500);
+        for (var jump = 0; jump < 30; jump++) {
+          final position = controller.position;
+          final share = switch (jump % 5) {
+            3 => 0.0,
+            4 => 1.0,
+            _ => random.nextDouble(),
+          };
+          built = 0;
+          position.jumpTo(
+            position.minScrollExtent +
+                share * (position.maxScrollExtent - position.minScrollExtent),
+          );
+          await tester.pump();
+          expect(built, lessThan(80));
+          expect(position.outOfRange, isFalse);
+          expectFilled(tester);
+          if (jump % 5 == 3) expect(onScreen(tester).keys.first, 0);
+          if (jump % 5 == 4) expect(onScreen(tester).keys.last, 3999);
+        }
+      });
+
+      testWidgets('puts the row it is for at the top, seed $seed', (
+        tester,
+      ) async {
+        final random = math.Random(seed);
+        heights = List.generate(
+          3000,
+          (_) => random.nextInt(8) == 0
+              ? 300.0 + random.nextInt(900)
+              : 20.0 + random.nextInt(80),
+        );
+        const earlier = 1800;
+        await pumpLong(tester, earlier: earlier);
+        for (var jump = 0; jump < 30; jump++) {
+          final row = random.nextInt(2980);
+          final sliver =
+              (row < earlier ? earlierKey : laterKey).currentContext!
+                      .findRenderObject()!
+                  as RenderScrollAnchoringSliverList;
+          final from = onScreen(tester).keys.first;
+          controller.jumpTo(
+            sliver.landOn(row < earlier ? earlier - 1 - row : row - earlier),
+          );
+          await tester.pump();
+          expectFilled(tester);
+          if ((row - from).abs() > 200) {
+            expect(onScreen(tester)[row], closeTo(0, 0.01), reason: '$row');
+          }
+        }
+      });
+    }
+
+    testWidgets('leaves the rows after it under the finger', (tester) async {
+      final random = math.Random(1);
+      heights = List.generate(400, (_) => 20.0 + random.nextInt(200));
+      await pumpLong(tester);
+      for (final share in [0.1, 0.5, 0.9]) {
+        for (final step in [70.0, -70.0]) {
+          controller
+            ..jumpTo(share < 0.5 ? controller.position.maxScrollExtent : 0)
+            ..jumpTo(controller.position.pixels);
+          await tester.pump();
+          controller.jumpTo(share * controller.position.maxScrollExtent);
+          await tester.pump();
+          final finger = await tester.startGesture(const Offset(150, 200));
+          await finger.moveBy(Offset(0, step.sign * 30));
+          await tester.pump();
+          var before = onScreen(tester);
+          while ((step > 0
+                  ? controller.position.extentBefore
+                  : controller.position.extentAfter) >
+              step.abs()) {
+            await finger.moveBy(Offset(0, step));
+            await tester.pump();
+            final after = onScreen(tester);
+            for (final row in after.keys.where(before.containsKey)) {
+              expect(after[row]! - before[row]!, closeTo(step, 0.01));
+            }
+            before = after;
+          }
+          await finger.moveBy(Offset(0, 2 * step));
+          await tester.pump();
+          expect(onScreen(tester).keys, contains(step > 0 ? 0 : 399));
+          await finger.up();
+          await tester.pumpAndSettle();
+        }
+      }
+    });
+
+    testWidgets('goes on when the rows there are removed', (tester) async {
+      heights = List.filled(3000, 50);
+      await pumpLong(tester);
+      controller.jumpTo(100000);
+      await tester.pump();
+      heights = List.filled(400, 50);
+      await pumpLong(tester);
+      expect(built, lessThan(120));
+      await tester.pumpAndSettle();
+      expectFilled(tester);
+      expect(onScreen(tester).keys.last, 399);
+    });
+  });
 }

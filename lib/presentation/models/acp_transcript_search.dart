@@ -536,6 +536,9 @@ String _toolText(AcpToolCall call) {
     addUnique(presentation.stdout);
     addUnique(presentation.stderr);
   }
+  if (presentation is AcpEditToolPresentation) {
+    addUnique(presentation.textBeforeDiffs);
+  }
   for (final location in call.locations) {
     addUnique(location.path);
   }

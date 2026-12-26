@@ -547,6 +547,21 @@ class PushNotificationController extends Notifier<PushNotificationState> {
   late List<String> Function(int) _localBridges;
 
   PushDeviceSecrets? _secrets;
+  // Activity tokens are short-lived. Only the sealed ticket is persisted.
+  String? _activityToken;
+  String? _ticketActivityToken;
+
+  /// A new ActivityKit token needs a new ticket, including when it rotates
+  /// during registration. Wait for a push-capable host before spending an
+  /// attestation. Ending an activity invalidates its token at Apple.
+  void setLiveActivityToken(String? token) {
+    if (_disposed || defaultTargetPlatform != TargetPlatform.iOS) return;
+    if (token != null && (!state.enabled || _optingOut)) return;
+    if (token == _activityToken) return;
+    _activityToken = token;
+    if (token != null) scheduleSync();
+  }
+
   final _registered = <_LinkKey, _LinkRegistration>{};
   final _lastPresence = <_LinkKey, _Presence>{};
   final _unsupported = <_LinkKey, DateTime>{};
@@ -971,7 +986,9 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     // hosts may hold.
     final secrets = _secrets ?? await _store.loadOrCreate();
     final appNotifications = _postsOwnNotifications;
+    final activityToken = _activityToken;
     final registration = await _gateway.register(
+      liveActivityToken: activityToken,
       fid: fid,
       platform: defaultTargetPlatform == TargetPlatform.iOS ? 'ios' : 'android',
       deviceId: secrets.deviceId,
@@ -986,6 +1003,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     );
     await _store.save(next);
     _secrets = next;
+    _ticketActivityToken = activityToken;
   }
 
   /// Turns FCM auto-init off and deletes the Firebase installation, so a later
@@ -1075,6 +1093,8 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     if (!state.enabled) return;
     state = state.copyWith(busy: true);
     _optingOut = true;
+    _activityToken = null;
+    _ticketActivityToken = null;
     // Saved before any remote work, so an app killed mid-way finishes the
     // opt-out at its next start instead of resuming push.
     await _settings.setBool(_optOutPendingKey, value: true);
@@ -2072,6 +2092,16 @@ class PushNotificationController extends Notifier<PushNotificationState> {
         if (value != _Presence.idle) key,
     ]);
     if (bookkeepingChanged) await _persistHostBookkeeping();
+    if (!_disposed &&
+        !_optingOut &&
+        state.enabled &&
+        _registered.isNotEmpty &&
+        _activityToken != null &&
+        _activityToken != _ticketActivityToken &&
+        !_refreshNeeded &&
+        !_refreshRunning) {
+      _requestRefresh();
+    }
     return fresh;
   }
 

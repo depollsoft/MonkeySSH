@@ -8,9 +8,10 @@ const int _kMaxAnsiColumn = 4096;
 
 final _ansiToken = RegExp(
   // CSI with its parameters and final byte, other escapes (OSC ... BEL/ST,
-  // two-byte), line breaks, carriage return, backspace, then plain text.
+  // then charset and two-byte ones), line breaks, carriage return, backspace,
+  // then plain text.
   '\x1B\\[([0-?]*)[ -/]*([@-~])'
-  '|\x1B\\][^\x07\x1B]*(?:\x07|\x1B\\\\)|\x1B[@-Z\\\\-_]|\x1B'
+  '|\x1B\\][^\x07\x1B]*(?:\x07|\x1B\\\\)|\x1B[ -/]*[0-Z\\\\-~]|\x1B'
   '|(\r\n|\n)|(\r)|(\x08)'
   '|([^\x1B\r\n\x08]+)',
 );
@@ -535,6 +536,7 @@ final class _TerminalBlock {
 
   AcpTerminalParagraph? paragraph;
   int _shown = 0;
+  int _leadingBreaks = 0;
   bool _last = false;
 
   bool get isFull =>
@@ -800,14 +802,30 @@ final class AcpTerminalLines {
       }
       if (lastShown > 0) break;
     }
-    return List.unmodifiable([
-      for (var i = 0; i <= last; i++)
+    final result = <AcpTerminalParagraph>[];
+    var leadingBreaks = 0;
+    for (var i = 0; i <= last; i++) {
+      final block = _blocks[i];
+      // Trimming old output can leave a block with just one empty line.
+      // Flutter has no selectable fragment for empty text. Give its line
+      // break to the next paragraph so Select All and Copy output agree.
+      if (i < last &&
+          block.lines.length == 1 &&
+          block.lines.single.text.isEmpty) {
+        leadingBreaks++;
+        continue;
+      }
+      result.add(
         _paragraphOf(
-          _blocks[i],
-          i == last ? lastShown : _blocks[i].lines.length,
+          block,
+          i == last ? lastShown : block.lines.length,
           isLast: i == last,
+          leadingBreaks: leadingBreaks,
         ),
-    ]);
+      );
+      leadingBreaks = 0;
+    }
+    return List.unmodifiable(result);
   }
 
   bool _isBlank(String text) =>
@@ -817,13 +835,21 @@ final class AcpTerminalLines {
     _TerminalBlock block,
     int shown, {
     required bool isLast,
+    required int leadingBreaks,
   }) {
     final built = block.paragraph;
-    if (built != null && block._shown == shown && block._last == isLast) {
+    if (built != null &&
+        block._shown == shown &&
+        block._last == isLast &&
+        block._leadingBreaks == leadingBreaks) {
       return built;
     }
     final text = StringBuffer();
     final writer = _SpanWriter(resolve: _styles.resolve);
+    for (var i = 0; i < leadingBreaks; i++) {
+      text.write('\n');
+      writer.lineFeed();
+    }
     for (var i = 0; i < shown; i++) {
       if (i > 0) {
         text.write('\n');
@@ -840,6 +866,7 @@ final class AcpTerminalLines {
       }
     }
     block
+      .._leadingBreaks = leadingBreaks
       .._shown = shown
       .._last = isLast;
     return block.paragraph = AcpTerminalParagraph._(
@@ -894,11 +921,18 @@ _AnsiCellStyle _applySgr(
   AcpAnsiPalette palette,
 ) {
   if (paramsText.isEmpty) return _AnsiCellStyle.plain;
+  // A private sequence, such as xterm's `CSI > 4 ; 2 m`, sets no style.
+  if (paramsText.startsWith(RegExp('[<-?]'))) return current;
   final rawParts = paramsText.split(';');
   final codes = <int>[for (final part in rawParts) int.tryParse(part) ?? 0];
   var style = current;
   var i = 0;
   while (i < codes.length) {
+    if (rawParts[i].contains(':')) {
+      style = _applySubParameters(style, rawParts[i], palette);
+      i++;
+      continue;
+    }
     final code = codes[i];
     switch (code) {
       case 0:
@@ -953,6 +987,26 @@ _AnsiCellStyle _applySgr(
     i++;
   }
   return style;
+}
+
+/// Applies one attribute that carries its values after colons: `4:3` for a
+/// curly underline, or `38:5:n` and `38:2:[space]:r:g:b` for a color.
+_AnsiCellStyle _applySubParameters(
+  _AnsiCellStyle current,
+  String part,
+  AcpAnsiPalette palette,
+) {
+  final values = <int>[
+    for (final value in part.split(':')) int.tryParse(value) ?? 0,
+  ];
+  final code = values.first;
+  if (code == 4) return current.copyWith(underline: values[1] != 0);
+  if (code != 38 && code != 48) return current;
+  // The color space is optional, and nothing here depends on it.
+  if (values[1] == 2 && values.length > 5) values.removeAt(2);
+  final color = _parseExtendedColor(values, 1, palette)?.$1;
+  if (color == null) return current;
+  return code == 38 ? current.copyWith(fg: color) : current.copyWith(bg: color);
 }
 
 (Color, int)? _parseExtendedColor(

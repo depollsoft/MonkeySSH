@@ -14,7 +14,8 @@ import (
 // view that reattaches does not get removed messages back.
 
 // acpTranscriptCursorsMax bounds the cursors kept for all sessions of a bridge.
-const acpTranscriptCursorsMax = 2048
+// An agent announces one or two for each turn.
+const acpTranscriptCursorsMax = 8192
 
 type acpTranscriptCursor struct {
 	sessionID string
@@ -176,7 +177,6 @@ func (b *acpBridge) rewindTranscriptLocked(sessionID string, data json.RawMessag
 		return
 	}
 	b.sealTranscriptLocked()
-	b.transcript.epoch++
 	placed, units := b.placeTranscriptLocked(sessionID)
 	found := false
 	removed := func(uint64) bool { return true }
@@ -207,9 +207,13 @@ func (b *acpBridge) rewindTranscriptLocked(sessionID string, data json.RawMessag
 		start, ok := placed[entry]
 		return ok && removed(start)
 	})
-	if !found {
+	epoch := acpTranscriptEpoch{sessionID: sessionID}
+	if found {
+		epoch.cursorID, epoch.kept, epoch.end = cursorID, cut, b.transcript.serial
+	} else {
 		b.noteTranscriptLossLocked(sessionID, nil)
 	}
+	b.beginEpochLocked(epoch)
 	// The cursors of what is gone go with it.
 	b.transcript.cursors = slices.DeleteFunc(b.transcript.cursors, func(cursor acpTranscriptCursor) bool {
 		unit, ok := units[acpTranscriptUnitKey{cursor.entity, cursor.entityID}]

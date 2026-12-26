@@ -16,22 +16,26 @@ func TestLinuxReplacedBinaryInodeMismatchAvoidsReplacementProbe(t *testing.T) {
 	clearAgentBinaryVersionCacheForTest()
 	t.Cleanup(clearAgentBinaryVersionCacheForTest)
 
-	sleepPath, err := exec.LookPath("sleep")
+	// A copy of this test binary stands in for the agent (see TestMain). Some
+	// distributions build sleep into one program that goes by its own name, so
+	// a copy of it named codex exits at once.
+	standIn, err := os.Executable()
 	if err != nil {
-		t.Skipf("sleep binary unavailable: %v", err)
+		t.Fatal(err)
 	}
-	sleepBytes, err := os.ReadFile(sleepPath)
+	standInBytes, err := os.ReadFile(standIn)
 	if err != nil {
-		t.Fatalf("read %s: %v", sleepPath, err)
+		t.Fatal(err)
 	}
 
 	dir := t.TempDir()
 	codexPath := filepath.Join(dir, "codex")
-	if err := os.WriteFile(codexPath, sleepBytes, 0o755); err != nil {
+	if err := os.WriteFile(codexPath, standInBytes, 0o755); err != nil {
 		t.Fatalf("write copied binary: %v", err)
 	}
 
-	cmd := exec.Command(codexPath, "30")
+	cmd := exec.Command(codexPath)
+	cmd.Env = append(os.Environ(), "MONKEYMUX_TEST_STAND_IN=1")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start copied binary: %v", err)
 	}

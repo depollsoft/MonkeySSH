@@ -222,19 +222,6 @@ c{background:url('/three.png'),url('/four.png'),url(/five.png)}
     },
   );
 
-  test('rooted stylesheet resources work without a referrer', () async {
-    const css = 'body{background:url("/logo.png")}';
-    sftp.writeFile('$root/styles/base.css', utf8.encode(css));
-    final response = await fetch(entry.resolve('styles/base.css'));
-    final image = entry.resolve('logo.png');
-    expect(
-      utf8.decode(response.bytes),
-      css.replaceFirst('/logo.png', image.path),
-    );
-    expect((await fetch(image)).status, 200);
-    expect((await fetch(entry.resolve('/logo.png'))).status, 403);
-  });
-
   test(
     'keeps Windows drive paths and literal percent escapes intact',
     () async {

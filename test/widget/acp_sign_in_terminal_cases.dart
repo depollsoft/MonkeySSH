@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/services.dart' show TextInputClient;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -202,6 +203,10 @@ void registerWidgetAcpSignInTerminalTests() {
         findsOneWidget,
       );
       expect(find.text('sign-in running · tap to type'), findsOneWidget);
+      expect(
+        tester.getSemantics(find.text('sign-in running · tap to type')).label,
+        'sign-in running · tap to type',
+      );
 
       process.emit(
         'Open \x1b[4mhttps://example.com/device?code=AB12\x1b[0m.\r\n',
@@ -606,6 +611,36 @@ void registerWidgetAcpSignInTerminalTests() {
               .sensitiveInput,
           isFalse,
         );
+      },
+    );
+
+    testWidgets(
+      'the keyboard button follows a floating keyboard that the system closes',
+      (tester) async {
+        final process = _FakeSignInProcess();
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.iOS),
+            home: AcpSignInTerminalScreen(
+              launch: _launch,
+              start: ({required columns, required rows}) async => process,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        await tester.tap(findTooltip('Show keyboard'));
+        await tester.pump();
+        await tester.pump();
+        expect(findTooltip('Hide keyboard'), findsOneWidget);
+
+        (tester.state(find.byType(TerminalTextInputHandler)) as TextInputClient)
+            .connectionClosed();
+        expect(tester.binding.hasScheduledFrame, isTrue);
+        await tester.pump();
+        await tester.pump();
+
+        expect(findTooltip('Show keyboard'), findsOneWidget);
       },
     );
 

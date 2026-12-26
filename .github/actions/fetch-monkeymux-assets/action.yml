@@ -16,6 +16,20 @@ inputs:
     description: Artifact name to download when source != 'cache'.
     required: false
     default: monkeymux-assets
+  wait-seconds:
+    description: >-
+      How long to wait for a job of this run that is still building the
+      artifact. '0' expects it to exist. Needs `actions: read`.
+    required: false
+    default: '0'
+  producer:
+    description: Name of the job that uploads the artifact, for wait-seconds.
+    required: false
+    default: Build MonkeyMux Assets
+  path:
+    description: Where to put the downloaded artifact.
+    required: false
+    default: assets/monkeymux/
 
 runs:
   using: composite
@@ -42,9 +56,19 @@ runs:
         fi
         python3 scripts/verify_monkeymux_assets.py assets/monkeymux "$(sh remote/monkeymux/monkeymux-version.sh)"
 
+    - name: Wait for the MonkeyMux assets artifact
+      if: inputs.source == 'artifact' && inputs.wait-seconds != '0'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        PRODUCER: ${{ inputs.producer }}
+        WAIT_SECONDS: ${{ inputs.wait-seconds }}
+      run: python3 "$GITHUB_ACTION_PATH/wait_for_artifact.py" "$ARTIFACT_NAME" "$PRODUCER" "$WAIT_SECONDS"
+
     - name: Download MonkeyMux assets artifact
       if: inputs.source == 'artifact'
       uses: actions/download-artifact@v8.0.2
       with:
         name: ${{ inputs.artifact-name }}
-        path: assets/monkeymux/
+        path: ${{ inputs.path }}
