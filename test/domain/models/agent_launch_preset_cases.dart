@@ -675,6 +675,21 @@ void registerDomainModelsAgentLaunchPresetTests() {
         },
       );
 
+      test('Windows path separators do not escape the next launch flag', () {
+        for (final path in [r'C:\src\', r'"C:\my sources\"']) {
+          expect(
+            buildAgentToolCommand(
+              AgentLaunchTool.codex,
+              windows: true,
+              startInYoloMode: true,
+              additionalArguments:
+                  '--add-dir $path --sandbox workspace-write --verbose',
+            ),
+            'codex --yolo --add-dir $path --verbose',
+          );
+        }
+      });
+
       test('yolo mode leaves quoted arguments as they were typed', () {
         for (final prompt in const [
           '"never pass --dangerously-skip-permissions  to scripts"',

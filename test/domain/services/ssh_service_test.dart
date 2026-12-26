@@ -6485,6 +6485,46 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(cancellableService.receivedToken?.isCancelled, isTrue);
     });
 
+    for (final alreadyCancelled in [false, true]) {
+      test(
+        'shows cancellation during host lookup, pre-cancelled=$alreadyCancelled',
+        () async {
+          final lookup = Completer<Host?>();
+          final hosts = MockHostRepository();
+          when(() => hosts.getById(42)).thenAnswer((_) => lookup.future);
+          final service = _CancellableConnectSshService();
+          final local = ProviderContainer(
+            overrides: [
+              sshServiceProvider.overrideWithValue(service),
+              hostRepositoryProvider.overrideWithValue(hosts),
+              portForwardRepositoryProvider.overrideWithValue(
+                _emptyPortForwardRepository(),
+              ),
+            ],
+          );
+          addTearDown(local.dispose);
+          final notifier = local.read(activeSessionsProvider.notifier);
+          final token = SshConnectionCancellationToken();
+          if (alreadyCancelled) token.cancel();
+          final pending = notifier.connect(
+            42,
+            forceNew: true,
+            cancellationToken: token,
+          );
+          if (!alreadyCancelled) token.cancel();
+          await pumpEventQueue();
+          final waiting = notifier.getConnectionAttempt(42);
+          lookup.complete(null);
+          final result = await pending;
+          expect(waiting?.isCancelling, isTrue);
+          expect(waiting?.latestMessage, 'Cancelling connection…');
+          expect(result.cancelled, isTrue);
+          expect(notifier.getConnectionAttempt(42)?.cancelled, isTrue);
+          expect(service.receivedTokens, isEmpty);
+        },
+      );
+    }
+
     test('a cancelled token shows as cancelling until it settles', () async {
       final sshService = _CancellableConnectSshService(
         settle: Completer<void>(),

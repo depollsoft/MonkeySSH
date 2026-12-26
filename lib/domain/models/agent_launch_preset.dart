@@ -273,12 +273,16 @@ List<String> agentLaunchYoloSwitches(
   ),
 }.toList(growable: false);
 
-/// Splits [value] into words the way a POSIX shell would for plain
-/// arguments: quotes group and are removed, and backslashes escape. It never
-/// throws; an unterminated quote runs to the end.
+/// Splits plain arguments into words. Quotes group text. In POSIX shells a
+/// backslash escapes the next character, while Windows paths use it literally.
+/// An unterminated quote runs to the end.
 /// With [preserveSpelling], keep each word's quotes and escapes so it can
 /// be reused verbatim when rebuilding a command.
-List<String> _splitShellWords(String value, {bool preserveSpelling = false}) {
+List<String> _splitShellWords(
+  String value, {
+  bool preserveSpelling = false,
+  bool windows = false,
+}) {
   final words = <String>[];
   final current = StringBuffer();
   int? wordStart;
@@ -305,7 +309,8 @@ List<String> _splitShellWords(String value, {bool preserveSpelling = false}) {
       case _ShellQuoteMode.double:
         if (character == '"') {
           quote = _ShellQuoteMode.none;
-        } else if (character.codeUnitAt(0) == _backslashCodeUnit &&
+        } else if (!windows &&
+            character.codeUnitAt(0) == _backslashCodeUnit &&
             index + 1 < value.length &&
             r'"\$`'.contains(value[index + 1])) {
           current.write(value[++index]);
@@ -322,7 +327,8 @@ List<String> _splitShellWords(String value, {bool preserveSpelling = false}) {
           quote = _ShellQuoteMode.single;
         } else if (character == '"') {
           quote = _ShellQuoteMode.double;
-        } else if (character.codeUnitAt(0) == _backslashCodeUnit &&
+        } else if (!windows &&
+            character.codeUnitAt(0) == _backslashCodeUnit &&
             index + 1 < value.length) {
           current.write(value[++index]);
         } else {
@@ -469,6 +475,7 @@ String buildAgentToolCommand(
   ];
   final normalizedArguments = _normalizeAgentToolArguments(
     tool: tool,
+    windows: windows,
     additionalArguments: additionalArguments,
     startInYoloMode: startInYoloMode,
   );
@@ -999,6 +1006,7 @@ String? _normalizeAgentToolArguments({
   required AgentLaunchTool tool,
   required String? additionalArguments,
   required bool startInYoloMode,
+  bool windows = false,
 }) {
   if (!startInYoloMode || additionalArguments == null) {
     return additionalArguments?.trim();
@@ -1007,7 +1015,11 @@ String? _normalizeAgentToolArguments({
   // Match whole shell arguments. A space can be part of a prompt, and an
   // unquoted newline between words must not start a second command.
   final spec = agentDescriptorFor(tool).yolo;
-  final words = _splitShellWords(additionalArguments, preserveSpelling: true);
+  final words = _splitShellWords(
+    additionalArguments,
+    preserveSpelling: true,
+    windows: windows,
+  );
   final kept = <String>[];
   for (var i = 0; i < words.length; i++) {
     final word = words[i];
