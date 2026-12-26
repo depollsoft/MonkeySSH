@@ -38,8 +38,8 @@ void registerDomainServicesMuseCodeTests() {
         );
         expect(buildAgentResumeCommand(tool, id), "muse resume '$id'");
         expect(
-          buildAgentResumeCommand(tool, '_continue', startInYoloMode: true),
-          'muse --yolo resume --last',
+          buildAgentResumeCommand(tool, id, startInYoloMode: true),
+          "muse --yolo resume '$id'",
         );
         expect(
           agentSessionIdFromLaunchCommand('muse resume --last', tool: tool),

@@ -33,10 +33,6 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
   final SshSession? Function(int hostId) _sessionFor;
   final MonkeyMuxService? _monkeyMux;
 
-  /// The short id agents name [provider] by.
-  static String agentId(AcpBuiltinProvider provider) =>
-      agentDescriptorFor(provider.tool).identity.handoffId;
-
   @override
   Future<List<AcpHandoffAgent>> list(
     int hostId, {
@@ -73,8 +69,8 @@ final class RemoteAcpHandoffAgents implements AcpHandoffAgents {
     Map<String, String> found, {
     required bool startInYoloMode,
   }) async {
-    final id = agentId(provider);
     final identity = agentDescriptorFor(provider.tool).identity;
+    final id = identity.handoffId;
     final aliases = [identity.commandName, identity.label];
     AcpHandoffAgent unavailable(
       String problem, {

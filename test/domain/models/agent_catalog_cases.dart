@@ -377,17 +377,6 @@ void registerDomainModelsAgentCatalogTests() {
           "& 'opencode' --session 'ses_saved'",
         );
 
-        final openCodeContinue = buildAgentResumeCommand(
-          AgentLaunchTool.openCode,
-          '_continue',
-          startInYoloMode: true,
-          windows: true,
-        );
-        expect(
-          decodeEncodedPowerShell(openCodeContinue),
-          r'''$env:OPENCODE_PERMISSION='{"*":"allow"}'; & 'opencode' --auto --continue''',
-        );
-
         expect(
           buildAgentResumeCommand(
             AgentLaunchTool.claudeCode,
@@ -396,15 +385,6 @@ void registerDomainModelsAgentCatalogTests() {
             windows: true,
           ),
           'claude --dangerously-skip-permissions --resume "sess-123"',
-        );
-        expect(
-          buildAgentResumeCommand(
-            AgentLaunchTool.museCode,
-            '_continue',
-            startInYoloMode: true,
-            windows: true,
-          ),
-          'muse --yolo resume --last',
         );
 
         final openCode2Windows = buildAgentResumeCommand(

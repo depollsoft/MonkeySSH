@@ -431,7 +431,6 @@ final class AgentResumeSpec {
     required this.resumeFlag,
     required this.sessionIdArgPatterns,
     this.continueArguments,
-    this.continueResumeArguments,
   });
 
   /// Primary CLI flag or subcommand that accepts a session ID.
@@ -441,11 +440,6 @@ final class AgentResumeSpec {
   /// session in a directory, or `null` when restore only resumes by ID.
   final List<String>? continueArguments;
 
-  /// Optional override used when `buildAgentResumeCommand` receives the
-  /// synthetic `_continue` sentinel on an agent whose [continueArguments] is
-  /// `null` (for example Muse's `resume --last`).
-  final List<String>? continueResumeArguments;
-
   /// Patterns matching a session ID passed on this agent's command line.
   final List<RegExp> sessionIdArgPatterns;
 
@@ -453,15 +447,7 @@ final class AgentResumeSpec {
   List<String> buildArguments(
     String sessionId, {
     required String Function(String) quoteArg,
-  }) {
-    if (sessionId == '_continue') {
-      final continueArgs = continueResumeArguments ?? continueArguments;
-      if (continueArgs != null) {
-        return continueArgs;
-      }
-    }
-    return [resumeFlag, quoteArg(sessionId)];
-  }
+  }) => [resumeFlag, quoteArg(sessionId)];
 
   /// Extracts a session ID from a launch or resume command line, ignoring
   /// flag-like tokens (such as `--last`).
@@ -640,11 +626,6 @@ extension AgentLaunchToolPresentation on AgentLaunchTool {
   /// session discovery.
   String? get discoveredSessionToolName =>
       descriptor.identity.discoveredSessionToolName;
-
-  /// Arguments that make a launch of this tool continue its most recent
-  /// session in the working directory instead of starting a new one; `null`
-  /// when the app only resumes this tool's sessions by id.
-  List<String>? get continueArguments => descriptor.resume.continueArguments;
 
   /// Whether this tool exposes isolated launch profiles.
   bool get supportsLaunchProfiles => descriptor.launchProfile != null;
@@ -1113,7 +1094,6 @@ final _museCodeDescriptor = AgentDescriptor(
   ),
   resume: AgentResumeSpec(
     resumeFlag: 'resume',
-    continueResumeArguments: const ['resume', '--last'],
     sessionIdArgPatterns: [_resumeSubcommandPattern],
   ),
   tmuxThemeRefreshMode: AgentTmuxThemeRefreshMode.none,
