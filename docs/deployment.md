@@ -108,11 +108,57 @@ Private and production builds for both mobile platforms use the same Mac
 helper. Follow [the Developer ID setup](monkeymux-assets.md#enable-developer-id-signing)
 to add its identity to match and enable signing.
 
-### Windows helper signing
+### Desktop downloads
 
-The bundled Windows helpers can be signed with Azure Artifact Signing. Follow
-[the Windows signing setup](monkeymux-assets.md#enable-windows-signing) to
-create the account and enable it.
+Publishing an app release on GitHub starts the desktop builds in `release.yml`.
+They use the same commit, version, build number and signed MonkeyMux payload
+as the store builds. Manual store deployments and the rolling `store-assets`
+release skip desktop packaging. The four x64 downloads are attached to the
+release together with `SHA256SUMS.txt` and `desktop.sigstore.jsonl`.
+
+| Download | Installation |
+| --- | --- |
+| Windows `-setup.exe` | Run the per-user installer. The Start menu entry launches MonkeySSH. |
+| Windows `.zip` | Extract the whole folder to a fresh directory and launch `monkeyssh.exe`. |
+| Linux `.deb` | Install with `sudo apt install ./MonkeySSH-1.2.3-linux-amd64.deb`, using your downloaded filename. |
+| Linux `.AppImage` | Make it executable. With no FUSE, use `--appimage-extract-and-run`. |
+
+Linux builds target Ubuntu 24.04 x86-64. The AppImage bundles Flutter and
+plugins and uses the system GTK 3, libsecret and graphics libraries. An
+unlocked Secret Service provider such as GNOME Keyring is needed for credentials.
+Install and start Avahi for Nearby sync.
+
+#### Signing and verification
+
+The [Windows helper setup](monkeymux-assets.md#enable-windows-signing)
+must be enabled. The desktop signing jobs reuse the helper workflow’s
+authorized environment and Azure Artifact Signing profile. No additional
+client secret is needed. Each signing job handles one executable without
+checking out the source. It checks the timestamp, publisher and Authenticode
+status. The packaging job compares the signed app with the original build
+and uses it for both the ZIP and Inno Setup installer. A second signing job
+signs the resulting installer.
+
+GitHub Actions signs the digests of all four downloads with a Sigstore
+build provenance attestation and verifies it before upload. This also
+covers the DLLs in the ZIP. To verify a download with the GitHub CLI, save
+`desktop.sigstore.jsonl` beside it and substitute the actual tag and filename.
+
+```bash
+gh attestation verify MonkeySSH-1.2.3-linux-x64.AppImage \
+  --bundle desktop.sigstore.jsonl --repo depollsoft/MonkeySSH \
+  --signer-workflow depollsoft/MonkeySSH/.github/workflows/release.yml \
+  --source-ref refs/tags/v1.2.3
+```
+
+A missing package, approval or signature stops the release asset upload.
+The store deployment jobs remain independent. For local packaging tests,
+run `flutter build linux --release --no-tree-shake-icons` followed by
+`bash scripts/package_linux.sh 1.2.3`, or run `flutter build windows
+--release --no-tree-shake-icons` followed by `./scripts/package_windows.ps1
+-Phase stage -Version 1.2.3` and the same command with `-Phase package`.
+Local builds under `build/desktop` are unsigned. The release uses Inno Setup 6
+and the x64 Visual C++ redistributable files from Visual Studio.
 
 ### Android Upload Keystore
 

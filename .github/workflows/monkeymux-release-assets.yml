@@ -4,6 +4,10 @@ name: Package MonkeyMux for distribution
 # arbitrary source refs in build-deploy.yml and never enter this workflow.
 on:
   workflow_call:
+    outputs:
+      windows-environment:
+        description: Windows signing environment authorized for this release
+        value: ${{ jobs.sign-windows.outputs.signing-environment }}
     secrets:
       MATCH_GIT_URL:
         required: true

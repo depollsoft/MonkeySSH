@@ -351,6 +351,57 @@ class DeploymentContractsTest(unittest.TestCase):
             'ubicloud-standard-8',
         )
 
+    def test_desktop_releases_sign_both_windows_stages_and_attest_all_downloads(self):
+        jobs = self.workflows['release.yml']['jobs']
+        build = jobs['build-desktop']
+        self.assertEqual(build['if'], "github.event_name == 'release'")
+        self.assertIn('monkeymux-assets', build['needs'])
+        self.assertEqual({entry['platform'] for entry in build['strategy']['matrix']['include']},
+                         {'windows', 'linux'})
+        flutter = next(step for step in build['steps'] if step.get('uses', '').endswith('/flutter-setup'))
+        self.assertEqual(flutter['with']['flutter-version'], self.workflows['ci.yml']['env']['FLUTTER_VERSION'])
+        for target, previous in [('app', 'build-desktop'), ('setup', 'package-windows')]:
+            job = jobs['sign-windows-' + target]
+            self.assertEqual(job['uses'], './.github/workflows/sign-windows-desktop.yml')
+            self.assertIn(previous, job['needs'])
+            self.assertEqual(job['with']['target'], target)
+            self.assertEqual(job['with']['signing-environment'],
+                             '${{ needs.monkeymux-assets.outputs.windows-environment }}')
+        self.assertIn('sign-windows-app', jobs['package-windows']['needs'])
+        self.assertIn('sign-windows-setup', jobs['attest-desktop']['needs'])
+        self.assertIn('attest-desktop', jobs['upload-release-artifacts']['needs'])
+        self.assertIn('artifacts/desktop/*', jobs['upload-release-artifacts']['steps'][-1]['with']['files'])
+        attest = jobs['attest-desktop']['steps']
+        check = next(step for step in attest if step.get('name') == 'Require all four release packages')
+        with tempfile.TemporaryDirectory() as temp:
+            desktop = Path(temp) / 'desktop'
+            desktop.mkdir()
+            for suffix in ['linux-x64.AppImage', 'linux-amd64.deb', 'windows-x64.zip', 'windows-x64-setup.exe']:
+                (desktop / f'MonkeySSH-1.2.3-{suffix}').write_bytes(b'package')
+            for missing in [None, *desktop.iterdir()]:
+                if missing:
+                    missing.rename(Path(temp) / missing.name)
+                code = subprocess.run(['bash', '-ec', check['run']], cwd=temp,
+                                      env={**os.environ, 'VERSION': '1.2.3'}).returncode
+                self.assertEqual(code == 0, missing is None)
+                if missing:
+                    (Path(temp) / missing.name).rename(missing)
+
+    def test_desktop_signer_runs_without_a_checkout_or_cache(self):
+        job = self.workflows['sign-windows-desktop.yml']['jobs']['sign']
+        self.assertIn("github.event_name == 'release'", job['if'])
+        self.assertIn('windows-signing-review', job['if'])
+        self.assertEqual(job['permissions'], {'id-token': 'write'})
+        actions = [step['uses'].split('@')[0] for step in job['steps'] if 'uses' in step]
+        self.assertEqual(actions, ['actions/download-artifact', 'azure/login',
+                                   'azure/artifact-signing-action', 'actions/upload-artifact'])
+        signer, = [step for step in job['steps'] if step.get('uses', '').startswith('azure/artifact-signing-action@')]
+        self.assertFalse(signer['with']['cache-dependencies'])
+        self.assertEqual(signer['with']['timestamp-digest'], 'SHA256')
+        verify = job['steps'][-2]['run']
+        for field in ['Get-AuthenticodeSignature', 'TimeStamperCertificate', 'PUBLISHER', 'Valid']:
+            self.assertIn(field, verify)
+
     def test_only_distribution_jobs_can_sign_monkeymux(self):
         name = 'monkeymux-release-assets.yml'
         callers = {filename: job for filename, workflow in self.workflows.items()
