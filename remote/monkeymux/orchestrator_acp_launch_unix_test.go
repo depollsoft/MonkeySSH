@@ -109,6 +109,24 @@ func writeOrchestratorLaunchFixture(t *testing.T) (home, adapter, interpreterDir
 	return home, adapter, interpreterDir
 }
 
+// runLaunchInShell runs a bridge command as newRunCommand does, `$SHELL -c`, in
+// the bare environment of an SSH login. It skips the test without that shell.
+func runLaunchInShell(t testing.TB, shell, home, dir, command string) (string, error) {
+	t.Helper()
+	if _, err := os.Stat(shell); err != nil {
+		t.Skipf("%s not installed", shell)
+	}
+	cmd := exec.Command(shell, "-c", command) // nosemgrep
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"HOME=" + home,
+		"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+		"SHELL=" + shell,
+	}
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
 // The MonkeyMux server runs a bridge's command with its own environment, which
 // over SSH is a bare PATH such as /usr/bin:/bin. npm adapters (claude-agent-acp,
 // codex-acp, pi-acp, muse-code-acp) start with `#!/usr/bin/env node`, and node
@@ -126,9 +144,6 @@ func TestOrchestratorAcpPosixLaunchFindsInterpreterFromStartupFiles(t *testing.T
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := os.Stat(tc.shell); err != nil {
-				t.Skipf("%s not installed", tc.shell)
-			}
 			home, adapter, interpreterDir := writeOrchestratorLaunchFixture(t)
 			startup := "export PATH=\"" + interpreterDir + ":$PATH\"\n"
 			if err := os.WriteFile(filepath.Join(home, tc.startupFile), []byte(startup), 0o644); err != nil {
@@ -138,19 +153,11 @@ func TestOrchestratorAcpPosixLaunchFindsInterpreterFromStartupFiles(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			// newRunCommand runs bridge commands as `$SHELL -c`.
-			cmd := exec.Command(tc.shell, "-c", command) // nosemgrep
-			cmd.Dir = home
-			cmd.Env = []string{
-				"HOME=" + home,
-				"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
-				"SHELL=" + tc.shell,
-			}
-			out, err := cmd.CombinedOutput()
+			got, err := runLaunchInShell(t, tc.shell, home, home, command)
 			if err != nil {
-				t.Fatalf("adapter did not start: %v\n%s", err, out)
+				t.Fatalf("adapter did not start: %v\n%s", err, got)
 			}
-			if got, want := strings.TrimSpace(string(out)), "interpreter ran "+adapter; got != want {
+			if want := "interpreter ran " + adapter; got != want {
 				t.Fatalf("output = %q, want %q", got, want)
 			}
 		})
@@ -171,9 +178,6 @@ func TestOrchestratorAcpPosixLaunchKeepsWorkingDirectory(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := os.Stat(tc.shell); err != nil {
-				t.Skipf("%s not installed", tc.shell)
-			}
 			home := t.TempDir()
 			// A name the shell must quote, and macOS temp directories are
 			// symlinks: compare resolved paths.
@@ -188,18 +192,7 @@ func TestOrchestratorAcpPosixLaunchKeepsWorkingDirectory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			run := func(dir string) (string, error) {
-				cmd := exec.Command(tc.shell, "-c", command) // nosemgrep
-				cmd.Dir = dir
-				cmd.Env = []string{
-					"HOME=" + home,
-					"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
-					"SHELL=" + tc.shell,
-				}
-				out, err := cmd.CombinedOutput()
-				return strings.TrimSpace(string(out)), err
-			}
-			got, err := run(project)
+			got, err := runLaunchInShell(t, tc.shell, home, project, command)
 			if err != nil {
 				t.Fatalf("launch failed: %v\n%s", err, got)
 			}
@@ -221,7 +214,7 @@ func TestOrchestratorAcpPosixLaunchKeepsWorkingDirectory(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(home, tc.startupFile), []byte(remove), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if out, err := run(gone); err == nil {
+			if out, err := runLaunchInShell(t, tc.shell, home, gone, command); err == nil {
 				t.Fatalf("launch from a removed directory ran the provider: %q", out)
 			}
 		})
@@ -278,9 +271,6 @@ func TestOrchestratorAcpPosixLaunchSilencesDirectoryChangeHooks(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := os.Stat(tc.shell); err != nil {
-				t.Skipf("%s not installed", tc.shell)
-			}
 			home := t.TempDir()
 			project := filepath.Join(t.TempDir(), "hook project")
 			if err := os.MkdirAll(project, 0o755); err != nil {
@@ -293,22 +283,15 @@ func TestOrchestratorAcpPosixLaunchSilencesDirectoryChangeHooks(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.Command(tc.shell, "-c", command) // nosemgrep
-			cmd.Dir = project
-			cmd.Env = []string{
-				"HOME=" + home,
-				"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
-				"SHELL=" + tc.shell,
-			}
-			out, err := cmd.CombinedOutput()
+			got, err := runLaunchInShell(t, tc.shell, home, project, command)
 			if err != nil {
-				t.Fatalf("launch failed: %v\n%s", err, out)
+				t.Fatalf("launch failed: %v\n%s", err, got)
 			}
 			want, err := filepath.EvalSymlinks(project)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.TrimSpace(string(out)); got != want {
+			if got != want {
 				t.Fatalf("provider output = %q, want clean %q", got, want)
 			}
 		})
