@@ -67,6 +67,31 @@ func mustPushBytes(t *testing.T, value string) []byte {
 	return decoded
 }
 
+// pushTestEvent holds the payload fields that tests check.
+type pushTestEvent struct {
+	V          int      `json:"v"`
+	HostRef    string   `json:"hostRef"`
+	Window     string   `json:"window"`
+	SessionID  string   `json:"sessionId"`
+	BridgeID   string   `json:"bridgeId"`
+	SessionRef string   `json:"acpSessionRef"`
+	Kind       string   `json:"kind"`
+	TS         int64    `json:"ts"`
+	Alert      []string `json:"alert"`
+	Request    bool     `json:"request"`
+	Title      string   `json:"title"`
+}
+
+// openPushEvent decrypts the event that request carries for device.
+func openPushEvent(t *testing.T, device pushTestDevice, request pushTestRequest) pushTestEvent {
+	t.Helper()
+	var event pushTestEvent
+	if err := json.Unmarshal(openPushPayloadForTest(t, device.private, request.Payload), &event); err != nil {
+		t.Fatal(err)
+	}
+	return event
+}
+
 // openPushPayloadForTest is the device side of the payload format, used to
 // check what the host sends.
 func openPushPayloadForTest(t *testing.T, devicePrivate *ecdh.PrivateKey, payload string) []byte {

@@ -13,8 +13,20 @@ func programStatusOsc(body string) string {
 	return "\x1b]7501;" + body + "\x1b\\"
 }
 
-func programStatusText(text string) string {
-	return base64.StdEncoding.EncodeToString([]byte(text))
+// restoreProgramStatusHooks puts the process hooks back after the test, which
+// may replace any of them.
+func restoreProgramStatusHooks(t testing.TB) {
+	t.Helper()
+	owner := programStatusReportOwner
+	resolve := resolveProgramStatusOwner
+	exited := programStatusOwnerExited
+	foreground := programStatusWindowProcessInForeground
+	t.Cleanup(func() {
+		programStatusReportOwner = owner
+		resolveProgramStatusOwner = resolve
+		programStatusOwnerExited = exited
+		programStatusWindowProcessInForeground = foreground
+	})
 }
 
 func TestParseProgramStatusBody(t *testing.T) {
@@ -36,7 +48,7 @@ func TestParseProgramStatusBody(t *testing.T) {
 		{
 			name: "blocked report keeps kind and decodes msg",
 			body: "state=blocked:app=claude-code:kind=permission:msg=" +
-				programStatusText("approve Bash: touch probe2.txt"),
+				oscText("approve Bash: touch probe2.txt"),
 			ok: true,
 			record: programStatusRecord{
 				state: "blocked", kind: "permission", app: "claude-code",
@@ -45,7 +57,7 @@ func TestParseProgramStatusBody(t *testing.T) {
 		},
 		{
 			name:   "child record with title and progress",
-			body:   "state=working:id=build/test:progress=40:title=" + programStatusText("Unit tests"),
+			body:   "state=working:id=build/test:progress=40:title=" + oscText("Unit tests"),
 			ok:     true,
 			id:     "build/test",
 			record: programStatusRecord{state: "working", title: "Unit tests", progress: 40},
@@ -106,7 +118,7 @@ func TestParseProgramStatusBody(t *testing.T) {
 		},
 		{
 			name:   "bidirectional overrides are removed",
-			body:   "state=done:msg=" + programStatusText("a\u202eb\u2066c"),
+			body:   "state=done:msg=" + oscText("a\u202eb\u2066c"),
 			ok:     true,
 			record: programStatusRecord{state: "done", msg: "abc", progress: -1},
 		},
@@ -120,8 +132,8 @@ func TestParseProgramStatusBody(t *testing.T) {
 		{name: "app over 32 bytes", body: "state=working:app=" + strings.Repeat("a", 33)},
 		{name: "invalid base64", body: "state=done:msg=a===:"},
 		{name: "padding on a full quantum", body: "state=done:msg=aGkh="},
-		{name: "control character in msg", body: "state=done:msg=" + programStatusText("a\nb")},
-		{name: "C1 control in title", body: "state=done:title=" + programStatusText("a\u0085b")},
+		{name: "control character in msg", body: "state=done:msg=" + oscText("a\nb")},
+		{name: "C1 control in title", body: "state=done:title=" + oscText("a\u0085b")},
 		{name: "invalid UTF-8", body: "state=done:msg=" + base64.StdEncoding.EncodeToString([]byte{0xff})},
 		{name: "msg over the decoded limit", body: "state=done:msg=" + longMsg},
 		{name: "sequence over 4096 bytes", body: "state=done:" + strings.Repeat("x", 4096)},
@@ -164,7 +176,7 @@ func TestProgramStatusReportsReplaceTheirRecord(t *testing.T) {
 	t.Parallel()
 	window := &muxWindow{}
 	window.observeTerminalMetadataLocked([]byte(programStatusOsc(
-		"state=working:app=deploy:progress=10:msg=" + programStatusText("pushing"),
+		"state=working:app=deploy:progress=10:msg=" + oscText("pushing"),
 	)))
 	window.observeTerminalMetadataLocked([]byte(programStatusOsc("state=working")))
 
@@ -179,8 +191,8 @@ func TestProgramStatusChildrenInheritAppAndClearWithParent(t *testing.T) {
 	window := &muxWindow{}
 	window.observeTerminalMetadataLocked([]byte(
 		programStatusOsc("state=working:app=deploy") +
-			programStatusOsc("state=working:id=us-east:progress=40:title="+programStatusText("us-east")) +
-			programStatusOsc("state=blocked:id=eu-west:kind=permission:msg="+programStatusText("approve prod")) +
+			programStatusOsc("state=working:id=us-east:progress=40:title="+oscText("us-east")) +
+			programStatusOsc("state=blocked:id=eu-west:kind=permission:msg="+oscText("approve prod")) +
 			programStatusOsc("state=working:id=eu-west/canary"),
 	))
 
@@ -290,12 +302,7 @@ func TestProgramStatusResetAppliesInByteOrder(t *testing.T) {
 }
 
 func TestProgramStatusEndsWhenItsSenderExits(t *testing.T) {
-	originalOwner := programStatusReportOwner
-	originalExited := programStatusOwnerExited
-	t.Cleanup(func() {
-		programStatusReportOwner = originalOwner
-		programStatusOwnerExited = originalExited
-	})
+	restoreProgramStatusHooks(t)
 	foreground := 100
 	programStatusReportOwner = func(*muxWindow) int { return foreground }
 	exited := map[int]bool{}
@@ -338,14 +345,7 @@ func TestProgramStatusEndsWhenItsSenderExits(t *testing.T) {
 // Windows reports arrive unattributed; the timer resolves them off the lock
 // to the shell's child and then ends them when it exits.
 func TestProgramStatusAttributesReportsLaterWithoutProcessGroups(t *testing.T) {
-	originalOwner := programStatusReportOwner
-	originalResolve := resolveProgramStatusOwner
-	originalExited := programStatusOwnerExited
-	t.Cleanup(func() {
-		programStatusReportOwner = originalOwner
-		resolveProgramStatusOwner = originalResolve
-		programStatusOwnerExited = originalExited
-	})
+	restoreProgramStatusHooks(t)
 	programStatusReportOwner = func(*muxWindow) int { return programStatusOwnerUnattributed }
 	server := newMuxServer("program-status-windows")
 	window := &muxWindow{id: "@1", name: "pwsh", lastActivity: time.Now()}
@@ -391,12 +391,7 @@ func TestProgramStatusAttributesReportsLaterWithoutProcessGroups(t *testing.T) {
 // it runs, even when it reports nothing (Claude Code clears its status while
 // a job is parked), and stops doing so when it exits or the terminal resets.
 func TestProgramStatusReporterFollowsTheProgram(t *testing.T) {
-	originalOwner := programStatusReportOwner
-	originalExited := programStatusOwnerExited
-	t.Cleanup(func() {
-		programStatusReportOwner = originalOwner
-		programStatusOwnerExited = originalExited
-	})
+	restoreProgramStatusHooks(t)
 	programStatusReportOwner = func(*muxWindow) int { return 100 }
 	exited := map[int]bool{}
 	programStatusOwnerExited = func(owner int) bool { return exited[owner] }
@@ -459,14 +454,7 @@ func TestProgramStatusReporterFollowsTheProgram(t *testing.T) {
 // reports without a lookup and keeps the reporter, also on Windows, where a
 // shell's missing child would mean the sender exited.
 func TestProgramStatusDirectWindowOwnsItsReports(t *testing.T) {
-	originalOwner := programStatusReportOwner
-	originalResolve := resolveProgramStatusOwner
-	originalExited := programStatusOwnerExited
-	t.Cleanup(func() {
-		programStatusReportOwner = originalOwner
-		resolveProgramStatusOwner = originalResolve
-		programStatusOwnerExited = originalExited
-	})
+	restoreProgramStatusHooks(t)
 	programStatusReportOwner = func(*muxWindow) int { return programStatusOwnerUnattributed }
 	resolveProgramStatusOwner = func(int) int {
 		t.Error("a direct window looked up its owner")
@@ -499,16 +487,8 @@ func TestProgramStatusDirectWindowOwnsItsReports(t *testing.T) {
 // does not renew it. On Windows, a reporter the lookup can only attribute to
 // the window process is dropped, and clients are told.
 func TestProgramStatusReporterOwnedByTheWindowProcess(t *testing.T) {
-	originalOwner := programStatusReportOwner
-	originalResolve := resolveProgramStatusOwner
+	restoreProgramStatusHooks(t)
 	originalExited := programStatusOwnerExited
-	originalForeground := programStatusWindowProcessInForeground
-	t.Cleanup(func() {
-		programStatusReportOwner = originalOwner
-		resolveProgramStatusOwner = originalResolve
-		programStatusOwnerExited = originalExited
-		programStatusWindowProcessInForeground = originalForeground
-	})
 	const root = 4000
 	owner := root
 	programStatusReportOwner = func(*muxWindow) int { return owner }
@@ -702,7 +682,7 @@ func TestClaudeCodeProgramStatusSession(t *testing.T) {
 		{"state=done:app=claude-code", `{"state":"done","app":"claude-code"}`},
 		{
 			"state=blocked:app=claude-code:kind=permission:msg=" +
-				programStatusText("approve Bash: touch probe2.txt"),
+				oscText("approve Bash: touch probe2.txt"),
 			`{"state":"blocked","kind":"permission","app":"claude-code","msg":"approve Bash: touch probe2.txt"}`,
 		},
 		{"state=idle:app=claude-code", `{"state":"idle","app":"claude-code"}`},

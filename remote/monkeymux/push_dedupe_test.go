@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"maps"
 	"net/http"
 	"testing"
@@ -406,13 +405,7 @@ func TestPushAlertFromABlockedWindowIsMarkedForTheRequestSlot(t *testing.T) {
 	h.raise("@3", pushKindAlert)
 	marked := map[string]bool{}
 	for _, request := range h.endpoint.received() {
-		var payload struct {
-			Window  string `json:"window"`
-			Request bool   `json:"request"`
-		}
-		if err := json.Unmarshal(openPushPayloadForTest(t, device.private, request.Payload), &payload); err != nil {
-			t.Fatal(err)
-		}
+		payload := openPushEvent(t, device, request)
 		marked[payload.Window] = payload.Request
 	}
 	if want := map[string]bool{"@2": true, "@3": false}; !maps.Equal(marked, want) {

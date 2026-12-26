@@ -238,21 +238,17 @@ func TestPushReceiptCoversTheRequestItNames(t *testing.T) {
 			phone := newPushTestDevice(t, 1)
 			h.register(t, phone)
 			registerTestAttachClient(t, h.server, &recordingConn{}, "phone-client", 80, 24)
-			h.server.mu.Lock()
-			h.server.windows = append(h.server.windows, &muxWindow{id: "@7", nativeAcpBridgeID: pushTestBridgeID})
-			h.server.mu.Unlock()
+			h.addPushStatusWindow("@7", pushTestBridgeID)
 			bridge := newTestAcpBridge()
 			bridge.now = h.clock.Now
-			previous := pushBridgeStatus
-			pushBridgeStatus = func(string) (acpBridgeInfo, error) {
+			stubPushBridgeStatus(t, func(string) (acpBridgeInfo, error) {
 				data, err := json.Marshal(bridge.snapshot())
 				if err != nil {
 					return acpBridgeInfo{}, err
 				}
 				var info acpBridgeInfo
 				return info, json.Unmarshal(data, &info)
-			}
-			t.Cleanup(func() { pushBridgeStatus = previous })
+			})
 
 			raised := map[string]time.Time{}
 			start := h.clock.Now()
@@ -357,17 +353,13 @@ func TestPushDeferredEventIsSentWhenLocalCoverageLapses(t *testing.T) {
 func TestPushLegacyBridgeStatusStillRaisesPendingRequests(t *testing.T) {
 	h := newPushTestHarness(t)
 	h.register(t, newPushTestDevice(t, 1))
-	h.server.mu.Lock()
-	h.server.windows = append(h.server.windows, &muxWindow{id: "@7", nativeAcpBridgeID: pushTestBridgeID})
-	h.server.mu.Unlock()
+	h.addPushStatusWindow("@7", pushTestBridgeID)
 	var raw []byte
-	previous := pushBridgeStatus
-	pushBridgeStatus = func(string) (acpBridgeInfo, error) {
+	stubPushBridgeStatus(t, func(string) (acpBridgeInfo, error) {
 		var info acpBridgeInfo
 		err := json.Unmarshal(raw, &info)
 		return info, err
-	}
-	t.Cleanup(func() { pushBridgeStatus = previous })
+	})
 	// What a bridge from an earlier build reports: one combined count.
 	raw = []byte(`{"id":"` + pushTestBridgeID + `","state":"running","clientCount":0,` +
 		`"pendingRequestCount":1,"inFlightTurnCount":0,"lastActivityUnix":0,` +

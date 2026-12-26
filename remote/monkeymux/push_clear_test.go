@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -55,17 +54,7 @@ func TestPushWindowCloseClearsNotifiedDevicesOnly(t *testing.T) {
 	if clearReq.Collapse == received[0].Collapse {
 		t.Fatalf("clear collapse key %q must differ from update collapse key", clearReq.Collapse)
 	}
-	var payload struct {
-		V         int    `json:"v"`
-		HostRef   string `json:"hostRef"`
-		Window    string `json:"window"`
-		SessionID string `json:"sessionId"`
-		Kind      string `json:"kind"`
-		TS        int64  `json:"ts"`
-	}
-	if err := json.Unmarshal(openPushPayloadForTest(t, notified.private, clearReq.Payload), &payload); err != nil {
-		t.Fatal(err)
-	}
+	payload := openPushEvent(t, notified, clearReq)
 	if payload.V != 1 || payload.HostRef != notified.record.HostRef || payload.Window != "@2" ||
 		payload.SessionID != h.server.session || payload.Kind != pushKindClear ||
 		payload.TS != h.clock.now.Unix() {
@@ -93,14 +82,7 @@ func TestPushWindowCloseCarriesBridgeIDForNativeWindow(t *testing.T) {
 	if len(received) != 2 || received[1].Kind != pushKindClear {
 		t.Fatalf("pushes = %q, want finished,clear", h.kinds())
 	}
-	var payload struct {
-		Window   string `json:"window"`
-		BridgeID string `json:"bridgeId"`
-		Kind     string `json:"kind"`
-	}
-	if err := json.Unmarshal(openPushPayloadForTest(t, device.private, received[1].Payload), &payload); err != nil {
-		t.Fatal(err)
-	}
+	payload := openPushEvent(t, device, received[1])
 	if payload.Window != "@4" || payload.BridgeID != bridgeID || payload.Kind != pushKindClear {
 		t.Fatalf("native clear payload = %+v", payload)
 	}
@@ -261,13 +243,7 @@ func TestPushWindowCloseClearsOriginalHostRefAcrossAliases(t *testing.T) {
 	if received[1].Ticket != aliasB.record.Ticket {
 		t.Fatalf("clear ticket = %q, want latest ticket %q", received[1].Ticket, aliasB.record.Ticket)
 	}
-	var payload struct {
-		HostRef string `json:"hostRef"`
-		TS      int64  `json:"ts"`
-	}
-	if err := json.Unmarshal(openPushPayloadForTest(t, aliasA.private, received[1].Payload), &payload); err != nil {
-		t.Fatal(err)
-	}
+	payload := openPushEvent(t, aliasA, received[1])
 	if payload.HostRef != aliasA.record.HostRef {
 		t.Fatalf("clear hostRef = %q, want original %q", payload.HostRef, aliasA.record.HostRef)
 	}
@@ -342,12 +318,7 @@ func TestPushInFlightFollowUpClearUsesRecordedCloseTimestamp(t *testing.T) {
 	if len(received) != 3 || received[2].Kind != pushKindClear {
 		t.Fatalf("requests = %q, want finished,finished,clear", h.kinds())
 	}
-	var payload struct {
-		TS int64 `json:"ts"`
-	}
-	if err := json.Unmarshal(openPushPayloadForTest(t, device.private, received[2].Payload), &payload); err != nil {
-		t.Fatal(err)
-	}
+	payload := openPushEvent(t, device, received[2])
 	if payload.TS != closeTime.Unix() {
 		t.Fatalf("follow-up clear ts = %d, want close time %d", payload.TS, closeTime.Unix())
 	}

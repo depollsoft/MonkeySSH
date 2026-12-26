@@ -14,35 +14,11 @@ import (
 
 // Regression tests for the round-1 review of PR #965.
 
-func (h *pushTestHarness) registerResult(t *testing.T, device pushTestDevice) controlResponse {
-	t.Helper()
-	return h.control(t, controlMessage{
-		ID:   "r",
-		Type: "push_register",
-		Push: &pushControlRequest{
-			DeviceID:  device.record.DeviceID,
-			Ticket:    device.record.Ticket,
-			PublicKey: device.record.PublicKey,
-			HostRef:   device.record.HostRef,
-		},
-	})
-}
-
 func (h *pushTestHarness) presenceLocal(t *testing.T, device pushTestDevice, clientID string) {
 	t.Helper()
-	response := h.control(t, controlMessage{
-		Type:     "push_presence",
-		ClientID: clientID,
-		Push: &pushControlRequest{
-			DeviceID: device.id,
-			Local:    true,
-			Alerts:   true,
-			Bridges:  []string{"0123456789abcdef0123456789abcde1"},
-		},
+	h.presenceReport(t, device, clientID, pushControlRequest{
+		Local: true, Alerts: true, Bridges: []string{"0123456789abcdef0123456789abcde1"},
 	})
-	if response.Status != "ok" {
-		t.Fatalf("presence response = %+v", response)
-	}
 }
 
 func (h *pushTestHarness) kinds() string {
@@ -116,7 +92,7 @@ func TestPushRejectedTicketAsksTheAppForANewOne(t *testing.T) {
 
 			// A fresh attach that offers the same ticket is refused with a
 			// reason, so the app fetches a new ticket instead of looping.
-			response := h.registerResult(t, phone)
+			response := h.control(t, pushTestRegisterRequest(phone))
 			if response.Type != "push_register_rejected" || response.Push == nil ||
 				response.Push.Result != tc.result {
 				t.Fatalf("stale register response = %+v", response)
@@ -126,7 +102,7 @@ func TestPushRejectedTicketAsksTheAppForANewOne(t *testing.T) {
 			}
 
 			phone.record.Ticket = "v1.k2.fresh"
-			response = h.registerResult(t, phone)
+			response = h.control(t, pushTestRegisterRequest(phone))
 			if response.Type != "push_registered" || response.Push.Result != pushResultRegistered {
 				t.Fatalf("fresh register response = %+v", response)
 			}
@@ -179,16 +155,15 @@ func TestPushPendingPermissionIsRaisedAfterABackoff(t *testing.T) {
 	h.endpoint.headers["Retry-After"] = "60"
 	phone := newPushTestDevice(t, 1)
 	h.register(t, phone)
-	const bridgeID = "0123456789abcdef0123456789abcdef"
-	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: bridgeID}, pushKindPermission, 1, acpBridgeInfo{})
+	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, acpBridgeInfo{})
 	h.notifier.inflight.Wait()
-	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: bridgeID}, pushKindPermission, 1, acpBridgeInfo{})
+	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, acpBridgeInfo{})
 	h.notifier.inflight.Wait()
 	if got := len(h.endpoint.received()); got != 1 {
 		t.Fatalf("sent during backoff: %d", got)
 	}
 	h.clock.Advance(61 * time.Second)
-	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: bridgeID}, pushKindPermission, 1, acpBridgeInfo{})
+	h.server.raisePushAttention("@7", pushNativeChat{BridgeID: pushTestBridgeID}, pushKindPermission, 1, acpBridgeInfo{})
 	h.notifier.inflight.Wait()
 	if got := h.kinds(); got != "permission,permission" {
 		t.Fatalf("rate-limited request was not raised again: %q", got)
@@ -276,10 +251,7 @@ func TestPushTwoSavedHostsOfOneMachineSendOnceAndUnregisterSeparately(t *testing
 	}
 	h.raise("@2", pushKindPermission)
 	requests := h.endpoint.received()
-	var event struct {
-		HostRef string `json:"hostRef"`
-	}
-	_ = json.Unmarshal(openPushPayloadForTest(t, lan.private, requests[len(requests)-1].Payload), &event)
+	event := openPushEvent(t, lan, requests[len(requests)-1])
 	if len(requests) != 2 || event.HostRef != lan.record.HostRef {
 		t.Fatalf("remaining saved host event = %+v (%d sends)", event, len(requests))
 	}
@@ -319,7 +291,7 @@ func TestPushNeverOverwritesANewerStateFile(t *testing.T) {
 	path, _ := pushStatePath()
 	newer := []byte(fmt.Sprintf(`{"version":%d,"devices":[{"future":true}]}`, pushStateSchemaVersion+1))
 	writeTestFile(t, path, string(newer))
-	response := h.registerResult(t, newPushTestDevice(t, 1))
+	response := h.control(t, pushTestRegisterRequest(newPushTestDevice(t, 1)))
 	if response.Status != "error" {
 		t.Fatalf("registered over a newer file: %+v", response)
 	}
@@ -352,23 +324,18 @@ func TestPushAlertQueueNeverBlocksTheReader(t *testing.T) {
 func TestPushBridgeStatusErrorKeepsTheBaseline(t *testing.T) {
 	h := newPushTestHarness(t)
 	h.register(t, newPushTestDevice(t, 1))
-	const bridgeID = "0123456789abcdef0123456789abcdef"
-	h.server.mu.Lock()
-	h.server.windows = append(h.server.windows, &muxWindow{id: "@7", nativeAcpBridgeID: bridgeID})
-	h.server.mu.Unlock()
+	h.addPushStatusWindow("@7", pushTestBridgeID)
 	var mu sync.Mutex
-	status := acpBridgeInfo{ID: bridgeID, StartedAt: 100}
+	status := acpBridgeInfo{ID: pushTestBridgeID, StartedAt: 100}
 	failing := false
-	previous := pushBridgeStatus
-	pushBridgeStatus = func(string) (acpBridgeInfo, error) {
+	stubPushBridgeStatus(t, func(string) (acpBridgeInfo, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if failing {
 			return acpBridgeInfo{}, errors.New("timeout")
 		}
 		return status, nil
-	}
-	t.Cleanup(func() { pushBridgeStatus = previous })
+	})
 	poll := func() {
 		h.server.pollPushBridges()
 		h.notifier.inflight.Wait()

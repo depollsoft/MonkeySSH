@@ -54,6 +54,14 @@ func (h *pushTestHarness) addPushStatusWindow(id string, bridgeID string) {
 	h.server.mu.Unlock()
 }
 
+// stubPushBridgeStatus makes status answer for every native agent bridge.
+func stubPushBridgeStatus(t testing.TB, status func(id string) (acpBridgeInfo, error)) {
+	t.Helper()
+	previous := pushBridgeStatus
+	pushBridgeStatus = status
+	t.Cleanup(func() { pushBridgeStatus = previous })
+}
+
 // reportStatus feeds OSC 7501 reports to a window one at a time, a coalescing
 // window apart, and delivers the pushes each one queues.
 func (h *pushTestHarness) reportStatus(windowID string, reports ...string) {
@@ -86,7 +94,7 @@ func TestPushTerminalAgentTurnsAndPrompts(t *testing.T) {
 	h.registerEvents(t, device, nil)
 	h.addPushStatusWindow("@2", "")
 	prompt := "state=blocked:app=claude-code:kind=permission:msg=" +
-		programStatusText("approve Bash: rm -rf secret-dir")
+		oscText("approve Bash: rm -rf secret-dir")
 	h.reportStatus("@2",
 		"state=idle:app=claude-code",
 		"state=working:app=claude-code",
@@ -279,12 +287,7 @@ func TestPushPayloadNamesTheWindowsTitle(t *testing.T) {
 	if len(requests) != 1 {
 		t.Fatalf("pushes = %d, want 1", len(requests))
 	}
-	var event struct {
-		Title string `json:"title"`
-	}
-	if err := json.Unmarshal(openPushPayloadForTest(t, device.private, requests[0].Payload), &event); err != nil {
-		t.Fatal(err)
-	}
+	event := openPushEvent(t, device, requests[0])
 	if event.Title != "Fix login bug" {
 		t.Fatalf("title = %q, want the window's title", event.Title)
 	}
