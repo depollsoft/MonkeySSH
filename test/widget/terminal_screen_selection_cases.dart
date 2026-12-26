@@ -3268,6 +3268,30 @@ void registerTerminalScreenSelectionTests() {
         }
       });
 
+      test('a leading border separates a URL at a clipped start', () {
+        const url = 'https://example.com/a';
+        for (final border in ['\u2502', '\u2588']) {
+          final text = '$border$url$border';
+          final matches = detectTerminalLinkMatches(text, cutStart: true);
+          expect(
+            resolveTerminalLinkAtTextOffset(matches, 1)?.uri.toString(),
+            url,
+          );
+          expect(
+            resolveTerminalLinkAtTextOffset(
+              matches,
+              url.length,
+            )?.uri.toString(),
+            url,
+          );
+          expect(resolveTerminalLinkAtTextOffset(matches, 0), isNull);
+          expect(
+            resolveTerminalLinkAtTextOffset(matches, url.length + 1),
+            isNull,
+          );
+        }
+      });
+
       test('finds links between borders and blocks', () {
         for (final border in ['│', '█']) {
           final (
@@ -3397,6 +3421,15 @@ void registerTerminalScreenSelectionTests() {
             reason: 'row $row',
           );
         }
+      });
+
+      test('a soft wrap can start the scan on a URL border', () {
+        const url = 'https://example.com/a';
+        final blocks = '\u2588' * 40;
+        final terminal = show(['$blocks\u2502$url\u2502'], width: 40);
+        final clipped = read(terminal, 1, firstRow: 1, firstContextRow: 1);
+        expect(clipped.isWhole, isFalse);
+        expect(clipped.found, contains('$url 1:1 1:${url.length}'));
       });
 
       test('does not take the rest of a path in a wide box for a path', () {

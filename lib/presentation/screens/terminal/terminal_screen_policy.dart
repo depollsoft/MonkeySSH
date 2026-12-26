@@ -3021,10 +3021,13 @@ class TerminalPathRowRangeScan {
       var cutEnd = currentLine.end + 1 < lineCount;
       if (cutEnd && currentLine.end < lastRow) {
         final nextLine = softLineAt(currentLine.end + 1, firstContextRow);
+        // A complete next line that cannot continue a word (for example
+        // a blank row) settles the end even when the start was clipped.
         cutEnd =
-            !_hasCompleteTerminalContinuationContext(currentLine.text) ||
             !nextLine.hasCompleteFirstWord ||
-            _continuesGroup(currentLine, nextLine);
+            (nextLine.canBeContinuation &&
+                (!_hasCompleteTerminalContinuationContext(currentLine.text) ||
+                    _continuesGroup(currentLine, nextLine)));
       }
       return (
         startRow: currentLine.start,
@@ -3384,9 +3387,8 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
 /// Resolves which part of [text] holds only complete paths, or complete
 /// [links], when its first or last word may be a part of a longer one.
 ///
-/// Opening a part of a path would open something else. A border or the padding
-/// inside it doesn't end such a word, since one can go on across it. After that
-/// only a character that no path, or no link, can contain ends it.
+/// A path can continue across a border and its padding. A link can also
+/// continue beyond a trailing border, but a new scheme starts its own link.
 ({int start, int end}) _resolveCompleteTerminalTextRange(
   String text, {
   required bool cutStart,
@@ -3403,7 +3405,10 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
   final length = text.length;
   var start = 0;
   if (cutStart) {
-    while (start < length &&
+    // A URL scheme after a border starts a new link, even if earlier
+    // rows are unread. A path, in contrast, can continue across the gutter.
+    while (!links &&
+        start < length &&
         _isTerminalPathContinuationDecorationCharacter(text[start])) {
       start++;
     }

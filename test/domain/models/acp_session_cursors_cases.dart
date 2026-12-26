@@ -849,6 +849,64 @@ void registerDomainModelsAcpSessionCursorsTests() {
           expect(shown().streamedTerminalOutput, here.output);
         });
 
+        for (final (time, meanwhile) in [
+          ('while the host answers', true),
+          ('after the host has answered', false),
+        ]) {
+          test('when a character of the output ends $time', () {
+            for (var cut = 1; cut < emoji.length; cut++) {
+              builder = AcpTimelineBuilder();
+              _wire(builder, _text('agent_message_chunk', 'a', 'removed'));
+              final order = builder.awaitRewound();
+              void goOn() => _wire(
+                builder,
+                output('term', [...emoji.skip(cut), ...utf8.encode(' on')]),
+              );
+              if (meanwhile) goOn();
+              builder.takeRewound(
+                rest(order, [
+                  (tool('term'), null),
+                  (terminal('term'), null),
+                  (
+                    output('term', [
+                      ...utf8.encode('It is '),
+                      ...emoji.take(cut),
+                    ]),
+                    null,
+                  ),
+                ]),
+              );
+              if (!meanwhile) goOn();
+              final here = builder.snapshot();
+              const whole = 'It is \u{1F600} on';
+              expect(here.terminals['term']!.output, whole);
+              expect(
+                here.entries
+                    .whereType<AcpToolCallEntry>()
+                    .single
+                    .streamedTerminalOutput,
+                whole,
+              );
+            }
+          });
+        }
+
+        test('and knows what the first character lacks', () {
+          final order = builder.awaitRewound();
+          final later = [...emoji.skip(1), ...utf8.encode(' on')];
+          builder.takeRewound(rest(order, [(output('term', later), null)]));
+          final earlier = AcpTimelineBuilder();
+          _wire(earlier, output('term', emoji.sublist(0, 1)));
+          expect(
+            earlier
+                .snapshot()
+                .terminals['term']!
+                .continuedBy(builder.snapshot().terminals['term']!)
+                .output,
+            '\u{1F600} on',
+          );
+        });
+
         test('but not with one that can no longer be stopped', () {
           _wire(builder, {
             'sessionUpdate': 'tool_call_update',

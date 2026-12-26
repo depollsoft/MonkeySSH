@@ -21,6 +21,14 @@ type mcpStdioServerConfig struct {
 	tools        any
 	validTool    func(string) bool
 	call         func(ctx context.Context, callID, tool string, args json.RawMessage) (text string, isError bool)
+	// callConfirm, when set, runs in place of call and receives emit, which
+	// atomically checks cancellation and writes the JSON-RPC response once.
+	callConfirm func(ctx context.Context, callID, tool string, args json.RawMessage, emit func(text string, isError bool) bool) (text string, isError bool)
+}
+
+type mcpActiveCall struct {
+	cancel    context.CancelFunc
+	cancelled bool
 }
 
 // runMcpStdioServer speaks MCP over newline-delimited JSON-RPC until its input
@@ -40,12 +48,37 @@ func runMcpStdioServer(in io.Reader, out io.Writer, cfg mcpStdioServerConfig) er
 		write(id, "error", map[string]any{"code": code, "message": message})
 	}
 
-	ctx, cancelAll := context.WithCancel(context.Background())
 	var callsMu sync.Mutex
-	calls := map[string]context.CancelFunc{}
+	calls := map[string][]*mcpActiveCall{}
+	removeCallLocked := func(key string, target *mcpActiveCall) {
+		entries := calls[key]
+		for i, entry := range entries {
+			if entry == target {
+				entries = slices.Delete(entries, i, i+1)
+				if len(entries) == 0 {
+					delete(calls, key)
+				} else {
+					calls[key] = entries
+				}
+				return
+			}
+		}
+	}
 	var running sync.WaitGroup
-	defer running.Wait()
-	defer cancelAll()
+	defer func() {
+		// Cancel only calls that have not committed to writing a response so an
+		// in-progress stdout write cannot race a fallback wake on EOF shutdown.
+		callsMu.Lock()
+		for key, entries := range calls {
+			for _, entry := range entries {
+				entry.cancelled = true
+				entry.cancel()
+			}
+			delete(calls, key)
+		}
+		callsMu.Unlock()
+		running.Wait()
+	}()
 
 	reader := bufio.NewReaderSize(in, 64*1024)
 	for {
@@ -114,27 +147,68 @@ func runMcpStdioServer(in io.Reader, out io.Writer, cfg mcpStdioServerConfig) er
 				continue
 			}
 			key := string(message.ID)
-			callCtx, cancel := context.WithCancel(ctx)
+			callCtx, cancel := context.WithCancel(context.Background())
+			entry := &mcpActiveCall{cancel: cancel}
 			callsMu.Lock()
-			calls[key] = cancel
+			calls[key] = append(calls[key], entry)
 			callsMu.Unlock()
 			running.Add(1)
 			go func() {
 				defer running.Done()
-				text, isError := cfg.call(callCtx, key, params.Name, params.Arguments)
-				cancelled := callCtx.Err() != nil
-				callsMu.Lock()
-				delete(calls, key)
-				callsMu.Unlock()
-				cancel()
-				if cancelled {
-					// The agent withdrew the request and expects no answer.
-					return
+				defer func() {
+					callsMu.Lock()
+					removeCallLocked(key, entry)
+					callsMu.Unlock()
+					cancel()
+				}()
+				var emitOnce sync.Once
+				emitted := false
+				emit := func(text string, isError bool) bool {
+					wrote := false
+					emitOnce.Do(func() {
+						emitted = true
+						data, err := json.Marshal(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      message.ID,
+							"result": map[string]any{
+								"content": []map[string]any{{"type": "text", "text": text}},
+								"isError": isError,
+							},
+						})
+						if err != nil {
+							return
+						}
+						// Acquire writeMu before checking cancellation so a
+						// request waiting on a blocked stdout stays cancellable.
+						// Removing entry before out.Write also stops EOF
+						// shutdown or a late cancellation from racing an
+						// in-progress write and triggering a duplicate wake.
+						writeMu.Lock()
+						defer writeMu.Unlock()
+						callsMu.Lock()
+						cancelled := entry.cancelled || callCtx.Err() != nil
+						if !cancelled {
+							removeCallLocked(key, entry)
+						}
+						callsMu.Unlock()
+						if cancelled {
+							return
+						}
+						_, err = out.Write(append(data, '\n'))
+						wrote = err == nil
+					})
+					return wrote
 				}
-				write(message.ID, "result", map[string]any{
-					"content": []map[string]any{{"type": "text", "text": text}},
-					"isError": isError,
-				})
+				var text string
+				var isError bool
+				if cfg.callConfirm != nil {
+					text, isError = cfg.callConfirm(callCtx, key, params.Name, params.Arguments, emit)
+				} else {
+					text, isError = cfg.call(callCtx, key, params.Name, params.Arguments)
+				}
+				if !emitted {
+					emit(text, isError)
+				}
 			}()
 		case "notifications/cancelled":
 			var params struct {
@@ -142,11 +216,15 @@ func runMcpStdioServer(in io.Reader, out io.Writer, cfg mcpStdioServerConfig) er
 			}
 			if json.Unmarshal(message.Params, &params) == nil {
 				callsMu.Lock()
-				cancel := calls[string(params.RequestID)]
-				callsMu.Unlock()
-				if cancel != nil {
-					cancel()
+				key := string(params.RequestID)
+				if entries := calls[key]; len(entries) > 0 {
+					delete(calls, key)
+					for _, entry := range entries {
+						entry.cancelled = true
+						entry.cancel()
+					}
 				}
+				callsMu.Unlock()
 			}
 		default:
 			if hasID {
