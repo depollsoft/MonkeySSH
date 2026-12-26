@@ -22,6 +22,9 @@ import '../../helpers/tooltip_finder.dart';
 
 const _home = '/home/demo';
 
+/// How the path of a file that is still being uploaded beside others starts.
+const _staged = '$_home/.monkeyssh-upload-';
+
 /// Flat host tree: files with sizes and folders, plus per-path failures.
 class _HostSftp extends Fake implements SftpClient {
   _HostSftp({Map<String, int>? files, Set<String>? directories})
@@ -55,6 +58,10 @@ class _HostSftp extends Fake implements SftpClient {
 
   @override
   Future<String> absolute(String path) async => _home;
+
+  @override
+  Future<SftpHandsake> get handshake async =>
+      SftpHandsake(3, {'posix-rename@openssh.com': '1'});
 
   /// Holds `stat` for a path until completed, to play a slow server.
   final statGates = <String, Completer<void>>{};
@@ -96,6 +103,15 @@ class _HostSftp extends Fake implements SftpClient {
     final size = files.remove(oldPath) ?? _missing();
     files[newPath] = size;
     renamed.add((oldPath, newPath));
+  }
+
+  @override
+  Future<void> renameNoReplace(String oldPath, String newPath) async {
+    if (files.containsKey(newPath)) {
+      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+      throw SftpStatusError(SftpStatusCode.failure, 'Failure');
+    }
+    await rename(oldPath, newPath);
   }
 
   @override
@@ -739,7 +755,10 @@ void main() {
           name: 'first.txt',
           bytes: Uint8List.fromList([1, 2, 3, 4]),
         ),
-        AppPlatformFile(name: 'second.txt', bytes: Uint8List.fromList([2])),
+        AppPlatformFile(
+          name: 'second.txt',
+          bytes: Uint8List.fromList([2, 3, 4]),
+        ),
       ];
     final previous = FilePickerPlatform.instance;
     FilePickerPlatform.instance = picker;
@@ -759,8 +778,11 @@ void main() {
     transfers.uploadGate!.complete();
     await tester.pumpAndSettle();
 
-    expect(transfers.uploads, ['$_home/first.txt']);
-    expect(sftp.removed, ['$_home/first.txt']);
+    // Both were under way, and neither had its own name yet.
+    expect(transfers.uploads, hasLength(2));
+    expect(transfers.uploads, everyElement(startsWith(_staged)));
+    expect(sftp.removed, unorderedEquals(transfers.uploads));
+    expect(sftp.files.keys, ['$_home/other.txt']);
     expect(find.text('Upload cancelled'), findsOneWidget);
     expect(findTooltip('Add to folder'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -1252,7 +1274,10 @@ void main() {
     final picker = _Picker()
       ..files = [
         AppPlatformFile(name: 'first.txt', bytes: Uint8List.fromList([1, 2])),
-        AppPlatformFile(name: 'second.txt', bytes: Uint8List.fromList([3])),
+        AppPlatformFile(
+          name: 'second.txt',
+          bytes: Uint8List.fromList([3, 4, 5]),
+        ),
       ];
     final previous = FilePickerPlatform.instance;
     FilePickerPlatform.instance = picker;
@@ -1270,8 +1295,11 @@ void main() {
     transfers.uploadGate!.complete();
     await tester.pumpAndSettle();
 
-    expect(sftp.removed, isEmpty);
-    expect(transfers.uploads, ['$_home/first.txt']);
+    expect(
+      transfers.uploads,
+      unorderedEquals(['$_home/first.txt', startsWith(_staged)]),
+    );
+    expect(sftp.removed, [startsWith(_staged)]);
     expect(find.text('Upload cancelled. Uploaded 1 of 2 files.'), findsOne);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -1545,7 +1573,10 @@ void main() {
             name: 'notes.txt',
             bytes: Uint8List.fromList([1, 2, 3, 4]),
           ),
-          AppPlatformFile(name: 'second.txt', bytes: Uint8List.fromList([5])),
+          AppPlatformFile(
+            name: 'second.txt',
+            bytes: Uint8List.fromList([5, 6, 7]),
+          ),
         ],
     );
     final sftp = _HostSftp(files: {'$_home/notes.txt': 9});
@@ -1565,8 +1596,12 @@ void main() {
     // Opening the file already dropped its old contents, so the new ones
     // are written in full rather than cut short.
     expect(transfers.completedUploads, ['$_home/notes.txt']);
-    expect(transfers.uploads, ['$_home/notes.txt']);
-    expect(sftp.removed, isEmpty);
+    expect(
+      transfers.uploads,
+      unorderedEquals(['$_home/notes.txt', startsWith(_staged)]),
+    );
+    expect(sftp.removed, [startsWith(_staged)]);
+    expect(sftp.files.keys, ['$_home/notes.txt']);
     expect(find.text('Upload cancelled. Uploaded 1 of 2 files.'), findsOne);
     await tester.pumpWidget(const SizedBox.shrink());
   });

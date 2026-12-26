@@ -46,6 +46,10 @@ class InMemorySftpClient extends Fake implements SftpClient {
   /// fails with a generic failure, as plain SFTP v3 rename does.
   bool posixRename = true;
 
+  @override
+  Future<SftpHandsake> get handshake async =>
+      SftpHandsake(3, {if (posixRename) 'posix-rename@openssh.com': '1'});
+
   /// Runs when a rename is refused because its target exists, so a test can
   /// change the host during that round trip.
   void Function(String oldPath, String newPath)? onRefusedRename;

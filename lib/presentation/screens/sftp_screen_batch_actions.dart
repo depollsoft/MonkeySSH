@@ -372,23 +372,11 @@ extension _SftpScreenBatchActions on _SftpScreenState {
     _beginBatch(progress);
     final SftpBatchReport report;
     try {
-      report = await runSftpBatch<RemoteFileSelection>(
-        items: files,
-        nameOf: (file) => file.displayName,
+      report = await moveSftpFiles(
+        sftp: sftp,
+        files: files,
+        destination: destination,
         progress: progress,
-        run: (file, _) async {
-          if (parentSftpPath(file.remotePath) == destination) {
-            throw const SftpBatchItemSkipped('Already in this folder');
-          }
-          final target = joinRemotePath(destination, file.displayName);
-          if (await _remoteEntryExists(sftp, target)) {
-            // posix-rename would replace it, so never rename onto a name.
-            throw const SftpBatchItemFailure(
-              'A file with this name is already here',
-            );
-          }
-          await sftp.rename(file.remotePath, target);
-        },
       );
     } finally {
       _endBatch(progress);
@@ -397,16 +385,6 @@ extension _SftpScreenBatchActions on _SftpScreenState {
     if (!mounted) return;
     await _loadDirectory(_currentPath);
     _reportBatch(report, title: 'Move results', pastVerb: 'Moved');
-  }
-
-  Future<bool> _remoteEntryExists(SftpClient sftp, String remotePath) async {
-    try {
-      await sftp.stat(remotePath, followLink: false);
-      return true;
-    } on SftpStatusError catch (error) {
-      if (error.code == SftpStatusCode.noSuchFile) return false;
-      rethrow;
-    }
   }
 
   Future<void> _downloadSelection() async {

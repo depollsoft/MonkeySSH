@@ -31,6 +31,16 @@ class DistantSftpClient extends Fake implements SftpClient {
   /// failure as a server that ran out of them.
   int? maxOpenFiles;
 
+  /// What this host makes of a path, for one that takes different names for
+  /// the same file. Two paths with the same result are one file.
+  String Function(String path)? fold;
+
+  /// Whether plain renames replace a file, as some servers have them do.
+  bool plainRenameReplaces = false;
+
+  /// Answers plain renames with this error when set.
+  SftpStatusError? plainRenameFailure;
+
   /// Errors by path, for every request that names it.
   final failures = <String, SftpStatusError>{};
 
@@ -60,6 +70,18 @@ class DistantSftpClient extends Fake implements SftpClient {
     if (_lost.isCompleted) return;
     // dartssh2 fails every pending request with this once its channel closes.
     _lost.completeError(SftpAbortError('SFTP channel closed'));
+  }
+
+  /// The name [path] has on the host.
+  String _found(String path) {
+    final fold = this.fold;
+    if (fold == null) return path;
+    final wanted = fold(path);
+    return [
+      ...host.files.keys,
+      ...host.links.keys,
+      ...host.directories,
+    ].firstWhere((known) => fold(known) == wanted, orElse: () => path);
   }
 
   Future<void> _travel() async {
@@ -108,12 +130,15 @@ class DistantSftpClient extends Fake implements SftpClient {
       _request(null, () => host.absolute(path));
 
   @override
+  Future<SftpHandsake> get handshake => host.handshake;
+
+  @override
   Future<SftpFileAttrs> stat(String path, {bool followLink = true}) =>
-      _request(path, () => host.stat(path, followLink: followLink));
+      _request(path, () => host.stat(_found(path), followLink: followLink));
 
   @override
   Future<void> setStat(String path, SftpFileAttrs attrs) =>
-      _request(path, () => host.setStat(path, attrs));
+      _request(path, () => host.setStat(_found(path), attrs));
 
   @override
   Future<void> mkdir(String path, [SftpFileAttrs? attrs]) =>
@@ -125,15 +150,21 @@ class DistantSftpClient extends Fake implements SftpClient {
 
   @override
   Future<void> remove(String filename) =>
-      _request(filename, () => host.remove(filename));
+      _request(filename, () => host.remove(_found(filename)));
 
   @override
   Future<void> rename(String oldPath, String newPath) =>
-      _request(oldPath, () => host.rename(oldPath, newPath));
+      _request(oldPath, () => host.rename(_found(oldPath), _found(newPath)));
 
   @override
   Future<void> renameNoReplace(String oldPath, String newPath) =>
-      _request(oldPath, () => host.renameNoReplace(oldPath, newPath));
+      _request(oldPath, () {
+        // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+        if (plainRenameFailure case final failure?) throw failure;
+        return plainRenameReplaces
+            ? host.rename(_found(oldPath), _found(newPath))
+            : host.renameNoReplace(_found(oldPath), _found(newPath));
+      });
 
   @override
   Future<SftpFile> open(
@@ -144,10 +175,10 @@ class DistantSftpClient extends Fake implements SftpClient {
       // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw SftpStatusError(SftpStatusCode.failure, 'Failure');
     }
-    final file = await host.open(path, mode: mode);
+    final file = await host.open(_found(path), mode: mode);
     openFiles++;
     mostOpenFiles = max(mostOpenFiles, openFiles);
-    return _DistantSftpFile(this, path, file);
+    return _DistantSftpFile(this, _found(path), file);
   });
 }
 

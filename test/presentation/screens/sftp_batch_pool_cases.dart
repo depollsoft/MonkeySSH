@@ -1,12 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/services/remote_file_service.dart';
+import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/screens/sftp_batch_operations.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_logic.dart';
 import 'package:path/path.dart' as p;
@@ -89,6 +92,22 @@ class _GatedBatch {
 }
 
 final _refusal = SftpStatusError(SftpStatusCode.failure, 'Failure');
+
+/// File names as macOS compares them: neither case nor the encoding of an
+/// accented letter matters, nor characters nobody can see.
+String _foldLikeMacOs(String path) => path
+    .toLowerCase()
+    .replaceAll('e\u0301', '\u00e9')
+    .replaceAll('\u200d', '')
+    .replaceAll('\u212a', 'k');
+
+/// Lets time pass until [work] is done and returns how much that was.
+Duration _timeFor(Future<void> Function() work) => fakeAsync((clock) {
+  Duration? took;
+  unawaited(work().then((_) => took = clock.elapsed));
+  clock.elapse(const Duration(minutes: 5));
+  return took!;
+});
 
 /// Registers tests of batches that work on several files at once.
 void registerPresentationScreensSftpBatchPoolTests() {
@@ -454,6 +473,553 @@ void registerPresentationScreensSftpBatchPoolTests() {
         unorderedEquals([for (final e in saved) p.basename(e.file.path)]),
       );
     });
+  });
+
+  group('moveSftpFiles', () {
+    Future<SftpBatchReport> move(
+      DistantSftpClient sftp,
+      List<String> paths, {
+      SftpBatchProgress? progress,
+    }) => moveSftpFiles(
+      sftp: sftp,
+      files: [for (final path in paths) _file(path)],
+      destination: '/to',
+      progress:
+          progress ?? SftpBatchProgress(verb: 'Moving', total: paths.length),
+    );
+
+    InMemorySftpClient hostWith(Iterable<String> paths) {
+      final host = InMemorySftpClient()
+        ..directories.addAll(['/a', '/b', '/to']);
+      for (final path in paths) {
+        host.writeFile(path, utf8.encode(path));
+      }
+      return host;
+    }
+
+    String at(InMemorySftpClient host, String path) =>
+        utf8.decode(host.files[path] ?? const []);
+
+    test('waits for two round trips per sixteen files', () {
+      final paths = [for (var i = 0; i < 100; i++) '/a/$i.txt'];
+      final host = hostWith(paths);
+      final sftp = DistantSftpClient(
+        host,
+        roundTrip: const Duration(milliseconds: 100),
+      );
+      expect(
+        _timeFor(() async {
+          expect((await move(sftp, paths)).allDone, isTrue);
+        }),
+        const Duration(milliseconds: 100 * 2 * 7),
+      );
+      expect(sftp.requests, 200);
+      expect(host.files.keys, everyElement(startsWith('/to/')));
+    });
+
+    for (final replaces in [false, true]) {
+      for (final (first, second) in [
+        ('x.txt', 'x.txt'),
+        ('A.txt', 'a.txt'),
+        ('r\u00e9sum\u00e9.pdf', 're\u0301sume\u0301.pdf'),
+        ('\u212aelvin', 'kelvin'),
+        ('ab', 'a\u200db'),
+      ]) {
+        test('keeps both of two files the host gives one name '
+            '($first and $second, plain renames '
+            '${replaces ? 'replace' : 'refuse'})', () async {
+          final host = hostWith(['/a/$first', '/a/other', '/b/$second']);
+          final sftp = DistantSftpClient(host)
+            ..fold = _foldLikeMacOs
+            ..plainRenameReplaces = replaces;
+          final report = await move(sftp, [
+            '/a/$first',
+            '/a/other',
+            '/b/$second',
+          ]);
+
+          expect(_results(report), [
+            '$first: done',
+            'other: done',
+            '$second: failed A file with this name is already here',
+          ]);
+          expect(at(host, '/to/$first'), '/a/$first');
+          expect(at(host, '/b/$second'), '/b/$second');
+          expect(host.files, hasLength(3));
+        });
+      }
+    }
+
+    test('a name that only the server takes for the same is refused', () async {
+      // The app cannot know what a host makes of names; the server does.
+      final host = hostWith(['/a/colour', '/b/color']);
+      final sftp = DistantSftpClient(host)
+        ..fold = (path) => path.replaceAll('ou', 'o');
+      expect(_results(await move(sftp, ['/a/colour', '/b/color'])), [
+        'colour: done',
+        'color: failed A file with this name is already here',
+      ]);
+      expect(at(host, '/to/colour'), '/a/colour');
+      expect(at(host, '/b/color'), '/b/color');
+    });
+
+    test('works on servers that cannot rename without replacing', () async {
+      final paths = [for (var i = 0; i < 40; i++) '/a/$i.txt'];
+      for (final code in [
+        SftpStatusCode.permissionDenied,
+        SftpStatusCode.opUnsupported,
+      ]) {
+        final host = hostWith([...paths, '/to/7.txt']);
+        final sftp = DistantSftpClient(host)
+          ..plainRenameFailure = SftpStatusError(code, 'refused');
+        final report = await move(sftp, paths);
+        expect(report.doneCount, 39);
+        expect(
+          report.results[7].detail,
+          'A file with this name is already here',
+        );
+        expect(at(host, '/to/7.txt'), '/to/7.txt');
+        expect(host.files.keys.where((p) => p.startsWith('/a/')), ['/a/7.txt']);
+        // Two requests each, and two more for those that were refused before
+        // the batch went back to one at a time.
+        expect(sftp.requests, lessThanOrEqualTo(40 * 2 + 2 * 31));
+      }
+    });
+  });
+
+  test('random moves end like one file at a time and lose nothing', () async {
+    const names = [
+      'x.txt',
+      'X.txt',
+      'caf\u00e9 1',
+      'cafe\u0301 1',
+      'caf\u00e9 2',
+      'k',
+      '\u212a',
+      '\u5199\u771f.jpg',
+      '\u753b\u50cf.jpg',
+      'LONGNA~1.TXT',
+      'y',
+    ];
+    for (var seed = 0; seed < 200; seed++) {
+      final random = Random(seed);
+      final fold = random.nextBool() ? _foldLikeMacOs : null;
+      final replaces = random.nextBool();
+      final posixRename = random.nextInt(4) > 0;
+      // No folder holds two names that the host takes for one.
+      final all = <String, String>{};
+      for (final folder in ['/a', '/b', '/c', '/to']) {
+        for (final name in [...names]..shuffle(random)) {
+          final path = '$folder/$name';
+          if (random.nextInt(folder == '/to' ? 6 : 2) == 0) {
+            all.putIfAbsent(fold?.call(path) ?? path, () => path);
+          }
+        }
+      }
+      final selected = [...all.values]..shuffle(random);
+      if (selected.isEmpty) continue;
+      selected.length = 1 + random.nextInt(selected.length);
+      final failures = {
+        for (final path in selected)
+          if (random.nextInt(12) == 0)
+            // A host that denies having a file in the destination would lose
+            // it one at a time too.
+            path: SftpStatusError(
+              path.startsWith('/to/')
+                  ? 3 + random.nextInt(6)
+                  : 2 + random.nextInt(7),
+              'refused',
+            ),
+      };
+      final cancelAt = random.nextInt(4) == 0 ? random.nextInt(40) : -1;
+      final dropAt = random.nextInt(4) == 0 ? random.nextInt(40) : -1;
+
+      Future<(List<String>, Map<String, String>)> run({
+        required bool parallel,
+      }) async {
+        final host = InMemorySftpClient()
+          ..directories.addAll(['/a', '/b', '/c', '/to'])
+          ..posixRename = posixRename;
+        for (final path in all.values) {
+          host.writeFile(path, utf8.encode(path));
+        }
+        final sftp = DistantSftpClient(host, shuffle: Random(seed))
+          ..fold = fold
+          ..plainRenameReplaces = replaces
+          ..failures.addAll(failures);
+        final progress = SftpBatchProgress(verb: '', total: selected.length);
+        _expectSteadyProgress(progress);
+        if (parallel) {
+          sftp.onRequest = (requests) {
+            if (requests == cancelAt) progress.cancel();
+            if (requests == dropAt) sftp.drop();
+          };
+        }
+        final report = parallel
+            ? await moveSftpFiles(
+                sftp: sftp,
+                files: [for (final path in selected) _file(path)],
+                destination: '/to',
+                progress: progress,
+              )
+            // One at a time, the way it was before.
+            : await runSftpBatch<String>(
+                items: selected,
+                nameOf: p.posix.basename,
+                progress: progress,
+                run: (path, _) async {
+                  if (p.posix.dirname(path) == '/to') {
+                    throw const SftpBatchItemSkipped('Already in this folder');
+                  }
+                  final target = '/to/${p.posix.basename(path)}';
+                  if (await RemoteFileService.exists(sftp, target)) {
+                    throw const SftpBatchItemFailure(
+                      'A file with this name is already here',
+                    );
+                  }
+                  await sftp.rename(path, target);
+                },
+              );
+        // Requests that were under way when the connection dropped.
+        await pumpEventQueue();
+        return (
+          _results(report),
+          host.files.map(
+            (path, content) => MapEntry(path, utf8.decode(content)),
+          ),
+        );
+      }
+
+      final (results, files) = await run(parallel: true)
+          .timeout(const Duration(seconds: 20));
+      // Whatever happens, every file is still there, once.
+      expect(
+        files.values,
+        unorderedEquals(all.values),
+        reason: 'seed $seed: $results',
+      );
+      for (final (index, path) in selected.indexed) {
+        if (results[index].endsWith(': done')) {
+          expect(files, isNot(contains(path)), reason: 'seed $seed: $path');
+        } else if (dropAt < 0) {
+          expect(files[path], path, reason: 'seed $seed: $path');
+        }
+      }
+      if (cancelAt < 0 && dropAt < 0) {
+        final (reference, remaining) = await run(parallel: false);
+        expect(results, reference, reason: 'seed $seed: $selected');
+        expect(files, remaining, reason: 'seed $seed: $selected');
+      }
+    }
+  });
+
+  group('uploadSftpFiles', () {
+    AppPlatformFile local(String name, String content) =>
+        AppPlatformFile(name: name, bytes: utf8.encode(content));
+
+    Future<SftpBatchReport> upload(
+      SftpClient sftp,
+      List<AppPlatformFile> files, {
+      SftpBatchProgress? progress,
+      int width = sftpBatchWidth,
+    }) => uploadSftpFiles(
+      sftp: sftp,
+      service: const RemoteFileService(),
+      files: files,
+      destination: '/to',
+      progress:
+          progress ?? SftpBatchProgress(verb: 'Uploading', total: files.length),
+      width: width,
+    );
+
+    InMemorySftpClient emptyHost() =>
+        InMemorySftpClient()..directories.add('/to');
+
+    Map<String, String> contentOf(InMemorySftpClient host) =>
+        host.files.map((path, content) => MapEntry(path, utf8.decode(content)));
+
+    test('waits for seven round trips per sixteen files', () {
+      Duration timeFor({required int width}) {
+        final host = emptyHost();
+        final sftp = DistantSftpClient(
+          host,
+          roundTrip: const Duration(milliseconds: 100),
+        );
+        final took = _timeFor(() async {
+          final report = await upload(sftp, [
+            for (var i = 0; i < 100; i++) local('$i.txt', '$i'),
+          ], width: width);
+          expect(report.allDone, isTrue);
+        });
+        expect(contentOf(host), {
+          for (var i = 0; i < 100; i++) '/to/$i.txt': '$i',
+        });
+        expect(host.modes.values.toSet(), {0x180});
+        return took;
+      }
+
+      expect(timeFor(width: 1), const Duration(milliseconds: 100 * 6 * 100));
+      expect(timeFor(width: 16), const Duration(milliseconds: 100 * 7 * 7));
+    });
+
+    test('the last of several files with one name stays', () async {
+      final host = emptyHost()..writeFile('/to/old.txt', 'old'.codeUnits);
+      final sftp = DistantSftpClient(host)..fold = _foldLikeMacOs;
+      final report = await upload(sftp, [
+        local('x.txt', 'first'),
+        local('old.txt', 'new'),
+        local('X.txt', 'second'),
+        local('caf\u00e9', 'third'),
+        local('x.txt', 'fourth'),
+        local('cafe\u0301', 'fifth'),
+      ]);
+      expect(report.allDone, isTrue);
+      expect(contentOf(host), {
+        '/to/x.txt': 'fourth',
+        '/to/old.txt': 'new',
+        '/to/caf\u00e9': 'fifth',
+      });
+      expect(host.directories, {'/', '/home/demo', '/to'});
+    });
+
+    test('Cancel removes new files and completes replaced ones', () async {
+      final host = emptyHost()..writeFile('/to/old.txt', 'old'.codeUnits);
+      final sftp = DistantSftpClient(host);
+      final progress = SftpBatchProgress(verb: 'Uploading', total: 20);
+      host.afterWrite = (_) => progress.cancel();
+      const size = 3 * _mib ~/ 2;
+      final large = Uint8List(size)..fillRange(0, size, 65);
+      final report = await upload(sftp, [
+        // Several writes each, so that Cancel falls between them.
+        AppPlatformFile(name: 'new.bin', bytes: large),
+        AppPlatformFile(name: 'old.txt', bytes: large),
+        for (var i = 0; i < 18; i++) local('$i.txt', '$i'),
+      ], progress: progress);
+
+      expect(report.cancelled, isTrue);
+      expect(_results(report).take(2), [
+        'new.bin: skipped Cancelled',
+        'old.txt: done',
+      ]);
+      expect(host.files['/to/old.txt'], large);
+      expect(host.files, isNot(contains('/to/new.bin')));
+      for (final (index, result) in report.results.indexed.skip(2)) {
+        expect(
+          contentOf(host)['/to/${index - 2}.txt'],
+          result.outcome == SftpBatchOutcome.done ? '${index - 2}' : isNull,
+        );
+      }
+      expect(host.files.keys, isNot(contains(contains('.monkeyssh-'))));
+      expect(host.directories, {'/', '/home/demo', '/to'});
+    });
+
+    for (final posixRename in [true, false]) {
+      test('a dropped connection leaves no half written file under its name '
+          '(posix-rename: $posixRename)', () async {
+        const size = 200 * 1024;
+        // Every other file is there already.
+        bool existed(int index) => index.isOdd;
+        var mostMissing = 0;
+        for (var dropAt = 1; dropAt < 200; dropAt += 3) {
+          final host = emptyHost()..posixRename = posixRename;
+          for (var i = 0; i < 30; i++) {
+            if (existed(i)) host.writeFile('/to/$i.bin', 'old'.codeUnits);
+          }
+          final sftp = DistantSftpClient(host);
+          sftp.onRequest = (requests) {
+            if (requests == dropAt) sftp.drop();
+          };
+          final report = await upload(sftp, [
+            for (var i = 0; i < 30; i++)
+              AppPlatformFile(name: '$i.bin', bytes: Uint8List(size)),
+          ]).timeout(const Duration(seconds: 20));
+          await pumpEventQueue();
+
+          expect(report.cancelled, isFalse);
+          expect(report.firstError, isA<SftpAbortError>());
+          var missing = 0;
+          for (final (index, result) in report.results.indexed) {
+            final onHost = host.files['/to/$index.bin'];
+            final reason = 'drop at $dropAt, ${result.name}';
+            if (result.outcome == SftpBatchOutcome.done) {
+              expect(onHost, hasLength(size), reason: reason);
+            } else if (onHost != null) {
+              expect(
+                onHost.length,
+                existed(index) ? anyOf(3, size) : size,
+                reason: reason,
+              );
+            } else if (existed(index)) {
+              missing++;
+            }
+          }
+          mostMissing = max(mostMissing, missing);
+        }
+        // Without posix-rename the old file is set aside for a moment, as it
+        // always was, but never more than one.
+        expect(mostMissing, posixRename ? 0 : 1);
+      });
+    }
+
+    test('random uploads end like one file at a time', () async {
+      const names = [
+        'x.txt',
+        'X.txt',
+        'caf\u00e9',
+        'cafe\u0301',
+        '\u5199\u771f 1.jpg',
+        '\u5199\u771f 2.jpg',
+        'k',
+        '\u212a',
+        'a',
+        'b',
+        'c',
+        'd',
+      ];
+      for (var seed = 0; seed < 150; seed++) {
+        final random = Random(seed);
+        final fold = random.nextBool() ? _foldLikeMacOs : null;
+        final posixRename = random.nextBool();
+        final replaces = random.nextBool();
+        final noPlainRename = random.nextInt(4) == 0;
+        final existing = {
+          for (final name in names)
+            if (random.nextInt(4) == 0)
+              fold?.call('/to/$name') ?? '/to/$name': 'old $name',
+        };
+        final files = [
+          for (var i = 0; i < 1 + random.nextInt(24); i++)
+            local(names[random.nextInt(names.length)], 'content $i'),
+        ];
+        final cancelAt = random.nextInt(4) == 0 ? random.nextInt(90) : -1;
+        final dropAt = random.nextInt(4) == 0 ? random.nextInt(90) : -1;
+        final failAt = random.nextInt(4) == 0 ? random.nextInt(90) : -1;
+
+        Future<(List<String>, Map<String, String>)> run({
+          required int width,
+        }) async {
+          final host = emptyHost()..posixRename = posixRename;
+          existing.forEach(
+            (path, text) => host.writeFile(path, utf8.encode(text)),
+          );
+          final sftp = DistantSftpClient(host, shuffle: Random(seed))
+            ..fold = fold
+            ..plainRenameReplaces = replaces
+            ..plainRenameFailure = noPlainRename
+                ? SftpStatusError(SftpStatusCode.permissionDenied, 'refused')
+                : null;
+          final progress = SftpBatchProgress(verb: '', total: files.length);
+          _expectSteadyProgress(progress);
+          if (width > 1) {
+            sftp.onRequest = (requests) {
+              if (requests == cancelAt) progress.cancel();
+              if (requests == dropAt) sftp.drop();
+              host.writeFailure = requests == failAt
+                  ? SftpStatusError(SftpStatusCode.permissionDenied, 'full')
+                  : null;
+            };
+          }
+          final report = await upload(
+            sftp,
+            files,
+            progress: progress,
+            width: width,
+          );
+          await pumpEventQueue();
+          if (dropAt < 0) {
+            // Nothing of the app's own is left behind.
+            expect(host.files.keys, isNot(contains(contains('.monkeyssh-'))));
+            expect(host.directories, {'/', '/home/demo', '/to'});
+          }
+          return (_results(report), contentOf(host));
+        }
+
+        final (results, content) = await run(width: sftpBatchWidth)
+            .timeout(const Duration(seconds: 20));
+        final reason = 'seed $seed: $results';
+        String key(String name) => fold?.call('/to/$name') ?? '/to/$name';
+        final found = content.map(
+          (path, text) => MapEntry(fold?.call(path) ?? path, text),
+        );
+        for (final name in names) {
+          // What may be there: an older file, or the content of one that was
+          // uploaded under this name, never part of one.
+          final tries = [
+            for (final (index, file) in files.indexed)
+              if (key(file.name) == key(name)) index,
+          ];
+          final done = tries.where((i) => results[i].endsWith(': done'));
+          if (dropAt < 0) {
+            expect(
+              found[key(name)],
+              done.isEmpty ? existing[key(name)] : 'content ${done.last}',
+              reason: '$name, $reason',
+            );
+          } else {
+            expect(
+              found[key(name)],
+              anyOf([
+                if (done.isEmpty) existing[key(name)],
+                // Published, but the answer was lost.
+                for (final i in tries)
+                  if (done.isEmpty || i >= done.last) 'content $i',
+                // Set aside to make room for the new one.
+                if (!posixRename) null,
+                // One file by itself is written under its own name.
+                if (files.length == 1 || noPlainRename) '',
+              ]),
+              reason: '$name, $reason',
+            );
+          }
+        }
+        if (cancelAt < 0 && dropAt < 0 && failAt < 0) {
+          final (reference, expected) = await run(width: 1);
+          expect(results, reference, reason: reason);
+          expect(content, expected, reason: reason);
+        }
+      }
+    });
+  });
+
+  test('names that a host may take for the same', () {
+    for (final (first, second) in [
+      ('a.txt', 'a.txt'),
+      ('A.TXT', 'a.txt'),
+      ('caf\u00e9.txt', 'cafe\u0301.txt'),
+      ('CAF\u00c9.txt', 'cafe\u0301.txt'),
+      ('\u212a', 'k'),
+      ('a\u200db', 'ab'),
+      ('a.', 'a'),
+      ('a ', 'a'),
+      ('LONGFI~1.TXT', 'longfilename.txt'),
+      ('\uff11.txt', '1.txt'),
+      ('stra\u00dfe', 'strasse'),
+    ]) {
+      expect(
+        mayBeSameFileName(first, second),
+        isTrue,
+        reason: '$first $second',
+      );
+      expect(
+        mayBeSameFileName(second, first),
+        isTrue,
+        reason: '$first $second',
+      );
+    }
+    for (final (first, second) in [
+      ('a.txt', 'b.txt'),
+      ('IMG_0001.JPG', 'IMG_0002.JPG'),
+      ('a b.txt', 'a_b.txt'),
+      ('caf\u00e9 1.txt', 'cafe\u0301 2.txt'),
+      ('\u5199\u771f 1.jpg', '\u5199\u771f 2.jpg'),
+      ('Screenshot 8.01\u202fPM.png', 'Screenshot 8.02\u202fPM.png'),
+    ]) {
+      expect(
+        mayBeSameFileName(first, second),
+        isFalse,
+        reason: '$first $second',
+      );
+    }
   });
 
   test('random batches end like one file at a time', () async {
