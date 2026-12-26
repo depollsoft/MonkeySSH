@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.359"
+	monkeyMuxVersion                  = "0.1.361"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -701,6 +701,11 @@ type controlMessage struct {
 	// holds. Sent with select_window so the replay can skip re-transmitting
 	// images the client can render from its own cache.
 	HaveImageSignatures map[string]uint32 `json:"haveImageSignatures,omitempty"`
+	// Cached lets list_windows answer at once with the process metadata the
+	// server already has (foreground command, agent, session, version). The
+	// refresh runs after the reply and reports what changed as window_updated,
+	// so only a client that stays connected may ask for it.
+	Cached bool `json:"cached,omitempty"`
 	// ImageIDs lists Kitty protocol image ids (as strings) the client is missing
 	// for the active window: it has drawn placeholder cells that reference them
 	// but never received (or has evicted) their bytes. Sent with request_images
@@ -1081,6 +1086,9 @@ type muxServer struct {
 	// idleShutdownDeferred records that the last window closed while a start
 	// was pending; that start failing re-runs the idle shutdown decision.
 	idleShutdownDeferred bool
+	// superseded is set while a newer server owns this workspace. See
+	// startSupersededCheck.
+	superseded atomic.Bool
 	// nextWindowOrder assigns strictly increasing stable ordering tokens to
 	// windows so overlapping in-place restarts always restore each replacement
 	// to its original relative slot regardless of completion order.
@@ -5241,6 +5249,7 @@ func serveSession(
 	server.startSocketRepublisher()
 	server.startAgentSessionTitleRefresher()
 	server.startPushLoop()
+	server.startSupersededCheck()
 
 	for {
 		conn, err := server.acceptConnection()
@@ -7310,106 +7319,73 @@ func wrapSynchronizedTerminalOutput(prefix []byte, data []byte) []byte {
 	return output
 }
 
-// incompleteTrailingKittyApcStart returns the index in data where an
-// unterminated Kitty APC (`ESC _ G` or C1 `0x9f G`) or a trailing partial APC
-// introducer (`ESC`, `ESC _`, or `0x9f`) begins at the tail, or -1 if data
-// does not end inside one. UTF-8 continuation bytes (such as `0x9f` in `ß`)
-// are never treated as C1 introducers. Scans forward once in O(n).
-func incompleteTrailingKittyApcStart(data []byte, startUtf8Remaining int) int {
-	leadingUtf8Prefix := leadingUtf8ContinuationPrefix(data, startUtf8Remaining)
-	inApc := false
-	apcStart := -1
+// incompleteTrailingSequenceStart returns where the escape sequence or UTF-8
+// character that data ends inside of begins, or -1 if data ends between them.
+// The first startUtf8Remaining bytes may continue an earlier character.
+func incompleteTrailingSequenceStart(data []byte, startUtf8Remaining int) int {
+	parser := terminalOutputParserSnapshot{utf8Remaining: startUtf8Remaining}
+	start := 0
 	for i := 0; i < len(data); i++ {
-		if !inApc {
-			if i < leadingUtf8Prefix && data[i]&0xc0 == 0x80 {
-				continue
-			}
-			if data[i] == '\x1b' {
-				if i+2 < len(data) && data[i+1] == '_' && data[i+2] == 'G' {
-					inApc = true
-					apcStart = i
-					i += 2
-				} else if i == len(data)-1 {
-					return i
-				} else if i == len(data)-2 && data[i+1] == '_' {
-					return i
-				}
-			} else if data[i] == 0x9f && !isUtf8ContinuationAt(data, i) {
-				if i+1 < len(data) && data[i+1] == 'G' {
-					inApc = true
-					apcStart = i
+		if parser.utf8Remaining == 0 {
+			switch parser.state {
+			case terminalOutputParserGround, terminalOutputParserString:
+				// Text and image data can be megabytes long, and printable
+				// ASCII never changes these states.
+				for i < len(data) && data[i] >= 0x20 && data[i] <= 0x7e {
 					i++
-				} else if i == len(data)-1 {
-					return i
+				}
+				if i == len(data) {
+					continue
+				}
+				if data[i] == '\a' && parser.state == terminalOutputParserString {
+					introducer := data[start]
+					if introducer == '\x1b' {
+						introducer = data[start+1]
+					}
+					switch introducer {
+					case 'X', '^', 0x98, 0x9e:
+						// SOS and PM go on through a bell.
+					default:
+						// A bell ends a DCS or APC in the app's terminal.
+						parser.reset()
+						continue
+					}
+				}
+			case terminalOutputParserOscEscape, terminalOutputParserStringEscape:
+				// The app's terminal ends a string at any ESC, and starts a
+				// new sequence there unless the ESC begins its terminator.
+				if data[i] != '\\' {
+					parser.reset()
+					parser.state = terminalOutputParserEscape
+					start = i - 1
 				}
 			}
-			continue
 		}
-		switch data[i] {
-		case 0x18, 0x1a, 0x9c: // CAN, SUB, C1 ST
-			inApc = false
-			apcStart = -1
-		case '\x1b':
-			if i+1 < len(data) {
-				if data[i+1] == '\\' {
-					inApc = false
-					apcStart = -1
-					i++
-				} else {
-					// ESC followed by another byte aborts the APC and starts a
-					// new sequence; reprocess this ESC in ground state.
-					inApc = false
-					apcStart = -1
-					i--
-				}
-			}
+		if parser.isGround() {
+			start = i
 		}
+		parser.observe(data[i : i+1])
 	}
-	if inApc {
-		return apcStart
-	}
-	return -1
-}
-
-// incompleteTrailingUtf8Start returns the index where an incomplete multibyte
-// UTF-8 sequence begins at the tail of data, or -1 if data ends on a complete
-// UTF-8 boundary (or with invalid bytes that cannot be completed).
-func incompleteTrailingUtf8Start(data []byte) int {
-	for back := 1; back <= 3 && back <= len(data); back++ {
-		start := len(data) - back
-		b := data[start]
-		if b&0xc0 == 0x80 {
-			continue
-		}
-		if expected := utf8ContinuationCount(b); expected > 0 && back <= expected {
-			return start
-		}
+	if parser.isGround() {
 		return -1
 	}
-	return -1
+	return start
 }
 
-// wrapSynchronizedTerminalOutputBeforeIncompleteApc wraps prefix and the
-// complete head of data in a synchronized transaction and appends any
-// unterminated trailing Kitty APC or incomplete UTF-8 rune after ESC[?9002l so
-// the end marker is never injected inside an open graphics chunk or rune.
-func wrapSynchronizedTerminalOutputBeforeIncompleteApc(
+// wrapSynchronizedTerminalOutputBeforeIncompleteSequence wraps prefix and the
+// complete head of data in a synchronized transaction. An escape sequence or
+// UTF-8 character that data ends inside of follows ESC[?9002l, which would
+// otherwise cut it in two and show the rest of it as text.
+func wrapSynchronizedTerminalOutputBeforeIncompleteSequence(
 	prefix []byte,
 	data []byte,
 	startUtf8Remaining int,
 ) []byte {
-	splitAt := incompleteTrailingKittyApcStart(data, startUtf8Remaining)
-	if splitAt < 0 {
-		splitAt = incompleteTrailingUtf8Start(data)
-	}
+	splitAt := incompleteTrailingSequenceStart(data, startUtf8Remaining)
 	if splitAt < 0 {
 		return wrapSynchronizedTerminalOutput(prefix, data)
 	}
-	wrapped := wrapSynchronizedTerminalOutput(prefix, data[:splitAt])
-	out := make([]byte, 0, len(wrapped)+len(data)-splitAt)
-	out = append(out, wrapped...)
-	out = append(out, data[splitAt:]...)
-	return out
+	return append(wrapSynchronizedTerminalOutput(prefix, data[:splitAt]), data[splitAt:]...)
 }
 
 func (s *muxServer) retireWindowLocked(window *muxWindow) {
@@ -9984,8 +9960,11 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			Session: s.session,
 		})
 	case "list_windows":
+		cached := request.Cached && client != nil && client.conn != nil
 		respond := func() {
-			s.refreshAllProcessMetadataAndBroadcastChanges()
+			if !cached {
+				s.refreshAllProcessMetadataAndBroadcastChanges()
+			}
 			callerID := ""
 			if request.WindowToken != "" {
 				callerID = s.windowIDForToken(request.WindowToken)
@@ -10006,9 +9985,12 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				Windows:        windows,
 				CallerWindowID: callerID,
 			})
+			if cached && !s.closed {
+				s.triggerBackgroundMetadataRefreshLocked()
+			}
 			s.mu.Unlock()
 		}
-		if client != nil && client.conn != nil {
+		if client != nil && client.conn != nil && !cached {
 			go respond()
 		} else {
 			respond()
@@ -12756,7 +12738,7 @@ func (s *muxServer) resumePausedAttachForwarding(
 	s.mu.Unlock()
 	formatOutput := func(prefix []byte, data []byte) []byte {
 		if !endedAtGround {
-			return wrapSynchronizedTerminalOutputBeforeIncompleteApc(
+			return wrapSynchronizedTerminalOutputBeforeIncompleteSequence(
 				prefix,
 				data,
 				startUtf8Remaining,

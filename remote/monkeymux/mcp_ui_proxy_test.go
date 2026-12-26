@@ -868,7 +868,7 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	token := rewritten.Params.McpServers[0].Args[4]
 
 	// Bad token must be rejected.
-	if err := runMcpStdioProxy(sockPath, "wrong-token", bytes.NewReader(nil), io.Discard, io.Discard); err == nil {
+	if err := runMcpStdioProxy(sockPath, "wrong-token", bytes.NewReader(nil), io.Discard, io.Discard, mcpProxyDrainTimeout); err == nil {
 		t.Fatal("expected unauthorized token to fail")
 	}
 
@@ -877,7 +877,7 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	agentOutReader, agentOutWriter := io.Pipe()
 	proxyErrCh := make(chan error, 1)
 	go func() {
-		proxyErrCh <- runMcpStdioProxy(sockPath, token, agentInReader, agentOutWriter, io.Discard)
+		proxyErrCh <- runMcpStdioProxy(sockPath, token, agentInReader, agentOutWriter, io.Discard, mcpProxyDrainTimeout)
 	}()
 	t.Cleanup(func() {
 		_ = agentInWriter.Close()
@@ -1181,7 +1181,7 @@ func TestMcpUiStdioProxyDeliversTheLastOutputOfAServerThatExits(t *testing.T) {
 			time.Sleep(mcpProxyChildStopGrace + 250*time.Millisecond)
 		}
 		return agentOut.Write(data)
-	}}, io.Discard); err != nil {
+	}}, io.Discard, mcpProxyDrainTimeout); err != nil {
 		t.Fatal(err)
 	}
 	if want := mcpUiLastWords("a", 4000) + "\n" + mcpUiLastWords("b", 1000) + "\n"; agentOut.String() != want {
@@ -1190,9 +1190,6 @@ func TestMcpUiStdioProxyDeliversTheLastOutputOfAServerThatExits(t *testing.T) {
 }
 
 func TestMcpUiStdioProxyEndsWhileAProcessTheServerLeftKeepsWriting(t *testing.T) {
-	previousTimeout := mcpProxyDrainTimeout
-	mcpProxyDrainTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { mcpProxyDrainTimeout = previousTimeout })
 	sockPath, token := wrapMcpUiHelperServer(t, "leaves_chatter")
 
 	agentIn, agentInWriter := io.Pipe()
@@ -1203,7 +1200,7 @@ func TestMcpUiStdioProxyEndsWhileAProcessTheServerLeftKeepsWriting(t *testing.T)
 		proxyErr <- runMcpStdioProxy(sockPath, token, agentIn, auditAcpWriteCloser{write: func(data []byte) (int, error) {
 			hear.Do(func() { close(heard) })
 			return len(data), nil
-		}}, io.Discard)
+		}}, io.Discard, 200*time.Millisecond)
 	}()
 	select {
 	case <-heard:

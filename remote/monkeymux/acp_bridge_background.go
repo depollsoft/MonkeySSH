@@ -22,7 +22,6 @@ const (
 	acpBackgroundMaxFieldChars        = 512
 	acpBackgroundMaxExitedShellIDs    = 16
 	acpBackgroundMaxTerminalIDs       = 8
-	acpBackgroundOutputFileMarker     = "output is being written to:"
 )
 
 var (
@@ -55,6 +54,11 @@ var (
 	)
 	acpIDParenPattern = regexp.MustCompile(
 		`(?i)\((?:id|task|job)\s*[:=]?\s*([A-Za-z0-9_-]+)`,
+	)
+	// Matched by pattern: an index into a lowercased copy can be past the end of
+	// the text, because lowercasing changes the length of some characters.
+	acpBackgroundOutputFilePattern = regexp.MustCompile(
+		`(?i)output is being written to:`,
 	)
 	acpExpiresInPattern = regexp.MustCompile(
 		`(?i)(?:expires|fires|wake\s*up|wakes?\s*up)\s+in\s+(\d+)\s*(ms|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\b`,
@@ -2029,12 +2033,11 @@ func acpBoundedText(text, fallback string) string {
 }
 
 func acpExtractOutputPath(text string) string {
-	lower := strings.ToLower(text)
-	start := strings.Index(lower, acpBackgroundOutputFileMarker)
-	if start < 0 {
+	marker := acpBackgroundOutputFilePattern.FindStringIndex(text)
+	if marker == nil {
 		return ""
 	}
-	rest := strings.TrimLeft(text[start+len(acpBackgroundOutputFileMarker):], " \t")
+	rest := strings.TrimLeft(text[marker[1]:], " \t")
 	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
 		rest = rest[:nl]
 	}

@@ -1,9 +1,12 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
+import 'package:monkeyssh/domain/models/acp_json.dart';
+import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 
@@ -20,6 +23,71 @@ AcpTimeline _run(AcpTimelineBuilder builder, List<AcpSessionUpdate> updates) {
     builder.apply(update);
   }
   return builder.snapshot();
+}
+
+/// A stream of messages and tool updates for the calls `a` and `b`, in full and
+/// as MonkeyMux replays it. Of a run of copies of one card, with no other update
+/// for the call between them, its `acp_replay_cards.go` keeps the first and the
+/// newest, and only the ID of the call in the others.
+({List<AcpJsonMap> full, List<AcpJsonMap> replayed}) _cardStream(
+  Random random,
+) {
+  final full = <AcpJsonMap>[];
+  final replayed = <AcpJsonMap>[];
+  final runs = <String, List<int>>{'a': [], 'b': []};
+  AcpJsonMap text(int step) => {'type': 'text', 'text': 'step $step'};
+  for (var step = 0; step < 60; step++) {
+    final id = random.nextBool() ? 'a' : 'b';
+    AcpJsonMap tool(AcpJsonMap fields, [String kind = 'tool_call_update']) => {
+      'sessionUpdate': kind,
+      'toolCallId': id,
+      ...fields,
+    };
+    final block = {'type': 'content', 'content': text(step)};
+    final card = {
+      'title': 'Title $step',
+      'content': [block],
+    };
+    final kind = random.nextInt(24);
+    final update = switch (kind) {
+      0 => tool({
+        ...card,
+        'kind': 'edit',
+        'status': 'in_progress',
+      }, 'tool_call'),
+      1 => tool({'content': block}, 'tool_call_content_chunk'),
+      2 => tool({'status': random.nextBool() ? 'completed' : 'in_progress'}),
+      3 => tool({
+        'locations': [
+          {'path': '/project/$step.txt'},
+        ],
+      }),
+      4 => tool({
+        ...card,
+        '_meta': {
+          'terminal_output': {'terminal_id': 't', 'data': 'line $step'},
+        },
+      }),
+      < 8 => {
+        'sessionUpdate': random.nextBool()
+            ? 'agent_message_chunk'
+            : 'agent_thought_chunk',
+        if (random.nextBool()) 'messageId': 'm$step',
+        'content': text(step),
+      },
+      _ => tool(card),
+    };
+    if (kind < 5) {
+      runs[id]!.clear();
+    } else if (kind >= 8) {
+      final run = runs[id]!;
+      if (run.length > 1) replayed[run.last] = tool({});
+      run.add(step);
+    }
+    full.add(update);
+    replayed.add(update);
+  }
+  return (full: full, replayed: replayed);
 }
 
 /// Registers tests from acp_timeline_test.dart.
@@ -48,6 +116,49 @@ void registerDomainModelsAcpTimelineTests() {
         ).isLocalPrompt,
         isFalse,
       );
+    });
+
+    test('a replay without superseded card copies ends the same', () {
+      // All the timeline holds, and the paths that decide on permissions.
+      List<Object?> ending(List<AcpJsonMap> updates, AcpTimelineLimits limits) {
+        final tracker = AcpToolCallPathTracker();
+        final builder = AcpTimelineBuilder(
+          limits: limits,
+          clock: () => DateTime(2026),
+        );
+        for (final json in updates) {
+          final update = AcpSessionUpdate.fromJson(json);
+          builder.apply(update);
+          if (update is AcpToolCallUpdate) tracker.observe('s', update);
+          if (update is AcpToolCallContentChunkUpdate) {
+            tracker.observeContentChunk('s', update);
+          }
+        }
+        return [
+          builder.record()!.toJson(),
+          for (final id in ['a', 'b'])
+            if (tracker.lookup('s', id) case final state?)
+              [state.toolKind, state.changedPaths, state.pathsUnknown],
+        ];
+      }
+
+      var emptied = 0;
+      for (var seed = 0; seed < 200; seed++) {
+        final random = Random(seed);
+        final (:full, :replayed) = _cardStream(random);
+        // What the device got before it left, it got in full.
+        final left = random.nextInt(30);
+        final received = [...full.take(left), ...replayed.skip(left)];
+        emptied += received.where((update) => update.length == 2).length;
+        // Four entries make the timeline drop a call and begin it again.
+        final limits = AcpTimelineLimits(maxEntries: seed.isEven ? 2000 : 4);
+        expect(
+          ending(received, limits),
+          ending(full, limits),
+          reason: 'seed $seed',
+        );
+      }
+      expect(emptied, greaterThan(1000));
     });
 
     test(

@@ -45,6 +45,8 @@ const (
 	mcpProxyRPCResponseFrameType = "mcp_proxy_rpc_response"
 	mcpProxyShutdownFrameType    = "mcp_proxy_shutdown"
 
+	mcpProxyDrainTimeout = 5 * time.Second
+
 	mcpUiMaxToolEventResultBytes = 2 * 1024 * 1024
 	mcpUiMaxToolEventArgsBytes   = 256 * 1024
 	mcpUiMaxResourceReadBytes    = 8 * 1024 * 1024
@@ -64,7 +66,6 @@ var (
 	mcpUiToolCallTimeout     = 60 * time.Second
 	mcpProxyDialTimeout      = 5 * time.Second
 	mcpProxyChildStopGrace   = 500 * time.Millisecond
-	mcpProxyDrainTimeout     = 5 * time.Second
 
 	// mcpProxyCommandSpec returns the executable and argv used to wrap a stdio
 	// MCP server. Tests may override it to invoke the test binary helper.
@@ -1304,6 +1305,7 @@ func (b *acpBridge) publishMcpUiToolEvent(event mcpUiToolEventParams) {
 	if err != nil {
 		return
 	}
+	b.keepAllCardCopies()
 	b.publish("output", notif, "", nil)
 }
 
@@ -2648,7 +2650,7 @@ func mcpProxyCommand(args []string) {
 	if fs.NArg() != 0 || strings.TrimSpace(*socketPath) == "" || strings.TrimSpace(*token) == "" {
 		os.Exit(2)
 	}
-	if err := runMcpStdioProxy(*socketPath, *token, os.Stdin, os.Stdout, os.Stderr); err != nil {
+	if err := runMcpStdioProxy(*socketPath, *token, os.Stdin, os.Stdout, os.Stderr, mcpProxyDrainTimeout); err != nil {
 		os.Exit(1)
 	}
 }
@@ -2702,6 +2704,7 @@ func runMcpStdioProxy(
 	agentIn io.Reader,
 	agentOut io.Writer,
 	childStderr io.Writer,
+	drainTimeout time.Duration,
 ) error {
 	conn, err := net.DialTimeout("unix", socketPath, mcpProxyDialTimeout)
 	if err != nil {
@@ -2775,7 +2778,7 @@ func runMcpStdioProxy(
 		// stays silent, the child's last output is through. If it goes on
 		// writing, the end has to come all the same, but later, because an
 		// agent can be slow to take that output.
-		drained := time.Now().Add(mcpProxyDrainTimeout)
+		drained := time.Now().Add(drainTimeout)
 		for {
 			select {
 			case <-childStdoutDone:
