@@ -1398,7 +1398,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
                   'sessionId': 'codex-chat',
                   'availableCommands': [
                     {'name': r'$doit', 'description': 'Do the task'},
-                    {'name': 'configure', 'description': 'Configure the agent'},
+                    {'name': 'model', 'description': 'Change the model'},
                   ],
                 });
               case 'session/prompt':
@@ -1424,7 +1424,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           },
         );
         final wire = env.conn.transports[env.key.bridgeId]!;
-        const control = AcpTextContent('/configure mode');
+        const control = AcpTextContent('/model other');
         await env.mgr.prompt(env.key, const [control]);
         expect(sentPromptBlocks(wire).single, [control.toJson()]);
         const task = AcpTextContent(r'/$doit fix it');
@@ -1543,6 +1543,19 @@ void registerDomainServicesAcpHandoffServiceTests() {
         expect(sentPromptBlocks(wire).last, [next.toJson()]);
       });
 
+      test('unadvertised /help and /model reach Codex as prompts', () async {
+        for (final text in ['/help with the bug', '/model the fix']) {
+          final env = await startWithHandoff(sampleHandoff);
+          final wire = env.conn.transports[env.key.bridgeId]!;
+          final task = AcpTextContent(text);
+          await env.mgr.prompt(env.key, [task]);
+          expect(sentPromptBlocks(wire).single, [
+            AcpTextContent(sampleHandoff.note).toJson(),
+            task.toJson(),
+          ]);
+        }
+      });
+
       test('prepends context on the first task and keeps it across '
           'control commands', () async {
         final env = await startWithHandoff(sampleHandoff);
@@ -1553,7 +1566,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
         );
 
         // A control command goes through as-is and keeps context armed.
-        await env.mgr.prompt(env.key, const [AcpTextContent('/help')]);
+        await env.mgr.prompt(env.key, const [AcpTextContent('/status')]);
         expect(
           env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
           sampleHandoff,
@@ -1573,7 +1586,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
 
         final prompts = sentPromptBlocks(wire);
         expect(prompts, hasLength(3));
-        expect(prompts[0], [const AcpTextContent('/help').toJson()]);
+        expect(prompts[0], [const AcpTextContent('/status').toJson()]);
         expect(prompts[1], [
           AcpTextContent(sampleHandoff.note).toJson(),
           const AcpTextContent('Continue fixing it').toJson(),
@@ -1694,7 +1707,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
 
       test('keeps queued prompts local on shared-queue bridges until pending '
           'handoff context is delivered', () async {
-        Completer<void>? releaseHelp;
+        Completer<void>? releaseStatus;
         final env = await startWithHandoff(
           sampleHandoff,
           sharesQueue: true,
@@ -1702,10 +1715,10 @@ void registerDomainServicesAcpHandoffServiceTests() {
             if (method == 'session/prompt') {
               final blocks = (params['prompt']! as List)
                   .cast<Map<String, Object?>>();
-              if (blocks.length == 1 && blocks.single['text'] == '/help') {
-                releaseHelp = Completer<void>();
+              if (blocks.length == 1 && blocks.single['text'] == '/status') {
+                releaseStatus = Completer<void>();
                 unawaited(
-                  releaseHelp!.future.then((_) {
+                  releaseStatus!.future.then((_) {
                     transport.reply(id, const {'stopReason': 'end_turn'});
                   }),
                 );
@@ -1717,9 +1730,9 @@ void registerDomainServicesAcpHandoffServiceTests() {
         );
         final wire = env.conn.transports[env.key.bridgeId]!;
 
-        // Send /help, then queue the first real prompt while /help is active.
-        final helpFuture = env.mgr.prompt(env.key, const [
-          AcpTextContent('/help'),
+        // Send /status, then queue the first real prompt while /status is active.
+        final statusFuture = env.mgr.prompt(env.key, const [
+          AcpTextContent('/status'),
         ]);
         await _pump();
         final followUpFuture = env.mgr.prompt(env.key, const [
@@ -1735,15 +1748,15 @@ void registerDomainServicesAcpHandoffServiceTests() {
           isEmpty,
         );
 
-        releaseHelp!.complete();
-        await Future.wait([helpFuture, followUpFuture]);
+        releaseStatus!.complete();
+        await Future.wait([statusFuture, followUpFuture]);
 
         expect(
           env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,
           isNull,
         );
         expect(sentPromptBlocks(wire), [
-          [const AcpTextContent('/help').toJson()],
+          [const AcpTextContent('/status').toJson()],
           [
             AcpTextContent(sampleHandoff.note).toJson(),
             const AcpTextContent('Continue fixing it').toJson(),

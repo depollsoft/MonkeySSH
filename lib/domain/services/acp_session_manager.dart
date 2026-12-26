@@ -16950,10 +16950,8 @@ class _SessionController {
   static const _codexCommands = {
     'compact',
     'goal',
-    'help',
     'logout',
     'mcp',
-    'model',
     'plan',
     'rename',
     'review',
