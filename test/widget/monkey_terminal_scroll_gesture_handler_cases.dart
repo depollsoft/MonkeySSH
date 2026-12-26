@@ -1,5 +1,5 @@
 import 'package:fake_async/fake_async.dart';
-// ignore_for_file: implementation_imports, public_member_api_docs
+// ignore_for_file: implementation_imports
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';

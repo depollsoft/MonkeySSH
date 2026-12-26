@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert' show utf8;
 import 'dart:io' show File, gzip;
 

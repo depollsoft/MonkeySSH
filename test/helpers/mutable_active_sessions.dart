@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:monkeyssh/domain/models/acp_native_preview.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_preview.dart';

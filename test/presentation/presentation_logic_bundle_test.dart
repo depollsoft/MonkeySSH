@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'browser/browser_file_picker_cases.dart';
 import 'controllers/acp_composer_controller_cases.dart';
 import 'controllers/acp_composer_draft_persistence_cases.dart';

@@ -1,4 +1,4 @@
-// ignore_for_file: implementation_imports, public_member_api_docs
+// ignore_for_file: implementation_imports
 
 import 'dart:convert';
 import 'dart:io';

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:drift/drift.dart' hide isNull;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';

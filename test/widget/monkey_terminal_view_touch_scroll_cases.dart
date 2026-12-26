@@ -1,6 +1,6 @@
 // fake_async is supplied by flutter_test; dependency manifests are outside this job.
 // ignore: depend_on_referenced_packages
-// ignore_for_file: implementation_imports, public_member_api_docs
+// ignore_for_file: implementation_imports
 
 import 'dart:async';
 

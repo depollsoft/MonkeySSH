@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async' show Completer;
 
 import 'package:flutter_test/flutter_test.dart';

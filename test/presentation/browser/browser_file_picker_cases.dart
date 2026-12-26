@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/presentation/browser/browser_file_picker.dart';

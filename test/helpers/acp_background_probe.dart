@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 /// Synthetic `session/update` payloads shaped like the ones claude-agent-acp
 /// 0.113 sends for background work (recorded with MonkeySSH's client
 /// capabilities), and the display terminal form 0.115 sends instead. Ids and

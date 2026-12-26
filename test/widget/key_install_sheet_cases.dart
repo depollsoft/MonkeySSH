@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:collection/collection.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/drift.dart' show Value;

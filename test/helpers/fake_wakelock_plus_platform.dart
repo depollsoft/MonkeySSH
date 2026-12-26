@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 class FakeWakelockPlusPlatform extends WakelockPlusPlatformInterface {

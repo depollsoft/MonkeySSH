@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 // These packages are supplied by Flutter and flutter_test respectively.

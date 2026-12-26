@@ -1,4 +1,4 @@
-// ignore_for_file: public_member_api_docs, directives_ordering, avoid_redundant_argument_values
+// ignore_for_file: directives_ordering, avoid_redundant_argument_values
 
 import 'dart:async';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;

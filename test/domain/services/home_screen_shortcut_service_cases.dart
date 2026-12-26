@@ -1,4 +1,4 @@
-// ignore_for_file: public_member_api_docs, avoid_redundant_argument_values
+// ignore_for_file: avoid_redundant_argument_values
 
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'acp_attachment_picker_adapters_cases.dart';
 import 'acp_background_activity_cases.dart';
 import 'acp_elicitation_questions_cases.dart';
