@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:dartssh2/dartssh2.dart' show SftpError;
 import 'package:file_picker/file_picker.dart';
@@ -1379,6 +1380,63 @@ void registerTerminalScreenSelectionTests() {
           ).map((p) => p.path),
           ['/Users/me/lib/node_modules/pkg/index.js'],
         );
+      });
+
+      test('finds what trying a path at every character finds', () {
+        const wordStart = '(?<![A-Za-z0-9_.-])';
+        final pattern = terminalFilePathPattern.pattern;
+        expect(pattern, contains(wordStart));
+        final everywhere = RegExp(pattern.replaceAll(wordStart, ''));
+        List<(int, int, String)> find(RegExp pattern, String text) => [
+          for (final match in pattern.allMatches(text))
+            (match.start, match.end, match[0]!),
+        ];
+
+        const parts = [
+          ...['/', '/', '/', './', '../', '~', '~/', 'C:/', r'D:\', r'\\srv\'],
+          ...['lib', 'main.dart', '.git', 'my-file_2', 'v1.2', '..', 'a', '-'],
+          ...['0123456789abcdef', 'eyJhbGciOi.J9-x_y', 'https://', '@2x'],
+          ...['日本語', '🎉', 'é', ':12:5', '(3,4)', '[id]', 'My Files'],
+          ...[
+            ' ',
+            ' ',
+            '"',
+            "'",
+            ',',
+            ':',
+            ';',
+            r'$',
+            '&',
+            '<',
+            '>',
+            '=',
+            '\n',
+          ],
+        ];
+        final random = Random(13);
+        var found = 0;
+        for (var i = 0; i < 20000; i++) {
+          final text = [
+            for (var j = 0; j <= random.nextInt(12); j++)
+              parts[random.nextInt(parts.length)],
+          ].join();
+          // Also from within a word, or between the halves of an emoji.
+          final cut = text.substring(random.nextInt(text.length));
+          final matches = find(terminalFilePathPattern, cut);
+          expect(matches, find(everywhere, cut), reason: cut);
+          found += matches.length;
+        }
+        expect(found, greaterThan(5000));
+      });
+
+      test('reads a long word without a slash once', () {
+        // Trying each character of the word as the start of a path takes many
+        // seconds and then finds nothing at all.
+        final word = 'deadbeef' * 32 * 1024;
+        final matches = detectTerminalFilePathMatches(
+          normalizeTerminalFilePathDetectionText('$word lib/main.dart'),
+        );
+        expect(matches.single.path, 'lib/main.dart');
       });
     });
 
