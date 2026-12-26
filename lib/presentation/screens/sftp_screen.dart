@@ -1627,7 +1627,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       RemoteFileSelection(
         remotePath: joinRemotePath(_currentPath, file.filename),
         displayName: file.filename,
-        sizeBytes: file.attr.size,
+        // A listing gives the length of a link itself, not of the file.
+        sizeBytes: file.attr.isSymbolicLink ? null : file.attr.size,
         mimeType: inferRemoteFileMimeType(file.filename),
       );
 

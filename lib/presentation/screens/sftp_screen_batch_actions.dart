@@ -327,6 +327,7 @@ extension _SftpScreenBatchActions on _SftpScreenState {
         items: files,
         nameOf: (file) => file.displayName,
         progress: progress,
+        width: sftpBatchWidth,
         run: (file, _) => sftp.remove(file.remotePath),
       );
     } finally {
@@ -460,47 +461,16 @@ extension _SftpScreenBatchActions on _SftpScreenState {
 
     Directory? staging;
     var keepStaging = false;
-    final downloaded = <({int index, File file, String displayName})>[];
     try {
       final stagingFolder = staging = await (await getTemporaryDirectory())
           .createTemp('sftp-export-');
-      final downloadProgress = activeProgress!;
-      final report = await runSftpBatch<RemoteFileSelection>(
-        items: files,
+      final (report, downloaded) = await downloadSftpFiles(
+        sftp: sftp,
+        service: remoteFileService,
+        files: files,
         nameOf: resultNameOf,
-        progress: downloadProgress,
-        run: (file, index) async {
-          downloadProgress.start(
-            index,
-            file.displayName,
-            totalBytes: file.sizeBytes,
-          );
-          // Unique, platform-safe names in one folder: same-named files
-          // from two remote folders stay apart (the iOS share sheet and
-          // destination folders identify files by base name), and names
-          // holding `\\` or `:` cannot point outside it.
-          final local = File(
-            freeLocalExportPath(stagingFolder.path, file.displayName),
-          );
-          final cancelToken = RemoteFileDownloadCancelToken();
-          final removeCancel = downloadProgress.onCancel(cancelToken.cancel);
-          try {
-            await remoteFileService.downloadFile(
-              sftp: sftp,
-              remotePath: file.remotePath,
-              localPath: local.path,
-              onProgress: downloadProgress.updateBytes,
-              cancelToken: cancelToken,
-            );
-          } finally {
-            removeCancel();
-          }
-          downloaded.add((
-            index: index,
-            file: local,
-            displayName: file.displayName,
-          ));
-        },
+        folder: stagingFolder,
+        progress: activeProgress!,
       );
       if (report.firstError case final error?) {
         unawaited(

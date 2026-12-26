@@ -118,6 +118,7 @@ class _HostSftp extends Fake implements SftpClient {
 /// Records transfers instead of touching SFTP handles.
 class _TransferService extends RemoteFileService {
   final downloadFailures = <String, Object>{};
+  final downloads = <String>[];
   final uploads = <String>[];
   final completedUploads = <String>[];
   Completer<void>? uploadGate;
@@ -135,6 +136,7 @@ class _TransferService extends RemoteFileService {
     int? maxBytes,
     RemoteFileDownloadCancelToken? cancelToken,
   }) async {
+    downloads.add(remotePath);
     // ignore: only_throw_errors, dartssh2 models protocol errors this way.
     if (downloadFailures[remotePath] case final failure?) throw failure;
     await downloadGate?.future;
@@ -640,6 +642,34 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('several files delete at the same time', (tester) async {
+    final sftp = _HostSftp(
+      files: {'$_home/a.txt': 1, '$_home/b.txt': 2, '$_home/c.txt': 3},
+    );
+    final slow = sftp.removeGates['$_home/a.txt'] = Completer<void>();
+    await _pumpBrowser(
+      tester,
+      _container(sftp, store: MemorySftpBrowserViewStore()),
+    );
+
+    await _selectFiles(tester, ['a.txt', 'b.txt', 'c.txt']);
+    await tester.tap(_barAction('Delete'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+    await tester.pumpAndSettle();
+
+    expect(sftp.removed, ['$_home/b.txt', '$_home/c.txt']);
+    expect(find.text('deleting 3 of 3'), findsOneWidget);
+    // Cancel cannot take back a file that is being deleted.
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
+    await tester.pump();
+    slow.complete();
+    await tester.pumpAndSettle();
+    expect(sftp.removed, hasLength(3));
+    expect(find.text('Deleted 3 files'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('several files download in one action with per-file results', (
     tester,
   ) async {
@@ -676,11 +706,16 @@ void main() {
       platform: TargetPlatform.linux,
     );
 
+    final arrived = transfers.downloadGate = Completer<void>();
     await _selectFiles(tester, ['a.txt', 'b.txt', 'c.txt']);
     await tester.runAsync(() async {
       await tester.tap(_barAction('Download'));
       for (var i = 0; i < 200; i++) {
         await tester.pump();
+        // The host gets every request before the first file arrives.
+        if (transfers.downloads.length == 3 && !arrived.isCompleted) {
+          arrived.complete();
+        }
         if (find.text('Download results').evaluate().isNotEmpty) break;
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
@@ -1252,8 +1287,10 @@ void main() {
       SftpStatusCode.permissionDenied,
       'denied',
     );
+    // Whatever goes wrong with a running file after Cancel, it was cancelled.
     final gate = Completer<void>();
     sftp.removeGates['$_home/b.txt'] = gate;
+    sftp.failures['$_home/b.txt'] = SftpAbortError('SFTP channel closed');
     await _pumpBrowser(
       tester,
       _container(sftp, store: MemorySftpBrowserViewStore()),
@@ -1272,6 +1309,9 @@ void main() {
     expect(find.text('Delete results'), findsOneWidget);
     expect(find.text('Failed: Permission denied'), findsOneWidget);
     expect(find.text('Skipped: Cancelled'), findsOneWidget);
+    expect(sftp.removed, ['$_home/c.txt']);
+    expect(find.text('c.txt'), findsOneWidget);
+    expect(find.text('Done'), findsWidgets);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
