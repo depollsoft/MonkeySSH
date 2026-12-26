@@ -2770,25 +2770,33 @@ func runMcpStdioProxy(
 
 	childStdoutDone := make(chan struct{})
 	childOutput := &timedReader{Reader: childStdout}
+	output := &mcpProxyOutput{pipe: childOutput}
 	childDone := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
 		close(childDone)
-		// A process the child left behind may hold its stdout open. If that
-		// stays silent, the child's last output is through. If it goes on
-		// writing, the end has to come all the same, but later, because an
-		// agent can be slow to take that output.
-		drained := time.Now().Add(drainTimeout)
+		// Separate reading the pipe from delivery after exit. A descendant
+		// may keep writing, but a slow agent must not lose queued replies.
+		drained := make(chan struct{})
+		go func() {
+			defer close(drained)
+			output.drain()
+		}()
+		deadline := time.NewTimer(drainTimeout)
+		defer deadline.Stop()
+		idle := time.NewTicker(mcpProxyChildStopGrace)
+		defer idle.Stop()
 		for {
 			select {
-			case <-childStdoutDone:
-				return
-			case <-time.After(mcpProxyChildStopGrace):
+			case <-drained:
+			case <-deadline.C:
+			case <-idle.C:
+				if childOutput.waited() < mcpProxyChildStopGrace {
+					continue
+				}
 			}
-			if childOutput.waited() >= mcpProxyChildStopGrace || time.Now().After(drained) {
-				_ = childStdout.Close()
-				return
-			}
+			_ = childStdout.Close()
+			return
 		}
 	}()
 
@@ -2905,7 +2913,7 @@ func runMcpStdioProxy(
 	go func() {
 		defer close(childStdoutDone)
 		defer shutdown()
-		reader := bufio.NewReader(childOutput)
+		reader := bufio.NewReader(output)
 		for {
 			line, err := readBoundedProtocolLine(reader, mcpUiMaxProxyFrameBytes)
 			if len(line) > 0 {
@@ -2995,6 +3003,51 @@ func runMcpStdioProxy(
 	<-childStdoutDone
 	<-bridgeDone
 	return nil
+}
+
+// mcpProxyOutput reads directly while the server runs, preserving normal
+// backpressure. After Wait, a single producer takes over the pipe and buffers
+// at most one frame's worth of trailing bytes, independent of agent writes.
+type mcpProxyOutput struct {
+	mu    sync.Mutex
+	pipe  io.Reader
+	ready *sync.Cond
+	tail  bytes.Buffer
+	err   error
+}
+
+func (r *mcpProxyOutput) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ready == nil {
+		return r.pipe.Read(p)
+	}
+	for r.tail.Len() == 0 && r.err == nil {
+		r.ready.Wait()
+	}
+	if r.tail.Len() > 0 {
+		return r.tail.Read(p)
+	}
+	return 0, r.err
+}
+
+func (r *mcpProxyOutput) drain() {
+	r.mu.Lock()
+	r.ready = sync.NewCond(&r.mu)
+	r.mu.Unlock()
+	source := io.LimitReader(r.pipe, mcpUiMaxProxyFrameBytes)
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := source.Read(buf)
+		r.mu.Lock()
+		r.tail.Write(buf[:n])
+		r.err = err
+		r.ready.Signal()
+		r.mu.Unlock()
+		if err != nil {
+			return
+		}
+	}
 }
 
 // timedReader knows how long its current Read has been waiting for data.

@@ -1178,10 +1178,11 @@ func TestMcpUiStdioProxyDeliversTheLastOutputOfAServerThatExits(t *testing.T) {
 	if err := runMcpStdioProxy(sockPath, token, agentIn, auditAcpWriteCloser{write: func(data []byte) (int, error) {
 		if agentOut.Len() == 0 {
 			// The server exits while the agent takes in its first line.
-			time.Sleep(mcpProxyChildStopGrace + 250*time.Millisecond)
+			// Outlast both the drain deadline and the race runtime's exit delay.
+			time.Sleep(2 * time.Second)
 		}
 		return agentOut.Write(data)
-	}}, io.Discard, mcpProxyDrainTimeout); err != nil {
+	}}, io.Discard, 150*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
 	if want := mcpUiLastWords("a", 4000) + "\n" + mcpUiLastWords("b", 1000) + "\n"; agentOut.String() != want {
