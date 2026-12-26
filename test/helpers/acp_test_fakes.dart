@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_writer_lease.dart';
@@ -12,6 +14,7 @@ import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
+import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_telemetry.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
@@ -146,6 +149,37 @@ class FakeAcpTransport implements AcpTransport {
     this.throwWhenClosed = false,
     this.onRequest,
   }) : _incoming = StreamController<List<int>>(sync: sync);
+
+  /// An agent that answers each request with what [answer] returns, or with
+  /// the [AcpRemoteException] it throws. An [unanswered] request gets no
+  /// reply, and waiting for one answer holds nothing else back.
+  FakeAcpTransport.answering(
+    FutureOr<Object?> Function(
+      FakeAcpTransport agent,
+      Object id,
+      String method,
+      Map<String, Object?> params,
+    )
+    answer,
+  ) : this(
+        sync: false,
+        onRequest: (agent, id, method, params) {
+          Future<void> respond() async {
+            try {
+              final result = await answer(agent, id, method, params);
+              if (result != unanswered) agent.reply(id, result);
+            } on AcpRemoteException catch (error) {
+              agent.replyError(id, error.code, error.message, data: error.data);
+            }
+          }
+
+          unawaited(respond());
+          return true;
+        },
+      );
+
+  /// Returned by the callback of [FakeAcpTransport.answering] to not reply.
+  static const unanswered = Object();
 
   /// Capabilities returned in the default `initialize` response.
   Map<String, Object?> agentCapabilities;
@@ -349,17 +383,25 @@ class FakeAcpTransport implements AcpTransport {
       push(<String, Object?>{'jsonrpc': '2.0', 'id': id, 'result': result});
 
   /// Sends a JSON-RPC error response for [id].
-  void replyError(Object? id, int code, String message) =>
+  void replyError(Object? id, int code, String message, {Object? data}) =>
       push(<String, Object?>{
         'jsonrpc': '2.0',
         'id': id,
-        'error': <String, Object?>{'code': code, 'message': message},
+        'error': <String, Object?>{
+          'code': code,
+          'message': message,
+          'data': ?data,
+        },
       });
 
   /// Encodes and enqueues a newline-delimited JSON-RPC frame.
-  void push(Map<String, Object?> message) {
+  void push(Map<String, Object?> message) =>
+      pushText('${jsonEncode(message)}\n');
+
+  /// Enqueues [text] as one read from the network.
+  void pushText(String text) {
     if (closed) return;
-    _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
+    _incoming.add(utf8.encode(text));
   }
 
   @override
@@ -466,6 +508,12 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   /// Transport error controllers created across [connect] calls in order.
   final List<StreamController<MonkeyMuxAcpBridgeException>> errorControllers =
       <StreamController<MonkeyMuxAcpBridgeException>>[];
+
+  /// The sequences each bridge was asked to resume from, in order.
+  final Map<String, List<int>> connectSequences = <String, List<int>>{};
+
+  /// The last sequence each bridge has delivered; 0 when not set.
+  final Map<String, int> deliveredSequences = <String, int>{};
 
   /// `takeOver` flags passed to [connect] in order.
   final List<bool> takeOvers = <bool>[];
@@ -579,6 +627,9 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
     bool takeOver = false,
   }) {
     takeOvers.add(takeOver);
+    connectSequences
+        .putIfAbsent(bridgeId, () => [])
+        .add(lastAcknowledgedSequence);
     final states = StreamController<MonkeyMuxAcpTransportState>.broadcast(
       sync: syncTransportStates,
     );
@@ -597,6 +648,7 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
       transportStates: states.stream,
       transportErrors: errors.stream,
       promptDelivery: promptDelivery,
+      lastDeliveredSequence: () => deliveredSequences[bridgeId] ?? 0,
       sharesQueue: () => sharesQueue,
       sendQueueOp: (op) {
         if (!writesQueueOps) return false;
@@ -632,6 +684,37 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   Future<AcpHostCapabilityBinding?> resolveCapabilityBinding(
     int hostId,
   ) async => capabilityBinding;
+}
+
+/// In-memory [AcpRecentSessionsService].
+class MemoryAcpRecentSessions extends Fake implements AcpRecentSessionsService {
+  /// The recorded sessions, newest first.
+  final List<AcpRecentSessionRef> items = <AcpRecentSessionRef>[];
+
+  /// The session selected last.
+  AcpSessionKey? lastSelected;
+
+  @override
+  Future<List<AcpRecentSessionRef>> list() async => List.of(items);
+
+  @override
+  Future<void> record(AcpRecentSessionRef ref) async {
+    items.removeWhere((e) => e.key == ref.key);
+    items.insert(0, ref);
+  }
+
+  @override
+  Future<void> remove(AcpSessionKey key) async {
+    items.removeWhere((e) => e.key == key);
+  }
+
+  @override
+  Future<AcpSessionKey?> getLastSelected() async => lastSelected;
+
+  @override
+  Future<void> setLastSelected(AcpSessionKey? key) async {
+    lastSelected = key;
+  }
 }
 
 /// Starts a session on host 1 and returns its key.

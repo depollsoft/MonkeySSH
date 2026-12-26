@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
@@ -8,12 +7,14 @@ import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
-import 'package:monkeyssh/domain/services/acp_transport.dart';
 
-final class _ServerTransport implements AcpTransport {
-  final _incoming = StreamController<List<int>>();
-  final requests = <Map<String, Object?>>[];
-  bool closed = false;
+import '../../helpers/acp_test_fakes.dart';
+
+final class _ServerTransport extends RecordingAcpTransport {
+  _ServerTransport() {
+    onWrite = _answer;
+  }
+
   bool advertiseLoad = false;
   bool advertiseLogout = false;
   bool advertiseExtras = false;
@@ -24,67 +25,54 @@ final class _ServerTransport implements AcpTransport {
   Object? heldLoadRequestId;
   Map<String, Object?>? promptResult;
 
-  @override
-  Stream<List<int>> get incoming => _incoming.stream;
-
-  void send(Map<String, Object?> message) {
-    _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
-  }
-
-  @override
-  Future<void> write(List<int> bytes) async {
-    final decoded = jsonDecode(utf8.decode(bytes).trim());
-    final request = (decoded as Map).map(
-      (key, value) => MapEntry(key as String, value),
-    );
-    requests.add(request);
+  Map<String, Object?>? _answer(Map<String, Object?> request) {
     final id = request['id'];
-    if (id == null) return;
+    if (id == null) return null;
+    Map<String, Object?> result(Map<String, Object?> value) => {
+      'jsonrpc': '2.0',
+      'id': id,
+      'result': value,
+    };
     switch (request['method']) {
       case 'initialize':
-        final params = request['params'] as Map;
+        final params = request['params']! as Map;
         final clientInfo = params['clientInfo'] as Map?;
         if (clientInfo?['version'] is! String) {
-          send({
+          return {
             'jsonrpc': '2.0',
             'id': id,
             'error': {'code': -32602, 'message': 'Invalid params'},
-          });
-          return;
+          };
         }
-        send({
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {
-            'protocolVersion': 1,
-            'agentCapabilities': {
-              'loadSession': advertiseLoad,
-              if (advertiseLogout || advertiseExtras)
-                'auth': {
-                  if (advertiseLogout) 'logout': <String, Object?>{},
-                  if (advertiseExtras) 'status': <String, Object?>{},
-                },
-              if (advertiseExtras) 'providers': <String, Object?>{},
-              'sessionCapabilities': {
-                'list': <String, Object?>{},
-                'fork': <String, Object?>{},
-                'resume': <String, Object?>{},
-                'close': <String, Object?>{},
-                'delete': <String, Object?>{},
-                if (advertiseArchive) 'archive': <String, Object?>{},
-                if (advertiseSystemPrompt || advertiseSystemPromptOverride)
-                  'systemPrompt': advertiseSystemPromptOverride
-                      ? <String, Object?>{
-                          'mode': <String, Object?>{
-                            'override': <String, Object?>{},
-                          },
-                        }
-                      : <String, Object?>{},
-                if (advertiseExtras) ...{
-                  'title': <String, Object?>{},
-                  'options': <String, Object?>{},
-                  'status': <String, Object?>{},
-                },
+        return result({
+          'protocolVersion': 1,
+          'agentCapabilities': {
+            'loadSession': advertiseLoad,
+            if (advertiseLogout || advertiseExtras)
+              'auth': {
+                if (advertiseLogout) 'logout': <String, Object?>{},
+                if (advertiseExtras) 'status': <String, Object?>{},
+              },
+            if (advertiseExtras) 'providers': <String, Object?>{},
+            'sessionCapabilities': {
+              'list': <String, Object?>{},
+              'fork': <String, Object?>{},
+              'resume': <String, Object?>{},
+              'close': <String, Object?>{},
+              'delete': <String, Object?>{},
+              if (advertiseArchive) 'archive': <String, Object?>{},
+              if (advertiseSystemPrompt || advertiseSystemPromptOverride)
+                'systemPrompt': advertiseSystemPromptOverride
+                    ? <String, Object?>{
+                        'mode': <String, Object?>{
+                          'override': <String, Object?>{},
+                        },
+                      }
+                    : <String, Object?>{},
+              if (advertiseExtras) ...{
+                'title': <String, Object?>{},
+                'options': <String, Object?>{},
+                'status': <String, Object?>{},
               },
             },
           },
@@ -92,20 +80,14 @@ final class _ServerTransport implements AcpTransport {
       case 'session/load':
         if (holdLoad) {
           heldLoadRequestId = id;
-          return;
+          return null;
         }
-        send({
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {'sessionId': 'session-1'},
-        });
+        return result({'sessionId': 'session-1'});
       case 'session/list':
-        final params = request['params'] as Map;
+        final params = request['params']! as Map;
         final cursor = params['cursor'];
-        send({
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': cursor == null
+        return result(
+          cursor == null
               ? {
                   'sessions': [
                     {
@@ -125,83 +107,60 @@ final class _ServerTransport implements AcpTransport {
                     },
                   ],
                 },
-        });
+        );
       case 'session/set_title':
-        final title = ((request['params'] as Map)['title'] as String).trim();
-        send({
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {'title': title},
-        });
+        final title = ((request['params']! as Map)['title'] as String).trim();
+        return result({'title': title});
       case 'session/status':
-        send({
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {'status': 'evicted_later'},
-        });
+        return result({'status': 'evicted_later'});
       case 'session/options':
-        send({
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {
-            'configOptions': [
-              {
-                'id': 'model',
-                'name': 'Model',
-                'type': 'select',
-                'currentValue': 'm1',
-                'options': [
-                  {'value': 'm1', 'name': 'M1'},
-                ],
-              },
-            ],
-          },
+        return result({
+          'configOptions': [
+            {
+              'id': 'model',
+              'name': 'Model',
+              'type': 'select',
+              'currentValue': 'm1',
+              'options': [
+                {'value': 'm1', 'name': 'M1'},
+              ],
+            },
+          ],
         });
       case 'auth/status':
-        send({
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {
-            'state': 'authenticated',
-            'accounts': [
-              {'label': 'Claude', 'active': true, 'email': 'a@example.com'},
-              {'label': ''},
-            ],
-          },
+        return result({
+          'state': 'authenticated',
+          'accounts': [
+            {'label': 'Claude', 'active': true, 'email': 'a@example.com'},
+            {'label': ''},
+          ],
         });
       case 'providers/list':
-        send({
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {
-            'providers': [
-              {
-                'providerId': 'main',
-                'supported': ['anthropic', 'future_api'],
-                'required': true,
-                'current': {
-                  'apiType': 'anthropic',
-                  'baseUrl': 'https://api.example.com',
-                },
+        return result({
+          'providers': [
+            {
+              'providerId': 'main',
+              'supported': ['anthropic', 'future_api'],
+              'required': true,
+              'current': {
+                'apiType': 'anthropic',
+                'baseUrl': 'https://api.example.com',
               },
-              {
-                'providerId': 'backup',
-                'supported': ['openai'],
-                'required': false,
-                'current': null,
-              },
-            ],
-          },
+            },
+            {
+              'providerId': 'backup',
+              'supported': ['openai'],
+              'required': false,
+              'current': null,
+            },
+          ],
         });
       case 'session/prompt':
-        send({
-          'jsonrpc': '2.0',
-          'id': id,
-          'result':
-              promptResult ?? const <String, Object?>{'stopReason': 'end_turn'},
-        });
+        return result(
+          promptResult ?? const <String, Object?>{'stopReason': 'end_turn'},
+        );
       default:
-        send({'jsonrpc': '2.0', 'id': id, 'result': <String, Object?>{}});
+        return result({});
     }
   }
 
@@ -211,13 +170,6 @@ final class _ServerTransport implements AcpTransport {
       'id': heldLoadRequestId,
       'result': {'sessionId': 'session-1'},
     });
-  }
-
-  @override
-  Future<void> close() async {
-    if (closed) return;
-    closed = true;
-    await _incoming.close();
   }
 }
 
@@ -242,7 +194,7 @@ void registerAcpClientTests() {
       final sessions = [...firstPage.sessions, ...secondPage.sessions];
       expect(secondPage.nextCursor, isNull);
 
-      final initializeRequest = transport.requests.firstWhere(
+      final initializeRequest = transport.messages.firstWhere(
         (request) => request['method'] == 'initialize',
       );
       final initializeParams =
@@ -272,7 +224,7 @@ void registerAcpClientTests() {
         'session-1',
         'session-2',
       ]);
-      final listRequests = transport.requests
+      final listRequests = transport.messages
           .where((request) => request['method'] == 'session/list')
           .toList();
       expect(listRequests, hasLength(2));
@@ -466,8 +418,8 @@ void registerAcpClientTests() {
       await request.respond({
         'outcome': const AcpSelectedPermissionOutcome('allow').toJson(),
       });
-      expect(transport.requests.last['id'], 'permission-1');
-      expect(transport.requests.last['result'], {
+      expect(transport.messages.last['id'], 'permission-1');
+      expect(transport.messages.last['result'], {
         'outcome': {'outcome': 'selected', 'optionId': 'allow'},
       });
       await client.close();
@@ -494,8 +446,8 @@ void registerAcpClientTests() {
         send(i, 'terminal/create');
       }
       await Future<void>.delayed(Duration.zero);
-      expect(transport.requests.single['id'], 200);
-      expect(transport.requests.single['error'], isNotNull);
+      expect(transport.messages.single['id'], 200);
+      expect(transport.messages.single['error'], isNotNull);
       transport.send({
         'jsonrpc': '2.0',
         'method': r'$/cancel_request',
@@ -574,7 +526,7 @@ void registerAcpClientTests() {
         throwsA(isA<AcpUnsupportedCapabilityException>()),
       );
       expect(
-        transport.requests.map((request) => request['method']),
+        transport.messages.map((request) => request['method']),
         isNot(contains('logout')),
       );
       await client.close();
@@ -584,10 +536,10 @@ void registerAcpClientTests() {
       await signedIn.initialize();
       await signedIn.authenticate('agent-login');
       await signedIn.logout();
-      final methods = advertising.requests.map((request) => request['method']);
+      final methods = advertising.messages.map((request) => request['method']);
       expect(methods, containsAllInOrder(['authenticate', 'logout']));
       expect(
-        advertising.requests.firstWhere(
+        advertising.messages.firstWhere(
           (request) => request['method'] == 'authenticate',
         )['params'],
         {'methodId': 'agent-login'},
@@ -607,7 +559,7 @@ void registerAcpClientTests() {
           ),
         );
       await client.logout();
-      expect(transport.requests.map((request) => request['method']), [
+      expect(transport.messages.map((request) => request['method']), [
         'logout',
       ]);
       await client.close();
@@ -671,7 +623,7 @@ void registerAcpClientTests() {
         ),
         throwsA(isA<AcpUnsupportedCapabilityException>()),
       );
-      expect(transport.requests.map((request) => request['method']), [
+      expect(transport.messages.map((request) => request['method']), [
         'initialize',
       ]);
       await client.close();
@@ -725,7 +677,7 @@ void registerAcpClientTests() {
       );
 
       Map<String, Object?> paramsOf(String method) =>
-          transport.requests.lastWhere(
+          transport.messages.lastWhere(
                 (request) => request['method'] == method,
               )['params']!
               as Map<String, Object?>;
@@ -804,7 +756,7 @@ void registerAcpClientTests() {
       await client.archiveSession('session-1');
       await client.unarchiveSession('session-1');
 
-      final listRequests = transport.requests
+      final listRequests = transport.messages
           .where((r) => r['method'] == 'session/list')
           .map((r) => r['params']! as Map<String, Object?>)
           .toList();
@@ -812,11 +764,11 @@ void registerAcpClientTests() {
       expect(listRequests[1]['archived'], 'include');
       expect(listRequests[2]['archived'], 'only');
 
-      final archiveReq = transport.requests.singleWhere(
+      final archiveReq = transport.messages.singleWhere(
         (r) => r['method'] == 'session/archive',
       );
       expect(archiveReq['params'], {'sessionId': 'session-1'});
-      final unarchiveReq = transport.requests.singleWhere(
+      final unarchiveReq = transport.messages.singleWhere(
         (r) => r['method'] == 'session/unarchive',
       );
       expect(unarchiveReq['params'], {'sessionId': 'session-1'});
@@ -854,7 +806,7 @@ void registerAcpClientTests() {
           cwd: '/repo',
           instructions: '   ',
         );
-        final forkReqs = appendTransport.requests
+        final forkReqs = appendTransport.messages
             .where((r) => r['method'] == 'session/fork')
             .map((r) => r['params']! as Map<String, Object?>)
             .toList();
@@ -905,7 +857,7 @@ void registerAcpClientTests() {
           'session/fork',
         ]) {
           final params =
-              overrideTransport.requests.lastWhere(
+              overrideTransport.messages.lastWhere(
                     (r) => r['method'] == method,
                   )['params']!
                   as Map<String, Object?>;

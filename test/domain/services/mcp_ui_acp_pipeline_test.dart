@@ -1,7 +1,3 @@
-import 'dart:async';
-import 'dart:convert';
-import 'dart:typed_data';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
@@ -9,219 +5,67 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/mcp_ui.dart';
-import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
-import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/acp_transport.dart';
-import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
+import '../../helpers/acp_test_fakes.dart';
 import '../../helpers/test_fixtures.dart';
 
-final class _FakeMcpUiTransport implements AcpTransport {
-  final _incoming = StreamController<List<int>>(sync: true);
-  final List<Map<String, Object?>> sentMessages = <Map<String, Object?>>[];
-  final Map<String, Object> pendingPromptIds = <String, Object>{};
-  Map<String, Object?>? readResourceResponse;
-  Map<String, Object?>? callToolResponse;
-  bool holdPrompts = false;
-  int _forkCounter = 0;
-  bool _closed = false;
-
-  @override
-  Stream<List<int>> get incoming => _incoming.stream;
-
-  @override
-  Future<void> write(List<int> bytes) async {
-    if (_closed) return;
-    final line = utf8.decode(bytes).trim();
-    final msg = jsonDecode(line) as Map<String, Object?>;
-    sentMessages.add(msg);
-    final id = msg['id'];
-    final method = msg['method'];
-    if (id == null || method is! String) return;
-    switch (method) {
-      case 'initialize':
-        emit(<String, Object?>{
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {
-            'protocolVersion': 1,
-            'agentCapabilities': {
-              'loadSession': true,
-              'sessionCapabilities': {'fork': const <String, Object?>{}},
-            },
-          },
-        });
-      case 'session/new':
-        emit(<String, Object?>{
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {'sessionId': 'acp-session-1'},
-        });
-      case 'session/fork':
-        _forkCounter++;
-        emit(<String, Object?>{
-          'jsonrpc': '2.0',
-          'id': id,
-          'result': {'sessionId': 'acp-session-fork-$_forkCounter'},
-        });
-      case 'session/prompt':
-        final params = msg['params']! as Map<String, Object?>;
-        final sessionId = params['sessionId']! as String;
-        if (holdPrompts) {
-          pendingPromptIds[sessionId] = id;
-        } else {
-          emit(<String, Object?>{
-            'jsonrpc': '2.0',
-            'id': id,
-            'result': {'stopReason': 'end_turn'},
-          });
-        }
-      case kMcpUiResourcesReadMethod:
-        emit(<String, Object?>{
-          'jsonrpc': '2.0',
-          'id': id,
-          'result':
-              readResourceResponse ??
-              <String, Object?>{
-                'contents': [
-                  {
-                    'uri': (msg['params']! as Map)['uri'],
-                    'mimeType': kMcpUiHtmlMimeType,
-                    'text': '<html><body>Weather App</body></html>',
-                    '_meta': {
-                      'ui': {
-                        'csp': {
-                          'connectDomains': ['https://api.example.com'],
-                        },
+/// An agent whose MCP server holds the weather app. It answers prompts at
+/// once, or with [heldPrompts] notes the request ID by session.
+FakeAcpTransport _weatherAgent({Map<String, Object>? heldPrompts}) =>
+    FakeAcpTransport(
+      agentCapabilities: const {
+        'loadSession': true,
+        'sessionCapabilities': {'fork': <String, Object?>{}},
+      },
+      sessionIdPrefix: 'acp-session-',
+      forkIdPrefix: 'acp-session-fork-',
+      autoReplyPrompt: heldPrompts == null,
+      onRequest: (agent, id, method, params) {
+        switch (method) {
+          case kMcpUiResourcesReadMethod:
+            agent.reply(id, {
+              'contents': [
+                {
+                  'uri': params['uri'],
+                  'mimeType': kMcpUiHtmlMimeType,
+                  'text': '<html><body>Weather App</body></html>',
+                  '_meta': {
+                    'ui': {
+                      'csp': {
+                        'connectDomains': ['https://api.example.com'],
                       },
                     },
                   },
-                ],
-              },
-        });
-      case kMcpUiToolsCallMethod:
-        emit(<String, Object?>{
-          'jsonrpc': '2.0',
-          'id': id,
-          'result':
-              callToolResponse ??
-              <String, Object?>{
-                'content': [
-                  {'type': 'text', 'text': 'refreshed'},
-                ],
-                'structuredContent': {'tempF': 72},
-              },
-        });
-    }
-  }
-
-  void emit(Map<String, Object?> message) {
-    if (_closed) return;
-    _incoming.add(Uint8List.fromList(utf8.encode('${jsonEncode(message)}\n')));
-  }
-
-  @override
-  Future<void> close() async {
-    if (_closed) return;
-    _closed = true;
-    await _incoming.close();
-  }
-}
-
-final class _FakeBridgeConnector implements AcpBridgeConnector {
-  _FakeBridgeConnector(this.transport);
-
-  final _FakeMcpUiTransport transport;
-  final _states = StreamController<MonkeyMuxAcpTransportState>.broadcast();
-  final _errors = StreamController<MonkeyMuxAcpBridgeException>.broadcast();
-
-  @override
-  Future<MonkeyMuxAcpBridgeStartResult> startBridge({
-    required int hostId,
-    required String providerId,
-    required String providerLabel,
-    required List<String> launchArgv,
-    required String cwd,
-    MonkeyMuxInstallConfirmation? confirmInstall,
-    String? resumeSessionId,
-    bool Function()? cancelled,
-  }) async => const MonkeyMuxAcpBridgeStartResult(
-    bridgeId: '0123456789abcdef0123456789abcdef',
-  );
-
-  @override
-  Future<List<MonkeyMuxAcpBridgeMetadata>> listBridges(
-    int hostId, {
-    MonkeyMuxInstallConfirmation? confirmInstall,
-  }) async => const <MonkeyMuxAcpBridgeMetadata>[];
-
-  @override
-  Future<String> resolveWorkingDirectory(
-    int hostId,
-    String cwd, {
-    bool trustAbsolute = false,
-  }) async => cwd;
-
-  @override
-  Future<MonkeyMuxAcpBridgeMetadata> bridgeStatus(
-    int hostId,
-    String bridgeId,
-  ) async => MonkeyMuxAcpBridgeMetadata(
-    id: bridgeId,
-    providerId: AcpBuiltinProviderIds.copilotCli,
-    provider: 'Copilot CLI',
-    commandHash: 'a' * 64,
-    state: MonkeyMuxAcpProviderState.running,
-    clientCount: 1,
-    pendingRequestCount: 0,
-    inFlightTurnCount: 0,
-    lastActivity: DateTime.utc(2026),
-    startedAt: DateTime.utc(2026),
-    nextSequence: 1,
-  );
-
-  @override
-  Future<void> stopBridge(
-    int hostId,
-    String bridgeId, {
-    bool waitForExit = false,
-    bool Function()? cancelled,
-  }) async {}
-
-  @override
-  AcpBridgeSession connect({
-    required int hostId,
-    required String bridgeId,
-    required String providerId,
-    int lastAcknowledgedSequence = 0,
-    bool takeOver = false,
-  }) {
-    final connection = AcpJsonRpcConnection(transport: transport);
-    final client = AcpClient(connection);
-    return AcpBridgeSession(
-      readStatus: () => bridgeStatus(hostId, bridgeId),
-      client: client,
-      transportStates: _states.stream,
-      transportErrors: _errors.stream,
-      onClose: () async {
-        await client.close();
-        await _states.close();
-        await _errors.close();
+                },
+              ],
+            });
+            return true;
+          case kMcpUiToolsCallMethod:
+            agent.reply(id, {
+              'content': [
+                {'type': 'text', 'text': 'refreshed'},
+              ],
+              'structuredContent': {'tempF': 72},
+            });
+            return true;
+          case 'session/prompt':
+            heldPrompts?[params['sessionId']! as String] = id;
+        }
+        return false;
       },
     );
-  }
 
-  @override
-  Future<AcpHostCapabilityBinding?> resolveCapabilityBinding(
-    int hostId,
-  ) async => null;
-}
+FakeAcpBridgeConnector _connectorTo(FakeAcpTransport agent) =>
+    FakeAcpBridgeConnector(
+      listAvailableBridges: false,
+      transportFactory: (_, _, _, {required takeOver}) => agent,
+    );
 
 void main() {
   group('ACP client & capability MCP UI wiring', () {
@@ -245,7 +89,7 @@ void main() {
     });
 
     test('AcpClient streams mcpUiToolEvents and proxies resources_read & tools_call', () async {
-      final transport = _FakeMcpUiTransport();
+      final transport = _weatherAgent();
       final client = AcpClient(AcpJsonRpcConnection(transport: transport));
       addTearDown(client.close);
 
@@ -253,7 +97,7 @@ void main() {
       final sub = client.mcpUiToolEvents.listen(events.add);
       addTearDown(sub.cancel);
 
-      transport.emit(const {
+      transport.push(const {
         'jsonrpc': '2.0',
         'method': kMcpUiToolEventMethod,
         'params': {
@@ -490,8 +334,8 @@ void main() {
     test('wires tool events, resource reads, tool calls, and bounded model contexts', () async {
       final db = openTestDatabase();
       final recentSessions = AcpRecentSessionsService(SettingsService(db));
-      final transport = _FakeMcpUiTransport();
-      final connector = _FakeBridgeConnector(transport);
+      final transport = _weatherAgent();
+      final connector = _connectorTo(transport);
       final manager = AcpSessionManager(
         connector: connector,
         recentSessions: recentSessions,
@@ -508,11 +352,9 @@ void main() {
       final key = (launch as AcpSessionLaunchStarted).key;
 
       // Verify initialize advertised io.modelcontextprotocol/ui.
-      final initReq = transport.sentMessages.firstWhere(
-        (m) => m['method'] == 'initialize',
-      );
       final clientCaps =
-          (initReq['params']! as Map)['clientCapabilities']! as Map;
+          transport.paramsFor('initialize').single['clientCapabilities']!
+              as Map;
       expect(
         (clientCaps['_meta']! as Map)[kMcpUiExtensionId],
         const <String, Object?>{
@@ -521,7 +363,7 @@ void main() {
       );
 
       // Push a monkeyssh/mcp_ui/tool_event notification -> reflected in timeline.
-      transport.emit(const {
+      transport.push(const {
         'jsonrpc': '2.0',
         'method': kMcpUiToolEventMethod,
         'params': {
@@ -579,11 +421,8 @@ void main() {
       await manager.promptWithMcpUiModelContext(key, const [
         AcpTextContent('Explain selection'),
       ]);
-      final promptReq = transport.sentMessages.lastWhere(
-        (msg) => msg['method'] == 'session/prompt',
-      );
       final sentPrompt =
-          (promptReq['params']! as Map<String, Object?>)['prompt']!
+          transport.paramsFor('session/prompt').last['prompt']!
               as List<Object?>;
       expect(sentPrompt, hasLength(2));
       final firstBlock = sentPrompt[0]! as Map<String, Object?>;
@@ -710,8 +549,9 @@ void main() {
       final db = openTestDatabase();
       final settings = SettingsService(db);
       final recentSessions = AcpRecentSessionsService(settings);
-      final transport = _FakeMcpUiTransport()..holdPrompts = true;
-      final connector = _FakeBridgeConnector(transport);
+      final heldPrompts = <String, Object>{};
+      final transport = _weatherAgent(heldPrompts: heldPrompts);
+      final connector = _connectorTo(transport);
 
       final manager = AcpSessionManager(
         connector: connector,
@@ -742,12 +582,12 @@ void main() {
 
       // Emit events carrying explicit sessionId for both overlapping prompts.
       transport
-        ..emit(const {
+        ..push(const {
           'jsonrpc': '2.0',
           'method': kMcpUiToolEventMethod,
           'params': {
             'eventId': 'evt-fork-overlap',
-            'sessionId': 'acp-session-fork-1',
+            'sessionId': 'acp-session-fork-2',
             'serverId': 'srv-fork',
             'serverName': 'ForkServer',
             'toolName': 'fork_tool',
@@ -756,7 +596,7 @@ void main() {
             'arguments': {'owner': 'fork'},
           },
         })
-        ..emit(const {
+        ..push(const {
           'jsonrpc': '2.0',
           'method': kMcpUiToolEventMethod,
           'params': {
@@ -792,12 +632,8 @@ void main() {
       );
 
       // Finish both prompts so both sessions become idle.
-      for (final entry in transport.pendingPromptIds.entries) {
-        transport.emit(<String, Object?>{
-          'jsonrpc': '2.0',
-          'id': entry.value,
-          'result': const {'stopReason': 'end_turn'},
-        });
+      for (final id in heldPrompts.values) {
+        transport.reply(id, const {'stopReason': 'end_turn'});
       }
       await Future.wait([parentPromptFuture, forkPromptFuture]);
 
@@ -805,7 +641,7 @@ void main() {
       // input binds to parent, then switch selection to fork BEFORE the
       // delayed result arrives: result must stay pinned to parent!
       await manager.selectSession(parentKey);
-      transport.emit(const {
+      transport.push(const {
         'jsonrpc': '2.0',
         'method': kMcpUiToolEventMethod,
         'params': {
@@ -821,7 +657,7 @@ void main() {
       await Future<void>.delayed(Duration.zero);
 
       await manager.selectSession(forkKey);
-      transport.emit(const {
+      transport.push(const {
         'jsonrpc': '2.0',
         'method': kMcpUiToolEventMethod,
         'params': {

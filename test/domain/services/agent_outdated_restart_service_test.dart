@@ -9,7 +9,6 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
-import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
@@ -22,9 +21,7 @@ import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_executable_probe.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
-import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
@@ -58,66 +55,6 @@ SSHSession _execOutput(String output, {int exitCode = 0}) {
   return exec;
 }
 
-class _MemoryRecentSessions extends Fake implements AcpRecentSessionsService {
-  final List<AcpRecentSessionRef> items = <AcpRecentSessionRef>[];
-  AcpSessionKey? lastSelected;
-
-  @override
-  Future<List<AcpRecentSessionRef>> list() async => List.of(items);
-
-  @override
-  Future<void> record(AcpRecentSessionRef ref) async {
-    items.removeWhere((e) => e.key == ref.key);
-    items.insert(0, ref);
-  }
-
-  @override
-  Future<void> remove(AcpSessionKey key) async {
-    items.removeWhere((e) => e.key == key);
-  }
-
-  @override
-  Future<AcpSessionKey?> getLastSelected() async => lastSelected;
-
-  @override
-  Future<void> setLastSelected(AcpSessionKey? key) async {
-    lastSelected = key;
-  }
-}
-
-class _LoopbackAcpTransport implements AcpTransport {
-  _LoopbackAcpTransport({
-    required Stream<List<int>> incoming,
-    required StreamController<List<int>> outgoing,
-    required Future<void> Function() onClose,
-  }) : _incoming = incoming,
-       _outgoing = outgoing,
-       _onClose = onClose;
-
-  final Stream<List<int>> _incoming;
-  final StreamController<List<int>> _outgoing;
-  final Future<void> Function() _onClose;
-  bool _closed = false;
-
-  @override
-  Stream<List<int>> get incoming => _incoming;
-
-  @override
-  Future<void> write(List<int> bytes) async {
-    if (_closed || _outgoing.isClosed) {
-      throw const AcpTransportClosedException();
-    }
-    _outgoing.add(bytes);
-  }
-
-  @override
-  Future<void> close() async {
-    if (_closed) return;
-    _closed = true;
-    await _onClose();
-  }
-}
-
 class _InMemoryBridge {
   _InMemoryBridge(
     this.id, {
@@ -140,14 +77,10 @@ class _InMemoryBridge {
   final Completer<void>? holdPrompt;
   final List<Map<String, Object?>> authMethods;
   final String newSessionId;
-  ({int code, String message, Object? data})? newSessionError;
-  ({int code, String message, Object? data})? loadSessionError;
-  ({int code, String message, Object? data})? resumeSessionError;
-  Future<void> Function(
-    AcpJsonRpcConnection agentConn,
-    AcpJsonRpcServerRequest request,
-    String sessionId,
-  )?
+  AcpRemoteException? newSessionError;
+  AcpRemoteException? loadSessionError;
+  AcpRemoteException? resumeSessionError;
+  Future<void> Function(FakeAcpTransport agent, String sessionId)?
   onLoadSession;
 
   MonkeyMuxAcpProviderState state = MonkeyMuxAcpProviderState.running;
@@ -157,7 +90,7 @@ class _InMemoryBridge {
   bool failPromptsWithAuthRequired = false;
   bool forkSession = false;
   String nextForkSessionId = 'sess-fork';
-  AcpJsonRpcConnection? latestAgentConn;
+  FakeAcpTransport? latestAgent;
 
   final List<String> loadedSessionIds = <String>[];
   final List<String> resumedSessionIds = <String>[];
@@ -197,119 +130,75 @@ class _InMemoryBridge {
 
   AcpBridgeSession createSession() {
     connectCount++;
-    final c2a = StreamController<List<int>>();
-    final a2c = StreamController<List<int>>();
-    Future<void> closePair() async {
-      if (!c2a.isClosed) await c2a.close();
-      if (!a2c.isClosed) await a2c.close();
-    }
-
-    final clientConn = AcpJsonRpcConnection(
-      transport: _LoopbackAcpTransport(
-        incoming: a2c.stream,
-        outgoing: c2a,
-        onClose: closePair,
-      ),
-    );
-    final agentConn = AcpJsonRpcConnection(
-      transport: _LoopbackAcpTransport(
-        incoming: c2a.stream,
-        outgoing: a2c,
-        onClose: closePair,
-      ),
-    );
-    latestAgentConn = agentConn;
-    agentConn.serverRequests.listen((request) async {
-      switch (request.method) {
-        case 'initialize':
-          await request.respond(<String, Object?>{
-            'protocolVersion': 1,
-            'agentInfo': <String, Object?>{
-              'name': 'copilot',
-              'version': version,
-            },
-            'agentCapabilities': <String, Object?>{
-              'loadSession': loadSession,
-              if (resumeSession || forkSession)
-                'sessionCapabilities': <String, Object?>{
-                  if (resumeSession) 'resume': <String, Object?>{},
-                  if (forkSession) 'fork': <String, Object?>{},
-                },
-            },
-            if (authMethods.isNotEmpty) 'authMethods': authMethods,
-          });
-        case 'session/fork':
-          await request.respond(<String, Object?>{
-            'sessionId': nextForkSessionId,
-          });
-        case 'session/new':
-          newSessionCount++;
-          if (newSessionError case final error?) {
-            await request.respondError(
-              error.code,
-              error.message,
-              data: error.data,
-            );
-            return;
-          }
-          await request.respond(<String, Object?>{'sessionId': newSessionId});
-        case 'session/load':
-          final id =
-              (request.params! as Map<String, Object?>)['sessionId']! as String;
-          loadedSessionIds.add(id);
-          if (onLoadSession case final handler?) {
-            await handler(agentConn, request, id);
-            return;
-          }
-          if (loadSessionError case final error?) {
-            await request.respondError(
-              error.code,
-              error.message,
-              data: error.data,
-            );
-            return;
-          }
-          await request.respond(<String, Object?>{'sessionId': id});
-        case 'session/resume':
-          final id =
-              (request.params! as Map<String, Object?>)['sessionId']! as String;
-          resumedSessionIds.add(id);
-          if (resumeSessionError case final error?) {
-            await request.respondError(
-              error.code,
-              error.message,
-              data: error.data,
-            );
-            return;
-          }
-          await request.respond(<String, Object?>{'sessionId': id});
-        case 'session/prompt':
-          if (failPromptsWithAuthRequired) {
-            await request.respondError(-32000, 'Authentication required');
-            return;
-          }
-          promptCount++;
-          final gate = holdPrompt;
-          if (gate != null) {
-            await gate.future;
-          }
-          await request.respond(<String, Object?>{'stopReason': 'end_turn'});
-        default:
-          await request.respondError(-32601, 'Method not found');
-      }
-    });
-    final client = AcpClient(clientConn);
+    final agent = latestAgent = FakeAcpTransport.answering(_answer);
+    final client = AcpClient(AcpJsonRpcConnection(transport: agent));
     return AcpBridgeSession(
       client: client,
       readStatus: () async => metadata(),
       transportStates: transportStates.stream,
       transportErrors: transportErrors.stream,
-      onClose: () async {
-        await client.close();
-        await agentConn.close();
-      },
+      onClose: client.close,
       isTransportConnected: () => true,
     );
+  }
+
+  Future<Object?> _answer(
+    FakeAcpTransport agent,
+    Object id,
+    String method,
+    Map<String, Object?> params,
+  ) async {
+    switch (method) {
+      case 'initialize':
+        return <String, Object?>{
+          'protocolVersion': 1,
+          'agentInfo': <String, Object?>{'name': 'copilot', 'version': version},
+          'agentCapabilities': <String, Object?>{
+            'loadSession': loadSession,
+            if (resumeSession || forkSession)
+              'sessionCapabilities': <String, Object?>{
+                if (resumeSession) 'resume': <String, Object?>{},
+                if (forkSession) 'fork': <String, Object?>{},
+              },
+          },
+          if (authMethods.isNotEmpty) 'authMethods': authMethods,
+        };
+      case 'session/fork':
+        return {'sessionId': nextForkSessionId};
+      case 'session/new':
+        newSessionCount++;
+        if (newSessionError case final error?) throw error;
+        return {'sessionId': newSessionId};
+      case 'session/load':
+        final sessionId = params['sessionId']! as String;
+        loadedSessionIds.add(sessionId);
+        if (onLoadSession case final handler?) {
+          await handler(agent, sessionId);
+        } else if (loadSessionError case final error?) {
+          throw error;
+        }
+        return {'sessionId': sessionId};
+      case 'session/resume':
+        final sessionId = params['sessionId']! as String;
+        resumedSessionIds.add(sessionId);
+        if (resumeSessionError case final error?) throw error;
+        return {'sessionId': sessionId};
+      case 'session/prompt':
+        if (failPromptsWithAuthRequired) {
+          throw const AcpRemoteException(
+            code: -32000,
+            message: 'Authentication required',
+          );
+        }
+        promptCount++;
+        await holdPrompt?.future;
+        return {'stopReason': 'end_turn'};
+      default:
+        throw const AcpRemoteException(
+          code: -32601,
+          message: 'Method not found',
+        );
+    }
   }
 }
 
@@ -324,14 +213,10 @@ class _RestartTestConnector
   bool loadSession = true;
   bool resumeSession = false;
   bool forkSession = false;
-  ({int code, String message, Object? data})? nextNewSessionError;
-  ({int code, String message, Object? data})? nextLoadSessionError;
-  ({int code, String message, Object? data})? nextResumeSessionError;
-  Future<void> Function(
-    AcpJsonRpcConnection agentConn,
-    AcpJsonRpcServerRequest request,
-    String sessionId,
-  )?
+  AcpRemoteException? nextNewSessionError;
+  AcpRemoteException? nextLoadSessionError;
+  AcpRemoteException? nextResumeSessionError;
+  Future<void> Function(FakeAcpTransport agent, String sessionId)?
   nextOnLoadSession;
   Completer<void>? holdPrompt;
   List<Map<String, Object?>> authMethods = const <Map<String, Object?>>[];
@@ -554,20 +439,19 @@ class _RestartTestConnector
   ) async => null;
 }
 
-const _sessionNotFound = (
+const _sessionNotFound = AcpRemoteException(
   code: -32002,
   message: 'Session not found',
-  data: null,
 );
 
 /// A Pro manager that is disposed after the test.
 AcpSessionManager _manager(
   _RestartTestConnector connector, {
-  _MemoryRecentSessions? recents,
+  MemoryAcpRecentSessions? recents,
 }) {
   final manager = AcpSessionManager(
     connector: connector,
-    recentSessions: recents ?? _MemoryRecentSessions(),
+    recentSessions: recents ?? MemoryAcpRecentSessions(),
     isProUnlocked: () => true,
   );
   addTearDown(manager.dispose);
@@ -799,7 +683,7 @@ void main() {
             '/new/bin/copilot',
             ...argv.skip(1),
           ];
-        final recents = _MemoryRecentSessions();
+        final recents = MemoryAcpRecentSessions();
         final manager = _manager(connector, recents: recents);
 
         final oldKey = await startAcpTestSession(manager);
@@ -846,7 +730,7 @@ void main() {
     test('starts a fresh session instead of resuming when restarting a session with no messages', () async {
       final connector = _RestartTestConnector()
         ..sessionIdsToCreate.addAll(['sess-empty', 'sess-fresh']);
-      final recents = _MemoryRecentSessions();
+      final recents = MemoryAcpRecentSessions();
       final manager = _manager(connector, recents: recents);
 
       final oldKey = await startAcpTestSession(manager);
@@ -924,10 +808,10 @@ void main() {
       // 2) When the stored session is missing on disk, restart falls back to
       // session/new on the same fresh bridge.
       connector.sessionIdsToCreate.add('sess-fresh');
-      connector.nextResumeSessionError = (
+      connector.nextResumeSessionError = const AcpRemoteException(
         code: -32603,
         message: 'Internal error',
-        data: const <String, Object?>{
+        data: <String, Object?>{
           'details': 'No conversation found with session ID: stored-1',
         },
       );
@@ -998,10 +882,9 @@ void main() {
 
       final oldKey = await _resumeCopilot(manager, 'stored-1');
 
-      connector.nextResumeSessionError = (
+      connector.nextResumeSessionError = const AcpRemoteException(
         code: -32000,
         message: 'Authentication required',
-        data: null,
       );
       final result = await manager.restartSession(oldKey);
       expect(result, isA<AcpSessionLaunchFailed>());
@@ -1051,29 +934,21 @@ void main() {
     test('does not mark a synthetic replay_idle session/load result as confirmed empty', () async {
       final loadGate = Completer<void>();
       final connector = _RestartTestConnector()
-        ..nextOnLoadSession = (agentConn, request, sessionId) async {
+        ..nextOnLoadSession = (agent, sessionId) async {
           // Emit a qualifying setup-only notification while session/load
           // stays pending so replay_idle completes before messages arrive.
-          await agentConn.notify(
-            'session/update',
-            params: <String, Object?>{
-              'sessionId': sessionId,
-              'update': <String, Object?>{
-                'sessionUpdate': 'available_commands_update',
-                'availableCommands': const <Map<String, Object?>>[],
-              },
+          agent.notify('session/update', <String, Object?>{
+            'sessionId': sessionId,
+            'update': <String, Object?>{
+              'sessionUpdate': 'available_commands_update',
+              'availableCommands': const <Map<String, Object?>>[],
             },
-          );
+          });
           await loadGate.future;
-          try {
-            await request.respond(<String, Object?>{'sessionId': sessionId});
-          } on AcpConnectionClosedException {
-            // The first bridge was closed after restart replaced it.
-          }
         };
       final manager = AcpSessionManager(
         connector: connector,
-        recentSessions: _MemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         isProUnlocked: () => true,
         sessionLoadReplayIdleGap: const Duration(milliseconds: 20),
       );
@@ -1135,10 +1010,9 @@ void main() {
 
         final oldKey = await startAcpTestSession(manager);
 
-        connector.nextNewSessionError = (
+        connector.nextNewSessionError = const AcpRemoteException(
           code: -32603,
           message: 'Temporary startup error',
-          data: null,
         );
         final failed = await manager.restartAfterSignIn(
           oldKey,
@@ -1222,21 +1096,17 @@ void main() {
 
     test('rejects missing-session fallback when restored history contains replayed user messages', () async {
       final connector = _RestartTestConnector()
-        ..nextOnLoadSession = (agentConn, request, sessionId) async {
-          await agentConn.notify(
-            'session/update',
-            params: <String, Object?>{
-              'sessionId': sessionId,
-              'update': <String, Object?>{
-                'sessionUpdate': 'user_message_chunk',
-                'content': <String, Object?>{
-                  'type': 'text',
-                  'text': 'Earlier saved prompt',
-                },
+        ..nextOnLoadSession = (agent, sessionId) async {
+          agent.notify('session/update', <String, Object?>{
+            'sessionId': sessionId,
+            'update': <String, Object?>{
+              'sessionUpdate': 'user_message_chunk',
+              'content': <String, Object?>{
+                'type': 'text',
+                'text': 'Earlier saved prompt',
               },
             },
-          );
-          await request.respond(<String, Object?>{'sessionId': sessionId});
+          });
         };
       final manager = _manager(connector);
 
@@ -1262,10 +1132,9 @@ void main() {
       await manager.prompt(key1, const []);
 
       // First restart fails transiently during session/resume.
-      connector.nextResumeSessionError = (
+      connector.nextResumeSessionError = const AcpRemoteException(
         code: -32603,
         message: 'Transient failure',
-        data: null,
       );
       final failed = await manager.restartSession(key1);
       expect(failed, isA<AcpSessionLaunchFailed>());
@@ -1354,7 +1223,7 @@ void main() {
         ..sessionIdsToCreate.addAll(['sess-host-turn']);
       final manager = AcpSessionManager(
         connector: connector,
-        recentSessions: _MemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         isProUnlocked: () => true,
         detachedTurnPollInterval: const Duration(milliseconds: 10),
       );
@@ -1365,15 +1234,12 @@ void main() {
 
       // A host-generated prompt arrives and its remote turn completes with
       // no assistant output (readStatus reports inFlightTurnCount == 0).
-      await bridge.latestAgentConn!.notify(
-        'monkeyssh/host/prompt',
-        params: <String, Object?>{
-          'sessionId': key.acpSessionId,
-          'prompt': const <Map<String, Object?>>[
-            <String, Object?>{'type': 'text', 'text': 'Host triggered turn'},
-          ],
-        },
-      );
+      bridge.latestAgent!.notify('monkeyssh/host/prompt', <String, Object?>{
+        'sessionId': key.acpSessionId,
+        'prompt': const <Map<String, Object?>>[
+          <String, Object?>{'type': 'text', 'text': 'Host triggered turn'},
+        ],
+      });
       await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(
         manager.state.byKeyValue(key.value)?.promptStatus,
@@ -1483,7 +1349,7 @@ void main() {
       final connector = _RestartTestConnector()..holdPrompt = promptGate;
       final manager = AcpSessionManager(
         connector: connector,
-        recentSessions: _MemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         customProviders: lookup,
         isProUnlocked: () => true,
       );
@@ -1521,7 +1387,7 @@ void main() {
       final connector = _RestartTestConnector()..holdPrompt = gate;
       final manager = AcpSessionManager(
         connector: connector,
-        recentSessions: _MemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         isProUnlocked: () => true,
       );
       addTearDown(() async {
@@ -1611,7 +1477,7 @@ void main() {
         };
       final manager = AcpSessionManager(
         connector: connector,
-        recentSessions: _MemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         isProUnlocked: () => true,
       );
       addTearDown(() async {
@@ -1652,7 +1518,7 @@ void main() {
         };
       final manager = AcpSessionManager(
         connector: connector,
-        recentSessions: _MemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         isProUnlocked: () => true,
       );
       addTearDown(() async {
@@ -1684,7 +1550,7 @@ void main() {
       final connector = _RestartTestConnector(inPlaceSupported: false);
       final manager = AcpSessionManager(
         connector: connector,
-        recentSessions: _MemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         isProUnlocked: () => true,
       );
       addTearDown(manager.dispose);
