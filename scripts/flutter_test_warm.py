@@ -284,7 +284,9 @@ def declared_asset_dirs(root: Path) -> set[Path]:
         return folders
     indent = None
     for raw in pubspec.read_text(encoding='utf-8').splitlines():
-        line = raw.split('#', 1)[0].rstrip()
+        # A YAML comment starts at the beginning or after whitespace. An
+        # embedded '#' is data, so the plain-path check below must see it.
+        line = re.split(r'(?:^|\s)#', raw, maxsplit=1)[0].rstrip()
         if not line:
             continue
         if re.match(r"""^\s*['"]?assets['"]?\s*:""", line):

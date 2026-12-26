@@ -284,6 +284,15 @@ class ArgumentsTest(unittest.TestCase):
         with self.assertRaises(warm.Unsupported):
             warm.fingerprint(self.root, self.root)
 
+    def test_unsupported_path_with_a_literal_hash_is_not_a_comment(self):
+        spec = self.root / 'pubspec.yaml'
+        for entry in ('art#dark/', '"art#dark/"', "'art #dark/'"):
+            spec.write_text(f'flutter:\n  assets:\n    - {entry}\n')
+            with self.assertRaises(warm.Unsupported):
+                warm.fingerprint(self.root, self.root)
+        spec.write_text('flutter:\n  assets: # icons\n    - art/ # all icons\n')
+        self.assertIn(self.root / 'art', warm.declared_asset_dirs(self.root))
+
     def test_interrupt_of_wrapper_alone_ends_a_running_tester(self):
         import signal
         tester = self.root / 'tester.py'
