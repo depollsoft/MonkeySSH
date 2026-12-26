@@ -4037,31 +4037,6 @@ bool isTmuxControlBlockFromClient(String line) {
   return flags == null || (flags & 1) == 1;
 }
 
-/// Action the tmux control-mode heartbeat decides to take based on how long
-/// the channel has been silent.
-@visibleForTesting
-enum TmuxControlHeartbeatAction {
-  /// No action — control-mode notifications have arrived recently.
-  noop,
-
-  /// Synthesize a refresh event so listeners refetch window state.
-  refresh,
-}
-
-/// Pure decision function used by the control-mode observer's heartbeat
-/// to keep the UI in sync when push notifications are dropped or the SSH
-/// channel is quiet.
-@visibleForTesting
-TmuxControlHeartbeatAction decideTmuxHeartbeatAction({
-  required Duration silence,
-  required Duration heartbeatInterval,
-}) {
-  if (silence >= heartbeatInterval) {
-    return TmuxControlHeartbeatAction.refresh;
-  }
-  return TmuxControlHeartbeatAction.noop;
-}
-
 @immutable
 class _TmuxWindowWatchKey {
   const _TmuxWindowWatchKey({
@@ -4743,25 +4718,17 @@ class _TmuxWindowChangeObserver {
     }
     final lastActivity = _lastControlActivity;
     if (lastActivity == null) return;
-    final action = decideTmuxHeartbeatAction(
-      silence: service._now().difference(lastActivity),
-      heartbeatInterval: _heartbeatInterval,
+    final silence = service._now().difference(lastActivity);
+    if (silence < _heartbeatInterval) return;
+    DiagnosticsLogService.instance.debug(
+      'tmux.watch',
+      'heartbeat_refresh',
+      fields: {
+        'connectionId': session.connectionId,
+        'silenceMs': silence.inMilliseconds,
+      },
     );
-    switch (action) {
-      case TmuxControlHeartbeatAction.noop:
-        return;
-      case TmuxControlHeartbeatAction.refresh:
-        DiagnosticsLogService.instance.debug(
-          'tmux.watch',
-          'heartbeat_refresh',
-          fields: {
-            'connectionId': session.connectionId,
-            'silenceMs': service._now().difference(lastActivity).inMilliseconds,
-          },
-        );
-        _scheduleReloadEvent(isRoutineCheck: true);
-        return;
-    }
+    _scheduleReloadEvent(isRoutineCheck: true);
   }
 
   Future<void> _cleanupControlSession({
