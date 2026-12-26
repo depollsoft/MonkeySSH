@@ -508,3 +508,18 @@ func holdRedrawPauseLocked(window *muxWindow) int {
 	window.redrawForwardingGeneration++
 	return window.redrawForwardingGeneration
 }
+
+// stubProcessMetadata restores the process lookups that a test replaces.
+func stubProcessMetadata(t *testing.T) {
+	t.Helper()
+	originalTable := processTableForMetadata
+	originalOpenFiles := processOpenFilePathsForMetadata
+	originalWorkingDirectory := processWorkingDirectoryForMetadata
+	originalProcessStart := processStartedAtForMetadata
+	t.Cleanup(func() {
+		processTableForMetadata = originalTable
+		processOpenFilePathsForMetadata = originalOpenFiles
+		processWorkingDirectoryForMetadata = originalWorkingDirectory
+		processStartedAtForMetadata = originalProcessStart
+	})
+}

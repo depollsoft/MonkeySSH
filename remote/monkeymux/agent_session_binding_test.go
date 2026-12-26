@@ -21,9 +21,8 @@ func bindingTestStore(t *testing.T, tool string) (string, func(string, string, t
 	t.Helper()
 	bindingTestResetForeignOwnership()
 	t.Cleanup(bindingTestResetForeignOwnership)
-	originalTable := processTableForMetadata
+	stubProcessMetadata(t)
 	processTableForMetadata = func() map[int]processInfo { return map[int]processInfo{} }
-	t.Cleanup(func() { processTableForMetadata = originalTable })
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	t.Setenv("USERPROFILE", home)
@@ -33,16 +32,7 @@ func bindingTestStore(t *testing.T, tool string) (string, func(string, string, t
 	}
 	write := func(path, data string, at time.Time) string {
 		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(path, at, at); err != nil {
-			t.Fatal(err)
-		}
-		return path
+		return bindingTestWriteFile(t, path, data, at)
 	}
 	var sqlite, db string
 	if tool == "opencode" {
@@ -124,9 +114,7 @@ func TestAgentSessionBindingSequentialWindowsAndResume(t *testing.T) {
 			}
 			snapshot := s.restoreSnapshot()
 			// No live processes are needed to retain an exact binding at enrichment.
-			original := processTableForMetadata
 			processTableForMetadata = func() map[int]processInfo { return nil }
-			t.Cleanup(func() { processTableForMetadata = original })
 			enrichRestoreWithAgentSessionIDs(snapshot)
 			prefixes := map[string]string{"codex": "codex resume", "claude": "claude --resume", "opencode": "opencode --session", "cursor-agent": "cursor-agent --resume", "antigravity": "agy --conversation"}
 			for i, state := range snapshot.Windows {
@@ -248,10 +236,6 @@ func TestAgentSessionBindingFallbackAndExclusivity(t *testing.T) {
 	if w.agentSessionID != "" {
 		t.Fatal("exited watch bound a session")
 	}
-	originalTable, originalStart, originalCwd, originalFiles := processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata
-	t.Cleanup(func() {
-		processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata = originalTable, originalStart, originalCwd, originalFiles
-	})
 	processTableForMetadata = func() map[int]processInfo { return map[int]processInfo{123: {pid: 123, comm: "codex", args: "codex"}} }
 	processStartedAtForMetadata = func(int) time.Time { return started }
 	processWorkingDirectoryForMetadata = func(int) string { return cwd }
@@ -290,10 +274,6 @@ func (p bindingTestProcess) Pid() int { return p.pid }
 
 func TestAgentSessionBindingRefreshUsesAgentPID(t *testing.T) {
 	cwd, write := bindingTestStore(t, "codex")
-	originalTable, originalStart, originalCwd, originalFiles := processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata
-	t.Cleanup(func() {
-		processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata = originalTable, originalStart, originalCwd, originalFiles
-	})
 	started := time.Now().Add(-time.Second)
 	processTableForMetadata = func() map[int]processInfo {
 		return map[int]processInfo{
@@ -385,10 +365,6 @@ func TestAgentSessionBindingOldWorkspaceSession(t *testing.T) {
 
 func TestAgentSessionBindingLateAgentAndReplacement(t *testing.T) {
 	cwd, write := bindingTestStore(t, "codex")
-	originalTable, originalStart, originalCwd, originalFiles := processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata
-	t.Cleanup(func() {
-		processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata = originalTable, originalStart, originalCwd, originalFiles
-	})
 	started := time.Now().Add(-time.Second)
 	pid := 101
 	processTableForMetadata = func() map[int]processInfo {
@@ -449,6 +425,28 @@ func bindingTestWriteFile(t *testing.T, path, data string, at time.Time) string 
 	return path
 }
 
+// bindingTestAntigravitySummary writes the summary row of conversation id. A
+// parent and a depth above zero make it a subagent's conversation.
+func bindingTestAntigravitySummary(t *testing.T, root, id, cwd, parent string, depth int) {
+	t.Helper()
+	sqlite, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 unavailable")
+	}
+	// A Windows path has its drive after the URI's root slash:
+	// file:///C:/Users/me.
+	uriPath := filepath.ToSlash(cwd)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	workspaces := fmt.Sprintf(`["file://%s"]`, uriPath)
+	quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
+	query := fmt.Sprintf("PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER); INSERT INTO conversation_summaries VALUES (%s, %s, %s, %d);", quote(id), quote(workspaces), quote(parent), depth)
+	if out, err := exec.Command(sqlite, filepath.Join(root, "conversation_summaries.db"), query).CombinedOutput(); err != nil {
+		t.Fatalf("create summary: %v: %s", err, out)
+	}
+}
+
 func bindingTestRegistry(t *testing.T, pid int, id, cwd string, started time.Time) {
 	t.Helper()
 	home, _ := os.UserHomeDir()
@@ -458,10 +456,7 @@ func bindingTestRegistry(t *testing.T, pid int, id, cwd string, started time.Tim
 
 func bindingTestProcesses(t *testing.T, cwd string, started time.Time, processes map[int]processInfo, files map[int][]string) {
 	t.Helper()
-	originalTable, originalStart, originalCwd, originalFiles := processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata
-	t.Cleanup(func() {
-		processTableForMetadata, processStartedAtForMetadata, processWorkingDirectoryForMetadata, processOpenFilePathsForMetadata = originalTable, originalStart, originalCwd, originalFiles
-	})
+	stubProcessMetadata(t)
 	processTableForMetadata = func() map[int]processInfo { return processes }
 	processStartedAtForMetadata = func(int) time.Time { return started }
 	processWorkingDirectoryForMetadata = func(int) string { return cwd }
@@ -867,26 +862,11 @@ func TestAgentSessionBindingAntigravityConversations(t *testing.T) {
 			s := &muxServer{windows: []*muxWindow{w}}
 			path := bindingTestWriteFile(t, filepath.Join(root, "conversations", bindingTestIDs[0]+".db"), "", time.Now())
 			if mode != "missing-summaries" {
-				sqlite, err := exec.LookPath("sqlite3")
-				if err != nil {
-					t.Skip("sqlite3 unavailable")
-				}
 				parent, depth := "", 0
 				if mode == "subagent" {
 					parent, depth = bindingTestIDs[1], 1
 				}
-				// A Windows path has its drive after the URI's root slash:
-				// file:///C:/Users/me.
-				uriPath := filepath.ToSlash(cwd)
-				if !strings.HasPrefix(uriPath, "/") {
-					uriPath = "/" + uriPath
-				}
-				workspaces := fmt.Sprintf(`["file://%s"]`, uriPath)
-				quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
-				query := fmt.Sprintf("PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER); INSERT INTO conversation_summaries VALUES (%s, %s, %s, %d);", quote(bindingTestIDs[0]), quote(workspaces), quote(parent), depth)
-				if out, err := exec.Command(sqlite, filepath.Join(root, "conversation_summaries.db"), query).CombinedOutput(); err != nil {
-					t.Fatalf("create summary: %v: %s", err, out)
-				}
+				bindingTestAntigravitySummary(t, root, bindingTestIDs[0], cwd, parent, depth)
 			}
 			var open []string
 			if mode == "presence" || mode == "missing-summaries" {
@@ -1849,22 +1829,7 @@ func TestRestoreAntigravityExactOwnershipBeforeHistory(t *testing.T) {
 			// pane's tree must never bind the parent window.
 			want := ""
 			if signal != "database-without-summary" {
-				sqlite, err := exec.LookPath("sqlite3")
-				if err != nil {
-					t.Skip("sqlite3 unavailable")
-				}
-				quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
-				// A Windows path has its drive after the URI's root slash:
-				// file:///C:/Users/me.
-				uriPath := filepath.ToSlash(cwd)
-				if !strings.HasPrefix(uriPath, "/") {
-					uriPath = "/" + uriPath
-				}
-				workspaces := fmt.Sprintf(`["file://%s"]`, uriPath)
-				query := fmt.Sprintf("PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER); INSERT INTO conversation_summaries VALUES (%s, %s, '', 0);", quote(id), quote(workspaces))
-				if out, err := exec.Command(sqlite, filepath.Join(root, "conversation_summaries.db"), query).CombinedOutput(); err != nil {
-					t.Fatalf("create summary: %v: %s", err, out)
-				}
+				bindingTestAntigravitySummary(t, root, id, cwd, "", 0)
 				want = id
 			}
 			processes := map[int]processInfo{100: {pid: 100, comm: "zsh"}, 101: {pid: 101, ppid: 100, comm: "agy", args: "agy"}, 102: {pid: 102, ppid: 101, comm: "worker"}}

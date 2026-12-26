@@ -381,12 +381,11 @@ func TestNativeAcpWindowsSkipCliSessionBindingAndDoNotBlockSiblings(t *testing.T
 	server.windows = []*muxWindow{nativeWin, cliWin}
 
 	probed := false
-	previousTable := processTableForMetadata
+	stubProcessMetadata(t)
 	processTableForMetadata = func() map[int]processInfo {
 		probed = true
 		return map[int]processInfo{}
 	}
-	t.Cleanup(func() { processTableForMetadata = previousTable })
 	server.refreshAgentSessionBinding(nativeWin.id)
 	if probed {
 		t.Fatal("refreshAgentSessionBinding probed process table for native ACP window")
@@ -436,9 +435,7 @@ func TestNativeAcpWindowsSkipCliSessionBindingAndDoNotBlockSiblings(t *testing.T
 	if err := os.WriteFile(filepath.Join(chatDir, "meta.json"), meta, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	previousStarted := processStartedAtForMetadata
 	processStartedAtForMetadata = func(int) time.Time { return time.Now().Add(-5 * time.Second) }
-	t.Cleanup(func() { processStartedAtForMetadata = previousStarted })
 	nativeWin.pty = &recordingPty{}
 	nativeWin.foregroundPid = 400
 	nativeWin.foregroundCommand = "monkeymux"
@@ -498,16 +495,9 @@ func TestRestoreShellGuardConfirmsLiveAgentsAndRejectsExitedStaleTitles(t *testi
 	}
 
 	started := time.Now().Add(-2 * time.Second)
-	previousTable := processTableForMetadata
-	previousStarted := processStartedAtForMetadata
-	previousOpenFiles := processOpenFilePathsForMetadata
-	previousCwd := processWorkingDirectoryForMetadata
+	stubProcessMetadata(t)
 	previousCmdLine := processCommandLineForRestore
 	t.Cleanup(func() {
-		processTableForMetadata = previousTable
-		processStartedAtForMetadata = previousStarted
-		processOpenFilePathsForMetadata = previousOpenFiles
-		processWorkingDirectoryForMetadata = previousCwd
 		processCommandLineForRestore = previousCmdLine
 	})
 	processTableForMetadata = func() map[int]processInfo {
@@ -763,9 +753,8 @@ func TestCursorSubagentExcludedFromRecentAndPeriodicFallback(t *testing.T) {
 	if len(recent) != 1 || recent[0].id != rootID {
 		t.Fatalf("cursorRecentSessions() = %+v, want only root %s", recent, rootID)
 	}
-	previousTable := processTableForMetadata
+	stubProcessMetadata(t)
 	processTableForMetadata = func() map[int]processInfo { return map[int]processInfo{} }
-	t.Cleanup(func() { processTableForMetadata = previousTable })
 	if got := cursorPeriodicSessionFallback(cwd, now.Add(-5*time.Second)); got != rootID {
 		t.Fatalf("cursorPeriodicSessionFallback() = %q, want %q", got, rootID)
 	}
@@ -1127,9 +1116,8 @@ func TestNativeAcpRestorePredicateUnifiedAcrossPaths(t *testing.T) {
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	previousTable := processTableForMetadata
+	stubProcessMetadata(t)
 	processTableForMetadata = func() map[int]processInfo { return map[int]processInfo{} }
-	t.Cleanup(func() { processTableForMetadata = previousTable })
 
 	const validBridge = "0123456789abcdef0123456789abcdef"
 	const staleSession = "11111111-1111-4111-8111-111111111111"

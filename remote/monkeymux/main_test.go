@@ -10405,20 +10405,6 @@ func TestAgentProcessesByPaneSelectsUniqueShallowestProcess(t *testing.T) {
 	}
 }
 
-func stubProcessMetadata(t *testing.T) {
-	t.Helper()
-	originalTable := processTableForMetadata
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processTableForMetadata = originalTable
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-}
-
 func TestDiscoverAgentSessionIDsReservesArgvOwnedSiblingSession(t *testing.T) {
 	for _, tc := range []struct {
 		tool        string
@@ -10518,39 +10504,59 @@ func TestDiscoverAgentSessionIDsUsesOpenSessionFile(t *testing.T) {
 	}
 }
 
-func TestDiscoverCodexSessionIDsFallsBackToRecentRolloutForCwd(t *testing.T) {
+// stubSingleAgentPane stubs a zsh pane, pid 100, that runs tool as pid 200 with
+// no open files. It returns the process table.
+func stubSingleAgentPane(
+	t *testing.T,
+	tool string,
+	cwd string,
+	startedAt time.Time,
+) map[int]processInfo {
+	t.Helper()
 	stubProcessMetadata(t)
-	home := t.TempDir()
-	setTestHomeDir(t, home)
-	sessionID := "123e4567-e89b-12d3-a456-426614174001"
+	processes := map[int]processInfo{
+		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
+		200: {pid: 200, ppid: 100, comm: tool, args: tool},
+	}
+	processTableForMetadata = func() map[int]processInfo { return processes }
+	processOpenFilePathsForMetadata = func(int) []string { return nil }
+	processWorkingDirectoryForMetadata = func(pid int) string {
+		if pid == 200 {
+			return cwd
+		}
+		return ""
+	}
+	processStartedAtForMetadata = func(pid int) time.Time {
+		if pid == 200 {
+			return startedAt
+		}
+		return time.Time{}
+	}
+	return processes
+}
+
+// writeCodexTestRollout writes the rollout of a session in /work/project.
+func writeCodexTestRollout(t testing.TB, home, sessionID string) {
+	t.Helper()
 	rolloutDir := filepath.Join(home, ".codex", "sessions", "2026", "06")
 	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	rolloutPath := filepath.Join(
-		rolloutDir,
-		"rollout-2026-06-01T06-50-00-"+sessionID+".jsonl",
-	)
 	if err := os.WriteFile(
-		rolloutPath,
+		filepath.Join(rolloutDir, "rollout-2026-06-01T06-50-00-"+sessionID+".jsonl"),
 		[]byte(`{"cwd":"/work/project","id":"`+sessionID+`"}`+"\n"),
 		0o600,
 	); err != nil {
 		t.Fatal(err)
 	}
-	processOpenFilePathsForMetadata = func(pid int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(int) string { return "" }
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return time.Now().Add(-time.Minute)
-		}
-		return time.Time{}
-	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "codex", args: "codex"},
-	}
-	processTableForMetadata = func() map[int]processInfo { return processes }
+}
+
+func TestDiscoverCodexSessionIDsFallsBackToRecentRolloutForCwd(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	sessionID := "123e4567-e89b-12d3-a456-426614174001"
+	writeCodexTestRollout(t, home, sessionID)
+	processes := stubSingleAgentPane(t, "codex", "", time.Now().Add(-time.Minute))
 
 	sessions := discoverRestoreAgentSessionIDs("codex", processes, map[int]struct{}{100: {}}, nil, map[int]string{100: "/work/project"})
 
@@ -10565,21 +10571,7 @@ func TestDiscoverCodexSessionIDsSkipsUnknownProcessStart(t *testing.T) {
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "123e4567-e89b-12d3-a456-426614174002"
-	rolloutDir := filepath.Join(home, ".codex", "sessions", "2026", "06")
-	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	rolloutPath := filepath.Join(
-		rolloutDir,
-		"rollout-2026-06-01T06-50-00-"+sessionID+".jsonl",
-	)
-	if err := os.WriteFile(
-		rolloutPath,
-		[]byte(`{"cwd":"/work/project","id":"`+sessionID+`"}`+"\n"),
-		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
+	writeCodexTestRollout(t, home, sessionID)
 	processOpenFilePathsForMetadata = func(pid int) []string { return nil }
 	processWorkingDirectoryForMetadata = func(pid int) string {
 		switch pid {
@@ -10621,12 +10613,9 @@ func TestUnixDatabaseTimeSupportsCommonPrecisions(t *testing.T) {
 }
 
 func TestDiscoverOpenCodeSessionIDsUsesProcessArgs(t *testing.T) {
+	stubProcessMetadata(t)
 	originalReader := openCodeSessionEntriesReader
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	t.Cleanup(func() {
-		openCodeSessionEntriesReader = originalReader
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-	})
+	t.Cleanup(func() { openCodeSessionEntriesReader = originalReader })
 	openCodeSessionEntriesReader = func() []openCodeSessionEntry {
 		t.Fatal("session store should not be read when the ID is in process args")
 		return nil
@@ -10677,12 +10666,9 @@ func TestDiscoverOpenCodeSessionIDsUsesWorkingDirectory(t *testing.T) {
 }
 
 func TestDiscoverOpenCodeSessionIDsSkipsAmbiguousWorkingDirectory(t *testing.T) {
+	stubProcessMetadata(t)
 	originalReader := openCodeSessionEntriesReader
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	t.Cleanup(func() {
-		openCodeSessionEntriesReader = originalReader
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-	})
+	t.Cleanup(func() { openCodeSessionEntriesReader = originalReader })
 	openCodeSessionEntriesReader = func() []openCodeSessionEntry {
 		return []openCodeSessionEntry{{sessionID: "ses_new", directory: "/work/project"}}
 	}
@@ -10709,17 +10695,6 @@ func TestDiscoverOpenCodeSessionIDsSkipsAmbiguousWorkingDirectory(t *testing.T) 
 }
 
 func TestDiscoverClaudeSessionIDsFallsBackToRecentProjectFileForCwd(t *testing.T) {
-	originalTable := processTableForMetadata
-	t.Cleanup(func() { processTableForMetadata = originalTable })
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "fa0a7327-666a-4439-8052-8d9e61c16d3f"
@@ -10734,24 +10709,7 @@ func TestDiscoverClaudeSessionIDsFallsBackToRecentProjectFileForCwd(t *testing.T
 	); err != nil {
 		t.Fatal(err)
 	}
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(pid int) string {
-		if pid == 200 {
-			return "/work/project"
-		}
-		return ""
-	}
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return time.Now().Add(-time.Minute)
-		}
-		return time.Time{}
-	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "claude", args: "claude"},
-	}
-	processTableForMetadata = func() map[int]processInfo { return processes }
+	processes := stubSingleAgentPane(t, "claude", "/work/project", time.Now().Add(-time.Minute))
 
 	sessions := discoverRestoreAgentSessionIDs("claude", processes, map[int]struct{}{100: {}}, nil, nil)
 
@@ -10799,40 +10757,12 @@ func writeClaudeWorktreeSessionFile(
 }
 
 func TestDiscoverClaudeSessionIDsResumesSessionThatMovedIntoWorktree(t *testing.T) {
-	originalTable := processTableForMetadata
-	t.Cleanup(func() { processTableForMetadata = originalTable })
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "b3f0d1c6-2f4f-4d0e-9f0f-2f26f9b1f4c1"
 	worktreeCwd := "/work/project/.claude/worktrees/feature"
 	writeClaudeWorktreeSessionFile(t, home, sessionID, "/work/project", worktreeCwd)
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(pid int) string {
-		if pid == 200 {
-			return worktreeCwd
-		}
-		return ""
-	}
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return time.Now().Add(-time.Minute)
-		}
-		return time.Time{}
-	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "claude", args: "claude"},
-	}
-	processTableForMetadata = func() map[int]processInfo { return processes }
+	processes := stubSingleAgentPane(t, "claude", worktreeCwd, time.Now().Add(-time.Minute))
 
 	sessions := discoverRestoreAgentSessionIDs("claude", processes, map[int]struct{}{100: {}}, nil, nil)
 
@@ -10842,15 +10772,6 @@ func TestDiscoverClaudeSessionIDsResumesSessionThatMovedIntoWorktree(t *testing.
 }
 
 func TestDiscoverClaudeSessionIDsIgnoresSessionThatLeftTheWorkingDirectory(t *testing.T) {
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "0d1b2f5c-9a0e-4c1a-8a6a-2b7f5c8d0e11"
@@ -10861,23 +10782,7 @@ func TestDiscoverClaudeSessionIDsIgnoresSessionThatLeftTheWorkingDirectory(t *te
 		"/work/project",
 		"/work/project/.claude/worktrees/feature",
 	)
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(pid int) string {
-		if pid == 200 {
-			return "/work/project"
-		}
-		return ""
-	}
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return time.Now().Add(-time.Minute)
-		}
-		return time.Time{}
-	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "claude", args: "claude"},
-	}
+	processes := stubSingleAgentPane(t, "claude", "/work/project", time.Now().Add(-time.Minute))
 
 	sessions := discoverRestoreAgentSessionIDs("claude", processes, map[int]struct{}{100: {}}, nil, nil)
 
@@ -10921,17 +10826,6 @@ func TestClaudeSessionMatchesWorkingDirectoryUsesProjectDirWithoutRecordedCwd(t 
 // call leaves every later record naming a subdirectory while the pane's process
 // stays where it launched. That must not cost the window its resume.
 func TestDiscoverClaudeSessionIDsResumesAfterAgentChangedDirectory(t *testing.T) {
-	originalTable := processTableForMetadata
-	t.Cleanup(func() { processTableForMetadata = originalTable })
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "8c2e4d17-3b5a-4e7c-9f01-6d3b8a2c5e94"
@@ -10951,24 +10845,7 @@ func TestDiscoverClaudeSessionIDsResumesAfterAgentChangedDirectory(t *testing.T)
 	); err != nil {
 		t.Fatal(err)
 	}
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(pid int) string {
-		if pid == 200 {
-			return "/work/project"
-		}
-		return ""
-	}
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return time.Now().Add(-time.Minute)
-		}
-		return time.Time{}
-	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "claude", args: "claude"},
-	}
-	processTableForMetadata = func() map[int]processInfo { return processes }
+	processes := stubSingleAgentPane(t, "claude", "/work/project", time.Now().Add(-time.Minute))
 
 	sessions := discoverRestoreAgentSessionIDs("claude", processes, map[int]struct{}{100: {}}, nil, nil)
 
@@ -11034,15 +10911,6 @@ func TestJSONStringFieldValuesFromFileEndsCoversBothEnds(t *testing.T) {
 }
 
 func TestDiscoverClaudeSessionIDsDoesNotResumeSessionFromBeforeFreshProcess(t *testing.T) {
-	originalOpenFiles := processOpenFilePathsForMetadata
-	originalWorkingDirectory := processWorkingDirectoryForMetadata
-	originalProcessStart := processStartedAtForMetadata
-	t.Cleanup(func() {
-		processOpenFilePathsForMetadata = originalOpenFiles
-		processWorkingDirectoryForMetadata = originalWorkingDirectory
-		processStartedAtForMetadata = originalProcessStart
-	})
-
 	home := t.TempDir()
 	setTestHomeDir(t, home)
 	sessionID := "a69d705a-1822-49de-83ba-c86bd51932bb"
@@ -11063,23 +10931,7 @@ func TestDiscoverClaudeSessionIDsDoesNotResumeSessionFromBeforeFreshProcess(t *t
 	if err := os.Chtimes(sessionPath, oldActivity, oldActivity); err != nil {
 		t.Fatal(err)
 	}
-	processOpenFilePathsForMetadata = func(int) []string { return nil }
-	processWorkingDirectoryForMetadata = func(pid int) string {
-		if pid == 200 {
-			return "/work/project"
-		}
-		return ""
-	}
-	processStartedAtForMetadata = func(pid int) time.Time {
-		if pid == 200 {
-			return processStarted
-		}
-		return time.Time{}
-	}
-	processes := map[int]processInfo{
-		100: {pid: 100, ppid: 1, comm: "zsh", args: "zsh"},
-		200: {pid: 200, ppid: 100, comm: "claude", args: "claude"},
-	}
+	processes := stubSingleAgentPane(t, "claude", "/work/project", processStarted)
 
 	sessions := discoverRestoreAgentSessionIDs("claude", processes, map[int]struct{}{100: {}}, nil, nil)
 
@@ -11684,17 +11536,10 @@ func TestCreateWindowOptionsForRestoreBuildsAgentResumeCommand(t *testing.T) {
 }
 
 func TestEnrichRestoreWithAgentSessionIDsUsesAntigravityHistory(t *testing.T) {
+	stubProcessMetadata(t)
 	// The pane PIDs below are synthetic; on a Linux runner they can name a real
 	// process whose /proc cwd would then shadow the window's recorded cwd.
-	originalProcessCwd := processWorkingDirectoryForMetadata
-	t.Cleanup(func() { processWorkingDirectoryForMetadata = originalProcessCwd })
 	processWorkingDirectoryForMetadata = func(int) string { return "" }
-	originalProcessStart := processStartedAtForMetadata
-	originalProcessTable := processTableForMetadata
-	t.Cleanup(func() {
-		processStartedAtForMetadata = originalProcessStart
-		processTableForMetadata = originalProcessTable
-	})
 	now := time.Now().UTC().Truncate(time.Second)
 	processTableForMetadata = func() map[int]processInfo {
 		return map[int]processInfo{
@@ -11751,17 +11596,10 @@ func TestEnrichRestoreWithAgentSessionIDsUsesAntigravityHistory(t *testing.T) {
 }
 
 func TestEnrichRestoreAntigravityRejectsOtherWorkspaceFileMtime(t *testing.T) {
+	stubProcessMetadata(t)
 	// The pane PIDs below are synthetic; on a Linux runner they can name a real
 	// process whose /proc cwd would then shadow the window's recorded cwd.
-	originalProcessCwd := processWorkingDirectoryForMetadata
-	t.Cleanup(func() { processWorkingDirectoryForMetadata = originalProcessCwd })
 	processWorkingDirectoryForMetadata = func(int) string { return "" }
-	originalProcessStart := processStartedAtForMetadata
-	originalProcessTable := processTableForMetadata
-	t.Cleanup(func() {
-		processStartedAtForMetadata = originalProcessStart
-		processTableForMetadata = originalProcessTable
-	})
 	processTableForMetadata = func() map[int]processInfo {
 		return map[int]processInfo{
 			200: {pid: 200, ppid: 1, comm: "cmd.exe", args: "cmd.exe"},
@@ -11838,12 +11676,7 @@ func TestCursorAgentToolMapping(t *testing.T) {
 }
 
 func TestLiveCursorWindowPublishesSessionFromFalseConversationMetadata(t *testing.T) {
-	originalProcessStart := processStartedAtForMetadata
-	originalProcessTable := processTableForMetadata
-	t.Cleanup(func() {
-		processStartedAtForMetadata = originalProcessStart
-		processTableForMetadata = originalProcessTable
-	})
+	stubProcessMetadata(t)
 	now := time.Now()
 	processStartedAtForMetadata = func(pid int) time.Time {
 		if pid == 201 {
@@ -11887,17 +11720,10 @@ func TestLiveCursorWindowPublishesSessionFromFalseConversationMetadata(t *testin
 }
 
 func TestEnrichRestoreWithAgentSessionIDsUsesCursorChatStore(t *testing.T) {
+	stubProcessMetadata(t)
 	// The pane PIDs below are synthetic; on a Linux runner they can name a real
 	// process whose /proc cwd would then shadow the window's recorded cwd.
-	originalProcessCwd := processWorkingDirectoryForMetadata
-	t.Cleanup(func() { processWorkingDirectoryForMetadata = originalProcessCwd })
 	processWorkingDirectoryForMetadata = func(int) string { return "" }
-	originalProcessStart := processStartedAtForMetadata
-	originalProcessTable := processTableForMetadata
-	t.Cleanup(func() {
-		processStartedAtForMetadata = originalProcessStart
-		processTableForMetadata = originalProcessTable
-	})
 	now := time.Now()
 	processStartedAtForMetadata = func(pid int) time.Time {
 		if pid == 201 {
@@ -13292,24 +13118,33 @@ func TestWithheldAttachOscSuffixTrimmedRequiresSuffixMatch(t *testing.T) {
 	}
 }
 
+// setTestProcessTableCache replaces the cached process table for this test.
+func setTestProcessTableCache(
+	t testing.TB,
+	processes map[int]processInfo,
+	loadedAt time.Time,
+) {
+	t.Helper()
+	cache := &commandProcessTableCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	previous, previousLoadedAt := cache.processes, cache.loadedAt
+	t.Cleanup(func() {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		cache.processes, cache.loadedAt = previous, previousLoadedAt
+	})
+	cache.processes, cache.loadedAt = processes, loadedAt
+}
+
 func TestCommandNameForProcessGroupUsesCachedProcessTable(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nprintf '42 1 42 42 zsh zsh\\n'\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
-	cache := &commandProcessTableCache
-	cache.mu.Lock()
-	previous, loaded := cache.processes, cache.loadedAt
 	now := time.Now()
-	cache.processes = map[int]processInfo{42: {comm: "node", args: "node /tmp/copilot"}}
-	cache.loadedAt = now
-	cache.mu.Unlock()
-	defer func() {
-		cache.mu.Lock()
-		cache.processes, cache.loadedAt = previous, loaded
-		cache.mu.Unlock()
-	}()
+	setTestProcessTableCache(t, map[int]processInfo{42: {comm: "node", args: "node /tmp/copilot"}}, now)
 	if got := commandNameForProcessGroup(42); got != "copilot" {
 		t.Fatalf("cached command = %q", got)
 	}
@@ -13334,19 +13169,11 @@ func TestCommandNameForProcessGroupUsesCachedProcessTable(t *testing.T) {
 func TestFailedProcessTableRefreshIsCached(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
-	cache := &commandProcessTableCache
-	cache.mu.Lock()
-	previous, loaded := cache.processes, cache.loadedAt
-	cache.processes, cache.loadedAt = nil, time.Time{}
-	cache.mu.Unlock()
-	t.Cleanup(func() {
-		cache.mu.Lock()
-		cache.processes, cache.loadedAt = previous, loaded
-		cache.mu.Unlock()
-	})
+	setTestProcessTableCache(t, nil, time.Time{})
 	if got := cachedProcessTable(time.Now()); got != nil {
 		t.Fatalf("missing ps returned process table: %v", got)
 	}
+	cache := &commandProcessTableCache
 	cache.mu.Lock()
 	failedAt := cache.loadedAt
 	cache.mu.Unlock()
@@ -13369,21 +13196,13 @@ func TestMetadataDiscoveryReleasesServerLockAndRejectsChangedProcess(t *testing.
 	_, server := newThemeQueryTestServer(t, window)
 	foregroundProcessGroupForWindow = func(w *muxWindow) int { return w.foregroundPid }
 	setTestHomeDir(t, t.TempDir())
-	cache := &commandProcessTableCache
-	cache.mu.Lock()
-	previous, loaded := cache.processes, cache.loadedAt
-	cache.processes = map[int]processInfo{42: {comm: "cursor-agent", args: "cursor-agent"}}
-	cache.loadedAt = time.Now()
-	cache.mu.Unlock()
+	setTestProcessTableCache(t, map[int]processInfo{42: {comm: "cursor-agent", args: "cursor-agent"}}, time.Now())
 	originalStart := processStartedAtForMetadata
 	entered, release := make(chan struct{}), make(chan struct{})
 	t.Cleanup(func() {
 		close(release)
 		server.windowWatchers.Wait()
 		processStartedAtForMetadata = originalStart
-		cache.mu.Lock()
-		cache.processes, cache.loadedAt = previous, loaded
-		cache.mu.Unlock()
 	})
 	processStartedAtForMetadata = func(int) time.Time {
 		close(entered)
