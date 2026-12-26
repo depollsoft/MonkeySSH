@@ -1013,7 +1013,11 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         topInset: _unreadDividerTopInset,
         isCurrent: () => generation == _searchRevealGeneration,
       );
-      if (!mounted || !MediaQuery.supportsAnnounceOf(context)) return;
+      if (!mounted ||
+          generation != _searchRevealGeneration ||
+          !MediaQuery.supportsAnnounceOf(context)) {
+        return;
+      }
       unawaited(
         SemanticsService.sendAnnouncement(
           View.of(context),
@@ -3068,6 +3072,10 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         _setTargetAtViewportTop(reveal <= position.maxScrollExtent + 0.5);
         // What the rows around it measure can move it a little on the way.
         if ((destination - position.pixels).abs() <= 0.5 || arrivals == 3) {
+          // An earlier jump can still be on its way from here.
+          if (position.isScrollingNotifier.value) {
+            position.jumpTo(position.pixels);
+          }
           return;
         }
         arrivals++;

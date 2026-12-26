@@ -48,6 +48,7 @@ class _ChatState extends State<_Chat> {
       data: MediaQueryData(
         size: const Size(400, 700),
         disableAnimations: widget.reduceMotion,
+        supportsAnnounce: true,
       ),
       child: Scaffold(
         body: Align(
@@ -387,6 +388,61 @@ void main() {
         await tester.pumpAndSettle();
         expectAtLatest(tester);
       }
+    });
+
+    testWidgets('a jump to where the chat is stops the one before it', (
+      tester,
+    ) async {
+      await openLong(tester);
+      var serial = 0;
+      void search(int turn) => chat.currentState!.change(
+        () => chat.currentState!.focus = AcpThreadSearchFocus(
+          entryIndex: entries.indexWhere((it) => it.id == 'prompt-$turn'),
+          childKey: 'prompt-$turn',
+          entryId: 'prompt-$turn',
+          serial: ++serial,
+        ),
+      );
+      for (final turn in [100, 60, 10]) {
+        search(turn);
+        await tester.pumpAndSettle();
+        expectAtTop(tester, 'prompt-$turn', inset: 44);
+        search(turn + 1);
+        await tester.pump();
+        search(turn);
+        await tester.pumpAndSettle();
+        expectAtTop(tester, 'prompt-$turn', inset: 44);
+      }
+    });
+
+    testWidgets('only a jump that got to the unread message says so', (
+      tester,
+    ) async {
+      await openLong(tester);
+      final unread = isAccessibilityAnnouncement(
+        'Showing the first unread message',
+      );
+      void showUnread() => chat.currentState!.change(
+        () => chat.currentState!
+          ..divider = AcpThreadUnreadDivider(
+            entryIndex: entries.indexWhere((entry) => entry.id == 'prompt-20'),
+            earlierHistoryUnavailable: false,
+          )
+          ..unreadJumpSerial += 1,
+      );
+      showUnread();
+      await tester.pumpAndSettle();
+      expect(tester.takeAnnouncements(), contains(unread));
+
+      select(tester, 120);
+      await tester.pumpAndSettle();
+      showUnread();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      select(tester, 80);
+      await tester.pumpAndSettle();
+      expectAtTop(tester, 'prompt-80');
+      expect(tester.takeAnnouncements(), isNot(contains(unread)));
     });
 
     testWidgets('a finger on the chat stops a jump', (tester) async {
