@@ -52,15 +52,15 @@ func (s *muxServer) startSupersededCheck() {
 	go func() {
 		ticker := time.NewTicker(supersededCheckInterval)
 		defer ticker.Stop()
-		s.runSupersededChecks(ticker.C, s.newerServerPID)
+		s.runSupersededChecks(ticker.C, s.newerServerPID, s.replacementBridges)
 	}()
 }
 
-// Two checks of the same newer server stop chat notifications. Later checks
-// release placeholders. If another upgrade changes the PID, confirm the new
-// owner again before cleanup, but leave notifications to it until no newer
-// server owns the workspace.
-func (s *muxServer) runSupersededChecks(ticks <-chan time.Time, newerServer func() int) {
+// Two checks of the same newer server hand off notifications for the chats it
+// restored. Later checks release their placeholders. If another upgrade changes
+// the PID, confirm the new owner again before cleanup. Keep the old set of
+// acknowledged chats while the new owner is starting.
+func (s *muxServer) runSupersededChecks(ticks <-chan time.Time, newerServer func() int, restored func(int) map[string]bool) {
 	last := 0
 	confirmed := false
 	for range ticks {
@@ -72,17 +72,58 @@ func (s *muxServer) runSupersededChecks(ticks <-chan time.Time, newerServer func
 			last = pid
 			confirmed = false
 			if pid == 0 {
-				s.pushNotifier().setSuperseded(false)
+				s.pushNotifier().setSuperseded(nil)
 			}
 			continue
 		}
 		if !confirmed {
+			bridges := restored(pid)
+			if bridges == nil {
+				continue
+			}
 			confirmed = true
-			s.pushNotifier().setSuperseded(true)
+			s.pushNotifier().setSuperseded(bridges)
 			continue
 		}
 		s.releaseForeignNativeWindows(hostedAcpBridgeIDs)
 	}
+}
+
+// A replacement can finish restoring the workspace without restoring every
+// window. Read its initial control snapshot once per takeover, after startup.
+// A failed read is not a handoff. Retry on the next ownership check.
+func (s *muxServer) replacementBridges(pid int) map[string]bool {
+	ids := s.readReplacementBridges()
+	if ids == nil || s.newerServerPID() != pid {
+		return nil
+	}
+	return ids
+}
+
+func (s *muxServer) readReplacementBridges() map[string]bool {
+	conn, _, dec, hello, err := dialControlClient(s.session)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	var list controlResponse
+	if err := dec.Decode(&list); err != nil || list.Type != "window_list" ||
+		list.Session != s.session || list.ServerID == "" || list.ServerID != hello.ServerID {
+		return nil
+	}
+	s.mu.Lock()
+	ownID := s.serverIDLocked()
+	s.mu.Unlock()
+	if list.ServerID == ownID {
+		return nil
+	}
+	ids := make(map[string]bool)
+	for _, window := range list.Windows {
+		if validAcpBridgeID(window.NativeAcpBridgeID) {
+			ids[window.NativeAcpBridgeID] = true
+		}
+	}
+	return ids
 }
 
 // newerServerPID returns the process ID of another running server that owns
@@ -141,7 +182,7 @@ func (s *muxServer) nextForeignNativeWindow(hosted func() map[string]bool) (stri
 	for _, window := range s.windows {
 		switch {
 		case window.closed:
-		case window.nativeAcpBridgeID == "" || window.closing || window.restarting || hostedIDs[window.nativeAcpBridgeID]:
+		case !notifier.superseded[window.nativeAcpBridgeID] || window.closing || window.restarting || hostedIDs[window.nativeAcpBridgeID]:
 			kept++
 		case foreign == nil:
 			foreign = window
