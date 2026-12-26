@@ -146,6 +146,26 @@ func TestAcpBackgroundWorkTracksCommandsMonitorsSchedulesAndPrimesAttach(t *test
 	}
 }
 
+func TestAcpBackgroundWorkShortensLongPromptsAndCommands(t *testing.T) {
+	t.Parallel()
+	bridge := &acpBridge{id: "bg-long", state: "running", clients: map[string]*acpBridgeClient{}, done: make(chan struct{})}
+	t.Cleanup(func() { close(bridge.done) })
+	long := strings.Repeat("é", 1024)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"cron","name":"CronCreate","status":"completed","rawInput":{"cron":"0 9 * * *","prompt":"`+long+`"},"rawOutput":{"id":"job"}}}}`)
+	bgPublish(t, bridge, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","toolCallId":"bash","name":"Bash","kind":"execute","status":"completed","rawInput":{"command":"`+long+`","run_in_background":true},"rawOutput":{"backgroundTaskId":"bk1"}}}}`)
+
+	bridge.mu.Lock()
+	commands, watches := bridge.background.snapshot(time.Now())
+	bridge.mu.Unlock()
+	want := strings.Repeat("é", acpBackgroundMaxFieldChars-1) + "…"
+	if len(watches) != 1 || watches[0].Description != want {
+		t.Fatalf("watches = %+v", watches)
+	}
+	if len(commands) != 1 || commands[0].Command != want {
+		t.Fatalf("commands = %+v", commands)
+	}
+}
+
 func TestAcpBackgroundWorkIgnoresSessionLoadReplay(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)

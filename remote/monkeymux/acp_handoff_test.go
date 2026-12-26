@@ -1224,6 +1224,22 @@ func TestHandoffAutoApproveIsSessionScopedAndDowngradesChildren(t *testing.T) {
 	}
 }
 
+func TestHandoffTurningAutoApproveOffReportsTheTasksItStops(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	autoApprove := strings.Replace(handoffTestConfig, `"autoApprove":false`, `"autoApprove":true`, 1)
+	rig := newHandoffTestRig(t, autoApprove, child)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); isError {
+		t.Fatal(text)
+	}
+	_ = handoffTestPrompt(t, child)
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"off","method":"`+handoffMethodConfigure+`","params":`+handoffTestConfig+`}`)
+	id, wake := rig.wake()
+	if !strings.Contains(wake, "Handed-off task t1 (\"x\") with Codex was stopped. The user turned off automatic approval") {
+		t.Fatalf("wake = %q", wake)
+	}
+	rig.endParentTurn(id)
+}
+
 func TestHandoffStopDuringPendingLaunchStopsChildImmediately(t *testing.T) {
 	child := newHandoffTestAgent(t, "Should never run.")
 	rig := newHandoffTestRig(t, handoffTestConfig)

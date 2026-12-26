@@ -1902,7 +1902,17 @@ func acpSlimInputMap(input map[string]any) map[string]any {
 		"workflow_name", "workflowName", "Description", "ScriptPath",
 		"Action", "action", "name", "n", "mentions_only", "mentionsOnly",
 	} {
-		if value, ok := acpSlimValue(input[key]); ok {
+		value, ok := acpSlimValue(input[key])
+		if !ok {
+			switch key {
+			case "description", "Description", "command", "reason", "prompt", "Prompt":
+				// Clients are shown the start of these, however long they are.
+				if text, isText := input[key].(string); isText {
+					value, ok = acpBoundedOptionalText(text), true
+				}
+			}
+		}
+		if ok {
 			slim[key] = value
 		}
 	}

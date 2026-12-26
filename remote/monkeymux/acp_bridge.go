@@ -535,6 +535,7 @@ type acpBridge struct {
 	sessionSetupOrder           []string
 	sessionOptionRequests       map[string]acpSessionOptionRequest
 	optionsSeq                  uint64
+	boolOptionReports           map[acpSessionOptionID]acpBoolOptionReport
 	optionsUpdateCh             chan struct{}
 	orchestratorWatches         *orchestratorWatchState
 	customInstructions          *acpCustomInstructionsBridgeState
@@ -1482,6 +1483,19 @@ func validateAcpProviderEnvironment(ctx context.Context, providerID string) erro
 		return nil
 	}
 	return descriptor.acpPreflight(ctx)
+}
+
+// preflightAcpReplacement runs the provider's checks before a window is given
+// up for its new agent, while refusing still leaves the window as it is.
+func preflightAcpReplacement(ctx context.Context, providerID string) error {
+	ctx, cancel := context.WithTimeout(ctx, acpBridgeStartTimeout)
+	defer cancel()
+	err := validateAcpProviderEnvironment(ctx, providerID)
+	var preflightErr *acpProviderPreflightError
+	if err == nil || errors.As(err, &preflightErr) {
+		return err
+	}
+	return errors.New("unable to start ACP provider")
 }
 
 // newAcpProviderCommand uses ordinary pipes to preserve NDJSON framing.

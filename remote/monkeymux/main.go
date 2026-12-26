@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.360"
+	monkeyMuxVersion                  = "0.1.361"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -2109,7 +2109,9 @@ func newSessionCommand(args []string) {
 		return
 	}
 
-	attachArgs := make([]string, 0, 3)
+	// Whether to update the helper was settled above; attaching must not ask
+	// again.
+	attachArgs := []string{"--update-policy", serverUpdatePolicyNever}
 	if *noPrefix {
 		attachArgs = append(attachArgs, "--no-prefix")
 	}
@@ -3844,7 +3846,7 @@ func commandLineRunsAgent(argv []string, tool string) bool {
 		return true
 	}
 	// A versioned interpreter, such as python3.12, is still that runtime.
-	runtime := strings.TrimRight(cleanProcessCommandName(argv[0]), "0123456789.")
+	runtime := strings.TrimRight(executableName(argv[0]), "0123456789.")
 	if !isGenericRuntimeCommandName(runtime) {
 		return false
 	}
@@ -11365,7 +11367,9 @@ func (s *muxServer) runShellCommandContextWithOptions(
 		return output.String(), 0, false, errRunCommandCanceled
 	}
 	exitCode := 0
-	if err != nil {
+	// ErrWaitDelay means that the command succeeded and left a background
+	// process holding its output.
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			exitCode = exitErr.ExitCode()
 		} else {
@@ -19306,14 +19310,20 @@ func cleanProcessCommandName(value string) string {
 		if command == "" {
 			continue
 		}
-		command = strings.Fields(command)[0]
-		command = strings.Trim(command, `"'`)
-		command = filepath.Base(command)
-		command = strings.TrimSuffix(command, ".exe")
-		command = strings.TrimSuffix(command, ".js")
-		return command
+		return executableName(strings.Fields(command)[0])
 	}
 	return ""
+}
+
+// executableName is cleanProcessCommandName for a single executable path,
+// whose directories may have spaces in their names.
+func executableName(path string) string {
+	path = strings.Trim(path, `"'`)
+	if path == "" {
+		return ""
+	}
+	name := strings.TrimSuffix(filepath.Base(path), ".exe")
+	return strings.TrimSuffix(name, ".js")
 }
 
 func agentCommandNameFromProcessArgs(args string) string {
@@ -19514,7 +19524,7 @@ func commandNameFromShellCommand(command string) string {
 	if isGrokUnifiedBinaryPath(token) {
 		return "grok"
 	}
-	return cleanProcessCommandName(token)
+	return executableName(token)
 }
 
 func leadingShellToken(value string) string {
