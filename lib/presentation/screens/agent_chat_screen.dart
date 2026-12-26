@@ -921,19 +921,24 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   /// Shows [next] in this view from now on, carrying the draft over.
   void _moveTo(AcpSessionKey next, AcpSessionState? session) {
+    final previous = _key;
     // Messages handed back under the old key, and not yet in the composer,
     // come along.
-    ref.read(acpSessionManagerProvider).moveReturnedPrompts(_key, next);
-    ref.read(acpPendingComposerContextProvider.notifier).rekey(_key, next);
-    _inlineTerminals.rekey(_key, next);
+    ref.read(acpSessionManagerProvider).moveReturnedPrompts(previous, next);
+    ref.read(acpPendingComposerContextProvider.notifier).rekey(previous, next);
+    _inlineTerminals.rekey(previous, next);
     unawaited(_inlineTerminals.restore(next));
     _openChats
-      ..remove(_key, _isOnScreen)
+      ..remove(previous, _isOnScreen)
       ..add(next, _isOnScreen);
-    if (next.hostId != _key.hostId || next.providerId != _key.providerId) {
+    if (next.hostId != previous.hostId ||
+        next.providerId != previous.providerId) {
       _installedAgentVersion = null;
       _loadingSwitchAgents = null;
       _switchAgents = const [];
+      _lastSession = session;
+      _autoScroll = true;
+      _awayFromLatest = false;
     }
     _detachHistory();
     _key = next;
@@ -2847,13 +2852,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           .setupFailure(_key);
       final restartProviderLabel =
           _lastSession?.providerLabel ??
-          acpBuiltinProviderForId(widget.providerId)?.label ??
+          acpBuiltinProviderForId(_key.providerId)?.label ??
           'agent';
       final content = _restartingSession
           ? AcpNativeStartingView(
               providerLabel: restartProviderLabel,
               resuming: true,
               detail: 'Restarting $restartProviderLabel…',
+            )
+          : _handingOffTo != null
+          ? AcpNativeStartingView(
+              providerLabel: _handingOffTo!,
+              resuming: false,
+              detail: 'Handing off to $_handingOffTo…',
             )
           : setupFailure != null
           ? _buildSetupFailure(setupFailure)
@@ -4655,11 +4666,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   bool get _hasProviderSignInCommand =>
-      acpTerminalAuthCommandFor(widget.providerId) != null;
+      acpTerminalAuthCommandFor(_key.providerId) != null;
 
   String _terminalAuthButtonLabel(AcpSessionErrorKind? errorKind) {
     final hasCommand =
-        acpTerminalAuthCommandFor(widget.providerId, errorKind: errorKind) !=
+        acpTerminalAuthCommandFor(_key.providerId, errorKind: errorKind) !=
         null;
     if (!hasCommand) return 'Open Terminal';
     return errorKind == AcpSessionErrorKind.keychainLocked
@@ -4963,13 +4974,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }) async {
     final providerLabel =
         _lastSession?.providerLabel ??
-        acpBuiltinProviderForId(widget.providerId)?.label ??
+        acpBuiltinProviderForId(_key.providerId)?.label ??
         'this agent';
     final signedIn = await runAcpProviderTerminalSignIn(
       context,
       ref,
       hostId: widget.hostId,
-      providerId: widget.providerId,
+      providerId: _key.providerId,
       providerLabel: providerLabel,
       registerShareRoute: share?.register,
       workingDirectory: _lastSession?.cwd ?? '~',
@@ -5780,8 +5791,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   /// Switches this conversation directly to a native chat with [agent],
-  /// carrying the conversation context so [agent] receives it with the user's
-  /// next prompt.
+  /// keeping the same window and composer draft while carrying the
+  /// conversation context so [agent] receives it with the user's next prompt.
   Future<void> _handOffTo(AcpHandoffAgent agent) async {
     final manager = ref.read(acpSessionManagerProvider);
     final session = manager.state.byKeyValue(_key.value);
@@ -5793,6 +5804,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       _showSnack('Stop the current turn before handing off.');
       return;
     }
+    final router = GoRouter.maybeOf(context);
+    final openEmbedded = widget.embedded ? widget.onSessionChanged : null;
     final previous = _key;
     final pendingHandoff = buildAcpHandoffContext(
       timeline: session.timeline,
@@ -5803,10 +5816,36 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       previousHandoff: session.pendingHandoffContext,
       resetAfterOrder: session.handoffContextResetAfterOrder,
     );
+    AcpSessionKey? publishedKey;
+    var providerCommandRequested = false;
+    AcpTerminalAuthLaunch? terminalSignIn;
+    AcpSessionErrorKind? providerAuthErrorKind;
+
+    void notifyEmbedded(AcpSessionKey from, AcpSessionKey to) {
+      if (!widget.embedded) return;
+      if (widget.onSessionRekeyed case final onRekeyed?) {
+        onRekeyed(from, to);
+      } else {
+        widget.onSessionChanged?.call(to);
+      }
+    }
+
+    void follow(AcpSessionKey next) {
+      publishedKey = next;
+      if (!mounted || _key != previous) return;
+      final nextSession = manager.state.byKeyValue(next.value);
+      setState(() {
+        _dismissedOutdatedOfferKey = null;
+        _connectError = null;
+        _moveTo(next, nextSession);
+      });
+      notifyEmbedded(previous, next);
+    }
+
     setState(() => _handingOffTo = agent.label);
     // A prompt sent now would go to the chat being replaced.
     _composer.sendingPaused = true;
-    AcpSessionLaunchResult? result;
+    AcpSessionLaunchResult result;
     try {
       final launchCommandOverride = await _resolveSwitchLaunchCommand(
         hostId: previous.hostId,
@@ -5814,21 +5853,22 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         autoApprovePermissions: session.autoApprovePermissions,
       );
       if (!mounted) return;
-      Future<AcpSessionLaunchResult> launch(List<AcpSessionKey> replace) =>
-          manager.startNewSession(
-            hostId: previous.hostId,
-            providerId: agent.providerId,
-            cwd: session.cwd,
-            launchCommandOverride: launchCommandOverride,
-            autoApprovePermissions: session.autoApprovePermissions,
-            permissionPolicy: session.permissionPolicy,
-            pendingHandoffContext: pendingHandoff,
-            replace: replace,
-          );
-      // This chat stays as it is until the other one opens.
-      // When no further chat may run, it gives up its place first.
-      result = await launch(const <AcpSessionKey>[]);
-      if (result is AcpSessionLaunchBlocked) result = await launch([previous]);
+      result = await manager.handOffSession(
+        previous,
+        providerId: agent.providerId,
+        cwd: session.cwd,
+        launchCommandOverride: launchCommandOverride,
+        autoApprovePermissions: session.autoApprovePermissions,
+        permissionPolicy: session.permissionPolicy,
+        pendingHandoffContext: pendingHandoff,
+        chooseAuthentication: acpAuthenticationChooser(
+          context,
+          offerProviderCommand:
+              acpTerminalAuthCommandFor(agent.providerId) != null,
+          onProviderCommand: () => providerCommandRequested = true,
+        ),
+        onSessionPublished: follow,
+      );
     } on Object {
       result = AcpSessionLaunchFailed(
         previous,
@@ -5838,33 +5878,85 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         ),
       );
     } finally {
+      _composer.sendingPaused = false;
       if (mounted) {
-        _composer.sendingPaused = false;
         setState(() => _handingOffTo = null);
       }
     }
-    switch (result) {
-      case AcpSessionLaunchStarted(:final key):
-        // The new chat is on screen before this one's window closes, so
-        // closing it does not move the user to some other window.
-        if (mounted) {
-          if (widget.embedded) {
-            widget.onSessionChanged?.call(key);
-          } else {
-            context.replace(
-              buildAgentChatLocation(
-                hostId: key.hostId,
-                providerId: key.providerId,
-                bridgeId: key.bridgeId,
-                acpSessionId: key.acpSessionId,
+
+    if (mounted && result is AcpSessionLaunchFailed) {
+      if (result.terminalAuthentication case final signIn?) {
+        terminalSignIn = signIn;
+      } else if (providerCommandRequested) {
+        providerAuthErrorKind = result.error.kind;
+      }
+    }
+
+    if (terminalSignIn == null && providerAuthErrorKind == null) {
+      if ((result, publishedKey) case (
+        AcpSessionLaunchFailed(),
+        final AcpSessionKey nextKey,
+      )) {
+        notifyNativeAcpSetupFailed(
+          openChats: _openChats,
+          manager: manager,
+          key: nextKey,
+          show: () {
+            if (openEmbedded != null && mounted) {
+              openEmbedded(nextKey);
+              return;
+            }
+            unawaited(
+              router?.push<void>(
+                buildAgentChatLocation(
+                  hostId: nextKey.hostId,
+                  providerId: nextKey.providerId,
+                  bridgeId: nextKey.bridgeId,
+                  acpSessionId: nextKey.acpSessionId,
+                ),
               ),
             );
-          }
+          },
+        );
+      }
+    }
+
+    if (!mounted) return;
+    if (terminalSignIn != null) {
+      await _signInAndRetry(terminalSignIn);
+      return;
+    }
+    if (providerAuthErrorKind != null) {
+      await _openTerminalForAuth(
+        errorKind: providerAuthErrorKind,
+        retrySetup: true,
+      );
+      return;
+    }
+    switch (result) {
+      case AcpSessionLaunchStarted(key: final next):
+        final nextSession = manager.state.byKeyValue(next.value);
+        if (next != _key) {
+          final previousKey = _key;
+          setState(() {
+            _dismissedOutdatedOfferKey = null;
+            _connectError = null;
+            _moveTo(next, nextSession);
+          });
+          notifyEmbedded(previousKey, next);
+        } else {
+          _syncInstalledAgentVersion(nextSession);
         }
-        // The conversation moved to the new agent; stop the outgoing bridge.
-        unawaited(manager.stopSession(previous));
       case AcpSessionLaunchFailed(:final error):
-        if (mounted) _showSnack(error.message);
+        // A failure after follow() already moved this view to the new key,
+        // where the setup-failure state with Retry is shown.
+        if (_key == previous) {
+          if (manager.state.byKeyValue(_key.value) == null &&
+              manager.setupFailure(_key) == null) {
+            setState(() => _connectError = error);
+          }
+          _showSnack(error.message);
+        }
       case AcpSessionLaunchBlocked():
         break;
     }

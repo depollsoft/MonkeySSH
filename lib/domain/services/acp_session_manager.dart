@@ -3003,6 +3003,281 @@ class AcpSessionManager {
     return _Continue(pending);
   }
 
+  /// Hands off [key]'s conversation to a fresh native chat with [providerId],
+  /// keeping the chat in the same MonkeyMux window when the server supports
+  /// in-place bridge replacement and no other live session shares [key]'s
+  /// bridge.
+  ///
+  /// Carries [pendingHandoffContext] onto the new session and emits a rekey
+  /// event so any unsent composer draft follows the conversation even if its
+  /// chat view is not currently mounted.
+  Future<AcpSessionLaunchResult> handOffSession(
+    AcpSessionKey key, {
+    required String providerId,
+    required String cwd,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+    AcpAuthenticationChooser? chooseAuthentication,
+    AcpLaunchCommand? launchCommandOverride,
+    String? providerLabelOverride,
+    bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
+    AcpSessionWorkspaceOptions? workspace,
+    AcpPendingHandoffContext? pendingHandoffContext,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    if (_disposed) throw const AcpConnectionClosedException();
+    final resolvedPolicy =
+        permissionPolicy ??
+        (autoApprovePermissions
+            ? AcpPermissionPolicy.yolo
+            : await _rememberedPermissionPolicy(key.hostId, providerId) ??
+                  AcpPermissionPolicy.ask);
+    final launch = await _resolveLaunch(
+      providerId,
+      launchCommandOverride: launchCommandOverride,
+    );
+    if (launch is _LaunchError) {
+      return AcpSessionLaunchFailed(key, launch.error);
+    }
+    final resolved = _withProviderLabel(
+      launch as _ResolvedLaunch,
+      providerLabelOverride,
+    );
+    final workingDirectory = await _resolveWorkingDirectory(
+      key.hostId,
+      resolved.startsInHomeDirectory ? '~' : cwd,
+    );
+    if (workingDirectory.error case final error?) {
+      return AcpSessionLaunchFailed(key, error);
+    }
+    final resolvedWorkspace = await _resolveWorkspace(
+      key.hostId,
+      cwd: workingDirectory.value!,
+      options: workspace,
+    );
+    if (resolvedWorkspace.error case final error?) {
+      return AcpSessionLaunchFailed(key, error);
+    }
+    return _runOnBridges(
+      [key.bridge],
+      () => _handOffSession(
+        _currentKey(key),
+        launch: resolved,
+        cwd: workingDirectory.value!,
+        workspace: resolvedWorkspace.value!,
+        permissionPolicy: resolvedPolicy,
+        preserveHostYoloPermissions: autoApprovePermissions,
+        refreshBridgeExecutable: launchCommandOverride == null,
+        confirmInstall: confirmInstall,
+        chooseAuthentication: chooseAuthentication,
+        pendingHandoffContext: pendingHandoffContext,
+        onSessionPublished: onSessionPublished,
+      ),
+    );
+  }
+
+  Future<_LaneStep<AcpSessionLaunchResult>> _handOffSession(
+    AcpSessionKey key, {
+    required _ResolvedLaunch launch,
+    required String cwd,
+    required _ResolvedWorkspace workspace,
+    required AcpPermissionPolicy permissionPolicy,
+    required bool preserveHostYoloPermissions,
+    required bool refreshBridgeExecutable,
+    required MonkeyMuxInstallConfirmation? confirmInstall,
+    required AcpAuthenticationChooser? chooseAuthentication,
+    required AcpPendingHandoffContext? pendingHandoffContext,
+    required ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    final controller = _controllers[key.value];
+    if (controller == null) {
+      return _Done(AcpSessionLaunchFailed(key, _untrackedSessionError));
+    }
+    _Done<AcpSessionLaunchResult> refuse(
+      AcpSessionErrorKind kind,
+      String message,
+    ) => _Done(
+      AcpSessionLaunchFailed(
+        key,
+        AcpSessionError(kind: kind, message: message),
+      ),
+    );
+    _Done<AcpSessionLaunchResult>? checkPreconditions() {
+      if (!identical(_controllers[key.value], controller)) {
+        return _Done(AcpSessionLaunchFailed(key, _untrackedSessionError));
+      }
+      final currentState = controller.state;
+      if (!currentState.isLive ||
+          currentState.status != AcpConnectionStatus.ready ||
+          controller.isHeldElsewhere ||
+          controller.attachment.isTerminated) {
+        return refuse(
+          AcpSessionErrorKind.bridgeUnavailable,
+          'Reconnect this session before handing off.',
+        );
+      }
+      if (currentState.promptStatus != AcpPromptStatus.idle ||
+          controller.hasQueuedPrompts) {
+        return refuse(
+          AcpSessionErrorKind.unknown,
+          'Stop the current turn before handing off.',
+        );
+      }
+      return null;
+    }
+
+    if (checkPreconditions() case final failure?) {
+      return failure;
+    }
+
+    // Prevent prompts from racing into the outgoing controller and prevent
+    // MonkeyMux window-close recovery from dismissing the chat during swap.
+    controller._replacementSessionId = key.acpSessionId;
+    _diagnostics.info(
+      'acp.manager',
+      'hand_off_session',
+      fields: {'hostId': key.hostId},
+    );
+    final reservation = _reserveSlot();
+    final pending = () async {
+      final shared = _controllers.values.any(
+        (other) =>
+            !identical(other, controller) && other.bridgeKey == key.bridge,
+      );
+      final replaceInPlace =
+          !shared && await _supportsInPlaceBridgeReplacement(key.hostId);
+      if (checkPreconditions() case final failure?) {
+        controller._endReplacement();
+        reservation.release();
+        return failure.value;
+      }
+      var publishedAny = false;
+      void publish(AcpSessionKey next) {
+        publishedAny = true;
+        _rekey(key, next);
+        _notifyPublished(onSessionPublished, next);
+      }
+
+      AcpLegacyRestartWorkspaceRelease? releaseLegacyWorkspaceGuard;
+      var replacementStarted = false;
+      try {
+        final AcpSessionLaunchResult handedOff;
+        if (replaceInPlace) {
+          handedOff = await _replaceBridgeAndSession(
+            key: key,
+            controller: controller,
+            launch: launch,
+            cwd: cwd,
+            permissionPolicy: permissionPolicy,
+            preserveHostYoloPermissions: preserveHostYoloPermissions,
+            workspace: workspace,
+            confirmInstall: confirmInstall,
+            chooseAuthentication: chooseAuthentication,
+            onSessionPublished: publish,
+            reservation: reservation,
+            refreshBridgeExecutable: refreshBridgeExecutable,
+            recheckBeforeSuspend: () => checkPreconditions()?.value,
+            startFreshSession: true,
+            publishProvisional: true,
+            pendingHandoffContext: pendingHandoffContext,
+          );
+          if (handedOff case AcpSessionLaunchStarted(key: final nextKey)) {
+            replacementStarted = true;
+            if (!publishedAny) _rekey(key, nextKey);
+          }
+        } else {
+          if (!shared) {
+            try {
+              releaseLegacyWorkspaceGuard =
+                  await _acquireLegacyRestartWorkspaceGuard(
+                    key.hostId,
+                    cwd: cwd,
+                  );
+            } on Object catch (error) {
+              controller._endReplacement();
+              reservation.release();
+              return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+            }
+            if (checkPreconditions() case final failure?) {
+              controller._endReplacement();
+              reservation.release();
+              return failure.value;
+            }
+          }
+          if (releaseLegacyWorkspaceGuard != null) {
+            // An older MonkeyMux server without in-place bridge replacement:
+            // keep the workspace alive with the guard window while swapping.
+            try {
+              await _stopAll([key], waitForRemoteBridgeExit: true);
+            } on Object catch (error) {
+              controller._endReplacement();
+              reservation.release();
+              return AcpSessionLaunchFailed(key, _mapBridgeError(error));
+            }
+            handedOff = await _startBridgeAndSession(
+              hostId: key.hostId,
+              launch: launch,
+              cwd: cwd,
+              confirmInstall: confirmInstall,
+              existingSessionId: null,
+              permissionPolicy: permissionPolicy,
+              preserveHostYoloPermissions: preserveHostYoloPermissions,
+              workspace: workspace,
+              chooseAuthentication: chooseAuthentication,
+              onSessionPublished: publish,
+              reservation: reservation,
+              publishProvisional: true,
+              pendingHandoffContext: pendingHandoffContext,
+            );
+            if (handedOff case AcpSessionLaunchStarted(key: final nextKey)) {
+              replacementStarted = true;
+              if (!publishedAny) _rekey(key, nextKey);
+            }
+          } else {
+            // Either a shared bridge (fork) or no MonkeyMux workspace: start
+            // the target agent first so a failure leaves the current chat
+            // intact, then stop the outgoing session.
+            handedOff = await _startBridgeAndSession(
+              hostId: key.hostId,
+              launch: launch,
+              cwd: cwd,
+              confirmInstall: confirmInstall,
+              existingSessionId: null,
+              permissionPolicy: permissionPolicy,
+              preserveHostYoloPermissions: preserveHostYoloPermissions,
+              workspace: workspace,
+              chooseAuthentication: chooseAuthentication,
+              reservation: reservation,
+              pendingHandoffContext: pendingHandoffContext,
+            );
+            if (handedOff case AcpSessionLaunchStarted(key: final nextKey)) {
+              replacementStarted = true;
+              publish(nextKey);
+              await _stopAll([key]);
+            } else if (!_disposed &&
+                identical(_controllers[key.value], controller)) {
+              controller._endReplacement();
+            }
+          }
+        }
+        if (handedOff is AcpSessionLaunchStarted) {
+          _diagnostics.info(
+            'acp.manager',
+            'session_handed_off',
+            fields: {'hostId': key.hostId, 'inPlace': replaceInPlace},
+          );
+        }
+        return handedOff;
+      } finally {
+        await releaseLegacyWorkspaceGuard?.call(
+          replacementStarted: replacementStarted,
+        );
+      }
+    }();
+    _trackBridgeWork(key.bridge, pending);
+    return _Continue(pending);
+  }
+
   Future<AcpLegacyRestartWorkspaceRelease?> _acquireLegacyRestartWorkspaceGuard(
     int hostId, {
     String? cwd,
@@ -4610,6 +4885,7 @@ class AcpSessionManager {
     required AcpPermissionPolicy permissionPolicy,
     required _ResolvedWorkspace workspace,
     required _SlotReservation reservation,
+    MonkeyMuxInstallConfirmation? confirmInstall,
     AcpAuthenticationChooser? chooseAuthentication,
     ValueChanged<AcpSessionKey>? onSessionPublished,
     bool refreshBridgeExecutable = true,
@@ -4697,6 +4973,7 @@ class AcpSessionManager {
           providerLabel: launch.label,
           launchArgv: launch.argv,
           cwd: cwd,
+          confirmInstall: confirmInstall,
           refreshExecutable: refreshBridgeExecutable,
           resumeSessionId: sessionId,
         );

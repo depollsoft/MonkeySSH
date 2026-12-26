@@ -1031,3 +1031,223 @@ func TestPreviousNativeAcpBridgeIDsAreBoundedAndDistinct(t *testing.T) {
 		t.Fatalf("invalid id kept: %v", got)
 	}
 }
+
+func TestReplaceAcpBridgeWindowCrossProviderKeepsSlotUpdatesNameAndDoesNotLeakSessionID(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	origStop := stopNativeAcpBridgeForWindow
+	origStart := startAcpBridgeForReplace
+	origArgs := nativeAcpWindowArguments
+	t.Cleanup(func() {
+		stopNativeAcpBridgeForWindow = origStop
+		startAcpBridgeForReplace = origStart
+		nativeAcpWindowArguments = origArgs
+	})
+
+	var events []string
+	stopNativeAcpBridgeForWindow = func(id string) error {
+		events = append(events, "stop:"+id)
+		return nil
+	}
+	nativeAcpWindowArguments = func(string) ([]string, error) {
+		return []string{"/bin/sh", "-c", "sleep 60"}, nil
+	}
+
+	nextIDs := []string{
+		"22222222222222222222222222222222",
+		"33333333333333333333333333333333",
+	}
+	startIdx := 0
+	var configuredSessionIDs []string
+	startAcpBridgeForReplace = func(
+		ctx context.Context,
+		providerID string,
+		providerLabel string,
+		command string,
+		cwd string,
+		configure func(*acpBridge),
+	) (*acpBridge, error) {
+		id := nextIDs[startIdx]
+		startIdx++
+		events = append(events, "start:"+id)
+		b := &acpBridge{id: id, providerID: providerID}
+		if configure != nil {
+			configure(b)
+		}
+		if b.resumeSessionID != "" {
+			configuredSessionIDs = append(configuredSessionIDs, b.resumeSessionID)
+		}
+		return b, nil
+	}
+
+	server := newMuxServer("replace-cross-provider")
+	t.Cleanup(server.close)
+
+	const bridgeA = "11111111111111111111111111111111"
+	const bridgeB = "44444444444444444444444444444444"
+	if _, err := server.createWindow(createWindowOptions{name: "shell-0", cwd: home, command: "sleep 60"}); err != nil {
+		t.Fatalf("create shell-0: %v", err)
+	}
+	// Default-named Claude window in slot 1 (pinned + active).
+	w1, err := server.createWindow(createWindowOptions{
+		name:                "Claude Code",
+		cwd:                 home,
+		pinned:              true,
+		command:             "sleep 60",
+		nativeAcpBridgeID:   bridgeA,
+		nativeAcpProviderID: "builtin:claude-agent-acp",
+	})
+	if err != nil {
+		t.Fatalf("create w1: %v", err)
+	}
+	// Custom-named Claude window in slot 2.
+	if _, err := server.createWindow(createWindowOptions{
+		name:                "Auth refactor",
+		cwd:                 home,
+		command:             "sleep 60",
+		nativeAcpBridgeID:   bridgeB,
+		nativeAcpProviderID: "builtin:claude-agent-acp",
+	}); err != nil {
+		t.Fatalf("create w2: %v", err)
+	}
+	if _, err := server.createWindow(createWindowOptions{name: "shell-3", cwd: home, command: "sleep 60"}); err != nil {
+		t.Fatalf("create shell-3: %v", err)
+	}
+	if err := server.selectWindow(w1.id); err != nil {
+		t.Fatalf("select w1: %v", err)
+	}
+
+	client := &controlClient{}
+	// Hand off default-named pinned window in slot 0 (pinned partition) to Codex.
+	handled, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
+		ID:              "req-handoff-default-name",
+		Type:            "start_acp_bridge",
+		ReplaceBridgeID: bridgeA,
+		ProviderID:      "builtin:codex",
+		Provider:        "Codex",
+		Command:         "codex-acp",
+		Cwd:             home,
+	})
+	if !handled || err != nil {
+		t.Fatalf("handoff default-named window: handled=%v err=%v", handled, err)
+	}
+	// New bridge must start before stopping the outgoing bridge on handoff.
+	if got, want := events, []string{"start:" + nextIDs[0], "stop:" + bridgeA}; !slices.Equal(got, want) {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+	if len(configuredSessionIDs) != 0 {
+		t.Fatalf("cross-provider handoff leaked openSessionIDs: %v", configuredSessionIDs)
+	}
+
+	snaps := server.snapshots()
+	if len(snaps) != 4 {
+		t.Fatalf("window count = %d, want 4", len(snaps))
+	}
+	// Pinned window stays in pinned slot 0, active, renamed to "Codex", with no previous bridge IDs.
+	if snaps[0].NativeAcpBridgeID != nextIDs[0] ||
+		snaps[0].NativeAcpProviderID != "builtin:codex" ||
+		snaps[0].Name != "Codex" ||
+		!snaps[0].Pinned ||
+		!snaps[0].Active ||
+		len(snaps[0].NativeAcpPreviousBridgeIDs) != 0 {
+		t.Fatalf("unexpected handed-off pinned snapshot: %+v", snaps[0])
+	}
+
+	// Hand off custom-named unpinned window in slot 2 to Codex: custom name and slot stay.
+	handled, err = client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
+		ID:              "req-handoff-custom-name",
+		Type:            "start_acp_bridge",
+		ReplaceBridgeID: bridgeB,
+		ProviderID:      "builtin:codex",
+		Provider:        "Codex",
+		Command:         "codex-acp",
+		Cwd:             home,
+	})
+	if !handled || err != nil {
+		t.Fatalf("handoff custom-named window: handled=%v err=%v", handled, err)
+	}
+	snaps = server.snapshots()
+	if snaps[2].NativeAcpBridgeID != nextIDs[1] ||
+		snaps[2].NativeAcpProviderID != "builtin:codex" ||
+		snaps[2].Name != "Auth refactor" ||
+		snaps[2].Pinned ||
+		snaps[2].Active ||
+		len(snaps[2].NativeAcpPreviousBridgeIDs) != 0 {
+		t.Fatalf("unexpected handed-off custom-named snapshot: %+v", snaps[2])
+	}
+}
+
+func TestReplaceAcpBridgeWindowCrossProviderStartFailureKeepsOldWindowAlive(t *testing.T) {
+	home := t.TempDir()
+	setTestHomeDir(t, home)
+	t.Setenv("SHELL", "/bin/sh")
+
+	origStop := stopNativeAcpBridgeForWindow
+	origStart := startAcpBridgeForReplace
+	t.Cleanup(func() {
+		stopNativeAcpBridgeForWindow = origStop
+		startAcpBridgeForReplace = origStart
+	})
+
+	var stopCalls atomic.Int32
+	stopNativeAcpBridgeForWindow = func(string) error {
+		stopCalls.Add(1)
+		return nil
+	}
+	startAcpBridgeForReplace = func(
+		ctx context.Context,
+		providerID string,
+		providerLabel string,
+		command string,
+		cwd string,
+		configure func(*acpBridge),
+	) (*acpBridge, error) {
+		return nil, errors.New("codex failed to spawn")
+	}
+
+	server := newMuxServer("replace-cross-provider-fail")
+	t.Cleanup(server.close)
+
+	const bridgeID = "0123456789abcdef0123456789abcdef"
+	win, err := server.createWindow(createWindowOptions{
+		name:                "Claude Code",
+		cwd:                 home,
+		command:             "sleep 60",
+		nativeAcpBridgeID:   bridgeID,
+		nativeAcpProviderID: "builtin:claude-agent-acp",
+	})
+	if err != nil {
+		t.Fatalf("create window: %v", err)
+	}
+
+	client := &controlClient{}
+	handled, err := client.replaceAcpBridgeWindow(context.Background(), server, controlMessage{
+		ID:              "req-handoff-fail",
+		Type:            "start_acp_bridge",
+		ReplaceBridgeID: bridgeID,
+		ProviderID:      "builtin:codex",
+		Provider:        "Codex",
+		Command:         "codex-acp",
+		Cwd:             home,
+	})
+	if !handled || err == nil {
+		t.Fatalf("expected error on failed start, got handled=%v err=%v", handled, err)
+	}
+	if got := stopCalls.Load(); got != 0 {
+		t.Fatalf("outgoing bridge must not be stopped when handoff target fails to start; stopCalls=%d", got)
+	}
+	snaps := server.snapshots()
+	if len(snaps) != 1 || snaps[0].ID != win.id || snaps[0].NativeAcpBridgeID != bridgeID {
+		t.Fatalf("original window must remain intact after failed handoff start: %+v", snaps)
+	}
+	server.mu.Lock()
+	restarting := win.restarting
+	closing := win.closing
+	closed := server.closed
+	server.mu.Unlock()
+	if restarting || closing || closed {
+		t.Fatalf("original window/server state corrupted: restarting=%v closing=%v closed=%v", restarting, closing, closed)
+	}
+}
