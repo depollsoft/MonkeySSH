@@ -496,6 +496,7 @@ bool isSameSftpEntry(SftpFileAttrs? before, SftpFileAttrs? after) =>
     before?.size == after?.size &&
     before?.modifyTime == after?.modifyTime &&
     before?.userID == after?.userID &&
+    before?.groupID == after?.groupID &&
     (before == null) == (after == null);
 
 /// Whether [error] reports a user cancellation.

@@ -581,6 +581,35 @@ void registerPresentationScreensSftpBatchOperationsTests() {
       );
     });
 
+    test('an entry is the same only while nothing about it changed', () {
+      SftpFileAttrs entry({
+        int size = 5,
+        int mode = 0x81A4,
+        int time = 100,
+        int user = 1000,
+        int group = 1000,
+      }) => SftpFileAttrs(
+        size: size,
+        mode: SftpFileMode.value(mode),
+        modifyTime: time,
+        userID: user,
+        groupID: group,
+      );
+      expect(isSameSftpEntry(entry(), entry()), isTrue);
+      expect(isSameSftpEntry(null, null), isTrue);
+      expect(isSameSftpEntry(entry(), null), isFalse);
+      expect(isSameSftpEntry(null, entry()), isFalse);
+      for (final changed in [
+        entry(size: 6),
+        entry(mode: 0x8180),
+        entry(time: 101),
+        entry(user: 1001),
+        entry(group: 1001),
+      ]) {
+        expect(isSameSftpEntry(entry(), changed), isFalse);
+      }
+    });
+
     test('progress with several files never goes backwards', () {
       final progress = SftpBatchProgress(verb: 'Uploading', total: 4)
         ..start(0, 'a', totalBytes: 100)
