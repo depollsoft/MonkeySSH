@@ -206,7 +206,7 @@ class SftpBatchProgress extends ChangeNotifier {
 
   /// Records bytes moved for item [index], or for the current item.
   void updateBytes(int bytes, {int? index}) {
-    final item = index == null ? _running.values.last : _running[index];
+    final item = index == null ? _running.values.lastOrNull : _running[index];
     if (item == null) return;
     item.bytes = bytes;
     _changed();
@@ -249,8 +249,9 @@ class SftpBatchProgress extends ChangeNotifier {
 /// Items start in order, up to [width] at once. With [sizeOf], those running
 /// together stay within [sftpBatchBytes]; an item larger than that, or of
 /// unknown size, runs by itself. An item that the server refuses while others
-/// run, as one with too many open files does, gets a second try by itself,
-/// and if that works the batch goes on with half as many at once.
+/// run, as one with too many open files does, gets a second try by itself.
+/// If that works for any of those refused, the batch goes on with half as many
+/// at once.
 ///
 /// A cancellation marks the interrupted and remaining items as skipped. With
 /// [stopOnFailure], the first failure skips the remaining items too. Either
@@ -269,6 +270,7 @@ Future<SftpBatchReport> runSftpBatch<T>({
   final running = <int, Future<void>>{};
   // Items that wait for a second try by themselves.
   final refused = <int>[];
+  var tooMany = false;
   Object? firstError;
   var cancelled = false;
   var stopped = false;
@@ -341,8 +343,10 @@ Future<SftpBatchReport> runSftpBatch<T>({
       } else if (running.isEmpty) {
         final index = refused.removeAt(0);
         await attempt(index, alone: true);
-        if (results[index]?.outcome == SftpBatchOutcome.done) {
+        tooMany |= results[index]?.outcome == SftpBatchOutcome.done;
+        if (refused.isEmpty && tooMany) {
           limit = math.max(1, limit ~/ 2);
+          tooMany = false;
         }
         continue;
       }

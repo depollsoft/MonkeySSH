@@ -218,32 +218,34 @@ void registerPresentationScreensSftpBatchPoolTests() {
       ]);
     });
 
-    test('a file refused beside others is tried again by itself', () async {
-      final batch = _GatedBatch(['a', 'b', 'c', 'd', 'e', 'f'], width: 4);
+    test('files refused beside others are tried again one by one', () async {
+      final items = [for (var i = 0; i < 16; i++) '$i'];
+      final batch = _GatedBatch(items, width: 8);
       await pumpEventQueue();
-      await batch.finish('b', _refusal);
-      await batch.finish('d', _refusal);
+      for (final item in ['1', '3', '4', '6', '7']) {
+        await batch.finish(item, _refusal);
+      }
       // Nothing new starts, and the first try is not reported.
-      expect(batch.running, ['a', 'c']);
+      expect(batch.running, ['0', '2', '5']);
       expect(batch.progress.index, 0);
-      await batch.finish('a');
-      await batch.finish('c');
+      for (final item in ['0', '2', '5']) {
+        await batch.finish(item);
+      }
 
-      expect(batch.running, ['b']);
-      await batch.finish('b', _refusal);
-      expect(batch.running, ['d']);
-      await batch.finish('d');
-      // The second try of `d` worked, so half as many run at once.
-      expect(batch.running, ['e', 'f']);
+      expect(batch.running, ['1']);
+      await batch.finish('1', _refusal);
+      for (final item in ['3', '4', '6', '7']) {
+        expect(batch.running, [item]);
+        await batch.finish(item);
+      }
+      // Second tries worked, so half as many run at once, however many of
+      // the first eight were refused.
+      expect(batch.running, ['8', '9', '10', '11']);
       final report = await batch.finishAll();
-      expect(batch.started, ['a', 'b', 'c', 'd', 'b', 'd', 'e', 'f']);
+      expect(batch.started, hasLength(16 + 5));
       expect(_results(report), [
-        'a: done',
-        'b: failed The server refused it',
-        'c: done',
-        'd: done',
-        'e: done',
-        'f: done',
+        for (final item in items)
+          if (item == '1') '1: failed The server refused it' else '$item: done',
       ]);
     });
 
@@ -391,16 +393,32 @@ void registerPresentationScreensSftpBatchPoolTests() {
       final sftp = DistantSftpClient(host)..maxOpenFiles = 3;
       final progress = SftpBatchProgress(verb: 'Downloading', total: 40);
       _expectSteadyProgress(progress);
+      final mostRunning = <int, int>{};
+      progress.addListener(() {
+        final group = switch (progress.index) {
+          < 16 => 16,
+          < 24 => 8,
+          < 28 => 4,
+          _ => 2,
+        };
+        mostRunning[group] = max(
+          mostRunning[group] ?? 0,
+          progress.runningCount,
+        );
+      });
       final (report, saved) = await download(sftp, files, progress: progress);
 
       expect(report.allDone, isTrue);
+      // Half as many after each group with refused files, and two at a time
+      // from the 29th file to the last.
+      expect(mostRunning, {16: 16, 8: 8, 4: 4, 2: 2});
       expect(
         [for (final entry in saved) entry.file.readAsBytesSync().single],
         [for (var i = 0; i < 40; i++) i],
       );
       expect(sftp.openFiles, 0);
-      // Four requests for each file, and at most 24 refused ones: 13 of the
-      // first 16 files, 5 of the next 8 and 1 for every 4 after that.
+      // Four requests for each file and some refused ones: 13 of the first
+      // 16 files, 5 of the next 8 and 1 of the next 4.
       expect(sftp.requests, inInclusiveRange(40 * 4, 40 * 4 + 24));
     });
 
