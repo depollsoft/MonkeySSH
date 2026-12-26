@@ -138,6 +138,10 @@ class AssessTest(unittest.TestCase):
                 dict(check('CI', conclusion='SKIPPED'), startedAt=None)]
         self.assert_next(pull(checks=jobs), False, '--add-label ready-for-ci')
 
+    def test_stuck_label_must_also_wait_for_the_new_head_review(self):
+        status = self.assert_next(pull(OLD, labels=READY, events=[labelled(1)]), True, 'Wait for Copilot', minute=36)
+        self.assertNotIn('--add-label', status.next)
+
     def test_says_when_the_label_did_not_start_ci(self):
         self.assert_next(pull(labels=READY, events=[labelled(1)]), True, 'should start in a moment', minute=34)
         self.assert_next(pull(labels=READY, events=[labelled(1)]), False, '--remove-label ready-for-ci', minute=36)

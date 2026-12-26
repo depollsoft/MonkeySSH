@@ -280,12 +280,12 @@ def assess(pr: dict, number: int, queue_run: dict | None = None, now: datetime |
         return Status(True, 'CI is running.', facts)
     if ci == 'about to start':
         return Status(True, 'ready-for-ci is set, and CI should start in a moment.', facts)
-    if ci == 'did not start':
-        return Status(False, 'ready-for-ci has been set for more than five minutes and CI has not started. Remove the label and '
-                             f'add it again: gh pr edit {number} --remove-label ready-for-ci, then --add-label.', facts)
     if not reviewed:
         return Status(True, 'Wait for Copilot to review this head.' + (
             ' `ready-for-ci` now would test a commit that its comments may replace.' if ci == 'not started' else ''), facts)
+    if ci == 'did not start':
+        return Status(False, 'ready-for-ci has been set for more than five minutes and CI has not started. Remove the label and '
+                             f'add it again: gh pr edit {number} --remove-label ready-for-ci, then --add-label.', facts)
     if ci == 'not started':
         return Status(False, f'Reviewed, nothing open. If you are to merge it, start CI: gh pr edit {number} --add-label ready-for-ci', facts)
     removed = dropped(pr)
