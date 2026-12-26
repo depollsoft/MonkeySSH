@@ -43,6 +43,7 @@ import 'acp_session_presentation.dart';
 import 'agent_tool_icon.dart';
 import 'ai_session_picker.dart';
 import 'keyboard_list_navigation.dart';
+import 'mux_inbox.dart';
 import 'mux_window_label.dart';
 import 'mux_window_layout_controls.dart';
 import 'panel_header.dart';
@@ -1709,6 +1710,17 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     );
 
     final windows = _windows ?? const <TmuxWindow>[];
+    final groups = _projection.groupWindows(
+      windows,
+      inboxView:
+          widget.remoteMuxBackend == RemoteMuxBackend.monkeyMux &&
+          ref.watch(muxInboxViewProvider),
+      arranging: _arranging,
+      selectedChat: widget.activeNativeAcpSessionKey,
+      opening: widget.openingNativeChat,
+      windowRow: _buildWindowTile,
+      sessionRow: _buildNativeAcpSessionTile,
+    );
     final showArrangeAction =
         !_isLoadingWindows && (_arranging || _canArrangeWindows);
     final showShortcutButton =
@@ -1740,6 +1752,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                   PanelHeader(
                     title: 'windows',
                     actions: [
+                      if (showShortcutButton) const MuxInboxButton(),
                       if (showShortcutButton)
                         MergeSemantics(
                           child: Semantics(
@@ -1833,7 +1846,7 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                               ),
                             ...buildMuxServerWindowSlivers(
                               theme: theme,
-                              windows: windows,
+                              windows: groups.windows,
                               arranging: _arranging,
                               rowBuilder: _buildWindowTile,
                               onReorderStart:
@@ -1858,8 +1871,17 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
                               RemoteMuxBackend.monkeyMux)
                             SliverToBoxAdapter(
                               key: const ValueKey('mux-navigator-native-rows'),
-                              child: _buildNativeAcpSessionSection(theme),
+                              child: _buildNativeAcpSessionSection(
+                                theme,
+                                groups.sessions,
+                              ),
                             ),
+                          if (!_isLoadingWindows && _error == null)
+                            for (final section in groups.sections)
+                              SliverToBoxAdapter(
+                                key: section.key,
+                                child: section,
+                              ),
                           SliverToBoxAdapter(
                             key: const ValueKey('mux-navigator-footer'),
                             child: buildMuxWindowFooter(
@@ -1912,8 +1934,10 @@ class _TmuxNavigatorSheetState extends ConsumerState<_TmuxNavigatorSheet> {
     );
   }
 
-  Widget _buildNativeAcpSessionSection(ThemeData theme) {
-    final entries = _projection.orphanSessions;
+  Widget _buildNativeAcpSessionSection(
+    ThemeData theme,
+    List<AcpSessionState> entries,
+  ) {
     if (entries.isEmpty) {
       return const SizedBox.shrink();
     }
@@ -2548,6 +2572,56 @@ class MuxWindowProjection {
     ]);
   }
 
+  /// Only filter after binding native sessions to their server windows.
+  /// Otherwise a folded chat can reappear as an unbound session.
+  ({
+    List<TmuxWindow> windows,
+    List<AcpSessionState> sessions,
+    List<Widget> sections,
+  })
+  groupWindows(
+    List<TmuxWindow> windows, {
+    required bool inboxView,
+    required bool arranging,
+    required AcpSessionKey? selectedChat,
+    required OpeningNativeChat? opening,
+    required Widget Function(TmuxWindow) windowRow,
+    required Widget Function(AcpSessionState) sessionRow,
+  }) {
+    if (arranging) {
+      return (
+        windows: windows,
+        sessions: orphanSessions,
+        sections: const <Widget>[],
+      );
+    }
+    final inbox = MuxInbox<Widget Function()>(enabled: inboxView);
+    final visible = [
+      for (final w in windows)
+        if (inbox.keep(
+          () => windowRow(w),
+          window: w,
+          session: sessionForWindow(w),
+          selected: isMuxWindowSelectedHere(w, selectedChat, opening: opening),
+        ))
+          w,
+    ];
+    final sessions = [
+      for (final session in orphanSessions)
+        if (inbox.keep(
+          () => sessionRow(session),
+          session: session,
+          selected: session.key == selectedChat,
+        ))
+          session,
+    ];
+    return (
+      windows: visible,
+      sessions: sessions,
+      sections: inbox.sections((build) => build()),
+    );
+  }
+
   /// Carry the conversation the user saw even if sibling sessions reorder
   /// before the tap is dispatched. Unattached windows use remote discovery.
   String? liveSessionIdForWindow(TmuxWindow window) {
@@ -3052,7 +3126,10 @@ class _MuxWindowRowState extends State<MuxWindowRow> {
             widget.promoteEligibility.showAction ||
             widget.demoteEligibility.showAction);
 
-    final status = widget.connectionStatus ?? _windowStatus(p);
+    final status =
+        widget.connectionStatus ??
+        muxTaskBadge(context, p.window, p.session) ??
+        _windowStatus(p);
     // Only the controls change in Arrange. The number, title, status and
     // progress keep their original columns, including at large text sizes.
     final showPin = widget.arranging && !orphan;

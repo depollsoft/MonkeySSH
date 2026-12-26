@@ -34,7 +34,11 @@ class PanelHeader extends StatelessWidget {
             child: MonoHeaderTitle(title, fontSize: 23),
           );
           final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
-          if (actions.isNotEmpty && constraints.maxWidth < 235 * scale) {
+          // The MonkeyMux navigator can have four actions, including a
+          // text button. Wrap them before they truncate the panel title.
+          final inlineWidth = actions.length >= 4 ? 320 : 235;
+          if (actions.isNotEmpty &&
+              constraints.maxWidth < inlineWidth * scale) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [

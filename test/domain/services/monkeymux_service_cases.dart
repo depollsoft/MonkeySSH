@@ -841,6 +841,38 @@ exit 17
         );
       });
 
+      test(
+        'task reports survive copies and clear on the next full snapshot',
+        () {
+          TmuxWindow parse(String? status) =>
+              parseMonkeyMuxWindowSnapshotForTesting({
+                'id': '@2',
+                'index': 1,
+                'name': 'agent',
+                'active': false,
+                'taskStatus': ?status,
+                if (status == 'settled') 'settledAtEpochSeconds': 123,
+              })!;
+          final settled = parse('settled');
+          expect(settled.taskStatus, MuxTaskStatus.settled);
+          expect(settled.settledAtEpochSeconds, 123);
+          expect(
+            settled.copyWith(isActive: true).taskStatus,
+            MuxTaskStatus.settled,
+          );
+          expect(parse('in_progress').taskStatus, MuxTaskStatus.inProgress);
+          expect(parse('watching').taskStatus, MuxTaskStatus.watching);
+          expect(parse('needs_input').taskStatus, MuxTaskStatus.needsInput);
+          expect(parse('later'), parse(null));
+          expect(parse('watching'), isNot(parse(null)));
+          final updated = applyTmuxWindowChangeEvent([
+            settled,
+          ], TmuxWindowSnapshotEvent(parse(null)));
+          expect(updated.single.taskStatus, isNull);
+          expect(updated.single.settledAtEpochSeconds, isNull);
+        },
+      );
+
       test('maps helper program status onto tmux windows', () {
         final window = parseMonkeyMuxWindowSnapshotForTesting({
           'id': '@1',

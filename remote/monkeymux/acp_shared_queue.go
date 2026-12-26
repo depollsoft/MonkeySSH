@@ -193,6 +193,7 @@ func (b *acpBridge) applyQueueOpLocked(client *acpBridgeClient, op acpQueueOp, n
 			queue.prompts = append(queue.prompts, queued)
 		}
 		queue.bytes += size
+		b.resumeTaskLocked()
 		// The client has what it sent.
 		client.noteQueueSent(session, id, queued.rev)
 		b.queueChangedLocked(session)

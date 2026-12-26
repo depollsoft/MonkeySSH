@@ -17,6 +17,7 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/host_notifications.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
+import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
@@ -34,6 +35,7 @@ import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/shortcuts/app_shortcuts.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/mono_header_title.dart';
+import 'package:monkeyssh/presentation/widgets/mux_inbox.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_layout_controls.dart';
 import 'package:monkeyssh/presentation/widgets/panel_header.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
@@ -286,6 +288,8 @@ Future<void> _pumpNavigatorSheet(
 }) async {
   final session = _session();
   final manager = acpManager ?? FakeAcpSessionManager();
+  final database = AppDatabase.forTesting(NativeDatabase.memory());
+  addTearDown(database.close);
   final mockTmux = MockTmuxService();
   when(() => mockTmux.prefetchInstalledAgentTools(any()))
       .thenAnswer((_) async {});
@@ -295,6 +299,7 @@ Future<void> _pumpNavigatorSheet(
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
+        databaseProvider.overrideWithValue(database),
         tmuxServiceProvider.overrideWithValue(mockTmux),
         agentLaunchPresetServiceProvider.overrideWithValue(mockPresets),
         acpSessionManagerProvider.overrideWithValue(manager),
@@ -338,6 +343,193 @@ Future<void> _pumpNavigatorSheet(
 void main() {
   setUpAll(() {
     registerFallbackValue(_session());
+  });
+
+  group('Inbox view', () {
+    const active = TmuxWindow(
+      index: 0,
+      id: '@1',
+      name: 'Current',
+      isActive: true,
+      taskStatus: MuxTaskStatus.inProgress,
+    );
+    const watching = TmuxWindow(
+      index: 1,
+      id: '@2',
+      name: 'Watch CI',
+      isActive: false,
+      taskStatus: MuxTaskStatus.watching,
+    );
+    const settled = TmuxWindow(
+      index: 2,
+      id: '@3',
+      name: 'Merged fix',
+      isActive: false,
+      taskStatus: MuxTaskStatus.settled,
+      settledAtEpochSeconds: 200,
+    );
+    const running = TmuxWindow(
+      index: 3,
+      id: '@4',
+      name: 'Tests',
+      isActive: false,
+      programStatus: TerminalProgramStatus(
+        state: TerminalProgramState.working,
+        progress: 40,
+      ),
+    );
+    const blocked = TmuxWindow(
+      index: 3,
+      id: '@4',
+      name: 'Tests',
+      isActive: false,
+      taskStatus: MuxTaskStatus.inProgress,
+      programStatus: TerminalProgramStatus(
+        state: TerminalProgramState.blocked,
+        kind: TerminalProgramBlockedKind.permission,
+      ),
+    );
+    test('native turns leave Working on a decision, failure or completion', () {
+      final session = AcpSessionState(
+        key: AcpSessionKey.of(
+          hostId: 7,
+          providerId: 'copilot',
+          bridgeId: 'bridge',
+          acpSessionId: 'session',
+        ),
+        providerLabel: 'Copilot',
+        cwd: '/work',
+        status: AcpConnectionStatus.ready,
+        promptStatus: AcpPromptStatus.streaming,
+        createdAt: DateTime(2026),
+        lastActivityAt: DateTime(2026),
+      );
+      bool visible(AcpSessionState state) =>
+          MuxInbox<AcpSessionState>(enabled: true)
+              .keep(state, session: state, selected: false);
+      expect(visible(session), isFalse);
+      expect(visible(session.copyWith(pendingAuthentication: true)), isTrue);
+      expect(
+        visible(session.copyWith(status: AcpConnectionStatus.failed)),
+        isTrue,
+      );
+      expect(
+        visible(session.copyWith(promptStatus: AcpPromptStatus.idle)),
+        isTrue,
+      );
+    });
+
+    testWidgets(
+      'settled rows keep their window numbers and open newest first',
+      (tester) async {
+        const earlier = TmuxWindow(
+          index: 1,
+          id: '@2',
+          name: 'Earlier',
+          isActive: false,
+          flags: '!',
+          taskStatus: MuxTaskStatus.settled,
+          settledAtEpochSeconds: 100,
+        );
+        final mux = _FakeLayoutMuxService([active, earlier, settled]);
+        addTearDown(mux.dispose);
+        TmuxNavigatorAction? result;
+        await _pumpNavigatorSheet(
+          tester,
+          mux: mux,
+          backend: RemoteMuxBackend.monkeyMux,
+          onResult: (action) => result = action,
+        );
+        expect(find.text('Earlier'), findsNothing);
+        await tester.tap(find.text('Settled'));
+        await tester.pumpAndSettle();
+        expect(
+          tester.getTopLeft(find.text('Merged fix')).dy,
+          lessThan(tester.getTopLeft(find.text('Earlier')).dy),
+        );
+        await tester.tap(find.text('Merged fix'));
+        await tester.pumpAndSettle();
+        expect((result! as TmuxSwitchWindowAction).windowId, '@3');
+      },
+    );
+    for (final view in ['sheet', 'sidebar', 'bar']) {
+      testWidgets(
+        '$view folds settled and returns attention to the main list',
+        (tester) async {
+          final mux = _FakeLayoutMuxService([
+            active,
+            watching,
+            settled,
+            running,
+          ]);
+          addTearDown(mux.dispose);
+          if (view == 'sheet') {
+            await _pumpNavigatorSheet(
+              tester,
+              mux: mux,
+              backend: RemoteMuxBackend.monkeyMux,
+            );
+          } else {
+            await _pumpBarHost(
+              tester,
+              mux: mux,
+              placement: view == 'sidebar'
+                  ? TmuxBarPlacement.sidebar
+                  : TmuxBarPlacement.bottomOverlay,
+              initiallyExpanded: true,
+            );
+          }
+          expect(find.text('Merged fix'), findsNothing);
+          expect(find.text('Watch CI'), findsOneWidget);
+          expect(find.text('Working'), findsNothing);
+          await tester.tap(find.text('Settled'));
+          await tester.pumpAndSettle();
+          expect(find.text('Merged fix'), findsOneWidget);
+          await tester.tap(find.text('Settled'));
+          await tester.pumpAndSettle();
+          await tester.tap(findTooltip('Inbox view'));
+          await tester.pumpAndSettle();
+          expect(find.text('Watch CI'), findsNothing);
+          expect(find.text('Tests'), findsNothing);
+          expect(find.text('Current'), findsOneWidget);
+          expect(
+            find.descendant(
+              of: find.byKey(const ValueKey('mux-working')),
+              matching: find.text('2'),
+            ),
+            findsOneWidget,
+          );
+          await tester.tap(find.text('Working'));
+          await tester.pumpAndSettle();
+          expect(find.text('Watch CI'), findsOneWidget);
+          expect(find.text('Tests'), findsOneWidget);
+          await tester.tap(find.text('Working'));
+          await tester.pumpAndSettle();
+          mux.emitWindows([
+            active,
+            watching,
+            _win('@3', 2, 'Resumed'),
+            blocked,
+          ]);
+          await tester.pumpAndSettle();
+          expect(find.text('Settled'), findsNothing);
+          expect(find.text('Resumed'), findsOneWidget);
+          expect(find.text('Tests'), findsOneWidget);
+          expect(find.text('Watch CI'), findsNothing);
+          expect(
+            find.descendant(
+              of: find.byKey(const ValueKey('mux-working')),
+              matching: find.text('1'),
+            ),
+            findsOneWidget,
+          );
+          await tester.tap(findTooltip('Inbox view'));
+          await tester.pumpAndSettle();
+          expect(find.text('Working'), findsNothing);
+          expect(find.text('Watch CI'), findsOneWidget);
+        },
+      );
+    }
   });
 
   group('Arrange keeps the window list stationary', () {
