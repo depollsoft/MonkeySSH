@@ -6,6 +6,7 @@ import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:material_ui/material_ui.dart';
@@ -19,6 +20,44 @@ import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
+
+/// Overrides that let the settings screen import with sign-in switched off.
+List<Override> settingsImportOverrides(
+  AppDatabase db,
+  SecureTransferService transferService,
+) => [
+  databaseProvider.overrideWithValue(db),
+  authServiceProvider.overrideWithValue(FakeAuthService()),
+  authStateProvider.overrideWith(MockAuthStateNotifier.new),
+  secureTransferServiceProvider.overrideWithValue(transferService),
+  themeModeNotifierProvider.overrideWith(StaticThemeModeNotifier.new),
+  fontSizeNotifierProvider.overrideWith(StaticFontSizeNotifier.new),
+  fontFamilyNotifierProvider.overrideWith(StaticFontFamilyNotifier.new),
+  cursorStyleNotifierProvider.overrideWith(StaticCursorStyleNotifier.new),
+  bellSoundNotifierProvider.overrideWith(StaticBellSoundNotifier.new),
+  terminalThemeSettingsProvider.overrideWith(
+    StaticTerminalThemeSettingsNotifier.new,
+  ),
+];
+
+/// Imports the picked migration package from the settings screen, replacing
+/// everything.
+Future<void> replaceByMigrationImport(WidgetTester tester) async {
+  await tester.scrollUntilVisible(
+    find.text('Import migration package'),
+    300,
+    scrollable: find.byType(Scrollable).first,
+  );
+  await tester.tap(find.text('Import migration package'));
+  await tester.pumpAndSettle();
+
+  await tester.enterText(find.byType(TextField).last, '1234');
+  await tester.tap(find.text('Continue'));
+  await tester.pumpAndSettle();
+
+  await tester.tap(find.text('Replace'));
+  await tester.pumpAndSettle();
+}
 
 /// A full migration package for the passphrase `1234` that holds one host,
 /// 'Imported Host'.

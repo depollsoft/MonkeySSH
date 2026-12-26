@@ -10,9 +10,9 @@ import 'test_fixtures.dart';
 class FakeSshService extends SshService {
   /// Creates the service over the given repositories.
   FakeSshService({
-    required super.hostRepository,
-    required super.keyRepository,
-    required super.knownHostsRepository,
+    super.hostRepository,
+    super.keyRepository,
+    super.knownHostsRepository,
   });
 
   final Map<int, SshSession> _sessions = {};
