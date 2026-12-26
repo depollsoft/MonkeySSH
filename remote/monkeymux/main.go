@@ -14,6 +14,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"iter"
 	"net"
 	"net/url"
 	"os"
@@ -78,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.350"
+	monkeyMuxVersion                  = "0.1.351"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -5004,46 +5005,53 @@ func jsonStringFieldFromFile(path string, field string) string {
 // of tool output that says nothing about which pane owns the session.
 const sessionFileScanChunkBytes = 256 * 1024
 
-// jsonStringFieldValuesFromFileEnds returns the distinct values of field found
+// jsonStringFieldValuesFromFileEnds yields the distinct values of field found
 // in the first and last sessionFileScanChunkBytes of a JSONL file, in the order
-// encountered. A single oversized record (a large tool result) can cut a chunk's
-// scan short; callers treat the result as evidence collected, never as proof
+// encountered. It reads as it goes, so a caller that breaks off saves the rest
+// of the read. A single oversized record (a large tool result) can cut a chunk's
+// scan short; callers treat the values as evidence collected, never as proof
 // that no other value exists.
-func jsonStringFieldValuesFromFileEnds(path string, field string) []string {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil
-	}
-	values := []string{}
-	seen := map[string]bool{}
-	collect := func(reader io.Reader, skipPartialRecord bool) {
-		scanner := bufio.NewScanner(reader)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		if skipPartialRecord && !scanner.Scan() {
+func jsonStringFieldValuesFromFileEnds(path string, field string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		file, err := os.Open(path)
+		if err != nil {
 			return
 		}
-		for scanner.Scan() {
-			value := jsonStringFieldFromLine(scanner.Text(), field)
-			if value == "" || seen[value] {
-				continue
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			return
+		}
+		seen := map[string]bool{}
+		// scan reports whether the caller wants more values.
+		scan := func(reader io.Reader, skipPartialRecord bool) bool {
+			scanner := bufio.NewScanner(reader)
+			scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+			if skipPartialRecord && !scanner.Scan() {
+				return true
 			}
-			seen[value] = true
-			values = append(values, value)
+			for scanner.Scan() {
+				value := jsonStringFieldFromLine(scanner.Text(), field)
+				if value == "" || seen[value] {
+					continue
+				}
+				seen[value] = true
+				if !yield(value) {
+					return false
+				}
+			}
+			return true
+		}
+		if !scan(io.LimitReader(file, sessionFileScanChunkBytes), false) {
+			return
+		}
+		// Scan the tail whenever the head did not cover the whole file.
+		if info.Size() > sessionFileScanChunkBytes {
+			if _, err := file.Seek(info.Size()-sessionFileScanChunkBytes, io.SeekStart); err == nil {
+				scan(file, true)
+			}
 		}
 	}
-	collect(io.LimitReader(file, sessionFileScanChunkBytes), false)
-	// Scan the tail whenever the head did not cover the whole file.
-	if info.Size() > sessionFileScanChunkBytes {
-		if _, err := file.Seek(info.Size()-sessionFileScanChunkBytes, io.SeekStart); err == nil {
-			collect(file, true)
-		}
-	}
-	return values
 }
 
 func jsonStringFieldFromLine(line string, field string) string {
