@@ -1381,8 +1381,121 @@ void registerDomainServicesAcpHandoffServiceTests() {
           (params['prompt']! as List).cast<Map<String, Object?>>(),
       ];
 
-      test('prepends context on the first non-slash prompt and keeps it across '
-          'non-reset slash commands', () async {
+      test('stopping a Codex skill keeps the delivered conversation', () async {
+        var promptCount = 0;
+        final env = await startWithHandoff(
+          sampleHandoff,
+          onRequest: (transport, id, method, params) {
+            switch (method) {
+              case 'initialize':
+                transport.reply(id, const {
+                  'protocolVersion': 2,
+                  'info': {'name': 'codex-acp', 'version': '2.5.0'},
+                  'capabilities': <String, Object?>{},
+                });
+              case 'session/new':
+                transport.reply(id, const {
+                  'sessionId': 'codex-chat',
+                  'availableCommands': [
+                    {'name': r'$doit', 'description': 'Do the task'},
+                    {'name': 'configure', 'description': 'Configure the agent'},
+                  ],
+                });
+              case 'session/prompt':
+                if (++promptCount == 1) {
+                  transport.reply(id, const {'stopReason': 'end_turn'});
+                  return true;
+                }
+                // Codex echoes the inserted prompt before acknowledging it.
+                transport
+                  ..notify('session/update', {
+                    'sessionId': params['sessionId'],
+                    'update': {
+                      'sessionUpdate': 'user_message',
+                      'messageId': 'prompt-1',
+                      'content': params['prompt'],
+                    },
+                  })
+                  ..reply(id, const {'messageId': 'prompt-1'});
+              default:
+                return false;
+            }
+            return true;
+          },
+        );
+        final wire = env.conn.transports[env.key.bridgeId]!;
+        const control = AcpTextContent('/configure mode');
+        await env.mgr.prompt(env.key, const [control]);
+        expect(sentPromptBlocks(wire).single, [control.toJson()]);
+        const task = AcpTextContent(r'/$doit fix it');
+        final turn = env.mgr.prompt(env.key, const [task]);
+        await _pump();
+        expect(sentPromptBlocks(wire).last, [
+          AcpTextContent(sampleHandoff.note).toJson(),
+          task.toJson(),
+        ]);
+        wire.notify('session/update', {
+          'sessionId': env.key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'agent_message_chunk',
+            'messageId': 'answer',
+            'content': {'type': 'text', 'text': 'Working on it'},
+          },
+        });
+        await _pump();
+        await env.mgr.cancelPrompt(env.key);
+        wire.notify('session/update', {
+          'sessionId': env.key.acpSessionId,
+          'update': {
+            'sessionUpdate': 'state_update',
+            'state': 'idle',
+            'stopReason': 'cancelled',
+          },
+        });
+        await turn;
+        final stopped = env.mgr.state.byKeyValue(env.key.value)!;
+        expect(stopped.lastStopReason?.value, 'cancelled');
+        expect(stopped.pendingHandoffContext, isNull);
+        final messages = stopped.timeline.entries.whereType<AcpMessageEntry>();
+        final users = messages.where(
+          (entry) => entry.role == AcpMessageRole.user,
+        );
+        expect(users, hasLength(2));
+        final prompt = users.last;
+        final parsed = parseAcpHandoffContextBlocks(prompt.content)!;
+        expect(parsed.contextBody, contains('Check parser'));
+        expect(parsed.userBlocks.single.toJson(), task.toJson());
+      });
+
+      test('a cancelled prompt does not send its context twice', () async {
+        final env = await startWithHandoff(
+          sampleHandoff,
+          onRequest: (transport, id, method, params) {
+            if (method != 'session/prompt' ||
+                sentPromptBlocks(transport).length > 1) {
+              return false;
+            }
+            transport.replyError(id, -32800, 'Cancelled');
+            return true;
+          },
+        );
+        final wire = env.conn.transports[env.key.bridgeId]!;
+        await env.mgr.prompt(env.key, const [AcpTextContent('Start')]);
+        final stopped = env.mgr.state.byKeyValue(env.key.value)!;
+        final prompt = stopped.timeline.entries
+            .whereType<AcpMessageEntry>()
+            .single;
+        expect(
+          parseAcpHandoffContextBlocks(prompt.content)?.contextBody,
+          contains('Check parser'),
+        );
+        const next = AcpTextContent('What did you find?');
+        await env.mgr.prompt(env.key, const [next]);
+        expect(sentPromptBlocks(wire).last, [next.toJson()]);
+      });
+
+      test('prepends context on the first task and keeps it across '
+          'control commands', () async {
         final env = await startWithHandoff(sampleHandoff);
         final wire = env.conn.transports[env.key.bridgeId]!;
         expect(
@@ -1390,7 +1503,7 @@ void registerDomainServicesAcpHandoffServiceTests() {
           sampleHandoff,
         );
 
-        // Non-reset slash command goes through as-is and keeps context armed.
+        // A control command goes through as-is and keeps context armed.
         await env.mgr.prompt(env.key, const [AcpTextContent('/help')]);
         expect(
           env.mgr.state.byKeyValue(env.key.value)!.pendingHandoffContext,

@@ -16944,6 +16944,38 @@ class _SessionController {
   bool get _firstQueuedPromptIsOwn =>
       !_usesSharedQueue || !_promptQueue.first.inBridgeQueue;
 
+  // Codex handles its built-ins locally or starts a special turn for them.
+  // They must stay at the front of the prompt, even before the adapter has
+  // published its command list.
+  static const _codexCommands = {
+    'compact',
+    'goal',
+    'help',
+    'logout',
+    'mcp',
+    'model',
+    'plan',
+    'rename',
+    'review',
+    'review-branch',
+    'review-commit',
+    'skills',
+    'status',
+  };
+
+  bool _acceptsHandoffContext(String? command) {
+    if (command == null) return true;
+    if (_key.providerId != AcpBuiltinProviderIds.codex ||
+        kAcpHandoffFreshSlashCommands.contains(command) ||
+        _codexCommands.contains(command)) {
+      return false;
+    }
+    // codex-acp forwards /$skill and unrecognized names such as /doit as
+    // ordinary prompts. Skills also appear in the advertised command list.
+    return command.startsWith(r'$') ||
+        !_state.availableCommands.any((c) => c.name.toLowerCase() == command);
+  }
+
   Future<void> _drainPromptQueue() async {
     _shareWaitingPrompts();
     // A new session takes prompts only once session/new has named it and any
@@ -16996,7 +17028,8 @@ class _SessionController {
             slashCommand != null &&
             kAcpHandoffFreshSlashCommands.contains(slashCommand);
         final clearsHandoff = pendingHandoff != null && isFreshResetCommand;
-        final appliedHandoff = pendingHandoff != null && slashCommand == null
+        final appliedHandoff =
+            pendingHandoff != null && _acceptsHandoffContext(slashCommand)
             ? pendingHandoff
             : null;
         final dispatchContent = appliedHandoff == null
@@ -17219,9 +17252,18 @@ class _SessionController {
           if (identical(_pendingV2Turn, v2Turn)) {
             _pendingV2Turn = null;
           }
+          // A peer cancellation keeps the dispatched prompt in the timeline,
+          // just like a cancelled stop reason. Its note went with it, even
+          // when the agent had not yet replied.
+          final cancelledAfterDelivery =
+              sent &&
+              appliedHandoff != null &&
+              error is AcpRequestCancelledException &&
+              !error.cancelledLocally;
           final restoreHandoff =
               appliedHandoff ?? (clearsHandoff ? pendingHandoff : null);
           if (restoreHandoff != null &&
+              !cancelledAfterDelivery &&
               (!sent ||
                   (outputAtError ?? _rootOutputRevision) == outputAtDispatch) &&
               !_disposed &&

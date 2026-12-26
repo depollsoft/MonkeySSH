@@ -689,7 +689,7 @@ final class AcpSessionState {
   final MonkeyMuxAcpTransportState? transportState;
 
   /// Context carried over from a previous agent chat, waiting to accompany the
-  /// first non-slash prompt sent to this session.
+  /// first task prompt sent to this session, including a Codex skill.
   final AcpPendingHandoffContext? pendingHandoffContext;
 
   /// Highest timeline entry `order` included in the most recent successful
