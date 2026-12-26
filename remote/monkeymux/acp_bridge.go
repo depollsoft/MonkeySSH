@@ -375,9 +375,10 @@ type acpBridge struct {
 	replayBytes         int
 	pendingReplayEvents int
 	pendingReplayBytes  int
-	// cardRuns follows the tool cards sent whole again and again; see
-	// acp_replay_cards.go.
-	cardRuns map[acpCardCall]acpCardRun
+	// cardRuns follows the tool cards sent whole again and again, until
+	// keepCardCopies says to keep them; see acp_replay_cards.go.
+	cardRuns       map[acpCardCall]acpCardRun
+	keepCardCopies bool
 	// pendingReplayMaxBytes overrides acpPendingReplayMaxBytes when positive (used by tests).
 	pendingReplayMaxBytes int
 	// ackedReplayKeepBytes overrides acpAckedReplayKeepBytes when positive (used by tests).

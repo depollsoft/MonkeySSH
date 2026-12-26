@@ -286,6 +286,21 @@ func TestAcpCardCopiesAroundAnotherUpdateStayWhole(t *testing.T) {
 	}
 }
 
+func TestAcpCardCopiesStayWholeOnceAnMcpAppIsUsed(t *testing.T) {
+	t.Parallel()
+	c := newCardReplayTest(t)
+	c.publish(c.card(1), c.card(2))
+	event := mcpUiToolEventParams{SessionID: "root", ToolName: "chart"}
+	c.bridge.publishMcpUiToolEvent(event)
+	notification, err := buildMcpUiToolEventNotification(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.want = append(c.want, string(notification))
+	c.publish(c.card(3), c.card(4), c.card(5))
+	c.check()
+}
+
 func TestAcpCardCopiesReachEveryDevice(t *testing.T) {
 	t.Parallel()
 	c := newCardReplayTest(t)

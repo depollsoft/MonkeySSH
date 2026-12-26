@@ -127,7 +127,7 @@ func (b *acpBridge) supersedeCardCopyLocked(
 		}
 		return
 	}
-	if len(b.loadingSessions) > 0 {
+	if b.keepCardCopies || len(b.loadingSessions) > 0 {
 		// History that a load replays is not part of a run.
 		return
 	}
@@ -151,6 +151,16 @@ func (b *acpBridge) supersedeCardCopyLocked(
 	run.copies++
 	run.newest = message.Sequence
 	b.cardRuns[*card] = run
+}
+
+// keepAllCardCopies leaves every later copy whole. The app joins an MCP app
+// event to a card by its title, right away or when a later copy has the title
+// it looks for, and any copy can change the title.
+func (b *acpBridge) keepAllCardCopies() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.keepCardCopies = true
+	clear(b.cardRuns)
 }
 
 // endCardRunsLocked ends the run of the call that data is an update for. A
