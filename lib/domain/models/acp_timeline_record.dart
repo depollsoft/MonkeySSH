@@ -119,6 +119,7 @@ final class AcpTimelineRecord {
               'anchor': [anchor.type, anchor.entityId, anchor.position],
             if (cursor.canFork) 'fork': true,
             if (cursor.canRewind) 'rewind': true,
+            if (!cursor.hasCapabilities) 'unsaid': true,
           },
       ],
     if (childLabels.isNotEmpty)
@@ -155,7 +156,7 @@ final class AcpTimelineRecord {
                 'exitCode': ?exit.exitCode,
                 'signal': ?exit.signal,
               }),
-            if (value.canCancel) 'canCancel': true,
+            if (value.hasCapabilities) 'canCancel': value.canCancel,
           },
       },
   };
@@ -266,7 +267,7 @@ AcpTimelineBuilder acpTimelineBuilderFromRecord(
                   entityId: anchor[1] as String,
                   position: anchor[2] as String,
                 ),
-          hasCapabilities: true,
+          hasCapabilities: cursor['unsaid'] != true,
           canFork: cursor['fork'] == true,
           canRewind: cursor['rewind'] == true,
         ),
@@ -304,6 +305,7 @@ AcpTimelineBuilder acpTimelineBuilderFromRecord(
             : AcpDisplayTerminalExitStatus.fromJson(exit)
         ..hasWholeOutput = fields['whole'] == true
         ..canCancel = fields['canCancel'] == true
+        ..hasCapabilities = fields['canCancel'] != null
         ..decoder.restore(
           fields['output'] as String? ?? '',
           truncated: fields['truncated'] == true,
@@ -358,7 +360,7 @@ AcpJsonMap _entryToJson(AcpTimelineEntry entry) => switch (entry) {
       ],
     'rawInput': ?entry.rawInput,
     'rawOutput': ?entry.rawOutput,
-    if (entry.canCancel) 'canCancel': true,
+    if (entry.hasCapabilities) 'canCancel': entry.canCancel,
     'parent': ?entry.parentToolCallId,
     if (entry.isSubagent) 'subagent': true,
     if (entry.meta.isNotEmpty) 'meta': entry.meta,
@@ -438,6 +440,7 @@ AcpTimelineEntry _entryFromJson(AcpJsonMap json) {
         rawInput: json['rawInput'],
         rawOutput: json['rawOutput'],
         canCancel: json['canCancel'] == true,
+        hasCapabilities: json['canCancel'] != null,
         parentToolCallId: json['parent'] as String?,
         isSubagent: json['subagent'] == true,
         meta: json['meta'] as AcpJsonMap? ?? const <String, Object?>{},
