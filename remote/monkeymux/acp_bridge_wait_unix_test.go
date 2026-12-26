@@ -163,6 +163,33 @@ func TestAcpWaitDrainsFinalOutputBeforeWindowCleanup(t *testing.T) {
 				if frame.Type != "state" || frame.State != "exited" {
 					t.Fatalf("missing exit: %+v", frame)
 				}
+				// A control stream can have read the socket while the app is
+				// still waiting for the relayed bytes.
+				select {
+				case <-done:
+					t.Fatal("window closed before the app acknowledged the exit")
+				case <-time.After(50 * time.Millisecond):
+				}
+				late, replay := attachTestClient(t, bridge, acpWireMessage{})
+				readTestAcpFrame(t, replay, late) // hello
+				ack := acpWireMessage{Version: acpBridgeProtocolVersion, Type: "ack", Ack: frame.Sequence}
+				if err := writeAcpWireFrame(client, ack); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-done:
+					t.Fatal("window closed during a late client's replay")
+				case <-time.After(50 * time.Millisecond):
+				}
+				if got := readTestAcpFrame(t, replay, late); got.Type != "output" || string(got.Data) != last {
+					t.Fatalf("missing replayed output: %+v", got)
+				}
+				if got := readTestAcpFrame(t, replay, late); got.Type != "state" || got.Sequence != ack.Ack {
+					t.Fatalf("missing replayed exit: %+v", got)
+				}
+				if err := writeAcpWireFrame(late, ack); err != nil {
+					t.Fatal(err)
+				}
 				timeout = time.Second // A reader must not wait for the drain deadline.
 			}
 			select {

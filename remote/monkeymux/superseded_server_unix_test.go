@@ -176,8 +176,8 @@ func TestSupersededCheckNeedsTheSameNewerServer(t *testing.T) {
 		answers <- step.pid
 		// The loop takes the next tick only once it has acted on the answer.
 		ticks <- time.Time{}
-		if s.superseded.Load() != step.superseded || s.isClosed() != step.closed {
-			t.Fatalf("after %+v: superseded %t, closed %t", step, s.superseded.Load(), s.isClosed())
+		if s.pushNotifier().isSuperseded() != step.superseded || s.isClosed() != step.closed {
+			t.Fatalf("after %+v: superseded %t, closed %t", step, s.pushNotifier().isSuperseded(), s.isClosed())
 		}
 	}
 	select {
@@ -255,17 +255,56 @@ func TestSupersededServerLeavesChatNotificationsToTheNewerOne(t *testing.T) {
 		t.Fatalf("requests while covered by the app = %q, want none", got)
 	}
 	h.clock.Advance(pushLocalTTL + time.Second)
-	h.server.superseded.Store(true)
+	h.server.pushNotifier().setSuperseded(true)
 	if got := finishTurn(); got != "" {
 		t.Fatalf("requests while superseded = %q, want none", got)
 	}
 	// The newer server failed. What it already reported stays unreported here.
-	h.server.superseded.Store(false)
+	h.server.pushNotifier().setSuperseded(false)
 	if got := finishTurn(); got != "" {
 		t.Fatalf("requests on the first poll after taking over = %q, want none", got)
 	}
 	if got := finishTurn(); got != "finished" {
 		t.Fatalf("requests after taking over = %q, want finished", got)
+	}
+}
+
+func TestSupersededServerDropsStatusReadAcrossUpgrade(t *testing.T) {
+	h := newPushTestHarness(t)
+	h.register(t, newPushTestDevice(t, 1))
+	h.server.mu.Lock()
+	h.server.windows = append(h.server.windows, &muxWindow{id: "@7", nativeAcpBridgeID: foreignTestBridgeID})
+	h.server.mu.Unlock()
+
+	previous := pushBridgeStatus
+	t.Cleanup(func() { pushBridgeStatus = previous })
+	status := acpBridgeInfo{ID: foreignTestBridgeID, StartedAt: 100}
+	pushBridgeStatus = func(string) (acpBridgeInfo, error) { return status, nil }
+	h.server.pollPushBridges()
+	reading, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	pushBridgeStatus = func(string) (acpBridgeInfo, error) {
+		close(reading)
+		<-release
+		status.CompletedTurns++
+		return status, nil
+	}
+	go func() {
+		defer close(done)
+		h.server.pollPushBridges()
+	}()
+	select {
+	case <-reading:
+	case <-time.After(5 * time.Second):
+		close(release)
+		<-done
+		t.Fatal("no status request")
+	}
+	h.server.pushNotifier().setSuperseded(true)
+	close(release)
+	<-done
+	h.notifier.inflight.Wait()
+	if got := h.kinds(); got != "" {
+		t.Fatalf("notifications admitted after replacement: %q", got)
 	}
 }
 

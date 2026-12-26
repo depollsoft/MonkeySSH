@@ -18,56 +18,76 @@ func acpStateEnded(state string) bool {
 // the status requests held for it. The caller holds b.mu.
 func (b *acpBridge) endLocked(state string) {
 	b.state = state
-	b.drainingExit = false
+	if b.exitDrain != nil {
+		close(b.exitDrain.wake)
+		b.exitDrain = nil
+	}
 	if b.ended != nil {
 		close(b.ended)
 		b.ended = nil
 	}
 }
 
-// Mark the provider as finished immediately, but keep acp wait from retiring
-// the window until the final state has made it through each live writer.
-func (b *acpBridge) startDrainLocked(state string) []*acpBridgeClient {
-	b.state = state
-	b.drainingExit = true
-	clients := make([]*acpBridgeClient, 0, len(b.clients))
-	for _, client := range b.clients {
-		clients = append(clients, client)
-	}
-	return clients
+// A socket flush can leave the final frames in a control stream that closes
+// with the window. Wait for the app's sequence acknowledgment instead.
+type acpExitDrain struct {
+	sequence uint64
+	wake     chan struct{}
 }
 
-// All clients share one deadline. Closing a window explicitly still cancels
-// its clients immediately, and a stalled reader cannot hold the window open.
-func (b *acpBridge) finishDrain(state string, clients []*acpBridgeClient) {
-	if clients == nil {
+func (b *acpBridge) startDrainLocked(state string) *acpExitDrain {
+	b.state = state
+	if b.exitDrain != nil {
+		close(b.exitDrain.wake)
+	}
+	b.exitDrain = &acpExitDrain{wake: make(chan struct{}, 1)}
+	return b.exitDrain
+}
+
+// Recheck the live clients under the attach lock after each acknowledgment or
+// departure. A late replay shares the original deadline with the first reader.
+func (b *acpBridge) finishDrain(state string, d *acpExitDrain) {
+	if d == nil {
 		return
 	}
-	if len(clients) > 0 {
-		timer := time.NewTimer(acpProviderDrainTimeout)
-		defer timer.Stop()
-	drain:
-		for _, client := range clients {
-			select {
-			case <-client.finalFlushed:
-			case <-client.done:
-			case <-client.displaced:
-			case <-timer.C:
-				break drain
+	timer := time.NewTimer(acpProviderDrainTimeout)
+	defer timer.Stop()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for b.exitDrain == d {
+		var pending *acpBridgeClient
+		for _, client := range b.clients {
+			if client.ackedSequence < d.sequence {
+				pending = client
+				break
 			}
 		}
+		if pending == nil {
+			break
+		}
+		b.mu.Unlock()
+		expired := false
+		select {
+		case <-d.wake:
+		case <-pending.done:
+		case <-pending.displaced:
+		case <-timer.C:
+			expired = true
+		}
+		b.mu.Lock()
+		if expired {
+			break
+		}
 	}
-	b.mu.Lock()
-	if b.state == state {
+	if b.exitDrain == d {
 		b.endLocked(state)
 	}
-	b.mu.Unlock()
 }
 
 // waitEnded blocks until the chat has ended, the peer is gone or hold passes.
 func (b *acpBridge) waitEnded(conn net.Conn, hold time.Duration) {
 	b.mu.Lock()
-	if acpStateEnded(b.state) && !b.drainingExit {
+	if acpStateEnded(b.state) && b.exitDrain == nil {
 		b.mu.Unlock()
 		return
 	}
