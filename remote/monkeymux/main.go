@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.355"
+	monkeyMuxVersion                  = "0.1.356"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -5239,6 +5239,7 @@ func serveSession(
 	server.startSocketRepublisher()
 	server.startAgentSessionTitleRefresher()
 	server.startPushLoop()
+	server.startSupersededCheck()
 
 	for {
 		conn, err := server.acceptConnection()

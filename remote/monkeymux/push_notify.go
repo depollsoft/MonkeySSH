@@ -571,6 +571,11 @@ type pushNotifier struct {
 	// are dropped and an in-flight push that lands afterward triggers a clear.
 	closedWindows map[string]pushClosedWindowInfo
 	pendingCloses []pushClosedWindow
+	// sending counts posts and bridge polls in progress. A replaced server
+	// waits for them before it gives up its windows.
+	sending int
+	// Guarded by mu together with native chat notification admission.
+	superseded map[string]bool
 	// inflight tracks posts so tests can wait for them, and queued the window
 	// events taken in but not yet raised or held.
 	inflight sync.WaitGroup
@@ -1973,7 +1978,7 @@ func (s *muxServer) raiseEligiblePush(windowID string, kind string, chat pushNat
 		devices = eligible.recipients(devices, kind, now)
 	}
 	notifier.mu.Lock()
-	if _, closed := notifier.closedWindows[windowID]; closed {
+	if _, closed := notifier.closedWindows[windowID]; closed || notifier.superseded[chat.BridgeID] {
 		notifier.mu.Unlock()
 		return
 	}
@@ -2060,7 +2065,7 @@ func (s *muxServer) raisePushAttention(
 		previous uint64
 	}
 	notifier.mu.Lock()
-	if _, closed := notifier.closedWindows[windowID]; closed {
+	if _, closed := notifier.closedWindows[windowID]; closed || notifier.superseded[chat.BridgeID] {
 		notifier.mu.Unlock()
 		return
 	}
@@ -2070,6 +2075,13 @@ func (s *muxServer) raisePushAttention(
 		key := pushAttentionKey{deviceID: device.DeviceID, bridgeID: chat.BridgeID, kind: kind}
 		previous := max(notifier.delivered[key], info.PushDelivered[acpPushDeliveredKey(device.DeviceID, kind)])
 		if previous >= generation {
+			// Another server may have sent it, under any host reference of
+			// this device. This one still withdraws it when the window closes.
+			for _, alias := range devices {
+				if alias.DeviceID == device.DeviceID {
+					notifier.noteWindowPushedLocked(alias.DeviceID, windowID, alias.HostRef, now)
+				}
+			}
 			notifier.delivered[key] = previous
 			continue
 		}
@@ -2162,6 +2174,7 @@ func (n *pushNotifier) post(job pushJob, done func(string)) {
 	// Once a closing server's drain waits on inflight, a later post is not
 	// counted: WaitGroup.Add must not race its Wait.
 	n.mu.Lock()
+	n.sending++
 	counted := !n.stopPosts
 	if counted {
 		n.inflight.Add(1)
@@ -2171,6 +2184,7 @@ func (n *pushNotifier) post(job pushJob, done func(string)) {
 		if counted {
 			defer n.inflight.Done()
 		}
+		defer n.doneSending()
 		if status {
 			defer func() {
 				n.mu.Lock()
@@ -2187,6 +2201,12 @@ func (n *pushNotifier) post(job pushJob, done func(string)) {
 			done(result)
 		}
 	}()
+}
+
+func (n *pushNotifier) doneSending() {
+	n.mu.Lock()
+	n.sending--
+	n.mu.Unlock()
 }
 
 var pushTicketHashPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -2663,6 +2683,31 @@ func (s *muxServer) startPushLoop() {
 	}()
 }
 
+// Ownership changes and new chat deliveries take the same lock. Already
+// admitted jobs keep their retries. A returning server needs a fresh baseline.
+func (n *pushNotifier) setSuperseded(bridges map[string]bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.superseded = bridges
+	for id := range bridges {
+		delete(n.bridges, id)
+	}
+	for key := range n.pending {
+		if bridges[key.bridgeID] {
+			delete(n.pending, key)
+		}
+	}
+	n.deferred = slices.DeleteFunc(n.deferred, func(event pushDeferred) bool {
+		return bridges[event.chat.BridgeID]
+	})
+}
+
+func (n *pushNotifier) isSuperseded(bridgeID string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.superseded[bridgeID]
+}
+
 func (s *muxServer) pollPushBridges() {
 	notifier := s.pushNotifier()
 	if devices, _ := notifier.store.snapshotFor(s.session); len(devices) == 0 {
@@ -2674,6 +2719,10 @@ func (s *muxServer) pollPushBridges() {
 		notifier.mu.Unlock()
 		return
 	}
+	notifier.mu.Lock()
+	notifier.sending++
+	defer notifier.doneSending()
+	notifier.mu.Unlock()
 	s.flushPushDeferred()
 	type target struct{ windowID, bridgeID string }
 	s.mu.Lock()
@@ -2687,6 +2736,9 @@ func (s *muxServer) pollPushBridges() {
 	live := map[string]bool{}
 	for _, target := range targets {
 		live[target.bridgeID] = true
+		if notifier.isSuperseded(target.bridgeID) {
+			continue
+		}
 		info, err := pushBridgeStatus(target.bridgeID)
 		if err != nil {
 			// Keep the baseline: events while the status read failed are
@@ -2733,6 +2785,9 @@ func (n *pushNotifier) pendingHeld(bridgeID string, kind string, request uint64)
 	now := n.now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.superseded[bridgeID] {
+		return false
+	}
 	if request == 0 {
 		delete(n.pending, key)
 		return false
@@ -2751,6 +2806,9 @@ func (n *pushNotifier) pendingHeld(bridgeID string, kind string, request uint64)
 func (n *pushNotifier) observeBridge(bridgeID string, info acpBridgeInfo) (bool, string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.superseded[bridgeID] {
+		return false, ""
+	}
 	next := pushBridgeBaseline{startedAt: info.StartedAt, turns: info.CompletedTurns}
 	previous, known := n.bridges[bridgeID]
 	n.bridges[bridgeID] = next

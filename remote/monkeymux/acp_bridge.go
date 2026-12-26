@@ -1609,8 +1609,10 @@ func serveAcpBridgeWithReady(bridge *acpBridge, ready chan<- struct{}) error {
 	// it. The lifetime lock goes only after the provider has stopped and the
 	// socket is gone, so a free lock never belongs to a running provider.
 	releaseLifetime := func() {}
+	releaseHosted := holdHostedAcpBridge(bridge.id)
 	defer func() {
 		bridge.stop()
+		releaseHosted()
 		releaseLifetime()
 		bridge.markServeDone()
 	}()
