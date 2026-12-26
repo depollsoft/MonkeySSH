@@ -12,7 +12,7 @@ void main() {
       final result = await Process.run('bash', ['-n', script]);
       expect(result.exitCode, 0, reason: '$script: ${result.stderr}');
     }
-  });
+  }, skip: Platform.isWindows);
 
   test('ACP setup help does not require SSH prerequisites', () async {
     final result = await Process.run('bash', const [
@@ -21,5 +21,5 @@ void main() {
     ]);
     expect(result.exitCode, 0);
     expect(result.stdout, contains('setup_acp_test_env.sh teardown'));
-  });
+  }, skip: Platform.isWindows);
 }

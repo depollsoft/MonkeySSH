@@ -37,6 +37,21 @@ class AcpMarkdownBody extends MarkdownBody {
   @visibleForTesting
   final ValueChanged<String>? debugOnParse;
 
+  /// Whether [context] is inside the last block of this Markdown body.
+  /// Check on scroll start so identical code blocks can be distinguished
+  /// without wrapping or rebuilding a block when another follows it.
+  static bool isLastBlock(BuildContext context) {
+    final body = context.findAncestorStateOfType<_AcpMarkdownBodyState>();
+    if (body == null || body._children.isEmpty) return false;
+    final last = body._children.last;
+    var found = false;
+    context.visitAncestorElements((ancestor) {
+      found = identical(ancestor.widget, last);
+      return !found && ancestor != body.context;
+    });
+    return found;
+  }
+
   @override
   State<MarkdownWidget> createState() => _AcpMarkdownBodyState();
 

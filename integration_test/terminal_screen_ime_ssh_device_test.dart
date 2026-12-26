@@ -16,6 +16,8 @@ import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:xterm/xterm.dart';
 
+import 'helpers/live_ssh_terminal_helpers.dart';
+
 const _deleteDetectionMarker = '\u200B\u200B';
 const _testHost = String.fromEnvironment('TEST_SSH_HOST');
 const _testPort = int.fromEnvironment('TEST_SSH_PORT');
@@ -88,7 +90,7 @@ void main() {
       ),
     );
 
-    await _pumpUntilConnected(tester);
+    await pumpUntilConnected(tester, description: 'SSH connection to host');
     await _focusTerminal(tester);
 
     final terminal = _terminalFromView(tester);
@@ -189,17 +191,6 @@ void main() {
       expectedResult: 'didntest',
     );
   }, skip: !_hasSshImeTestConfig);
-}
-
-Future<void> _pumpUntilConnected(WidgetTester tester) async {
-  for (var i = 0; i < 120; i += 1) {
-    await tester.pump(const Duration(milliseconds: 250));
-    if (find.text('Connecting...').evaluate().isEmpty) {
-      break;
-    }
-  }
-  expect(find.textContaining('Failed to start shell'), findsNothing);
-  expect(find.textContaining('Connection failed'), findsNothing);
 }
 
 Future<void> _focusTerminal(WidgetTester tester) async {

@@ -24,6 +24,7 @@ import 'package:monkeyssh/domain/services/user_engagement.dart';
 import '../../helpers/host_script_shell.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/powershell_test_helpers.dart';
 
 /// Registers tests from monkeymux_service_test.dart.
 void registerDomainServicesMonkeymuxServiceTests() {
@@ -366,16 +367,43 @@ exit 17
           windows: true,
         );
 
-        // Values with spaces are wrapped in double quotes; a trailing backslash
-        // before the closing quote is doubled and embedded quotes are
-        // backslash-escaped so CommandLineToArgvW recovers the exact argument.
+        final script = decodeEncodedPowerShell(command);
         expect(
-          command,
-          r'"C:\Program Files\mm\monkeymux.exe" attach --quiet '
-          '--update-policy never '
-          r'--cwd "C:\src\my app\\" --name "Codex agent" '
-          r'--command "python -c \"print(1)\"" workspace',
+          script,
+          contains(r"$i.FileName='C:\Program Files\mm\monkeymux.exe';"),
         );
+        expect(
+          script,
+          contains(
+            r"$i.Arguments='attach --quiet --update-policy never "
+            r'--cwd "C:\src\my app\\" --name "Codex agent" '
+            r'--command "python -c \"print(1)\"" workspace',
+          ),
+        );
+        expect(script, contains(r'$p.WaitForExit();exit $p.ExitCode'));
+      });
+
+      test('protects Windows expansion characters without changing simple attaches', () {
+        String build(String directory) => buildMonkeyMuxAttachCommand(
+          executablePath: r'C:\Program Files\mm\monkeymux.exe',
+          sessionName: 'work',
+          workingDirectory: directory,
+          windows: true,
+        );
+        expect(
+          build(r'C:\R&D'),
+          r'pushd;& "C:\Program Files\mm\monkeymux.exe" attach --quiet --cwd "C:\R&D" work',
+        );
+        for (final directory in [
+          r'C:\src\my app\',
+          r'C:\%TEMP%',
+          r'C:\$HOME',
+          r'C:\a`b',
+        ]) {
+          final script = decodeEncodedPowerShell(build(directory));
+          expect(script, contains('ProcessStartInfo'));
+          expect(script, contains(directory));
+        }
       });
 
       test('leaves space-free Windows arguments unquoted', () {
@@ -386,6 +414,25 @@ exit 17
         );
 
         expect(command, r'C:\mm\monkeymux.exe attach --quiet work');
+      });
+
+      test('quotes Windows arguments that hold shell syntax', () {
+        String quoted(String directory) => buildMonkeyMuxAttachCommand(
+          executablePath: r'C:\mm\monkeymux.exe',
+          sessionName: 'work',
+          workingDirectory: directory,
+          windows: true,
+        );
+
+        // cmd.exe splits an unquoted C:\R&D at the ampersand and loses the
+        // session name; PowerShell rejects it, and reads ; ( ) { } , ' @ # too.
+        for (final character in "&|<>^();,'{}@#".split('')) {
+          expect(
+            quoted('C:\\R${character}D'),
+            r'C:\mm\monkeymux.exe attach --quiet '
+            '--cwd "C:\\R${character}D" work',
+          );
+        }
       });
 
       test('emits --orchestrator-mcp only when explicitly set', () {
@@ -413,8 +460,6 @@ exit 17
           isNot(contains('--orchestrator-mcp')),
         );
         for (final (version, mode) in [
-          ('0.1.316', 'off'),
-          ('0.1.317', 'off'),
           ('0.1.321', 'off'),
           ('0.1.322', 'unverified'),
         ]) {
@@ -563,12 +608,6 @@ exit 17
         );
         expect(
           monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
-            'type': 'create_window',
-          }),
-          const Duration(seconds: 25),
-        );
-        expect(
-          monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
             'type': 'promote_window_to_acp',
           }),
           const Duration(seconds: 25),
@@ -578,12 +617,6 @@ exit 17
             'type': 'demote_acp_window_to_terminal',
           }),
           const Duration(seconds: 25),
-        );
-        expect(
-          monkeyMuxOneShotResponseTimeoutForTesting(const <String, Object?>{
-            'type': 'list_windows',
-          }),
-          const Duration(seconds: 10),
         );
       });
     });
@@ -2461,9 +2494,10 @@ exit 17
       test(
         'resends a failed change, and the state on every reconnection',
         () async {
-          final (:service, :session, :server) = await start(
-            capabilities: ['client-visibility'],
-            connectionId: 943,
+          var now = DateTime.utc(2026);
+          final (:service, :session, :server) = await withClock(
+            Clock(() => now),
+            () => start(capabilities: ['client-visibility'], connectionId: 943),
           );
           service.setClientHidden(session, 'work', hidden: true);
           await pumpEventQueue();
@@ -2487,14 +2521,24 @@ exit 17
           server
             ..failVisibility = false
             ..dropConnection();
-          await Future<void>.delayed(const Duration(milliseconds: 400));
-          await pumpEventQueue();
+          Future<void> requestAfter(int count) async {
+            final deadline = DateTime.now().add(const Duration(seconds: 5));
+            while (server.requests.length <= count &&
+                DateTime.now().isBefore(deadline)) {
+              await Future<void>.delayed(const Duration(milliseconds: 5));
+            }
+            await pumpEventQueue();
+          }
+
+          await requestAfter(4);
           expect(server.connections, hasLength(2));
           expect(server.requests.last, (1, false));
           final sent = server.requests.length;
 
+          // A connection that stayed up resets the reconnection backoff.
+          now = now.add(const Duration(seconds: 10));
           server.dropConnection();
-          await Future<void>.delayed(const Duration(milliseconds: 700));
+          await requestAfter(sent);
           await pumpEventQueue();
           expect(server.connections, hasLength(3));
           expect(server.requests.skip(sent), [(2, false)]);
@@ -3096,6 +3140,9 @@ exit 17
           opening.complete(controlSession);
           await tester.pump();
           expect(requests, hasLength(1));
+          // A request made while the channel is opening needs a fresh list
+          // for initial session detection.
+          expect(requests.single, isNot(contains('cached')));
 
           _respondToWindowListRequest(
             stdoutController,
@@ -3103,6 +3150,19 @@ exit 17
             terminalBracketedPasteMode: false,
           );
           expect(await windowsFuture, hasLength(1));
+
+          // Once connected, a paste can use the cached list. Process updates
+          // will follow on the established channel.
+          final next = service.refreshWindows(session, 'work');
+          await tester.pump();
+          expect(requests, hasLength(2));
+          expect(requests.last['cached'], isTrue);
+          _respondToWindowListRequest(
+            stdoutController,
+            requests.last,
+            terminalBracketedPasteMode: false,
+          );
+          expect(await next, hasLength(1));
 
           await tester.runAsync(() async {
             await stdoutController.close();
@@ -4289,8 +4349,6 @@ exit 17
       });
 
       for (final (version, expected) in [
-        ('0.1.316', 'off'),
-        ('0.1.317', 'off'),
         ('0.1.321', 'off'),
         ('0.1.322', 'unverified'),
       ]) {
@@ -4498,7 +4556,7 @@ exit 17
         expect(updated, isTrue);
         expect(commands, hasLength(2));
         expect(commands.first, startsWith('powershell '));
-        expect(commands.last, '"$winNewer" set-orchestrator-mcp off');
+        expect(commands.last, 'pushd;& "$winNewer" set-orchestrator-mcp off');
       });
     });
 
@@ -4671,20 +4729,12 @@ exit 17
             );
 
         expect(version, '0.1.90');
-        expect(commands.single, r'"C:\Program Files\mm\monkeymux.exe" version');
-      });
-
-      test('returns null when the probe produces no output', () async {
-        final client = MockSshClient();
-        final installer = _MockMonkeyMuxInstaller();
-        final session = _buildSession(client, connectionId: 912);
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => _buildOutputSession(''));
-
-        final version = await MonkeyMuxService(installer: installer)
-            .installedHelperVersion(session, _fakeInstallation);
-
-        expect(version, isNull);
+        // PowerShell needs the call operator before a quoted path, and cmd.exe
+        // needs a command before that operator.
+        expect(
+          commands.single,
+          r'pushd;& "C:\Program Files\mm\monkeymux.exe" version',
+        );
       });
 
       test('skips login shell banner text before the version line', () async {

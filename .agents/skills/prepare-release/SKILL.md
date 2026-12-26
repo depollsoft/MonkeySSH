@@ -282,7 +282,7 @@ version=X.Y.Z  # explicit override or the recommendation from step 2
 gh release create "v${version}" --generate-notes --title "v${version}"
 ```
 
-That triggers `release.yml` production deploy for iOS + Android. The workflow:
+That triggers `release.yml` production deploy for iOS, macOS and Android. The workflow:
 
 - resolves/prepares the App Store version
 - builds production
@@ -296,6 +296,7 @@ Alternative without a GitHub Release tag:
 gh workflow run release.yml \
   -f channel=production \
   -f ios=true \
+  -f macos=true \
   -f android=true \
   -f version=X.Y.Z   # always pass the chosen release version
 ```
@@ -306,6 +307,7 @@ gh workflow run release.yml \
 gh workflow run release.yml \
   -f channel=internal \
   -f ios=true \
+  -f macos=true \
   -f android=true
 ```
 
@@ -386,6 +388,6 @@ python3 scripts/validate_store_demo_videos.py all
 
 # ship
 gh release create vX.Y.Z --generate-notes
-gh workflow run release.yml -f channel=production -f ios=true -f android=true -f version=X.Y.Z
+gh workflow run release.yml -f channel=production -f ios=true -f macos=true -f android=true -f version=X.Y.Z
 gh run list --workflow release.yml --limit 5
 ```

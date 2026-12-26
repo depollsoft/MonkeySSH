@@ -83,6 +83,23 @@ func TestResolveCustomInstructionsScopesAndOrder(t *testing.T) {
 	}
 }
 
+func TestEffectiveAgentLaunchCwdReadsEverySpellingOfTheOption(t *testing.T) {
+	base := t.TempDir()
+	want := filepath.Join(base, "other")
+	for _, args := range [][]string{
+		{"-C", "other"}, {"-C=other"}, {"-Cother"}, {"-C" + want}, {"--cd", "other"}, {"--cd=other"},
+	} {
+		if got := effectiveAgentLaunchCwd("codex", args, base); got != want {
+			t.Errorf("%q starts in %q, want %q", args, got, want)
+		}
+	}
+	for _, args := range [][]string{{"-C"}, {"-c", "model=x"}, {"--", "-Cother"}} {
+		if got := effectiveAgentLaunchCwd("codex", args, base); got != base {
+			t.Errorf("%q starts in %q, want %q", args, got, base)
+		}
+	}
+}
+
 func TestResolveCustomInstructionsWorktreeAndNonGitAndDeduplication(t *testing.T) {
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")

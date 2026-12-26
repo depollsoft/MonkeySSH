@@ -628,6 +628,83 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       });
     });
 
+    for (final complete in [false, true]) {
+      test('replayed history with the same words in an earlier turn '
+          '(complete: $complete)', () async {
+        final key = await start();
+        await joinTurn(key);
+        agentSays(key, 'same words');
+        await _pump();
+        onLoad = (wire) {
+          agentSays(key, 'same words');
+          wire.notify('session/update', {
+            'sessionId': key.acpSessionId,
+            'update': {
+              'sessionUpdate': 'user_message_chunk',
+              'content': {'type': 'text', 'text': 'the latest prompt'},
+            },
+          });
+          if (complete) agentSays(key, 'same words');
+        };
+        turnsInFlight = 0;
+        wireOf(key).reply('prompt-phone', _endTurn);
+        await untilIdle(key);
+        await _pump();
+        if (complete) {
+          expect(textsOf(key), [
+            'same words',
+            'the latest prompt',
+            'same words',
+          ]);
+        } else {
+          expect(textsOf(key), ['same words']);
+          expect(
+            manager.state.byKeyValue(key.value)!.earlierMessages,
+            AcpEarlierMessages.onHost,
+          );
+        }
+      });
+    }
+
+    test(
+      'a late history write keeps the live reply and drains the queue once',
+      () async {
+        final key = await start();
+        await joinTurn(key);
+        final wire = wireOf(key);
+        final waiting = manager.prompt(key, const [AcpTextContent('next')]);
+        await _pump();
+        expect(promptIds, isEmpty);
+        agentSays(key, 'the live final reply');
+        await _pump();
+        expect(textsOf(key), contains('the live final reply'));
+        var reads = 0;
+        onLoad = (wire) {
+          reads++;
+          // The agent has saved earlier history but not this completed reply.
+          wire.notify('session/update', {
+            'sessionId': key.acpSessionId,
+            'update': {
+              'sessionUpdate': 'user_message_chunk',
+              'content': {'type': 'text', 'text': 'earlier prompt'},
+            },
+          });
+        };
+        turnsInFlight = 0;
+        wire.reply('prompt-phone', _endTurn);
+        for (var i = 0; promptIds.isEmpty && i < 200; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+        }
+        expect(promptIds, hasLength(1));
+        wire.reply(promptIds.single, _endTurn);
+        await waiting;
+        await untilIdle(key);
+        expect(reads, 1);
+        expect(textsOf(key), contains('the live final reply'));
+        expect(promptIds, hasLength(1));
+      },
+    );
+
     test('after a reattach the setup is read again before a prompt that '
         'waited is sent', () async {
       final key = await start();

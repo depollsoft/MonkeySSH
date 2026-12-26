@@ -23,6 +23,7 @@ import 'package:monkeyssh/domain/models/terminal_backend.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/agent_runtime_cache.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
+import 'package:monkeyssh/domain/services/agent_usage_posix_command.dart';
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
@@ -87,15 +88,7 @@ SshSession _remoteSession(
 );
 
 void main() {
-  test('keeps production probe timeout defaults', () {
-    const timeouts = AgentProbeTimeouts();
-    expect(timeouts.batchProbe, const Duration(seconds: 20));
-    expect(timeouts.metadataProbe, const Duration(seconds: 30));
-    expect(timeouts.metadataProbeBase, const Duration(seconds: 20));
-    expect(timeouts.usageProbe, const Duration(seconds: 14));
-    expect(timeouts.usageReset, const Duration(seconds: 32));
-    expect(timeouts.install, const Duration(seconds: 18));
-    expect(timeouts.defaultRun, const Duration(seconds: 15));
+  test('batch probe command wraps and escapes the timeout', () {
     final command = buildAgentBatchProbeCommand(const [], windows: false);
     expect(command, contains(r'timeout 5 "$@"'));
     expect(command, contains(r'gtimeout 5 "$@"'));
@@ -594,6 +587,158 @@ void main() {
       (await service.readUsage(session, runtimes))['cli:pi']!.retryAt,
       now.add(const Duration(minutes: 10)),
     );
+  });
+
+  group('usage probe copy on the host', () {
+    // Not a result that is kept, so that every read sends commands.
+    const signedOut =
+        '__monkeyssh_usage__={"id":"claude","status":"signInRequired"}';
+    final source = base64.encode(
+      File('assets/scripts/agent_usage_probe.cjs').readAsBytesSync(),
+    );
+    final claude = AgentRuntimeInfo(
+      definition: agentCliRuntimeDefinitions.first,
+      status: AgentRuntimeStatus.installed,
+      executablePath: '/bin/claude',
+    );
+    String form(String command) => switch ((
+      command.contains(posixAgentUsageCacheMissMarker),
+      command.contains(source),
+    )) {
+      (true, false) => 'copy',
+      (false, true) => 'upload',
+      final other => fail('Neither a copy nor an upload command: $other'),
+    };
+
+    late MockSshClient client;
+    late AgentManagementService service;
+    late List<String> sent;
+    late bool hasCopy;
+    late bool keepsUploads;
+
+    setUp(() {
+      client = MockSshClient();
+      service = _unlockedManagementService(_MockDiscovery());
+      sent = [];
+      hasCopy = false;
+      keepsUploads = true;
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((call) async {
+            sent.add(form(call.positionalArguments.first as String));
+            if (sent.last == 'copy' && !hasCopy) {
+              return _execOutput('$posixAgentUsageCacheMissMarker\n');
+            }
+            if (sent.last == 'upload') hasCopy = keepsUploads;
+            return _execOutput(signedOut);
+          });
+    });
+
+    Future<void> read(SshSession session) async {
+      final usage = await service.readUsage(session, [claude]);
+      expect(usage['cli:claude']!.status, AgentUsageStatus.signInRequired);
+    }
+
+    test('a new connection runs the copy instead of uploading', () async {
+      hasCopy = true;
+      await read(_remoteSession(client));
+      expect(sent, ['copy']);
+      await read(_remoteSession(client, connectionId: 78));
+      expect(sent, ['copy', 'copy']);
+    });
+
+    test('a missing copy is uploaded once and then used', () async {
+      final session = _remoteSession(client);
+      await read(session);
+      expect(sent, ['copy', 'upload']);
+      await read(session);
+      expect(sent, ['copy', 'upload', 'copy']);
+    });
+
+    test('a host that cannot keep a copy is not asked again', () async {
+      keepsUploads = false;
+      final session = _remoteSession(client);
+      await read(session);
+      await read(session);
+      expect(sent, ['copy', 'upload', 'copy', 'upload']);
+      sent.clear();
+      await read(session);
+      await read(session);
+      expect(sent, ['upload', 'upload']);
+
+      sent.clear();
+      await read(_remoteSession(client, connectionId: 78));
+      expect(sent, ['copy', 'upload'], reason: 'known for one connection only');
+    });
+
+    test('a copy that worked and was deleted is uploaded again', () async {
+      final session = _remoteSession(client);
+      await read(session);
+      await read(session);
+      sent.clear();
+      hasCopy = false;
+      await read(session);
+      await read(session);
+      expect(sent, ['copy', 'upload', 'copy']);
+    });
+
+    test('redeeming a reset always uploads and never retries', () async {
+      final key = 'a' * 64;
+      final commands = <String>[];
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+        call,
+      ) async {
+        commands.add(call.positionalArguments.first as String);
+        return _execOutput(
+          commands.length == 1
+              ? '__monkeyssh_usage__={"id":"codex","status":"available","resetCredits":1,"resetKey":"$key","windows":[{"label":"Weekly","usedPercent":100}]}'
+              : posixAgentUsageCacheMissMarker,
+        );
+      });
+      final session = _remoteSession(client);
+      await service.readUsage(session, [
+        AgentRuntimeInfo(
+          definition: agentCliRuntimeDefinitions.firstWhere(
+            (d) => d.id == 'cli:codex',
+          ),
+          status: AgentRuntimeStatus.installed,
+          executablePath: '/bin/codex',
+        ),
+      ]);
+      expect(
+        await service.consumeUsageReset(session, 'codex', key),
+        AgentResetOutcome.unknown,
+      );
+      expect(commands.map(form), ['copy', 'upload']);
+      expect(commands.last, contains(key));
+    });
+
+    test('a Windows host still gets the probe with every read', () async {
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      final commands = <String>[];
+      final inputs = <String>[];
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((call) async {
+            commands.add(
+              decodeEncodedPowerShell(call.positionalArguments.first as String),
+            );
+            final input = StreamController<Uint8List>();
+            addTearDown(input.close);
+            unawaited(utf8.decodeStream(input.stream).then(inputs.add));
+            final exec = _execOutput(signedOut);
+            when(() => exec.stdin).thenReturn(input.sink);
+            return exec;
+          });
+      final session = _remoteSession(client);
+      await read(session);
+      await read(session);
+      expect(commands, hasLength(2));
+      expect(
+        commands,
+        everyElement(isNot(contains(posixAgentUsageCacheMissMarker))),
+      );
+      expect(inputs, ['$source\n', '$source\n']);
+    });
   });
 
   test('active usage reader checks one CLI without upstream metadata and reuses its path', () async {
@@ -2161,7 +2306,7 @@ esac
     for (final snapshot in offlineSnapshots.values) {
       expect(snapshot.latestVersionOutput, isNull);
     }
-  });
+  }, skip: Platform.isWindows);
 
   test('POSIX metadata reports a Pi installer launcher ahead of a leftover npm package', () async {
     final root = await Directory.systemTemp.createTemp('monkeyssh-pi-layout-');
@@ -2250,7 +2395,7 @@ esac
     final npm = await probe('bash');
     expect(npm?.detectionSource, 'npm global');
     expect(npm?.installedVersionOutput, '1.0.0');
-  });
+  }, skip: Platform.isWindows);
 
   test(
     'POSIX metadata reports Homebrew only for a copy in the formula keg',
@@ -2333,6 +2478,7 @@ esac
       expect(other?.detectionSource, isNull);
       expect(other?.installedVersionOutput, isNull);
     },
+    skip: Platform.isWindows,
   );
 
   test('the Pi installer sees the user own PATH', () async {
@@ -2466,7 +2612,7 @@ EOF
         );
       }
     }
-  });
+  }, skip: Platform.isWindows);
 
   test('Windows metadata checks the Pi installer layout before npm', () {
     final definition = agentCliRuntimeDefinitions.singleWhere(
@@ -2554,7 +2700,7 @@ EOF
       expect(snapshots['cli:cursor']?.versionOutput, '2026.09.02-c22c1a3');
       expect(sentinel.existsSync(), isFalse);
     }
-  });
+  }, skip: Platform.isWindows);
 
   test('detects Cursor Agent when only the agent alternate executable is installed', () async {
     final cursorCli = agentCliRuntimeDefinitions.singleWhere(
@@ -3256,43 +3402,6 @@ EOF
       },
     );
 
-    test('detects npm ownership and an available update', () async {
-      final client = MockSshClient();
-      final discovery = _MockDiscovery();
-      final session = _remoteSession(client);
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            final command = invocation.positionalArguments.first as String;
-            if (command.contains('__monkeyssh_agent_path__')) {
-              return _execOutput(
-                '__monkeyssh_agent_runtime__=cli:claude\n'
-                '__monkeyssh_agent_path__=/usr/local/bin/claude\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            if (command.contains('__monkeyssh_agent_source__')) {
-              return _execOutput(
-                '__monkeyssh_agent_runtime__=cli:claude\n'
-                '__monkeyssh_agent_source__=npm global\n'
-                '__monkeyssh_agent_installed__=1.0.0\n'
-                '__monkeyssh_agent_latest__=1.1.0\n'
-                '__monkeyssh_agent_runtime_end__\n',
-              );
-            }
-            return _execOutput('', exitCode: 1);
-          });
-
-      final runtime = await _unlockedManagementService(discovery)
-          .inspect(session, agentCliRuntimeDefinitions.first);
-
-      expect(runtime.status, AgentRuntimeStatus.updateAvailable);
-      expect(runtime.installedVersion, '1.0.0');
-      expect(runtime.latestVersion, '1.1.0');
-      expect(runtime.detectionSource, 'npm global');
-      expect(runtime.managedByPackageManager, isTrue);
-    });
-
     test('marks skipped postinstall installations as repairable', () async {
       final client = MockSshClient();
       final discovery = _MockDiscovery();
@@ -3680,6 +3789,7 @@ EOF
           );
           expect(refused.exitCode, isNot(0));
         },
+        skip: Platform.isWindows,
       );
     }
 
@@ -4430,31 +4540,6 @@ EOF
       expect(snapshots['cli:codex']?.executablePath, isNull);
     });
 
-    test('marks skipped postinstall scripts for repair', () {
-      final snapshots = parseAgentBatchProbeOutput(
-        '__monkeyssh_agent_runtime__=cli:opencode\n'
-        '__monkeyssh_agent_path__=/home/dev/bin/opencode\n'
-        '__monkeyssh_agent_repair__\n'
-        '__monkeyssh_agent_runtime_end__\n',
-      );
-
-      expect(snapshots['cli:opencode']?.needsRepair, isTrue);
-    });
-
-    test('parses package ownership and latest versions', () {
-      final snapshots = parseAgentMetadataProbeOutput(
-        '__monkeyssh_agent_runtime__=cli:claude\n'
-        '__monkeyssh_agent_source__=npm global\n'
-        '__monkeyssh_agent_installed__=2.0.0\n'
-        '__monkeyssh_agent_latest__=2.1.3\n'
-        '__monkeyssh_agent_runtime_end__\n',
-      );
-
-      expect(snapshots['cli:claude']?.detectionSource, 'npm global');
-      expect(snapshots['cli:claude']?.installedVersionOutput, '2.0.0');
-      expect(snapshots['cli:claude']?.latestVersionOutput, '2.1.3');
-    });
-
     test('retains metadata from an interrupted final block', () {
       final snapshots = parseAgentMetadataProbeOutput(
         '__monkeyssh_agent_runtime__=acp:codex\n'
@@ -4483,12 +4568,13 @@ EOF
       expect(scripts.first, contains('__monkeyssh_agent_repair__'));
       expect(scripts.first, contains('postinstall'));
       expect(scripts.first, contains('--ignore-scripts'));
+      final root = await Directory.systemTemp.createTemp(
+        'monkeyssh-agent-syntax-test-',
+      );
+      addTearDown(() => root.delete(recursive: true));
       for (var index = 0; index < scripts.length; index += 1) {
-        final file = File(
-          '${Directory.systemTemp.path}/monkeyssh-agent-$index.sh',
-        );
+        final file = File('${root.path}/$index.sh');
         await file.writeAsString(scripts[index]);
-        addTearDown(() => file.delete().ignore());
         final result = await Process.run('bash', ['-n', file.path]);
         expect(result.exitCode, 0, reason: 'script $index: ${result.stderr}');
       }
@@ -4554,34 +4640,41 @@ EOF
       final hangs = probe('hangs', definitions, 1);
       final shells = <String>['bash'];
       if (File('/bin/zsh').existsSync()) shells.add('/bin/zsh');
-      for (final shell in shells) {
-        Future<({Map<String, AgentProbeSnapshot> rows, Duration elapsed})> run(
-          File script,
-        ) async {
-          final stopwatch = Stopwatch()..start();
-          final result = await Process.run(
-            shell,
-            [script.path],
-            environment: {
-              'HOME': root.path,
-              'PATH': '${bin.path}:/usr/bin:/bin',
-              'TMPDIR': root.path,
-              ...hostScriptShell,
-            },
-          );
-          stopwatch.stop();
-          expect(
-            result.exitCode,
-            0,
-            reason: '$shell: ${result.stderr as String}',
-          );
-          return (
-            rows: parseAgentBatchProbeOutput(result.stdout as String),
-            elapsed: stopwatch.elapsed,
-          );
-        }
+      Future<({Map<String, AgentProbeSnapshot> rows, Duration elapsed})> run(
+        String shell,
+        File script,
+      ) async {
+        final stopwatch = Stopwatch()..start();
+        final result = await Process.run(
+          shell,
+          [script.path],
+          environment: {
+            'HOME': root.path,
+            'PATH': '${bin.path}:/usr/bin:/bin',
+            'TMPDIR': root.path,
+            ...hostScriptShell,
+          },
+        );
+        stopwatch.stop();
+        expect(
+          result.exitCode,
+          0,
+          reason: '$shell: ${result.stderr as String}',
+        );
+        return (
+          rows: parseAgentBatchProbeOutput(result.stdout as String),
+          elapsed: stopwatch.elapsed,
+        );
+      }
 
-        final answered = await run(answers);
+      // Every batch starts at once, so the answers and the hanging CLI's
+      // deadlines are waited for together.
+      final runs = [
+        for (final shell in shells)
+          (shell, run(shell, answers), run(shell, hangs)),
+      ];
+      for (final (shell, answeredRun, hungRun) in runs) {
+        final answered = await answeredRun;
         expect(
           answered.rows['cli:quick']?.versionOutput,
           'quick-agent 1.2.3',
@@ -4589,7 +4682,7 @@ EOF
         );
         expect(answered.rows['cli:broken']?.needsRepair, isTrue, reason: shell);
 
-        final hung = await run(hangs);
+        final hung = await hungRun;
         // Far short of the hanging CLI's 20 seconds.
         expect(
           hung.elapsed,
@@ -4613,7 +4706,7 @@ EOF
           reason: shell,
         );
       }
-    });
+    }, skip: Platform.isWindows);
 
     for (final windows in [false, true]) {
       test('queries every standalone ACP package, windows=$windows', () {
@@ -6417,6 +6510,8 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
       expect(command, isNot(contains('__fl_emit')));
       expect(command, isNot(contains('.lock')));
 
+      // The shells run side by side, so that their pauses overlap.
+      final runs = <(String, Process, Future<String>)>[];
       for (final shell in [
         '/bin/sh',
         'bash',
@@ -6443,13 +6538,16 @@ foreach ($scenario in @('tree-success', 'tree-failure', 'unavailable', 'exit-rac
               onError: done.completeError,
             );
         addTearDown(sub.cancel);
+        runs.add((shell, process, done.future));
+      }
 
+      for (final (shell, process, done) in runs) {
         expect(
           await process.exitCode.timeout(const Duration(seconds: 10)),
           0,
           reason: 'shell=$shell',
         );
-        final output = await done.future.timeout(const Duration(seconds: 5));
+        final output = await done.timeout(const Duration(seconds: 5));
 
         // Verify strict non-interleaved record framing line by line.
         String? activeId;

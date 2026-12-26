@@ -24,6 +24,7 @@ import '../domain/services/settings_service.dart';
 import '../domain/services/ssh_service.dart';
 import '../domain/services/telemetry_service.dart';
 import '../domain/services/terminal_theme_service.dart';
+import '../presentation/providers/connection_attention_provider.dart';
 import '../presentation/shortcuts/app_shortcut_scope.dart';
 import '../presentation/widgets/display_fold.dart';
 import '../presentation/widgets/system_bottom_inset.dart';
@@ -294,6 +295,15 @@ class _BackgroundLifecycleBridgeState
       },
       fireImmediately: true,
     );
+    if (BackgroundSshService.isSupported) {
+      ref.listenManual(backgroundWorkCountsProvider, (_, counts) {
+        unawaited(
+          ref
+              .read(activeSessionsProvider.notifier)
+              .updateBackgroundWork(counts),
+        );
+      }, fireImmediately: true);
+    }
     _removeExplicitAppCloseListener =
         BackgroundSshService.addExplicitAppCloseListener(() {
           if (!mounted) return;

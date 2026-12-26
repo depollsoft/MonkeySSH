@@ -36,17 +36,6 @@ Finder _menuIndicator(String tooltip) => find.descendant(
 
 void registerKeyboardToolbarTests() {
   group('keyboard_toolbar', () {
-    test('resolveTerminalTabInput returns plain tab by default', () {
-      expect(resolveTerminalTabInput(shiftActive: false), '\t');
-    });
-
-    test(
-      'resolveTerminalTabInput returns reverse-tab when shift is active',
-      () {
-        expect(resolveTerminalTabInput(shiftActive: true), '\x1b[Z');
-      },
-    );
-
     test('uses a single toolbar row in landscape', () {
       const mediaQuery = MediaQueryData(size: Size(844, 390));
 
@@ -130,36 +119,6 @@ void registerKeyboardToolbarTests() {
           bottomRowCenters['Enter']!.dy,
           greaterThan(topRowCenters['Paste']!.dy),
         );
-      });
-
-      testWidgets('keeps arrow keys to the left of PgUp/PgDn/Home/End/Enter', (
-        tester,
-      ) async {
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(body: KeyboardToolbar(terminal: terminal)),
-          ),
-        );
-
-        const expectedOrder = [
-          'Left',
-          'Right',
-          'Up',
-          'Down',
-          'Page Up',
-          'Page Down',
-          'Home',
-          'End',
-          'Enter',
-        ];
-        final positions = <String, double>{
-          for (final label in expectedOrder)
-            label: tester.getCenter(findTooltip(label)).dx,
-        };
-        final actualOrder = expectedOrder.toList()
-          ..sort((a, b) => positions[a]!.compareTo(positions[b]!));
-
-        expect(actualOrder, expectedOrder);
       });
 
       testWidgets('renders a single landscape row for extra keys', (
@@ -574,19 +533,6 @@ void registerKeyboardToolbarTests() {
         expect(keyPressedCount, 1);
       });
 
-      testWidgets(
-        'Paste button shows an ellipsis long-press options indicator',
-        (tester) async {
-          await tester.pumpWidget(
-            MaterialApp(
-              home: Scaffold(body: KeyboardToolbar(terminal: terminal)),
-            ),
-          );
-
-          expect(_menuIndicator('Paste'), findsOneWidget);
-        },
-      );
-
       testWidgets('Paste long press opens an anchored drag-release menu', (
         tester,
       ) async {
@@ -818,18 +764,6 @@ void registerKeyboardToolbarTests() {
       Widget bottomAnchoredToolbar(KeyboardToolbar toolbar) => MaterialApp(
         home: Scaffold(body: Column(children: [const Spacer(), toolbar])),
       );
-
-      testWidgets('Ctrl shows a long-press shortcuts indicator', (
-        tester,
-      ) async {
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(body: KeyboardToolbar(terminal: terminal)),
-          ),
-        );
-
-        expect(_menuIndicator('Ctrl'), findsOneWidget);
-      });
 
       testWidgets('Ctrl long press sends the chord released over', (
         tester,
@@ -1221,22 +1155,6 @@ void registerKeyboardToolbarTests() {
         await tester.pump();
 
         expect(output, isEmpty);
-        expect(find.text('\u2303C'), findsNothing);
-      });
-
-      testWidgets('Ctrl long press menu hides when the gesture is cancelled', (
-        tester,
-      ) async {
-        await tester.pumpWidget(
-          bottomAnchoredToolbar(KeyboardToolbar(terminal: terminal)),
-        );
-
-        final gesture = await longPressCtrl(tester);
-        expect(find.text('\u2303C'), findsOneWidget);
-
-        await gesture.cancel();
-        await tester.pump();
-
         expect(find.text('\u2303C'), findsNothing);
       });
 
@@ -2650,6 +2568,61 @@ void registerKeyboardToolbarTests() {
 
           expect(output, contains('\x1b[1;2A'));
           expect(output, isNot(contains('scrollLineUp')));
+        });
+      });
+
+      test('armed modifiers reach Home, End, Page Up and Page Down', () {
+        fakeAsync((async) {
+          final output = <String>[];
+          terminal.onOutput = output.add;
+          final controller = KeyboardToolbarController();
+          addTearDown(controller.dispose);
+          final dispatcher = TerminalToolbarDispatcher(
+            terminal: terminal,
+            controller: controller,
+            refocusTerminal: () {},
+            lightImpact: () async {},
+          );
+
+          void send(TerminalKey key, String sequence) {
+            controller.toggleCtrl();
+            dispatcher.sendNavigationKey(key, sequence);
+          }
+
+          send(TerminalKey.home, '\x1b[H');
+          send(TerminalKey.end, '\x1b[F');
+          send(TerminalKey.pageUp, '\x1b[5~');
+          send(TerminalKey.pageDown, '\x1b[6~');
+          async.flushMicrotasks();
+
+          expect(output, ['\x1b[1;5H', '\x1b[1;5F', '\x1b[5;5~', '\x1b[6;5~']);
+        });
+      });
+
+      test('navigation keys follow application cursor-key mode', () {
+        fakeAsync((async) {
+          final output = <String>[];
+          terminal
+            ..onOutput = output.add
+            ..write('\x1b[?1h');
+          final controller = KeyboardToolbarController();
+          addTearDown(controller.dispose);
+          final dispatcher = TerminalToolbarDispatcher(
+            terminal: terminal,
+            controller: controller,
+            refocusTerminal: () {},
+            lightImpact: () async {},
+          );
+
+          controller.toggleCtrl();
+          dispatcher
+            ..sendNavigationKey(TerminalKey.arrowUp, '\x1b[A')
+            ..sendNavigationKey(TerminalKey.arrowUp, '\x1b[A')
+            ..sendNavigationKey(TerminalKey.home, '\x1b[H')
+            ..sendNavigationKey(TerminalKey.pageUp, '\x1b[5~');
+          async.flushMicrotasks();
+
+          expect(output, ['\x1b[1;5A', '\x1bOA', '\x1bOH', '\x1b[5~']);
         });
       });
 

@@ -1,9 +1,12 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/drift.dart' hide isNotNull, isNull;
 import 'package:drift/native.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart'
     show debugDefaultTargetPlatformOverride;
 import 'package:flutter/widgets.dart';
@@ -13,13 +16,17 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/open_hosts_restore_controller.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
+import 'package:monkeyssh/data/repositories/known_hosts_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/services/app_review_demo_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
+import 'package:monkeyssh/domain/services/host_key_verification.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+
+import '../helpers/mocks.dart';
 
 class _TestAuthStateNotifier extends AuthStateNotifier {
   _TestAuthStateNotifier(this._initial);
@@ -253,6 +260,180 @@ class _FakeActiveSessionsNotifier extends ActiveSessionsNotifier {
       _inFlightHostIds.remove(hostId);
     }
   }
+}
+
+/// How a fake server answers.
+typedef _ServerBehavior = ({Duration? opensAfter, Duration? handshake});
+
+const _silentServer = (opensAfter: null, handshake: null);
+const _reachableServer = (
+  opensAfter: Duration(milliseconds: 50),
+  handshake: Duration(milliseconds: 250),
+);
+
+/// Stands for a socket as well as for a tunnel through a jump host.
+class _LabSocket implements SSHForwardChannel, HostKeySource {
+  _LabSocket(this.hostname);
+
+  final String hostname;
+  bool destroyed = false;
+
+  @override
+  Future<Uint8List> get hostKeyBytes async => _labHostKey;
+
+  @override
+  void destroy() => destroyed = true;
+
+  @override
+  Future<void> close() async {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+final _labHostKey = Uint8List.fromList([
+  0, 0, 0, 11, ...'ssh-ed25519'.codeUnits, //
+  0, 0, 0, 32, ...List<int>.filled(32, 0x45),
+]);
+
+/// The real [SshService] in front of servers that answer as told, for a clock
+/// that a test moves itself.
+class _RestoreLab {
+  _RestoreLab(this.async, this.db, this.hostRepo) {
+    service = SshService(
+      hostRepository: hostRepo,
+      knownHostsRepository: KnownHostsRepository(db),
+      socketConnector: (hostname, port, {timeout}) =>
+          _open(hostname).timeout(timeout!),
+      clientFactory: _createClient,
+    );
+  }
+
+  final FakeAsync async;
+  final AppDatabase db;
+  final HostRepository hostRepo;
+  late final SshService service;
+
+  final _servers = <String, _ServerBehavior>{};
+  final openings = <String, Duration>{};
+
+  /// Connections a server drops once it has the password.
+  final drops = <String, int>{};
+
+  /// Sockets to each server on which nobody has signed in yet.
+  final logins = <String, int>{};
+  final mostLogins = <String, int>{};
+  final sockets = <_LabSocket>[];
+  final handshakes = <String, Duration>{};
+  final connected = <String, Duration>{};
+  int _handshaking = 0;
+  int mostHandshakesAtOnce = 0;
+
+  T wait<T>(Future<T> future) {
+    late T result;
+    var done = false;
+    future.then((value) {
+      result = value;
+      done = true;
+    }).ignore();
+    for (var i = 0; !done && i < 100; i++) {
+      async.elapse(Duration.zero);
+    }
+    if (!done) throw StateError('The future did not complete');
+    return result;
+  }
+
+  Host addHost(
+    String name, {
+    _ServerBehavior server = _reachableServer,
+    int? jumpHostId,
+    String? password,
+  }) {
+    final hostname = '$name.example.com';
+    _servers[hostname] = server;
+    wait(
+      KnownHostsRepository(db).upsertTrustedHost(
+        hostname: hostname,
+        port: 22,
+        keyType: 'ssh-ed25519',
+        fingerprint: formatSshHostKeyFingerprint(_labHostKey),
+        encodedHostKey: base64.encode(_labHostKey),
+        resetFirstSeen: true,
+      ),
+    );
+    final id = wait(
+      hostRepo.insert(
+        HostsCompanion.insert(
+          label: name,
+          hostname: hostname,
+          username: 'alice',
+          jumpHostId: Value(jumpHostId),
+          password: Value(password),
+        ),
+      ),
+    );
+    return wait(hostRepo.getById(id))!;
+  }
+
+  Future<_LabSocket> _open(String hostname) async {
+    openings[hostname] = async.elapsed;
+    final unfinished = logins[hostname] = (logins[hostname] ?? 0) + 1;
+    if (unfinished > (mostLogins[hostname] ?? 0)) {
+      mostLogins[hostname] = unfinished;
+    }
+    final opensAfter = _servers[hostname]!.opensAfter;
+    await (opensAfter == null
+        ? Completer<void>().future
+        : Future<void>.delayed(opensAfter));
+    final socket = _LabSocket(hostname);
+    sockets.add(socket);
+    return socket;
+  }
+
+  SSHClient _createClient(
+    SSHSocket socket, {
+    required String username,
+    SSHHostkeyVerifyHandler? onVerifyHostKey,
+    SSHPasswordRequestHandler? onPasswordRequest,
+    SSHUserInfoRequestHandler? onUserInfoRequest,
+    List<SSHKeyPair>? identities,
+    Duration? keepAliveInterval,
+  }) {
+    final hostname = (socket as _LabSocket).hostname;
+    handshakes[hostname] = async.elapsed;
+    _handshaking++;
+    if (_handshaking > mostHandshakesAtOnce) {
+      mostHandshakesAtOnce = _handshaking;
+    }
+    final handshake = _servers[hostname]!.handshake;
+    final authenticated =
+        (handshake == null
+                ? Completer<void>().future
+                : Future<void>.delayed(handshake))
+            .then((_) async {
+              _handshaking--;
+              logins[hostname] = logins[hostname]! - 1;
+              final dropsLeft = drops[hostname] ?? 0;
+              if (dropsLeft > 0) {
+                drops[hostname] = dropsLeft - 1;
+                await onPasswordRequest!();
+                return Future.error(SSHAuthAbortError('Connection closed'));
+              }
+              connected[hostname] = async.elapsed;
+            });
+    final client = MockSshClient();
+    when(client.close).thenAnswer((_) async {});
+    when(() => client.isClosed).thenReturn(false);
+    when(() => client.authenticated).thenAnswer((_) => authenticated);
+    when(() => client.forwardLocal(any(), any()))
+        .thenAnswer((call) => _open(call.positionalArguments.first as String));
+    return client;
+  }
+
+  Future<SshConnectionResult> connect(
+    int hostId,
+    SshConnectionCancellationToken? token,
+  ) => service.connectToHost(hostId, cancellationToken: token);
 }
 
 void registerOpenHostsRestoreControllerTests() {
@@ -1042,5 +1223,326 @@ void registerOpenHostsRestoreControllerTests() {
         expect(run.sessions.connectCalls, isEmpty);
       },
     );
+
+    group('with hosts that do not answer', () {
+      /// Runs [body] on a fake clock, with the restore of [hosts] started.
+      void restoring(
+        List<Host> Function(_RestoreLab lab) addHosts,
+        void Function(
+          _RestoreLab lab,
+          List<Host> hosts,
+          ({
+            ProviderContainer container,
+            _FakeActiveSessionsNotifier sessions,
+            _TestAuthStateNotifier auth,
+            OpenHostsRestoreController controller,
+          })
+          run,
+        )
+        body,
+      ) {
+        fakeAsync((async) {
+          final lab = _RestoreLab(async, db, hostRepo);
+          final hosts = addHosts(lab);
+          lab.wait(
+            settings.setJson(SettingKeys.openHostsRestore, {
+              'v': 1,
+              'hosts': [
+                for (final host in hosts)
+                  {
+                    'id': host.id,
+                    'identity': computeOpenHostRestoreIdentity(host),
+                  },
+              ],
+            }),
+          );
+          final run = createHarness(onConnect: lab.connect);
+          body(lab, hosts, run);
+          // Lets every attempt that is left run into its limit.
+          async.elapse(const Duration(minutes: 5));
+          run.container.dispose();
+          async.elapse(const Duration(seconds: 1));
+        });
+      }
+
+      List<Host> silentHosts(_RestoreLab lab, int count, {int from = 1}) => [
+        for (var i = from; i < from + count; i++)
+          lab.addHost('silent$i', server: _silentServer),
+      ];
+
+      List<int> started(_FakeActiveSessionsNotifier sessions) => [
+        for (final call in sessions.connectCalls) call.hostId,
+      ];
+
+      for (final (silent, seconds) in [
+        (0, 0),
+        (3, 0),
+        (4, 1),
+        (8, 2),
+        (15, 3),
+      ]) {
+        test(
+          'reconnects a reachable host behind $silent of them after $seconds s',
+          () {
+            restoring(
+              (lab) => [...silentHosts(lab, silent), lab.addHost('reachable')],
+              (lab, hosts, run) {
+                lab.async.elapse(Duration(seconds: seconds, milliseconds: 400));
+
+                expect(lab.connected.keys, ['reachable.example.com']);
+                expect(started(run.sessions), [
+                  for (final host in hosts) host.id,
+                ]);
+              },
+            );
+          },
+        );
+      }
+
+      test('gives every attempt its own full limit, once', () {
+        restoring((lab) => [...silentHosts(lab, 6), lab.addHost('reachable')], (
+          lab,
+          hosts,
+          run,
+        ) {
+          lab.async.elapse(const Duration(milliseconds: 29900));
+          expect(run.sessions.clearedAttempts, isEmpty);
+          lab.async.elapse(const Duration(milliseconds: 200));
+          expect(run.sessions.clearedAttempts, {
+            for (final host in hosts.take(4)) host.id,
+          });
+          lab.async.elapse(const Duration(seconds: 1));
+          expect(run.sessions.clearedAttempts, {
+            for (final host in hosts.take(6)) host.id,
+          });
+          lab.async.elapse(const Duration(minutes: 2));
+          expect(started(run.sessions), [for (final host in hosts) host.id]);
+        });
+      });
+
+      test(
+        'shakes hands with four hosts at a time when every socket opens late',
+        () {
+          restoring(
+            (lab) => [
+              for (var i = 0; i < 16; i++)
+                lab.addHost(
+                  'slow$i',
+                  server: (
+                    opensAfter: const Duration(milliseconds: 1500),
+                    handshake: const Duration(seconds: 5),
+                  ),
+                ),
+            ],
+            (lab, hosts, run) {
+              lab.async.elapse(const Duration(seconds: 40));
+
+              expect(lab.connected.keys, [
+                for (final host in hosts) host.hostname,
+              ]);
+              expect(lab.mostHandshakesAtOnce, 4);
+              // The first ones do not wait for those that started after them.
+              for (final host in hosts.take(4)) {
+                expect(
+                  lab.handshakes[host.hostname]! - lab.openings[host.hostname]!,
+                  lessThan(const Duration(milliseconds: 1600)),
+                );
+              }
+            },
+          );
+        },
+      );
+
+      test(
+        'keeps four places for hosts that open a socket but never sign in',
+        () {
+          restoring(
+            (lab) => [
+              for (var i = 0; i < 8; i++)
+                lab.addHost(
+                  'mute$i',
+                  server: (
+                    opensAfter: const Duration(milliseconds: 50),
+                    handshake: null,
+                  ),
+                ),
+            ],
+            (lab, hosts, run) {
+              lab.async.elapse(const Duration(seconds: 20));
+              expect(run.sessions.connectCalls, hasLength(4));
+            },
+          );
+        },
+      );
+
+      test('does not wait for tunnels that a jump host cannot open', () {
+        late Host jump;
+        restoring(
+          (lab) {
+            jump = lab.addHost('jump');
+            return [
+              for (var i = 0; i < 4; i++)
+                lab.addHost(
+                  'behind$i',
+                  server: _silentServer,
+                  jumpHostId: jump.id,
+                ),
+              lab.addHost('reachable', jumpHostId: jump.id),
+            ];
+          },
+          (lab, hosts, run) {
+            // The jump host answers after 300 ms and its tunnels stall for 1 s.
+            lab.async.elapse(const Duration(milliseconds: 2000));
+            expect(lab.connected, contains('reachable.example.com'));
+            expect(lab.mostHandshakesAtOnce, 4);
+          },
+        );
+      });
+
+      test('signs in at most eight times at once to the same server', () {
+        const outer = 'outer.example.com';
+        const inner = 'inner1.example.com';
+        _ServerBehavior opensAfter(int seconds) => (
+          opensAfter: Duration(seconds: seconds),
+          handshake: const Duration(milliseconds: 250),
+        );
+        restoring(
+          (lab) {
+            final outerId = lab
+                .addHost('outer', server: opensAfter(10), password: 'secret')
+                .id;
+            lab.drops[outer] = 8;
+            final [inner1, inner2] = [
+              for (final name in ['inner1', 'inner2'])
+                lab
+                    .addHost(name, server: opensAfter(25), jumpHostId: outerId)
+                    .id,
+            ];
+            return [
+              for (var i = 0; i < 15; i++)
+                lab.addHost('behind$i', jumpHostId: i < 2 ? inner2 : inner1),
+              lab.addHost('reachable'),
+            ];
+          },
+          (lab, hosts, run) {
+            // Those that wait for their turn do not hold back a host elsewhere.
+            lab.async.elapse(const Duration(milliseconds: 2400));
+            expect(lab.connected.keys, ['reachable.example.com']);
+            expect(lab.logins[outer], 8);
+
+            // The server drops these eight, and they sign in again.
+            lab.async.elapse(const Duration(minutes: 3));
+            expect(lab.drops[outer], 0);
+            expect(lab.mostLogins[outer], 8);
+            expect(lab.mostLogins[inner], 8);
+            expect(
+              lab.connected.keys,
+              containsAll([for (final host in hosts) host.hostname]),
+            );
+          },
+        );
+      });
+
+      final cancels =
+          <
+            String,
+            void Function(
+              _RestoreLab lab,
+              ({
+                ProviderContainer container,
+                _FakeActiveSessionsNotifier sessions,
+                _TestAuthStateNotifier auth,
+                OpenHostsRestoreController controller,
+              })
+              run,
+            )
+          >{
+            'locking the app': (lab, run) =>
+                run.auth.authState = AuthState.locked,
+            'turning the setting off': (lab, run) => lab.wait(
+              run.container
+                  .read(autoReconnectOpenHostsNotifierProvider.notifier)
+                  .setEnabled(enabled: false),
+            ),
+            'closing the app': (lab, run) =>
+                lab.wait(run.controller.handleExplicitAppExit()),
+            'disconnecting everything': (lab, run) =>
+                run.sessions.simulateDisconnectAll(),
+          };
+      for (final MapEntry(key: action, value: cancel) in cancels.entries) {
+        test('$action cancels attempts that gave up their place', () {
+          restoring(
+            (lab) => [
+              ...silentHosts(lab, 2),
+              // Holds an open socket until a handshake may start on it.
+              for (var i = 0; i < 6; i++)
+                lab.addHost(
+                  'slow$i',
+                  server: (
+                    opensAfter: const Duration(milliseconds: 1500),
+                    handshake: const Duration(seconds: 20),
+                  ),
+                ),
+              ...silentHosts(lab, 4, from: 3),
+            ],
+            (lab, hosts, run) {
+              lab.async.elapse(const Duration(milliseconds: 3200));
+              expect(lab.handshakes, hasLength(4));
+              expect(lab.sockets, hasLength(6));
+              final attempts = run.sessions.connectCalls.length;
+              expect(attempts, lessThan(hosts.length));
+
+              cancel(lab, run);
+              for (final call in run.sessions.connectCalls) {
+                expect(call.cancellationToken!.isCancelled, isTrue);
+              }
+              lab.async.elapse(const Duration(milliseconds: 1));
+              expect(
+                lab.sockets.where((socket) => socket.destroyed),
+                hasLength(6),
+              );
+              lab.async.elapse(const Duration(minutes: 2));
+              expect(run.sessions.connectCalls, hasLength(attempts));
+              expect(lab.handshakes, hasLength(4));
+            },
+          );
+        });
+      }
+
+      test('skips a host edited, deleted or connected by hand behind them', () {
+        restoring(
+          (lab) => [
+            ...silentHosts(lab, 5),
+            for (final name in ['edited', 'deleted', 'manual', 'last'])
+              lab.addHost(name),
+          ],
+          (lab, hosts, run) {
+            final [_, second, _, _, _, edited, deleted, manual, last] = hosts;
+            lab.async.elapse(const Duration(milliseconds: 500));
+            lab
+              ..wait(hostRepo.update(edited.copyWith(hostname: 'other.local')))
+              ..wait(hostRepo.delete(deleted.id));
+            run.sessions
+              ..simulateManualAttemptStarted(manual.id)
+              // Also takes over from an attempt that waits for its socket.
+              ..simulateManualAttemptStarted(second.id);
+            lab.async.elapse(const Duration(seconds: 3));
+
+            expect(started(run.sessions), [
+              for (final host in hosts.take(5)) host.id,
+              last.id,
+            ]);
+            expect(lab.connected.keys, [last.hostname]);
+            expect(
+              [
+                for (final call in run.sessions.connectCalls)
+                  if (call.cancellationToken!.isCancelled) call.hostId,
+              ],
+              [second.id],
+            );
+          },
+        );
+      });
+    });
   });
 }

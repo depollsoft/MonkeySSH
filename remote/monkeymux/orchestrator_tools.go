@@ -3147,6 +3147,7 @@ func (c *orchestratorClient) waitForWindowsInternal(
 		statusDetail   string
 		completedTurns uint64
 		notifCount     int
+		window         *orchestratorWindowInfo
 	}
 	baselines := make(map[string]*windowBaseline, len(targetIDs))
 	sessionName, resolvedSocket, resolveErr := c.resolveTargetSession(requestedSession)
@@ -3179,10 +3180,15 @@ func (c *orchestratorClient) waitForWindowsInternal(
 		return matches, done
 	}
 
-	readWindowMeta := func(id string, snap windowSnapshot) (written int64, text string, acpInfo *acpBridgeInfo) {
+	// ok is false when the window could not be read this time, which says
+	// nothing about what it is doing. A bridge that has ended is read as nil.
+	readWindowMeta := func(id string, snap windowSnapshot) (written int64, text string, acpInfo *acpBridgeInfo, ok bool) {
 		if snap.NativeAcpBridgeID != "" {
+			var readErr error
 			if condition == "pattern" {
-				if tr, err := acpBridgeTranscript(waitCtx, snap.NativeAcpBridgeID, 40, 16000); err == nil {
+				tr, err := acpBridgeTranscript(waitCtx, snap.NativeAcpBridgeID, 40, 16000)
+				readErr = err
+				if err == nil {
 					acpInfo = &tr.Bridge
 					var b strings.Builder
 					for _, item := range tr.Items {
@@ -3193,13 +3199,17 @@ func (c *orchestratorClient) waitForWindowsInternal(
 					}
 					text = b.String()
 				}
-			} else if st, err := acpBridgeStatusContext(waitCtx, snap.NativeAcpBridgeID); err == nil {
-				acpInfo = &st
+			} else {
+				st, err := acpBridgeStatusContext(waitCtx, snap.NativeAcpBridgeID)
+				readErr = err
+				if err == nil {
+					acpInfo = &st
+				}
 			}
 			if acpInfo != nil {
 				written = int64(acpInfo.NextSequence)
 			}
-			return written, text, acpInfo
+			return written, text, acpInfo, readErr == nil || acpBridgeConfirmedGone(snap.NativeAcpBridgeID, readErr)
 		}
 		needText := condition == "pattern"
 		lines := 1
@@ -3217,9 +3227,10 @@ func (c *orchestratorClient) waitForWindowsInternal(
 				if needText {
 					text = strings.Join(resp.WindowContent.Lines, "\n")
 				}
+				ok = true
 			}
 		}
-		return written, text, nil
+		return written, text, nil, ok
 	}
 
 	evaluate := func(initPass bool) ([]orchestratorWaitMatch, bool) {
@@ -3267,7 +3278,15 @@ func (c *orchestratorClient) waitForWindowsInternal(
 				continue
 			}
 
-			written, text, acpInfo := readWindowMeta(id, snap)
+			written, text, acpInfo, ok := readWindowMeta(id, snap)
+			if !ok {
+				match := orchestratorWaitMatch{WindowID: id, Name: snap.Name}
+				if base != nil {
+					match.Window = base.window
+				}
+				matches = append(matches, match)
+				continue
+			}
 			info := classifyOrchestratorWindow(snap, acpInfo, callerID, now)
 
 			if base == nil {
@@ -3364,6 +3383,7 @@ func (c *orchestratorClient) waitForWindowsInternal(
 				matchedCount++
 			}
 			infoCopy := info
+			base.window = &infoCopy
 			matches = append(matches, orchestratorWaitMatch{
 				WindowID: id,
 				Name:     snap.Name,

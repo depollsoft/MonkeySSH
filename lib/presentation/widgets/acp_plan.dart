@@ -5,6 +5,7 @@ import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
 import '../models/acp_timeline.dart';
 import 'acp_chat_typography.dart';
+import 'acp_code_block.dart';
 import 'acp_markdown.dart';
 
 /// Presentation helpers for [AcpPlanItemStatus].
@@ -64,6 +65,7 @@ class AcpPlanView extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final fence = AcpCodeBlockSlice.maybeOf(context)?.part;
     final total = plan.totalCount;
     final completed = plan.finishedCount;
     final isFileReference = plan.isFileReference;
@@ -94,7 +96,12 @@ class AcpPlanView extends StatelessWidget {
           ),
         ),
         child: Padding(
-          padding: const EdgeInsets.all(FluttyTheme.spacingSm),
+          padding: EdgeInsets.fromLTRB(
+            FluttyTheme.spacingSm,
+            (fence?.first ?? true) ? FluttyTheme.spacingSm : 0,
+            FluttyTheme.spacingSm,
+            (fence?.last ?? true) ? FluttyTheme.spacingSm : 0,
+          ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
@@ -129,7 +136,7 @@ class AcpPlanView extends StatelessWidget {
                       ),
                   ],
                 ),
-              if (total > 0) ...[
+              if (first && total > 0) ...[
                 const SizedBox(height: FluttyTheme.spacingSm),
                 ClipRRect(
                   borderRadius: BorderRadius.circular(2),
@@ -166,7 +173,8 @@ class AcpPlanView extends StatelessWidget {
                       label: const Text('Open plan file'),
                     ),
                   ),
-                for (final item in plan.items) _PlanItemRow(item: item),
+                if (last)
+                  for (final item in plan.items) _PlanItemRow(item: item),
               ],
             ],
           ),

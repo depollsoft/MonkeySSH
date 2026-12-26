@@ -1218,6 +1218,7 @@ void main() {
         final (:transport, :channel) = await open(
           capabilities: [monkeyMuxAcpHistoryPagesCapability],
         );
+        expect(transport.sendsRewoundHistory, isFalse);
         expect(
           _decodeFrame(channel.writes.first)['capabilities'],
           contains(monkeyMuxAcpHistoryPagesCapability),
@@ -1249,8 +1250,12 @@ void main() {
 
       test('is not waited for once the connection is gone', () async {
         final (:transport, :channel) = await open(
-          capabilities: [monkeyMuxAcpHistoryPagesCapability],
+          capabilities: [
+            monkeyMuxAcpHistoryPagesCapability,
+            monkeyMuxAcpHistoryRewindsCapability,
+          ],
         );
+        expect(transport.sendsRewoundHistory, isTrue);
         final page = expectLater(
           transport.requestHistory({'op': 'page', 'before': 7}),
           throwsA(isA<AcpTransportClosedException>()),
@@ -4788,6 +4793,97 @@ touch "$HOME/installed"
     expect(transport.lastDeliveredSequence, 3);
     expect(transport.isConnected, isFalse);
   });
+
+  for (final mode in ['resume', 'direct', 'pending', 'legacy']) {
+    test(
+      'draining exit consumes the final replay before closing: $mode',
+      () async {
+        final channel = _TestChannel();
+        final client = MockSshClient();
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => channel.session);
+        final transport = _bridgeService().connect(
+          sessionProvider: () async => _sshSession(client),
+          bridgeId: _bridgeId,
+          providerId: 'copilot',
+          lastAcknowledgedSequence: mode == 'resume' ? 1 : 0,
+          reconnectBackoff: const [],
+        );
+        addTearDown(transport.close);
+        final received = <List<int>>[];
+        final subscription = transport.incoming.listen(received.add);
+        addTearDown(subscription.cancel);
+        final error = transport.errors.first;
+        await _waitUntil(() => channel.writes.isNotEmpty);
+        await transport.write(
+          utf8.encode(_frame({'jsonrpc': '2.0', 'id': 7, 'method': 'prompt'})),
+        );
+        final last = mode == 'resume' ? 3 : 2;
+        channel.addText(
+          _frame({
+            'version': 1,
+            'type': 'hello',
+            'bridgeId': _bridgeId,
+            'clientId': _otherBridgeId,
+            'canSend': true,
+            if (mode != 'resume')
+              'replayMode': mode == 'legacy' ? 'direct' : mode,
+            'bridge': {
+              ..._metadata(
+                state: 'exited',
+                nextSequence: last,
+                pendingRequestCount: 0,
+              ),
+              if (mode != 'legacy') 'drainingExit': true,
+            },
+          }),
+        );
+        if (mode == 'pending') {
+          channel.addText(
+            _frame({
+              'version': 1,
+              'type': 'replay_end',
+              'bridgeId': _bridgeId,
+              'replayMode': 'pending',
+            }),
+          );
+        } else if (mode != 'legacy') {
+          channel
+            ..addText(
+              _historyOutput(last - 1, {
+                'jsonrpc': '2.0',
+                'method': 'last-message',
+              }),
+            )
+            ..addText(
+              _frame({
+                'version': 1,
+                'type': 'state',
+                'bridgeId': _bridgeId,
+                'sequence': last,
+                'state': 'exited',
+                'exitCode': 17,
+              }),
+            );
+        }
+        expect((await error).kind, MonkeyMuxAcpBridgeErrorKind.providerExited);
+        await Future<void>.delayed(Duration.zero);
+        final sent = channel.writes.map(_decodeFrame);
+        expect(sent.where((m) => m['type'] == 'input'), isEmpty);
+        if (mode == 'legacy') {
+          expect(received, isEmpty);
+          return;
+        }
+        expect(
+          sent.where((m) => m['type'] == 'ack').map((m) => m['ack']),
+          contains(last),
+        );
+        if (mode != 'pending') {
+          expect(_decodeFrame(received.single)['method'], 'last-message');
+        }
+      },
+    );
+  }
 
   test('rejects non-writer connections and provider exit', () async {
     Future<MonkeyMuxAcpBridgeException> run({

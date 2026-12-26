@@ -158,6 +158,12 @@ Agents can run the full prepare/ship flow via:
 
 See `.agents/skills/prepare-release/SKILL.md`.
 
+### Instructions and Tools for Coding Agents
+
+To see whether a change to `AGENTS.md`, a skill or a script helps the agents that work here, run
+[`tool/agent_evals`](tool/agent_evals/README.md). It replays problems that agents had in this repository, with Claude Code
+or Codex in throwaway copies.
+
 ### Commit Messages
 
 Follow [Conventional Commits](https://www.conventionalcommits.org/):

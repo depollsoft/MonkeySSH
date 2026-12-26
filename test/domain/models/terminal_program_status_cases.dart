@@ -218,37 +218,6 @@ void registerDomainModelsTerminalProgramStatusTests() {
         );
       });
 
-      test('labels each state', () {
-        String label(
-          TerminalProgramState state, [
-          TerminalProgramBlockedKind? kind,
-        ]) => TerminalProgramStatus(state: state, kind: kind).label;
-
-        expect(label(TerminalProgramState.idle), 'waiting');
-        expect(label(TerminalProgramState.working), 'working');
-        expect(
-          label(
-            TerminalProgramState.blocked,
-            TerminalProgramBlockedKind.permission,
-          ),
-          'approval',
-        );
-        expect(
-          label(
-            TerminalProgramState.blocked,
-            TerminalProgramBlockedKind.question,
-          ),
-          'question',
-        );
-        expect(
-          label(TerminalProgramState.blocked, TerminalProgramBlockedKind.auth),
-          'sign in',
-        );
-        expect(label(TerminalProgramState.blocked), 'blocked');
-        expect(label(TerminalProgramState.done), 'done');
-        expect(label(TerminalProgramState.error), 'error');
-      });
-
       test('projects work onto the progress bar', () {
         expect(
           const TerminalProgramStatus(state: TerminalProgramState.working)

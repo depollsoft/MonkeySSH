@@ -772,6 +772,9 @@ class _AcpInlineImageState extends State<AcpInlineImage> {
     final generation = _generation;
     return Image.memory(
       _bytes!,
+      // A replacement can be ready before the next frame. Without its own key it
+      // would take over the broken image's element, and its error with it.
+      key: ObjectKey(_bytes),
       fit: BoxFit.contain,
       cacheWidth: _decodeWidth,
       cacheHeight: _decodeHeight,

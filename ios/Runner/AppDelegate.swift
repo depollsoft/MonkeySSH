@@ -150,6 +150,18 @@ import UserNotifications
         DispatchQueue.main.async { completionHandler(.noData) }
         return
       }
+      func finish(removed: Bool) {
+        Task { @MainActor in
+          var changed = removed
+          if #available(iOS 16.1, *) {
+            let cleared = await ConnectionStatusLiveActivityManager.shared.clearEvent(
+              clearPayload, context: context
+            )
+            changed = changed || cleared
+          }
+          completionHandler(changed ? .newData : .noData)
+        }
+      }
       let center = UNUserNotificationCenter.current()
       func toCandidates(_ notifications: [UNNotification]) -> [DeliveredNotificationCandidate] {
         notifications.map { notification in
@@ -175,7 +187,7 @@ import UserNotifications
           )
         )
         guard !ids.isEmpty else {
-          DispatchQueue.main.async { completionHandler(.noData) }
+          finish(removed: false)
           return
         }
         var expected: [String: DeliveredNotificationCandidate] = [:]
@@ -192,9 +204,7 @@ import UserNotifications
           if !confirmed.isEmpty {
             center.removeDeliveredNotifications(withIdentifiers: confirmed)
           }
-          DispatchQueue.main.async {
-            completionHandler(confirmed.isEmpty ? .noData : .newData)
-          }
+          finish(removed: !confirmed.isEmpty)
         }
       }
     }
@@ -469,6 +479,16 @@ import UserNotifications
     result: @escaping FlutterResult
   ) {
     switch call.method {
+    case "setLiveActivityPush":
+      if #available(iOS 16.1, *) {
+        let enabled = (call.arguments as? [String: Any])?["enabled"] as? Bool ?? false
+        let manager = ConnectionStatusLiveActivityManager.shared
+        manager.tokenChanged = { [weak self] token in
+          self?.backgroundSshChannel?.invokeMethod("onLiveActivityToken", arguments: token)
+        }
+        manager.setPushEnabled(enabled)
+      }
+      result(nil)
     case "updateStatus":
       guard
         let arguments = call.arguments as? [String: Any],
@@ -494,7 +514,9 @@ import UserNotifications
       if #available(iOS 16.1, *) {
         ConnectionStatusLiveActivityManager.shared.updateStatus(
           connectionCount: connectionCount,
-          connectedCount: connectedCount
+          connectedCount: connectedCount,
+          workingCount: arguments["workingCount"] as? Int ?? 0,
+          waitingCount: arguments["waitingCount"] as? Int ?? 0
         )
       }
       result(nil)

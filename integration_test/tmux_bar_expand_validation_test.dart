@@ -133,12 +133,12 @@ void main() {
 
     await _pumpUntilFound(
       tester,
-      find.text('New Window'),
+      find.text('New window'),
       timeout: const Duration(seconds: 15),
     );
     await tester.pumpAndSettle(const Duration(seconds: 1));
 
-    expect(find.text('New Window'), findsOneWidget);
+    expect(find.text('New window'), findsOneWidget);
     await binding.takeScreenshot('tmux-bar-expanded');
   });
 }

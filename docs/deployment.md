@@ -167,7 +167,7 @@ secret) to override the default `testers` group alias.
 
 ### PR Preview (`preview.yml`)
 
-Triggered automatically on PRs to `main` and `develop`. Builds the **private** flavor and:
+Triggered when a PR to `main` gets the `ready-for-ci` label. Builds the **private** flavor and:
 
 - **iOS**: Builds an unsigned release IPA for `/deploy` promotion to TestFlight
 - **Android**: Builds an unsigned release AAB plus a debug-signed APK for direct download in the PR comment

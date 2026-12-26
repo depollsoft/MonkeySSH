@@ -33,7 +33,29 @@ struct PushNotificationPresentation: Equatable {
     else {
       return nil
     }
-    return PushNotificationPresentation(
+    return make(event: event, context: context, originalBody: originalBody, now: now)
+  }
+
+  /// Live Activities have no generic banner to deliver. Fail closed if the
+  /// host is gone, the context predates per-host settings or an event is muted.
+  static func liveActivity(
+    payload: String, context: PushNotificationContext, now: Date = Date()
+  ) -> (kind: PushEventKind, text: PushNotificationPresentation)? {
+    guard
+      let plaintext = PushPayloadCipher.open(payload: payload, seed: context.seed),
+      let event = PushPayloadEvent(plaintext: plaintext),
+      event.kind != .clear, event.kind != .test,
+      context.hosts[event.hostRef] != nil,
+      context.allowed[event.hostRef] != nil
+    else { return nil }
+    let text = make(event: event, context: context, originalBody: "MonkeySSH", now: now)
+    return text.quiet ? nil : (event.kind, text)
+  }
+
+  private static func make(
+    event: PushPayloadEvent, context: PushNotificationContext, originalBody: String, now: Date
+  ) -> PushNotificationPresentation {
+    PushNotificationPresentation(
       title: PushNotificationText.title(kind: event.kind, agent: event.agent),
       body: PushNotificationText.body(
         kind: event.kind,
@@ -55,7 +77,7 @@ struct PushNotificationContext {
   let hosts: [String: String]
   let hostIds: [String: Int64]
 
-  private let allowed: [String: [String]]
+  fileprivate let allowed: [String: [String]]
   private let mutedUntilMs: [String: Int64]
 
   init(

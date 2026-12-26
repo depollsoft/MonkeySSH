@@ -342,9 +342,48 @@ final class AcpSftpRemoteFileSystem implements AcpRemoteFileSystem {
       if (existingMode != null) {
         await sftp.setStat(temporaryPath, SftpFileAttrs(mode: existingMode));
       }
-      // SFTP rename keeps the original file untouched if upload fails. Servers
-      // that decline replacing an existing destination fail safely instead.
-      await sftp.rename(temporaryPath, path);
+      // SFTP rename keeps the original file untouched if upload fails.
+      try {
+        await sftp.rename(temporaryPath, path);
+      } on SftpStatusError catch (error) {
+        if (error.code != SftpStatusCode.failure || existingMode == null) {
+          rethrow;
+        }
+        // Without posix-rename the path must be free first. The upload took a
+        // while, so look again: only a regular file may step aside.
+        final current = await sftp.stat(path, followLink: false);
+        if (current.mode?.type != SftpFileType.regularFile) rethrow;
+        final asidePath = '$temporaryPath.orig';
+        // Never replace a competing writer's file during installation or
+        // rollback, even if the server advertises the overwrite extension.
+        const recovery = AcpClientCapabilityException(
+          'Could not confirm file replacement. Check the destination and '
+          'the hidden .orig backup in the same folder before retrying.',
+        );
+        try {
+          await sftp.renameNoReplace(path, asidePath);
+        } on SftpStatusError {
+          rethrow;
+        } on Object {
+          // The server may have moved the file before the connection broke.
+          throw recovery;
+        }
+        try {
+          await sftp.renameNoReplace(temporaryPath, path);
+        } on Object {
+          try {
+            await sftp.renameNoReplace(asidePath, path);
+          } on Object {
+            throw recovery;
+          }
+          rethrow;
+        }
+        try {
+          await sftp.remove(asidePath);
+        } on Object {
+          // The new file is in place; only the old copy is left over.
+        }
+      }
       if (existingMode != null) {
         await sftp.setStat(path, SftpFileAttrs(mode: existingMode));
       }
@@ -2408,7 +2447,7 @@ String _requiredSessionId(AcpJsonMap params) =>
     _requiredString(params, 'sessionId');
 
 int? _optionalPositiveInteger(AcpJsonMap params, String name) {
-  if (!params.containsKey(name)) return null;
+  if (params[name] == null) return null;
   final value = AcpJson.integer(params, name);
   if (value == null || value < 1) {
     throw const AcpClientCapabilityException('Invalid request parameters');

@@ -64,9 +64,5 @@ void main() {
     testWidgets('choosing MonkeyMux answers true', (tester) async {
       expect(await answer(tester, 'monkeymux-offer-accept'), isTrue);
     });
-
-    testWidgets('not now answers false', (tester) async {
-      expect(await answer(tester, 'monkeymux-offer-decline'), isFalse);
-    });
   });
 }

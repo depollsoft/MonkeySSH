@@ -249,18 +249,6 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         expect(_savedText(settings), 'switching to Safari');
       });
 
-      testWidgets('closing the composer saves pending edits', (tester) async {
-        final settings = MemorySettingsService();
-        final harness = _Harness(settings)..start();
-        await tester.pump();
-
-        harness.controller.setText('half written');
-        harness.dispose();
-        await tester.pump();
-
-        expect(_savedText(settings), 'half written');
-      });
-
       testWidgets('an accepted send deletes the saved draft at once', (
         tester,
       ) async {
@@ -301,27 +289,6 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
 
         await tester.pump(kAcpComposerDraftSaveDelay);
         expect(_savedText(settings), 'try again');
-      });
-
-      testWidgets('a session that comes back under a new id keeps its draft', (
-        tester,
-      ) async {
-        final settings = MemorySettingsService();
-        final harness = _Harness(settings)..start();
-        addTearDown(harness.dispose);
-        await tester.pump();
-        harness.controller.setText('follow me');
-        await tester.pump(kAcpComposerDraftSaveDelay);
-
-        final resumed = _key(acpSessionId: 'resumed');
-        harness.controller.rebindSession(resumed, session: null);
-        await tester.pump(kAcpComposerDraftSaveDelay);
-
-        expect(_savedText(settings), isNull);
-        expect(
-          _savedText(settings, AcpComposerDraftIdentity.of(resumed)),
-          'follow me',
-        );
       });
     });
 

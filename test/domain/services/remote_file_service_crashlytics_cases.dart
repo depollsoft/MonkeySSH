@@ -33,6 +33,7 @@ void registerRemoteFileServiceCrashlyticsTests() {
           .thenAnswer((_) async => file);
       when(file.close).thenAnswer((_) async {});
       when(() => sftp.setStat('/upload', any())).thenAnswer((_) async {});
+      when(() => file.setStat(any())).thenAnswer((_) async {});
       when(() => file.writeBytes(any(), offset: any(named: 'offset')))
           .thenAnswer((_) async {});
       // Exercise the actual upstream writer if uploadStream regresses to .write.
@@ -117,6 +118,11 @@ void registerRemoteFileServiceCrashlyticsTests() {
         if (stage == 'close') {
           when(file.close).thenAnswer((_) => Future<void>.error(failure));
         } else {
+          when(() => file.setStat(any())).thenAnswer(
+            (_) => Future<void>.error(
+              SftpStatusError(SftpStatusCode.opUnsupported, 'unsupported'),
+            ),
+          );
           when(() => sftp.setStat('/upload', any()))
               .thenAnswer((_) => Future<void>.error(failure));
         }
@@ -132,7 +138,7 @@ void registerRemoteFileServiceCrashlyticsTests() {
       });
     }
 
-    test('pipelines writes and waits for all before close and chmod', () async {
+    test('pipelines chmod and writes and waits for all before close', () async {
       final firstWrite = Completer<void>();
       final calls = <String>[];
       when(
@@ -141,12 +147,12 @@ void registerRemoteFileServiceCrashlyticsTests() {
         calls.add(
           '${call.namedArguments[#offset]}:${call.positionalArguments.single}',
         );
-        if (calls.length == 1) {
+        if (calls.length == 2) {
           await firstWrite.future;
         }
       });
       when(file.close).thenAnswer((_) async => calls.add('close'));
-      when(() => sftp.setStat('/upload', any()))
+      when(() => file.setStat(any()))
           .thenAnswer((_) async => calls.add('chmod'));
       final upload = service.uploadStream(
         sftp: sftp,
@@ -157,10 +163,10 @@ void registerRemoteFileServiceCrashlyticsTests() {
         ]),
       );
       await Future<void>.delayed(Duration.zero);
-      expect(calls, ['0:[1, 2]', '2:[3]']);
+      expect(calls, ['chmod', '0:[1, 2]', '2:[3]']);
       firstWrite.complete();
       await upload;
-      expect(calls, ['0:[1, 2]', '2:[3]', 'close', 'chmod']);
+      expect(calls, ['chmod', '0:[1, 2]', '2:[3]', 'close']);
     });
   });
 }

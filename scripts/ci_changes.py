@@ -158,7 +158,7 @@ def classify(paths):
         ) or path in PAYLOAD_SCRIPTS
         contract = path in AGENT_CONTRACT_INPUTS
         tooling = (
-            path.startswith(('scripts/', 'test/scripts/', '.github/', 'tool/store_'))
+            path.startswith(('scripts/', 'test/scripts/', '.github/', 'tool/store_', 'tool/agent_evals/'))
             # The script tests hold the store scenes and the capture app together.
             or path in {'Gemfile', 'Gemfile.lock', 'store/scenes.json'}
             or '/fastlane/' in path
@@ -179,7 +179,7 @@ def classify(paths):
         result['windows'] |= windows_test_input
         result['windows_native'] |= path in WINDOWS_TEST_INPUTS
         result['go'] |= daemon or payload or contract or path in {
-            '.github/workflows/ci.yml', 'scripts/ci_go_test_shard.py',
+            '.github/workflows/ci.yml', 'scripts/go_test_parallel.py',
         }
         result['functions'] |= (
             path.startswith('functions/')
@@ -228,6 +228,8 @@ def classify(paths):
             or path.endswith('.dart')
             or path in {
                 'analysis_options.yaml',
+                'scripts/ci_install_zsh.sh',
+                'scripts/ci_test_kernel.py',
                 'scripts/ci_test_shard.py',
                 'scripts/ci_test_timings.json',
                 '.github/actions/fetch-monkeymux-assets/action.yml',

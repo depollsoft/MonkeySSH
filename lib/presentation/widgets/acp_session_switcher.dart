@@ -623,6 +623,7 @@ final class _AcpSwitcherSessionsDigest {
           session.pendingElicitations.length,
           session.pendingElicitations.firstOrNull?.requestKey,
           session.awaitingElicitations.length,
+          acpChildNeedsAction(session),
           AcpActivitySnapshot.fromSession(session),
           session.remoteWriter != null,
         ),
