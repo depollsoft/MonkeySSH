@@ -483,15 +483,10 @@ class _ExtraKeysToggleKeycap extends StatelessWidget {
 
 const _terminalSftpPathPrefix = 'monkeyssh-sftp-path:';
 
-typedef _TerminalPathTapSnapshot = ({
-  String text,
-  int startRow,
-  List<int> rowStarts,
-  List<List<int>> columnOffsets,
-});
-
-/// Line snapshots and row ranges shared by the rows of one underline refresh.
+/// Line snapshots and row ranges shared by the rows of one underline refresh,
+/// and the rows around the screen that are read for them.
 typedef _TerminalPathScan = ({
+  ({int first, int last}) rows,
   ({String text, List<int> columnOffsets}) Function(int lineIndex)
   lineSnapshotAt,
   TerminalPathRowRangeScan rowRanges,
@@ -1280,28 +1275,48 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   int _lastObservedTerminalBufferRevision = -1;
   int _terminalUserInputGeneration = 0;
 
-  /// Cache of [_TerminalPathTapSnapshot] objects keyed by the canonical start
-  /// row of each wrapped-line group and validated against per-row revisions.
-  final Map<
-    int,
+  static const _maxTerminalPathCacheEntries = 256;
+
+  /// Characters that each path cache may cover. The analysis of one takes
+  /// about 35 bytes, and output that streams into a long line adds a new
+  /// version of its whole text several times a second.
+  static const _maxTerminalPathCacheCharacters = 256 * 1024;
+
+  /// Cache of [TerminalPathTapSnapshot] objects keyed by the canonical start
+  /// row of each wrapped-line group, and validated against per-row revisions.
+  /// The key of one that was cut is a record of that row and the rows read
+  /// around the screen.
+  final TerminalScanCache<
+    Object,
     ({
       int startRow,
       int endRow,
       int signatureStartRow,
       int signatureEndRow,
       int rowSignature,
-      _TerminalPathTapSnapshot? snapshot,
+      TerminalPathTapSnapshot? snapshot,
     })
   >
-  _terminalPathSnapshotCache = {};
+  _terminalPathSnapshotCache = TerminalScanCache(
+    maxEntries: _maxTerminalPathCacheEntries,
+    maxSize: _maxTerminalPathCacheCharacters,
+  );
 
   (Buffer, int, int, int)? _terminalPathSnapshotCacheGeometry;
 
-  /// Cache of [_TerminalPathSnapshotAnalysis] keyed by snapshot text. The
-  /// regex-heavy analysis is deterministic on the snapshot text, so it can be
-  /// shared across rows and across updates that touch other rows.
-  final Map<String, _TerminalPathSnapshotAnalysis> _terminalPathAnalysisCache =
-      {};
+  /// Cache of [_TerminalPathSnapshotAnalysis] keyed by snapshot text, or by a
+  /// record of that and whether its start and end were cut. The regex-heavy
+  /// analysis is deterministic on those, so it can be shared across rows and
+  /// across updates that touch other rows.
+  final TerminalScanCache<Object, _TerminalPathSnapshotAnalysis>
+  _terminalPathAnalysisCache = TerminalScanCache(
+    maxEntries: _maxTerminalPathCacheEntries,
+    maxSize: _maxTerminalPathCacheCharacters,
+  );
+
+  /// Where the text before the cursor was last read from, when its line was
+  /// long.
+  CellAnchor? _terminalCommandStartAnchor;
 
   late final ProviderSubscription<bool> _sharedClipboardSubscription;
   late final ProviderSubscription<bool> _sharedClipboardLocalReadSubscription;
@@ -2318,7 +2333,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       _shouldReviewTerminalCommandInsertion && !_isAgentToolActive;
 
   String _terminalCommandAfterInsertion(String insertedText) {
-    final snapshot = _buildWrappedTerminalCommandSnapshot();
+    final snapshot = _buildWrappedTerminalCommandSnapshot(wholeLine: true);
     if (snapshot == null) {
       return insertedText;
     }
@@ -2333,7 +2348,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ({int deletedCount, String appendedText}) delta,
     String fallbackText,
   ) {
-    final snapshot = _buildWrappedTerminalCommandSnapshot();
+    final snapshot = _buildWrappedTerminalCommandSnapshot(wholeLine: true);
     if (snapshot == null) {
       return fallbackText;
     }
@@ -15129,6 +15144,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     _tmuxSidebarDragOffset.dispose();
     _pinchPreviewNotifier.dispose();
     _inlineUnderlinesNotifier.dispose();
+    _terminalCommandStartAnchor?.dispose();
     _liveOutputAutoScrollNotifier.dispose();
     // Provider notifications must wait until the widget tree finishes unmounting.
     // The owner check preserves any replacement terminal's override.
