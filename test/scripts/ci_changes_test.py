@@ -942,30 +942,35 @@ class WorkflowContractsTest(unittest.TestCase):
         ])
 
     def test_go_suite_runs_every_test_in_exactly_one_linux_shard(self):
-        import ci_go_test_shard as sharder
+        import go_test_parallel as runner
         job = self.workflows['ci.yml']['jobs']['go-test']
         entries = job['strategy']['matrix']['include']
-        linux = [entry for entry in entries if 'shard' in entry]
-        self.assertEqual([entry['shard'] for entry in linux], list(range(len(linux))))
-        self.assertTrue(all(entry['os'].startswith('ubicloud-') for entry in linux))
-        # A missing matrix value equals 0 in an `if:`, so the Linux-only checks
-        # hang on a flag that Windows lacks, not on the shard number.
-        self.assertEqual([entry.get('checks') for entry in linux], [True] + [None] * (len(linux) - 1))
-        self.assertEqual([entry for entry in entries if 'shard' not in entry],
-                         [{'name': 'windows', 'os': 'windows-2025'}])
+        linux = [entry for entry in entries if entry['os'] == 'ubicloud-standard-4']
+        self.assertEqual([entry['part'] for entry in linux],
+                         [f'{index}/{len(linux)}' for index in range(1, len(linux) + 1)])
+        self.assertEqual([entry for entry in entries if entry not in linux], [
+            {'name': 'linux vet', 'os': 'ubuntu-latest'},
+            {'name': 'windows', 'os': 'windows-2025', 'part': '1/1'},
+        ])
         steps = {step.get('name'): step for step in job['steps']}
-        self.assertEqual(steps['Check formatting']['if'], 'matrix.checks')
-        self.assertEqual(steps['Vet other platforms']['if'], 'matrix.checks')
-        self.assertEqual(steps['Vet']['if'], "matrix.checks || runner.os == 'Windows'")
-        self.assertIn(f'ci_go_test_shard.py --total-shards {len(linux)} ', steps['Test']['run'])
-        self.assertNotIn('if', steps['Test'])
-        self.assertTrue(changes.classify(['scripts/ci_go_test_shard.py'])['go'])
+        self.assertEqual(steps['Check formatting']['if'], '!matrix.part')
+        self.assertEqual(steps['Vet other platforms']['if'], '!matrix.part')
+        self.assertEqual(steps['Vet']['if'], "!matrix.part || runner.os == 'Windows'")
+        self.assertEqual(steps['Test']['if'], 'matrix.part')
+        self.assertIn('go_test_parallel.py --race ', steps['Test']['run'])
+        self.assertEqual(steps['Test']['run'].count('--part "$PART"'), 2)
+        self.assertTrue(changes.classify(['scripts/go_test_parallel.py'])['go'])
+        # The script tests one package. A second one would need it to test more.
+        packages = {path.parent for path in runner.PACKAGE_DIR.rglob('*.go')}
+        self.assertEqual(packages, {runner.PACKAGE_DIR})
 
-        listing = 'TestA\nTestB\nExampleC\nFuzzD\nTestE\nok  \texample.com/pkg\t0.1s\n?   \texample.com/x\t[no test files]\n'
-        names = sharder.parse_names(listing)
-        self.assertEqual(names, ['TestA', 'TestB', 'ExampleC', 'FuzzD', 'TestE'])
-        shards = [sharder.select_shard(names, 4, index) for index in range(4)]
-        self.assertEqual(sorted(name for shard in shards for name in shard), sorted(names))
+        names = ['TestA', 'TestB', 'ExampleC', 'FuzzD', 'TestE']
+        parts = [runner.select_part(names, f'{index}/4') for index in range(1, 5)]
+        self.assertEqual(sorted(name for part in parts for name in part), sorted(names))
+        self.assertEqual(runner.select_part(names, '1/1'), names)
+        for invalid in ['0/4', '5/4', '1', 'a/b', '1/2/3']:
+            with self.assertRaises(ValueError):
+                runner.select_part(names, invalid)
 
     def test_flutter_setup_is_shared_and_pins_the_action(self):
         action = json.loads(subprocess.check_output(
