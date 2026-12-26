@@ -54,12 +54,6 @@ class _Sessions extends TestActiveSessionsNotifier {
   ConnectionAttemptStatus? getConnectionAttempt(int hostId) => null;
 
   @override
-  List<int> getConnectionsForHost(int hostId) => [
-    for (final session in sessions)
-      if (session.hostId == hostId) session.connectionId,
-  ];
-
-  @override
   ActiveConnection? getActiveConnection(int connectionId) {
     if (!state.containsKey(connectionId)) return null;
     final session = getSession(connectionId);

@@ -67,31 +67,32 @@ class TestAuthStateNotifier extends AuthStateNotifier {
 /// Configurable [ActiveSessionsNotifier] for widget tests that need zero, one,
 /// or more active sessions without touching real SSH sockets.
 class TestActiveSessionsNotifier extends ActiveSessionsNotifier {
-  /// Creates a notifier pre-populated with [sessions] (or empty by default).
+  /// Creates a notifier over [sessions], which the test may still change.
   TestActiveSessionsNotifier({
     List<SshSession> sessions = const <SshSession>[],
     Map<int, SshConnectionState>? states,
-  }) : _sessions = {
-         for (final session in sessions) session.connectionId: session,
-       },
+  }) : _sessions = sessions,
        _initialStates = states;
 
-  final Map<int, SshSession> _sessions;
+  final List<SshSession> _sessions;
   final Map<int, SshConnectionState>? _initialStates;
 
   @override
   Map<int, SshConnectionState> build() =>
       _initialStates ??
       <int, SshConnectionState>{
-        for (final id in _sessions.keys) id: SshConnectionState.connected,
+        for (final session in _sessions)
+          session.connectionId: SshConnectionState.connected,
       };
 
   @override
-  SshSession? getSession(int connectionId) => _sessions[connectionId];
+  SshSession? getSession(int connectionId) => _sessions
+      .where((session) => session.connectionId == connectionId)
+      .firstOrNull;
 
   @override
   List<int> getConnectionsForHost(int hostId) => [
-    for (final session in _sessions.values)
+    for (final session in _sessions)
       if (session.hostId == hostId) session.connectionId,
   ];
 
