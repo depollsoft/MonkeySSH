@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -41,6 +42,7 @@ const (
 	handoffHelloFrameType  = "handoff_hello"
 	handoffCallFrameType   = "handoff_call"
 	handoffResultFrameType = "handoff_result"
+	handoffAckFrameType    = "handoff_ack"
 
 	handoffMaxScopesPerBridge = 64
 	handoffMaxArgumentsBytes  = 512 * 1024
@@ -51,6 +53,7 @@ const (
 
 var (
 	handoffDialTimeout = 5 * time.Second
+	handoffAckTimeout  = 2 * time.Second
 
 	handoffScopePattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
 	handoffAgentIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
@@ -73,12 +76,14 @@ type handoffCallRequest struct {
 	CallID    string          `json:"callId"`
 	Tool      string          `json:"tool"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Ack       bool            `json:"ack,omitempty"`
 }
 
 type handoffCallOutcome struct {
 	CallID  string `json:"callId"`
 	Text    string `json:"text"`
 	IsError bool   `json:"isError,omitempty"`
+	Ack     bool   `json:"ack,omitempty"`
 	// delivers is the task whose result this answer carries, at turn.
 	delivers *handoffTask
 	turn     int
@@ -191,6 +196,9 @@ type handoffBridgeState struct {
 	nextRelay uint64
 	// busyMu orders syncBusy calls; it is taken before mu and the bridge's.
 	busyMu sync.Mutex
+	// afterResultWrite is a test hook invoked right after writing a
+	// handoff_result frame and before confirming delivery.
+	afterResultWrite func()
 }
 
 func (b *acpBridge) ensureHandoffState() *handoffBridgeState {
@@ -452,26 +460,66 @@ func (b *acpBridge) handleHandoffConnection(
 
 	ctx, cancel := context.WithCancel(state.ctx)
 	defer cancel()
+	var expectingAck atomic.Bool
+	peerDone := make(chan bool, 1)
 	go func() {
-		// The process sends nothing more; a read that returns means it left.
-		_, _ = reader.ReadByte()
-		cancel()
+		// The process sends nothing more until it acknowledges a result that
+		// carries a task's final message. Any other return means it left.
+		ackFrame, ackErr := readAcpWireFrame(reader)
+		acked := ackErr == nil &&
+			expectingAck.Load() &&
+			ackFrame.Version == acpBridgeProtocolVersion &&
+			ackFrame.Type == handoffAckFrameType
+		if !acked {
+			cancel()
+		}
+		peerDone <- acked
 	}()
 	b.noteActivity()
 	outcome := b.runHandoffTool(ctx, scope, request)
 	outcome.CallID = request.CallID
-	data, err := json.Marshal(outcome)
-	if err == nil {
-		err = writeAcpWireFrame(conn, acpWireMessage{
-			Version: acpBridgeProtocolVersion,
-			Type:    handoffResultFrameType,
-			Data:    data,
-		})
+	var delivered bool
+	if outcome.delivers != nil && ctx.Err() != nil {
+		delivered = false
+	} else {
+		needAck := outcome.delivers != nil && request.Ack
+		outcome.Ack = needAck
+		if needAck {
+			expectingAck.Store(true)
+		}
+		data, err := json.Marshal(outcome)
+		if err == nil {
+			err = writeAcpWireFrame(conn, acpWireMessage{
+				Version: acpBridgeProtocolVersion,
+				Type:    handoffResultFrameType,
+				Data:    data,
+			})
+		}
+		state.mu.Lock()
+		afterWrite := state.afterResultWrite
+		state.mu.Unlock()
+		if afterWrite != nil {
+			afterWrite()
+		}
+		switch {
+		case outcome.delivers == nil:
+		case err != nil:
+			delivered = false
+		case !needAck:
+			delivered = true
+		default:
+			_ = conn.SetReadDeadline(time.Now().Add(handoffAckTimeout))
+			select {
+			case delivered = <-peerDone:
+			case <-state.ctx.Done():
+				delivered = false
+			}
+		}
 	}
 	if outcome.delivers != nil {
-		// A caller that left before the answer never read the result, so
-		// the result still has to reach its agent some other way.
-		state.finishDelivery(b, outcome.delivers, outcome.turn, err == nil && ctx.Err() == nil)
+		// A caller that left before confirming the answer never read the
+		// result, so the result still has to reach its agent some other way.
+		state.finishDelivery(b, outcome.delivers, outcome.turn, delivered)
 	}
 }
 
@@ -613,6 +661,7 @@ func callHandoffBridge(
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
+	request.Ack = true
 	data, err := json.Marshal(request)
 	if err != nil {
 		return unreachable
@@ -625,13 +674,30 @@ func callHandoffBridge(
 			return unreachable
 		}
 	}
-	frame, err := readAcpWireFrame(bufio.NewReader(conn))
+	reader := bufio.NewReader(conn)
+	frame, err := readAcpWireFrame(reader)
 	if err != nil {
 		return unreachable
 	}
 	var outcome handoffCallOutcome
 	if frame.Type != handoffResultFrameType || json.Unmarshal(frame.Data, &outcome) != nil {
 		return unreachable
+	}
+	if outcome.Ack {
+		if !stop() || ctx.Err() != nil {
+			return unreachable
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(handoffAckTimeout))
+		if err := writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    handoffAckFrameType,
+		}); err != nil {
+			return unreachable
+		}
+		// Wait for the bridge to finish recording delivery and close its end
+		// so an immediate close on Windows cannot race the unread ack frame.
+		_ = conn.SetReadDeadline(time.Now().Add(handoffAckTimeout))
+		_, _ = reader.ReadByte()
 	}
 	return outcome
 }

@@ -1568,3 +1568,182 @@ func TestAcpChildAssociationModelAliasesClearAndHistoricalGuard(t *testing.T) {
 		t.Fatalf("historical load meta = %#v (ok=%v), want Codex / GPT-5.4 / ask", meta, ok)
 	}
 }
+
+func dialRawHandoffCall(
+	t *testing.T,
+	sockPath string,
+	request handoffCallRequest,
+) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, err := net.DialTimeout("unix", sockPath, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial handoff socket: %v", err)
+	}
+	data, err := json.Marshal(request)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("marshal request: %v", err)
+	}
+	for _, frame := range []acpWireMessage{
+		{Version: acpBridgeProtocolVersion, Type: handoffHelloFrameType, ClientToken: handoffTestScope},
+		{Version: acpBridgeProtocolVersion, Type: handoffCallFrameType, Data: data},
+	} {
+		if err := writeAcpWireFrame(conn, frame); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write %s: %v", frame.Type, err)
+		}
+	}
+	return conn, bufio.NewReader(conn)
+}
+
+func TestHandoffAcknowledgedResultNeverWakesAgainWhenCallerClosesFirst(t *testing.T) {
+	t.Run("raw caller acks and closes immediately", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		callerClosed := make(chan struct{})
+		state := rig.parent.ensureHandoffState()
+		state.mu.Lock()
+		state.afterResultWrite = func() {
+			<-callerClosed
+			// Give the disconnect watcher time to observe EOF if it had not
+			// already consumed the ack frame.
+			time.Sleep(50 * time.Millisecond)
+		}
+		state.mu.Unlock()
+
+		conn, reader := dialRawHandoffCall(t, rig.sockPath, handoffCallRequest{
+			CallID:    "call",
+			Tool:      "delegate_task",
+			Arguments: json.RawMessage(`{"agent":"codex","task":"x","wait_seconds":30}`),
+			Ack:       true,
+		})
+		defer conn.Close()
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Acked once."}
+
+		frame, err := readAcpWireFrame(reader)
+		if err != nil {
+			t.Fatalf("read result: %v", err)
+		}
+		var outcome handoffCallOutcome
+		if frame.Type != handoffResultFrameType || json.Unmarshal(frame.Data, &outcome) != nil {
+			t.Fatalf("unexpected frame: %#v", frame)
+		}
+		if !outcome.Ack || !strings.Contains(outcome.Text, "Acked once.") {
+			t.Fatalf("outcome = %#v", outcome)
+		}
+		if err := writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    handoffAckFrameType,
+		}); err != nil {
+			t.Fatalf("write ack: %v", err)
+		}
+		_ = conn.Close()
+		close(callerClosed)
+
+		rig.noWake(150 * time.Millisecond)
+	})
+
+	t.Run("callHandoffBridge waits for server delivery record", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		state := rig.parent.ensureHandoffState()
+		state.mu.Lock()
+		state.afterResultWrite = func() { time.Sleep(50 * time.Millisecond) }
+		state.mu.Unlock()
+
+		done := make(chan string, 1)
+		go func() {
+			text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x","wait_seconds":30}`)
+			if isError {
+				done <- "ERR:" + text
+				return
+			}
+			done <- text
+		}()
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Delivered once."}
+		if text := <-done; !strings.Contains(text, "Delivered once.") {
+			t.Fatalf("answer = %q", text)
+		}
+		if info := rig.parent.snapshot(); info.ActiveChildren != 0 {
+			t.Fatalf("active children = %d right after callHandoffBridge returned", info.ActiveChildren)
+		}
+		rig.noWake(150 * time.Millisecond)
+	})
+
+	t.Run("legacy caller without ack does not wake again after closing", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		callerClosed := make(chan struct{})
+		state := rig.parent.ensureHandoffState()
+		state.mu.Lock()
+		state.afterResultWrite = func() {
+			<-callerClosed
+			time.Sleep(50 * time.Millisecond)
+		}
+		state.mu.Unlock()
+
+		conn, reader := dialRawHandoffCall(t, rig.sockPath, handoffCallRequest{
+			CallID:    "call",
+			Tool:      "delegate_task",
+			Arguments: json.RawMessage(`{"agent":"codex","task":"x","wait_seconds":30}`),
+		})
+		defer conn.Close()
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Legacy once."}
+
+		frame, err := readAcpWireFrame(reader)
+		if err != nil {
+			t.Fatalf("read result: %v", err)
+		}
+		var outcome handoffCallOutcome
+		if frame.Type != handoffResultFrameType || json.Unmarshal(frame.Data, &outcome) != nil {
+			t.Fatalf("unexpected frame: %#v", frame)
+		}
+		if outcome.Ack || !strings.Contains(outcome.Text, "Legacy once.") {
+			t.Fatalf("outcome = %#v", outcome)
+		}
+		_ = conn.Close()
+		close(callerClosed)
+
+		rig.noWake(150 * time.Millisecond)
+	})
+}
+
+func TestHandoffUnacknowledgedResultStillWakesTheCallingAgent(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+	conn, reader := dialRawHandoffCall(t, rig.sockPath, handoffCallRequest{
+		CallID:    "call",
+		Tool:      "delegate_task",
+		Arguments: json.RawMessage(`{"agent":"codex","task":"x","wait_seconds":30}`),
+		Ack:       true,
+	})
+	defer conn.Close()
+	_ = handoffTestPrompt(t, child)
+	child.turns <- handoffTestTurn{message: "Unacked answer."}
+
+	// Read the result frame so we know the bridge wrote it without error, then
+	// close without sending handoff_ack (the same state as a write buffered
+	// into an already-closed Windows socket).
+	frame, err := readAcpWireFrame(reader)
+	if err != nil {
+		t.Fatalf("read result: %v", err)
+	}
+	var outcome handoffCallOutcome
+	if frame.Type != handoffResultFrameType || json.Unmarshal(frame.Data, &outcome) != nil {
+		t.Fatalf("unexpected frame: %#v", frame)
+	}
+	if !outcome.Ack {
+		t.Fatalf("expected bridge to request ack, got %#v", outcome)
+	}
+	_ = conn.Close()
+
+	id, wake := rig.wake()
+	if !strings.Contains(wake, "Unacked answer.") {
+		t.Fatalf("wake = %q", wake)
+	}
+	rig.endParentTurn(id)
+}
