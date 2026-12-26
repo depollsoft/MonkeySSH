@@ -186,7 +186,9 @@ final class AcpSessionCursorTracker {
     _cursors
       ..clear()
       ..addEntries(
-        cursors._byId.entries.skip(math.max(0, cursors.length - maxCursors)),
+        cursors._byId.entries.skip(
+          math.max(0, cursors._byId.length - maxCursors),
+        ),
       );
     _snapshot = null;
   }

@@ -1255,7 +1255,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
             {...before('u0')}..remove('capabilities'),
           );
           await _pump();
-          expect(timeline().cursors.canRewind('before:u0'), isFalse);
+          expect(timeline().cursors['before:u0']!.canRewind, isFalse);
           answer([() async => page(earlier())]);
           expect(
             await v2.rewindSession(key, 'before:u0', paged: paged),
