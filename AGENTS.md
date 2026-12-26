@@ -92,6 +92,12 @@ now passes, so an emulation fix deletes its tests from that list. Locally, in
 `third_party/xterm`: `test/esctest/fetch_esctest.sh DIR`, then
 `ESCTEST_DIR=DIR flutter test test/esctest` (`ESCTEST_UPDATE=1` rewrites the list).
 
+## Shell commands
+
+- On macOS the default shell is zsh. An unmatched glob can stop a command. Quote globs meant for a program (`--include='*.dart'`). Find files that may be missing with `git ls-files '*name*'`.
+- Redirect test and analyzer output to a file before filtering it with `tail`, `grep` or `head`. A pipeline can hide the exit status or cut off the failure.
+- In a Unix shell, delete files by exact path with `rm` and remove empty directories with `rmdir`. Avoid recursive deletion, force flags and globs.
+
 ## Workflow lockfile
 
 Every workflow is onboarded to `.github/workflows/actions.lock`
