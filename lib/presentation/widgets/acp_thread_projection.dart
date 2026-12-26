@@ -102,7 +102,7 @@ String? acpThreadMarkdown(AcpTimelineEntry entry) => switch (entry) {
   _ => null,
 };
 
-final Expando<List<String>> _assistantMarkdownChunks = Expando<List<String>>(
+final _assistantMarkdownSplits = Expando<AcpMarkdownVirtualSplitState>(
   'ACP virtual Markdown segments',
 );
 
@@ -117,12 +117,10 @@ List<String> _resolveAssistantMarkdownChunks(
   AcpTimelineEntry entry,
   String markdown,
 ) {
-  final cached = _assistantMarkdownChunks[entry];
-  if (cached != null) return cached;
+  final cached = _assistantMarkdownSplits[entry];
+  if (cached != null) return cached.chunks;
   if (markdown.length <= kAcpMarkdownVirtualChunkChars) {
-    final single = <String>[markdown];
-    _assistantMarkdownChunks[entry] = single;
-    return single;
+    return [markdown];
   }
   final previous = _markdownSplitStatesByEntryId.remove(entry.id);
   final next = splitAcpMarkdownForVirtualizationIncremental(
@@ -135,7 +133,7 @@ List<String> _resolveAssistantMarkdownChunks(
       _markdownSplitStatesByEntryId.keys.first,
     );
   }
-  _assistantMarkdownChunks[entry] = next.chunks;
+  _assistantMarkdownSplits[entry] = next;
   return next.chunks;
 }
 
@@ -454,6 +452,19 @@ final class AcpThreadChild {
         queuedGroupEntryIndices: queuedGroupEntryIndices,
         queuedStackSegment: segment,
       );
+
+  /// Only a virtual segment consisting of one piece of a larger fence
+  /// shares its frame, scroll position and copy action with sibling rows.
+  AcpMarkdownFencePart? get fencePart {
+    if (markdownPartIndex case final index?) {
+      return _assistantMarkdownSplits[entry]?.fencePartAt(index);
+    }
+    if (userTextChunkIndex case final index?) {
+      final part = (entry as AcpUserPromptEntry).parts[userPartSourceIndex!];
+      return acpUserTextPartSplit(part as AcpTextPart).fencePartAt(index);
+    }
+    return null;
+  }
 
   bool get isEntryContinuation =>
       (markdownPartIndex ?? 0) > 0 ||

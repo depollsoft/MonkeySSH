@@ -10,6 +10,7 @@ import '../../domain/models/mcp_ui.dart';
 import '../../domain/services/acp_history_pages.dart' show AcpHistoryPrompt;
 import '../models/acp_timeline.dart';
 import 'acp_audio_player.dart';
+import 'acp_code_block.dart';
 import 'acp_entry_actions.dart';
 import 'acp_inline_image.dart';
 import 'acp_inline_terminal.dart';
@@ -618,6 +619,7 @@ class AcpMessageThread extends StatefulWidget {
 }
 
 class _AcpMessageThreadState extends State<AcpMessageThread> {
+  final _fenceScroll = <(String, int?, int), AcpCodeBlockScrollGroup>{};
   final GlobalKey _centerKey = GlobalKey();
   final GlobalKey _earlierSliverKey = GlobalKey();
   final GlobalKey _forwardSliverKey = GlobalKey();
@@ -3521,6 +3523,17 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
             ? _footer
             : null,
         corner: corner,
+      );
+    }
+    if (threadChild.fencePart case final part?) {
+      final key = (entry.id, threadChild.userPartSourceIndex, part.firstIndex);
+      content = AcpCodeBlockSlice(
+        part: part,
+        scroll: _fenceScroll.putIfAbsent(
+          key,
+          () => AcpCodeBlockScrollGroup(() => _fenceScroll.remove(key)),
+        ),
+        child: content,
       );
     }
     // Keep the user's side of the conversation recognizable during fast

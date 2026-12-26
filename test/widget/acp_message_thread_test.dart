@@ -2250,6 +2250,76 @@ void main() {
     },
   );
 
+  testWidgets('one long Markdown fence has one header and copies every row', (
+    tester,
+  ) async {
+    final table = [
+      for (var i = 0; i < 9; i++) '| $i | `main` | ${'long column ' * 74}|',
+      for (var i = 9; i < 15; i++) '| $i | `main` | short |',
+    ].join('\n');
+    final clipboard = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          clipboard.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      },
+    );
+    String? copied;
+    Future<void> showTable(String content, AcpStreamStatus status) async {
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              AcpAssistantMessageEntry(
+                id: 'table',
+                markdown: 'Review\n\n```markdown\n$content',
+                status: status,
+              ),
+            ],
+            onCopyCode: (value) => copied = value,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await showTable(table, AcpStreamStatus.streaming);
+    expect(find.text('markdown'), findsOneWidget);
+    final complete = '$table\n| 15 | last | row |';
+    await showTable('$complete\n```\n\nDone', AcpStreamStatus.complete);
+    expect(find.text('Review'), findsOneWidget);
+    expect(find.text('Done'), findsOneWidget);
+    expect(find.text('markdown'), findsOneWidget);
+    expect(findTooltip('Copy code'), findsOneWidget);
+    // Both halves are still lazy transcript rows. Their text meets without
+    // a gap, and dragging either half keeps the columns aligned.
+    final views = find.descendant(
+      of: find.byType(AcpCodeBlock),
+      matching: find.byType(SingleChildScrollView),
+    );
+    expect(views, findsNWidgets(2));
+    expect(tester.getBottomLeft(views.first), tester.getTopLeft(views.last));
+    await tester.timedDrag(
+      views.last,
+      const Offset(-140, 0),
+      const Duration(milliseconds: 300),
+    );
+    await tester.pumpAndSettle();
+    final offsets = tester
+        .widgetList<SingleChildScrollView>(views)
+        .map((view) => view.controller!.offset);
+    expect(offsets.first, greaterThan(0));
+    expect(offsets.last, offsets.first);
+    await tester.tap(findTooltip('Copy code'));
+    await tester.pump();
+    expect(clipboard, [complete]);
+    expect(copied, complete);
+    await tester.pump(const Duration(seconds: 2));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
   testWidgets('keeps long transcripts lazy', (tester) async {
     await tester.pumpWidget(
       wrap(
@@ -3720,6 +3790,7 @@ void main() {
       final blocks = tester.widgetList<AcpCodeBlock>(find.byType(AcpCodeBlock));
       expect(blocks.map((block) => block.language), ['text', 'text']);
       expect(blocks.map((block) => block.code), [line, line]);
+      expect(findTooltip('Copy code'), findsOneWidget);
       await tester.tap(
         find.byKey(const ValueKey('acp-user-text-copy-paste-0')),
       );

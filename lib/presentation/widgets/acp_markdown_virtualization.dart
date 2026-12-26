@@ -164,6 +164,15 @@ String _promptPreviewText(md.Node node) {
   return node.children?.map(_promptPreviewText).join(separator) ?? '';
 }
 
+/// One independently laid out piece of a fenced code block. Only the first
+/// piece shows the copy action. Resolve the complete code only on that tap.
+typedef AcpMarkdownFencePart = ({
+  int firstIndex,
+  bool first,
+  bool last,
+  String Function()? fullCode,
+});
+
 /// Cached segmentation result that supports O(tail) incremental updates when
 /// text is appended to a streaming Markdown message.
 final class AcpMarkdownVirtualSplitState {
@@ -177,10 +186,10 @@ final class AcpMarkdownVirtualSplitState {
     required this.safeResumeOffset,
     required String? safeFenceMarker,
     required String? safeFenceOpening,
-    required bool safeReopenFence,
+    required Map<int, int> continuations,
   }) : _safeFenceMarker = safeFenceMarker,
        _safeFenceOpening = safeFenceOpening,
-       _safeReopenFence = safeReopenFence;
+       _continuations = continuations;
 
   /// Original unnormalized Markdown source used to produce [chunks].
   final String rawSource;
@@ -205,7 +214,39 @@ final class AcpMarkdownVirtualSplitState {
 
   final String? _safeFenceMarker;
   final String? _safeFenceOpening;
-  final bool _safeReopenFence;
+
+  // Index of each synthetic reopening -> index of its real opening fence.
+  final Map<int, int> _continuations;
+
+  /// The shared fence at [index], or null for ordinary Markdown segments.
+  AcpMarkdownFencePart? fencePartAt(int index) {
+    final first = _continuations[index] ?? index;
+    final last = !_continuations.containsKey(index + 1);
+    if (first == index && last) return null;
+    return (
+      firstIndex: first,
+      first: first == index,
+      last: last,
+      fullCode: first == index ? () => _fullCode(first) : null,
+    );
+  }
+
+  String _fullCode(int first) {
+    var after = first + 1;
+    while (_continuations[after] == first) {
+      after++;
+    }
+    // Parse just the original fence, so a split within a line never inserts
+    // a newline and indented fences copy exactly as an unsplit block would.
+    final source = normalizeAcpMarkdownDataImages(rawSource);
+    final fence = source.substring(
+      sourceStarts[first],
+      after < sourceStarts.length ? sourceStarts[after] : null,
+    );
+    final block = md.Document(encodeHtml: false).parse(fence).first;
+    final text = block.textContent;
+    return text.endsWith('\n') ? text.substring(0, text.length - 1) : text;
+  }
 }
 
 /// Splits a large Markdown document into independently renderable segments.
@@ -284,7 +325,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
         safeResumeOffset: 0,
         safeFenceMarker: null,
         safeFenceOpening: null,
-        safeReopenFence: false,
+        continuations: const {},
       );
     }
     return _splitMarkdownFromOffset(
@@ -297,7 +338,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
       startOffset: 0,
       initialFenceMarker: null,
       initialFenceOpening: null,
-      reopenInitialFence: false,
+      continuations: {},
     );
   }
 
@@ -316,7 +357,10 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
     startOffset: previous.safeResumeOffset,
     initialFenceMarker: previous._safeFenceMarker,
     initialFenceOpening: previous._safeFenceOpening,
-    reopenInitialFence: previous._safeReopenFence,
+    continuations: {
+      for (final entry in previous._continuations.entries)
+        if (entry.key <= previous.safeChunkCount) entry.key: entry.value,
+    },
   );
 }
 
@@ -330,14 +374,14 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   required int startOffset,
   required String? initialFenceMarker,
   required String? initialFenceOpening,
-  required bool reopenInitialFence,
+  required Map<int, int> continuations,
 }) {
   final chunks = <String>[...prefixChunks];
   final starts = <int>[...prefixSourceStarts];
   var current = StringBuffer();
   var fenceMarker = initialFenceMarker;
   var fenceOpening = initialFenceOpening;
-  if (reopenInitialFence && fenceOpening != null) {
+  if (fenceOpening != null) {
     current
       ..write(fenceOpening)
       ..write('\n');
@@ -350,7 +394,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   var safeResumeOffset = startOffset;
   var safeFenceMarker = initialFenceMarker;
   var safeFenceOpening = initialFenceOpening;
-  var safeReopenFence = reopenInitialFence;
+  var fenceStart = startOffset;
 
   void writeSource(String text) {
     currentStart ??= consumed;
@@ -371,8 +415,9 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     currentStart = null;
     current = StringBuffer();
     hasPayload = false;
-    final shouldReopen = reopenFence && fenceOpening != null;
-    if (shouldReopen) {
+    if (reopenFence && fenceOpening != null) {
+      final previous = chunks.length - 1;
+      continuations[chunks.length] = continuations[previous] ?? previous;
       current
         ..write(fenceOpening)
         ..write('\n');
@@ -388,7 +433,6 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       safeResumeOffset = consumed;
       safeFenceMarker = fenceMarker;
       safeFenceOpening = fenceOpening;
-      safeReopenFence = shouldReopen;
     }
   }
 
@@ -412,11 +456,20 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
           current.length + originalLine.length > targetChars) {
         flush();
       }
+      if (nextFence != null) {
+        fenceStart = consumed;
+        hasPayload = false;
+      }
       fenceMarker = nextFence;
       fenceOpening = nextFence == null ? null : originalLine.trimRight();
       // Fence delimiters stay atomic even when the requested budget is tiny.
       writeSource(originalLine);
-      if (fenceMarker == null && current.length >= targetChars) flush();
+      // Keep the final slice separate from any following prose or fence.
+      if (fenceMarker == null &&
+          (current.length >= targetChars ||
+              continuations.containsKey(chunks.length))) {
+        flush();
+      }
       continue;
     }
     var line = originalLine;
@@ -436,6 +489,20 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       }
       final remaining = targetChars - current.length;
       if (line.length > remaining) {
+        if (fenceMarker != null &&
+            currentStart != null &&
+            currentStart! < fenceStart) {
+          // Move the opener and its lines together before splitting the code.
+          // A short block may now fit. If it still spills, each of its parts
+          // contains only that fence, never another block sharing its header.
+          chunks.add(normalizedSource.substring(currentStart!, fenceStart));
+          starts.add(currentStart!);
+          currentStart = fenceStart;
+          current = StringBuffer(
+            normalizedSource.substring(fenceStart, consumed),
+          );
+          continue;
+        }
         if (current.isNotEmpty && (fenceMarker == null || hasPayload)) {
           // Prefer a line boundary, but never flush just a reopened fence.
           flush(reopenFence: fenceMarker != null);
@@ -477,7 +544,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     safeResumeOffset: safeResumeOffset,
     safeFenceMarker: safeFenceMarker,
     safeFenceOpening: safeFenceOpening,
-    safeReopenFence: safeReopenFence,
+    continuations: continuations,
   );
 }
 
