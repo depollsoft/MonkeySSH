@@ -235,7 +235,7 @@ func init() {
 				sessionIDPattern:  agentIdentityUUIDPattern,
 				resumeArgPatterns: []*regexp.Regexp{museResumeArgumentPattern},
 				fileBacked:        true,
-				readCandidates:    readMuseSessionCandidatesForHome,
+				readCandidates:    readMuseSessionCandidates,
 				recentSessionsProvider: func() func(string) []recentAgentSession {
 					return storedSessionsByDirectory(normalizedMetadataPath, museRecentSessions)
 				},
@@ -709,23 +709,8 @@ func nativeAgentToolForProvider(providerID string) string {
 	return agentToolByProvider[strings.TrimPrefix(strings.TrimSpace(providerID), "builtin:")]
 }
 
-func agentDescriptorForProvider(providerID string) (agentDescriptor, bool) {
-	tool := nativeAgentToolForProvider(providerID)
-	if tool == "" {
-		return agentDescriptor{}, false
-	}
-	descriptor, ok := agentRegistry[tool]
-	return descriptor, ok
-}
-
 func agentPushTitleSuppressed(agent, loweredTitle string) bool {
-	if agent == "" {
-		return false
-	}
-	if aliases := agentPushTitleAliasIndex[agent]; aliases != nil {
-		return aliases[loweredTitle]
-	}
-	return loweredTitle == agent || loweredTitle == strings.ReplaceAll(agent, "-", " ")
+	return agentPushTitleAliasIndex[agent][loweredTitle]
 }
 
 func agentSessionIDValid(tool, id string) bool {

@@ -31,8 +31,8 @@ const (
 )
 
 // acpOpenURLCommandSpec returns the executable and leading arguments used by
-// generated browser shims. Tests override it to invoke the test binary helper.
-var acpOpenURLCommandSpec = func(socketPath, token, fallback string) (string, []string, error) {
+// generated browser shims.
+func acpOpenURLCommandSpec(socketPath, token, fallback string) (string, []string, error) {
 	exe, err := helperExecutable()
 	if err != nil {
 		return "", nil, err
@@ -417,13 +417,6 @@ func acpOpenURLCommand(args []string) {
 }
 
 func sendAcpOpenURLRequest(socketPath, token, rawURL string) error {
-	if socketPath == "" || token == "" {
-		return errors.New("missing socket or token")
-	}
-	validatedURL, ok := validateAcpOpenURL(rawURL)
-	if !ok {
-		return errors.New("invalid URL")
-	}
 	conn, err := net.DialTimeout("unix", socketPath, acpRequestTimeout)
 	if err != nil {
 		return err
@@ -434,7 +427,7 @@ func sendAcpOpenURLRequest(socketPath, token, rawURL string) error {
 		Version: acpBridgeProtocolVersion,
 		Type:    acpOpenURLFrameType,
 		Token:   token,
-		URL:     validatedURL,
+		URL:     rawURL,
 	}); err != nil {
 		return err
 	}
@@ -452,9 +445,6 @@ func sendAcpOpenURLRequest(socketPath, token, rawURL string) error {
 }
 
 func execAcpBrowserFallback(fallbackPath string, args []string) int {
-	if fallbackPath == "" {
-		return 1
-	}
 	// #nosec G204 -- fallbackPath is fixed when the bridge generates the shim.
 	cmd := exec.Command(fallbackPath, args...)
 	cmd.Stdin = os.Stdin

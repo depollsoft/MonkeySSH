@@ -53,10 +53,6 @@ export default {
 };
 `
 
-func resolveOpenCodeExecutable() (string, string, error) {
-	return resolveAgentExecutableFromOrder(agentRegistry["opencode"].launch.executableSearchOrder, "opencode")
-}
-
 func openCodePrepareLaunch(ctx *agentLaunchContext) ([]string, []string, error) {
 	directory, err := ctx.runtimeDir()
 	if err != nil {
@@ -306,10 +302,6 @@ type openCodeSessionEntry struct {
 // lookup can be stubbed without a live OpenCode database.
 var openCodeSessionEntriesReader = defaultOpenCodeSessionEntries
 
-func readOpenCodeSessionEntries() []openCodeSessionEntry {
-	return openCodeSessionEntriesReader()
-}
-
 func openCodeSessionDBPath(home string) string {
 	dbName := os.Getenv("OPENCODE_DB")
 	if dbName == "" {
@@ -337,11 +329,7 @@ func openCodeSessionDBPath(home string) string {
 // so the lookup shells out to sqlite3 (which the app already requires for
 // OpenCode session discovery) instead of parsing the database file directly.
 func defaultOpenCodeSessionEntries() []openCodeSessionEntry {
-	home, err := os.UserHomeDir()
-	if err != nil && os.Getenv("XDG_DATA_HOME") == "" && !filepath.IsAbs(os.Getenv("OPENCODE_DB")) {
-		return nil
-	}
-	dbPath := openCodeSessionDBPath(home)
+	dbPath := openCodeSessionDBPath("")
 	if dbPath == "" {
 		return nil
 	}
@@ -412,7 +400,7 @@ func defaultOpenCodeSessionEntries() []openCodeSessionEntry {
 }
 
 func readOpenCodeSessionCandidates(_ string) []agentSessionCandidate {
-	entries := readOpenCodeSessionEntries()
+	entries := openCodeSessionEntriesReader()
 	candidates := make([]agentSessionCandidate, 0, len(entries))
 	for _, entry := range entries {
 		candidates = append(candidates, agentSessionCandidate{
@@ -426,7 +414,7 @@ func readOpenCodeSessionCandidates(_ string) []agentSessionCandidate {
 }
 
 func openCodeRecentSessions() []recentAgentSession {
-	entries := readOpenCodeSessionEntries()
+	entries := openCodeSessionEntriesReader()
 	sessions := make([]recentAgentSession, 0, len(entries))
 	for _, entry := range entries {
 		sessions = append(sessions, recentAgentSession{entry.sessionID, entry.directory, entry.updatedAt})

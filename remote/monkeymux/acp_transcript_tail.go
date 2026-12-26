@@ -833,9 +833,6 @@ func (b *acpBridge) recordPromptTranscriptLocked(id, method string, raw json.Raw
 }
 
 func (b *acpBridge) hasCommittedUserMessageLocked(sessionID, messageID string) bool {
-	if messageID == "" {
-		return false
-	}
 	for _, entry := range b.transcript.entries {
 		if b.stagedLoadLocked(entry) == nil &&
 			entry.sessionID == sessionID &&
@@ -848,14 +845,10 @@ func (b *acpBridge) hasCommittedUserMessageLocked(sessionID, messageID string) b
 }
 
 func (b *acpBridge) forgetPromptEchoesForMessageIDLocked(sessionID, messageID string) {
-	if messageID == "" {
-		return
-	}
 	for _, entry := range b.transcript.entries {
 		if b.stagedLoadLocked(entry) == nil &&
 			entry.sessionID == sessionID &&
 			entry.prompt &&
-			entry.requestID != "" &&
 			entry.messageID == messageID {
 			b.forgetPromptEchoLocked(sessionID, entry.requestID)
 		}
@@ -935,9 +928,6 @@ func rewriteAcpUpdateMessageID(data json.RawMessage, messageID string) (json.Raw
 // metadata patch, dropping any duplicate synthetic copy if the authoritative
 // user_message was already stored.
 func (b *acpBridge) reconcilePromptMessageIDLocked(requestID, sessionID, messageID string) {
-	if messageID == "" {
-		return
-	}
 	b.bindPromptEchoRemoteIDLocked(sessionID, requestID, messageID)
 	hasAuthoritative := false
 	for _, entry := range b.transcript.entries {

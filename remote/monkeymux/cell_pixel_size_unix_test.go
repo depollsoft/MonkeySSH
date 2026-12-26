@@ -324,11 +324,7 @@ func TestNotifyFirstWriteClosesOnFirstOutputAndKeepsFlush(t *testing.T) {
 	default:
 		t.Fatal("first output was not reported")
 	}
-	flusher, ok := writer.(interface{ Flush() error })
-	if !ok {
-		t.Fatal("wrapped writer lost Flush")
-	}
-	_ = flusher.Flush()
+	_ = writer.Flush()
 	if inner.writes != 3 || inner.flushes != 1 {
 		t.Fatalf("inner writes = %d, flushes = %d; want 3 and 1", inner.writes, inner.flushes)
 	}

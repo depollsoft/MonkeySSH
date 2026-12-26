@@ -149,7 +149,6 @@ func (s *muxServer) prepareAgentSessionWatch(tool, cwd string, options createWin
 // Snapshots include all tool trees so callers can exclude their own window's
 // PIDs without repeating process and open-file probes for each candidate.
 type foreignOwnershipSnapshot struct {
-	tool      string
 	owners    map[string][]int
 	at        time.Time
 	processes map[int]processInfo
@@ -201,7 +200,7 @@ func foreignOwnershipFor(tool string) *foreignOwnershipSnapshot {
 }
 
 func buildForeignOwnershipSnapshot(tool, home string) *foreignOwnershipSnapshot {
-	s := &foreignOwnershipSnapshot{tool: tool, home: home, owners: map[string][]int{}, processes: processTableForMetadata()}
+	s := &foreignOwnershipSnapshot{home: home, owners: map[string][]int{}, processes: processTableForMetadata()}
 	if home == "" {
 		s.processes = nil
 	}
@@ -268,9 +267,7 @@ func (s *foreignOwnershipSnapshot) ownedElsewhere(id string, windowPids map[int]
 	}
 	for _, key := range []string{id, foreignOwnershipAnySession} {
 		for _, pid := range s.owners[key] {
-			_, alive := s.processes[pid]
-			_, own := windowPids[pid]
-			if alive && !own {
+			if _, own := windowPids[pid]; !own {
 				return true
 			}
 		}

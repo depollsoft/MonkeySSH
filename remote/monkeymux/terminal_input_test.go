@@ -434,9 +434,7 @@ func TestInjectInputControlPreservesBracketedPaste(t *testing.T) {
 			server.handleControlRequest(&controlClient{}, controlMessage{
 				Type: "inject_input", WindowID: window.id, Data: paste, BracketedPaste: true,
 			})
-			if got := pty.String(); got != test.want {
-				t.Fatalf("injected PTY input = %q, want %q", got, test.want)
-			}
+			waitForRecordedOutput(t, &pty.recordingConn, test.want)
 		})
 	}
 }

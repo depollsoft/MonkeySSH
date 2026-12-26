@@ -54,17 +54,16 @@ var (
 
 	handoffScopePattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
 	handoffAgentIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
-
-	// handoffCommandSpec returns the executable and argv of the handoff MCP
-	// server. Tests may override it to invoke the test binary helper.
-	handoffCommandSpec = func(socketPath string, scope string) (string, []string, error) {
-		exe, err := helperExecutable()
-		if err != nil {
-			return "", nil, err
-		}
-		return exe, []string{handoffSubcommand, "--socket", socketPath, "--scope", scope}, nil
-	}
 )
+
+// handoffCommandSpec returns the executable and argv of the handoff MCP server.
+func handoffCommandSpec(socketPath string, scope string) (string, []string, error) {
+	exe, err := helperExecutable()
+	if err != nil {
+		return "", nil, err
+	}
+	return exe, []string{handoffSubcommand, "--socket", socketPath, "--scope", scope}, nil
+}
 
 const handoffUnreachableText = "MonkeyMux could not be reached, so nothing was started. " +
 	"Carry on without the other agent, or try again later."
@@ -525,9 +524,6 @@ func (b *acpBridge) handleHandoffClientMessage(client *acpBridgeClient, raw json
 		state.mu.Lock()
 		first := state.config == nil
 		if config.SessionID != "" {
-			if state.sessionConfigs == nil {
-				state.sessionConfigs = map[string]*handoffConfig{}
-			}
 			state.sessionConfigs[config.SessionID] = &config
 			if first {
 				state.config = &config

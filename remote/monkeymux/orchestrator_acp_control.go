@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"runtime"
 	"slices"
@@ -97,8 +98,6 @@ func orchestratorAcpInitializeParams(protocolVersion int) map[string]any {
 	}
 	return params
 }
-
-// --- ACP session option configuration (configure_window) ---
 
 type acpOrchestratorConfigureRequest struct {
 	SessionID     string                     `json:"sessionId,omitempty"`
@@ -374,12 +373,33 @@ func (b *acpBridge) applyOrchestratorSessionOptions(
 				var answer struct {
 					ConfigOptions []json.RawMessage `json:"configOptions"`
 				}
+				kept, reported := false, false
 				if json.Unmarshal(raw, &answer) == nil && len(answer.ConfigOptions) > 0 {
 					b.mu.Lock()
 					cur := b.sessionOptions[sessionID]
 					cur.mergeConfigOptions(answer.ConfigOptions)
 					b.sessionOptions[sessionID] = cur
 					b.mu.Unlock()
+					if _, value, isBool, ok := findHandoffConfigOptionCurrent(answer.ConfigOptions, opt.id); ok && isBool {
+						kept, reported = value, true
+					}
+				}
+				// One limit for the whole wait: other options may keep changing.
+				waitCtx, stopWaiting := context.WithTimeout(ctx, handoffModelUpdateWait)
+				for seen := beforeSeq; !reported && b.waitOptionsUpdate(waitCtx, seen); {
+					b.mu.Lock()
+					seen = b.optionsSeq
+					report := b.boolOptionReports[acpSessionOptionID{sessionID, opt.id}]
+					b.mu.Unlock()
+					kept, reported = report.value, report.seq > beforeSeq
+					if waitCtx.Err() != nil {
+						break
+					}
+				}
+				stopWaiting()
+				if reported && kept != boolVal {
+					return fmt.Errorf("%s did not set config option %q to %t (kept %t)",
+						label, handoffClip(opt.id, handoffMaxModelLabelClip), boolVal, kept)
 				}
 				b.mu.Lock()
 				cur := b.sessionOptions[sessionID]
@@ -517,8 +537,6 @@ func acpBridgeConfigure(
 	}
 	return resp, nil
 }
-
-// --- Native ACP session initialization (create_window kind="acp") ---
 
 type acpOrchestratorInitSessionRequest struct {
 	Cwd             string                     `json:"cwd,omitempty"`
@@ -705,8 +723,6 @@ func acpBridgeInitSession(
 	return resp, nil
 }
 
-// --- Asynchronous window watch & wakeup for native ACP orchestrators ---
-
 type acpOrchestratorWatchRequest struct {
 	Action         string   `json:"action"` // "start", "list", "cancel"
 	WatchID        string   `json:"watchId,omitempty"`
@@ -779,9 +795,6 @@ func (b *acpBridge) ensureOrchestratorWatchState() *orchestratorWatchState {
 
 func (b *acpBridge) registerOrchestratorScope(requestID, seedSessionID string) string {
 	token := newWindowEnvToken()
-	if token == "" {
-		return ""
-	}
 	state := b.ensureOrchestratorWatchState()
 	state.mu.Lock()
 	defer state.mu.Unlock()
@@ -1547,16 +1560,9 @@ func resolveBuiltinAcpLaunch(
 
 	mergedEnv := map[string]string{}
 	if yolo {
-		for k, v := range spec.yoloEnv {
-			mergedEnv[k] = v
-		}
+		maps.Copy(mergedEnv, spec.yoloEnv)
 	}
-	for k, v := range env {
-		if !isValidOrchestratorEnvKey(k) || strings.ContainsRune(v, 0) {
-			return "", "", "", "", nil, fmt.Errorf("invalid environment variable %q", k)
-		}
-		mergedEnv[k] = v
-	}
+	maps.Copy(mergedEnv, env)
 
 	if recovery && runtime.GOOS == "windows" {
 		spec.windowsPreamble = recoveryWindowsProfile + spec.windowsPreamble

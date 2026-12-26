@@ -68,6 +68,8 @@ func TestMain(m *testing.M) {
 	// Probes against real ps, lsof and sqlite3 must not fail a test because
 	// the machine was busy (see processMetadataTimeout).
 	processMetadataTimeout = 30 * time.Second
+	// Tests keep Claude's sessions in a home directory of their own.
+	_ = os.Unsetenv("CLAUDE_CONFIG_DIR")
 	history, err := os.MkdirTemp("", "monkeymux-test-history-")
 	if err != nil {
 		panic(err)

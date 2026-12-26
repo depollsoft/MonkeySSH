@@ -27,9 +27,6 @@ func (w *muxWindow) liveAgentToolForRestartLocked() string {
 }
 
 func (w *muxWindow) agentResumableLocked() bool {
-	if w == nil || w.closed || w.nativeAcpBridgeID != "" {
-		return false
-	}
 	tool := w.liveAgentToolForRestartLocked()
 	if tool == "" {
 		return false
@@ -69,11 +66,7 @@ func (s *muxServer) ensureWindowOrdersLocked() {
 
 func (s *muxServer) windowOrderLocked(target *muxWindow) uint64 {
 	s.ensureWindowOrdersLocked()
-	if target != nil && target.order != 0 {
-		return target.order
-	}
-	s.nextWindowOrder++
-	return s.nextWindowOrder
+	return target.order
 }
 
 func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowState {
@@ -430,6 +423,9 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		// the one to use.
 		return true, c.sendAcpBridgeStarted(s, request, existing.ID, s.nativeAcpWindowID(existing.ID), true)
 	}
+	if err := preflightAcpReplacement(ctx, request.ProviderID); err != nil {
+		return true, err
+	}
 
 	s.mu.Lock()
 	if s.closed {
@@ -556,7 +552,9 @@ func (c *controlClient) replaceAcpBridgeWindow(
 	disableChildOrchestrator := oldOrchestratorMcpDisable ||
 		(request.WindowOrchestratorMcp != nil && !*request.WindowOrchestratorMcp)
 
-	startCtx, startCancel := context.WithTimeout(ctx, acpBridgeStartTimeout)
+	// The old agent has stopped, so finish even if the client that asked has
+	// gone: giving up now would remove the chat's window for good.
+	startCtx, startCancel := context.WithTimeout(context.Background(), acpBridgeStartTimeout)
 	defer startCancel()
 	bridge, err := startAcpBridgeForReplace(
 		startCtx,
@@ -620,6 +618,10 @@ func (c *controlClient) replaceAcpBridgeWindow(
 		s.updateNativeAcpSessionID(window.id, bridgeID, sessionID)
 	}); initialSessionID != "" {
 		s.seedNativeAcpSessionID(window.id, bridgeID, initialSessionID)
+	} else if validAcpSessionID(sessionID) {
+		// The client that asked loads the session. When it has gone, others
+		// find here which conversation the window holds.
+		s.seedNativeAcpSessionID(window.id, bridgeID, sessionID)
 	}
 	return true, c.sendAcpBridgeStarted(s, request, bridgeID, window.id, false)
 }

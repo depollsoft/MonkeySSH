@@ -27,14 +27,14 @@ func (h *pushTestHarness) holdAlert(windowID string, categories pushAlertCategor
 
 // releaseHeld releases the held alerts that are due and waits for their posts.
 func (h *pushTestHarness) releaseHeld() time.Duration {
-	next := h.server.releaseHeldPushAlerts()
+	next := h.server.releaseHeldPushAlertsAt(false)
 	h.notifier.inflight.Wait()
 	return next
 }
 
 // releaseHeldNoWait releases the held alerts that are due, from inside a post.
 func (h *pushTestHarness) releaseHeldNoWait() {
-	h.server.releaseHeldPushAlerts()
+	h.server.releaseHeldPushAlertsAt(false)
 }
 
 func TestPushAlertWhileBlockedIsNotPushed(t *testing.T) {

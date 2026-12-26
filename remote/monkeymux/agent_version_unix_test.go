@@ -40,13 +40,13 @@ func TestProbeBinaryAgentVersionTimeoutKillsDescendantsAndHonorsWaitDelay(t *tes
 	}
 
 	start := time.Now()
-	got := probeBinaryAgentVersion("claude", hangingLauncher, time.Time{})
+	got := probeBinaryAgentVersionForProcess("claude", hangingLauncher, time.Time{}, 0, false, nil)
 	elapsed := time.Since(start)
 	if got != "" {
-		t.Fatalf("probeBinaryAgentVersion(hanging) = %q, want empty", got)
+		t.Fatalf("probeBinaryAgentVersionForProcess(hanging) = %q, want empty", got)
 	}
 	if elapsed > 2*time.Second {
-		t.Fatalf("probeBinaryAgentVersion(hanging) took %v, want bounded timeout", elapsed)
+		t.Fatalf("probeBinaryAgentVersionForProcess(hanging) took %v, want bounded timeout", elapsed)
 	}
 
 	rawPID, err := os.ReadFile(pidFile)
@@ -90,13 +90,13 @@ func TestProbeBinaryAgentVersionTimeoutKillsDescendantsAndHonorsWaitDelay(t *tes
 	})
 
 	start = time.Now()
-	got = probeBinaryAgentVersion("claude", leakingLauncher, time.Time{})
+	got = probeBinaryAgentVersionForProcess("claude", leakingLauncher, time.Time{}, 0, false, nil)
 	elapsed = time.Since(start)
 	if got != "2.4.6" {
-		t.Fatalf("probeBinaryAgentVersion(leaking) = %q, want 2.4.6", got)
+		t.Fatalf("probeBinaryAgentVersionForProcess(leaking) = %q, want 2.4.6", got)
 	}
 	if elapsed > 1500*time.Millisecond {
-		t.Fatalf("probeBinaryAgentVersion(leaking) took %v, want WaitDelay bound", elapsed)
+		t.Fatalf("probeBinaryAgentVersionForProcess(leaking) took %v, want WaitDelay bound", elapsed)
 	}
 }
 
@@ -116,8 +116,8 @@ func TestProbeBinaryAgentVersionBoundsOutputMemory(t *testing.T) {
 	if err := os.WriteFile(noisyPrefix, []byte(noisyPrefixScript), 0o755); err != nil {
 		t.Fatalf("write noisy-prefix launcher: %v", err)
 	}
-	if got := probeBinaryAgentVersion("codex", noisyPrefix, time.Time{}); got != "0.155.0" {
-		t.Fatalf("probeBinaryAgentVersion(noisy-prefix) = %q, want 0.155.0", got)
+	if got := probeBinaryAgentVersionForProcess("codex", noisyPrefix, time.Time{}, 0, false, nil); got != "0.155.0" {
+		t.Fatalf("probeBinaryAgentVersionForProcess(noisy-prefix) = %q, want 0.155.0", got)
 	}
 
 	// Noisy launcher where the version only appears past the 16 KiB retention
@@ -130,8 +130,8 @@ func TestProbeBinaryAgentVersionBoundsOutputMemory(t *testing.T) {
 	if err := os.WriteFile(noisyLate, []byte(noisyLateScript), 0o755); err != nil {
 		t.Fatalf("write noisy-late launcher: %v", err)
 	}
-	if got := probeBinaryAgentVersion("codex", noisyLate, time.Time{}); got != "" {
-		t.Fatalf("probeBinaryAgentVersion(noisy-late) = %q, want empty past 16 KiB bound", got)
+	if got := probeBinaryAgentVersionForProcess("codex", noisyLate, time.Time{}, 0, false, nil); got != "" {
+		t.Fatalf("probeBinaryAgentVersionForProcess(noisy-late) = %q, want empty past 16 KiB bound", got)
 	}
 }
 

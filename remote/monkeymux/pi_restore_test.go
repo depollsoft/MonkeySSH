@@ -158,7 +158,7 @@ func TestDiscoverPiSessionsResumesSessionRelocatedToWorktree(t *testing.T) {
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 	}}}
 
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}})[0]
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil)[0]
 	if got.sessionID != "relocated-session" || got.sessionPath != relocatedPath {
 		t.Fatalf("relocated Pi session = %#v, want exact path %q", got, relocatedPath)
 	}
@@ -208,10 +208,11 @@ func TestDiscoverPiSessionsUsesPublishedTitleWhenSessionCreationIsDelayed(t *tes
 		},
 	}}
 
-	got := discoverPiSessions(
+	got := discoverPiSessionsWithCache(
 		restore,
 		processes,
 		map[int]struct{}{100: {}, 101: {}},
+		nil,
 	)
 	if got[0].sessionID != "first-session" || got[0].sessionPath != firstPath ||
 		got[1].sessionID != "second-session" || got[1].sessionPath != secondPath {
@@ -245,7 +246,7 @@ func TestDiscoverPiSessionsMatchesTitleWithMoreThan32Candidates(t *testing.T) {
 		PaneTitle: "π - restore 32 - project", Cwd: project,
 	}}}
 
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}})[0]
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil)[0]
 	if got.sessionID != "session-32" || got.sessionPath != targetPath {
 		t.Fatalf("33-candidate title match = %#v, want exact path %q", got, targetPath)
 	}
@@ -395,7 +396,7 @@ func TestDiscoverPiSessionsResumesLeafOfRelocatedThenRotatedChain(t *testing.T) 
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 	}}}
 
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}})[0]
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil)[0]
 	if got.sessionID != "newest-session" {
 		t.Fatalf("multi-hop Pi chain = %#v, want newest-session leaf", got)
 	}
@@ -429,7 +430,7 @@ func TestDiscoverPiSessionsDeclinesForkedChainBranches(t *testing.T) {
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 	}}}
 
-	if got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}}); len(got) != 0 {
+	if got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil); len(got) != 0 {
 		t.Fatalf("forked Pi chain = %#v, want fresh launch", got)
 	}
 }
@@ -564,7 +565,7 @@ func TestDiscoverPiSessionsUsesConfirmedWindowActivityWithoutProcessTable(t *tes
 		LastActivityEpochSeconds: activity.Unix(),
 	}}}
 
-	got := discoverPiSessions(restore, nil, nil)
+	got := discoverPiSessionsWithCache(restore, nil, nil, nil)
 	session, ok := got[0]
 	if !ok {
 		t.Fatal("confirmed Pi window activity did not restore a session")
@@ -605,7 +606,7 @@ func TestDiscoverPiSessionsUsesConfirmedPublishedTitleWithoutProcessTable(t *tes
 		LastActivityEpochSeconds: time.Now().Unix(),
 	}}}
 
-	got := discoverPiSessions(restore, nil, nil)
+	got := discoverPiSessionsWithCache(restore, nil, nil, nil)
 	if got[0].sessionID != "named-session" || got[0].sessionPath != path {
 		t.Fatalf("title-correlated processless Pi session = %#v", got)
 	}
@@ -634,7 +635,7 @@ func TestDiscoverPiSessionsUsesLatestForSingleConfirmedWindowWithoutProcessTable
 		LastActivityEpochSeconds: now.Unix(),
 	}}}
 
-	got := discoverPiSessions(restore, nil, nil)
+	got := discoverPiSessionsWithCache(restore, nil, nil, nil)
 	if got[0].sessionID != "current-session" || got[0].sessionPath != latestPath {
 		t.Fatalf("latest confirmed Pi session = %#v", got)
 	}
@@ -656,7 +657,7 @@ func TestDiscoverPiSessionsDeclinesAmbiguousCwdFallback(t *testing.T) {
 		},
 	} {
 		restore := &serverRestore{Windows: windows}
-		if got := discoverPiSessions(restore, nil, nil); len(got) != 0 {
+		if got := discoverPiSessionsWithCache(restore, nil, nil, nil); len(got) != 0 {
 			t.Fatalf("ambiguous Pi fallback = %#v, want none", got)
 		}
 	}
@@ -702,7 +703,7 @@ func TestDiscoverPiSessionsUsesProcessStartWhenPiClosesSessionFile(t *testing.T)
 		PanePid: 100, CurrentCommand: "node", AgentTool: "pi", Cwd: project,
 	}}}
 
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}})[0]
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil)[0]
 	if got.sessionID != "current-session" || got.sessionDir != filepath.Join(root, "project") {
 		t.Fatalf("process-correlated Pi session = %#v, want current-session", got)
 	}
@@ -751,7 +752,7 @@ func TestDiscoverPiSessionsDeclinesInitialSessionAfterChange(t *testing.T) {
 			restore := &serverRestore{Windows: []restoreWindowState{{
 				PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 			}}}
-			if got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}}); len(got) != 0 {
+			if got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil); len(got) != 0 {
 				t.Fatalf(test.failure, got)
 			}
 		})
@@ -792,7 +793,7 @@ func TestDiscoverPiSessionsPrefersExactExtensionIdentity(t *testing.T) {
 		AgentSessionIdentityExact: true,
 	}}}
 
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}})[0]
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil)[0]
 	if got.sessionID != "resumed-session" || got.sessionPath != path {
 		t.Fatalf("exact Pi extension identity = %#v, want exact resumed path", got)
 	}
@@ -841,7 +842,7 @@ func TestDiscoverPiSessionsRestoresInteractiveResumeIntoWorktree(t *testing.T) {
 		LastActivityEpochSeconds: activity.Unix(),
 	}}}
 
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}})[0]
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil)[0]
 	if got.sessionID != "resumed-session" || got.sessionPath != resumedPath {
 		t.Fatalf("cross-worktree interactive resume = %#v, want exact resumed path", got)
 	}
@@ -922,10 +923,11 @@ func TestDiscoverPiSessionsAssignsTwoKnownNodeProcessesMutually(t *testing.T) {
 		{PanePid: 101, CurrentCommand: "powershell.exe", AgentTool: "pi", Cwd: project},
 	}}
 
-	got := discoverPiSessions(
+	got := discoverPiSessionsWithCache(
 		restore,
 		processes,
 		map[int]struct{}{100: {}, 101: {}},
+		nil,
 	)
 	if got[0].sessionID != "first-session" || got[1].sessionID != "second-session" {
 		t.Fatalf("mutual Pi assignments = %#v, want first and second sessions", got)
@@ -959,12 +961,12 @@ func TestPiProcessesByPaneRejectsMinimumDepthTie(t *testing.T) {
 		200: {pid: 200, ppid: 100, comm: "pi", args: "pi --session first"},
 		201: {pid: 201, ppid: 100, comm: "pi", args: "pi --session second"},
 	}
-	if got := piProcessesByPane(processes, map[int]struct{}{100: {}}, map[int]struct{}{100: {}}); len(got) != 0 {
+	if got := piProcessesByPaneForRestore(processes, map[int]struct{}{100: {}}, map[int]struct{}{100: {}}, nil, nil); len(got) != 0 {
 		t.Fatalf("same-depth Pi process tie = %#v, want fail closed", got)
 	}
 	delete(processes, 201)
 	processes[300] = processInfo{pid: 300, ppid: 200, comm: "pi", args: "pi --session nested"}
-	if got := piProcessesByPane(processes, map[int]struct{}{100: {}}, map[int]struct{}{100: {}}); got[100].pid != 200 {
+	if got := piProcessesByPaneForRestore(processes, map[int]struct{}{100: {}}, map[int]struct{}{100: {}}, nil, nil); got[100].pid != 200 {
 		t.Fatalf("Pi process selection = %#v, want shallow pid 200", got)
 	}
 }
@@ -999,7 +1001,7 @@ func TestDiscoverPiSessionsUsesLiveOpenFileAndSkipsNestedPiProcess(t *testing.T)
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 	}}}
 
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}})[0]
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil)[0]
 	if got.sessionID != "current-session" || got.sessionDir != filepath.Dir(current) || got.sessionPath != current {
 		t.Fatalf("live Pi session = %#v, want current open file", got)
 	}
@@ -1025,7 +1027,7 @@ func TestDiscoverPiSessionsHonorsProcessSessionDir(t *testing.T) {
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 	}}}
 
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}})[0]
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil)[0]
 	if want := filepath.Join(normalizedWorkingDirectory(project), ".sessions"); got.sessionID != "custom-session" || got.sessionDir != want {
 		t.Fatalf("custom-dir Pi session = %#v, want custom session in %q", got, want)
 	}
@@ -1056,7 +1058,7 @@ func TestDiscoverPiSessionsReservesExplicitProcessSession(t *testing.T) {
 	restore := &serverRestore{Windows: []restoreWindowState{{
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 	}}}
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}})[0]
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil)[0]
 	if want := filepath.Join(normalizedWorkingDirectory(project), "sessions"); got.sessionID != "exact-session" || got.sessionDir != want || got.sessionPath != filepath.Join(want, "exact.jsonl") {
 		t.Fatalf("explicit Pi session = %#v, want exact-session in %q", got, want)
 	}
@@ -1203,14 +1205,14 @@ func TestPiSessionIdentitySurvivesSecondUpgradeAndRejectsRotation(t *testing.T) 
 		101: {pid: 101, ppid: 1, comm: "pi.exe", args: "pi.exe"},
 	}
 	processStartedAtForMetadata = func(int) time.Time { return started.Add(-3 * time.Hour) }
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}, 101: {}})
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}, 101: {}}, nil)
 	if got[0].sessionPath != firstPath || got[1].sessionPath != secondPath {
 		t.Fatalf("second-upgrade sessions = %#v, want persisted exact paths", got)
 	}
 
 	rotatedPath := filepath.Join(root, "rotated.jsonl")
 	writePiTestSessionTimes(t, rotatedPath, "rotated-session", project, started.Add(time.Minute), started.Add(2*time.Minute))
-	got = discoverPiSessions(restore, processes, map[int]struct{}{100: {}, 101: {}})
+	got = discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}, 101: {}}, nil)
 	if len(got) != 0 {
 		t.Fatalf("sessions after unowned rotation = %#v, want fresh launch", got)
 	}
@@ -1239,7 +1241,7 @@ func TestDiscoverPiSessionsRejectsPersistedPathWithoutCurrentProcessWrite(t *tes
 		AgentSessionID: "stale-session", AgentSessionDir: filepath.Dir(path), AgentSessionPath: path,
 	}}}
 
-	if got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}}); len(got) != 0 {
+	if got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil); len(got) != 0 {
 		t.Fatalf("persisted path without current-process write restored: %#v", got)
 	}
 }
@@ -1290,7 +1292,7 @@ func TestDiscoverPiSessionsUsesWindowActivityForUnnamedSameCwdSessions(t *testin
 		}
 	}
 
-	got := discoverPiSessions(restore, processes, panePids)
+	got := discoverPiSessionsWithCache(restore, processes, panePids, nil)
 	if len(got) != len(activities) {
 		t.Fatalf("activity-correlated Pi sessions = %#v, want all %d sessions", got, len(activities))
 	}
@@ -1353,7 +1355,7 @@ func TestDiscoverPiSessionsUsesSingleCurrentCwdFallback(t *testing.T) {
 		PanePid: 100, CurrentCommand: "pi", AgentTool: "pi", Cwd: project,
 	}}}
 
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}})
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil)
 	if got[0].sessionPath != path {
 		t.Fatalf("current-process cwd fallback = %#v, want %q", got, path)
 	}
@@ -1378,7 +1380,7 @@ func TestDiscoverPiSessionsActivityDeclinesLaterUnownedSession(t *testing.T) {
 		LastActivityEpochSeconds: activity.Unix(),
 	}}}
 
-	if got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}}); len(got) != 0 {
+	if got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}}, nil); len(got) != 0 {
 		t.Fatalf("activity restored superseded session: %#v", got)
 	}
 }
@@ -1422,7 +1424,7 @@ func TestDiscoverPiSessionsDoesNotCollapseMultiPaneCwdFallback(t *testing.T) {
 		{PanePid: 101, CurrentCommand: "pi", AgentTool: "pi", Cwd: project},
 	}}
 
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}, 101: {}})
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}, 101: {}}, nil)
 	if len(got) != 1 || got[0].sessionPath != firstPath {
 		t.Fatalf("collapsed multi-pane fallback = %#v, want only pane 0", got)
 	}
@@ -1454,7 +1456,7 @@ func TestDiscoverPiSessionsIgnoresUnconfirmedShellPane(t *testing.T) {
 		{PanePid: 101, CurrentCommand: "pi", AgentTool: "pi", PaneTitle: title, Cwd: project},
 	}}
 
-	got := discoverPiSessions(restore, processes, map[int]struct{}{100: {}, 101: {}})
+	got := discoverPiSessionsWithCache(restore, processes, map[int]struct{}{100: {}, 101: {}}, nil)
 	if _, ok := got[0]; ok || got[1].sessionPath != path {
 		t.Fatalf("Pi-like shell consumed session: %#v", got)
 	}

@@ -4,8 +4,6 @@ package main
 
 import "golang.org/x/sys/unix"
 
-const supportsWindowExitObservation = true
-
 func windowProcessCommand(pid int) (string, bool) {
 	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
 	if err != nil || info == nil {

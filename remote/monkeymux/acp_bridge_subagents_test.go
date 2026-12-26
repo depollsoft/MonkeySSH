@@ -262,7 +262,7 @@ func TestAcpProviderExitClearsSubagentsAndCountsHeldTurns(t *testing.T) {
 		t.Fatalf("before exit: %+v", info)
 	}
 
-	cmd := newAcpProviderCommand("exit 0")
+	cmd := newRunCommand("exit 0")
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.352"
+	monkeyMuxVersion                  = "0.1.360"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -433,24 +433,20 @@ var simulateForegroundResize = func(window *muxWindow, width int, height int) {
 		return
 	}
 	generation := window.resizeGeneration.Add(1)
-	temporaryWidth, temporaryHeight, ok := foregroundRedrawTemporarySize(
+	temporaryWidth, temporaryHeight, _ := foregroundRedrawTemporarySize(
 		width,
 		height,
 	)
-	if ok {
-		window.resizePtyIfCurrent(
-			generation,
-			temporaryWidth,
-			temporaryHeight,
-		)
-		// Leave the PTY at a temporary size long enough for TUIs that ignore
-		// same-size SIGWINCH events to observe a real resize before restoring.
-		time.AfterFunc(foregroundRedrawResizeDelay, func() {
-			window.resizePtyIfCurrent(generation, width, height)
-		})
-		return
-	}
-	window.resizePtyIfCurrent(generation, width, height)
+	window.resizePtyIfCurrent(
+		generation,
+		temporaryWidth,
+		temporaryHeight,
+	)
+	// Leave the PTY at a temporary size long enough for TUIs that ignore
+	// same-size SIGWINCH events to observe a real resize before restoring.
+	time.AfterFunc(foregroundRedrawResizeDelay, func() {
+		window.resizePtyIfCurrent(generation, width, height)
+	})
 }
 
 // deliverForegroundGeometry gives a window's foreground app this geometry and
@@ -679,8 +675,6 @@ type controlMessage struct {
 	CapabilityHint string `json:"capabilityHint,omitempty"`
 	Width          int    `json:"width,omitempty"`
 	Height         int    `json:"height,omitempty"`
-	PixelWidth     int    `json:"pixelWidth,omitempty"`
-	PixelHeight    int    `json:"pixelHeight,omitempty"`
 	// CellWidth and CellHeight are the client terminal's cell size in pixels,
 	// read from its tty, in an attach hello, a resize or a cell_size request.
 	// Zero means unknown.
@@ -1251,8 +1245,8 @@ type muxWindow struct {
 	programStatusClock    uint64
 	programStatusQueries  int
 	programStatusReporter *programStatusReporter
-	// programStatusSteps collects, while handleWindowOutput applies a PTY
-	// read (programStatusStepping), the summary after each OSC 7501 report
+	// programStatusSteps collects, while handleWindowOutputForWindow applies a
+	// PTY read (programStatusStepping), the summary after each OSC 7501 report
 	// or prompt mark that changes its state or kind, so a read carrying
 	// several reports raises the push each change calls for.
 	programStatusSteps    []programStatusSummary
@@ -1286,7 +1280,7 @@ type muxWindow struct {
 	leftQueryToTerminal bool
 	// cursorQueryBarrier marks output that continues a read in which a query
 	// came before it, so its cursor queries are not answered ahead of that
-	// query's reply. handleWindowOutput clears it.
+	// query's reply. handleWindowOutputForWindow clears it.
 	cursorQueryBarrier                   bool
 	privateModes                         map[string]bool
 	terminalProgress                     *terminalProgressSnapshot
@@ -1992,9 +1986,7 @@ func attachCommand(args []string) {
 	// Flush any partial sequence the output filter buffered so trailing bytes are
 	// not dropped when the session ends mid-sequence (no-op unless the writer
 	// buffers, e.g. the Windows win32-input-mode request stripper).
-	if flusher, ok := attachOut.(interface{ Flush() error }); ok {
-		_ = flusher.Flush()
-	}
+	_ = attachOut.Flush()
 	if reset := modes.resetSequence(); len(reset) > 0 {
 		_, _ = os.Stdout.Write(reset)
 	}
@@ -2029,7 +2021,7 @@ type firstWriteNotifier struct {
 	first chan struct{}
 }
 
-func notifyFirstWrite(writer io.Writer, first chan struct{}) io.Writer {
+func notifyFirstWrite(writer io.Writer, first chan struct{}) *firstWriteNotifier {
 	return &firstWriteNotifier{Writer: writer, first: first}
 }
 
@@ -2104,7 +2096,9 @@ func newSessionCommand(args []string) {
 		return
 	}
 
-	attachArgs := make([]string, 0, 3)
+	// Whether to update the helper was settled above; attaching must not ask
+	// again.
+	attachArgs := []string{"--update-policy", serverUpdatePolicyNever}
 	if *noPrefix {
 		attachArgs = append(attachArgs, "--no-prefix")
 	}
@@ -3125,9 +3119,6 @@ func queryRunningServerStatusWithRetry(
 			time.Sleep(ensureServerDialInterval)
 		}
 	}
-	if lastErr == nil {
-		lastErr = errors.New("monkeymux server did not respond")
-	}
 	return runningServerStatus{}, lastErr
 }
 
@@ -3303,12 +3294,6 @@ func removeSessionPIDFile(session string) {
 	_ = os.Remove(path)
 }
 
-// A record is only
-// discarded once its process is confirmed gone: a file left behind by a server
-// that died without cleaning up (SIGKILL, crash, host reboot) names a pid the
-// operating system later recycles for an unrelated process, and trusting that
-// pid makes ensureServer believe the session is served forever, so MonkeyMux
-// can never start again and every attach falls back to a plain login shell.
 // sessionServerOwner resolves who owns session's server, reclaiming the record
 // when its process is confirmed gone. A file left behind by a server that died
 // without cleaning up (SIGKILL, crash, host reboot) names a pid the operating
@@ -3839,7 +3824,7 @@ func commandLineRunsAgent(argv []string, tool string) bool {
 		return true
 	}
 	// A versioned interpreter, such as python3.12, is still that runtime.
-	runtime := strings.TrimRight(cleanProcessCommandName(argv[0]), "0123456789.")
+	runtime := strings.TrimRight(executableName(argv[0]), "0123456789.")
 	if !isGenericRuntimeCommandName(runtime) {
 		return false
 	}
@@ -4691,23 +4676,9 @@ func agentProcessesByPane(
 	panePids map[int]struct{},
 	tool string,
 ) map[int]processInfo {
-	return uniqueShallowestProcessesByPane(processes, panePids, func(_ int, command string) bool {
+	return uniqueShallowestProcessesByPaneMatching(processes, panePids, func(_ int, _ processInfo, command string) bool {
 		return agentToolFromCommandName(command) == tool
 	})
-}
-
-func uniqueShallowestProcessesByPane(
-	processes map[int]processInfo,
-	panePids map[int]struct{},
-	match func(panePid int, command string) bool,
-) map[int]processInfo {
-	return uniqueShallowestProcessesByPaneMatching(
-		processes,
-		panePids,
-		func(panePid int, _ processInfo, command string) bool {
-			return match(panePid, command)
-		},
-	)
 }
 
 func uniqueShallowestProcessesByPaneMatching(
@@ -5273,10 +5244,6 @@ func newMuxServerWithSize(session string, width int, height int) *muxServer {
 	}
 }
 
-func (s *muxServer) isOrchestratorMcpEnabled() bool {
-	return s.orchestratorAccess() == nil
-}
-
 func (s *muxServer) orchestratorAccess() error {
 	s.mu.Lock()
 	sock := s.socketPath
@@ -5294,10 +5261,6 @@ func (s *muxServer) orchestratorAccess() error {
 		return errOrchestratorSessionOff
 	}
 	return nil
-}
-
-func (s *muxServer) setOrchestratorMcpEnabled(enabled bool) error {
-	return s.setOrchestratorPolicy(enabled, false)
 }
 
 func (s *muxServer) setOrchestratorPolicy(enabled, unverified bool) error {
@@ -6570,15 +6533,6 @@ func (q *windowInjectInputQueue) close(err error) {
 	}
 }
 
-func (s *muxServer) enqueueWindowInjectedInput(
-	windowID string,
-	data []byte,
-	bracketedPaste bool,
-	onDone func(error),
-) error {
-	return s.enqueueWindowInjectedInputWithSubmit(windowID, data, bracketedPaste, false, 0, false, onDone)
-}
-
 func (s *muxServer) enqueueWindowInjectedInputWithSubmit(
 	windowID string,
 	data []byte,
@@ -6597,9 +6551,6 @@ func (s *muxServer) enqueueWindowInjectedInputWithSubmit(
 	s.mu.Unlock()
 
 	limit := windowInjectInputQueueLimit
-	if limit <= 0 {
-		limit = attachWriteQueueLimitBytes
-	}
 	q := &window.injectInput
 	q.mu.Lock()
 	if q.closed {
@@ -6692,7 +6643,8 @@ const conPtySplitSequenceDelay = 25 * time.Millisecond
 // win32InputModeEnable is how ConPTY turns on win32-input-mode when it starts.
 const win32InputModeEnable = "[?9001h"
 
-// deliverWindowOutput hands a read of the window's pty to handleWindowOutput.
+// deliverWindowOutput hands a read of the window's pty to
+// handleWindowOutputForWindow.
 //
 // MonkeyMux answers a ConPTY window's cursor position queries itself (see
 // conPtyCursorQueriesLocked), but only from output it can scan whole: a query,
@@ -6870,10 +6822,6 @@ func (s *muxServer) refreshProcessMetadataAndBroadcast(window *muxWindow) {
 		})
 	}
 	s.mu.Unlock()
-}
-
-func (s *muxServer) handleWindowOutput(windowID string, chunk []byte) {
-	s.handleWindowOutputForWindow(nil, windowID, chunk)
 }
 
 func (s *muxServer) handleWindowOutputForWindow(target *muxWindow, windowID string, chunk []byte) {
@@ -7493,8 +7441,8 @@ func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string
 	}
 	// Capture the pty and close it after releasing s.mu (see below): on Windows
 	// muxPty.Close() calls ClosePseudoConsole, which blocks until the output
-	// pipe is drained by readWindow -> handleWindowOutput, and that reader needs
-	// s.mu. Closing under the lock would deadlock the whole server.
+	// pipe is drained by readWindow -> handleWindowOutputForWindow, and that
+	// reader needs s.mu. Closing under the lock would deadlock the whole server.
 	windowPty = window.pty
 	nativeAcpBridgeID = window.nativeAcpBridgeID
 	if nativeAcpBridgeID != "" && !s.closed {
@@ -7517,14 +7465,7 @@ func (s *muxServer) markWindowClosedForWindow(target *muxWindow, windowID string
 			s.pendingResizeRedraw = false
 			s.pendingResizeSyntheticRedraw = false
 			s.pendingResizeThemeWindowID = ""
-			if resetViewportParser {
-				s.enqueueAttachViewportResizeAfterResetLocked(
-					s.width,
-					s.height,
-				)
-			} else {
-				s.enqueueAttachViewportResizeLocked(s.width, s.height)
-			}
+			s.enqueueAttachViewportTransitionLocked(s.width, s.height, resetViewportParser)
 			s.publishedWidth = s.width
 			s.publishedHeight = s.height
 			s.resizeActiveLocked(s.width, s.height)
@@ -8599,9 +8540,7 @@ func (c *attachClient) routeInputLocked(
 		c.terminalResponseContinuationUtf8 = utf8Remaining
 		windowID := c.currentTerminalResponseWindowLocked()
 		if !complete {
-			if len(processable) > 0 {
-				result.addResponse(windowID, processable)
-			}
+			result.addResponse(windowID, processable)
 			c.terminalResponsePasteStartCarry = append(
 				c.terminalResponsePasteStartCarry[:0],
 				responseInput[len(processable):]...,
@@ -9396,20 +9335,6 @@ func (s *muxServer) focusAttachClientByID(
 	width int,
 	height int,
 	forceRedraw bool,
-) bool {
-	return s.focusAttachClientByIDWithResult(
-		clientID,
-		width,
-		height,
-		forceRedraw,
-	).focused
-}
-
-func (s *muxServer) focusAttachClientByIDWithResult(
-	clientID string,
-	width int,
-	height int,
-	forceRedraw bool,
 ) attachFocusResult {
 	s.resizeMu.Lock()
 	defer s.resizeMu.Unlock()
@@ -9545,9 +9470,6 @@ func (s *muxServer) refreshPendingClientViewport(
 }
 
 func (s *muxServer) removeAttachClient(client *attachClient) {
-	if client == nil {
-		return
-	}
 	s.resizeMu.Lock()
 	defer s.resizeMu.Unlock()
 	var width int
@@ -9726,7 +9648,7 @@ func (s *muxServer) handleAttach(conn net.Conn, reader *bufio.Reader, hello cont
 		if len(s.themeHint) > 0 {
 			themeHintData = window.themeHintRefreshDataLocked(s.themeHint)
 			themeHintWindowID = window.id
-			sendFocusTransition = window.themeHintFocusTransitionLocked()
+			sendFocusTransition = window.focusModeActiveLocked()
 		}
 	}
 	completion, queued = client.enqueue(replay, true)
@@ -10273,7 +10195,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				request.CellHeight,
 			)
 		}
-		result := s.focusAttachClientByIDWithResult(
+		result := s.focusAttachClientByID(
 			request.ClientID,
 			request.Width,
 			request.Height,
@@ -10355,27 +10277,6 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			id = s.activeWindowID()
 		}
 		submitDelay := time.Duration(min(max(request.SubmitDelayMs, 0), 5000)) * time.Millisecond
-		if client != nil && client.conn != nil {
-			if err := s.enqueueWindowInjectedInputWithSubmit(
-				id,
-				[]byte(request.Data),
-				request.BracketedPaste,
-				request.Submit,
-				submitDelay,
-				request.Orchestrator,
-				func(err error) {
-					if err != nil {
-						client.sendError(request, err)
-						return
-					}
-					client.send(controlResponse{ID: request.ID, Type: "input_injected", Status: "ok"})
-				},
-			); err != nil {
-				client.sendError(request, err)
-			}
-			return
-		}
-		done := make(chan error, 1)
 		if err := s.enqueueWindowInjectedInputWithSubmit(
 			id,
 			[]byte(request.Data),
@@ -10383,16 +10284,16 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			request.Submit,
 			submitDelay,
 			request.Orchestrator,
-			func(err error) { done <- err },
+			func(err error) {
+				if err != nil {
+					client.sendError(request, err)
+					return
+				}
+				client.send(controlResponse{ID: request.ID, Type: "input_injected", Status: "ok"})
+			},
 		); err != nil {
 			client.sendError(request, err)
-			return
 		}
-		if err := <-done; err != nil {
-			client.sendError(request, err)
-			return
-		}
-		client.send(controlResponse{ID: request.ID, Type: "input_injected", Status: "ok"})
 	case "client_visibility":
 		if strings.TrimSpace(request.ClientID) == "" {
 			client.sendError(request, errors.New("missing client id"))
@@ -10407,7 +10308,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 	case "focus_changed":
 		s.focusAttachClientByID(request.ClientID, request.Width, request.Height, false)
 		respond := func() {
-			s.sendThemeHint(request.Data)
+			s.sendThemeHintToActiveWindow(request.Data)
 			client.send(controlResponse{ID: request.ID, Type: "focus_hint_sent", Status: "ok"})
 		}
 		if client != nil && client.conn != nil {
@@ -11025,31 +10926,13 @@ func (c *controlClient) runShellCommandAsync(s *muxServer, request controlMessag
 	}()
 }
 
-func (c *controlClient) runShellCommand(
-	s *muxServer,
-	commandKey string,
-	command string,
-) (string, int, error) {
-	output, exitCode, _, err := c.runShellCommandWithOptions(
-		s,
-		commandKey,
-		command,
-		runCommandOptions{timeout: runCommandTimeout},
-	)
-	return output, exitCode, err
-}
-
 func (c *controlClient) runShellCommandWithOptions(
 	s *muxServer,
 	commandKey string,
 	command string,
 	opts runCommandOptions,
 ) (string, int, bool, error) {
-	timeout := opts.timeout
-	if timeout <= 0 {
-		timeout = runCommandTimeout
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), opts.timeout)
 	if !c.trackCommand(commandKey, cancel) {
 		cancel()
 		return "", 0, false, errRunCommandClientClosed
@@ -11108,13 +10991,6 @@ func (s *muxServer) broadcastWindowListCached(eventType string) {
 		s.triggerBackgroundMetadataRefreshLocked()
 	}
 	s.mu.Unlock()
-}
-
-func (s *muxServer) snapshots() []windowSnapshot {
-	s.refreshAllProcessMetadata()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.snapshotsLocked()
 }
 
 func (s *muxServer) triggerBackgroundMetadataRefreshLocked() {
@@ -11278,7 +11154,7 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		NativeAcpSessionID:         window.nativeAcpSessionID,
 		NativeAcpDefaultStore:      window.nativeAcpDefaultStore,
 		LastActivityEpochSeconds:   window.lastActivity.Unix(),
-		TerminalReportsMouseWheel:  window.reportsMouseWheelLocked(),
+		TerminalReportsMouseWheel:  window.mouseTrackingActiveLocked(),
 		TerminalMouseReportSgr:     window.mouseTrackingActiveLocked() && window.privateModes["1006"],
 		TerminalBracketedPaste:     window.privateModes["2004"],
 		PrivateModes:               copyPrivateModes(window.privateModes),
@@ -11286,18 +11162,6 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		ProgramStatus:              window.programStatusSummaryLocked().snapshot(),
 		ProgramStatusReporter:      window.programStatusReporter != nil,
 	}
-}
-
-func (s *muxServer) runShellCommandContext(
-	ctx context.Context,
-	command string,
-) (string, int, error) {
-	output, exitCode, _, err := s.runShellCommandContextWithOptions(
-		ctx,
-		command,
-		runCommandOptions{},
-	)
-	return output, exitCode, err
 }
 
 func (s *muxServer) runShellCommandContextWithOptions(
@@ -11381,7 +11245,9 @@ func (s *muxServer) runShellCommandContextWithOptions(
 		return output.String(), 0, false, errRunCommandCanceled
 	}
 	exitCode := 0
-	if err != nil {
+	// ErrWaitDelay means that the command succeeded and left a background
+	// process holding its output.
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			exitCode = exitErr.ExitCode()
 		} else {
@@ -11713,11 +11579,7 @@ func (s *muxServer) selectWindowWithSkip(
 	s.pendingResizeRedraw = false
 	s.pendingResizeSyntheticRedraw = false
 	s.pendingResizeThemeWindowID = ""
-	if resetViewportParser {
-		s.enqueueAttachViewportResizeAfterResetLocked(s.width, s.height)
-	} else {
-		s.enqueueAttachViewportResizeLocked(s.width, s.height)
-	}
+	s.enqueueAttachViewportTransitionLocked(s.width, s.height, resetViewportParser)
 	s.publishedWidth = s.width
 	s.publishedHeight = s.height
 	targetWidth := s.width
@@ -11892,14 +11754,7 @@ func (s *muxServer) closeWindowWithHandoff(windowID string, handoff bool) (bool,
 			s.pendingResizeRedraw = false
 			s.pendingResizeSyntheticRedraw = false
 			s.pendingResizeThemeWindowID = ""
-			if resetViewportParser {
-				s.enqueueAttachViewportResizeAfterResetLocked(
-					s.width,
-					s.height,
-				)
-			} else {
-				s.enqueueAttachViewportResizeLocked(s.width, s.height)
-			}
+			s.enqueueAttachViewportTransitionLocked(s.width, s.height, resetViewportParser)
 			s.publishedWidth = s.width
 			s.publishedHeight = s.height
 			targetWidth = s.width
@@ -12810,9 +12665,6 @@ func (w *muxWindow) foregroundProcessGroupLocked() int {
 }
 
 func (w *muxWindow) modeReplayForAttachedTerminalLocked() []byte {
-	if w == nil || w.closed {
-		return nil
-	}
 	modes := terminalModePostReplaySequence(w)
 	cursor := cursorVisibilityReplaySequence(w.cursorVisibleForReplayLocked())
 	replay := make([]byte, 0, len(modes)+len(cursor))
@@ -12836,11 +12688,10 @@ func (s *muxServer) activeReplayWithImageFollowUpLocked() ([]byte, []byte) {
 //
 // The synchronous replay is deliberately capped at maxReplayedKittyImages /
 // maxReplayedKittyImageBytes so a phone can parse it before SSH and terminal
-// readiness deadlines, and the replay bytes here are exactly what they were
-// before the follow-up existed. That cap left every other image a
-// foreground-redraw app repaints blank until the client noticed the orphaned
-// placeholder cells and asked for them back, which costs a request debounce
-// plus a round trip. The follow-up carries precisely the images the window's
+// readiness deadlines. On its own the cap would leave every other image a
+// foreground-redraw app repaints blank until the client notices the orphaned
+// placeholder cells and asks for them, which costs a request debounce plus a
+// round trip. The follow-up carries precisely the images the window's
 // placeholder cells still reference and the replay did not already transmit,
 // bounded by the repair budget the replay has not spent, so the image bytes in
 // flight right after an attach or switch stay within maxKittyImageRepairBytes.
@@ -13199,9 +13050,6 @@ func (w *muxWindow) kittyShownImagesLocked(
 // releaseRedrawForwardingStateLocked drops every buffer a redraw pause retains
 // and marks the pause finished.
 func (w *muxWindow) releaseRedrawForwardingStateLocked() {
-	if w == nil {
-		return
-	}
 	w.redrawForwardingPaused = false
 	w.redrawForwardingReplay = nil
 	w.redrawForwardingFallbackScreen = nil
@@ -13476,9 +13324,6 @@ func (w *muxWindow) foregroundAppOwnsScreenLocked() bool {
 }
 
 func (w *muxWindow) usesForegroundRedrawReplayLocked() bool {
-	if w == nil {
-		return false
-	}
 	// ConPTY already maintains the normal screen and its retained VT output
 	// can restore that screen without asking the application to repaint its
 	// transcript. A temporary resize on every return makes normal-buffer TUIs
@@ -13495,16 +13340,9 @@ func (w *muxWindow) alternateScreenModeActiveLocked() bool {
 	return w.privateModes["1047"] || w.privateModes["1049"]
 }
 
-func (w *muxWindow) reportsMouseWheelLocked() bool {
-	return w.mouseTrackingActiveLocked()
-}
-
 // reportsMouseWheelRawLocked reports whether any mouse-tracking mode is enabled
 // in the window's tracked state, ignoring which process enabled it.
 func (w *muxWindow) reportsMouseWheelRawLocked() bool {
-	if w == nil {
-		return false
-	}
 	return w.privateModes["1000"] ||
 		w.privateModes["1002"] ||
 		w.privateModes["1003"]
@@ -13586,10 +13424,7 @@ func sanitizeTerminalTitle(value string) string {
 }
 
 func terminalModePreReplaySequence(window *muxWindow) []byte {
-	if window == nil {
-		return nil
-	}
-	return terminalModeReplaySequence(window, preReplayPrivateModes, true)
+	return terminalModeReplaySequence(window, preReplayPrivateModes)
 }
 
 func terminalPreHistoryClearSequence(window *muxWindow) []byte {
@@ -13600,16 +13435,12 @@ func terminalPreHistoryClearSequence(window *muxWindow) []byte {
 }
 
 func terminalModePostReplaySequence(window *muxWindow) []byte {
-	if window == nil {
-		return nil
-	}
-	return terminalModeReplaySequence(window, postReplayPrivateModes, true)
+	return terminalModeReplaySequence(window, postReplayPrivateModes)
 }
 
 func terminalModeReplaySequence(
 	window *muxWindow,
 	privateModes []string,
-	includeApplicationKeypad bool,
 ) []byte {
 	replay := appendGroupedPrivateModeReplay(
 		nil,
@@ -13646,7 +13477,7 @@ func terminalModeReplaySequence(
 			replay = append(replay, "\x1b[4l"...)
 		}
 	}
-	if includeApplicationKeypad && window.applicationKeypadKnown {
+	if window.applicationKeypadKnown {
 		if window.applicationKeypadEnabled {
 			replay = append(replay, "\x1b="...)
 		} else {
@@ -13801,13 +13632,6 @@ func (s *muxServer) enqueueAttachViewportResizeLocked(width int, height int) {
 	s.enqueueAttachViewportTransitionLocked(width, height, false)
 }
 
-func (s *muxServer) enqueueAttachViewportResizeAfterResetLocked(
-	width int,
-	height int,
-) {
-	s.enqueueAttachViewportTransitionLocked(width, height, true)
-}
-
 func (s *muxServer) enqueueAttachViewportTransitionLocked(
 	width int,
 	height int,
@@ -13823,31 +13647,6 @@ func (s *muxServer) enqueueAttachViewportTransitionLocked(
 		}
 		_, _ = client.enqueue(sequence, false)
 	}
-}
-
-func (s *muxServer) writeAttachOutputIfActive(
-	windowID string,
-	primary net.Conn,
-	primaryData []byte,
-	failoverPrimaryData []byte,
-	secondaryData []byte,
-	queryData []byte,
-	clipboard kittyClipboardDelivery,
-	maxAttachSequence uint64,
-	outputGeneration uint64,
-) {
-	s.writeAttachOutputIfActiveForWindow(
-		nil,
-		windowID,
-		primary,
-		primaryData,
-		failoverPrimaryData,
-		secondaryData,
-		queryData,
-		clipboard,
-		maxAttachSequence,
-		outputGeneration,
-	)
 }
 
 func (s *muxServer) writeAttachOutputIfActiveForWindow(
@@ -14093,12 +13892,8 @@ func (s *muxServer) deliverWithQueryFallback(
 func (s *muxServer) enqueuePrimaryAttachLocked(
 	preferred net.Conn,
 	data []byte,
-	tracked bool,
 	windowID string,
 ) (*attachClient, <-chan error, bool) {
-	if len(data) == 0 {
-		return nil, nil, true
-	}
 	s.mu.Lock()
 	clients := make([]*attachClient, 0, len(s.attachClients))
 	currentPrimary := s.attachConn
@@ -14127,7 +13922,7 @@ func (s *muxServer) enqueuePrimaryAttachLocked(
 	for _, client := range clients {
 		completion, queued := client.enqueueWrite(
 			data,
-			tracked,
+			true,
 			windowID,
 			responseCount,
 			nil,
@@ -14148,12 +13943,6 @@ func (s *muxServer) watchTerminalQueryWrite(
 	onSuccess func(),
 	onDeferred func(),
 ) {
-	if client == nil || completion == nil {
-		if onSuccess != nil {
-			onSuccess()
-		}
-		return
-	}
 	go func() {
 		writeErr, ok := <-completion
 		if !ok {
@@ -14207,7 +13996,6 @@ func (s *muxServer) redeliverTerminalQueries(
 	client, completion, queued := s.enqueuePrimaryAttachLocked(
 		preferred,
 		queries,
-		true,
 		windowID,
 	)
 	if !queued {
@@ -14226,12 +14014,6 @@ func (s *muxServer) redeliverTerminalQueries(
 		return
 	}
 	s.attachMu.Unlock()
-	if client == nil {
-		if onSuccess != nil {
-			onSuccess()
-		}
-		return
-	}
 	s.watchTerminalQueryWrite(
 		windowID,
 		client,
@@ -14310,29 +14092,24 @@ func (s *muxServer) flushPendingTerminalQueriesLocked(conn net.Conn, windowID st
 	client, completion, queued := s.enqueuePrimaryAttachLocked(
 		conn,
 		pending,
-		true,
 		windowID,
 	)
 	if !queued {
 		s.restorePendingTerminalQueries(windowID, pending)
 		return
 	}
-	if client != nil {
-		s.watchTerminalQueryWrite(
-			windowID,
-			client,
-			completion,
-			pending,
-			func() {
-				s.clearPendingTerminalQueriesInFlight(windowID, pending)
-			},
-			func() {
-				s.restorePendingTerminalQueries(windowID, pending)
-			},
-		)
-		return
-	}
-	s.clearPendingTerminalQueriesInFlight(windowID, pending)
+	s.watchTerminalQueryWrite(
+		windowID,
+		client,
+		completion,
+		pending,
+		func() {
+			s.clearPendingTerminalQueriesInFlight(windowID, pending)
+		},
+		func() {
+			s.restorePendingTerminalQueries(windowID, pending)
+		},
+	)
 }
 
 // dropColorSchemeQueries returns pending without the colour-scheme queries,
@@ -14699,9 +14476,6 @@ func (s *muxServer) requestCloseActiveWindow(client *attachClient) error {
 }
 
 func (s *muxServer) replayActiveWindowToClient(client *attachClient) {
-	if client == nil {
-		return
-	}
 	var replay []byte
 	var imageFollowUp []byte
 	var window *muxWindow
@@ -14803,22 +14577,12 @@ func (s *muxServer) replayFocusedWindowToClient(
 }
 
 func (s *muxServer) ringAttachBell(client *attachClient) {
-	if client == nil {
-		return
-	}
 	s.attachMu.Lock()
 	s.writeAttachLocked(client.conn, []byte{'\a'})
 	s.attachMu.Unlock()
 }
 
 func (s *muxServer) writeActiveFromAttach(data []byte) {
-	s.writeActiveFromAttachInput(data, false)
-}
-
-func (s *muxServer) writeActiveFromAttachInput(
-	data []byte,
-	bracketedPaste bool,
-) {
 	if len(data) == 0 {
 		return
 	}
@@ -14827,18 +14591,13 @@ func (s *muxServer) writeActiveFromAttachInput(
 	window := s.windowByIDLocked(windowID)
 	stripFocusReports := window == nil || !window.focusModeActiveLocked()
 	s.mu.Unlock()
-	if stripFocusReports && !bracketedPaste {
+	if stripFocusReports {
 		data = stripFocusReportsFromAttachInput(data)
 		if len(data) == 0 {
 			return
 		}
 	}
-	_ = s.writeWindowInput(windowID, data, bracketedPaste)
-}
-
-func (s *muxServer) sendThemeHint(data string) bool {
-	_, ok := s.sendThemeHintToActiveWindow(data)
-	return ok
+	_ = s.writeWindowInput(windowID, data, false)
 }
 
 // sendThemeHintToActiveWindow delivers the theme hint to the active window and
@@ -14863,7 +14622,9 @@ func (s *muxServer) sendThemeHintToActiveWindow(data string) (string, bool) {
 		return "", false
 	}
 	windowID := window.id
-	sendFocusTransition := window.themeHintFocusTransitionLocked()
+	// Focus mode is the only opt-in for the synthetic FocusOut/FocusIn pair.
+	// DEC 2031 is not required, and neither is a known agent.
+	sendFocusTransition := window.focusModeActiveLocked()
 	if len(themeHint) > 0 {
 		themeHintData = window.themeHintRefreshDataLocked(themeHint)
 	}
@@ -17053,9 +16814,6 @@ func (w *muxWindow) clearKittyGraphicsPendingLocked() {
 func resyncKittyGraphicsData(data []byte, scan int) []byte {
 	const introducer = "\x1b_G"
 	searchFrom := scan + 1
-	if searchFrom < 0 {
-		searchFrom = 0
-	}
 	if searchFrom < len(data) {
 		if next := bytes.Index(data[searchFrom:], []byte(introducer)); next >= 0 {
 			return data[searchFrom+next:]
@@ -17460,7 +17218,7 @@ func (w *muxWindow) kittyImageReplaySelectionLocked(
 			}
 		}
 		if !clientHasRoot {
-			out = append(out, w.kittyImageRootReplayLocked(id)...)
+			out = append(out, w.kittyImageRootReplayOnLocked(id, w.alternateScreenModeActiveLocked())...)
 		}
 		out = append(out, numberReplays[id]...)
 		out = append(out, w.kittyImageAnimations[id]...)
@@ -17709,12 +17467,8 @@ func (w *muxWindow) kittyImageTransmissionsOntoLocked(
 	return out, served
 }
 
-func (w *muxWindow) kittyImageRootReplayLocked(id string) []byte {
-	return w.kittyImageRootReplayOnLocked(id, w.alternateScreenModeActiveLocked())
-}
-
-// kittyImageRootReplayOnLocked is kittyImageRootReplayLocked for a root sent
-// while the main screen or the alternate one shows.
+// kittyImageRootReplayOnLocked returns the stored root of an image as the
+// client must receive it on the main screen or, with alt, the alternate one.
 func (w *muxWindow) kittyImageRootReplayOnLocked(id string, alt bool) []byte {
 	buf := w.kittyImages[id]
 	if len(buf) == 0 {
@@ -17906,14 +17660,8 @@ func kittyApcEnd(data []byte, start int) int {
 func kittyControl(data []byte, start, end int) string {
 	from := start + 3
 	to := end - 2 // before the terminating ESC \
-	if to > len(data) {
-		to = len(data)
-	}
 	if semi := bytes.IndexByte(data[from:to], ';'); semi >= 0 {
 		to = from + semi
-	}
-	if from > to {
-		return ""
 	}
 	return string(data[from:to])
 }
@@ -18510,9 +18258,6 @@ func scanTerminalResponseInput(
 	data []byte,
 	leadingUtf8Prefix int,
 ) ([]int, int, byte, int) {
-	if len(data) == 0 {
-		return nil, -1, 0, 0
-	}
 	var responseEnds []int
 	for index := 0; index < len(data); {
 		sequence, ok := controlStringAt(data, index, leadingUtf8Prefix)
@@ -19181,28 +18926,19 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 	}
 }
 
-// themeHintFocusTransitionLocked reports whether theme refresh should send a
-// synthetic FocusOut/FocusIn pair.
-//
-// Any focus-reporting window gets this nudge — including coding agents we do
-// not yet detect by name. DEC 2031 is not required: focus mode is the opt-in.
-// Apps that never enabled focus reporting are left alone.
-func (w *muxWindow) themeHintFocusTransitionLocked() bool {
-	return w.focusModeActiveLocked()
-}
-
 // Theme refresh proactively notifies subscribers and nudges focus-aware apps.
-// OSC color replies only answer live queries in handleWindowOutput: replaying
-// an old reply can insert it into an app's prompt. Agent identity is irrelevant.
+// OSC color replies only answer live queries in handleWindowOutputForWindow:
+// replaying an old reply can insert it into an app's prompt. Agent identity is
+// irrelevant.
 func (w *muxWindow) themeHintRefreshDataLocked(themeHint []byte) []byte {
-	if w.themeHintModeReportLocked() {
+	if w.themeRefreshModeActiveLocked() {
 		return terminalThemeModeReportFromHint(themeHint)
 	}
 	return nil
 }
 
-// themeHintModeReportLocked reports whether this window should receive the DEC
-// 997 color-scheme mode report (?997;1n dark / ?997;2n light) on a theme
+// themeRefreshModeActiveLocked reports whether this window should receive the
+// DEC 997 color-scheme mode report (?997;1n dark / ?997;2n light) on a theme
 // refresh.
 //
 // DEC private mode 2031 is the only opt-in. Apps that want live theme flips
@@ -19212,10 +18948,6 @@ func (w *muxWindow) themeHintRefreshDataLocked(themeHint []byte) []byte {
 // pushing unsolicited CSI at shells or TUIs that never asked for color-scheme
 // updates. CSI mode reports are also safe under Windows ConPTY, unlike
 // unsolicited OSC color pushes which must stay suppressed there.
-func (w *muxWindow) themeHintModeReportLocked() bool {
-	return w.themeRefreshModeActiveLocked()
-}
-
 func (w *muxWindow) themeRefreshModeActiveLocked() bool {
 	if w == nil || !w.privateModes["2031"] {
 		return false
@@ -19264,9 +18996,6 @@ func commandNameForProcessGroupWithProcesses(pgrp int, processes map[int]process
 		return fallback
 	}
 
-	if len(processes) == 0 {
-		return fallback
-	}
 	for _, process := range processes {
 		if process.pgid != pgrp {
 			continue
@@ -19322,14 +19051,20 @@ func cleanProcessCommandName(value string) string {
 		if command == "" {
 			continue
 		}
-		command = strings.Fields(command)[0]
-		command = strings.Trim(command, `"'`)
-		command = filepath.Base(command)
-		command = strings.TrimSuffix(command, ".exe")
-		command = strings.TrimSuffix(command, ".js")
-		return command
+		return executableName(strings.Fields(command)[0])
 	}
 	return ""
+}
+
+// executableName is cleanProcessCommandName for a single executable path,
+// whose directories may have spaces in their names.
+func executableName(path string) string {
+	path = strings.Trim(path, `"'`)
+	if path == "" {
+		return ""
+	}
+	name := strings.TrimSuffix(filepath.Base(path), ".exe")
+	return strings.TrimSuffix(name, ".js")
 }
 
 func agentCommandNameFromProcessArgs(args string) string {
@@ -19530,7 +19265,7 @@ func commandNameFromShellCommand(command string) string {
 	if isGrokUnifiedBinaryPath(token) {
 		return "grok"
 	}
-	return cleanProcessCommandName(token)
+	return executableName(token)
 }
 
 func leadingShellToken(value string) string {
@@ -19544,9 +19279,6 @@ func leadingShellToken(value string) string {
 		}
 	}
 	fields := strings.Fields(trimmed)
-	if len(fields) == 0 {
-		return ""
-	}
 	return fields[0]
 }
 
@@ -21114,15 +20846,6 @@ func requestServerShutdownWithRecovery(session string, keepRecovery bool) error 
 	}
 	defer conn.Close()
 	return sendServerShutdownWithTimeout(conn, session, socketTimeout, keepRecovery)
-}
-
-func requestServerShutdownOnConnectionWithTimeout(conn net.Conn, session string, timeout time.Duration) error {
-	defer conn.Close()
-	return sendServerShutdownWithTimeout(conn, session, timeout, false)
-}
-
-func sendServerShutdown(conn net.Conn, session string) error {
-	return sendServerShutdownWithTimeout(conn, session, socketTimeout, false)
 }
 
 func sendServerShutdownWithTimeout(conn net.Conn, session string, timeout time.Duration, keepRecovery bool) error {

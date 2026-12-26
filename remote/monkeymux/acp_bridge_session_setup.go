@@ -174,10 +174,7 @@ func patchAcpObjectStringField(raw json.RawMessage, keys []string, value string)
 	if json.Unmarshal(raw, &obj) != nil || obj == nil {
 		return raw, false
 	}
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return raw, false
-	}
+	encoded, _ := json.Marshal(value)
 	updated := false
 	for _, key := range keys {
 		if _, exists := obj[key]; exists {
@@ -315,10 +312,7 @@ func patchAcpSelectConfigOptionByCategoryOrID(
 	if !acpHasNonEmptyArrayJSON(rawOptions) || value == "" {
 		return rawOptions, false
 	}
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return rawOptions, false
-	}
+	encoded, _ := json.Marshal(value)
 	var items []map[string]json.RawMessage
 	if json.Unmarshal(rawOptions, &items) != nil {
 		return rawOptions, false
@@ -442,9 +436,6 @@ func findAcpSelectConfigOptionValues(rawOptions json.RawMessage, category, fallb
 }
 
 func syncLegacySetupFromConfigOptions(entry *acpStoredSessionSetup) (matchedModel bool, matchedMode bool) {
-	if entry == nil {
-		return false, false
-	}
 	rawOptions, ok := entry.fields["configOptions"]
 	if !ok || !acpHasNonEmptyArrayJSON(rawOptions) {
 		return false, false
@@ -581,9 +572,6 @@ func patchAcpProviderMetaMode(rawMeta json.RawMessage, modeID string) (json.RawM
 }
 
 func (e *acpStoredSessionSetup) markConfigObserved(configID string) {
-	if e == nil {
-		return
-	}
 	key := strings.ToLower(strings.TrimSpace(configID))
 	if key == "" {
 		return
@@ -598,9 +586,6 @@ func (e *acpStoredSessionSetup) markConfigObserved(configID string) {
 }
 
 func markConfigOptionsObserved(entry *acpStoredSessionSetup, rawOptions json.RawMessage) {
-	if entry == nil || !acpIsArrayJSON(rawOptions) {
-		return
-	}
 	var items []map[string]json.RawMessage
 	if json.Unmarshal(rawOptions, &items) != nil {
 		return
@@ -901,19 +886,17 @@ func (b *acpBridge) applySessionOptionResponseLocked(
 			return acpWireMessage{}, false
 		}
 		if req.configID != "" && len(req.value) > 0 {
-			if b.sessionOptions != nil {
-				if cur, ok := b.sessionOptions[req.sessionID]; ok {
-					var boolVal bool
-					var strVal string
-					if json.Unmarshal(req.value, &boolVal) == nil {
-						cur.setBoolCurrent(req.configID, boolVal)
-						b.sessionOptions[req.sessionID] = cur
-						b.bumpOptionsUpdateLocked()
-					} else if json.Unmarshal(req.value, &strVal) == nil && strVal != "" {
-						cur.setSelectCurrent(req.configID, strVal)
-						b.sessionOptions[req.sessionID] = cur
-						b.bumpOptionsUpdateLocked()
-					}
+			if cur, ok := b.sessionOptions[req.sessionID]; ok {
+				var boolVal bool
+				var strVal string
+				if json.Unmarshal(req.value, &boolVal) == nil {
+					cur.setBoolCurrent(req.configID, boolVal)
+					b.sessionOptions[req.sessionID] = cur
+					b.bumpOptionsUpdateLocked()
+				} else if json.Unmarshal(req.value, &strVal) == nil && strVal != "" {
+					cur.setSelectCurrent(req.configID, strVal)
+					b.sessionOptions[req.sessionID] = cur
+					b.bumpOptionsUpdateLocked()
 				}
 			}
 			if entry := b.sessionSetups[req.sessionID]; entry != nil {
@@ -997,10 +980,7 @@ func (b *acpBridge) sessionSetupFrameLocked(sessionID string, entry *acpStoredSe
 		return acpWireMessage{}, false
 	}
 	params := make(map[string]json.RawMessage, len(entry.fields)+1)
-	encodedID, err := json.Marshal(sessionID)
-	if err != nil {
-		return acpWireMessage{}, false
-	}
+	encodedID, _ := json.Marshal(sessionID)
 	params["sessionId"] = encodedID
 	for _, key := range acpSessionSetupKeys {
 		if val, ok := entry.fields[key]; ok && acpHasNonEmptyJSON(val) {

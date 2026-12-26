@@ -10,8 +10,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const supportsWindowExitObservation = true
-
 func windowProcessCommand(pid int) (string, bool) {
 	path, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
 	return filepath.Base(path), err == nil

@@ -182,14 +182,14 @@ func (p *acpBridgePushSignals) messageSettledByIdleLocked(sessionID string, mess
 	return ok && msgSeq <= idleSeq
 }
 
-func (p *acpBridgePushSignals) oldestUnsettledPromptLocked(sessionID string, eventSeq uint64, requireBeforeEvent bool) (string, bool) {
+func (p *acpBridgePushSignals) oldestUnsettledPromptLocked(sessionID string, eventSeq uint64) (string, bool) {
 	bestID := ""
 	var bestOrder uint64
 	for id, prompt := range p.prompts {
 		if prompt.sessionID != sessionID || prompt.settled {
 			continue
 		}
-		if requireBeforeEvent && eventSeq > 0 && prompt.submittedSeq >= eventSeq {
+		if eventSeq > 0 && prompt.submittedSeq >= eventSeq {
 			continue
 		}
 		if bestID == "" || prompt.order < bestOrder {
@@ -354,7 +354,7 @@ func (p *acpBridgePushSignals) observeStateUpdateLocked(
 			p.activeTurns = map[string]acpActiveTurn{}
 		}
 		if _, active := p.activeTurns[sessionID]; !active {
-			boundID, _ := p.oldestUnsettledPromptLocked(sessionID, eventSeq, true)
+			boundID, _ := p.oldestUnsettledPromptLocked(sessionID, eventSeq)
 			p.activeTurns[sessionID] = acpActiveTurn{boundPromptID: boundID}
 		}
 	case "idle":
@@ -379,7 +379,7 @@ func (p *acpBridgePushSignals) observeStateUpdateLocked(
 			if setupInFlight {
 				return
 			}
-			settledID, ok := p.oldestUnsettledPromptLocked(sessionID, eventSeq, true)
+			settledID, ok := p.oldestUnsettledPromptLocked(sessionID, eventSeq)
 			if !ok {
 				return
 			}

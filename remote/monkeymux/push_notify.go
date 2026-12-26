@@ -212,8 +212,8 @@ const (
 	pushResultUnregistered  = "unregistered"
 	pushResultRateLimited   = "rate_limited"
 	pushResultCapped        = "capped"
+	pushResultFiltered      = "filtered"
 	// The device was sent the same kind for the window a moment ago.
-	pushResultFiltered  = "filtered"
 	pushResultCoalesced = "coalesced"
 	pushResultFailed    = "failed"
 	// The function refused the event itself (400, 413, 415, other 4xx);
@@ -743,8 +743,6 @@ func (s *muxServer) pushControlResponse(request controlMessage) controlResponse 
 			reply.TestTarget = pushTestTarget(s.session, deviceID, push.HostRef, push.TicketHash)
 		}
 		return controlResponse{ID: request.ID, Type: "push_test_result", Status: "ok", Push: reply}
-	case "push_orchestrator_notify":
-		return s.sendOrchestratorPushNotify(request)
 	default:
 		return fail(errors.New("unsupported push command"))
 	}
@@ -761,18 +759,7 @@ func cleanOrchestratorPushMessage(value string) string {
 	return joined
 }
 
-func (s *muxServer) sendOrchestratorPushNotify(request controlMessage) controlResponse {
-	ctx, cancel := context.WithTimeout(context.Background(), pushOrchestratorNotifyTimeout)
-	defer cancel()
-	return s.sendOrchestratorPushNotifyContext(ctx, request)
-}
-
 func (s *muxServer) sendOrchestratorPushNotifyContext(ctx context.Context, request controlMessage) controlResponse {
-	if ctx == nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), pushOrchestratorNotifyTimeout)
-		defer cancel()
-	}
 	fail := func(err error) controlResponse {
 		return controlResponse{ID: request.ID, Type: "error", Status: "error", Error: err.Error()}
 	}
@@ -882,7 +869,6 @@ func (s *muxServer) sendOrchestratorPushNotifyContext(ctx context.Context, reque
 		if err != nil {
 			continue
 		}
-		job.admittedAt = now
 		jobs = append(jobs, job)
 	}
 
@@ -1410,12 +1396,9 @@ func (s *muxServer) notePushProgramStatus(windowID string, kind string) {
 
 // deliverPushAlertEvent raises the push for an event the PTY reader queued. A
 // status change is pushed at once; an alert waits out pushAlertHold (see
-// releaseHeldPushAlerts) so a status change right after it wins.
+// releaseHeldPushAlertsAt) so a status change right after it wins.
 func (s *muxServer) deliverPushAlertEvent(event pushAlertEvent) {
 	notifier := s.pushNotifier()
-	if notifier.isWindowClosed(event.windowID) {
-		return
-	}
 	// A directly delivered event starts its hold here.
 	if event.rules == nil {
 		event.at = notifier.now()
@@ -1456,16 +1439,11 @@ func (s *muxServer) deliverPushAlertEvent(event pushAlertEvent) {
 	})
 }
 
-// releaseHeldPushAlerts pushes the held alerts whose hold has passed, and
+// releaseHeldPushAlertsAt pushes the held alerts whose hold has passed, and
 // returns how long until the next one is due, or 0 when none is held. An
 // alert whose window still has a status push on its way waits for it (up to
-// pushStatusWait more), so it can give way to that status.
-func (s *muxServer) releaseHeldPushAlerts() time.Duration {
-	return s.releaseHeldPushAlertsAt(false)
-}
-
-// releaseHeldPushAlertsAt is releaseHeldPushAlerts; all releases every held
-// alert whether or not its hold has passed.
+// pushStatusWait more), so it can give way to that status. all releases every
+// held alert whether or not its hold has passed.
 func (s *muxServer) releaseHeldPushAlertsAt(all bool) time.Duration {
 	notifier := s.pushNotifier()
 	now := notifier.now()
@@ -1609,16 +1587,6 @@ func (n *pushNotifier) noteClosedWindowLocked(windowID string, bridgeID string, 
 	n.closedWindows[windowID] = pushClosedWindowInfo{bridgeID: bridgeID, at: now}
 }
 
-func (n *pushNotifier) isWindowClosed(windowID string) bool {
-	if windowID == "" {
-		return false
-	}
-	n.mu.Lock()
-	_, closed := n.closedWindows[windowID]
-	n.mu.Unlock()
-	return closed
-}
-
 // notePushWindowClosed drops unsent push work for windowID and queues a silent
 // clear push for each device that already received a push for windowID. Safe
 // to call while holding s.mu; never takes s.mu.
@@ -1726,10 +1694,6 @@ func (s *muxServer) deliverPushWindowClosed(closed pushClosedWindow) {
 		return
 	}
 	now := notifier.now()
-	closedAt := closed.closedAt
-	if closedAt.IsZero() {
-		closedAt = now
-	}
 	chat := pushNativeChat{BridgeID: closed.bridgeID}
 	admitted := make([]pushDeviceRecord, 0, len(pushedRefs))
 	notifier.mu.Lock()
@@ -1753,7 +1717,7 @@ func (s *muxServer) deliverPushWindowClosed(closed pushClosedWindow) {
 	}
 	notifier.mu.Unlock()
 	for _, device := range admitted {
-		job, err := buildPushJob(device, salt, s.session, closed.windowID, chat, "", "", pushKindClear, 0, false, closedAt)
+		job, err := buildPushJob(device, salt, s.session, closed.windowID, chat, "", "", pushKindClear, 0, false, closed.closedAt)
 		if err != nil {
 			continue
 		}
@@ -1766,20 +1730,9 @@ func (s *muxServer) deliverPushWindowClosed(closed pushClosedWindow) {
 	}
 }
 
-// sendClearSync delivers a silent clear push inline on the caller's goroutine
+// sendClearSyncContext delivers a silent clear push on the caller's goroutine
 // (used when an in-flight push lands after its window already closed, so the
 // caller's inflight wait group and post slot cover the follow-up clear).
-func (n *pushNotifier) sendClearSync(
-	deviceID string,
-	hostRef string,
-	session string,
-	windowID string,
-	bridgeID string,
-	closedAt time.Time,
-) {
-	n.sendClearSyncContext(context.Background(), deviceID, hostRef, session, windowID, bridgeID, closedAt)
-}
-
 func (n *pushNotifier) sendClearSyncContext(
 	ctx context.Context,
 	deviceID string,
@@ -1811,9 +1764,6 @@ func (n *pushNotifier) sendClearSyncContext(
 		return
 	}
 	now := n.now()
-	if closedAt.IsZero() {
-		closedAt = now
-	}
 	n.mu.Lock()
 	refused := n.admitLocked(pushCoalesceKey{deviceID: deviceID, windowID: windowID, kind: pushKindClear}, now, false)
 	n.mu.Unlock()
@@ -1946,14 +1896,6 @@ func programStatusPushKinds(
 		kinds = append(kinds, kind)
 	}
 	return kinds
-}
-
-// raisePushAlert sends a window alert raised by categories.
-func (s *muxServer) raisePushAlert(windowID string, categories pushAlertCategories) {
-	if categories == 0 {
-		return
-	}
-	s.raisePush(windowID, pushKindAlert, pushNativeChat{}, categories)
 }
 
 func (s *muxServer) raisePush(windowID string, kind string, chat pushNativeChat, alerts pushAlertCategories) {
@@ -2235,7 +2177,7 @@ func (n *pushNotifier) sendTest(deviceID, session, hostRef, ticketHash string) s
 	}
 	job.collapse = pushCollapseKey(salt, deviceID, session, "test", pushKindTest)
 	// The app is waiting on the answer, so a test gets one attempt.
-	return n.deliverWithRetries(job, nil)
+	return n.deliverWithRetriesContext(context.Background(), job, nil)
 }
 
 // pushAgentName is a window's detected agent (the command name MonkeyMux
@@ -2423,7 +2365,7 @@ func buildPushJob(
 
 // deliver posts a job with retries and applies the function's answer.
 func (n *pushNotifier) deliver(job pushJob) string {
-	result := n.deliverWithRetries(job, pushRetryDelays)
+	result := n.deliverWithRetriesContext(context.Background(), job, pushRetryDelays)
 	if result != pushResultSent && !job.admittedAt.IsZero() {
 		// It never arrived, so the next event of its kind is not coalesced
 		// into it, and an earlier status of its kind no longer stands for it.
@@ -2439,31 +2381,16 @@ func (n *pushNotifier) deliver(job pushJob) string {
 }
 
 func (n *pushNotifier) deliverOrchestratorJob(ctx context.Context, job pushJob) string {
-	if ctx.Err() != nil {
+	select {
+	case n.posts <- struct{}{}:
+		defer func() { <-n.posts }()
+	case <-ctx.Done():
 		return pushResultFailed
-	}
-	if n.posts != nil {
-		select {
-		case n.posts <- struct{}{}:
-			defer func() { <-n.posts }()
-		case <-ctx.Done():
-			return pushResultFailed
-		}
 	}
 	return n.deliverWithRetriesContext(ctx, job, nil)
 }
 
-func (n *pushNotifier) deliverWithRetries(job pushJob, retryDelays []time.Duration) string {
-	return n.deliverWithRetriesContext(context.Background(), job, retryDelays)
-}
-
 func (n *pushNotifier) deliverWithRetriesContext(ctx context.Context, job pushJob, retryDelays []time.Duration) string {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if ctx.Err() != nil {
-		return pushResultFailed
-	}
 	for attempt := 0; ; attempt++ {
 		if ctx.Err() != nil {
 			return pushResultFailed
@@ -2528,9 +2455,6 @@ func (n *pushNotifier) deliverWithRetriesContext(ctx context.Context, job pushJo
 }
 
 func (n *pushNotifier) waitRetry(ctx context.Context, d time.Duration) bool {
-	if ctx.Err() != nil {
-		return false
-	}
 	if n.sleep != nil {
 		n.sleep(d)
 		return ctx.Err() == nil
@@ -2545,20 +2469,8 @@ func (n *pushNotifier) waitRetry(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (n *pushNotifier) postOnce(body []byte) (int, time.Duration, error) {
-	return n.postOnceContext(context.Background(), body)
-}
-
 func (n *pushNotifier) postOnceContext(ctx context.Context, body []byte) (int, time.Duration, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, 0, err
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, pushRequestTimeout)
-	defer cancel()
-	request, err := http.NewRequestWithContext(reqCtx, http.MethodPost, n.endpoint, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, n.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -2650,7 +2562,7 @@ func (s *muxServer) startPushLoop() {
 				s.consumePushWindowCloses()
 			case <-hold:
 				hold = nil
-				if next := s.releaseHeldPushAlerts(); next > 0 {
+				if next := s.releaseHeldPushAlertsAt(false); next > 0 {
 					hold = time.After(next)
 				}
 			case <-ticker.C:
