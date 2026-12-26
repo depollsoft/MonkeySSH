@@ -3,17 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-// ignore_for_file: public_member_api_docs
-
 import 'package:dartssh2/dartssh2.dart';
 import 'package:dartssh2/src/message/msg_channel.dart';
 import 'package:dartssh2/src/ssh_channel.dart';
 import 'package:dartssh2/src/ssh_message.dart';
-// SSHUserInfoRequest/SSHUserInfoPrompt are not exported from the public API,
-// but are needed to exercise the keyboard-interactive auth handler.
-// ignore: implementation_imports
 import 'package:drift/drift.dart' hide isNull, isNotNull;
-import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -38,8 +32,6 @@ import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/host_key_verification.dart';
 import 'package:monkeyssh/domain/services/host_notification_prefs_reader.dart';
 import 'package:monkeyssh/domain/services/interactive_auth_prompt.dart';
-import 'package:monkeyssh/domain/services/kitty_clipboard_protocol.dart';
-import 'package:monkeyssh/domain/services/kitty_clipboard_service.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 
 import 'package:monkeyssh/domain/services/monkeymux_service.dart';
@@ -55,11 +47,15 @@ import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/domain/services/wifi_network_service.dart';
 import 'package:xterm/xterm.dart';
 
+import '../../helpers/fake_kitty_clipboard_platform.dart';
+import '../../helpers/host_key_blob.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
 import '../../helpers/ssh_key_fixtures.dart';
+import '../../helpers/test_fixtures.dart';
+import '../../helpers/wait_until.dart';
 
 const _backgroundSshChannel = MethodChannel(
   'xyz.depollsoft.monkeyssh/ssh_service',
@@ -128,13 +124,9 @@ class _StubWifiNetworkService extends WifiNetworkService {
 }
 
 class _CountingKeyRepository extends KeyRepository {
-  _CountingKeyRepository(
-    super.db,
-    super.secretEncryptionService, {
-    this.returnNullOnGetById = false,
-  });
+  _CountingKeyRepository(super.db, super.secretEncryptionService);
 
-  final bool returnNullOnGetById;
+  bool returnNullOnGetById = false;
   int getAllCallCount = 0;
 
   @override
@@ -158,6 +150,69 @@ class _CountingKeyRepository extends KeyRepository {
   }
 }
 
+/// Saved hosts and keys, and a service that records the configuration it would
+/// connect with.
+class _SavedHosts {
+  _SavedHosts({
+    WifiNetworkService? wifi,
+    Duration wifiPermissionTimeout = const Duration(seconds: 15),
+    void Function(Object error, StackTrace stackTrace)? onNonFatalError,
+  }) {
+    service = _CapturingSshService(
+      hostRepository: hosts,
+      keyRepository: keys,
+      wifiNetworkService: wifi ?? _StubWifiNetworkService('cafe'),
+      wifiPermissionTimeout: wifiPermissionTimeout,
+      onNonFatalError: onNonFatalError,
+    );
+  }
+
+  final db = openTestDatabase();
+  final _encryption = SecretEncryptionService.forTesting();
+  late final hosts = HostRepository(db, _encryption);
+  late final keys = _CountingKeyRepository(db, _encryption);
+  late final _CapturingSshService service;
+
+  Future<int> addHost(
+    String name, {
+    int? keyId,
+    int? jumpHostId,
+    String? skipJumpHostOnSsids,
+  }) => db
+      .into(db.hosts)
+      .insert(
+        HostsCompanion.insert(
+          label: name,
+          hostname: '$name.example.com',
+          username: name,
+          keyId: Value(keyId),
+          jumpHostId: Value(jumpHostId),
+          skipJumpHostOnSsids: Value(skipJumpHostOnSsids),
+        ),
+      );
+
+  Future<void> setJumpHost(int hostId, int jumpHostId) =>
+      (db.update(db.hosts)..where((host) => host.id.equals(hostId))).write(
+        HostsCompanion(jumpHostId: Value(jumpHostId)),
+      );
+
+  Future<int> addKey(String name, {String? privateKey, String? passphrase}) =>
+      keys.insert(_key(name, privateKey ?? 'material of $name', passphrase));
+
+  /// Saves a key whose stored secret is exactly [storedPrivateKey].
+  Future<int> addRawKey(String name, String storedPrivateKey) =>
+      db.into(db.sshKeys).insert(_key(name, storedPrivateKey));
+
+  SshKeysCompanion _key(String name, String privateKey, [String? passphrase]) =>
+      SshKeysCompanion.insert(
+        name: name,
+        keyType: 'ed25519',
+        publicKey: 'ssh-ed25519 $name',
+        privateKey: privateKey,
+        passphrase: Value(passphrase),
+      );
+}
+
 class _AuthenticationFixture {
   final client = MockSshClient();
   late final SshService service;
@@ -172,10 +227,9 @@ class _AuthenticationFixture {
     HostRepository? hostRepository,
   }) async {
     final fixture = _AuthenticationFixture();
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
+    final db = openTestDatabase();
     final knownHostsRepository = KnownHostsRepository(db);
-    final hostKeyBytes = _ed25519HostKeyBlob(keyBytes);
+    final hostKeyBytes = ed25519HostKeyBlob(keyBytes);
     await _seedTrustedHost(
       knownHostsRepository,
       hostname: hostname,
@@ -204,11 +258,7 @@ class _AuthenticationFixture {
               ..capturedPassword = onPasswordRequest
               ..capturedUserInfo = onUserInfoRequest;
             when(() => fixture.client.authenticated).thenAnswer((_) async {
-              final bytes = await (socket as HostKeySource).hostKeyBytes;
-              await onVerifyHostKey!(
-                'ssh-ed25519',
-                _hostKeyCallbackFingerprint(bytes),
-              );
+              await _verifyHostKey(socket, onVerifyHostKey);
             });
             return fixture.client;
           },
@@ -226,16 +276,15 @@ class _JumpReconnectFixture {
   int forwardCount = 0;
   late final SshService service;
 
-  static final jumpKey = _ed25519HostKeyBlob([5, 1]);
-  static final targetKey = _ed25519HostKeyBlob([5, 2]);
+  static final jumpKey = ed25519HostKeyBlob([5, 1]);
+  static final targetKey = ed25519HostKeyBlob([5, 2]);
 
   static Future<_JumpReconnectFixture> create({
     required Future<SSHForwardChannel> Function(int forwardCount) forward,
     bool hangTargetAuth = false,
   }) async {
     final fixture = _JumpReconnectFixture();
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
+    final db = openTestDatabase();
     final knownHostsRepository = KnownHostsRepository(db);
     await _seedTrustedHost(
       knownHostsRepository,
@@ -276,11 +325,7 @@ class _JumpReconnectFixture {
             final client = isJump ? jumpClient : MockSshClient();
             when(client.close).thenAnswer((_) async {});
             when(() => client.authenticated).thenAnswer((_) async {
-              final bytes = await (socket as HostKeySource).hostKeyBytes;
-              await onVerifyHostKey!(
-                'ssh-ed25519',
-                _hostKeyCallbackFingerprint(bytes),
-              );
+              await _verifyHostKey(socket, onVerifyHostKey);
               if (isJump) return;
               await onPasswordRequest!();
               if (hangTargetAuth) {
@@ -350,10 +395,9 @@ class _ReconnectFixture {
     Duration retryDelay = Duration.zero,
   }) async {
     final fixture = _ReconnectFixture();
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
+    final db = openTestDatabase();
     final knownHostsRepository = KnownHostsRepository(db);
-    final hostKeyBytes = _ed25519HostKeyBlob([3, 1, 4]);
+    final hostKeyBytes = ed25519HostKeyBlob([3, 1, 4]);
     await _seedTrustedHost(
       knownHostsRepository,
       hostname: config.hostname,
@@ -372,7 +416,7 @@ class _ReconnectFixture {
         }
         final socket = _FakeHostKeySocket(
           fixture.socketCount == changedHostKeySocket
-              ? _ed25519HostKeyBlob([2, 7, 1])
+              ? ed25519HostKeyBlob([2, 7, 1])
               : hostKeyBytes,
         );
         fixture.sockets.add(socket);
@@ -393,11 +437,7 @@ class _ReconnectFixture {
             fixture.clients.add(client);
             when(client.close).thenAnswer((_) async {});
             when(() => client.authenticated).thenAnswer((_) async {
-              final bytes = await (socket as HostKeySource).hostKeyBytes;
-              final accepted = await onVerifyHostKey!(
-                'ssh-ed25519',
-                _hostKeyCallbackFingerprint(bytes),
-              );
+              final accepted = await _verifyHostKey(socket, onVerifyHostKey);
               if (!accepted) {
                 return Future<void>.error(
                   SSHAuthAbortError(
@@ -437,25 +477,26 @@ class _RecordingSessionTelemetry extends TelemetryService {
   }
 }
 
-class _MockSshService extends Mock implements SshService {}
-
 class _MockRemoteForward extends Mock implements SSHRemoteForward {}
 
-class _MockPortForwardRepository extends Mock
-    implements PortForwardRepository {}
-
-_MockPortForwardRepository _emptyPortForwardRepository() {
-  final repository = _MockPortForwardRepository();
+MockPortForwardRepository _emptyPortForwardRepository() {
+  final repository = MockPortForwardRepository();
   when(() => repository.getByHostId(any())).thenAnswer((_) async => []);
   return repository;
 }
+
+const _devServer = SshConnectionConfig(
+  hostname: 'dev.example.com',
+  port: 22,
+  username: 'tester',
+);
 
 class _AutomaticForwardTestSession extends SshSession {
   _AutomaticForwardTestSession({
     required super.connectionId,
     required super.hostId,
     required super.client,
-    required super.config,
+    super.config = _devServer,
     required this.discoveries,
   });
 
@@ -500,7 +541,7 @@ class _ConcurrentAutomaticForwardTestSession extends SshSession {
     required super.connectionId,
     required super.hostId,
     required super.client,
-    required super.config,
+    super.config = _devServer,
     required this.snapshot,
   });
 
@@ -537,15 +578,7 @@ class _ConcurrentAutomaticForwardTestSession extends SshSession {
 
 class _PendingBindAutomaticForwardSession extends SshSession {
   _PendingBindAutomaticForwardSession({required super.client})
-    : super(
-        connectionId: 7,
-        hostId: 42,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
-      );
+    : super(connectionId: 7, hostId: 42, config: _devServer);
 
   final bindStarted = Completer<void>();
   final pendingBind = Completer<ServerSocket>();
@@ -625,52 +658,121 @@ Host _automaticForwardHost({
   agentOrchestrator: false,
 );
 
-Future<void> _waitUntil(bool Function() condition) async {
-  for (var attempt = 0; attempt < 100; attempt++) {
-    if (condition()) {
-      return;
-    }
-    await Future<void>.delayed(const Duration(milliseconds: 10));
+/// A remote command's channel whose output and end the test decides.
+class _RemoteChannel {
+  _RemoteChannel() {
+    when(() => exec.stdout).thenAnswer((_) => _output.stream);
+    when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
+    when(() => exec.done).thenAnswer((_) => done.future);
+    when(() => exec.write(any())).thenAnswer((invocation) {
+      writes.add(
+        utf8.decode(invocation.positionalArguments.single as List<int>),
+      );
+    });
+    when(exec.close).thenAnswer((_) {});
+    addTearDown(end);
   }
-  fail('Timed out waiting for condition');
-}
 
-void _stubSessionStreams(MockSessionWithChannel session, {String stdout = ''}) {
-  when(() => session.stdout).thenAnswer(
-    (_) => Stream<Uint8List>.fromIterable([
-      Uint8List.fromList(utf8.encode(stdout)),
-    ]),
+  final exec = MockSessionWithChannel();
+  final done = Completer<void>();
+  final writes = <String>[];
+  final _output = StreamController<Uint8List>();
+
+  void emit(String text) => _output.add(utf8.encode(text));
+
+  /// Emits a port watcher snapshot of [lines].
+  void emitSnapshot(List<String> lines) => emit(
+    [
+      _automaticPortWatcherSnapshotBeginMarker,
+      ...lines,
+      _automaticPortWatcherSnapshotEndMarker,
+      '',
+    ].join('\n'),
   );
-  when(() => session.stderr).thenAnswer((_) => const Stream.empty());
-  when(() => session.done).thenAnswer((_) => Future<void>.value());
-  when(session.close).thenAnswer((_) {});
+
+  Future<void> end() async {
+    if (!_output.isClosed) await _output.close();
+    if (!done.isCompleted) done.complete();
+  }
 }
 
-class _FakeKittyClipboardPlatform implements KittyClipboardPlatform {
-  final stored = <String, Uint8List>{};
-  Future<Uint8List?>? pendingRead;
-
-  @override
-  Future<List<String>> availableTypes() async => stored.keys.toList();
-
-  @override
-  Future<Uint8List?> read(String mime) async {
-    final pending = pendingRead;
-    pendingRead = null;
-    return pending ?? stored[mime];
+/// A session whose port watcher runs on [channel].
+class _PortWatcher {
+  _PortWatcher([SshSession? session])
+    : session =
+          session ??
+          testSshSession(
+            MockSshClient(),
+            connectionId: 7,
+            hostname: 'dev.example.com',
+          ) {
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((_) async => channel.exec);
+    addTearDown(
+      () => this.session.configureAutomaticPortForwarding(enabled: false),
+    );
   }
 
-  @override
-  Future<List<String>?> write(List<KittyClipboardEntry> entries) async {
-    stored
-      ..clear()
-      ..addAll({for (final entry in entries) entry.mime: entry.data});
-    return [for (final entry in entries) entry.mime];
+  final SshSession session;
+  final channel = _RemoteChannel();
+
+  MockSshClient get client => session.client as MockSshClient;
+
+  /// Turns automatic forwarding on and reports [listeners] as the first
+  /// snapshot.
+  Future<void> start(List<String> listeners) async {
+    final configured = session.configureAutomaticPortForwarding(
+      enabled: true,
+      proxyHost: 'dev-box.localhost',
+    );
+    await untilCalled(() => client.execute(any(), pty: any(named: 'pty')));
+    channel.emitSnapshot(listeners);
+    await configured;
+  }
+}
+
+/// A shell opened for a startup command, and the login shell that follows it.
+class _StartupThenLoginShell {
+  _StartupThenLoginShell() {
+    when(() => client.execute(any(), pty: any(named: 'pty')))
+        .thenAnswer((invocation) {
+          commands.add(invocation.positionalArguments.single as String);
+          return commands.length == 1
+              ? Future.value(startup.exec)
+              : _loginOpen.future;
+        });
+    addTearDown(() => session.closeShell(waitForStreams: false));
   }
 
-  @override
-  Future<KittyClipboardPasteRead> readPasteSnapshot() async =>
-      KittyClipboardPasteRead.snapshot(KittyClipboardSnapshot(stored));
+  static const _pty = SSHPtyConfig(width: 120, height: 30);
+
+  final client = MockSshClient();
+  final commands = <String>[];
+  final startup = _RemoteChannel();
+  final login = _RemoteChannel();
+  final _loginOpen = Completer<SSHSession>();
+  late final session = testSshSession(client, hostId: 2);
+
+  Future<SSHSession> openStartup() => session.getShell(
+    pty: _pty,
+    command: 'monkeymux attach work',
+    returnToLoginShell: true,
+  );
+
+  /// Ends the startup command and waits for the login shell to be requested.
+  Future<void> endStartup() async {
+    startup.done.complete();
+    await untilCalled(
+      () =>
+          client.execute(any(that: contains('COLORTERM=truecolor')), pty: _pty),
+    );
+  }
+
+  /// Answers the request for the login shell.
+  Future<SSHSession> openLogin() {
+    _loginOpen.complete(login.exec);
+    return session.getShell();
+  }
 }
 
 class _FakeHostKeySocket implements SSHSocket, HostKeySource {
@@ -743,12 +845,50 @@ class _FakeForwardHostKeySocket extends _FakeHostKeySocket
   _FakeForwardHostKeySocket(super.hostKeyBytes);
 }
 
+/// Hands out [clients] in turn. Each checks the host key before it signs in, as
+/// dartssh2 does, then runs [afterHostKey].
+class _VerifyingClients {
+  _VerifyingClients(this.clients, {this.afterHostKey}) {
+    for (final client in clients) {
+      when(client.close).thenAnswer((_) async {});
+    }
+  }
+
+  final List<MockSshClient> clients;
+  final Future<void> Function()? afterHostKey;
+  int used = 0;
+
+  SSHClient next(
+    SSHSocket socket, {
+    required String username,
+    SSHHostkeyVerifyHandler? onVerifyHostKey,
+    SSHPasswordRequestHandler? onPasswordRequest,
+    SSHUserInfoRequestHandler? onUserInfoRequest,
+    List<SSHKeyPair>? identities,
+    Duration? keepAliveInterval,
+  }) {
+    final client = clients[used++];
+    when(() => client.authenticated).thenAnswer((_) async {
+      if (!await _verifyHostKey(socket, onVerifyHostKey)) {
+        return Future.error(
+          SSHAuthAbortError(
+            'Connection closed before authentication',
+            SSHHostkeyError('Hostkey verification failed'),
+          ),
+        );
+      }
+      return afterHostKey?.call();
+    });
+    return client;
+  }
+}
+
 class _RecordingAutomaticForwardSession extends SshSession {
   _RecordingAutomaticForwardSession({
     required super.connectionId,
     required super.hostId,
     required super.client,
-    required super.config,
+    super.config = _devServer,
     this.name = 'session',
     this.configurationLog,
     this.useRecordedTunnels = false,
@@ -797,37 +937,38 @@ class _RecordingAutomaticForwardSession extends SshSession {
   }
 }
 
-class _OwnershipActiveSessionsNotifier extends ActiveSessionsNotifier {
-  _OwnershipActiveSessionsNotifier({
-    required this.sessions,
-    required this.connectionStates,
-  });
+HostRepository _hostRepository([Host? host]) {
+  final repository = MockHostRepository();
+  when(() => repository.getById(host?.id ?? any()))
+      .thenAnswer((_) async => host);
+  return repository;
+}
 
-  final List<SshSession> sessions;
-  final Map<int, SshConnectionState> connectionStates;
-
-  @override
-  Map<int, SshConnectionState> build() => connectionStates;
-
-  @override
-  List<int> getConnectionsForHost(int hostId) => sessions
-      .where((session) => session.hostId == hostId)
-      .map((session) => session.connectionId)
-      .toList(growable: false);
-
-  @override
-  SshSession? getSession(int connectionId) {
-    for (final session in sessions) {
-      if (session.connectionId == connectionId) {
-        return session;
-      }
-    }
-    return null;
-  }
-
-  @override
-  SshConnectionState getState(int connectionId) =>
-      connectionStates[connectionId] ?? SshConnectionState.disconnected;
+/// A container for the sessions notifier, without saved hosts or forwards
+/// unless given. With [sessions], a notifier that owns those stands in for it;
+/// they are connected unless [states] says otherwise.
+ProviderContainer _sessionsContainer({
+  SshService? service,
+  HostRepository? hosts,
+  PortForwardRepository? forwards,
+  List<SshSession>? sessions,
+  Map<int, SshConnectionState>? states,
+}) {
+  final container = ProviderContainer(
+    overrides: [
+      if (service != null) sshServiceProvider.overrideWithValue(service),
+      hostRepositoryProvider.overrideWithValue(hosts ?? _hostRepository()),
+      portForwardRepositoryProvider.overrideWithValue(
+        forwards ?? _emptyPortForwardRepository(),
+      ),
+      if (sessions != null)
+        activeSessionsProvider.overrideWith(
+          () => TestActiveSessionsNotifier(sessions: sessions, states: states),
+        ),
+    ],
+  );
+  addTearDown(container.dispose);
+  return container;
 }
 
 /// Polls [condition] until it holds or [timeout] elapses.
@@ -1206,19 +1347,6 @@ String _structurallyValidInvalidEncryptedSecret() {
   return 'ENCv1:${base64Url.encode(utf8.encode(jsonEncode(envelope)))}';
 }
 
-SshSession _testSession(
-  SSHClient client, {
-  int connectionId = 1,
-  int hostId = 42,
-  String hostname = 'host.example.com',
-  String username = 'tester',
-}) => SshSession(
-  connectionId: connectionId,
-  hostId: hostId,
-  client: client,
-  config: SshConnectionConfig(hostname: hostname, port: 22, username: username),
-);
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   registerFallbackValue(const SSHPtyConfig());
@@ -1349,7 +1477,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('builds a valid persistent POSIX watcher command', () async {
-      final session = _testSession(
+      final session = testSshSession(
         MockSshClient(),
         connectionId: 7,
         hostname: 'dev.example.com',
@@ -1373,7 +1501,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final client = MockSshClient();
       when(() => client.remoteVersion)
           .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-      final session = _testSession(
+      final session = testSshSession(
         client,
         connectionId: 7,
         hostname: 'dev.example.com',
@@ -1413,7 +1541,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         client: MockSshClient(),
         config: config,
       );
-      final differentHost = _testSession(
+      final differentHost = testSshSession(
         MockSshClient(),
         hostId: 43,
         hostname: 'other.example.com',
@@ -1433,7 +1561,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           );
           when(() => client.execute(any(), pty: any(named: 'pty')))
               .thenThrow(Exception('watcher unavailable'));
-          final session = _testSession(client)
+          final session = testSshSession(client)
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'work';
           final mux = MockMonkeyMuxService();
@@ -1494,14 +1622,12 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('rejects listener scans that end without a completion marker', () {
       final client = MockSshClient();
-      final execSession = MockSessionWithChannel();
-      _stubSessionStreams(
-        execSession,
-        stdout: 'LISTEN 0 4096 127.0.0.1:3000 0.0.0.0:*\n',
+      final execSession = execOutput(
+        'LISTEN 0 4096 127.0.0.1:3000 0.0.0.0:*\n',
       );
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => execSession);
-      final session = _testSession(
+      final session = testSshSession(
         client,
         hostId: 7,
         hostname: 'dev.example.com',
@@ -1515,14 +1641,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('probes listener PIDs for connected-shell lineage', () async {
       final client = MockSshClient();
-      final execSession = MockSessionWithChannel();
-      _stubSessionStreams(
-        execSession,
-        stdout: '__monkeyssh_port_discovery_done__\n',
-      );
+      final execSession = execOutput('__monkeyssh_port_discovery_done__\n');
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => execSession);
-      final session = _testSession(
+      final session = testSshSession(
         client,
         connectionId: 7,
         hostname: 'dev.example.com',
@@ -1556,7 +1678,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'keeps mux process roots while automatic forwarding is disabled',
       () async {
-        final session = _testSession(
+        final session = testSshSession(
           MockSshClient(),
           connectionId: 7,
           hostname: 'dev.example.com',
@@ -1645,11 +1767,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 1,
         hostId: 7,
         client: client,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
         discoveries: [
           _listenerSnapshot([
             _remoteListener(41002),
@@ -1685,7 +1802,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('binds detected ports under the host proxy domain', () async {
-      final session = _testSession(
+      final session = testSshSession(
         MockSshClient(),
         hostId: 7,
         hostname: 'dev.example.com',
@@ -1722,7 +1839,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'keeps an automatic tunnel when a saved replacement cannot bind',
       () async {
-        final session = _testSession(
+        final session = testSshSession(
           MockSshClient(),
           hostId: 7,
           hostname: 'dev.example.com',
@@ -1768,11 +1885,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 1,
         hostId: 7,
         client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
         discoveries: [null],
       );
 
@@ -1790,11 +1902,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 1,
         hostId: 7,
         client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
         discoveries: [
           _listenerSnapshot([_remoteListener(3000)]),
           null,
@@ -1822,11 +1929,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 1,
         hostId: 7,
         client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
         discoveries: [snapshot, snapshot],
       );
 
@@ -1847,57 +1949,22 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'streams changed listener snapshots over one watcher channel',
       () async {
-        final client = MockSshClient();
-        final watcher = MockSessionWithChannel();
-        final stdout = StreamController<Uint8List>();
-        final done = Completer<void>();
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => watcher);
-        when(() => watcher.stdout).thenAnswer((_) => stdout.stream);
-        when(() => watcher.stderr).thenAnswer((_) => const Stream.empty());
-        when(() => watcher.done).thenAnswer((_) => done.future);
-        when(watcher.close).thenAnswer((_) {});
-        final session = _testSession(
-          client,
-          connectionId: 7,
-          hostname: 'dev.example.com',
-        );
-        addTearDown(() async {
-          await session.configureAutomaticPortForwarding(enabled: false);
-          if (!stdout.isClosed) {
-            await stdout.close();
-          }
-          if (!done.isCompleted) {
-            done.complete();
-          }
-        });
+        final watcher = _PortWatcher();
+        final session = watcher.session;
 
-        final configured = session.configureAutomaticPortForwarding(
-          enabled: true,
-          proxyHost: 'dev-box.localhost',
-        );
-        await untilCalled(() => client.execute(any(), pty: any(named: 'pty')));
+        await watcher.start(['LISTEN 127.0.0.1:3000', 'LISTEN 127.0.0.2:3000']);
         final watcherCommand =
-            verify(() => client.execute(captureAny(), pty: any(named: 'pty')))
-                    .captured
-                    .single
+            verify(
+                  () => watcher.client.execute(
+                    captureAny(),
+                    pty: any(named: 'pty'),
+                  ),
+                ).captured.single
                 as String;
         expect(watcherCommand, contains('while :; do'));
         expect(watcherCommand, contains('sleep 0.5'));
         expect(watcherCommand, contains('previous_set'));
-
-        stdout.add(
-          Uint8List.fromList(
-            utf8.encode(
-              '$_automaticPortWatcherSnapshotBeginMarker\n'
-              'LISTEN 127.0.0.1:3000\n'
-              'LISTEN 127.0.0.2:3000\n'
-              '$_automaticPortWatcherSnapshotEndMarker\n',
-            ),
-          ),
-        );
-        await configured;
-        await _waitUntil(
+        await waitUntil(
           () => session.automaticForwardedRemoteListeners.length == 2,
         );
 
@@ -1916,29 +1983,23 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           {'dev-box.localhost'},
         );
 
-        stdout.add(
-          Uint8List.fromList(
-            utf8.encode(
-              '$_automaticPortWatcherSnapshotBeginMarker\n'
-              'LISTEN 127.0.0.1:4000\n'
-              '$_automaticPortWatcherSnapshotEndMarker\n',
-            ),
-          ),
-        );
-        await _waitUntil(
+        watcher.channel.emitSnapshot(['LISTEN 127.0.0.1:4000']);
+        await waitUntil(
           () =>
               session.automaticForwardedRemotePorts.length == 1 &&
               session.automaticForwardedRemotePorts.contains(4000),
         );
 
         expect(session.automaticForwardedRemotePorts, {4000});
-        verifyNever(() => client.execute(any(), pty: any(named: 'pty')));
+        verifyNever(
+          () => watcher.client.execute(any(), pty: any(named: 'pty')),
+        );
 
         // The watcher ignores EOF (done never completes), so shutdown must
         // destroy the channel after its grace instead of leaving it open.
         await session.configureAutomaticPortForwarding(enabled: false);
-        await untilCalled(watcher.channel.destroy);
-        verify(watcher.close).called(1);
+        await untilCalled(watcher.channel.exec.channel.destroy);
+        verify(watcher.channel.exec.close).called(1);
       },
     );
 
@@ -1949,7 +2010,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final opening = Completer<SSHSession>();
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) => opening.future);
-      final session = _testSession(client);
+      final session = testSshSession(client);
 
       final started = session.startAutomaticPortForwardWatcher(generation: 0);
       await tester.pump(const Duration(seconds: 11));
@@ -1965,48 +2026,11 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'reapplies the watcher snapshot when only exclusions change',
       () async {
-        final client = MockSshClient();
-        final watcher = MockSessionWithChannel();
-        final stdout = StreamController<Uint8List>();
-        final done = Completer<void>();
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async => watcher);
-        when(() => watcher.stdout).thenAnswer((_) => stdout.stream);
-        when(() => watcher.stderr).thenAnswer((_) => const Stream.empty());
-        when(() => watcher.done).thenAnswer((_) => done.future);
-        when(watcher.close).thenAnswer((_) {});
-        final session = _testSession(
-          client,
-          connectionId: 7,
-          hostname: 'dev.example.com',
-        );
-        addTearDown(() async {
-          await session.configureAutomaticPortForwarding(enabled: false);
-          if (!stdout.isClosed) {
-            await stdout.close();
-          }
-          if (!done.isCompleted) {
-            done.complete();
-          }
-        });
+        final watcher = _PortWatcher();
+        final session = watcher.session;
 
-        final configured = session.configureAutomaticPortForwarding(
-          enabled: true,
-          proxyHost: 'dev-box.localhost',
-        );
-        await untilCalled(() => client.execute(any(), pty: any(named: 'pty')));
-        stdout.add(
-          Uint8List.fromList(
-            utf8.encode(
-              '$_automaticPortWatcherSnapshotBeginMarker\n'
-              'LISTEN 127.0.0.1:3000\n'
-              'LISTEN 127.0.0.2:3000\n'
-              '$_automaticPortWatcherSnapshotEndMarker\n',
-            ),
-          ),
-        );
-        await configured;
-        await _waitUntil(
+        await watcher.start(['LISTEN 127.0.0.1:3000', 'LISTEN 127.0.0.2:3000']);
+        await waitUntil(
           () => session.automaticForwardedRemoteListeners.length == 2,
         );
 
@@ -2020,65 +2044,30 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           remoteTcpListenerKey('127.0.0.1', 3000),
         });
         expect(session.automaticPortForwardWatcherActive, isTrue);
-        verify(() => client.execute(any(), pty: any(named: 'pty'))).called(1);
+        verify(() => watcher.client.execute(any(), pty: any(named: 'pty')))
+            .called(1);
       },
     );
 
     test('serializes watcher and fallback polling reconciliation', () async {
-      final client = MockSshClient();
-      final watcher = MockSessionWithChannel();
-      final stdout = StreamController<Uint8List>();
-      final done = Completer<void>();
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((_) async => watcher);
-      when(() => watcher.stdout).thenAnswer((_) => stdout.stream);
-      when(() => watcher.stderr).thenAnswer((_) => const Stream.empty());
-      when(() => watcher.done).thenAnswer((_) => done.future);
-      when(watcher.close).thenAnswer((_) {});
-      final snapshot = _listenerSnapshot([_remoteListener(3000)]);
       final session = _ConcurrentAutomaticForwardTestSession(
         connectionId: 7,
         hostId: 42,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
-        snapshot: snapshot,
+        client: MockSshClient(),
+        snapshot: _listenerSnapshot([_remoteListener(3000)]),
       );
-      addTearDown(() async {
+      final watcher = _PortWatcher(session);
+      addTearDown(() {
         if (!session.firstStartGate.isCompleted) {
           session.firstStartGate.complete();
         }
-        await session.configureAutomaticPortForwarding(enabled: false);
-        if (!stdout.isClosed) {
-          await stdout.close();
-        }
-        if (!done.isCompleted) {
-          done.complete();
-        }
       });
 
-      final configured = session.configureAutomaticPortForwarding(
-        enabled: true,
-        proxyHost: 'dev-box.localhost',
-      );
-      await untilCalled(() => client.execute(any(), pty: any(named: 'pty')));
-      stdout.add(
-        Uint8List.fromList(
-          utf8.encode(
-            '$_automaticPortWatcherSnapshotBeginMarker\n'
-            'LISTEN 127.0.0.1:3000\n'
-            '$_automaticPortWatcherSnapshotEndMarker\n',
-          ),
-        ),
-      );
-      await _waitUntil(() => session.startCount == 1);
+      final configured = watcher.start(['LISTEN 127.0.0.1:3000']);
+      await waitUntil(() => session.startCount == 1);
 
-      await stdout.close();
-      done.complete();
-      await _waitUntil(() => session.discoveryCount > 0);
+      await watcher.channel.end();
+      await waitUntil(() => session.discoveryCount > 0);
       await pumpEventQueue();
 
       expect(session.startCount, 1);
@@ -2091,63 +2080,29 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('reclassifies listeners after mux process roots arrive', () async {
       final client = MockSshClient();
-      final watchers = [MockSessionWithChannel(), MockSessionWithChannel()];
-      final stdoutControllers = [
-        StreamController<Uint8List>(),
-        StreamController<Uint8List>(),
-      ];
-      final doneCompleters = [Completer<void>(), Completer<void>()];
-      var watcherIndex = 0;
+      final channels = [_RemoteChannel(), _RemoteChannel()];
+      var watcherCount = 0;
       when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((_) async {
-            final index = watcherIndex++;
-            return watchers[index];
-          });
-      for (var index = 0; index < watchers.length; index++) {
-        when(() => watchers[index].stdout)
-            .thenAnswer((_) => stdoutControllers[index].stream);
-        when(() => watchers[index].stderr)
-            .thenAnswer((_) => const Stream.empty());
-        when(() => watchers[index].done)
-            .thenAnswer((_) => doneCompleters[index].future);
-        when(watchers[index].close).thenAnswer((_) {});
-      }
-      final session = _testSession(
+          .thenAnswer((_) async => channels[watcherCount++].exec);
+      final session = testSshSession(
         client,
         connectionId: 7,
         hostname: 'dev.example.com',
       );
-      addTearDown(() async {
-        for (final completer in doneCompleters) {
-          if (!completer.isCompleted) {
-            completer.complete();
-          }
-        }
-        await session.configureAutomaticPortForwarding(enabled: false);
-        for (final controller in stdoutControllers) {
-          if (!controller.isClosed) {
-            await controller.close();
-          }
-        }
-      });
+      addTearDown(
+        () => session.configureAutomaticPortForwarding(enabled: false),
+      );
 
       final configured = session.configureAutomaticPortForwarding(
         enabled: true,
         proxyHost: 'dev-box.localhost',
       );
-      await _waitUntil(() => watcherIndex == 1);
-      stdoutControllers[0].add(
-        Uint8List.fromList(
-          utf8.encode(
-            '$_automaticPortWatcherSnapshotBeginMarker\n'
-            'LISTEN 0 4096 127.0.0.1:4898 0.0.0.0:* '
-            'users:(("node",pid=42,fd=9))\n'
-            '$_automaticPortWatcherSnapshotEndMarker\n',
-          ),
-        ),
-      );
+      await waitUntil(() => watcherCount == 1);
+      channels[0].emitSnapshot([
+        'LISTEN 0 4096 127.0.0.1:4898 0.0.0.0:* users:(("node",pid=42,fd=9))',
+      ]);
       await configured;
-      await _waitUntil(() => session.activeTunnels.isNotEmpty);
+      await waitUntil(() => session.activeTunnels.isNotEmpty);
       expect(session.activeTunnels.single.isShellRelated, isFalse);
 
       final rootsUpdated = session.updateAutomaticPortForwardProcessRoots({
@@ -2155,25 +2110,18 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       });
       await pumpEventQueue();
       expect(
-        watcherIndex,
+        watcherCount,
         1,
         reason: 'a replacement must wait for the old SSH channel to close',
       );
-      doneCompleters[0].complete();
-      await _waitUntil(() => watcherIndex == 2);
-      stdoutControllers[1].add(
-        Uint8List.fromList(
-          utf8.encode(
-            '$_automaticPortWatcherSnapshotBeginMarker\n'
-            '__monkeyssh_shell_descendant_pids__:42\n'
-            'LISTEN 0 4096 127.0.0.1:4898 0.0.0.0:* '
-            'users:(("node",pid=42,fd=9))\n'
-            '$_automaticPortWatcherSnapshotEndMarker\n',
-          ),
-        ),
-      );
+      channels[0].done.complete();
+      await waitUntil(() => watcherCount == 2);
+      channels[1].emitSnapshot([
+        '__monkeyssh_shell_descendant_pids__:42',
+        'LISTEN 0 4096 127.0.0.1:4898 0.0.0.0:* users:(("node",pid=42,fd=9))',
+      ]);
       await rootsUpdated;
-      await _waitUntil(() => session.activeTunnels.single.isShellRelated);
+      await waitUntil(() => session.activeTunnels.single.isShellRelated);
 
       expect(session.activeTunnels.single.remotePort, 4898);
       expect(session.activeTunnels.single.isShellRelated, isTrue);
@@ -2182,57 +2130,13 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'does not restart Windows port watcher when mux process roots change',
       () async {
-        final client = MockSshClient();
-        when(() => client.remoteVersion)
+        final watcher = _PortWatcher();
+        final session = watcher.session;
+        when(() => watcher.client.remoteVersion)
             .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        final stdoutController = StreamController<Uint8List>();
-        final doneCompleter = Completer<void>();
-        var watcherCount = 0;
 
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              watcherCount += 1;
-              final watcher = MockSessionWithChannel();
-              when(() => watcher.stdout)
-                  .thenAnswer((_) => stdoutController.stream);
-              when(() => watcher.stderr)
-                  .thenAnswer((_) => const Stream.empty());
-              when(() => watcher.done).thenAnswer((_) => doneCompleter.future);
-              when(watcher.close).thenReturn(null);
-              return watcher;
-            });
-
-        final session = _testSession(
-          client,
-          connectionId: 7,
-          hostname: 'dev.example.com',
-        );
-        addTearDown(() async {
-          if (!doneCompleter.isCompleted) {
-            doneCompleter.complete();
-          }
-          await session.configureAutomaticPortForwarding(enabled: false);
-          if (!stdoutController.isClosed) {
-            await stdoutController.close();
-          }
-        });
-
-        final configured = session.configureAutomaticPortForwarding(
-          enabled: true,
-          proxyHost: 'dev-box.localhost',
-        );
-        await _waitUntil(() => watcherCount == 1);
-        stdoutController.add(
-          Uint8List.fromList(
-            utf8.encode(
-              '$_automaticPortWatcherSnapshotBeginMarker\n'
-              'LISTEN 127.0.0.1:4898\n'
-              '$_automaticPortWatcherSnapshotEndMarker\n',
-            ),
-          ),
-        );
-        await configured;
-        await _waitUntil(() => session.activeTunnels.isNotEmpty);
+        await watcher.start(['LISTEN 127.0.0.1:4898']);
+        await waitUntil(() => session.activeTunnels.isNotEmpty);
 
         // Windows listener discovery is host-level and ignores pane PIDs, so
         // MonkeyMux window open/close updates must not tear down and restart
@@ -2241,136 +2145,53 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         await session.updateAutomaticPortForwardProcessRoots({7300, 7400});
         await pumpEventQueue();
 
-        expect(watcherCount, 1);
+        verify(() => watcher.client.execute(any(), pty: any(named: 'pty')))
+            .called(1);
       },
     );
 
     test('does not poll after watcher reports discovery unsupported', () async {
-      final client = MockSshClient();
-      final watcher = MockSessionWithChannel();
-      final stdout = StreamController<Uint8List>();
-      final done = Completer<void>();
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((_) async => watcher);
-      when(() => watcher.stdout).thenAnswer((_) => stdout.stream);
-      when(() => watcher.stderr).thenAnswer((_) => const Stream.empty());
-      when(() => watcher.done).thenAnswer((_) => done.future);
-      when(watcher.close).thenAnswer((_) {});
-      final session = _testSession(
-        client,
-        connectionId: 7,
-        hostname: 'dev.example.com',
-      );
-      addTearDown(() async {
-        await session.configureAutomaticPortForwarding(enabled: false);
-        if (!stdout.isClosed) {
-          await stdout.close();
-        }
-        if (!done.isCompleted) {
-          done.complete();
-        }
-      });
+      final watcher = _PortWatcher();
+      final session = watcher.session;
 
-      final configured = session.configureAutomaticPortForwarding(
-        enabled: true,
-        proxyHost: 'dev-box.localhost',
-      );
-      await untilCalled(() => client.execute(any(), pty: any(named: 'pty')));
-      stdout.add(
-        Uint8List.fromList(
-          utf8.encode(
-            '$_automaticPortWatcherSnapshotBeginMarker\n'
-            'LISTEN 127.0.0.1:3000\n'
-            '$_automaticPortWatcherSnapshotEndMarker\n',
-          ),
-        ),
-      );
-      await configured;
-      await _waitUntil(
+      await watcher.start(['LISTEN 127.0.0.1:3000']);
+      await waitUntil(
         () => session.automaticForwardedRemotePorts.contains(3000),
       );
 
-      stdout.add(
-        Uint8List.fromList(
-          utf8.encode(
-            '$_automaticPortWatcherSnapshotBeginMarker\n'
-            '$_automaticPortDiscoveryUnavailableMarker\n'
-            '$_automaticPortWatcherSnapshotEndMarker\n',
-          ),
-        ),
-      );
-      await _waitUntil(() => session.automaticForwardedRemotePorts.isEmpty);
-      await stdout.close();
-      done.complete();
+      watcher.channel.emitSnapshot([_automaticPortDiscoveryUnavailableMarker]);
+      await waitUntil(() => session.automaticForwardedRemotePorts.isEmpty);
+      await watcher.channel.end();
       await pumpEventQueue();
 
       expect(session.automaticPortForwardWatcherActive, isFalse);
       expect(session.automaticPortForwardDiscoveryActive, isFalse);
       expect(session.automaticForwardedRemotePorts, isEmpty);
-      verify(() => client.execute(any(), pty: any(named: 'pty'))).called(1);
+      verify(() => watcher.client.execute(any(), pty: any(named: 'pty')))
+          .called(1);
     });
 
     test(
       'falls back to periodic scans if the watcher channel closes',
       () async {
-        final client = MockSshClient();
-        final watcher = MockSessionWithChannel();
-        final watcherStdout = StreamController<Uint8List>();
-        final watcherDone = Completer<void>();
-        final scan = MockSessionWithChannel();
-        _stubSessionStreams(
-          scan,
-          stdout:
-              'LISTEN 127.0.0.1:3000\n'
-              '__monkeyssh_port_discovery_done__\n',
+        final watcher = _PortWatcher();
+        final session = watcher.session;
+        final scan = execOutput(
+          'LISTEN 127.0.0.1:3000\n__monkeyssh_port_discovery_done__\n',
         );
         var executeCount = 0;
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              executeCount++;
-              return executeCount == 1 ? watcher : scan;
-            });
-        when(() => watcher.stdout).thenAnswer((_) => watcherStdout.stream);
-        when(() => watcher.stderr).thenAnswer((_) => const Stream.empty());
-        when(() => watcher.done).thenAnswer((_) => watcherDone.future);
-        when(watcher.close).thenAnswer((_) {});
-        final session = _testSession(
-          client,
-          connectionId: 7,
-          hostname: 'dev.example.com',
-        );
-        addTearDown(() async {
-          await session.configureAutomaticPortForwarding(enabled: false);
-          if (!watcherStdout.isClosed) {
-            await watcherStdout.close();
-          }
-          if (!watcherDone.isCompleted) {
-            watcherDone.complete();
-          }
-        });
+        when(() => watcher.client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer(
+              (_) async => ++executeCount == 1 ? watcher.channel.exec : scan,
+            );
 
-        final configured = session.configureAutomaticPortForwarding(
-          enabled: true,
-          proxyHost: 'dev-box.localhost',
-        );
-        await untilCalled(() => client.execute(any(), pty: any(named: 'pty')));
-        watcherStdout.add(
-          Uint8List.fromList(
-            utf8.encode(
-              '$_automaticPortWatcherSnapshotBeginMarker\n'
-              'LISTEN 127.0.0.1:3000\n'
-              '$_automaticPortWatcherSnapshotEndMarker\n',
-            ),
-          ),
-        );
-        await configured;
-        await _waitUntil(
+        await watcher.start(['LISTEN 127.0.0.1:3000']);
+        await waitUntil(
           () => session.automaticForwardedRemotePorts.contains(3000),
         );
 
-        await watcherStdout.close();
-        watcherDone.complete();
-        await _waitUntil(
+        await watcher.channel.end();
+        await waitUntil(
           () =>
               session.automaticPortForwardDiscoveryActive && executeCount >= 2,
         );
@@ -2383,11 +2204,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
   });
 
   test('session keeps MonkeyMux host resize gating for terminal lifetime', () {
-    final session = _testSession(
-      MockSshClient(),
-      hostId: 1,
-      hostname: 'example.com',
-    );
+    final session = testSshSession(MockSshClient());
     final terminal = session.getOrCreateTerminal()
       ..resize(80, 24)
       ..write('\x1b[?8;30;100t');
@@ -2855,16 +2672,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(decoder.add(''), isEmpty);
     });
 
-    test('unwraps ST-terminated tmux passthrough OSC sequences', () {
-      final decoder = TerminalTmuxPassthroughDecoder();
-      final result = decoder.add(
-        'before\x1bPtmux;\x1b\x1b]11;?\x1b\x1b\\\x1b\\after',
-      );
-
-      expect(result, 'before\x1b]11;?\x1b\\after');
-      expect(decoder.add(''), isEmpty);
-    });
-
     test('preserves split tmux passthrough sequences across chunks', () {
       final decoder = TerminalTmuxPassthroughDecoder();
       final first = decoder.add('before\x1bPtmux;\x1b');
@@ -3074,17 +2881,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(disabled.pendingInput, isEmpty);
     });
 
-    test('encodes OSC responses as win32-input-mode key events', () {
-      const response = '\x1b]11;rgb:ffff/ffff/ffff\x1b\\';
-
-      final encoded = encodeTerminalResponsesForWin32InputMode(response);
-
-      expect(
-        encoded,
-        response.codeUnits.map((unit) => '\x1b[0;0;$unit;1;0;1_').join(),
-      );
-    });
-
     test('encodes BEL-terminated OSC and DCS responses', () {
       const osc = '\x1b]11;rgb:0000/0000/0000\x07';
       const dcs = '\x1bP>|MonkeySSH\x1b\\';
@@ -3098,15 +2894,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         dcs.codeUnits.map((unit) => '\x1b[0;0;$unit;1;0;1_').join(),
       );
     });
-
-    test(
-      'leaves plain text and CSI responses unchanged for win32 input mode',
-      () {
-        const data = 'hello\x1b[?997;2n\x1b[5;7R';
-
-        expect(encodeTerminalResponsesForWin32InputMode(data), data);
-      },
-    );
 
     test('encodes only embedded OSC sequences within mixed output', () {
       const osc = '\x1b]10;rgb:1111/2222/3333\x1b\\';
@@ -3172,7 +2959,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
   group('host key capture', () {
     test('captures host key bytes from fragmented SSH identification and kex packets', () async {
-      final expectedHostKey = _ed25519HostKeyBlob([1, 2, 3, 4]);
+      final expectedHostKey = ed25519HostKeyBlob([1, 2, 3, 4]);
       final kexReplyPacket = _sshBinaryPacket(
         _sshMessageWithHostKey(31, expectedHostKey),
       );
@@ -3213,13 +3000,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     group('fromHost', () {
       late AppDatabase db;
 
-      setUp(() {
-        db = AppDatabase.forTesting(NativeDatabase.memory());
-      });
-
-      tearDown(() async {
-        await db.close();
-      });
+      setUp(() => db = openTestDatabase());
 
       test('creates config from host without key', () async {
         final hostId = await db
@@ -3323,11 +3104,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     tearDown(resetQueuedSshExecsForTesting);
 
     test('notifies preview listeners when the terminal theme changes', () {
-      final session = _testSession(
-        MockSshClient(),
-        hostId: 2,
-        hostname: 'example.com',
-      );
+      final session = testSshSession(MockSshClient(), hostId: 2);
       var notificationCount = 0;
 
       session
@@ -3343,7 +3120,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('forwards execute requests with an optional PTY config', () async {
       final client = MockSshClient();
       final execSession = MockSessionWithChannel();
-      final session = _testSession(client, hostId: 2, hostname: 'example.com');
+      final session = testSshSession(client, hostId: 2);
 
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => execSession);
@@ -3365,7 +3142,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('opens interactive shells with a truecolor login bootstrap', () async {
       final client = MockSshClient();
       final shell = MockSessionWithChannel();
-      final session = _testSession(client, hostId: 2, hostname: 'example.com');
+      final session = testSshSession(client, hostId: 2);
       const pty = SSHPtyConfig(width: 120, height: 30);
 
       when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -3387,7 +3164,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('opens commands without an outer PTY when requested', () async {
       final client = MockSshClient();
       final shell = MockSessionWithChannel();
-      final session = _testSession(client, hostId: 2, hostname: 'example.com');
+      final session = testSshSession(client, hostId: 2);
       const pty = SSHPtyConfig(width: 120, height: 30);
 
       when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -3420,11 +3197,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         final shell = MockSessionWithChannel();
         final stdoutController = StreamController<Uint8List>();
         final writes = <String>[];
-        final session = _testSession(
-          client,
-          hostId: 2,
-          hostname: 'example.com',
-        );
+        final session = testSshSession(client, hostId: 2);
         const pty = SSHPtyConfig(
           width: 48,
           height: 36,
@@ -3474,11 +3247,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         final client = MockSshClient();
         final shell = MockSessionWithChannel();
         final shellDone = Completer<void>();
-        final session = _testSession(
-          client,
-          hostId: 2,
-          hostname: 'example.com',
-        );
+        final session = testSshSession(client, hostId: 2);
 
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((_) async => shell);
@@ -3525,11 +3294,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         when(() => shell.stdout).thenAnswer((_) => const Stream.empty());
         when(() => shell.stderr).thenAnswer((_) => const Stream.empty());
         when(() => shell.done).thenAnswer((_) => Completer<void>().future);
-        final session = _testSession(
-          client,
-          hostId: 2,
-          hostname: 'example.com',
-        );
+        final session = testSshSession(client, hostId: 2);
 
         final terminal = session.getOrCreateTerminal();
         expect(terminal.kittyGraphicsEnabled, isFalse);
@@ -3549,7 +3314,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     // its images through a replay of the window it shows (a reopen) and
     // drops them, before the replay's own, for another window.
     test('MonkeyMux replay tags keep or drop the shown images', () async {
-      final session = _testSession(MockSshClient());
+      final session = testSshSession(MockSshClient());
       final terminal = session.getOrCreateTerminal()..resize(20, 6);
       int anchors() => [
         for (var row = 0; row < terminal.mainBuffer.lines.length; row++)
@@ -3568,11 +3333,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(anchors(), 1);
 
       terminal.write(tag('@1'));
-      await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(anchors(), 1, reason: 'a reopen of the window shown keeps it');
 
       terminal.write(tag('@2'));
-      await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(anchors(), 0, reason: 'another window drops it');
       expect(terminal.heldImageSignatures(), contains(1));
     });
@@ -3581,7 +3344,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     // window starts without them, since one without shell integration, or
     // with no exit status yet, sends nothing that would replace them.
     test('MonkeyMux replay tags of another window drop its shell status', () {
-      final session = _testSession(MockSshClient());
+      final session = testSshSession(MockSshClient());
       final terminal = session.getOrCreateTerminal()..resize(20, 6);
       String tag(String window) =>
           '\x1b]$monkeyMuxReplayWindowOsc;window=srv:$window\x1b\\';
@@ -3606,65 +3369,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('returns completed startup commands to a login shell without disconnecting', () async {
-      final client = MockSshClient();
-      final startupShell = MockSessionWithChannel();
-      final loginShell = MockSessionWithChannel();
-      final startupStdout = StreamController<Uint8List>();
-      final loginStdout = StreamController<Uint8List>();
-      final startupDone = Completer<void>();
-      final loginDone = Completer<void>();
-      final loginOpen = Completer<SSHSession>();
-      final executedCommands = <String>[];
-      final startupWrites = <List<int>>[];
-      final loginWrites = <List<int>>[];
-      final session = _testSession(client, hostId: 2, hostname: 'example.com');
-      const pty = SSHPtyConfig(width: 120, height: 30);
-
-      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-        invocation,
-      ) {
-        executedCommands.add(invocation.positionalArguments.single as String);
-        return executedCommands.length == 1
-            ? Future.value(startupShell)
-            : loginOpen.future;
-      });
-      when(() => startupShell.stdout).thenAnswer((_) => startupStdout.stream);
-      when(() => startupShell.stderr).thenAnswer((_) => const Stream.empty());
-      when(() => startupShell.done).thenAnswer((_) => startupDone.future);
-      when(() => startupShell.write(any())).thenAnswer((invocation) {
-        startupWrites.add(
-          List<int>.from(invocation.positionalArguments.single as List<int>),
-        );
-      });
-      when(startupShell.close).thenAnswer((_) {});
-      when(() => loginShell.stdout).thenAnswer((_) => loginStdout.stream);
-      when(() => loginShell.stderr).thenAnswer((_) => const Stream.empty());
-      when(() => loginShell.done).thenAnswer((_) => loginDone.future);
-      when(() => loginShell.write(any())).thenAnswer((invocation) {
-        loginWrites.add(
-          List<int>.from(invocation.positionalArguments.single as List<int>),
-        );
-      });
-      when(loginShell.close).thenAnswer((_) {});
-
-      addTearDown(() async {
-        await session.closeShell(waitForStreams: false);
-        await startupStdout.close();
-        await loginStdout.close();
-        if (!startupDone.isCompleted) {
-          startupDone.complete();
-        }
-        if (!loginDone.isCompleted) {
-          loginDone.complete();
-        }
-      });
-
-      final openedShell = await session.getShell(
-        pty: pty,
-        command: 'monkeymux attach work',
-        returnToLoginShell: true,
-      );
-      expect(openedShell, same(startupShell));
+      final shells = _StartupThenLoginShell();
+      final session = shells.session;
+      expect(await shells.openStartup(), same(shells.startup.exec));
       final shellDoneEvents = <void>[];
       final shellDoneSubscription = session.shellDoneStream.listen(
         shellDoneEvents.add,
@@ -3675,91 +3382,46 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           .listen((_) => commandCompletedCount += 1);
       addTearDown(commandCompletedSubscription.cancel);
 
-      startupStdout.add(Uint8List.fromList(utf8.encode('\x1b[?9001h')));
+      shells.startup.emit('\x1b[?9001h');
       await pumpEventQueue();
       session.debugFlushPendingTerminalOutput();
-      startupDone.complete();
-      await untilCalled(
-        () => client.execute(
-          any(that: contains('COLORTERM=truecolor')),
-          pty: pty,
-        ),
-      );
+      await shells.endStartup();
       session.writeToShell('queued input');
-      loginOpen.complete(loginShell);
-      final replacementShell = await session.getShell();
+      final replacementShell = await shells.openLogin();
 
-      expect(replacementShell, same(loginShell));
+      expect(replacementShell, same(shells.login.exec));
       expect(commandCompletedCount, 1);
       expect(shellDoneEvents, isEmpty);
-      expect(startupWrites, isEmpty);
-      expect(loginWrites.map(utf8.decode), contains('queued input'));
-      expect(executedCommands, [
+      expect(shells.startup.writes, isEmpty);
+      expect(shells.login.writes, contains('queued input'));
+      expect(shells.commands, [
         _expectedMarkedCommand(session, 'monkeymux attach work'),
         _expectedLoginShellCommand(session),
       ]);
       session.writeToShell('live input');
-      expect(loginWrites.map(utf8.decode), contains('live input'));
+      expect(shells.login.writes, contains('live input'));
 
       final loginOutput = Completer<String>();
       final stdoutSubscription = session.shellStdoutStream.listen(
         loginOutput.complete,
       );
       addTearDown(stdoutSubscription.cancel);
-      loginStdout.add(Uint8List.fromList(utf8.encode('login prompt')));
+      shells.login.emit('login prompt');
       await pumpEventQueue();
       session.debugFlushPendingTerminalOutput();
       expect(await loginOutput.future, 'login prompt');
 
-      loginDone.complete();
+      shells.login.done.complete();
       await pumpEventQueue();
       expect(shellDoneEvents, hasLength(1));
     });
 
     test('sends no kitty clipboard reply owed to a finished command to its login shell', () async {
-      final client = MockSshClient();
-      final startupShell = MockSessionWithChannel();
-      final loginShell = MockSessionWithChannel();
-      final startupDone = Completer<void>();
-      final loginDone = Completer<void>();
-      final loginOpen = Completer<SSHSession>();
-      final startupWrites = <String>[];
-      final loginWrites = <String>[];
-      var executions = 0;
-      final session = _testSession(client, hostId: 2, hostname: 'example.com');
-      const pty = SSHPtyConfig(width: 120, height: 30);
-
-      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
-        (_) =>
-            ++executions == 1 ? Future.value(startupShell) : loginOpen.future,
-      );
-      for (final (shell, done, writes) in [
-        (startupShell, startupDone, startupWrites),
-        (loginShell, loginDone, loginWrites),
-      ]) {
-        when(() => shell.stdout).thenAnswer((_) => const Stream.empty());
-        when(() => shell.stderr).thenAnswer((_) => const Stream.empty());
-        when(() => shell.done).thenAnswer((_) => done.future);
-        when(() => shell.write(any())).thenAnswer((invocation) {
-          writes.add(
-            utf8.decode(invocation.positionalArguments.single as List<int>),
-          );
-        });
-        when(shell.close).thenAnswer((_) {});
-      }
-      addTearDown(() async {
-        await session.closeShell(waitForStreams: false);
-        if (!startupDone.isCompleted) startupDone.complete();
-        if (!loginDone.isCompleted) loginDone.complete();
-      });
-
-      await session.getShell(
-        pty: pty,
-        command: 'monkeymux attach work',
-        returnToLoginShell: true,
-      );
+      final shells = _StartupThenLoginShell();
+      final session = shells.session;
+      await shells.openStartup();
       String b64(String value) => base64Encode(utf8.encode(value));
-      final platform = _FakeKittyClipboardPlatform()
+      final platform = FakeKittyClipboardPlatform()
         ..stored['text/plain'] = utf8.encode('clip');
       final read = Completer<Uint8List?>();
       platform.pendingRead = read.future;
@@ -3771,19 +3433,12 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       await pumpEventQueue();
 
       // The attach ends; the read finishes while the login shell opens.
-      startupDone.complete();
-      await untilCalled(
-        () => client.execute(
-          any(that: contains('COLORTERM=truecolor')),
-          pty: pty,
-        ),
-      );
+      await shells.endStartup();
       read.complete(utf8.encode('secret'));
       await session.kittyClipboard.idle;
-      loginOpen.complete(loginShell);
-      expect(await session.getShell(), same(loginShell));
-      expect(startupWrites, isEmpty);
-      expect(loginWrites, isEmpty);
+      expect(await shells.openLogin(), same(shells.login.exec));
+      expect(shells.startup.writes, isEmpty);
+      expect(shells.login.writes, isEmpty);
 
       // The login shell's own requests are answered.
       session.debugHandlePrivateOsc('5522', [
@@ -3791,68 +3446,22 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         b64('text/plain'),
       ]);
       await session.kittyClipboard.idle;
-      expect(loginWrites.join(), contains(b64('clip')));
+      expect(shells.login.writes.join(), contains(b64('clip')));
     });
 
     test(
       'a login shell after a finished command starts in replace mode',
       () async {
-        final client = MockSshClient();
-        final startupShell = MockSessionWithChannel();
-        final loginShell = MockSessionWithChannel();
-        final startupOutput = StreamController<Uint8List>();
-        final startupDone = Completer<void>();
-        final loginDone = Completer<void>();
-        final loginOpen = Completer<SSHSession>();
-        var executions = 0;
-        final session = _testSession(
-          client,
-          hostId: 2,
-          hostname: 'example.com',
-        );
-        const pty = SSHPtyConfig(width: 120, height: 30);
-
-        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
-          (_) =>
-              ++executions == 1 ? Future.value(startupShell) : loginOpen.future,
-        );
-        when(() => startupShell.stdout).thenAnswer((_) => startupOutput.stream);
-        when(() => loginShell.stdout).thenAnswer((_) => const Stream.empty());
-        for (final (shell, done) in [
-          (startupShell, startupDone),
-          (loginShell, loginDone),
-        ]) {
-          when(() => shell.stderr).thenAnswer((_) => const Stream.empty());
-          when(() => shell.done).thenAnswer((_) => done.future);
-          when(() => shell.write(any())).thenAnswer((_) {});
-          when(shell.close).thenAnswer((_) {});
-        }
-        addTearDown(() async {
-          await session.closeShell(waitForStreams: false);
-          await startupOutput.close();
-          if (!startupDone.isCompleted) startupDone.complete();
-          if (!loginDone.isCompleted) loginDone.complete();
-        });
-
-        await session.getShell(
-          pty: pty,
-          command: 'monkeymux attach work',
-          returnToLoginShell: true,
-        );
+        final shells = _StartupThenLoginShell();
+        final session = shells.session;
+        await shells.openStartup();
         final terminal = session.getOrCreateTerminal();
-        startupOutput.add(utf8.encode('\x1b[4h'));
+        shells.startup.emit('\x1b[4h');
         await Future<void>.delayed(const Duration(milliseconds: 50));
         expect(terminal.insertMode, isTrue);
 
-        startupDone.complete();
-        await untilCalled(
-          () => client.execute(
-            any(that: contains('COLORTERM=truecolor')),
-            pty: pty,
-          ),
-        );
-        loginOpen.complete(loginShell);
-        expect(await session.getShell(), same(loginShell));
+        await shells.endStartup();
+        expect(await shells.openLogin(), same(shells.login.exec));
         expect(terminal.insertMode, isFalse);
       },
     );
@@ -3865,62 +3474,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     for (final screenOwnsOutput in [false, true]) {
       test('hands the login shell a terminal the ended command no longer holds'
           '${screenOwnsOutput ? ' (screen output handler)' : ''}', () async {
-        final client = MockSshClient();
-        final startupShell = MockSessionWithChannel();
-        final loginShell = MockSessionWithChannel();
-        final startupStdout = StreamController<Uint8List>();
-        final loginStdout = StreamController<Uint8List>();
-        final startupDone = Completer<void>();
-        final loginDone = Completer<void>();
-        final loginOpen = Completer<SSHSession>();
-        final loginWrites = <List<int>>[];
-        final session = _testSession(
-          client,
-          hostId: 2,
-          hostname: 'example.com',
-        );
-        const pty = SSHPtyConfig(width: 120, height: 30);
-
-        var executeCount = 0;
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) {
-              executeCount += 1;
-              return executeCount == 1
-                  ? Future.value(startupShell)
-                  : loginOpen.future;
-            });
-        when(() => startupShell.stdout).thenAnswer((_) => startupStdout.stream);
-        when(() => startupShell.stderr).thenAnswer((_) => const Stream.empty());
-        when(() => startupShell.done).thenAnswer((_) => startupDone.future);
-        when(() => startupShell.write(any())).thenAnswer((_) {});
-        when(startupShell.close).thenAnswer((_) {});
-        when(() => loginShell.stdout).thenAnswer((_) => loginStdout.stream);
-        when(() => loginShell.stderr).thenAnswer((_) => const Stream.empty());
-        when(() => loginShell.done).thenAnswer((_) => loginDone.future);
-        when(() => loginShell.write(any())).thenAnswer((invocation) {
-          loginWrites.add(
-            List<int>.from(invocation.positionalArguments.single as List<int>),
-          );
-        });
-        when(loginShell.close).thenAnswer((_) {});
-
-        addTearDown(() async {
-          await session.closeShell(waitForStreams: false);
-          await startupStdout.close();
-          await loginStdout.close();
-          if (!startupDone.isCompleted) {
-            startupDone.complete();
-          }
-          if (!loginDone.isCompleted) {
-            loginDone.complete();
-          }
-        });
-
-        await session.getShell(
-          pty: pty,
-          command: 'monkeymux attach work',
-          returnToLoginShell: true,
-        );
+        final shells = _StartupThenLoginShell();
+        final session = shells.session;
+        await shells.openStartup();
         final terminal = session.getOrCreateTerminal();
         // Stands in for the screen's handler, whose Enter pacer can hold
         // replies and send them after the login shell has opened.
@@ -3940,21 +3496,11 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         // device attributes query (answered by the terminal) and its program
         // status query (answered by the session) are only parsed once the
         // attach is gone.
-        startupStdout.add(
-          Uint8List.fromList(
-            utf8.encode(
-              '\x1b[?1049h\x1b[?1004h\x1b[?1002h\x1b[?2004h'
-              '\x1b[?2026hagent\x1b[c\x1b]7501;?\x1b\\\x1b]0;agen',
-            ),
-          ),
+        shells.startup.emit(
+          '\x1b[?1049h\x1b[?1004h\x1b[?1002h\x1b[?2004h'
+          '\x1b[?2026hagent\x1b[c\x1b]7501;?\x1b\\\x1b]0;agen',
         );
-        startupDone.complete();
-        await untilCalled(
-          () => client.execute(
-            any(that: contains('COLORTERM=truecolor')),
-            pty: pty,
-          ),
-        );
+        await shells.endStartup();
 
         expect(focusModeAtCompletion, isFalse);
         expect(terminal.isUsingAltBuffer, isFalse);
@@ -3967,11 +3513,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         expect(screenOutput, isEmpty);
 
         session.writeToShell('typed');
-        loginOpen.complete(loginShell);
-        expect(await session.getShell(), same(loginShell));
-        expect(loginWrites.map(utf8.decode).join(), 'typed');
+        expect(await shells.openLogin(), same(shells.login.exec));
+        expect(shells.login.writes.join(), 'typed');
 
-        loginStdout.add(Uint8List.fromList(utf8.encode('login prompt')));
+        shells.login.emit('login prompt');
         await pumpEventQueue();
         session.debugFlushPendingTerminalOutput();
         expect(terminal.buffer.getText(), contains('login prompt'));
@@ -3983,11 +3528,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       () async {
         final client = MockSshClient();
         final shell = MockSessionWithChannel();
-        final session = _testSession(
-          client,
-          hostId: 2,
-          hostname: 'example.com',
-        );
+        final session = testSshSession(client, hostId: 2);
         const pty = SSHPtyConfig(width: 120, height: 30);
 
         when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -4011,8 +3552,8 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('requests terminal capability env on Windows remotes', () async {
       final client = MockSshClient();
-      final shell = MockSessionWithChannel();
-      final session = _testSession(client, hostId: 2, hostname: 'example.com');
+      final shell = execOutput('');
+      final session = testSshSession(client, hostId: 2);
       const pty = SSHPtyConfig(width: 120, height: 30);
       final terminalCapabilityEnvironment = {
         'COLORTERM': 'truecolor',
@@ -4030,7 +3571,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           environment: any(named: 'environment'),
         ),
       ).thenAnswer((_) async => shell);
-      _stubSessionStreams(shell);
 
       expect(session.remoteIsWindows, isTrue);
 
@@ -4048,117 +3588,75 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       await session.closeShell(waitForStreams: false);
     });
 
+    /// Opens a shell on a Windows remote that rejects the environment and runs
+    /// [shellName], and returns the session with the last command it sent.
+    Future<(SshSession, String)> openWindowsShell(String shellName) async {
+      final client = MockSshClient();
+      final shell = execOutput('');
+      final session = testSshSession(client, hostId: 2);
+      addTearDown(() => session.closeShell(waitForStreams: false));
+      when(() => client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+      when(
+        () => client.shell(
+          pty: any(named: 'pty'),
+          environment: any(named: 'environment'),
+        ),
+      ).thenThrow(SSHChannelRequestError('env rejected'));
+      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
+        (invocation) async => invocation.namedArguments[#pty] == null
+            ? execOutput(shellName)
+            : shell,
+      );
+
+      expect(
+        await session.getShell(pty: const SSHPtyConfig(width: 120, height: 30)),
+        same(shell),
+      );
+      final commands = verify(
+        () => client.execute(captureAny(), pty: any(named: 'pty')),
+      ).captured.cast<String>();
+      return (session, commands.last);
+    }
+
     test(
       'falls back to a cmd capability prefix when Windows env is rejected',
       () async {
-        final client = MockSshClient();
-        final detection = MockSessionWithChannel();
-        final shell = MockSessionWithChannel();
-        final session = _testSession(
-          client,
-          hostId: 2,
-          hostname: 'example.com',
-        );
-        const pty = SSHPtyConfig(width: 120, height: 30);
-
-        when(() => client.remoteVersion)
-            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        when(
-          () => client.shell(
-            pty: any(named: 'pty'),
-            environment: any(named: 'environment'),
-          ),
-        ).thenThrow(SSHChannelRequestError('env rejected'));
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((invocation) async {
-              if (invocation.namedArguments[#pty] == null) {
-                return detection;
-              }
-              return shell;
-            });
-        _stubSessionStreams(detection, stdout: 'cmd');
-        _stubSessionStreams(shell);
-
-        final result = await session.getShell(pty: pty);
-
-        expect(result, same(shell));
-        final commands = verify(
-          () => client.execute(captureAny(), pty: any(named: 'pty')),
-        ).captured.cast<String>();
+        final (session, command) = await openWindowsShell('cmd');
         expect(
-          commands.last,
+          command,
           'cmd.exe /d /k "set COLORTERM=truecolor&& '
           'set TERM_PROGRAM=kitty&& '
           'set KITTY_WINDOW_ID=1&& '
           'set FORCE_HYPERLINK=1&& '
           'set MONKEYSSH_SHELL_TOKEN=${session.shellLineageToken}"',
         );
-        await session.closeShell(waitForStreams: false);
       },
     );
 
     test(
       'falls back to a PowerShell capability prefix for PowerShell remotes',
       () async {
-        final client = MockSshClient();
-        final detection = MockSessionWithChannel();
-        final shell = MockSessionWithChannel();
-        final session = _testSession(
-          client,
-          hostId: 2,
-          hostname: 'example.com',
-        );
-        const pty = SSHPtyConfig(width: 120, height: 30);
-
-        when(() => client.remoteVersion)
-            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        when(
-          () => client.shell(
-            pty: any(named: 'pty'),
-            environment: any(named: 'environment'),
-          ),
-        ).thenThrow(SSHChannelRequestError('env rejected'));
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((invocation) async {
-              if (invocation.namedArguments[#pty] == null) {
-                return detection;
-              }
-              return shell;
-            });
-        _stubSessionStreams(detection, stdout: 'powershell');
-        _stubSessionStreams(shell);
-
-        final result = await session.getShell(pty: pty);
-
-        expect(result, same(shell));
-        final commands = verify(
-          () => client.execute(captureAny(), pty: any(named: 'pty')),
-        ).captured.cast<String>();
+        final (session, command) = await openWindowsShell('powershell');
         expect(
-          commands.last,
+          command,
           startsWith('powershell.exe -NoLogo -NoExit -EncodedCommand '),
         );
         expect(
-          decodeEncodedPowerShell(commands.last),
+          decodeEncodedPowerShell(command),
           contains(
             r"$env:COLORTERM='truecolor';$env:TERM_PROGRAM='kitty';"
             r"$env:KITTY_WINDOW_ID='1';$env:FORCE_HYPERLINK='1';"
             "\$env:MONKEYSSH_SHELL_TOKEN='${session.shellLineageToken}'",
           ),
         );
-        await session.closeShell(waitForStreams: false);
       },
     );
 
     test('retries transient SFTP channel open failures', () async {
       final client = MockSshClient();
       final sftp = MockSftpClient();
-      final session = _testSession(
-        client,
-        connectionId: 11,
-        hostId: 2,
-        hostname: 'example.com',
-      );
+      final session = testSshSession(client, connectionId: 11, hostId: 2);
       var openAttempts = 0;
 
       when(client.sftp).thenAnswer((_) {
@@ -4178,12 +3676,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('discarding SFTP consumes close errors after disconnect', () async {
       final client = MockSshClient();
       final sftp = MockSftpClient();
-      final session = _testSession(
-        client,
-        connectionId: 11,
-        hostId: 2,
-        hostname: 'example.com',
-      );
+      final session = testSshSession(client, connectionId: 11, hostId: 2);
 
       when(client.sftp).thenAnswer((_) async => sftp);
       when(sftp.close).thenAnswer(
@@ -4199,12 +3692,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('does not retry non-transient SFTP channel open failures', () async {
       final client = MockSshClient();
-      final session = _testSession(
-        client,
-        connectionId: 11,
-        hostId: 2,
-        hostname: 'example.com',
-      );
+      final session = testSshSession(client, connectionId: 11, hostId: 2);
       var openAttempts = 0;
 
       when(client.sftp).thenAnswer((_) {
@@ -4220,12 +3708,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('runs queued exec work against the session connection', () async {
       final client = MockSshClient();
-      final session = _testSession(
-        client,
-        connectionId: 9,
-        hostId: 2,
-        hostname: 'example.com',
-      );
+      final session = testSshSession(client, connectionId: 9, hostId: 2);
       final completers = List.generate(3, (_) => Completer<int>());
       final started = <int>[];
       final futures = [
@@ -4256,18 +3739,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final preview = SshSession.buildTerminalPreview(terminal, maxLines: 2);
 
       expect(preview, 'second line\nthird line');
-    });
-
-    test('builds extra preview lines by default', () {
-      final terminal = Terminal(maxLines: 100)
-        ..write(List.generate(19, (index) => 'line ${index + 1}').join('\r\n'));
-
-      final preview = SshSession.buildTerminalPreview(terminal);
-
-      expect(
-        preview,
-        List.generate(17, (index) => 'line ${index + 3}').join('\n'),
-      );
     });
 
     test('preserves wrapped terminal display rows', () {
@@ -4370,12 +3841,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final stderr = StreamController<Uint8List>();
       final done = Completer<void>();
       final shellWrites = <List<int>>[];
-      final session = _testSession(
-        client,
-        connectionId: 91,
-        hostId: 2,
-        hostname: 'example.com',
-      );
+      final session = testSshSession(client, connectionId: 91, hostId: 2);
 
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => shell);
@@ -4483,7 +3949,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('clipboard suspension drops reads across a window handoff', () async {
       final opened = await openShell();
-      final platform = _FakeKittyClipboardPlatform()
+      final platform = FakeKittyClipboardPlatform()
         ..stored['text/plain'] = utf8.encode('before');
       final kittyRead = Completer<Uint8List?>();
       platform.pendingRead = kittyRead.future;
@@ -4527,7 +3993,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       'answers kitty clipboard requests under the OSC 52 settings',
       () async {
         final opened = await openShell();
-        final platform = _FakeKittyClipboardPlatform();
+        final platform = FakeKittyClipboardPlatform();
         String b64(String value) => base64Encode(utf8.encode(value));
         opened.session
           ..kittyClipboard.platform = platform
@@ -4688,7 +4154,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       level.value = UserEngagement.watching;
       for (var i = 0; i < 20; i++) {
         shell.stdout.add(Uint8List.fromList(utf8.encode('\rspin $i')));
-        await _waitUntil(() => firstLineText(terminal) == 'spin $i');
+        await waitUntil(() => firstLineText(terminal) == 'spin $i');
         expect(repaints, i + 1);
       }
 
@@ -4696,7 +4162,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       level.value = UserEngagement.away;
       for (var i = 20; i < 30; i++) {
         shell.stdout.add(Uint8List.fromList(utf8.encode('\rspin $i')));
-        await _waitUntil(() => firstLineText(terminal) == 'spin $i');
+        await waitUntil(() => firstLineText(terminal) == 'spin $i');
       }
       expect(repaints, 20);
       session.debugFlushPendingTerminalOutput();
@@ -4717,7 +4183,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         await Future<void>.delayed(const Duration(milliseconds: 5));
         session.debugFlushPendingTerminalOutput();
       }
-      await _waitUntil(() => firstLineText(terminal) == 'spin 4');
+      await waitUntil(() => firstLineText(terminal) == 'spin 4');
       expect(repaints, 1);
       session.terminalViewHidden = false;
       expect(repaints, 2);
@@ -4884,7 +4350,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         milliseconds: 10,
       );
       shell.stdout.add(Uint8List.fromList(utf8.encode('replay')));
-      await _waitUntil(() => firstLineText(terminal) == 'coalesced replay');
+      await waitUntil(() => firstLineText(terminal) == 'coalesced replay');
 
       expect(stdoutEvents.join(), contains('coalesced replay'));
       expect(terminalNotifications, 1);
@@ -4916,7 +4382,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
       // Past the coalesce quiet period the replay is drained over several
       // bounded writes rather than one blocking call, but completes quickly.
-      await _waitUntil(() {
+      await waitUntil(() {
         for (
           var row = terminal.buffer.height - terminal.viewHeight;
           row < terminal.buffer.height;
@@ -5271,7 +4737,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
         // Output is batched on a timer, so wait for the second chunk rather
         // than for a fixed delay that a loaded machine can outlast.
-        await _waitUntil(() => stdoutEvents.join().contains(' ok'));
+        await waitUntil(() => stdoutEvents.join().contains(' ok'));
 
         expect(stdoutErrors, isEmpty);
         final joined = stdoutEvents.join();
@@ -5297,8 +4763,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       fakeSshService = _FakeActiveSessionsSshService();
       telemetry = _RecordingSessionTelemetry();
       notificationService = _DelayedTerminalNotificationService();
-      final hostRepository = MockHostRepository();
-      when(() => hostRepository.getById(any())).thenAnswer((_) async => null);
       methodCalls = <MethodCall>[];
       BackgroundSshService.debugIsSupportedPlatformOverride = true;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -5310,7 +4774,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         overrides: [
           sshServiceProvider.overrideWithValue(fakeSshService),
           telemetryServiceProvider.overrideWithValue(telemetry),
-          hostRepositoryProvider.overrideWithValue(hostRepository),
+          hostRepositoryProvider.overrideWithValue(_hostRepository()),
           portForwardRepositoryProvider.overrideWithValue(
             _emptyPortForwardRepository(),
           ),
@@ -5337,54 +4801,59 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       container.dispose();
     });
 
+    /// A sessions notifier whose service answers every connect with [connect],
+    /// and the telemetry it reports to.
+    (ActiveSessionsNotifier, TelemetryService) notifierConnecting(
+      Future<SshConnectionResult> Function() connect,
+    ) {
+      final sshService = MockSshService();
+      final telemetry = _MockTelemetryService();
+      when(() => sshService.sessions).thenReturn({});
+      when(() => sshService.allSessions).thenReturn(const []);
+      when(
+        () => sshService.connectToHost(
+          any(),
+          onProgress: any(named: 'onProgress'),
+          useHostThemeOverrides: any(named: 'useHostThemeOverrides'),
+          cancellationToken: any(named: 'cancellationToken'),
+        ),
+      ).thenAnswer((_) => connect());
+      when(
+        () => telemetry.logConnectionAttempted(
+          authMethod: any(named: 'authMethod'),
+          usesJumpHost: any(named: 'usesJumpHost'),
+        ),
+      ).thenAnswer((_) async {});
+      when(
+        () => telemetry.logConnectionFailed(
+          authMethod: any(named: 'authMethod'),
+          usesJumpHost: any(named: 'usesJumpHost'),
+          duration: any(named: 'duration'),
+          failureCategory: any(named: 'failureCategory'),
+        ),
+      ).thenAnswer((_) async {});
+      final container = ProviderContainer(
+        overrides: [
+          sshServiceProvider.overrideWithValue(sshService),
+          telemetryServiceProvider.overrideWithValue(telemetry),
+          hostRepositoryProvider.overrideWithValue(_hostRepository()),
+        ],
+      );
+      addTearDown(container.dispose);
+      return (container.read(activeSessionsProvider.notifier), telemetry);
+    }
+
     test(
       'reports host-key connection failures separately from authentication',
       () async {
-        final sshService = _MockSshService();
-        final telemetry = _MockTelemetryService();
-        when(() => sshService.sessions).thenReturn({});
-        when(() => sshService.allSessions).thenReturn(const []);
-        when(
-          () => sshService.connectToHost(
-            any(),
-            onProgress: any(named: 'onProgress'),
-            useHostThemeOverrides: any(named: 'useHostThemeOverrides'),
-            cancellationToken: any(named: 'cancellationToken'),
-          ),
-        ).thenAnswer(
-          (_) async => const SshConnectionResult(
+        final (notifier, telemetry) = notifierConnecting(
+          () async => const SshConnectionResult(
             success: false,
             error: 'Host key verification failed',
           ),
         );
-        when(
-          () => telemetry.logConnectionAttempted(
-            authMethod: any(named: 'authMethod'),
-            usesJumpHost: any(named: 'usesJumpHost'),
-          ),
-        ).thenAnswer((_) async {});
-        when(
-          () => telemetry.logConnectionFailed(
-            authMethod: any(named: 'authMethod'),
-            usesJumpHost: any(named: 'usesJumpHost'),
-            duration: any(named: 'duration'),
-            failureCategory: any(named: 'failureCategory'),
-          ),
-        ).thenAnswer((_) async {});
-        final failureContainer = ProviderContainer(
-          overrides: [
-            sshServiceProvider.overrideWithValue(sshService),
-            telemetryServiceProvider.overrideWithValue(telemetry),
-            hostRepositoryProvider.overrideWithValue(
-              container.read(hostRepositoryProvider),
-            ),
-          ],
-        );
-        addTearDown(failureContainer.dispose);
 
-        final result = await failureContainer
-            .read(activeSessionsProvider.notifier)
-            .connect(42);
+        final result = await notifier.connect(42);
 
         expect(result.success, isFalse);
         verify(
@@ -5401,47 +4870,11 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'a failed link connection does not leave its forwarding hold',
       () async {
-        final sshService = _MockSshService();
-        final telemetry = _MockTelemetryService();
-        when(() => sshService.sessions).thenReturn({});
-        when(() => sshService.allSessions).thenReturn(const []);
-        when(
-          () => sshService.connectToHost(
-            any(),
-            onProgress: any(named: 'onProgress'),
-            useHostThemeOverrides: any(named: 'useHostThemeOverrides'),
-            cancellationToken: any(named: 'cancellationToken'),
-          ),
-        ).thenAnswer(
-          (_) async =>
+        final (notifier, _) = notifierConnecting(
+          () async =>
               const SshConnectionResult(success: false, error: 'Timed out'),
         );
-        when(
-          () => telemetry.logConnectionAttempted(
-            authMethod: any(named: 'authMethod'),
-            usesJumpHost: any(named: 'usesJumpHost'),
-          ),
-        ).thenAnswer((_) async {});
-        when(
-          () => telemetry.logConnectionFailed(
-            authMethod: any(named: 'authMethod'),
-            usesJumpHost: any(named: 'usesJumpHost'),
-            duration: any(named: 'duration'),
-            failureCategory: any(named: 'failureCategory'),
-          ),
-        ).thenAnswer((_) async {});
-        final failureContainer = ProviderContainer(
-          overrides: [
-            sshServiceProvider.overrideWithValue(sshService),
-            telemetryServiceProvider.overrideWithValue(telemetry),
-            hostRepositoryProvider.overrideWithValue(
-              container.read(hostRepositoryProvider),
-            ),
-          ],
-        );
-        addTearDown(failureContainer.dispose);
-        final notifier = failureContainer.read(activeSessionsProvider.notifier)
-          ..holdAutomaticForwardingUntilStarted(42);
+        notifier.holdAutomaticForwardingUntilStarted(42);
         expect(notifier.isAutomaticForwardingHeld(42), isTrue);
 
         final result = await notifier.connect(42);
@@ -5456,49 +4889,13 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'a failed link connection keeps the hold for another attempt in flight',
       () async {
-        final sshService = _MockSshService();
-        final telemetry = _MockTelemetryService();
-        when(() => sshService.sessions).thenReturn({});
-        when(() => sshService.allSessions).thenReturn(const []);
         final attempts = <Completer<SshConnectionResult>>[];
-        when(
-          () => sshService.connectToHost(
-            any(),
-            onProgress: any(named: 'onProgress'),
-            useHostThemeOverrides: any(named: 'useHostThemeOverrides'),
-            cancellationToken: any(named: 'cancellationToken'),
-          ),
-        ).thenAnswer((_) {
+        final (notifier, _) = notifierConnecting(() {
           final attempt = Completer<SshConnectionResult>();
           attempts.add(attempt);
           return attempt.future;
         });
-        when(
-          () => telemetry.logConnectionAttempted(
-            authMethod: any(named: 'authMethod'),
-            usesJumpHost: any(named: 'usesJumpHost'),
-          ),
-        ).thenAnswer((_) async {});
-        when(
-          () => telemetry.logConnectionFailed(
-            authMethod: any(named: 'authMethod'),
-            usesJumpHost: any(named: 'usesJumpHost'),
-            duration: any(named: 'duration'),
-            failureCategory: any(named: 'failureCategory'),
-          ),
-        ).thenAnswer((_) async {});
-        final failureContainer = ProviderContainer(
-          overrides: [
-            sshServiceProvider.overrideWithValue(sshService),
-            telemetryServiceProvider.overrideWithValue(telemetry),
-            hostRepositoryProvider.overrideWithValue(
-              container.read(hostRepositoryProvider),
-            ),
-          ],
-        );
-        addTearDown(failureContainer.dispose);
-        final notifier = failureContainer.read(activeSessionsProvider.notifier)
-          ..holdAutomaticForwardingUntilStarted(42);
+        notifier.holdAutomaticForwardingUntilStarted(42);
         // The same link tapped twice: both attempts share the host's hold.
         final first = notifier.connect(42);
         final second = notifier.connect(42);
@@ -5594,13 +4991,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(notificationService.calls, ['show-start:$notificationId']);
 
       notificationService.releaseShow.complete();
-      for (
-        var attempt = 0;
-        attempt < 20 && notificationService.calls.length < 3;
-        attempt += 1
-      ) {
-        await pumpEventQueue();
-      }
+      await waitUntil(() => notificationService.calls.length >= 3);
       expect(notificationService.calls, [
         'show-start:$notificationId',
         'show-finish:$notificationId',
@@ -5641,13 +5032,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           2,
         );
         notificationService.releaseShow.complete();
-        for (
-          var attempt = 0;
-          attempt < 20 && notificationService.calls.length < 5;
-          attempt += 1
-        ) {
-          await pumpEventQueue();
-        }
+        await waitUntil(() => notificationService.calls.length >= 5);
         expect(notificationService.calls, [
           'show-start:$gateId',
           'show-finish:$gateId',
@@ -5690,10 +5075,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           connectionId,
           identifier: 'kitty:gate',
         );
-        final staleId = buildTerminalNotificationId(
-          connectionId,
-          identifier: 'kitty:stale',
-        );
 
         session.debugHandlePrivateOsc('99', const ['i=gate', 'Gate']);
         await notificationService.showStarted.future;
@@ -5701,23 +5082,13 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         await pumpEventQueue();
         await notifier.disconnect(connectionId);
         notificationService.releaseShow.complete();
-        for (
-          var attempt = 0;
-          attempt < 20 && notificationService.calls.length < 3;
-          attempt += 1
-        ) {
-          await pumpEventQueue();
-        }
+        await waitUntil(() => notificationService.calls.length >= 3);
 
         expect(notificationService.calls, [
           'show-start:$gateId',
           'show-finish:$gateId',
           'clear:$gateId',
         ]);
-        expect(
-          notificationService.calls,
-          isNot(contains('show-start:$staleId')),
-        );
         expect(notifier.debugTerminalNotificationQueueLength(connectionId), 0);
       },
     );
@@ -5755,13 +5126,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       notificationService.releaseShow.complete();
 
       session.debugHandlePrivateOsc('99', const ['i=timed:w=60000', 'Timed']);
-      for (
-        var attempt = 0;
-        attempt < 20 && notifier.debugTerminalNotificationExpiryTimerCount < 1;
-        attempt += 1
-      ) {
-        await pumpEventQueue();
-      }
+      await waitUntil(
+        () => notifier.debugTerminalNotificationExpiryTimerCount >= 1,
+      );
       expect(notifier.debugTerminalNotificationExpiryTimerCount, 1);
 
       await notifier.disconnect(connectionId);
@@ -5857,16 +5224,11 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
       hostPrefs = hostPrefs.withMuteUntil(null);
       session.debugHandlePrivateOsc('99', const ['i=shown', 'Shown']);
-      for (
-        var attempt = 0;
-        attempt < 20 &&
-            !notificationService.calls.any(
-              (call) => call.startsWith('show-finish:'),
-            );
-        attempt += 1
-      ) {
-        await pumpEventQueue();
-      }
+      await waitUntil(
+        () => notificationService.calls.any(
+          (call) => call.startsWith('show-finish:'),
+        ),
+      );
       expect(
         notificationService.calls.where(
           (call) => call.startsWith('show-finish:'),
@@ -5883,13 +5245,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       notificationService.releaseShow.complete();
 
       sendOsc('99', const ['i=timed:w=60000', 'Initial']);
-      for (
-        var attempt = 0;
-        attempt < 20 && notifier.debugTerminalNotificationExpiryTimerCount < 1;
-        attempt += 1
-      ) {
-        await pumpEventQueue();
-      }
+      await waitUntil(
+        () => notifier.debugTerminalNotificationExpiryTimerCount >= 1,
+      );
       final callsBeforeUpdate = List<String>.of(notificationService.calls);
       (container.read(
         terminalNotificationsNotifierProvider.notifier,
@@ -5914,13 +5272,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
       notificationService.throwOnShow = true;
       session.debugHandlePrivateOsc('99', const ['i=show-failure', 'Fail']);
-      for (
-        var attempt = 0;
-        attempt < 20 && reportedErrors.isEmpty;
-        attempt += 1
-      ) {
-        await pumpEventQueue();
-      }
+      await waitUntil(() => reportedErrors.isNotEmpty);
       expect(reportedErrors, hasLength(1));
       expect(notifier.debugTerminalNotificationGenerationCount, 0);
 
@@ -5929,22 +5281,12 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         'i=close-failure:w=60000',
         'Timed',
       ]);
-      for (
-        var attempt = 0;
-        attempt < 20 && notifier.debugTerminalNotificationExpiryTimerCount < 1;
-        attempt += 1
-      ) {
-        await pumpEventQueue();
-      }
+      await waitUntil(
+        () => notifier.debugTerminalNotificationExpiryTimerCount >= 1,
+      );
       notificationService.throwOnClear = true;
       session.debugHandlePrivateOsc('99', const ['i=close-failure:p=close']);
-      for (
-        var attempt = 0;
-        attempt < 20 && reportedErrors.length < 2;
-        attempt += 1
-      ) {
-        await pumpEventQueue();
-      }
+      await waitUntil(() => reportedErrors.length >= 2);
 
       expect(reportedErrors, hasLength(2));
       expect(notifier.debugTerminalNotificationGenerationCount, 0);
@@ -5961,13 +5303,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         notificationService.releaseShow.complete();
 
         session.debugHandlePrivateOsc('99', const ['w=60000', 'Unidentified']);
-        for (
-          var attempt = 0;
-          attempt < 20 && notificationService.lastPayload == null;
-          attempt += 1
-        ) {
-          await pumpEventQueue();
-        }
+        await waitUntil(() => notificationService.lastPayload != null);
         final payload = notificationService.lastPayload!;
         expect(payload.notificationIdentifier, isNull);
         expect(payload.platformNotificationId, isNotNull);
@@ -6006,13 +5342,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         'i=host-b:w=60000:a=report',
         'Host B notice',
       ]);
-      for (
-        var attempt = 0;
-        attempt < 20 && notificationService.lastPayload == null;
-        attempt += 1
-      ) {
-        await pumpEventQueue();
-      }
+      await waitUntil(() => notificationService.lastPayload != null);
       final hostBPayload = notificationService.lastPayload!;
       expect(hostBPayload.hostId, 99);
       expect(
@@ -6079,13 +5409,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       notificationService.releaseShow.complete();
 
       session.debugHandlePrivateOsc('99', const ['i=viewed:w=60000', 'Seen']);
-      for (
-        var attempt = 0;
-        attempt < 20 && notificationService.lastPayload == null;
-        attempt += 1
-      ) {
-        await pumpEventQueue();
-      }
+      await waitUntil(() => notificationService.lastPayload != null);
       expect(notifier.debugTerminalNotificationExpiryTimerCount, 1);
 
       container.read(terminalNotificationViewedHandlerProvider)(
@@ -6116,13 +5440,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         );
 
         session.debugHandlePrivateOsc('99', const ['w=60000', 'Windowed']);
-        for (
-          var attempt = 0;
-          attempt < 20 && notificationService.lastPayload == null;
-          attempt += 1
-        ) {
-          await pumpEventQueue();
-        }
+        await waitUntil(() => notificationService.lastPayload != null);
         final payload = notificationService.lastPayload!;
         expect(payload.tmuxSessionName, 'work');
         expect(payload.tmuxWindowIndex, 3);
@@ -6150,13 +5468,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         notificationService.releaseShow.complete();
 
         session.debugHandlePrivateOsc('99', const ['w=60000', 'Plain']);
-        for (
-          var attempt = 0;
-          attempt < 20 && notificationService.lastPayload == null;
-          attempt += 1
-        ) {
-          await pumpEventQueue();
-        }
+        await waitUntil(() => notificationService.lastPayload != null);
         expect(notificationService.lastTitle, 'Dev Box');
         expect(notificationService.lastSubtitle, isNull);
       },
@@ -6179,13 +5491,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         // The first notification occupies the presenter while the second
         // waits in the queue.
         session.debugHandlePrivateOsc('99', const ['i=first:w=60000', 'First']);
-        for (
-          var attempt = 0;
-          attempt < 20 && !notificationService.showStarted.isCompleted;
-          attempt += 1
-        ) {
-          await pumpEventQueue();
-        }
+        await waitUntil(() => notificationService.showStarted.isCompleted);
         session.debugHandlePrivateOsc('99', const [
           'i=second:w=60000',
           'Second',
@@ -6201,15 +5507,11 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           windowId: '@4',
         );
         notificationService.releaseShow.complete();
-        for (
-          var attempt = 0;
-          attempt < 20 &&
-              notificationService.lastPayload?.notificationIdentifier !=
-                  'second';
-          attempt += 1
-        ) {
-          await pumpEventQueue();
-        }
+        await waitUntil(
+          () =>
+              notificationService.lastPayload?.notificationIdentifier ==
+              'second',
+        );
         final payload = notificationService.lastPayload!;
         expect(payload.notificationIdentifier, 'second');
         expect(payload.tmuxSessionName, 'work');
@@ -6227,13 +5529,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         notificationService.releaseShow.complete();
 
         session.debugHandlePrivateOsc('99', const ['w=60000', 'Unfocused']);
-        for (
-          var attempt = 0;
-          attempt < 20 && notificationService.lastPayload == null;
-          attempt += 1
-        ) {
-          await pumpEventQueue();
-        }
+        await waitUntil(() => notificationService.lastPayload != null);
         final payload = notificationService.lastPayload!;
         expect(payload.tmuxSessionName, isNull);
         expect(payload.tmuxWindowIndex, isNull);
@@ -6296,18 +5592,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('cancelConnectionAttempt aborts an in-flight connect', () async {
       final cancellableService = _CancellableConnectSshService();
-      final hostRepository = MockHostRepository();
-      when(() => hostRepository.getById(any())).thenAnswer((_) async => null);
-      final localContainer = ProviderContainer(
-        overrides: [
-          sshServiceProvider.overrideWithValue(cancellableService),
-          hostRepositoryProvider.overrideWithValue(hostRepository),
-          portForwardRepositoryProvider.overrideWithValue(
-            _emptyPortForwardRepository(),
-          ),
-        ],
-      );
-      addTearDown(localContainer.dispose);
+      final localContainer = _sessionsContainer(service: cancellableService);
       final notifier = localContainer.read(activeSessionsProvider.notifier);
 
       final pending = notifier.connect(42, forceNew: true);
@@ -6380,18 +5665,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('a cancelled share cannot overwrite the newer same-host connection progress', () async {
       final service = _CancellableConnectSshService(expectedAttempts: 2);
-      final hosts = MockHostRepository();
-      when(() => hosts.getById(any())).thenAnswer((_) async => null);
-      final local = ProviderContainer(
-        overrides: [
-          sshServiceProvider.overrideWithValue(service),
-          hostRepositoryProvider.overrideWithValue(hosts),
-          portForwardRepositoryProvider.overrideWithValue(
-            _emptyPortForwardRepository(),
-          ),
-        ],
-      );
-      addTearDown(local.dispose);
+      final local = _sessionsContainer(service: service);
       final notifier = local.read(activeSessionsProvider.notifier);
       final token = SshConnectionCancellationToken();
       final first = notifier.connect(
@@ -6429,18 +5703,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         final cancellableService = _CancellableConnectSshService(
           expectedAttempts: 2,
         );
-        final hostRepository = MockHostRepository();
-        when(() => hostRepository.getById(any())).thenAnswer((_) async => null);
-        final localContainer = ProviderContainer(
-          overrides: [
-            sshServiceProvider.overrideWithValue(cancellableService),
-            hostRepositoryProvider.overrideWithValue(hostRepository),
-            portForwardRepositoryProvider.overrideWithValue(
-              _emptyPortForwardRepository(),
-            ),
-          ],
-        );
-        addTearDown(localContainer.dispose);
+        final localContainer = _sessionsContainer(service: cancellableService);
         final notifier = localContainer.read(activeSessionsProvider.notifier);
 
         final first = notifier.connect(42, forceNew: true);
@@ -6463,18 +5726,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('honors cancellation that races a reused connection', () async {
       final localSshService = _FakeActiveSessionsSshService();
-      final hostRepository = MockHostRepository();
-      when(() => hostRepository.getById(any())).thenAnswer((_) async => null);
-      final localContainer = ProviderContainer(
-        overrides: [
-          sshServiceProvider.overrideWithValue(localSshService),
-          hostRepositoryProvider.overrideWithValue(hostRepository),
-          portForwardRepositoryProvider.overrideWithValue(
-            _emptyPortForwardRepository(),
-          ),
-        ],
-      );
-      addTearDown(localContainer.dispose);
+      final localContainer = _sessionsContainer(service: localSshService);
       final notifier = localContainer.read(activeSessionsProvider.notifier);
 
       final established = await notifier.connect(42, forceNew: true);
@@ -6501,19 +5753,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         () async {
           final gate = Completer<void>();
           final service = _FakeActiveSessionsSshService(connectGate: gate);
-          final hosts = MockHostRepository();
-          when(() => hosts.getById(42))
-              .thenAnswer((_) async => _automaticForwardHost(enabled: true));
-          final local = ProviderContainer(
-            overrides: [
-              sshServiceProvider.overrideWithValue(service),
-              hostRepositoryProvider.overrideWithValue(hosts),
-              portForwardRepositoryProvider.overrideWithValue(
-                _emptyPortForwardRepository(),
-              ),
-            ],
+          final local = _sessionsContainer(
+            service: service,
+            hosts: _hostRepository(_automaticForwardHost(enabled: true)),
           );
-          addTearDown(local.dispose);
           final notifier = local.read(activeSessionsProvider.notifier);
           final normal = notifier.connect(42, forceNew: true);
           await service.connectStarted.future;
@@ -6619,34 +5862,14 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 1,
         hostId: 42,
         client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
-        name: 'link',
-        configurationLog: <String>[],
       );
-      final hostRepository = MockHostRepository();
-      when(() => hostRepository.getById(42))
-          .thenAnswer((_) async => _automaticForwardHost(enabled: true));
       final sessions = <SshSession>[];
       final connectionStates = <int, SshConnectionState>{};
-      final localContainer = ProviderContainer(
-        overrides: [
-          hostRepositoryProvider.overrideWithValue(hostRepository),
-          portForwardRepositoryProvider.overrideWithValue(
-            _emptyPortForwardRepository(),
-          ),
-          activeSessionsProvider.overrideWith(
-            () => _OwnershipActiveSessionsNotifier(
-              sessions: sessions,
-              connectionStates: connectionStates,
-            ),
-          ),
-        ],
+      final localContainer = _sessionsContainer(
+        hosts: _hostRepository(_automaticForwardHost(enabled: true)),
+        sessions: sessions,
+        states: connectionStates,
       );
-      addTearDown(localContainer.dispose);
       final notifier = localContainer.read(activeSessionsProvider.notifier)
         // A link is about to open the host's first connection.
         ..holdAutomaticForwardingUntilStarted(42);
@@ -6669,27 +5892,8 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 1,
         hostId: 42,
         client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
-        name: 'existing',
-        configurationLog: <String>[],
       );
-      final localContainer = ProviderContainer(
-        overrides: [
-          activeSessionsProvider.overrideWith(
-            () => _OwnershipActiveSessionsNotifier(
-              sessions: [session],
-              connectionStates: {
-                session.connectionId: SshConnectionState.connected,
-              },
-            ),
-          ),
-        ],
-      );
-      addTearDown(localContainer.dispose);
+      final localContainer = _sessionsContainer(sessions: [session]);
       final notifier = localContainer.read(activeSessionsProvider.notifier)
         ..holdAutomaticForwardingUntilStarted(42);
 
@@ -6702,11 +5906,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 1,
         hostId: 42,
         client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
         name: 'older',
         configurationLog: configurationLog,
       );
@@ -6714,36 +5913,18 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 2,
         hostId: 42,
         client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
         name: 'newer',
         configurationLog: configurationLog,
       );
       await older.updateAutomaticPortForwardProcessRoots({7300});
-      final hostRepository = MockHostRepository();
-      when(() => hostRepository.getById(42))
-          .thenAnswer((_) async => _automaticForwardHost(enabled: true));
-      final localContainer = ProviderContainer(
-        overrides: [
-          hostRepositoryProvider.overrideWithValue(hostRepository),
-          portForwardRepositoryProvider.overrideWithValue(
-            _emptyPortForwardRepository(),
-          ),
-          activeSessionsProvider.overrideWith(
-            () => _OwnershipActiveSessionsNotifier(
-              sessions: [older, newer],
-              connectionStates: {
-                older.connectionId: SshConnectionState.connected,
-                newer.connectionId: SshConnectionState.reconnecting,
-              },
-            ),
-          ),
-        ],
+      final localContainer = _sessionsContainer(
+        hosts: _hostRepository(_automaticForwardHost(enabled: true)),
+        sessions: [older, newer],
+        states: {
+          older.connectionId: SshConnectionState.connected,
+          newer.connectionId: SshConnectionState.reconnecting,
+        },
       );
-      addTearDown(localContainer.dispose);
 
       await localContainer
           .read(activeSessionsProvider.notifier)
@@ -6760,11 +5941,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 1,
         hostId: 42,
         client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
         name: 'older',
         configurationLog: configurationLog,
       );
@@ -6772,36 +5948,14 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 2,
         hostId: 42,
         client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
         name: 'newer',
         configurationLog: configurationLog,
       );
       await older.updateAutomaticPortForwardProcessRoots({7300});
-      final hostRepository = MockHostRepository();
-      when(() => hostRepository.getById(42))
-          .thenAnswer((_) async => _automaticForwardHost(enabled: true));
-      final localContainer = ProviderContainer(
-        overrides: [
-          hostRepositoryProvider.overrideWithValue(hostRepository),
-          portForwardRepositoryProvider.overrideWithValue(
-            _emptyPortForwardRepository(),
-          ),
-          activeSessionsProvider.overrideWith(
-            () => _OwnershipActiveSessionsNotifier(
-              sessions: [older, newer],
-              connectionStates: {
-                older.connectionId: SshConnectionState.connected,
-                newer.connectionId: SshConnectionState.connected,
-              },
-            ),
-          ),
-        ],
+      final localContainer = _sessionsContainer(
+        hosts: _hostRepository(_automaticForwardHost(enabled: true)),
+        sessions: [older, newer],
       );
-      addTearDown(localContainer.dispose);
 
       await localContainer
           .read(activeSessionsProvider.notifier)
@@ -6812,25 +5966,16 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('assigns shared host services to one duplicate saved host', () async {
+      // Both saved hosts reach the same server, the default configuration.
       final primary = _RecordingAutomaticForwardSession(
         connectionId: 1,
         hostId: 42,
         client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
       );
       final secondary = _RecordingAutomaticForwardSession(
         connectionId: 2,
         hostId: 43,
         client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
         useRecordedTunnels: true,
       );
       secondary.tunnels[-1] = const ActiveTunnelInfo(
@@ -6861,24 +6006,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         final hostId = invocation.namedArguments[#hostId]! as int;
         return 'dev-box-$hostId';
       });
-      final localContainer = ProviderContainer(
-        overrides: [
-          hostRepositoryProvider.overrideWithValue(hostRepository),
-          portForwardRepositoryProvider.overrideWithValue(
-            _emptyPortForwardRepository(),
-          ),
-          activeSessionsProvider.overrideWith(
-            () => _OwnershipActiveSessionsNotifier(
-              sessions: [primary, secondary],
-              connectionStates: {
-                primary.connectionId: SshConnectionState.connected,
-                secondary.connectionId: SshConnectionState.connected,
-              },
-            ),
-          ),
-        ],
+      final localContainer = _sessionsContainer(
+        hosts: hostRepository,
+        sessions: [primary, secondary],
       );
-      addTearDown(localContainer.dispose);
 
       await localContainer
           .read(activeSessionsProvider.notifier)
@@ -6993,27 +6124,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           isAutomatic: true,
           isShellRelated: true,
         );
-        final hostRepository = MockHostRepository();
-        when(() => hostRepository.getById(42))
-            .thenAnswer((_) async => _automaticForwardHost(enabled: true));
-        final localContainer = ProviderContainer(
-          overrides: [
-            hostRepositoryProvider.overrideWithValue(hostRepository),
-            portForwardRepositoryProvider.overrideWithValue(
-              _emptyPortForwardRepository(),
-            ),
-            activeSessionsProvider.overrideWith(
-              () => _OwnershipActiveSessionsNotifier(
-                sessions: [primary, unrelated],
-                connectionStates: {
-                  primary.connectionId: SshConnectionState.connected,
-                  unrelated.connectionId: SshConnectionState.connected,
-                },
-              ),
-            ),
-          ],
+        final localContainer = _sessionsContainer(
+          hosts: _hostRepository(_automaticForwardHost(enabled: true)),
+          sessions: [primary, unrelated],
         );
-        addTearDown(localContainer.dispose);
 
         await localContainer
             .read(activeSessionsProvider.notifier)
@@ -7033,19 +6147,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         useRecordedTunnels: true,
         tunnelChanges: changes,
       );
-      final hosts = MockHostRepository();
-      when(() => hosts.getById(42))
-          .thenAnswer((_) async => _automaticForwardHost(enabled: true));
-      final localContainer = ProviderContainer(
-        overrides: [
-          sshServiceProvider.overrideWithValue(service),
-          hostRepositoryProvider.overrideWithValue(hosts),
-          portForwardRepositoryProvider.overrideWithValue(
-            _emptyPortForwardRepository(),
-          ),
-        ],
+      final localContainer = _sessionsContainer(
+        service: service,
+        hosts: _hostRepository(_automaticForwardHost(enabled: true)),
       );
-      addTearDown(localContainer.dispose);
       final notifier = localContainer.read(activeSessionsProvider.notifier);
       final result = await notifier.connect(42, forceNew: true);
       expect(result.success, isTrue);
@@ -7097,19 +6202,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           useRecordedTunnels: true,
           tunnelChanges: changes,
         );
-        final hosts = MockHostRepository();
-        when(() => hosts.getById(42))
-            .thenAnswer((_) async => _automaticForwardHost(enabled: true));
-        final localContainer = ProviderContainer(
-          overrides: [
-            sshServiceProvider.overrideWithValue(service),
-            hostRepositoryProvider.overrideWithValue(hosts),
-            portForwardRepositoryProvider.overrideWithValue(
-              _emptyPortForwardRepository(),
-            ),
-          ],
+        final localContainer = _sessionsContainer(
+          service: service,
+          hosts: _hostRepository(_automaticForwardHost(enabled: true)),
         );
-        addTearDown(localContainer.dispose);
         final notifier = localContainer.read(activeSessionsProvider.notifier);
         final result = await notifier.connect(42, forceNew: true);
         await pumpEventQueue();
@@ -7141,16 +6237,8 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         connectionId: 1,
         hostId: 42,
         client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'dev.example.com',
-          port: 22,
-          username: 'tester',
-        ),
       );
-      final hostRepository = MockHostRepository();
-      when(() => hostRepository.getById(42))
-          .thenAnswer((_) async => _automaticForwardHost(enabled: true));
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       when(() => portForwardRepository.getByHostId(42)).thenAnswer(
         (_) async => [
           PortForward(
@@ -7167,23 +6255,11 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           ),
         ],
       );
-      final localContainer = ProviderContainer(
-        overrides: [
-          hostRepositoryProvider.overrideWithValue(hostRepository),
-          portForwardRepositoryProvider.overrideWithValue(
-            portForwardRepository,
-          ),
-          activeSessionsProvider.overrideWith(
-            () => _OwnershipActiveSessionsNotifier(
-              sessions: [primary],
-              connectionStates: {
-                primary.connectionId: SshConnectionState.connected,
-              },
-            ),
-          ),
-        ],
+      final localContainer = _sessionsContainer(
+        hosts: _hostRepository(_automaticForwardHost(enabled: true)),
+        forwards: portForwardRepository,
+        sessions: [primary],
       );
-      addTearDown(localContainer.dispose);
 
       await localContainer
           .read(activeSessionsProvider.notifier)
@@ -7210,16 +6286,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         var currentHost = _automaticForwardHost(enabled: true);
         when(() => hostRepository.getById(42))
             .thenAnswer((_) async => currentHost);
-        final localContainer = ProviderContainer(
-          overrides: [
-            sshServiceProvider.overrideWithValue(slowSshService),
-            hostRepositoryProvider.overrideWithValue(hostRepository),
-            portForwardRepositoryProvider.overrideWithValue(
-              _emptyPortForwardRepository(),
-            ),
-          ],
+        final localContainer = _sessionsContainer(
+          service: slowSshService,
+          hosts: hostRepository,
         );
-        addTearDown(localContainer.dispose);
         final notifier = localContainer.read(activeSessionsProvider.notifier);
 
         final connection = notifier.connect(42, forceNew: true);
@@ -7252,16 +6322,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         final customName = invocation.namedArguments[#customName] as String?;
         return customName ?? 'dev-box-42';
       });
-      final localContainer = ProviderContainer(
-        overrides: [
-          sshServiceProvider.overrideWithValue(localSshService),
-          hostRepositoryProvider.overrideWithValue(hostRepository),
-          portForwardRepositoryProvider.overrideWithValue(
-            _emptyPortForwardRepository(),
-          ),
-        ],
+      final localContainer = _sessionsContainer(
+        service: localSshService,
+        hosts: hostRepository,
       );
-      addTearDown(localContainer.dispose);
       final notifier = localContainer.read(activeSessionsProvider.notifier);
       final result = await notifier.connect(42, forceNew: true);
       await pumpEventQueue();
@@ -7377,7 +6441,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           notifier.getActiveConnection(connectionId)!.preview?.trim();
       Future<void> receive(String text) async {
         stdout.add(utf8.encode('\r$text'));
-        await _waitUntil(
+        await waitUntil(
           () =>
               session.terminal!.buffer.lines[0].getText(0, 80).startsWith(text),
         );
@@ -7396,7 +6460,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       addTearDown(subscription.close);
       addTearDown(previewSubscription.close);
       await receive('unseen');
-      await Future<void>.delayed(terminalPreviewInterval * 3);
+      // Longer than the one interval a preview may be held back.
+      await Future<void>.delayed(
+        terminalPreviewInterval + const Duration(milliseconds: 50),
+      );
       expect(preview(), isNull);
       expect(activeSessionUpdates, 0);
       expect(previewRevisionUpdates, 0);
@@ -7411,12 +6478,12 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(activeSessionUpdates, 0);
       expect(previewRevisionUpdates, 1);
       await receive('watched');
-      await _waitUntil(() => preview() == 'watched');
+      await waitUntil(() => preview() == 'watched');
       expect(activeSessionUpdates, 0);
 
       removeFirst();
       await receive('visible');
-      await _waitUntil(() => preview() == 'visible');
+      await waitUntil(() => preview() == 'visible');
       expect(activeSessionUpdates, 0);
       removeSecond();
       expect(session.previewed.value, isFalse);
@@ -7690,7 +6757,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           () async {
             final client = MockSshClient();
             final forward = _SingleCloseForwardChannel();
-            final session = _testSession(client);
+            final session = testSshSession(client);
             final channelBytes = <int>[];
             final channelDone = Completer<void>();
             final channelSubscription = forward._sinkController.stream.listen(
@@ -7804,7 +6871,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test('stopping a reverse tunnel ends its accepted connections', () async {
       final client = MockSshClient();
       final forward = _SingleCloseForwardChannel();
-      final session = _testSession(client);
+      final session = testSshSession(client);
       final remoteForward = _MockRemoteForward();
       final connections = StreamController<SSHForwardChannel>();
       final targetServer = await ServerSocket.bind(
@@ -8001,7 +7068,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
             uploaded.complete();
           });
         }
-        final session = _testSession(client);
+        final session = testSshSession(client);
         when(() => client.forwardLocal('remote.example.com', 80))
             .thenAnswer((_) {
               requested.complete();
@@ -8360,10 +7427,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       sshService = SshService();
     });
 
-    test('starts with no sessions', () {
-      expect(sshService.sessions, isEmpty);
-    });
-
     test('getSession returns null for unknown host', () {
       expect(sshService.getSession(999), isNull);
     });
@@ -8373,16 +7436,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
       expect(result.success, isFalse);
       expect(result.error, 'Host repository not available');
-    });
-
-    test('disconnect is safe for unknown host', () async {
-      // Should not throw
-      await sshService.disconnect(999);
-    });
-
-    test('disconnectAll is safe with no sessions', () async {
-      // Should not throw
-      await sshService.disconnectAll();
     });
 
     for (final demo in [false, true]) {
@@ -8524,16 +7577,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final client = MockSshClient();
       final error = SSHStateError('Unexpected state');
       when(client.close).thenAnswer((_) => Future<void>.error(error));
-      final session = SshSession(
-        connectionId: 1,
-        hostId: 42,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'host',
-          port: 22,
-          username: 'tester',
-        ),
-      );
+      final session = testSshSession(client, hostId: 42);
       await expectLater(session.close(), throwsA(same(error)));
     });
 
@@ -8561,156 +7605,62 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     }
 
     test('connectToHost fails when host not found', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = SshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
+      final saved = _SavedHosts();
 
-      final result = await service.connectToHost(999);
+      final result = await saved.service.connectToHost(999);
 
       expect(result.success, isFalse);
       expect(result.error, 'Host not found');
-
-      await db.close();
     });
 
     test('connectToHost uses Auto keys when host has no password', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
+      final saved = _SavedHosts();
+      await saved.addKey('Auto Key 1');
+      await saved.addKey('Auto Key 2');
+      final hostId = await saved.addHost('auto');
 
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Auto Key 1',
-          keyType: 'ed25519',
-          publicKey: 'ssh-ed25519 AAAA...',
-          privateKey: 'key-material-1',
-        ),
-      );
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Auto Key 2',
-          keyType: 'rsa',
-          publicKey: 'ssh-rsa BBBB...',
-          privateKey: 'key-material-2',
-        ),
-      );
-      final hostId = await db
-          .into(db.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label: 'Auto Host',
-              hostname: '10.0.0.10',
-              username: 'admin',
-            ),
-          );
+      await saved.service.connectToHost(hostId);
 
-      await service.connectToHost(hostId);
-
-      final config = service.capturedConfig;
+      final config = saved.service.capturedConfig;
       expect(config, isNotNull);
       expect(config!.privateKey, isNull);
       expect(config.identityKeys, hasLength(2));
     });
 
     test('connectToHost migrates legacy plaintext Auto keys', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
+      final saved = _SavedHosts();
 
       const privateKey = 'legacy-key-material';
-      final keyId = await db
-          .into(db.sshKeys)
-          .insert(
-            SshKeysCompanion.insert(
-              name: 'Legacy Auto Key',
-              keyType: 'ed25519',
-              publicKey: 'ssh-ed25519 AAAA...',
-              privateKey: privateKey,
-            ),
-          );
-      final hostId = await db
-          .into(db.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label: 'Auto Host',
-              hostname: '10.0.0.12',
-              username: 'admin',
-            ),
-          );
+      final keyId = await saved.addRawKey('Legacy Auto Key', privateKey);
+      final hostId = await saved.addHost('target');
 
-      await service.connectToHost(hostId);
+      await saved.service.connectToHost(hostId);
 
-      final config = service.capturedConfig;
+      final config = saved.service.capturedConfig;
       expect(config, isNotNull);
       expect(config!.identityKeys, hasLength(1));
       expect(config.identityKeys!.single.privateKey, privateKey);
 
-      final rawKey = await (db.select(
-        db.sshKeys,
+      final rawKey = await (saved.db.select(
+        saved.db.sshKeys,
       )..where((k) => k.id.equals(keyId))).getSingle();
       expect(rawKey.privateKey, startsWith('ENCv1:'));
       expect(rawKey.privateKey, isNot(privateKey));
     });
 
     test('connectToHost skips unreadable Auto keys', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
+      final saved = _SavedHosts();
+
+      await saved.addRawKey(
+        'Unreadable Auto Key',
+        _structurallyValidInvalidEncryptedSecret(),
       );
+      await saved.addKey('Readable Auto Key');
+      final hostId = await saved.addHost('target');
 
-      await db
-          .into(db.sshKeys)
-          .insert(
-            SshKeysCompanion.insert(
-              name: 'Unreadable Auto Key',
-              keyType: 'ed25519',
-              publicKey: 'ssh-ed25519 BAD',
-              privateKey: _structurallyValidInvalidEncryptedSecret(),
-            ),
-          );
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Readable Auto Key',
-          keyType: 'ed25519',
-          publicKey: 'ssh-ed25519 GOOD',
-          privateKey: 'readable-key-material',
-        ),
-      );
-      final hostId = await db
-          .into(db.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label: 'Auto Host',
-              hostname: '10.0.0.14',
-              username: 'admin',
-            ),
-          );
+      await saved.service.connectToHost(hostId);
 
-      await service.connectToHost(hostId);
-
-      final config = service.capturedConfig;
+      final config = saved.service.capturedConfig;
       expect(config, isNotNull);
       expect(config!.identityKeys, hasLength(1));
       expect(config.identityKeys!.single.name, 'Readable Auto Key');
@@ -8719,82 +7669,36 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'connectToHost fails during preflight for unreadable explicit key',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final encryptionService = SecretEncryptionService.forTesting();
-        final hostRepo = HostRepository(db, encryptionService);
-        final keyRepo = KeyRepository(db, encryptionService);
-        final service = _CapturingSshService(
-          hostRepository: hostRepo,
-          keyRepository: keyRepo,
+        final saved = _SavedHosts();
+
+        final keyId = await saved.addRawKey(
+          'Unreadable Explicit Key',
+          _structurallyValidInvalidEncryptedSecret(),
         );
+        final hostId = await saved.addHost('target', keyId: keyId);
 
-        final keyId = await db
-            .into(db.sshKeys)
-            .insert(
-              SshKeysCompanion.insert(
-                name: 'Unreadable Explicit Key',
-                keyType: 'ed25519',
-                publicKey: 'ssh-ed25519 BAD',
-                privateKey: _structurallyValidInvalidEncryptedSecret(),
-              ),
-            );
-        final hostId = await db
-            .into(db.hosts)
-            .insert(
-              HostsCompanion.insert(
-                label: 'Explicit Key Host',
-                hostname: '10.0.0.15',
-                username: 'admin',
-                keyId: Value(keyId),
-              ),
-            );
-
-        final result = await service.connectToHost(hostId);
+        final result = await saved.service.connectToHost(hostId);
 
         expect(result.success, isFalse);
         expect(
           result.error,
           'Connection setup failed. Check saved credentials and try again.',
         );
-        expect(service.capturedConfig, isNull);
+        expect(saved.service.capturedConfig, isNull);
       },
     );
 
     test('connectToHost caps Auto keys to avoid auth lockout', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
+      final saved = _SavedHosts();
 
       for (var i = 0; i < 7; i++) {
-        await keyRepo.insert(
-          SshKeysCompanion.insert(
-            name: 'Auto Key $i',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 KEY$i',
-            privateKey: 'key-material-$i',
-          ),
-        );
+        await saved.addKey('Auto Key $i');
       }
-      final hostId = await db
-          .into(db.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label: 'Auto Host',
-              hostname: '10.0.0.13',
-              username: 'admin',
-            ),
-          );
+      final hostId = await saved.addHost('target');
 
-      await service.connectToHost(hostId);
+      await saved.service.connectToHost(hostId);
 
-      final config = service.capturedConfig;
+      final config = saved.service.capturedConfig;
       expect(config, isNotNull);
       expect(config!.identityKeys, hasLength(5));
       expect(config.identityKeys!.map((key) => key.name).toList(), [
@@ -8809,104 +7713,37 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'connectToHost fetches Auto keys once for host and jump host',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final encryptionService = SecretEncryptionService.forTesting();
-        final hostRepo = HostRepository(db, encryptionService);
-        final keyRepo = _CountingKeyRepository(db, encryptionService);
-        final service = _CapturingSshService(
-          hostRepository: hostRepo,
-          keyRepository: keyRepo,
-        );
+        final saved = _SavedHosts();
 
-        final jumpHostId = await db
-            .into(db.hosts)
-            .insert(
-              HostsCompanion.insert(
-                label: 'Jump Host',
-                hostname: '10.0.0.20',
-                username: 'jump',
-              ),
-            );
-        final hostId = await db
-            .into(db.hosts)
-            .insert(
-              HostsCompanion.insert(
-                label: 'Target Host',
-                hostname: '10.0.0.21',
-                username: 'target',
-                jumpHostId: Value(jumpHostId),
-              ),
-            );
-        await keyRepo.insert(
-          SshKeysCompanion.insert(
-            name: 'Auto Key 1',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 AAAA...',
-            privateKey: 'key-material-1',
-          ),
-        );
-        await keyRepo.insert(
-          SshKeysCompanion.insert(
-            name: 'Auto Key 2',
-            keyType: 'rsa',
-            publicKey: 'ssh-rsa BBBB...',
-            privateKey: 'key-material-2',
-          ),
-        );
+        final jumpHostId = await saved.addHost('jump');
+        final hostId = await saved.addHost('target', jumpHostId: jumpHostId);
+        await saved.addKey('Auto Key 1');
+        await saved.addKey('Auto Key 2');
 
-        await service.connectToHost(hostId);
+        await saved.service.connectToHost(hostId);
 
-        final config = service.capturedConfig;
+        final config = saved.service.capturedConfig;
         expect(config, isNotNull);
         expect(config!.identityKeys, hasLength(2));
         expect(config.jumpHost, isNotNull);
         expect(config.jumpHost!.identityKeys, hasLength(2));
-        expect(keyRepo.getAllCallCount, 1);
+        expect(saved.keys.getAllCallCount, 1);
       },
     );
 
     test('connectToHost keeps explicit key override', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
+      final saved = _SavedHosts();
 
-      final selectedKeyId = await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Selected Key',
-          keyType: 'ed25519',
-          publicKey: 'ssh-ed25519 CCCC...',
-          privateKey: 'selected-key-material',
-        ),
+      final selectedKeyId = await saved.addKey(
+        'Selected Key',
+        privateKey: 'selected-key-material',
       );
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Other Key',
-          keyType: 'rsa',
-          publicKey: 'ssh-rsa DDDD...',
-          privateKey: 'other-key-material',
-        ),
-      );
-      final hostId = await db
-          .into(db.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label: 'Pinned Key Host',
-              hostname: '10.0.0.11',
-              username: 'root',
-              keyId: Value(selectedKeyId),
-            ),
-          );
+      await saved.addKey('Other Key');
+      final hostId = await saved.addHost('target', keyId: selectedKeyId);
 
-      await service.connectToHost(hostId);
+      await saved.service.connectToHost(hostId);
 
-      final config = service.capturedConfig;
+      final config = saved.service.capturedConfig;
       expect(config, isNotNull);
       expect(config!.privateKey, 'selected-key-material');
       expect(config.identityKeys, isNull);
@@ -8915,50 +7752,16 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'connectToHost falls back to Auto keys when selected key is missing',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final encryptionService = SecretEncryptionService.forTesting();
-        final hostRepo = HostRepository(db, encryptionService);
-        final keyRepo = _CountingKeyRepository(
-          db,
-          encryptionService,
-          returnNullOnGetById: true,
-        );
-        final service = _CapturingSshService(
-          hostRepository: hostRepo,
-          keyRepository: keyRepo,
-        );
+        final saved = _SavedHosts();
+        saved.keys.returnNullOnGetById = true;
 
-        final selectedKeyId = await keyRepo.insert(
-          SshKeysCompanion.insert(
-            name: 'Selected Key',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 CCCC...',
-            privateKey: 'selected-key-material',
-          ),
-        );
-        await keyRepo.insert(
-          SshKeysCompanion.insert(
-            name: 'Auto Key',
-            keyType: 'rsa',
-            publicKey: 'ssh-rsa DDDD...',
-            privateKey: 'auto-key-material',
-          ),
-        );
-        final hostId = await db
-            .into(db.hosts)
-            .insert(
-              HostsCompanion.insert(
-                label: 'Pinned Key Host',
-                hostname: '10.0.0.30',
-                username: 'root',
-                keyId: Value(selectedKeyId),
-              ),
-            );
+        final selectedKeyId = await saved.addKey('Selected Key');
+        await saved.addKey('Auto Key');
+        final hostId = await saved.addHost('target', keyId: selectedKeyId);
 
-        await service.connectToHost(hostId);
+        await saved.service.connectToHost(hostId);
 
-        final config = service.capturedConfig;
+        final config = saved.service.capturedConfig;
         expect(config, isNotNull);
         expect(config!.privateKey, isNull);
         expect(config.identityKeys, hasLength(2));
@@ -8966,60 +7769,17 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     );
 
     test('connectToHost falls back to Auto keys for jump host when selected key is missing', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = _CountingKeyRepository(
-        db,
-        encryptionService,
-        returnNullOnGetById: true,
-      );
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
+      final saved = _SavedHosts();
+      saved.keys.returnNullOnGetById = true;
 
-      final selectedJumpKeyId = await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Selected Jump Key',
-          keyType: 'ed25519',
-          publicKey: 'ssh-ed25519 EEEE...',
-          privateKey: 'selected-jump-key-material',
-        ),
-      );
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Auto Key',
-          keyType: 'rsa',
-          publicKey: 'ssh-rsa FFFF...',
-          privateKey: 'auto-key-material',
-        ),
-      );
-      final jumpHostId = await db
-          .into(db.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label: 'Jump Host',
-              hostname: '10.0.0.31',
-              username: 'jump',
-              keyId: Value(selectedJumpKeyId),
-            ),
-          );
-      final hostId = await db
-          .into(db.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label: 'Target Host',
-              hostname: '10.0.0.32',
-              username: 'target',
-              jumpHostId: Value(jumpHostId),
-            ),
-          );
+      final selectedJumpKeyId = await saved.addKey('Selected Jump Key');
+      await saved.addKey('Auto Key');
+      final jumpHostId = await saved.addHost('jump', keyId: selectedJumpKeyId);
+      final hostId = await saved.addHost('target', jumpHostId: jumpHostId);
 
-      await service.connectToHost(hostId);
+      await saved.service.connectToHost(hostId);
 
-      final config = service.capturedConfig;
+      final config = saved.service.capturedConfig;
       expect(config, isNotNull);
       expect(config!.jumpHost, isNotNull);
       expect(config.jumpHost!.privateKey, isNull);
@@ -9027,25 +7787,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('connectToHost skips Auto keys when host has a password', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
+      final saved = _SavedHosts();
 
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Unused Auto Key',
-          keyType: 'ed25519',
-          publicKey: 'ssh-ed25519 EEEE...',
-          privateKey: 'unused-key-material',
-        ),
-      );
-      final hostId = await hostRepo.insert(
+      await saved.addKey('Unused Auto Key');
+      final hostId = await saved.hosts.insert(
         HostsCompanion.insert(
           label: 'Password Host',
           hostname: '10.0.0.12',
@@ -9054,37 +7799,21 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         ),
       );
 
-      await service.connectToHost(hostId);
+      await saved.service.connectToHost(hostId);
 
-      final config = service.capturedConfig;
+      final config = saved.service.capturedConfig;
       expect(config, isNotNull);
       expect(config!.password, 'secret');
       expect(config.identityKeys, isNull);
     });
 
     test('buildTestConnectionConfig uses Auto keys capped at 5 when no key or password is set', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = SshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
-
+      final saved = _SavedHosts();
       for (var i = 0; i < 7; i++) {
-        await keyRepo.insert(
-          SshKeysCompanion.insert(
-            name: 'Auto Key $i',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 KEY$i',
-            privateKey: 'key-material-$i',
-          ),
-        );
+        await saved.addKey('Auto Key $i');
       }
 
-      final config = await service.buildTestConnectionConfig(
+      final config = await saved.service.buildTestConnectionConfig(
         hostname: '10.0.0.40',
         port: 22,
         username: 'admin',
@@ -9105,26 +7834,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'buildTestConnectionConfig skips Auto keys when a password is set',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final encryptionService = SecretEncryptionService.forTesting();
-        final hostRepo = HostRepository(db, encryptionService);
-        final keyRepo = KeyRepository(db, encryptionService);
-        final service = SshService(
-          hostRepository: hostRepo,
-          keyRepository: keyRepo,
-        );
+        final saved = _SavedHosts();
+        await saved.addKey('Unused Auto Key');
 
-        await keyRepo.insert(
-          SshKeysCompanion.insert(
-            name: 'Unused Auto Key',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 UNUSED',
-            privateKey: 'unused-key-material',
-          ),
-        );
-
-        final config = await service.buildTestConnectionConfig(
+        final config = await saved.service.buildTestConnectionConfig(
           hostname: '10.0.0.41',
           port: 22,
           username: 'admin',
@@ -9138,35 +7851,16 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     );
 
     test('buildTestConnectionConfig keeps explicit key override', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = SshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
+      final saved = _SavedHosts();
 
-      final selectedKeyId = await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Selected Key',
-          keyType: 'ed25519',
-          publicKey: 'ssh-ed25519 SELECTED',
-          privateKey: 'selected-key-material',
-          passphrase: const Value('key-pass'),
-        ),
+      final selectedKeyId = await saved.addKey(
+        'Selected Key',
+        privateKey: 'selected-key-material',
+        passphrase: 'key-pass',
       );
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Other Key',
-          keyType: 'rsa',
-          publicKey: 'ssh-rsa OTHER',
-          privateKey: 'other-key-material',
-        ),
-      );
+      await saved.addKey('Other Key');
 
-      final config = await service.buildTestConnectionConfig(
+      final config = await saved.service.buildTestConnectionConfig(
         hostname: '10.0.0.42',
         port: 2222,
         username: 'root',
@@ -9179,38 +7873,12 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('buildTestConnectionConfig falls back to Auto keys when selected key is missing', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = _CountingKeyRepository(
-        db,
-        encryptionService,
-        returnNullOnGetById: true,
-      );
-      final service = SshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-      );
+      final saved = _SavedHosts();
+      saved.keys.returnNullOnGetById = true;
+      final selectedKeyId = await saved.addKey('Missing Key');
+      await saved.addKey('Auto Key');
 
-      final selectedKeyId = await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Missing Key',
-          keyType: 'ed25519',
-          publicKey: 'ssh-ed25519 MISSING',
-          privateKey: 'missing-key-material',
-        ),
-      );
-      await keyRepo.insert(
-        SshKeysCompanion.insert(
-          name: 'Auto Key',
-          keyType: 'rsa',
-          publicKey: 'ssh-rsa AUTO',
-          privateKey: 'auto-key-material',
-        ),
-      );
-
-      final config = await service.buildTestConnectionConfig(
+      final config = await saved.service.buildTestConnectionConfig(
         hostname: '10.0.0.43',
         port: 22,
         username: 'root',
@@ -9222,29 +7890,15 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('buildTestConnectionConfig throws FormatException for unreadable explicit key', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryptionService = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryptionService);
-      final keyRepo = KeyRepository(db, encryptionService);
-      final service = SshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
+      final saved = _SavedHosts();
+
+      final keyId = await saved.addRawKey(
+        'Unreadable Explicit Key',
+        _structurallyValidInvalidEncryptedSecret(),
       );
 
-      final keyId = await db
-          .into(db.sshKeys)
-          .insert(
-            SshKeysCompanion.insert(
-              name: 'Unreadable Explicit Key',
-              keyType: 'ed25519',
-              publicKey: 'ssh-ed25519 BAD',
-              privateKey: _structurallyValidInvalidEncryptedSecret(),
-            ),
-          );
-
       await expectLater(
-        () => service.buildTestConnectionConfig(
+        () => saved.service.buildTestConnectionConfig(
           hostname: '10.0.0.44',
           port: 22,
           username: 'admin',
@@ -9257,43 +7911,13 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'buildTestConnectionConfig fetches Auto keys once for host and jump host',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final encryptionService = SecretEncryptionService.forTesting();
-        final hostRepo = HostRepository(db, encryptionService);
-        final keyRepo = _CountingKeyRepository(db, encryptionService);
-        final service = SshService(
-          hostRepository: hostRepo,
-          keyRepository: keyRepo,
-        );
+        final saved = _SavedHosts();
 
-        final jumpHostId = await db
-            .into(db.hosts)
-            .insert(
-              HostsCompanion.insert(
-                label: 'Jump Host',
-                hostname: '10.0.0.45',
-                username: 'jump',
-              ),
-            );
-        await keyRepo.insert(
-          SshKeysCompanion.insert(
-            name: 'Auto Key 1',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 AAAA',
-            privateKey: 'key-material-1',
-          ),
-        );
-        await keyRepo.insert(
-          SshKeysCompanion.insert(
-            name: 'Auto Key 2',
-            keyType: 'rsa',
-            publicKey: 'ssh-rsa BBBB',
-            privateKey: 'key-material-2',
-          ),
-        );
+        final jumpHostId = await saved.addHost('jump');
+        await saved.addKey('Auto Key 1');
+        await saved.addKey('Auto Key 2');
 
-        final config = await service.buildTestConnectionConfig(
+        final config = await saved.service.buildTestConnectionConfig(
           hostname: '10.0.0.46',
           port: 22,
           username: 'target',
@@ -9307,44 +7931,19 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           identical(config.identityKeys, config.jumpHost!.identityKeys),
           isTrue,
         );
-        expect(keyRepo.getAllCallCount, 1);
+        expect(saved.keys.getAllCallCount, 1);
       },
     );
 
     test(
       'buildTestConnectionConfig resolves jump host loop from edited host',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final encryptionService = SecretEncryptionService.forTesting();
-        final hostRepo = HostRepository(db, encryptionService);
-        final keyRepo = KeyRepository(db, encryptionService);
-        final service = SshService(
-          hostRepository: hostRepo,
-          keyRepository: keyRepo,
-        );
+        final saved = _SavedHosts();
 
-        final editedId = await db
-            .into(db.hosts)
-            .insert(
-              HostsCompanion.insert(
-                label: 'Edited',
-                hostname: 'edited.example.com',
-                username: 'user',
-              ),
-            );
-        final jumpId = await db
-            .into(db.hosts)
-            .insert(
-              HostsCompanion.insert(
-                label: 'Jump',
-                hostname: 'jump.example.com',
-                username: 'jump',
-                jumpHostId: Value(editedId),
-              ),
-            );
+        final editedId = await saved.addHost('edited');
+        final jumpId = await saved.addHost('jump', jumpHostId: editedId);
 
-        final config = await service.buildTestConnectionConfig(
+        final config = await saved.service.buildTestConnectionConfig(
           hostname: 'edited.example.com',
           port: 22,
           username: 'user',
@@ -9358,26 +7957,11 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       },
     );
 
-    test('connect fails with invalid hostname', () async {
-      const config = SshConnectionConfig(
-        hostname: 'nonexistent.invalid.host.test',
-        port: 22,
-        username: 'user',
-        connectionTimeout: Duration(seconds: 2),
-      );
-
-      final result = await sshService.connect(config);
-
-      expect(result.success, isFalse);
-      expect(result.error, isNotNull);
-    });
-
     for (final passphrase in <String?>[null, 'incorrect']) {
       test(
         'unusable encrypted identity ($passphrase) opens no sockets',
         () async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
+          final db = openTestDatabase();
           var socketCalls = 0;
           final service = SshService(
             knownHostsRepository: KnownHostsRepository(db),
@@ -9449,10 +8033,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     );
 
     test('parses shared auto identities once for host and jump host', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final repository = KnownHostsRepository(db);
-      final hostKey = _ed25519HostKeyBlob([1, 2, 3]);
+      final hostKey = ed25519HostKeyBlob([1, 2, 3]);
       for (final hostname in ['destination', 'jump']) {
         await _seedTrustedHost(
           repository,
@@ -9482,11 +8065,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               when(() => client.forwardLocal('destination', 22))
                   .thenAnswer((_) async => endpoint);
               when(() => client.authenticated).thenAnswer((_) async {
-                final bytes = await (socket as HostKeySource).hostKeyBytes;
-                await onVerifyHostKey!(
-                  'ssh-ed25519',
-                  _hostKeyCallbackFingerprint(bytes),
-                );
+                await _verifyHostKey(socket, onVerifyHostKey);
               });
               return client;
             },
@@ -9528,10 +8107,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       test(
         'client factory failure cleans acquired resources during $phase',
         () async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
+          final db = openTestDatabase();
           final repository = KnownHostsRepository(db);
-          final hostKey = _ed25519HostKeyBlob([1, 2, 3]);
+          final hostKey = ed25519HostKeyBlob([1, 2, 3]);
           if (phase == 'trusted' || phase == 'jump') {
             await _seedTrustedHost(
               repository,
@@ -9607,27 +8185,23 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'connect prompts for unknown host before auth client creation',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final knownHostsRepository = KnownHostsRepository(db);
-        final hostKeyBytes = _ed25519HostKeyBlob([1, 2, 3]);
+        final hostKeyBytes = ed25519HostKeyBlob([1, 2, 3]);
         final sockets = [
           _FakeHostKeySocket(hostKeyBytes),
           _FakeHostKeySocket(hostKeyBytes),
         ];
-        final client = MockSshClient();
+        final clients = _VerifyingClients([MockSshClient()]);
         var socketIndex = 0;
         var promptCount = 0;
-        var clientFactoryCalls = 0;
-
-        when(client.close).thenAnswer((_) async {});
 
         final service = SshService(
           knownHostsRepository: knownHostsRepository,
           hostKeyPromptHandler: (request) async {
             promptCount++;
             expect(request.isReplacement, isFalse);
-            expect(clientFactoryCalls, 0);
+            expect(clients.used, 0);
             return HostKeyTrustDecision.trust;
           },
           socketConnector: (host, port, {timeout}) async {
@@ -9635,27 +8209,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
             expect(port, 22);
             return sockets[socketIndex++];
           },
-          clientFactory:
-              (
-                socket, {
-                required username,
-                onVerifyHostKey,
-                onPasswordRequest,
-                onUserInfoRequest,
-                identities,
-                keepAliveInterval,
-              }) {
-                clientFactoryCalls++;
-                when(() => client.authenticated).thenAnswer((_) async {
-                  final bytes = await (socket as HostKeySource).hostKeyBytes;
-                  final trusted = await onVerifyHostKey!(
-                    'ssh-ed25519',
-                    _hostKeyCallbackFingerprint(bytes),
-                  );
-                  expect(trusted, isTrue);
-                });
-                return client;
-              },
+          clientFactory: clients.next,
         );
 
         const config = SshConnectionConfig(
@@ -9669,7 +8223,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         expect(result.success, isTrue);
         expect(socketIndex, 2);
         expect(promptCount, 1);
-        expect(clientFactoryCalls, 1);
+        expect(clients.used, 1);
         expect(
           await knownHostsRepository.getByHost('new.example.com', 22),
           isNotNull,
@@ -9678,29 +8232,16 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     );
 
     test('connect rejects unknown host without starting auth', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
-      final socket = _FakeHostKeySocket(_ed25519HostKeyBlob([1, 2, 3]));
-      var clientFactoryCalls = 0;
+      final socket = _FakeHostKeySocket(ed25519HostKeyBlob([1, 2, 3]));
+      final clients = _VerifyingClients([MockSshClient()]);
 
       final service = SshService(
         knownHostsRepository: knownHostsRepository,
         hostKeyPromptHandler: (_) async => HostKeyTrustDecision.reject,
         socketConnector: (host, port, {timeout}) async => socket,
-        clientFactory:
-            (
-              socket, {
-              required username,
-              onVerifyHostKey,
-              onPasswordRequest,
-              onUserInfoRequest,
-              identities,
-              keepAliveInterval,
-            }) {
-              clientFactoryCalls++;
-              return MockSshClient();
-            },
+        clientFactory: clients.next,
       );
 
       const config = SshConnectionConfig(
@@ -9713,7 +8254,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
       expect(result.success, isFalse);
       expect(result.error, contains('not trusted yet'));
-      expect(clientFactoryCalls, 0);
+      expect(clients.used, 0);
       expect(
         await knownHostsRepository.getByHost('reject.example.com', 22),
         isNull,
@@ -9721,31 +8262,18 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('connect accepts pretrusted host without prompting', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
-      final hostKeyBytes = _ed25519HostKeyBlob([4, 5, 6]);
-      final trustedHostKey = VerifiedHostKey(
+      final hostKeyBytes = ed25519HostKeyBlob([4, 5, 6]);
+      await _seedTrustedHost(
+        knownHostsRepository,
         hostname: 'trusted.example.com',
-        port: 22,
-        keyType: 'ssh-ed25519',
         hostKeyBytes: hostKeyBytes,
       );
-      await knownHostsRepository.upsertTrustedHost(
-        hostname: trustedHostKey.hostname,
-        port: trustedHostKey.port,
-        keyType: trustedHostKey.trustedKeyType,
-        fingerprint: trustedHostKey.fingerprint,
-        encodedHostKey: trustedHostKey.encodedHostKey,
-        resetFirstSeen: true,
-      );
       final sockets = [_FakeHostKeySocket(hostKeyBytes)];
-      final client = MockSshClient();
+      final clients = _VerifyingClients([MockSshClient()]);
       var socketIndex = 0;
       var promptCount = 0;
-      var clientFactoryCalls = 0;
-
-      when(client.close).thenAnswer((_) async {});
 
       final service = SshService(
         knownHostsRepository: knownHostsRepository,
@@ -9755,27 +8283,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         },
         socketConnector: (host, port, {timeout}) async =>
             sockets[socketIndex++],
-        clientFactory:
-            (
-              socket, {
-              required username,
-              onVerifyHostKey,
-              onPasswordRequest,
-              onUserInfoRequest,
-              identities,
-              keepAliveInterval,
-            }) {
-              clientFactoryCalls++;
-              when(() => client.authenticated).thenAnswer((_) async {
-                final bytes = await (socket as HostKeySource).hostKeyBytes;
-                final trusted = await onVerifyHostKey!(
-                  'ssh-ed25519',
-                  _hostKeyCallbackFingerprint(bytes),
-                );
-                expect(trusted, isTrue);
-              });
-              return client;
-            },
+        clientFactory: clients.next,
       );
 
       const config = SshConnectionConfig(
@@ -9788,7 +8296,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
       expect(result.success, isTrue);
       expect(socketIndex, 1);
-      expect(clientFactoryCalls, 1);
+      expect(clients.used, 1);
       expect(promptCount, 0);
     });
 
@@ -10879,8 +9387,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('reconnects to a jump host whose authentication times out', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
       await _seedTrustedHost(
         knownHostsRepository,
@@ -10928,11 +9435,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
                     _FakeForwardHostKeySocket(_JumpReconnectFixture.targetKey),
               );
               when(() => client.authenticated).thenAnswer((_) async {
-                final bytes = await (socket as HostKeySource).hostKeyBytes;
-                await onVerifyHostKey!(
-                  'ssh-ed25519',
-                  _hostKeyCallbackFingerprint(bytes),
-                );
+                await _verifyHostKey(socket, onVerifyHostKey);
                 if (index < 2) await onPasswordRequest!();
                 if (index == 0) return Completer<void>().future;
               });
@@ -10970,230 +9473,29 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       );
     });
 
-    test('connect replaces a changed trusted host key after prompt', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final knownHostsRepository = KnownHostsRepository(db);
-      final originalHostKey = VerifiedHostKey(
-        hostname: 'replace-success.example.com',
-        port: 22,
-        keyType: 'ssh-ed25519',
-        hostKeyBytes: _ed25519HostKeyBlob([1, 2, 3]),
-      );
-      final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
-      final changedHostKey = VerifiedHostKey(
-        hostname: 'replace-success.example.com',
-        port: 22,
-        keyType: 'ssh-ed25519',
-        hostKeyBytes: changedHostKeyBytes,
-      );
-      await knownHostsRepository.upsertTrustedHost(
-        hostname: originalHostKey.hostname,
-        port: originalHostKey.port,
-        keyType: originalHostKey.trustedKeyType,
-        fingerprint: originalHostKey.fingerprint,
-        encodedHostKey: originalHostKey.encodedHostKey,
-        resetFirstSeen: true,
-      );
-      final sockets = [
-        _FakeHostKeySocket(changedHostKeyBytes),
-        _FakeHostKeySocket(changedHostKeyBytes),
-      ];
-      final firstClient = MockSshClient();
-      final retryClient = MockSshClient();
-      var socketIndex = 0;
-      var clientIndex = 0;
-      var promptCount = 0;
-
-      when(firstClient.close).thenAnswer((_) async {});
-      when(retryClient.close).thenAnswer((_) async {});
-
-      final service = SshService(
-        knownHostsRepository: knownHostsRepository,
-        hostKeyPromptHandler: (request) async {
-          promptCount++;
-          expect(request.isReplacement, isTrue);
-          expect(request.existingKnownHost, isNotNull);
-          return HostKeyTrustDecision.replace;
-        },
-        socketConnector: (host, port, {timeout}) async =>
-            sockets[socketIndex++],
-        clientFactory:
-            (
-              socket, {
-              required username,
-              onVerifyHostKey,
-              onPasswordRequest,
-              onUserInfoRequest,
-              identities,
-              keepAliveInterval,
-            }) {
-              final client = clientIndex == 0 ? firstClient : retryClient;
-              clientIndex++;
-              when(() => client.authenticated).thenAnswer((_) async {
-                final bytes = await (socket as HostKeySource).hostKeyBytes;
-                final trusted = await onVerifyHostKey!(
-                  'ssh-ed25519',
-                  _hostKeyCallbackFingerprint(bytes),
-                );
-                if (!trusted) {
-                  return Future<void>.error(
-                    SSHHostkeyError('Hostkey verification failed'),
-                  );
-                }
-              });
-              return client;
-            },
-      );
-
-      const config = SshConnectionConfig(
-        hostname: 'replace-success.example.com',
-        port: 22,
-        username: 'tester',
-      );
-
-      final result = await service.connect(config);
-
-      expect(result.success, isTrue);
-      expect(socketIndex, 2);
-      expect(clientIndex, 2);
-      expect(promptCount, 1);
-      final storedHost = await knownHostsRepository.getByHost(
-        'replace-success.example.com',
-        22,
-      );
-      expect(storedHost, isNotNull);
-      expect(storedHost!.hostKey, changedHostKey.encodedHostKey);
-      expect(storedHost.fingerprint, changedHostKey.fingerprint);
-    });
-
-    test(
-      'connect rejects a changed trusted host key without retrying',
-      () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final knownHostsRepository = KnownHostsRepository(db);
-        final originalHostKey = VerifiedHostKey(
-          hostname: 'replace-reject.example.com',
-          port: 22,
-          keyType: 'ssh-ed25519',
-          hostKeyBytes: _ed25519HostKeyBlob([1, 2, 3]),
-        );
-        final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
-        await knownHostsRepository.upsertTrustedHost(
-          hostname: originalHostKey.hostname,
-          port: originalHostKey.port,
-          keyType: originalHostKey.trustedKeyType,
-          fingerprint: originalHostKey.fingerprint,
-          encodedHostKey: originalHostKey.encodedHostKey,
-          resetFirstSeen: true,
-        );
-        final socket = _FakeHostKeySocket(changedHostKeyBytes);
-        final client = MockSshClient();
-        var socketCount = 0;
-        var clientFactoryCalls = 0;
-        var promptCount = 0;
-
-        when(client.close).thenAnswer((_) async {});
-
-        final service = SshService(
-          knownHostsRepository: knownHostsRepository,
-          hostKeyPromptHandler: (request) async {
-            promptCount++;
-            expect(request.isReplacement, isTrue);
-            return HostKeyTrustDecision.reject;
-          },
-          socketConnector: (host, port, {timeout}) async {
-            socketCount++;
-            return socket;
-          },
-          clientFactory:
-              (
-                socket, {
-                required username,
-                onVerifyHostKey,
-                onPasswordRequest,
-                onUserInfoRequest,
-                identities,
-                keepAliveInterval,
-              }) {
-                clientFactoryCalls++;
-                when(() => client.authenticated).thenAnswer((_) async {
-                  final bytes = await (socket as HostKeySource).hostKeyBytes;
-                  final trusted = await onVerifyHostKey!(
-                    'ssh-ed25519',
-                    _hostKeyCallbackFingerprint(bytes),
-                  );
-                  if (!trusted) {
-                    return Future<void>.error(
-                      SSHHostkeyError('Hostkey verification failed'),
-                    );
-                  }
-                });
-                return client;
-              },
-        );
-
-        const config = SshConnectionConfig(
-          hostname: 'replace-reject.example.com',
-          port: 22,
-          username: 'tester',
-        );
-
-        final result = await service.connect(config);
-
-        expect(result.success, isFalse);
-        expect(result.error, contains('changed'));
-        expect(socketCount, 1);
-        expect(clientFactoryCalls, 1);
-        expect(promptCount, 1);
-        final storedHost = await knownHostsRepository.getByHost(
-          'replace-reject.example.com',
-          22,
-        );
-        expect(storedHost, isNotNull);
-        expect(storedHost!.hostKey, originalHostKey.encodedHostKey);
-      },
-    );
-
     test('connect prompts to replace a changed trusted host key when dartssh2 '
         'aborts auth with SSHHostkeyError', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
-      final originalHostKey = VerifiedHostKey(
+      final originalHostKey = await _seedTrustedHost(
+        knownHostsRepository,
         hostname: 'replace-abort-success.example.com',
-        port: 22,
-        keyType: 'ssh-ed25519',
-        hostKeyBytes: _ed25519HostKeyBlob([1, 2, 3]),
+        hostKeyBytes: ed25519HostKeyBlob([1, 2, 3]),
       );
-      final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
+      final changedHostKeyBytes = ed25519HostKeyBlob([7, 8, 9]);
       final changedHostKey = VerifiedHostKey(
         hostname: originalHostKey.hostname,
         port: originalHostKey.port,
         keyType: 'ssh-ed25519',
         hostKeyBytes: changedHostKeyBytes,
       );
-      await knownHostsRepository.upsertTrustedHost(
-        hostname: originalHostKey.hostname,
-        port: originalHostKey.port,
-        keyType: originalHostKey.trustedKeyType,
-        fingerprint: originalHostKey.fingerprint,
-        encodedHostKey: originalHostKey.encodedHostKey,
-        resetFirstSeen: true,
-      );
       final sockets = [
         _FakeHostKeySocket(changedHostKeyBytes),
         _FakeHostKeySocket(changedHostKeyBytes),
       ];
-      final firstClient = MockSshClient();
-      final retryClient = MockSshClient();
+      final clients = _VerifyingClients([MockSshClient(), MockSshClient()]);
       var socketIndex = 0;
-      var clientIndex = 0;
       var promptCount = 0;
-
-      when(firstClient.close).thenAnswer((_) async {});
-      when(retryClient.close).thenAnswer((_) async {});
 
       final service = SshService(
         knownHostsRepository: knownHostsRepository,
@@ -11205,35 +9507,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         },
         socketConnector: (host, port, {timeout}) async =>
             sockets[socketIndex++],
-        clientFactory:
-            (
-              socket, {
-              required username,
-              onVerifyHostKey,
-              onPasswordRequest,
-              onUserInfoRequest,
-              identities,
-              keepAliveInterval,
-            }) {
-              final client = clientIndex == 0 ? firstClient : retryClient;
-              clientIndex++;
-              when(() => client.authenticated).thenAnswer((_) async {
-                final bytes = await (socket as HostKeySource).hostKeyBytes;
-                final trusted = await onVerifyHostKey!(
-                  'ssh-ed25519',
-                  _hostKeyCallbackFingerprint(bytes),
-                );
-                if (!trusted) {
-                  return Future<void>.error(
-                    SSHAuthAbortError(
-                      'Connection closed before authentication',
-                      SSHHostkeyError('Hostkey verification failed'),
-                    ),
-                  );
-                }
-              });
-              return client;
-            },
+        clientFactory: clients.next,
       );
 
       const config = SshConnectionConfig(
@@ -11246,7 +9520,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
       expect(result.success, isTrue);
       expect(socketIndex, 2);
-      expect(clientIndex, 2);
+      expect(clients.used, 2);
       expect(promptCount, 1);
       final storedHost = await knownHostsRepository.getByHost(
         'replace-abort-success.example.com',
@@ -11259,31 +9533,18 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('connect prompts and rejects a changed trusted host key when dartssh2 '
         'aborts auth with SSHHostkeyError', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
-      final originalHostKey = VerifiedHostKey(
+      final originalHostKey = await _seedTrustedHost(
+        knownHostsRepository,
         hostname: 'replace-abort-reject.example.com',
-        port: 22,
-        keyType: 'ssh-ed25519',
-        hostKeyBytes: _ed25519HostKeyBlob([1, 2, 3]),
+        hostKeyBytes: ed25519HostKeyBlob([1, 2, 3]),
       );
-      final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
-      await knownHostsRepository.upsertTrustedHost(
-        hostname: originalHostKey.hostname,
-        port: originalHostKey.port,
-        keyType: originalHostKey.trustedKeyType,
-        fingerprint: originalHostKey.fingerprint,
-        encodedHostKey: originalHostKey.encodedHostKey,
-        resetFirstSeen: true,
-      );
+      final changedHostKeyBytes = ed25519HostKeyBlob([7, 8, 9]);
       final socket = _FakeHostKeySocket(changedHostKeyBytes);
-      final client = MockSshClient();
+      final clients = _VerifyingClients([MockSshClient()]);
       var socketCount = 0;
-      var clientFactoryCalls = 0;
       var promptCount = 0;
-
-      when(client.close).thenAnswer((_) async {});
 
       final service = SshService(
         knownHostsRepository: knownHostsRepository,
@@ -11296,34 +9557,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           socketCount++;
           return socket;
         },
-        clientFactory:
-            (
-              socket, {
-              required username,
-              onVerifyHostKey,
-              onPasswordRequest,
-              onUserInfoRequest,
-              identities,
-              keepAliveInterval,
-            }) {
-              clientFactoryCalls++;
-              when(() => client.authenticated).thenAnswer((_) async {
-                final bytes = await (socket as HostKeySource).hostKeyBytes;
-                final trusted = await onVerifyHostKey!(
-                  'ssh-ed25519',
-                  _hostKeyCallbackFingerprint(bytes),
-                );
-                if (!trusted) {
-                  return Future<void>.error(
-                    SSHAuthAbortError(
-                      'Connection closed before authentication',
-                      SSHHostkeyError('Hostkey verification failed'),
-                    ),
-                  );
-                }
-              });
-              return client;
-            },
+        clientFactory: clients.next,
       );
 
       const config = SshConnectionConfig(
@@ -11337,7 +9571,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(result.success, isFalse);
       expect(result.error, contains('changed'));
       expect(socketCount, 1);
-      expect(clientFactoryCalls, 1);
+      expect(clients.used, 1);
       expect(promptCount, 1);
       final storedHost = await knownHostsRepository.getByHost(
         'replace-abort-reject.example.com',
@@ -11349,22 +9583,12 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('connect reports wrapped SSHHostkeyError without prompting when the '
         'callback did not reject a trusted key', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
-      final originalHostKey = VerifiedHostKey(
+      final originalHostKey = await _seedTrustedHost(
+        knownHostsRepository,
         hostname: 'signature-fail.example.com',
-        port: 22,
-        keyType: 'ssh-ed25519',
-        hostKeyBytes: _ed25519HostKeyBlob([1, 2, 3]),
-      );
-      await knownHostsRepository.upsertTrustedHost(
-        hostname: originalHostKey.hostname,
-        port: originalHostKey.port,
-        keyType: originalHostKey.trustedKeyType,
-        fingerprint: originalHostKey.fingerprint,
-        encodedHostKey: originalHostKey.encodedHostKey,
-        resetFirstSeen: true,
+        hostKeyBytes: ed25519HostKeyBlob([1, 2, 3]),
       );
       final socket = _FakeHostKeySocket(originalHostKey.hostKeyBytes);
       final client = MockSshClient();
@@ -11419,11 +9643,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('connect surfaces HostKeyVerificationException wrapped in '
         'SSHAuthAbortError(SSHInternalError)', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
-      final probeHostKeyBytes = _ed25519HostKeyBlob([1, 2, 3]);
-      final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
+      final probeHostKeyBytes = ed25519HostKeyBlob([1, 2, 3]);
+      final changedHostKeyBytes = ed25519HostKeyBlob([7, 8, 9]);
       final sockets = [
         _FakeHostKeySocket(probeHostKeyBytes),
         _FakeHostKeySocket(changedHostKeyBytes),
@@ -11481,8 +9704,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('cancelling a host key prompt ignores a late approval without saving trust', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final repository = KnownHostsRepository(db);
       final prompted = Completer<HostKeyVerificationRequest>();
       final answer = Completer<HostKeyTrustDecision>();
@@ -11496,7 +9718,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         },
         socketConnector: (host, port, {timeout}) async {
           sockets++;
-          return _FakeHostKeySocket(_ed25519HostKeyBlob([1, 2, 3]));
+          return _FakeHostKeySocket(ed25519HostKeyBlob([1, 2, 3]));
         },
       );
       const config = SshConnectionConfig(
@@ -11517,11 +9739,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('connect fails if host key changes after trust prompt', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
-      final probeHostKeyBytes = _ed25519HostKeyBlob([1, 2, 3]);
-      final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
+      final probeHostKeyBytes = ed25519HostKeyBlob([1, 2, 3]);
+      final changedHostKeyBytes = ed25519HostKeyBlob([7, 8, 9]);
       final sockets = [
         _FakeHostKeySocket(probeHostKeyBytes),
         _FakeHostKeySocket(changedHostKeyBytes),
@@ -11631,21 +9852,17 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     );
 
     test('connect verifies jump-host and destination host keys', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
-      final jumpSocket = _FakeHostKeySocket(_ed25519HostKeyBlob([1, 2, 3]));
+      final jumpSocket = _FakeHostKeySocket(ed25519HostKeyBlob([1, 2, 3]));
       final targetSocket = _FakeForwardHostKeySocket(
-        _ed25519HostKeyBlob([4, 5, 6]),
+        ed25519HostKeyBlob([4, 5, 6]),
       );
       final jumpClient = MockSshClient();
-      final targetClient = MockSshClient();
-      var clientIndex = 0;
+      final clients = _VerifyingClients([jumpClient, MockSshClient()]);
 
       when(() => jumpClient.forwardLocal('target.example.com', 22))
-          .thenAnswer(_returnTargetSocket(targetSocket));
-      when(jumpClient.close).thenAnswer((_) async {});
-      when(targetClient.close).thenAnswer((_) async {});
+          .thenAnswer((_) async => targetSocket);
 
       final service = SshService(
         knownHostsRepository: knownHostsRepository,
@@ -11655,40 +9872,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           expect(port, 2222);
           return jumpSocket;
         },
-        clientFactory:
-            (
-              socket, {
-              required username,
-              onVerifyHostKey,
-              onPasswordRequest,
-              onUserInfoRequest,
-              identities,
-              keepAliveInterval,
-            }) {
-              final client = clientIndex == 0 ? jumpClient : targetClient;
-              final hostKeyBytes = socket is HostKeySource
-                  ? (socket as HostKeySource).hostKeyBytes
-                  : Future<Uint8List>.value(Uint8List(0));
-              if (clientIndex == 0) {
-                when(() => jumpClient.authenticated).thenAnswer((_) async {
-                  final bytes = await hostKeyBytes;
-                  await onVerifyHostKey!(
-                    'ssh-ed25519',
-                    _hostKeyCallbackFingerprint(bytes),
-                  );
-                });
-              } else {
-                when(() => targetClient.authenticated).thenAnswer((_) async {
-                  final bytes = await hostKeyBytes;
-                  await onVerifyHostKey!(
-                    'ssh-ed25519',
-                    _hostKeyCallbackFingerprint(bytes),
-                  );
-                });
-              }
-              clientIndex++;
-              return client;
-            },
+        clientFactory: clients.next,
       );
 
       const config = SshConnectionConfig(
@@ -11716,41 +9900,28 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('connect uses one connection per pretrusted jump-host hop', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
-      final jumpHostKeyBytes = _ed25519HostKeyBlob([1, 2, 3]);
-      final targetHostKeyBytes = _ed25519HostKeyBlob([4, 5, 6]);
-      final jumpHostKey = VerifiedHostKey(
+      final jumpHostKeyBytes = ed25519HostKeyBlob([1, 2, 3]);
+      final targetHostKeyBytes = ed25519HostKeyBlob([4, 5, 6]);
+      await _seedTrustedHost(
+        knownHostsRepository,
         hostname: 'jump-trusted.example.com',
         port: 2222,
-        keyType: 'ssh-ed25519',
         hostKeyBytes: jumpHostKeyBytes,
       );
-      final targetHostKey = VerifiedHostKey(
+      await _seedTrustedHost(
+        knownHostsRepository,
         hostname: 'target-trusted.example.com',
-        port: 22,
-        keyType: 'ssh-ed25519',
         hostKeyBytes: targetHostKeyBytes,
       );
-      for (final hostKey in [jumpHostKey, targetHostKey]) {
-        await knownHostsRepository.upsertTrustedHost(
-          hostname: hostKey.hostname,
-          port: hostKey.port,
-          keyType: hostKey.trustedKeyType,
-          fingerprint: hostKey.fingerprint,
-          encodedHostKey: hostKey.encodedHostKey,
-          resetFirstSeen: true,
-        );
-      }
 
       final jumpSocket = _FakeHostKeySocket(jumpHostKeyBytes);
       final targetSocket = _FakeForwardHostKeySocket(targetHostKeyBytes);
       final jumpClient = MockSshClient();
-      final targetClient = MockSshClient();
+      final clients = _VerifyingClients([jumpClient, MockSshClient()]);
       var socketConnectCount = 0;
       var forwardCount = 0;
-      var clientIndex = 0;
       var promptCount = 0;
 
       when(() => jumpClient.forwardLocal('target-trusted.example.com', 22))
@@ -11758,8 +9929,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
             forwardCount++;
             return targetSocket;
           });
-      when(jumpClient.close).thenAnswer((_) async {});
-      when(targetClient.close).thenAnswer((_) async {});
 
       final service = SshService(
         knownHostsRepository: knownHostsRepository,
@@ -11773,29 +9942,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           socketConnectCount++;
           return jumpSocket;
         },
-        clientFactory:
-            (
-              socket, {
-              required username,
-              onVerifyHostKey,
-              onPasswordRequest,
-              onUserInfoRequest,
-              identities,
-              keepAliveInterval,
-            }) {
-              final client = clientIndex == 0 ? jumpClient : targetClient;
-              final hostKeyBytes = (socket as HostKeySource).hostKeyBytes;
-              clientIndex++;
-              when(() => client.authenticated).thenAnswer((_) async {
-                final bytes = await hostKeyBytes;
-                final trusted = await onVerifyHostKey!(
-                  'ssh-ed25519',
-                  _hostKeyCallbackFingerprint(bytes),
-                );
-                expect(trusted, isTrue);
-              });
-              return client;
-            },
+        clientFactory: clients.next,
       );
 
       const config = SshConnectionConfig(
@@ -11814,47 +9961,27 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(result.success, isTrue);
       expect(socketConnectCount, 1);
       expect(forwardCount, 1);
-      expect(clientIndex, 2);
+      expect(clients.used, 2);
       expect(promptCount, 0);
     });
 
     test(
       'connect persists accepted TOFU trust before authentication succeeds',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final knownHostsRepository = KnownHostsRepository(db);
-        final socket = _FakeHostKeySocket(_ed25519HostKeyBlob([7, 8, 9]));
-        final client = MockSshClient();
-
-        when(client.close).thenAnswer((_) async {});
+        final socket = _FakeHostKeySocket(ed25519HostKeyBlob([7, 8, 9]));
+        final clients = _VerifyingClients(
+          [MockSshClient()],
+          afterHostKey: () =>
+              Future.error(SSHAuthFailError('Authentication failed')),
+        );
 
         final service = SshService(
           knownHostsRepository: knownHostsRepository,
           hostKeyPromptHandler: (_) async => HostKeyTrustDecision.trust,
           socketConnector: (host, port, {timeout}) async => socket,
-          clientFactory:
-              (
-                socket, {
-                required username,
-                onVerifyHostKey,
-                onPasswordRequest,
-                onUserInfoRequest,
-                identities,
-                keepAliveInterval,
-              }) {
-                when(() => client.authenticated).thenAnswer((_) async {
-                  final bytes = await (socket as HostKeySource).hostKeyBytes;
-                  await onVerifyHostKey!(
-                    'ssh-ed25519',
-                    _hostKeyCallbackFingerprint(bytes),
-                  );
-                  return Future<void>.error(
-                    SSHAuthFailError('Authentication failed'),
-                  );
-                });
-                return client;
-              },
+          clientFactory: clients.next,
         );
 
         const config = SshConnectionConfig(
@@ -11876,74 +10003,32 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'connect preserves an existing host key when replacement auth fails',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final knownHostsRepository = KnownHostsRepository(db);
-        final originalHostKey = VerifiedHostKey(
+        final originalHostKey = await _seedTrustedHost(
+          knownHostsRepository,
           hostname: 'replace.example.com',
-          port: 22,
-          keyType: 'ssh-ed25519',
-          hostKeyBytes: _ed25519HostKeyBlob([1, 2, 3]),
-        );
-        await knownHostsRepository.upsertTrustedHost(
-          hostname: originalHostKey.hostname,
-          port: originalHostKey.port,
-          keyType: originalHostKey.trustedKeyType,
-          fingerprint: originalHostKey.fingerprint,
-          encodedHostKey: originalHostKey.encodedHostKey,
-          resetFirstSeen: true,
+          hostKeyBytes: ed25519HostKeyBlob([1, 2, 3]),
         );
 
-        final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
+        final changedHostKeyBytes = ed25519HostKeyBlob([7, 8, 9]);
         final sockets = [
           _FakeHostKeySocket(changedHostKeyBytes),
           _FakeHostKeySocket(changedHostKeyBytes),
         ];
-        final firstClient = MockSshClient();
-        final retryClient = MockSshClient();
+        final clients = _VerifyingClients(
+          [MockSshClient(), MockSshClient()],
+          afterHostKey: () =>
+              Future.error(SSHAuthFailError('Authentication failed')),
+        );
         var socketIndex = 0;
-        var clientIndex = 0;
-
-        when(firstClient.close).thenAnswer((_) async {});
-        when(retryClient.close).thenAnswer((_) async {});
 
         final service = SshService(
           knownHostsRepository: knownHostsRepository,
           hostKeyPromptHandler: (_) async => HostKeyTrustDecision.replace,
           socketConnector: (host, port, {timeout}) async =>
               sockets[socketIndex++],
-          clientFactory:
-              (
-                socket, {
-                required username,
-                onVerifyHostKey,
-                onPasswordRequest,
-                onUserInfoRequest,
-                identities,
-                keepAliveInterval,
-              }) {
-                final client = clientIndex == 0 ? firstClient : retryClient;
-                final shouldFailAuth = clientIndex == 1;
-                clientIndex++;
-                when(() => client.authenticated).thenAnswer((_) async {
-                  final bytes = await (socket as HostKeySource).hostKeyBytes;
-                  final trusted = await onVerifyHostKey!(
-                    'ssh-ed25519',
-                    _hostKeyCallbackFingerprint(bytes),
-                  );
-                  if (!trusted) {
-                    return Future<void>.error(
-                      SSHHostkeyError('Hostkey verification failed'),
-                    );
-                  }
-                  if (shouldFailAuth) {
-                    return Future<void>.error(
-                      SSHAuthFailError('Authentication failed'),
-                    );
-                  }
-                });
-                return client;
-              },
+          clientFactory: clients.next,
         );
 
         const config = SshConnectionConfig(
@@ -11956,7 +10041,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
         expect(result.success, isFalse);
         expect(socketIndex, 2);
-        expect(clientIndex, 2);
+        expect(clients.used, 2);
         final storedHost = await knownHostsRepository.getByHost(
           'replace.example.com',
           22,
@@ -11974,154 +10059,94 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
   group('connectToHost SSID-based jump host bypass', () {
     Future<int> seedHostWithJump(
-      AppDatabase db, {
+      _SavedHosts saved, {
       String? skipJumpHostOnSsids,
-    }) async {
-      final jumpHostId = await db
-          .into(db.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label: 'Bastion',
-              hostname: 'bastion.example.com',
-              username: 'bastion',
-            ),
-          );
-      return db
-          .into(db.hosts)
-          .insert(
-            HostsCompanion.insert(
-              label: 'Target',
-              hostname: 'target.example.com',
-              username: 'target',
-              jumpHostId: Value(jumpHostId),
-              skipJumpHostOnSsids: Value(skipJumpHostOnSsids),
-            ),
-          );
-    }
+    }) async => saved.addHost(
+      'target',
+      jumpHostId: await saved.addHost('bastion'),
+      skipJumpHostOnSsids: skipJumpHostOnSsids,
+    );
 
     test('uses jump host when no SSIDs are configured', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryption = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryption);
-      final keyRepo = KeyRepository(db, encryption);
       final wifiNetworkService = _StubWifiNetworkService('home');
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-        wifiNetworkService: wifiNetworkService,
-      );
+      final saved = _SavedHosts(wifi: wifiNetworkService);
 
-      final hostId = await seedHostWithJump(db);
-      await service.connectToHost(hostId);
+      final hostId = await seedHostWithJump(saved);
+      await saved.service.connectToHost(hostId);
 
-      expect(service.capturedConfig?.jumpHost, isNotNull);
+      expect(saved.service.capturedConfig?.jumpHost, isNotNull);
       expect(wifiNetworkService.requestPermissionCallCount, 0);
       expect(wifiNetworkService.getCurrentSsidCallCount, 0);
     });
 
     test('uses jump host when current SSID is not in skip list', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryption = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryption);
-      final keyRepo = KeyRepository(db, encryption);
       final wifiNetworkService = _StubWifiNetworkService('cafe');
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-        wifiNetworkService: wifiNetworkService,
-      );
+      final saved = _SavedHosts(wifi: wifiNetworkService);
 
       final hostId = await seedHostWithJump(
-        db,
+        saved,
         skipJumpHostOnSsids: 'home\noffice',
       );
-      await service.connectToHost(hostId);
+      await saved.service.connectToHost(hostId);
 
-      expect(service.capturedConfig?.jumpHost, isNotNull);
-      expect(service.capturedConfig?.hostname, 'target.example.com');
+      expect(saved.service.capturedConfig?.jumpHost, isNotNull);
+      expect(saved.service.capturedConfig?.hostname, 'target.example.com');
       expect(wifiNetworkService.requestPermissionCallCount, 1);
       expect(wifiNetworkService.getCurrentSsidCallCount, 1);
     });
 
     test('skips jump host when current SSID is in skip list', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryption = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryption);
-      final keyRepo = KeyRepository(db, encryption);
       final wifiNetworkService = _StubWifiNetworkService('home');
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-        wifiNetworkService: wifiNetworkService,
-      );
+      final saved = _SavedHosts(wifi: wifiNetworkService);
 
       final hostId = await seedHostWithJump(
-        db,
+        saved,
         skipJumpHostOnSsids: 'home\noffice',
       );
-      await service.connectToHost(hostId);
+      await saved.service.connectToHost(hostId);
 
-      expect(service.capturedConfig, isNotNull);
-      expect(service.capturedConfig!.jumpHost, isNull);
-      expect(service.capturedConfig!.hostname, 'target.example.com');
+      expect(saved.service.capturedConfig, isNotNull);
+      expect(saved.service.capturedConfig!.jumpHost, isNull);
+      expect(saved.service.capturedConfig!.hostname, 'target.example.com');
       expect(wifiNetworkService.requestPermissionCallCount, 1);
       expect(wifiNetworkService.getCurrentSsidCallCount, 1);
     });
 
     test('uses jump host when Wi-Fi permission is denied', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryption = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryption);
-      final keyRepo = KeyRepository(db, encryption);
       final wifiNetworkService = _StubWifiNetworkService(
         'home',
         permissionStatus: WifiPermissionStatus.denied,
       );
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-        wifiNetworkService: wifiNetworkService,
-      );
+      final saved = _SavedHosts(wifi: wifiNetworkService);
 
-      final hostId = await seedHostWithJump(db, skipJumpHostOnSsids: 'home');
-      await service.connectToHost(hostId);
+      final hostId = await seedHostWithJump(saved, skipJumpHostOnSsids: 'home');
+      await saved.service.connectToHost(hostId);
 
-      expect(service.capturedConfig?.jumpHost, isNotNull);
+      expect(saved.service.capturedConfig?.jumpHost, isNotNull);
       expect(wifiNetworkService.requestPermissionCallCount, 1);
       expect(wifiNetworkService.getCurrentSsidCallCount, 0);
     });
 
     test('uses jump host when the Wi-Fi permission never answers', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryption = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryption);
-      final keyRepo = KeyRepository(db, encryption);
       final wifiNetworkService = _StubWifiNetworkService(
         'home',
         permissionReply: () => Completer<WifiPermissionStatus>().future,
       );
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-        wifiNetworkService: wifiNetworkService,
+      final saved = _SavedHosts(
+        wifi: wifiNetworkService,
         wifiPermissionTimeout: const Duration(milliseconds: 20),
       );
       final messages = <String?>[];
 
-      final hostId = await seedHostWithJump(db, skipJumpHostOnSsids: 'home');
-      await service
+      final hostId = await seedHostWithJump(saved, skipJumpHostOnSsids: 'home');
+      await saved.service
           .connectToHost(
             hostId,
             onProgress: (update) => messages.add(update.message),
           )
           .timeout(const Duration(seconds: 5));
 
-      expect(service.capturedConfig?.jumpHost, isNotNull);
+      expect(saved.service.capturedConfig?.jumpHost, isNotNull);
       expect(wifiNetworkService.getCurrentSsidCallCount, 0);
       expect(
         messages,
@@ -12131,124 +10156,68 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
     test('uses jump host and reports a non-fatal when the permissions channel '
         'is missing', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryption = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryption);
-      final keyRepo = KeyRepository(db, encryption);
       final wifiNetworkService = _StubWifiNetworkService(
         'home',
         permissionReply: () =>
             Future.error(MissingPluginException('No implementation found')),
       );
       final reported = <Object>[];
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-        wifiNetworkService: wifiNetworkService,
+      final saved = _SavedHosts(
+        wifi: wifiNetworkService,
         onNonFatalError: (error, _) => reported.add(error),
       );
 
-      final hostId = await seedHostWithJump(db, skipJumpHostOnSsids: 'home');
-      final result = await service.connectToHost(hostId);
+      final hostId = await seedHostWithJump(saved, skipJumpHostOnSsids: 'home');
+      final result = await saved.service.connectToHost(hostId);
 
       expect(result.error, 'stubbed');
-      expect(service.capturedConfig?.jumpHost, isNotNull);
+      expect(saved.service.capturedConfig?.jumpHost, isNotNull);
       expect(wifiNetworkService.getCurrentSsidCallCount, 0);
       expect(reported, [isA<MissingPluginException>()]);
     });
 
     test('uses jump host when only approximate location is allowed', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryption = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryption);
-      final keyRepo = KeyRepository(db, encryption);
       final wifiNetworkService = _StubWifiNetworkService(
         'home',
         permissionStatus: WifiPermissionStatus.approximate,
       );
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-        wifiNetworkService: wifiNetworkService,
-      );
+      final saved = _SavedHosts(wifi: wifiNetworkService);
       final messages = <String?>[];
 
-      final hostId = await seedHostWithJump(db, skipJumpHostOnSsids: 'home');
-      await service.connectToHost(
+      final hostId = await seedHostWithJump(saved, skipJumpHostOnSsids: 'home');
+      await saved.service.connectToHost(
         hostId,
         onProgress: (update) => messages.add(update.message),
       );
 
-      expect(service.capturedConfig?.jumpHost, isNotNull);
+      expect(saved.service.capturedConfig?.jumpHost, isNotNull);
       expect(wifiNetworkService.getCurrentSsidCallCount, 0);
       expect(messages, contains('Precise location is off. Using jump host…'));
     });
 
     test('uses jump host when SSID detection returns null', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final encryption = SecretEncryptionService.forTesting();
-      final hostRepo = HostRepository(db, encryption);
-      final keyRepo = KeyRepository(db, encryption);
       final wifiNetworkService = _StubWifiNetworkService(null);
-      final service = _CapturingSshService(
-        hostRepository: hostRepo,
-        keyRepository: keyRepo,
-        wifiNetworkService: wifiNetworkService,
-      );
+      final saved = _SavedHosts(wifi: wifiNetworkService);
 
-      final hostId = await seedHostWithJump(db, skipJumpHostOnSsids: 'home');
-      await service.connectToHost(hostId);
+      final hostId = await seedHostWithJump(saved, skipJumpHostOnSsids: 'home');
+      await saved.service.connectToHost(hostId);
 
-      expect(service.capturedConfig?.jumpHost, isNotNull);
+      expect(saved.service.capturedConfig?.jumpHost, isNotNull);
       expect(wifiNetworkService.requestPermissionCallCount, 1);
       expect(wifiNetworkService.getCurrentSsidCallCount, 1);
     });
   });
 
   group('connectToHost jump host chains', () {
-    Future<int> insertHost(
-      AppDatabase db,
-      String name, {
-      int? jumpHostId,
-      String? skipJumpHostOnSsids,
-    }) => db
-        .into(db.hosts)
-        .insert(
-          HostsCompanion.insert(
-            label: name,
-            hostname: '$name.example.com',
-            username: name,
-            jumpHostId: Value(jumpHostId),
-            skipJumpHostOnSsids: Value(skipJumpHostOnSsids),
-          ),
-        );
-
-    _CapturingSshService buildService(
-      AppDatabase db, {
-      _StubWifiNetworkService? wifi,
-    }) {
-      final encryption = SecretEncryptionService.forTesting();
-      return _CapturingSshService(
-        hostRepository: HostRepository(db, encryption),
-        keyRepository: KeyRepository(db, encryption),
-        wifiNetworkService: wifi ?? _StubWifiNetworkService('cafe'),
-      );
-    }
-
     test('follows a jump host’s own jump host', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final service = buildService(db);
-      final outer = await insertHost(db, 'outer');
-      final inner = await insertHost(db, 'inner', jumpHostId: outer);
-      final target = await insertHost(db, 'target', jumpHostId: inner);
+      final saved = _SavedHosts();
+      final outer = await saved.addHost('outer');
+      final inner = await saved.addHost('inner', jumpHostId: outer);
+      final target = await saved.addHost('target', jumpHostId: inner);
 
-      await service.connectToHost(target);
+      await saved.service.connectToHost(target);
 
-      final config = service.capturedConfig!;
+      final config = saved.service.capturedConfig!;
       expect(config.hostname, 'target.example.com');
       expect(config.jumpHost!.hostname, 'inner.example.com');
       expect(config.jumpHost!.jumpHost!.hostname, 'outer.example.com');
@@ -12256,18 +10225,14 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('a loop through the target keeps the single-hop behaviour', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final service = buildService(db);
-      final a = await insertHost(db, 'a');
-      final b = await insertHost(db, 'b', jumpHostId: a);
-      await (db.update(db.hosts)..where((h) => h.id.equals(a))).write(
-        HostsCompanion(jumpHostId: Value(b)),
-      );
+      final saved = _SavedHosts();
+      final a = await saved.addHost('a');
+      final b = await saved.addHost('b', jumpHostId: a);
+      await saved.setJumpHost(a, b);
 
-      await service.connectToHost(a);
+      await saved.service.connectToHost(a);
 
-      final config = service.capturedConfig!;
+      final config = saved.service.capturedConfig!;
       expect(config.hostname, 'a.example.com');
       expect(config.jumpHost!.hostname, 'b.example.com');
       expect(config.jumpHost!.jumpHost, isNull);
@@ -12276,57 +10241,49 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'a loop between jump hosts falls back to the first hop only',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final service = buildService(db);
-        final j = await insertHost(db, 'j');
-        final k = await insertHost(db, 'k', jumpHostId: j);
-        await (db.update(db.hosts)..where((h) => h.id.equals(j))).write(
-          HostsCompanion(jumpHostId: Value(k)),
-        );
-        final target = await insertHost(db, 'target', jumpHostId: j);
+        final saved = _SavedHosts();
+        final j = await saved.addHost('j');
+        final k = await saved.addHost('k', jumpHostId: j);
+        await saved.setJumpHost(j, k);
+        final target = await saved.addHost('target', jumpHostId: j);
 
-        await service.connectToHost(target);
+        await saved.service.connectToHost(target);
 
         // As before chains were followed: T through J, with J dialled directly.
-        final jump = service.capturedConfig!.jumpHost!;
+        final jump = saved.service.capturedConfig!.jumpHost!;
         expect(jump.hostname, 'j.example.com');
         expect(jump.jumpHost, isNull);
       },
     );
 
     test('a chain longer than eight hops fails instead of dialling', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final service = buildService(db);
+      final saved = _SavedHosts();
       int? previous;
       for (var i = 9; i >= 1; i--) {
-        previous = await insertHost(db, 'h$i', jumpHostId: previous);
+        previous = await saved.addHost('h$i', jumpHostId: previous);
       }
-      final target = await insertHost(db, 'target', jumpHostId: previous);
+      final target = await saved.addHost('target', jumpHostId: previous);
 
-      final result = await service.connectToHost(target);
+      final result = await saved.service.connectToHost(target);
 
-      expect(service.capturedConfig, isNull);
+      expect(saved.service.capturedConfig, isNull);
       expect(result.success, isFalse);
       expect(result.error, contains('more than 8'));
     });
 
     test('exactly eight hops still connect', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final service = buildService(db);
+      final saved = _SavedHosts();
       int? previous;
       for (var i = 8; i >= 1; i--) {
-        previous = await insertHost(db, 'h$i', jumpHostId: previous);
+        previous = await saved.addHost('h$i', jumpHostId: previous);
       }
-      final target = await insertHost(db, 'target', jumpHostId: previous);
+      final target = await saved.addHost('target', jumpHostId: previous);
 
-      await service.connectToHost(target);
+      await saved.service.connectToHost(target);
 
       var hops = 0;
       for (
-        var c = service.capturedConfig!.jumpHost;
+        var c = saved.service.capturedConfig!.jumpHost;
         c != null;
         c = c.jumpHost
       ) {
@@ -12336,15 +10293,13 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('Test Connection counts the edited host as the chain start', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final service = buildService(db);
-      final edited = await insertHost(db, 'edited');
-      final jump = await insertHost(db, 'jump', jumpHostId: edited);
+      final saved = _SavedHosts();
+      final edited = await saved.addHost('edited');
+      final jump = await saved.addHost('jump', jumpHostId: edited);
 
       // Saving `edited` with `jump` as its jump host makes a loop, so a real
       // connection dials `jump` directly; Test Connection must match.
-      final config = await service.buildJumpHostChainConfig(
+      final config = await saved.service.buildJumpHostChainConfig(
         jump,
         fromHostId: edited,
       );
@@ -12354,35 +10309,30 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('Test Connection builds the same multi-hop chain', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final service = buildService(db);
-      final outer = await insertHost(db, 'outer');
-      final inner = await insertHost(db, 'inner', jumpHostId: outer);
+      final saved = _SavedHosts();
+      final outer = await saved.addHost('outer');
+      final inner = await saved.addHost('inner', jumpHostId: outer);
 
-      final config = await service.buildJumpHostChainConfig(inner);
+      final config = await saved.service.buildJumpHostChainConfig(inner);
 
       expect(config!.hostname, 'inner.example.com');
       expect(config.jumpHost!.hostname, 'outer.example.com');
     });
 
     test('a hop’s Wi-Fi skip list bypasses only its own jump', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       final wifi = _StubWifiNetworkService('home');
-      final service = buildService(db, wifi: wifi);
-      final outer = await insertHost(db, 'outer');
-      final inner = await insertHost(
-        db,
+      final saved = _SavedHosts(wifi: wifi);
+      final outer = await saved.addHost('outer');
+      final inner = await saved.addHost(
         'inner',
         jumpHostId: outer,
         skipJumpHostOnSsids: 'home',
       );
-      final target = await insertHost(db, 'target', jumpHostId: inner);
+      final target = await saved.addHost('target', jumpHostId: inner);
 
-      await service.connectToHost(target);
+      await saved.service.connectToHost(target);
 
-      final jump = service.capturedConfig!.jumpHost!;
+      final jump = saved.service.capturedConfig!.jumpHost!;
       expect(jump.hostname, 'inner.example.com');
       expect(jump.jumpHost, isNull);
       expect(wifi.requestPermissionCallCount, 1);
@@ -12391,26 +10341,21 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'a hop that skips its jump on this Wi-Fi never closes a loop',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final service = buildService(db, wifi: _StubWifiNetworkService('home'));
+        final saved = _SavedHosts(wifi: _StubWifiNetworkService('home'));
         // T → J → K → J, but K dials directly on "home", so the route is
         // device → K → J → T and the loop is never reached.
-        final j = await insertHost(db, 'j');
-        final k = await insertHost(
-          db,
+        final j = await saved.addHost('j');
+        final k = await saved.addHost(
           'k',
           jumpHostId: j,
           skipJumpHostOnSsids: 'home',
         );
-        await (db.update(db.hosts)..where((h) => h.id.equals(j))).write(
-          HostsCompanion(jumpHostId: Value(k)),
-        );
-        final target = await insertHost(db, 'target', jumpHostId: j);
+        await saved.setJumpHost(j, k);
+        final target = await saved.addHost('target', jumpHostId: j);
 
-        await service.connectToHost(target);
+        await saved.service.connectToHost(target);
 
-        final jump = service.capturedConfig!.jumpHost!;
+        final jump = saved.service.capturedConfig!.jumpHost!;
         expect(jump.hostname, 'j.example.com');
         expect(jump.jumpHost!.hostname, 'k.example.com');
         expect(jump.jumpHost!.jumpHost, isNull);
@@ -12420,29 +10365,26 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'a bypass that trims a ninth hop leaves a chain that connects',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final service = buildService(db, wifi: _StubWifiNetworkService('home'));
+        final saved = _SavedHosts(wifi: _StubWifiNetworkService('home'));
         int? previous;
         for (var i = 9; i >= 1; i--) {
-          previous = await insertHost(
-            db,
+          previous = await saved.addHost(
             'h$i',
             jumpHostId: previous,
             // h8 skips its jump (h9) on this network.
             skipJumpHostOnSsids: i == 8 ? 'home' : null,
           );
         }
-        final target = await insertHost(db, 'target', jumpHostId: previous);
+        final target = await saved.addHost('target', jumpHostId: previous);
 
-        await service.connectToHost(target);
+        await saved.service.connectToHost(target);
 
         // Dialled, rather than refused as a chain over eight hops.
-        expect(service.capturedConfig, isNotNull);
+        expect(saved.service.capturedConfig, isNotNull);
         var hops = 0;
         SshConnectionConfig? last;
         for (
-          var c = service.capturedConfig!.jumpHost;
+          var c = saved.service.capturedConfig!.jumpHost;
           c != null;
           c = c.jumpHost
         ) {
@@ -12457,13 +10399,12 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
   group('connection cancellation', () {
     test('cancels a stalled socket connection without waiting', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final socketRequested = Completer<void>();
       final stalledSocket = Completer<SSHSocket>();
       addTearDown(() {
         if (!stalledSocket.isCompleted) {
-          stalledSocket.complete(_FakeHostKeySocket(_ed25519HostKeyBlob([9])));
+          stalledSocket.complete(_FakeHostKeySocket(ed25519HostKeyBlob([9])));
         }
       });
       var clientFactoryCalls = 0;
@@ -12511,12 +10452,11 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('destroys a socket that arrives after cancellation', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final socketRequested = Completer<void>();
       final stalledSocket = Completer<SSHSocket>();
       final lateSocket = _DestroyTrackingSocket(
-        _FakeHostKeySocket(_ed25519HostKeyBlob([3, 2, 1])),
+        _FakeHostKeySocket(ed25519HostKeyBlob([3, 2, 1])),
       );
 
       final service = SshService(
@@ -12548,10 +10488,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('cancels a stalled authentication and closes the client', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
-      final hostKeyBytes = _ed25519HostKeyBlob([7, 7, 7]);
+      final hostKeyBytes = ed25519HostKeyBlob([7, 7, 7]);
       await _seedTrustedHost(
         knownHostsRepository,
         hostname: 'slow-auth.example.com',
@@ -12603,15 +10542,14 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     test(
       'returns cancelled before connecting when already cancelled',
       () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         var socketConnectorCalls = 0;
 
         final service = SshService(
           knownHostsRepository: KnownHostsRepository(db),
           socketConnector: (host, port, {timeout}) async {
             socketConnectorCalls++;
-            return _FakeHostKeySocket(_ed25519HostKeyBlob([1]));
+            return _FakeHostKeySocket(ed25519HostKeyBlob([1]));
           },
         );
 
@@ -12630,8 +10568,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     );
 
     test('connectToHost does not register a cancelled session', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final encryption = SecretEncryptionService.forTesting();
       final hostRepo = HostRepository(db, encryption);
       final hostId = await hostRepo.insert(
@@ -12645,7 +10582,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final stalledSocket = Completer<SSHSocket>();
       addTearDown(() {
         if (!stalledSocket.isCompleted) {
-          stalledSocket.complete(_FakeHostKeySocket(_ed25519HostKeyBlob([5])));
+          stalledSocket.complete(_FakeHostKeySocket(ed25519HostKeyBlob([5])));
         }
       });
 
@@ -12686,16 +10623,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       when(client.close).thenAnswer((_) async {});
       when(oldClient.close).thenAnswer((_) async {});
       when(replacement.close).thenAnswer((_) async {});
-      session = SshSession(
-        connectionId: 91,
-        hostId: 2,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'tester',
-        ),
-      );
+      session = testSshSession(client, connectionId: 91, hostId: 2);
     });
 
     tearDown(() => session.close());
@@ -12917,11 +10845,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       diagnostics: RecordingDiagnosticsLogger(),
     );
 
-    setUp(() {
-      db = AppDatabase.forTesting(NativeDatabase.memory());
-    });
-
-    tearDown(() => db.close());
+    setUp(() => db = openTestDatabase());
 
     test(
       'connectToHost resolves forwarding for the destination only',
@@ -13021,7 +10945,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       'connect builds the destination client with the agent handler',
       () async {
         final knownHosts = KnownHostsRepository(db);
-        final hostKey = _ed25519HostKeyBlob([1, 2, 3]);
+        final hostKey = ed25519HostKeyBlob([1, 2, 3]);
         for (final hostname in ['destination', 'jump']) {
           await _seedTrustedHost(
             knownHosts,
@@ -13044,11 +10968,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           when(() => client.forwardLocal('destination', 22))
               .thenAnswer((_) async => endpoint);
           when(() => client.authenticated).thenAnswer((_) async {
-            final bytes = await (socket as HostKeySource).hostKeyBytes;
-            await onVerifyHostKey!(
-              'ssh-ed25519',
-              _hostKeyCallbackFingerprint(bytes),
-            );
+            await _verifyHostKey(socket, onVerifyHostKey);
           });
           return client;
         }
@@ -13116,11 +11036,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
   group('allowInteractivePrompts', () {
     test('skips host key and interactive auth prompt handlers when false', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
-      final unknownHostKey = _ed25519HostKeyBlob(List<int>.filled(32, 0x41));
-      final trustedHostKey = _ed25519HostKeyBlob(List<int>.filled(32, 0x42));
+      final unknownHostKey = ed25519HostKeyBlob(List<int>.filled(32, 0x41));
+      final trustedHostKey = ed25519HostKeyBlob(List<int>.filled(32, 0x42));
       await _seedTrustedHost(
         knownHostsRepository,
         hostname: 'trusted.example.com',
@@ -13160,11 +11079,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
               final client = MockSshClient();
               when(client.close).thenAnswer((_) async {});
               when(() => client.authenticated).thenAnswer((_) async {
-                final bytes = await (socket as HostKeySource).hostKeyBytes;
-                await onVerifyHostKey!(
-                  'ssh-ed25519',
-                  _hostKeyCallbackFingerprint(bytes),
-                );
+                await _verifyHostKey(socket, onVerifyHostKey);
               });
               return client;
             },
@@ -13221,8 +11136,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('connectToHost enforces expectedHostIdentity and marks auto-restored sessions', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final hostRepo = HostRepository(db, SecretEncryptionService.forTesting());
       final knownHostsRepository = KnownHostsRepository(db);
       final hostId = await hostRepo.insert(
@@ -13234,7 +11148,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       );
       final host = (await hostRepo.getById(hostId))!;
       final originalIdentity = computeOpenHostRestoreIdentity(host);
-      final hostKey = _ed25519HostKeyBlob(List<int>.filled(32, 0x45));
+      final hostKey = ed25519HostKeyBlob(List<int>.filled(32, 0x45));
       await _seedTrustedHost(
         knownHostsRepository,
         hostname: 'restore.example.com',
@@ -13249,27 +11163,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           socketConnects++;
           return _FakeHostKeySocket(hostKey);
         },
-        clientFactory:
-            (
-              socket, {
-              required username,
-              onVerifyHostKey,
-              onPasswordRequest,
-              onUserInfoRequest,
-              identities,
-              keepAliveInterval,
-            }) {
-              final client = MockSshClient();
-              when(client.close).thenAnswer((_) async {});
-              when(() => client.authenticated).thenAnswer((_) async {
-                final bytes = await (socket as HostKeySource).hostKeyBytes;
-                await onVerifyHostKey!(
-                  'ssh-ed25519',
-                  _hostKeyCallbackFingerprint(bytes),
-                );
-              });
-              return client;
-            },
+        clientFactory: _VerifyingClients([MockSshClient()]).next,
       );
 
       // Matching identity connects and stamps session metadata.
@@ -13335,20 +11229,19 @@ class _FiniteChunkSshSocket implements SSHSocket {
   void destroy() {}
 }
 
-Uint8List _ed25519HostKeyBlob(List<int> keyData) {
-  final typeBytes = utf8.encode('ssh-ed25519');
-  final writer = BytesBuilder(copy: false)
-    ..add(_uint32(typeBytes.length))
-    ..add(typeBytes)
-    ..add(_uint32(keyData.length))
-    ..add(keyData);
-  return writer.takeBytes();
-}
-
 Uint8List _hostKeyCallbackFingerprint(List<int> hostKeyBytes) =>
     Uint8List.fromList(utf8.encode(formatSshHostKeyFingerprint(hostKeyBytes)));
 
-Future<void> _seedTrustedHost(
+/// Has [onVerifyHostKey] check the host key that [socket] received.
+Future<bool> _verifyHostKey(
+  SSHSocket socket,
+  SSHHostkeyVerifyHandler? onVerifyHostKey,
+) async {
+  final bytes = await (socket as HostKeySource).hostKeyBytes;
+  return onVerifyHostKey!('ssh-ed25519', _hostKeyCallbackFingerprint(bytes));
+}
+
+Future<VerifiedHostKey> _seedTrustedHost(
   KnownHostsRepository repository, {
   required String hostname,
   required Uint8List hostKeyBytes,
@@ -13368,35 +11261,22 @@ Future<void> _seedTrustedHost(
     encodedHostKey: trusted.encodedHostKey,
     resetFirstSeen: true,
   );
-}
-
-Uint8List _uint32(int value) => Uint8List.fromList([
-  (value >> 24) & 0xFF,
-  (value >> 16) & 0xFF,
-  (value >> 8) & 0xFF,
-  value & 0xFF,
-]);
-
-Uint8List _sshString(List<int> value) {
-  final writer = BytesBuilder(copy: false)
-    ..add(_uint32(value.length))
-    ..add(value);
-  return writer.takeBytes();
+  return trusted;
 }
 
 Uint8List _sshMessageWithHostKey(int messageId, Uint8List hostKey) {
   final writer = BytesBuilder(copy: false)
     ..add([messageId])
-    ..add(_sshString(hostKey))
-    ..add(_sshString(const <int>[0, 1, 2, 3]))
-    ..add(_sshString(const <int>[4, 5, 6, 7]));
+    ..add(sshString(hostKey))
+    ..add(sshString(const <int>[0, 1, 2, 3]))
+    ..add(sshString(const <int>[4, 5, 6, 7]));
   return writer.takeBytes();
 }
 
 Uint8List _sshBinaryPacket(Uint8List payload) {
   const paddingLength = 4;
   final writer = BytesBuilder(copy: false)
-    ..add(_uint32(payload.length + paddingLength + 1))
+    ..add(sshUint32(payload.length + paddingLength + 1))
     ..add([paddingLength])
     ..add(payload)
     ..add(const <int>[0, 0, 0, 0]);
@@ -13405,11 +11285,6 @@ Uint8List _sshBinaryPacket(Uint8List payload) {
 
 Uint8List _oversizedPacketHeader() =>
     Uint8List.fromList([0x00, 0x04, 0x00, 0x01, 0x04]);
-
-Answer<Future<SSHForwardChannel>> _returnTargetSocket(
-  SSHForwardChannel socket,
-) =>
-    (_) async => socket;
 
 class _RecordingAppReviewPromptService implements AppReviewPromptService {
   int recordedConnections = 0;

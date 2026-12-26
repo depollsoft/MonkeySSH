@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert' show utf8;
 import 'dart:io' show File, gzip;
 
@@ -42,7 +40,6 @@ bool _containsBytes(List<int> haystack, List<int> needle) {
   return false;
 }
 
-/// Registers tests from monkeymux_assets_test.dart.
 void registerDomainServicesMonkeymuxAssetsTests() {
   group('monkeymux_assets', () {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -53,17 +50,9 @@ void registerDomainServicesMonkeymuxAssetsTests() {
       expect(manifest.entries, isNotEmpty);
       for (final entry in manifest.entries) {
         final bytes = await rootBundle.load(entry.asset);
-        final assetBytes = bytes.buffer.asUint8List(
-          bytes.offsetInBytes,
-          bytes.lengthInBytes,
+        final binaryBytes = gzip.decode(
+          bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
         );
-        final binaryBytes = switch (entry.encoding) {
-          null || '' || 'none' => assetBytes,
-          'gzip' => Uint8List.fromList(gzip.decode(assetBytes)),
-          final encoding => throw StateError(
-            'Unsupported MonkeyMux asset encoding: $encoding',
-          ),
-        };
 
         expect(entry.encoding, 'gzip', reason: entry.asset);
         expect(entry.asset, endsWith('.gz'));

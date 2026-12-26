@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -7,7 +5,19 @@ import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/presentation/widgets/acp_config_option_controls.dart';
 
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
+
+const _modelOption = AcpSelectConfigOption(
+  id: 'model',
+  name: 'Model',
+  category: 'model',
+  currentValue: 'fast',
+  options: [
+    AcpConfigValue(value: 'fast', name: 'Fast'),
+    AcpConfigValue(value: 'smart', name: 'Smart'),
+  ],
+);
 
 Future<void> _pump(
   WidgetTester tester,
@@ -15,10 +25,7 @@ Future<void> _pump(
   Size size = const Size(400, 800),
   bool wrapInMaterialApp = true,
 }) async {
-  tester.view.physicalSize = size;
-  tester.view.devicePixelRatio = 1.0;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
+  useViewSize(tester, size);
   await tester.pumpWidget(
     wrapInMaterialApp ? MaterialApp(home: Scaffold(body: child)) : child,
   );
@@ -34,16 +41,7 @@ void registerAcpConfigOptionControlsTests() {
           tester,
           AcpConfigOptionControls(
             options: const [
-              AcpSelectConfigOption(
-                id: 'model',
-                name: 'Model',
-                category: 'model',
-                currentValue: 'fast',
-                options: [
-                  AcpConfigValue(value: 'fast', name: 'Fast'),
-                  AcpConfigValue(value: 'smart', name: 'Smart'),
-                ],
-              ),
+              _modelOption,
               AcpBooleanConfigOption(
                 id: 'yolo',
                 name: 'Auto-approve',
@@ -58,12 +56,10 @@ void registerAcpConfigOptionControlsTests() {
         expect(find.widgetWithText(ListTile, 'Model'), findsOneWidget);
         expect(find.text('Auto-approve'), findsOneWidget);
 
-        // Toggle the boolean.
         await tester.tap(find.byType(Switch));
         await tester.pumpAndSettle();
         expect(calls, contains(('yolo', true)));
 
-        // Change the select via the value picker.
         await tester.tap(find.widgetWithText(ListTile, 'Model'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Smart'));
@@ -262,18 +258,7 @@ void registerAcpConfigOptionControlsTests() {
       await _pump(
         tester,
         AcpConfigOptionControls(
-          options: const [
-            AcpSelectConfigOption(
-              id: 'model',
-              name: 'Model',
-              category: 'model',
-              currentValue: 'fast',
-              options: [
-                AcpConfigValue(value: 'fast', name: 'Fast'),
-                AcpConfigValue(value: 'smart', name: 'Smart'),
-              ],
-            ),
-          ],
+          options: const [_modelOption],
           onSetConfigOption: (id, value) async => calls.add((id, value)),
         ),
       );

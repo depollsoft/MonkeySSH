@@ -10,7 +10,6 @@ import 'package:monkeyssh/domain/services/push/push_event.dart';
 
 import '../../../helpers/mocks.dart';
 
-/// Registers tests from push_kind_filter_test.dart.
 void registerDomainServicesPushPushKindFilterTests() {
   group('push_kind_filter', () {
     PushEvent? parse(Map<String, Object?> json) =>

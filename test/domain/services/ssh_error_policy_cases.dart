@@ -5,7 +5,6 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:monkeyssh/domain/services/ssh_error_policy.dart';
 
-/// Registers tests from ssh_error_policy_test.dart.
 void registerDomainServicesSshErrorPolicyTests() {
   group('ssh_error_policy', () {
     group('SSH socket failures', () {

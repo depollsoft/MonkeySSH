@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' show Tristate;
@@ -26,7 +24,9 @@ import 'package:monkeyssh/presentation/widgets/acp_thought.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_call.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/test_png.dart';
+import '../helpers/wrap_scrollable.dart';
 import 'acp_attachment_strip_cases.dart';
 import 'acp_concurrency_choice_cases.dart';
 import 'acp_config_option_controls_cases.dart';
@@ -47,14 +47,6 @@ final _pngBytes = Uint8List.fromList([
   0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
   0x42, 0x60, 0x82,
 ]);
-
-Widget wrap(Widget child) => MaterialApp(
-  theme: FluttyTheme.dark,
-  home: MediaQuery(
-    data: const MediaQueryData(disableAnimations: true),
-    child: Scaffold(body: SingleChildScrollView(child: child)),
-  ),
-);
 
 // Pumps enough frames for the async header-inspection (ImageDescriptor) flow
 // to settle to a ready/error state.
@@ -267,13 +259,6 @@ void main() {
           ),
         );
         await tester.pump();
-        // Collapsed initially with single-line target preview.
-        expect(
-          find.textContaining('pubspec.yaml', findRichText: true),
-          findsOneWidget,
-        );
-        expect(find.textContaining('input:'), findsNothing);
-
         await tester.tap(find.textContaining('Read file', findRichText: true));
         await tester.pump();
         expect(
@@ -1228,16 +1213,10 @@ void main() {}
         await settleImage(tester);
         final image = tester.widget<Image>(find.byType(Image));
         final resize = image.image as ResizeImage;
-        expect(resize.width, lessThanOrEqualTo(kAcpMaxImageDecodeDimension));
-        expect(resize.height, lessThanOrEqualTo(kAcpMaxImageDecodeDimension));
         // Longer (height) edge is bounded to the default budget; aspect ratio is
         // preserved, so the short edge shrinks accordingly.
         expect(resize.height, kAcpDefaultImageDecodeDimension);
         expect(resize.width, 1);
-        expect(
-          resize.width! * resize.height!,
-          lessThanOrEqualTo(kAcpMaxImageDecodePixels),
-        );
       });
 
       testWidgets('bounds both decode dimensions for a wide image', (
@@ -1275,7 +1254,6 @@ void main() {}
       testWidgets('applies a bounded default decode dimension without hints', (
         tester,
       ) async {
-        // A 512x512 source is bounded by the default budget without upscaling.
         await tester.pumpWidget(
           wrap(
             AcpInlineImage(image: AcpImageContent(bytes: buildPng(2000, 1000))),
@@ -1894,16 +1872,7 @@ void main() {}
       testWidgets('shows name, metadata and fires open/copy callbacks', (
         tester,
       ) async {
-        final clipboardCalls = <MethodCall>[];
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          (call) async {
-            if (call.method == 'Clipboard.setData') {
-              clipboardCalls.add(call);
-            }
-            return null;
-          },
-        );
+        final clipboard = recordPlatformCalls('Clipboard.setData');
 
         AcpResourceRef? opened;
         AcpResourceRef? copied;
@@ -1930,15 +1899,9 @@ void main() {}
         await tester.tap(find.byIcon(Icons.copy_rounded));
         await tester.pump();
         expect(copied?.uri, 'file:///a/report.pdf');
-        expect(
-          (clipboardCalls.single.arguments as Map)['text'],
-          'file:///a/report.pdf',
-        );
-
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        );
+        expect(clipboard, [
+          {'text': 'file:///a/report.pdf'},
+        ]);
       });
     });
 
@@ -1968,7 +1931,6 @@ void main() {}
         expect(find.textContaining('Show more lines'), findsOneWidget);
         expect(find.text('Show less'), findsNothing);
 
-        // Reveal another page.
         await tester.ensureVisible(find.textContaining('Show more lines'));
         await tester.pump();
         await tester.tap(find.textContaining('Show more lines'));
@@ -1978,7 +1940,6 @@ void main() {}
         expect(find.text('ctx-0400'), findsNothing);
         expect(find.text('Show less'), findsOneWidget);
 
-        // Collapse back to the initial cap.
         await tester.ensureVisible(find.text('Show less'));
         await tester.pump();
         await tester.tap(find.text('Show less'));

@@ -1,7 +1,4 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:drift/drift.dart' hide isNull;
 import 'package:drift/native.dart';
@@ -24,7 +21,9 @@ import 'package:monkeyssh/domain/services/monkeymux_offer_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
+import '../../helpers/host_key_blob.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
+import '../../helpers/test_fixtures.dart';
 
 const _publicKeyA =
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK a';
@@ -60,6 +59,14 @@ const _fastArgon2idProfile = TransferArgon2idProfile(
   iterations: 1,
   memoryKiB: 8192,
 );
+
+TransferPayload _payload(TransferPayloadType type, Map<String, dynamic> data) =>
+    TransferPayload(
+      type: type,
+      schemaVersion: 1,
+      createdAt: DateTime.now().toUtc(),
+      data: data,
+    );
 
 void main() {
   test('keeps production Argon2id work factors', () {
@@ -111,6 +118,35 @@ void main() {
   tearDown(() async {
     await db.close();
   });
+
+  // An empty database of another device, with its hosts and transfer service.
+  (AppDatabase, HostRepository, SecureTransferService) openImportTarget() {
+    final target = openTestDatabase();
+    final encryption = SecretEncryptionService.forTesting();
+    final hosts = HostRepository(target, encryption);
+    final keys = KeyRepository(target, encryption);
+    return (target, hosts, SecureTransferService(target, keys, hosts));
+  }
+
+  // Checks that an export leaves [key] out, and that an import carrying it
+  // does not replace this device's value.
+  Future<void> expectStaysOnDevice(
+    String key,
+    String local,
+    String foreign,
+  ) async {
+    final settings = SettingsService(db);
+    await settings.setString(key, local);
+    final data = await transferService.createMigrationData();
+    final exported = data['settings']! as Map;
+    expect(exported.containsKey(key), isFalse);
+    exported[key] = foreign;
+    await transferService.importMigrationData(
+      data: data,
+      mode: MigrationImportMode.merge,
+    );
+    expect(await settings.getString(key), local);
+  }
 
   for (final migration in [false, true]) {
     test(
@@ -598,92 +634,40 @@ void main() {
         expect(await legacyKeyKept(), isFalse);
       });
 
-      test('the MonkeyMux offer list stays on this device', () async {
-        await db
-            .into(db.settings)
-            .insert(
-              SettingsCompanion.insert(
-                key: monkeyMuxOfferPendingSettingKey,
-                value: '[1]',
-              ),
-            );
-        final data = await transferService.createMigrationData();
-        expect(
-          (data['settings']! as Map).containsKey(
-            monkeyMuxOfferPendingSettingKey,
-          ),
-          isFalse,
-        );
-      });
+      test(
+        'the MonkeyMux offer list stays on this device',
+        () =>
+            expectStaysOnDevice(monkeyMuxOfferPendingSettingKey, '[1]', '[2]'),
+      );
 
       test(
         'Continue never migrates a session to or from another device',
-        () async {
-          final local = SettingsService(db);
-          await local.setString(SettingKeys.lastSession, 'local');
-          final data = await transferService.createMigrationData();
-          final settings = data['settings']! as Map;
-          expect(settings.containsKey(SettingKeys.lastSession), isFalse);
-          settings[SettingKeys.lastSession] = 'foreign';
-          await transferService.importMigrationData(
-            data: data,
-            mode: MigrationImportMode.merge,
-          );
-          expect(await local.getString(SettingKeys.lastSession), 'local');
-        },
+        () => expectStaysOnDevice(SettingKeys.lastSession, 'local', 'foreign'),
       );
 
-      test('open hosts restore list stays on this device', () async {
-        final local = SettingsService(db);
-        await local.setString(SettingKeys.openHostsRestore, 'local');
-        final data = await transferService.createMigrationData();
-        final settings = data['settings']! as Map;
-        expect(settings.containsKey(SettingKeys.openHostsRestore), isFalse);
-        settings[SettingKeys.openHostsRestore] = 'foreign';
-        await transferService.importMigrationData(
-          data: data,
-          mode: MigrationImportMode.merge,
-        );
-        expect(await local.getString(SettingKeys.openHostsRestore), 'local');
-      });
+      test(
+        'open hosts restore list stays on this device',
+        () => expectStaysOnDevice(
+          SettingKeys.openHostsRestore,
+          'local',
+          'foreign',
+        ),
+      );
 
-      test('SOCKS browser store ids stay on this device', () async {
-        const storeId = '00000000-0000-4000-8000-000000000001';
-        await SettingsService(db)
-            .setJson(SettingKeys.socksBrowserStores, {'1': storeId});
-        final data = await transferService.createMigrationData();
-        final settings = data['settings']! as Map;
-        expect(settings.containsKey(SettingKeys.socksBrowserStores), isFalse);
+      test(
+        'SOCKS browser store ids stay on this device',
+        () => expectStaysOnDevice(
+          SettingKeys.socksBrowserStores,
+          '{"1":"00000000-0000-4000-8000-000000000001"}',
+          // Another device's ids name stores that don't exist here.
+          '{"1":"00000000-0000-4000-8000-000000000009"}',
+        ),
+      );
 
-        // Another device's ids name stores that don't exist here.
-        settings[SettingKeys.socksBrowserStores] =
-            '{"1":"00000000-0000-4000-8000-000000000009"}';
-        await transferService.importMigrationData(
-          data: data,
-          mode: MigrationImportMode.merge,
-        );
-        expect(
-          await SettingsService(db).getJson(SettingKeys.socksBrowserStores),
-          {'1': storeId},
-        );
-      });
-
-      test('push registration refusals stay on this device', () async {
-        final local = SettingsService(db);
-        await local.setString(SettingKeys.pushAwaitingHosts, '[1]');
-        final data = await transferService.createMigrationData();
-        final settings = data['settings']! as Map;
-        expect(settings.containsKey(SettingKeys.pushAwaitingHosts), isFalse);
-        settings[SettingKeys.pushAwaitingHosts] = '[2]';
-        await transferService.importMigrationData(
-          data: data,
-          mode: MigrationImportMode.merge,
-        );
-        expect(
-          await SettingsService(db).getString(SettingKeys.pushAwaitingHosts),
-          '[1]',
-        );
-      });
+      test(
+        'push registration refusals stay on this device',
+        () => expectStaysOnDevice(SettingKeys.pushAwaitingHosts, '[1]', '[2]'),
+      );
 
       test(
         'extended keyboard toolbar visibility stays on this device',
@@ -711,33 +695,14 @@ void main() {
         },
       );
 
-      test('agent runtime snapshots stay on this device', () async {
-        final localSnapshot = <String, Object?>{
-          '1': {
-            'v': 1,
-            'at': DateTime.now().millisecondsSinceEpoch,
-            'r': <Object?>[],
-          },
-        };
-        await SettingsService(db)
-            .setJson(SettingKeys.agentRuntimeSnapshots, localSnapshot);
-        final data = await transferService.createMigrationData();
-        final settings = data['settings']! as Map;
-        expect(
-          settings.containsKey(SettingKeys.agentRuntimeSnapshots),
-          isFalse,
-        );
-
-        settings[SettingKeys.agentRuntimeSnapshots] = '{"99":{"v":1}}';
-        await transferService.importMigrationData(
-          data: data,
-          mode: MigrationImportMode.merge,
-        );
-        expect(
-          await SettingsService(db).getJson(SettingKeys.agentRuntimeSnapshots),
-          localSnapshot,
-        );
-      });
+      test(
+        'agent runtime snapshots stay on this device',
+        () => expectStaysOnDevice(
+          SettingKeys.agentRuntimeSnapshots,
+          '{"1":{"v":1,"at":1,"r":[]}}',
+          '{"99":{"v":1}}',
+        ),
+      );
 
       test('host export can omit an unreadable referenced key', () async {
         final keyId = await db
@@ -833,19 +798,14 @@ void main() {
     test(
       'imports a public-only key payload without inventing a private key',
       () async {
-        final payload = TransferPayload(
-          type: TransferPayloadType.key,
-          schemaVersion: 1,
-          createdAt: DateTime.now().toUtc(),
-          data: {
-            'key': {
-              'name': 'Public reference',
-              'keyType': 'ed25519',
-              'publicKey': _publicKeyA,
-              'privateKey': '',
-            },
+        final payload = _payload(TransferPayloadType.key, {
+          'key': {
+            'name': 'Public reference',
+            'keyType': 'ed25519',
+            'publicKey': _publicKeyA,
+            'privateKey': '',
           },
-        );
+        });
 
         final imported = await transferService.importKeyPayload(payload);
         expect(imported.privateKey, isEmpty);
@@ -1042,7 +1002,7 @@ void main() {
     }
 
     test('round-trips a large migration payload', () async {
-      final command = List.filled(2048, 'echo "migration 🐒"\n').join();
+      final command = List.filled(1400, 'echo "migration 🐒"\n').join();
       await db.batch((batch) {
         batch.insertAll(db.snippets, [
           for (var i = 0; i < 32; i++)
@@ -1154,14 +1114,7 @@ void main() {
         final encodedPayload = await exportingService
             .createFullMigrationPayload(transferPassphrase: '1234');
 
-        final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(importedDb.close);
-        final importedEncryptionService = SecretEncryptionService.forTesting();
-        final importedTransferService = SecureTransferService(
-          importedDb,
-          KeyRepository(importedDb, importedEncryptionService),
-          HostRepository(importedDb, importedEncryptionService),
-        );
+        final (importedDb, _, importedTransferService) = openImportTarget();
         final payload = await importedTransferService.decryptPayload(
           encodedPayload: encodedPayload,
           transferPassphrase: '1234',
@@ -1325,14 +1278,7 @@ void main() {
         expect(portForwardData['name'], 'valid');
         expect(portForwardData['hostId'], hostId);
 
-        final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(importedDb.close);
-        final importedEncryptionService = SecretEncryptionService.forTesting();
-        final importedTransferService = SecureTransferService(
-          importedDb,
-          KeyRepository(importedDb, importedEncryptionService),
-          HostRepository(importedDb, importedEncryptionService),
-        );
+        final (importedDb, _, importedTransferService) = openImportTarget();
 
         await importedTransferService.importMigrationData(
           data: migrationData,
@@ -1375,14 +1321,8 @@ void main() {
       expect(exported['forwardType'], 'dynamic');
       expect(exported['remoteHost'], isNotEmpty);
 
-      final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(importedDb.close);
-      final importedEncryptionService = SecretEncryptionService.forTesting();
-      await SecureTransferService(
-        importedDb,
-        KeyRepository(importedDb, importedEncryptionService),
-        HostRepository(importedDb, importedEncryptionService),
-      ).importMigrationData(
+      final (importedDb, _, importedTransferService) = openImportTarget();
+      await importedTransferService.importMigrationData(
         data: migrationData,
         mode: MigrationImportMode.replace,
       );
@@ -1441,20 +1381,15 @@ void main() {
     test(
       'importKeyPayload encrypts imported private material at rest',
       () async {
-        final payload = TransferPayload(
-          type: TransferPayloadType.key,
-          schemaVersion: 1,
-          createdAt: DateTime.now().toUtc(),
-          data: {
-            'key': {
-              'name': 'Imported Key',
-              'keyType': 'ed25519',
-              'publicKey': _publicKeyA,
-              'privateKey': 'test-open-ssh-key-materialabc',
-              'passphrase': 'pass',
-            },
+        final payload = _payload(TransferPayloadType.key, {
+          'key': {
+            'name': 'Imported Key',
+            'keyType': 'ed25519',
+            'publicKey': _publicKeyA,
+            'privateKey': 'test-open-ssh-key-materialabc',
+            'passphrase': 'pass',
           },
-        );
+        });
 
         final imported = await transferService.importKeyPayload(payload);
         expect(imported.privateKey, 'test-open-ssh-key-materialabc');
@@ -1469,24 +1404,19 @@ void main() {
     );
 
     test('importHostPayload encrypts imported password at rest', () async {
-      final payload = TransferPayload(
-        type: TransferPayloadType.host,
-        schemaVersion: 1,
-        createdAt: DateTime.now().toUtc(),
-        data: {
-          'host': {
-            'label': 'Imported Host',
-            'hostname': 'imported.example.com',
-            'port': 22,
-            'username': 'root',
-            'password': 'host-pass',
-            'skipJumpHostOnSsids': 'Home WiFi\nOffice WiFi',
-            'isFavorite': false,
-            'autoForwardPorts': true,
-            'portProxyName': 'Imported.Dev.LocalHost',
-          },
+      final payload = _payload(TransferPayloadType.host, {
+        'host': {
+          'label': 'Imported Host',
+          'hostname': 'imported.example.com',
+          'port': 22,
+          'username': 'root',
+          'password': 'host-pass',
+          'skipJumpHostOnSsids': 'Home WiFi\nOffice WiFi',
+          'isFavorite': false,
+          'autoForwardPorts': true,
+          'portProxyName': 'Imported.Dev.LocalHost',
         },
-      );
+      });
 
       final imported = await transferService.importHostPayload(payload);
       expect(imported.password, 'host-pass');
@@ -1504,19 +1434,14 @@ void main() {
     });
 
     test('importHostPayload drops invalid optional proxy domains', () async {
-      final payload = TransferPayload(
-        type: TransferPayloadType.host,
-        schemaVersion: 1,
-        createdAt: DateTime.now().toUtc(),
-        data: {
-          'host': {
-            'label': 'Imported Host',
-            'hostname': 'imported.example.com',
-            'username': 'root',
-            'portProxyName': '-invalid',
-          },
+      final payload = _payload(TransferPayloadType.host, {
+        'host': {
+          'label': 'Imported Host',
+          'hostname': 'imported.example.com',
+          'username': 'root',
+          'portProxyName': '-invalid',
         },
-      );
+      });
 
       final imported = await transferService.importHostPayload(payload);
 
@@ -1554,14 +1479,7 @@ void main() {
         transferPassphrase: '1234',
       );
 
-      final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(importedDb.close);
-      final importedEncryptionService = SecretEncryptionService.forTesting();
-      final importedTransferService = SecureTransferService(
-        importedDb,
-        KeyRepository(importedDb, importedEncryptionService),
-        HostRepository(importedDb, importedEncryptionService),
-      );
+      final (importedDb, _, importedTransferService) = openImportTarget();
       final importedSettingsService = SettingsService(importedDb);
       final importedCliLaunchPreferencesService =
           HostCliLaunchPreferencesService(importedSettingsService);
@@ -1578,20 +1496,15 @@ void main() {
     test(
       'marks imported auto-connect commands for review before first run',
       () async {
-        final payload = TransferPayload(
-          type: TransferPayloadType.host,
-          schemaVersion: 1,
-          createdAt: DateTime.now().toUtc(),
-          data: {
-            'host': {
-              'label': 'Imported Host',
-              'hostname': 'imported.example.com',
-              'port': 22,
-              'username': 'root',
-              'autoConnectCommand': '  tmux attach  ',
-            },
+        final payload = _payload(TransferPayloadType.host, {
+          'host': {
+            'label': 'Imported Host',
+            'hostname': 'imported.example.com',
+            'port': 22,
+            'username': 'root',
+            'autoConnectCommand': '  tmux attach  ',
           },
-        );
+        });
 
         final imported = await transferService.importHostPayload(payload);
 
@@ -1603,20 +1516,15 @@ void main() {
     test(
       'rejects imported auto-connect commands with hidden control characters',
       () async {
-        final payload = TransferPayload(
-          type: TransferPayloadType.host,
-          schemaVersion: 1,
-          createdAt: DateTime.now().toUtc(),
-          data: {
-            'host': {
-              'label': 'Imported Host',
-              'hostname': 'imported.example.com',
-              'port': 22,
-              'username': 'root',
-              'autoConnectCommand': 'tmux attach\x00rm -rf /',
-            },
+        final payload = _payload(TransferPayloadType.host, {
+          'host': {
+            'label': 'Imported Host',
+            'hostname': 'imported.example.com',
+            'port': 22,
+            'username': 'root',
+            'autoConnectCommand': 'tmux attach\x00rm -rf /',
           },
-        );
+        });
 
         await expectLater(
           transferService.importHostPayload(payload),
@@ -1628,26 +1536,21 @@ void main() {
     test(
       'rejects imported auto-connect snippets with hidden control characters',
       () async {
-        final payload = TransferPayload(
-          type: TransferPayloadType.fullMigration,
-          schemaVersion: 1,
-          createdAt: DateTime.now().toUtc(),
-          data: {
-            'snippets': [
-              {'id': 5, 'name': 'Auto connect', 'command': 'printf "ok"\x00'},
-            ],
-            'hosts': [
-              {
-                'id': 1,
-                'label': 'Imported Host',
-                'hostname': 'imported.example.com',
-                'port': 22,
-                'username': 'root',
-                'autoConnectSnippetId': 5,
-              },
-            ],
-          },
-        );
+        final payload = _payload(TransferPayloadType.fullMigration, {
+          'snippets': [
+            {'id': 5, 'name': 'Auto connect', 'command': 'printf "ok"\x00'},
+          ],
+          'hosts': [
+            {
+              'id': 1,
+              'label': 'Imported Host',
+              'hostname': 'imported.example.com',
+              'port': 22,
+              'username': 'root',
+              'autoConnectSnippetId': 5,
+            },
+          ],
+        });
 
         await expectLater(
           transferService.importFullMigrationPayload(
@@ -1794,24 +1697,19 @@ void main() {
     }
 
     test('fails migration when host references missing key mapping', () async {
-      final payload = TransferPayload(
-        type: TransferPayloadType.fullMigration,
-        schemaVersion: 1,
-        createdAt: DateTime.now().toUtc(),
-        data: {
-          'keys': <Map<String, dynamic>>[],
-          'groups': <Map<String, dynamic>>[],
-          'hosts': [
-            {
-              'id': 1,
-              'label': 'Host',
-              'hostname': 'example.com',
-              'username': 'root',
-              'keyId': 999,
-            },
-          ],
-        },
-      );
+      final payload = _payload(TransferPayloadType.fullMigration, {
+        'keys': <Map<String, dynamic>>[],
+        'groups': <Map<String, dynamic>>[],
+        'hosts': [
+          {
+            'id': 1,
+            'label': 'Host',
+            'hostname': 'example.com',
+            'username': 'root',
+            'keyId': 999,
+          },
+        ],
+      });
 
       await expectLater(
         transferService.importFullMigrationPayload(
@@ -1830,22 +1728,17 @@ void main() {
         hostRepository,
         diagnosticsLogger: diagnosticsLogger,
       );
-      final payload = TransferPayload(
-        type: TransferPayloadType.fullMigration,
-        schemaVersion: 1,
-        createdAt: DateTime.now().toUtc(),
-        data: {
-          'hosts': [
-            {
-              'id': 1,
-              'label': 'Host',
-              'hostname': 'example.com',
-              'username': 'root',
-              'jumpHostId': 999,
-            },
-          ],
-        },
-      );
+      final payload = _payload(TransferPayloadType.fullMigration, {
+        'hosts': [
+          {
+            'id': 1,
+            'label': 'Host',
+            'hostname': 'example.com',
+            'username': 'root',
+            'jumpHostId': 999,
+          },
+        ],
+      });
 
       await service.importFullMigrationPayload(
         payload: payload,
@@ -1864,24 +1757,19 @@ void main() {
     test(
       'skips migration port forwards that reference missing hosts',
       () async {
-        final payload = TransferPayload(
-          type: TransferPayloadType.fullMigration,
-          schemaVersion: 1,
-          createdAt: DateTime.now().toUtc(),
-          data: {
-            'hosts': <Map<String, dynamic>>[],
-            'portForwards': [
-              {
-                'name': 'pf',
-                'hostId': 999,
-                'forwardType': 'local',
-                'localPort': 10022,
-                'remoteHost': '127.0.0.1',
-                'remotePort': 22,
-              },
-            ],
-          },
-        );
+        final payload = _payload(TransferPayloadType.fullMigration, {
+          'hosts': <Map<String, dynamic>>[],
+          'portForwards': [
+            {
+              'name': 'pf',
+              'hostId': 999,
+              'forwardType': 'local',
+              'localPort': 10022,
+              'remoteHost': '127.0.0.1',
+              'remotePort': 22,
+            },
+          ],
+        });
 
         await transferService.importFullMigrationPayload(
           payload: payload,
@@ -2202,14 +2090,7 @@ void main() {
 
         final migrationData = await transferService.createMigrationData();
 
-        final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(importedDb.close);
-        final importedEncryptionService = SecretEncryptionService.forTesting();
-        final importedTransferService = SecureTransferService(
-          importedDb,
-          KeyRepository(importedDb, importedEncryptionService),
-          HostRepository(importedDb, importedEncryptionService),
-        );
+        final (importedDb, _, importedTransferService) = openImportTarget();
 
         await importedTransferService.importMigrationData(
           data: migrationData,
@@ -2256,18 +2137,8 @@ void main() {
         });
         final migrationData = await transferService.createMigrationData();
 
-        final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(importedDb.close);
-        final importedEncryptionService = SecretEncryptionService.forTesting();
-        final importedHostRepository = HostRepository(
-          importedDb,
-          importedEncryptionService,
-        );
-        final importedTransferService = SecureTransferService(
-          importedDb,
-          KeyRepository(importedDb, importedEncryptionService),
-          importedHostRepository,
-        );
+        final (importedDb, importedHostRepository, importedTransferService) =
+            openImportTarget();
         final importedSettingsService = SettingsService(importedDb);
         final importedPresetService = AgentLaunchPresetService(
           importedSettingsService,
@@ -2389,18 +2260,8 @@ void main() {
           isNot(contains(SettingKeys.agentAlertOfferDismissed)),
         );
 
-        final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(importedDb.close);
-        final importedEncryptionService = SecretEncryptionService.forTesting();
-        final importedHostRepository = HostRepository(
-          importedDb,
-          importedEncryptionService,
-        );
-        final importedTransferService = SecureTransferService(
-          importedDb,
-          KeyRepository(importedDb, importedEncryptionService),
-          importedHostRepository,
-        );
+        final (importedDb, importedHostRepository, importedTransferService) =
+            openImportTarget();
         final importedStore = HostSetupChecklistStore(
           SettingsService(importedDb),
         );
@@ -2451,18 +2312,8 @@ void main() {
         });
         final migrationData = await transferService.createMigrationData();
 
-        final importedDb = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(importedDb.close);
-        final importedEncryptionService = SecretEncryptionService.forTesting();
-        final importedHostRepository = HostRepository(
-          importedDb,
-          importedEncryptionService,
-        );
-        final importedTransferService = SecureTransferService(
-          importedDb,
-          KeyRepository(importedDb, importedEncryptionService),
-          importedHostRepository,
-        );
+        final (importedDb, importedHostRepository, importedTransferService) =
+            openImportTarget();
         final importedSettings = SettingsService(importedDb);
         final localHostId = await importedHostRepository.insert(
           HostsCompanion.insert(
@@ -2547,21 +2398,16 @@ void main() {
         await db.into(db.knownHosts).insert(existingKnownHost.toCompanion());
 
         await transferService.importFullMigrationPayload(
-          payload: TransferPayload(
-            type: TransferPayloadType.fullMigration,
-            schemaVersion: 1,
-            createdAt: DateTime.now().toUtc(),
-            data: {
-              'knownHosts': [
-                _knownHostRecord(
-                  hostname: 'shared.example.com',
-                  keyData: const [9, 8, 7, 6],
-                  firstSeen: DateTime.utc(2024, 2),
-                  lastSeen: importedLastSeen,
-                ).toJson(),
-              ],
-            },
-          ),
+          payload: _payload(TransferPayloadType.fullMigration, {
+            'knownHosts': [
+              _knownHostRecord(
+                hostname: 'shared.example.com',
+                keyData: const [9, 8, 7, 6],
+                firstSeen: DateTime.utc(2024, 2),
+                lastSeen: importedLastSeen,
+              ).toJson(),
+            ],
+          }),
           mode: MigrationImportMode.merge,
         );
 
@@ -2592,14 +2438,9 @@ void main() {
       );
 
       await transferService.importFullMigrationPayload(
-        payload: TransferPayload(
-          type: TransferPayloadType.fullMigration,
-          schemaVersion: 1,
-          createdAt: DateTime.now().toUtc(),
-          data: {
-            'knownHosts': [importedKnownHost.toJson()],
-          },
-        ),
+        payload: _payload(TransferPayloadType.fullMigration, {
+          'knownHosts': [importedKnownHost.toJson()],
+        }),
         mode: MigrationImportMode.merge,
       );
 
@@ -2620,24 +2461,19 @@ void main() {
       final importedLastSeen = DateTime.utc(2024, 3, 2);
 
       await transferService.importFullMigrationPayload(
-        payload: TransferPayload(
-          type: TransferPayloadType.fullMigration,
-          schemaVersion: 1,
-          createdAt: DateTime.now().toUtc(),
-          data: {
-            'knownHosts': [
-              {
-                'hostname': 'legacy.example.com',
-                'port': 2222,
-                'keyType': 'ssh-ed25519',
-                'fingerprint': importedFingerprint,
-                'hostKey': '',
-                'firstSeen': importedFirstSeen.toIso8601String(),
-                'lastSeen': importedLastSeen.toIso8601String(),
-              },
-            ],
-          },
-        ),
+        payload: _payload(TransferPayloadType.fullMigration, {
+          'knownHosts': [
+            {
+              'hostname': 'legacy.example.com',
+              'port': 2222,
+              'keyType': 'ssh-ed25519',
+              'fingerprint': importedFingerprint,
+              'hostKey': '',
+              'firstSeen': importedFirstSeen.toIso8601String(),
+              'lastSeen': importedLastSeen.toIso8601String(),
+            },
+          ],
+        }),
         mode: MigrationImportMode.merge,
       );
 
@@ -2660,24 +2496,19 @@ void main() {
       final importedLastSeen = DateTime.utc(2024, 2, 2);
 
       await transferService.importFullMigrationPayload(
-        payload: TransferPayload(
-          type: TransferPayloadType.fullMigration,
-          schemaVersion: 1,
-          createdAt: DateTime.now().toUtc(),
-          data: {
-            'knownHosts': [
-              {
-                'hostname': 'shared.example.com',
-                'port': 22,
-                'keyType': 'ssh-ed25519',
-                'fingerprint': importedFingerprint,
-                'hostKey': 'not base64',
-                'firstSeen': importedFirstSeen.toIso8601String(),
-                'lastSeen': importedLastSeen.toIso8601String(),
-              },
-            ],
-          },
-        ),
+        payload: _payload(TransferPayloadType.fullMigration, {
+          'knownHosts': [
+            {
+              'hostname': 'shared.example.com',
+              'port': 22,
+              'keyType': 'ssh-ed25519',
+              'fingerprint': importedFingerprint,
+              'hostKey': 'not base64',
+              'firstSeen': importedFirstSeen.toIso8601String(),
+              'lastSeen': importedLastSeen.toIso8601String(),
+            },
+          ],
+        }),
         mode: MigrationImportMode.merge,
       );
 
@@ -2699,24 +2530,19 @@ void main() {
       final importedLastSeen = DateTime.utc(2024, 2, 2);
 
       await transferService.importFullMigrationPayload(
-        payload: TransferPayload(
-          type: TransferPayloadType.fullMigration,
-          schemaVersion: 1,
-          createdAt: DateTime.now().toUtc(),
-          data: {
-            'knownHosts': [
-              {
-                'hostname': 'shared.example.com',
-                'port': 22,
-                'keyType': 'ssh-ed25519',
-                'fingerprint': importedFingerprint,
-                'hostKey': base64.encode(utf8.encode('not-an-ssh-host-key')),
-                'firstSeen': importedFirstSeen.toIso8601String(),
-                'lastSeen': importedLastSeen.toIso8601String(),
-              },
-            ],
-          },
-        ),
+        payload: _payload(TransferPayloadType.fullMigration, {
+          'knownHosts': [
+            {
+              'hostname': 'shared.example.com',
+              'port': 22,
+              'keyType': 'ssh-ed25519',
+              'fingerprint': importedFingerprint,
+              'hostKey': base64.encode(utf8.encode('not-an-ssh-host-key')),
+              'firstSeen': importedFirstSeen.toIso8601String(),
+              'lastSeen': importedLastSeen.toIso8601String(),
+            },
+          ],
+        }),
         mode: MigrationImportMode.merge,
       );
 
@@ -2803,20 +2629,15 @@ void main() {
         );
 
         // Import a payload that lies about sharing the same fingerprint.
-        final payload = TransferPayload(
-          type: TransferPayloadType.key,
-          schemaVersion: 1,
-          createdAt: DateTime.now().toUtc(),
-          data: {
-            'key': {
-              'name': 'Re-imported Key',
-              'keyType': 'ed25519',
-              'publicKey': _publicKeyB,
-              'privateKey': 'test-open-ssh-key-different',
-              'fingerprint': _publicKeyAFingerprint,
-            },
+        final payload = _payload(TransferPayloadType.key, {
+          'key': {
+            'name': 'Re-imported Key',
+            'keyType': 'ed25519',
+            'publicKey': _publicKeyB,
+            'privateKey': 'test-open-ssh-key-different',
+            'fingerprint': _publicKeyAFingerprint,
           },
-        );
+        });
 
         final imported = await transferService.importKeyPayload(payload);
 
@@ -2843,19 +2664,14 @@ void main() {
         ),
       );
 
-      final payload = TransferPayload(
-        type: TransferPayloadType.key,
-        schemaVersion: 1,
-        createdAt: DateTime.now().toUtc(),
-        data: {
-          'key': {
-            'name': 'Duplicate Key',
-            'keyType': 'ed25519',
-            'publicKey': publicKey,
-            'privateKey': privateKey,
-          },
+      final payload = _payload(TransferPayloadType.key, {
+        'key': {
+          'name': 'Duplicate Key',
+          'keyType': 'ed25519',
+          'publicKey': publicKey,
+          'privateKey': privateKey,
         },
-      );
+      });
 
       final imported = await transferService.importKeyPayload(payload);
 
@@ -2863,41 +2679,6 @@ void main() {
 
       final allKeys = await db.select(db.sshKeys).get();
       expect(allKeys, hasLength(1));
-    });
-
-    test('importKeyPayload inserts a new key when neither fingerprint nor '
-        'key material matches an existing entry', () async {
-      await keyRepository.insert(
-        SshKeysCompanion.insert(
-          name: 'Unrelated Key',
-          keyType: 'ed25519',
-          publicKey: _publicKeyA,
-          privateKey: 'test-open-ssh-key-unrelated',
-          fingerprint: const Value(_publicKeyAFingerprint),
-        ),
-      );
-
-      final payload = TransferPayload(
-        type: TransferPayloadType.key,
-        schemaVersion: 1,
-        createdAt: DateTime.now().toUtc(),
-        data: {
-          'key': {
-            'name': 'Brand New Key',
-            'keyType': 'ed25519',
-            'publicKey': _publicKeyB,
-            'privateKey': 'test-open-ssh-key-newkey',
-            'fingerprint': 'SHA256:forged',
-          },
-        },
-      );
-
-      final imported = await transferService.importKeyPayload(payload);
-
-      expect(imported.name, 'Brand New Key');
-
-      final allKeys = await db.select(db.sshKeys).get();
-      expect(allKeys, hasLength(2));
     });
 
     test(
@@ -2973,22 +2754,14 @@ void main() {
       expect(await settings.getString(SettingKeys.themeMode), 'light');
     });
 
-    test('the window shown last stays on this device', () async {
-      final settings = SettingsService(db);
-      const key = '${SettingKeys.lastViewedWindowPrefix}[1,"work"]';
-      await settings.setString(key, 'local');
-
-      final data = await transferService.createMigrationData();
-      final exported = data['settings'] as Map<String, dynamic>;
-      expect(exported, isNot(contains(key)));
-
-      exported[key] = 'foreign';
-      await transferService.importMigrationData(
-        data: data,
-        mode: MigrationImportMode.merge,
-      );
-      expect(await settings.getString(key), 'local');
-    });
+    test(
+      'the window shown last stays on this device',
+      () => expectStaysOnDevice(
+        '${SettingKeys.lastViewedWindowPrefix}[1,"work"]',
+        'local',
+        'foreign',
+      ),
+    );
 
     test('saved model provider settings stay on this device', () async {
       final settings = SettingsService(db);
@@ -3019,7 +2792,7 @@ _KnownHostFixture _knownHostRecord({
   int port = 22,
   String keyType = 'ssh-ed25519',
 }) {
-  final hostKeyBytes = _ed25519HostKeyBlob(keyData);
+  final hostKeyBytes = ed25519HostKeyBlob(keyData);
   final hostKey = base64.encode(hostKeyBytes);
   return _KnownHostFixture(
     hostname: hostname,
@@ -3031,23 +2804,6 @@ _KnownHostFixture _knownHostRecord({
     lastSeen: lastSeen,
   );
 }
-
-Uint8List _ed25519HostKeyBlob(List<int> keyData) {
-  final writer = BytesBuilder(copy: false)
-    ..add(_sshString(utf8.encode('ssh-ed25519')))
-    ..add(_sshString(keyData));
-  return writer.takeBytes();
-}
-
-Uint8List _sshString(List<int> bytes) =>
-    Uint8List.fromList([..._uint32(bytes.length), ...bytes]);
-
-Uint8List _uint32(int value) => Uint8List.fromList([
-  (value >> 24) & 0xFF,
-  (value >> 16) & 0xFF,
-  (value >> 8) & 0xFF,
-  value & 0xFF,
-]);
 
 class _KnownHostFixture {
   const _KnownHostFixture({

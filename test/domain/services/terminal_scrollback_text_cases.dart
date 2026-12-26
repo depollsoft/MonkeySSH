@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/terminal_scrollback_text.dart';
 import 'package:xterm/xterm.dart';
 
-/// Registers tests from terminal_scrollback_text_test.dart.
 void registerDomainServicesTerminalScrollbackTextTests() {
   group('terminal_scrollback_text', () {
     group('terminalRowText', () {

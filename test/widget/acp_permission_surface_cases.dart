@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -9,13 +7,27 @@ import 'package:monkeyssh/domain/models/acp_tool_subject.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 
+const _allowOnce = [
+  AcpPermissionOption(
+    id: 'allow-once',
+    name: 'Allow once',
+    kind: AcpPermissionOptionKind.allowOnce,
+  ),
+];
+
 Future<void> _pump(
   WidgetTester tester,
-  List<AcpPermissionPrompt> prompts,
-) async {
+  List<AcpPermissionPrompt> prompts, {
+  double? width,
+}) async {
   await tester.pumpWidget(
     MaterialApp(
-      home: Scaffold(body: AcpPermissionSurface(prompts: prompts)),
+      home: Scaffold(
+        body: SizedBox(
+          width: width,
+          child: AcpPermissionSurface(prompts: prompts),
+        ),
+      ),
     ),
   );
 }
@@ -200,16 +212,7 @@ void registerAcpPermissionSurfaceTests() {
           onSelect: (_) async {},
           onCancel: () async {},
         );
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: SizedBox(
-                width: 340,
-                child: AcpPermissionSurface(prompts: [prompt]),
-              ),
-            ),
-          ),
-        );
+        await _pump(tester, [prompt], width: 340);
 
         expect(find.text('mac-studio · …/MonkeySSH'), findsOneWidget);
         expect(find.text('Show full command'), findsOneWidget);
@@ -270,13 +273,7 @@ void registerAcpPermissionSurfaceTests() {
         requestKey: 'req-1',
         sessionId: 'sess',
         toolCallId: 'tool-1',
-        options: const [
-          AcpPermissionOption(
-            id: 'allow-once',
-            name: 'Allow once',
-            kind: AcpPermissionOptionKind.allowOnce,
-          ),
-        ],
+        options: _allowOnce,
         requestedAt: DateTime(2026),
       );
       final prompt = acpToolPromptFromSession(
@@ -304,13 +301,7 @@ void registerAcpPermissionSurfaceTests() {
         requestKey: 'req-2',
         sessionId: 'sess',
         toolCallId: 'tool-2',
-        options: const [
-          AcpPermissionOption(
-            id: 'allow-once',
-            name: 'Allow once',
-            kind: AcpPermissionOptionKind.allowOnce,
-          ),
-        ],
+        options: _allowOnce,
         requestedAt: DateTime(2026),
         title: 'Run shell command',
         toolKind: AcpToolKind.execute,
@@ -338,13 +329,7 @@ void registerAcpPermissionSurfaceTests() {
         requestKey: 'req-3',
         sessionId: 'sess',
         toolCallId: 'tool-3',
-        options: const [
-          AcpPermissionOption(
-            id: 'allow-once',
-            name: 'Allow once',
-            kind: AcpPermissionOptionKind.allowOnce,
-          ),
-        ],
+        options: _allowOnce,
         requestedAt: DateTime(2026),
         // Claude Code titles a shell call with the command itself.
         title: 'git push --force origin main',
@@ -437,13 +422,7 @@ void registerAcpPermissionSurfaceTests() {
           requestKey: 'req-multi',
           sessionId: 'sess',
           toolCallId: 'tool-multi',
-          options: const [
-            AcpPermissionOption(
-              id: 'allow-once',
-              name: 'Allow once',
-              kind: AcpPermissionOptionKind.allowOnce,
-            ),
-          ],
+          options: _allowOnce,
           requestedAt: DateTime(2026),
           title: toolCall.title,
           toolKind: toolCall.toolKind,
@@ -455,16 +434,7 @@ void registerAcpPermissionSurfaceTests() {
           onSelect: (_) async {},
           onCancel: () async {},
         );
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: SizedBox(
-                width: 340,
-                child: AcpPermissionSurface(prompts: [prompt]),
-              ),
-            ),
-          ),
-        );
+        await _pump(tester, [prompt], width: 340);
 
         expect(find.text('echo step 1 …'), findsOneWidget);
         expect(find.text('Show full command'), findsOneWidget);
@@ -523,13 +493,7 @@ void registerAcpPermissionSurfaceTests() {
           requestKey: 'req-narrow-title',
           sessionId: 'sess',
           toolCallId: 'tool-narrow',
-          options: const [
-            AcpPermissionOption(
-              id: 'allow-once',
-              name: 'Allow once',
-              kind: AcpPermissionOptionKind.allowOnce,
-            ),
-          ],
+          options: _allowOnce,
           requestedAt: DateTime(2026),
           title: command,
           toolKind: AcpToolKind.execute,
@@ -541,16 +505,7 @@ void registerAcpPermissionSurfaceTests() {
           onSelect: (_) async {},
           onCancel: () async {},
         );
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: SizedBox(
-                width: 240,
-                child: AcpPermissionSurface(prompts: [prompt]),
-              ),
-            ),
-          ),
-        );
+        await _pump(tester, [prompt], width: 240);
 
         expect(find.text('Show full command'), findsOneWidget);
         await tester.tap(find.text('Show full command'));

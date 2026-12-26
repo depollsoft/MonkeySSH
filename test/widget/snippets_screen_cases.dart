@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:drift/native.dart';
@@ -15,6 +13,7 @@ import 'package:monkeyssh/presentation/screens/snippets_screen.dart';
 import 'package:monkeyssh/presentation/widgets/brand_error_state.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tap_visible.dart';
 import '../helpers/tooltip_finder.dart';
 
 void _callReorderItemCallback(
@@ -53,13 +52,27 @@ SnippetFolder _buildFolder({
   createdAt: DateTime(2026),
 );
 
-/// Registers tests from snippets_screen_test.dart.
 void registerWidgetSnippetsScreenTests() {
   group('snippets_screen', () {
     setUpAll(() {
       registerFallbackValue(<int>[]);
       registerFallbackValue(SnippetFoldersCompanion.insert(name: 'fallback'));
     });
+
+    Future<void> pumpScreen(
+      WidgetTester tester,
+      SnippetRepository repository,
+      Widget screen, {
+      bool settle = true,
+    }) async {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [snippetRepositoryProvider.overrideWithValue(repository)],
+          child: MaterialApp(home: screen),
+        ),
+      );
+      if (settle) await tester.pumpAndSettle();
+    }
 
     group('SnippetsScreen', () {
       testWidgets('shows imported snippets after the stream updates', (
@@ -74,13 +87,11 @@ void registerWidgetSnippetsScreenTests() {
         when(snippetRepository.watchAllFolders)
             .thenAnswer((_) => Stream.value(const <SnippetFolder>[]));
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(home: SnippetsScreen()),
-          ),
+        await pumpScreen(
+          tester,
+          snippetRepository,
+          const SnippetsScreen(),
+          settle: false,
         );
 
         snippetsController.add(const <Snippet>[]);
@@ -109,15 +120,7 @@ void registerWidgetSnippetsScreenTests() {
           when(snippetRepository.watchAllFolders)
               .thenAnswer((_) => Stream.value(const <SnippetFolder>[]));
 
-          await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                snippetRepositoryProvider.overrideWithValue(snippetRepository),
-              ],
-              child: const MaterialApp(home: SnippetsScreen()),
-            ),
-          );
-          await tester.pumpAndSettle();
+          await pumpScreen(tester, snippetRepository, const SnippetsScreen());
 
           expect(findTooltip('Snippet actions'), findsOneWidget);
           expect(find.byIcon(Icons.copy), findsNothing);
@@ -193,13 +196,11 @@ void registerWidgetSnippetsScreenTests() {
           return 7;
         });
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(home: SnippetsScreen()),
-          ),
+        await pumpScreen(
+          tester,
+          snippetRepository,
+          const SnippetsScreen(),
+          settle: false,
         );
         snippetsController.add(const <Snippet>[]);
         foldersController.add(const <SnippetFolder>[]);
@@ -238,13 +239,11 @@ void registerWidgetSnippetsScreenTests() {
           return 1;
         });
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(home: SnippetsScreen()),
-          ),
+        await pumpScreen(
+          tester,
+          snippetRepository,
+          const SnippetsScreen(),
+          settle: false,
         );
         snippetsController.add([
           _buildSnippet(id: 1, name: 'Restart API', sortOrder: 0, folderId: 10),
@@ -286,17 +285,11 @@ void registerWidgetSnippetsScreenTests() {
               if (fails) throw StateError('load failed');
               return null;
             });
-            await tester.pumpWidget(
-              ProviderScope(
-                overrides: [
-                  snippetRepositoryProvider.overrideWithValue(repository),
-                ],
-                child: const MaterialApp(
-                  home: SnippetEditScreen(snippetId: 99),
-                ),
-              ),
+            await pumpScreen(
+              tester,
+              repository,
+              const SnippetEditScreen(snippetId: 99),
             );
-            await tester.pumpAndSettle();
 
             expect(find.byType(CircularProgressIndicator), findsNothing);
             expect(find.byType(TextFormField), findsNothing);
@@ -328,15 +321,11 @@ void registerWidgetSnippetsScreenTests() {
           }
           return _buildSnippet(id: 99, name: 'Recovered', sortOrder: 0);
         });
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(repository),
-            ],
-            child: const MaterialApp(home: SnippetEditScreen(snippetId: 99)),
-          ),
+        await pumpScreen(
+          tester,
+          repository,
+          const SnippetEditScreen(snippetId: 99),
         );
-        await tester.pumpAndSettle();
 
         expect(find.byType(BrandErrorState), findsOneWidget);
         expect(find.text('Retry'), findsOneWidget);
@@ -358,17 +347,11 @@ void registerWidgetSnippetsScreenTests() {
             when(() => repository.getById(7)).thenAnswer(
               (_) async => _buildSnippet(id: 7, name: 'Build', sortOrder: 0),
             );
-            await tester.pumpWidget(
-              ProviderScope(
-                overrides: [
-                  snippetRepositoryProvider.overrideWithValue(repository),
-                ],
-                child: MaterialApp(
-                  home: SnippetEditScreen(snippetId: editing ? 7 : null),
-                ),
-              ),
+            await pumpScreen(
+              tester,
+              repository,
+              SnippetEditScreen(snippetId: editing ? 7 : null),
             );
-            await tester.pumpAndSettle();
             final label = find.textContaining(
               RegExp(r'^command$', caseSensitive: false),
             );
@@ -400,15 +383,7 @@ void registerWidgetSnippetsScreenTests() {
         when(snippetRepository.getAllFolders)
             .thenAnswer((_) async => const <SnippetFolder>[]);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(home: SnippetEditScreen()),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpScreen(tester, snippetRepository, const SnippetEditScreen());
 
         await tester.enterText(
           find.widgetWithText(TextFormField, 'Command'),
@@ -431,15 +406,7 @@ void registerWidgetSnippetsScreenTests() {
         when(snippetRepository.getAllFolders)
             .thenAnswer((_) async => const <SnippetFolder>[]);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(home: SnippetEditScreen()),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpScreen(tester, snippetRepository, const SnippetEditScreen());
 
         await tester.enterText(
           find.widgetWithText(TextFormField, 'Name'),
@@ -464,15 +431,7 @@ void registerWidgetSnippetsScreenTests() {
         when(snippetRepository.getAllFolders)
             .thenAnswer((_) async => const <SnippetFolder>[]);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(home: SnippetEditScreen()),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpScreen(tester, snippetRepository, const SnippetEditScreen());
         expect(
           find.byKey(const ValueKey('snippet-key-token-warning')),
           findsNothing,
@@ -501,15 +460,7 @@ void registerWidgetSnippetsScreenTests() {
         when(snippetRepository.getAllFolders)
             .thenAnswer((_) async => const <SnippetFolder>[]);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(home: SnippetEditScreen()),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpScreen(tester, snippetRepository, const SnippetEditScreen());
 
         await tester.enterText(
           find.widgetWithText(TextFormField, 'Command'),
@@ -594,10 +545,7 @@ void registerWidgetSnippetsScreenTests() {
               find.widgetWithText(TextFormField, 'Command'),
               '{key:esc}{key:esc}',
             );
-            await tester.ensureVisible(find.byIcon(Icons.save));
-            await tester.pumpAndSettle();
-            await tester.tap(find.byIcon(Icons.save));
-            await tester.pumpAndSettle();
+            await tapVisible(tester, find.byIcon(Icons.save));
             expect(find.text('Snippets'), findsOneWidget);
 
             // The next launch retries the upgrade.
@@ -623,10 +571,7 @@ void registerWidgetSnippetsScreenTests() {
           await pumpEditor(tester, snippetId: id);
 
           expect(find.text(r'f(\{key:1})'), findsOneWidget);
-          await tester.ensureVisible(find.byIcon(Icons.save));
-          await tester.pumpAndSettle();
-          await tester.tap(find.byIcon(Icons.save));
-          await tester.pumpAndSettle();
+          await tapVisible(tester, find.byIcon(Icons.save));
           expect(find.text('Snippets'), findsOneWidget);
           expect((await repository.getById(id))!.command, r'f(\{key:1})');
         });
@@ -645,15 +590,7 @@ void registerWidgetSnippetsScreenTests() {
         when(snippetRepository.escapeLegacyKeyTokens)
             .thenThrow(StateError('disk full'));
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(home: SnippetEditScreen()),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpScreen(tester, snippetRepository, const SnippetEditScreen());
 
         await tester.enterText(
           find.widgetWithText(TextFormField, 'Name'),
@@ -680,15 +617,7 @@ void registerWidgetSnippetsScreenTests() {
         when(snippetRepository.getAllFolders)
             .thenAnswer((_) async => const <SnippetFolder>[]);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(home: SnippetEditScreen()),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpScreen(tester, snippetRepository, const SnippetEditScreen());
 
         await tester.enterText(
           find.widgetWithText(TextFormField, 'Command'),
@@ -715,23 +644,17 @@ void registerWidgetSnippetsScreenTests() {
         when(snippetRepository.getAllFolders)
             .thenAnswer((_) async => const <SnippetFolder>[]);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(
-              home: SnippetEditScreen(
-                prefill: SnippetEditPrefill(
-                  name: 'git status',
-                  command: 'git status --short',
-                  description: 'Selected from terminal',
-                ),
-              ),
+        await pumpScreen(
+          tester,
+          snippetRepository,
+          const SnippetEditScreen(
+            prefill: SnippetEditPrefill(
+              name: 'git status',
+              command: 'git status --short',
+              description: 'Selected from terminal',
             ),
           ),
         );
-        await tester.pumpAndSettle();
 
         final nameField = tester.widget<TextFormField>(
           find.widgetWithText(TextFormField, 'Name'),
@@ -763,15 +686,7 @@ void registerWidgetSnippetsScreenTests() {
         when(() => snippetRepository.insertFolder(any()))
             .thenAnswer((_) async => 9);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(home: SnippetEditScreen()),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpScreen(tester, snippetRepository, const SnippetEditScreen());
 
         await tester.tap(find.byType(DropdownButtonFormField<int?>));
         await tester.pumpAndSettle();
@@ -813,15 +728,7 @@ void registerWidgetSnippetsScreenTests() {
         when(() => snippetRepository.reorderByIds(any()))
             .thenAnswer((_) async {});
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(home: SnippetsScreen()),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpScreen(tester, snippetRepository, const SnippetsScreen());
 
         expect(findTooltip('Reorder'), findsNothing);
         await tester.tap(find.text('Arrange'));
@@ -865,15 +772,7 @@ void registerWidgetSnippetsScreenTests() {
         when(() => snippetRepository.reorderByIds(any()))
             .thenAnswer((_) async {});
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              snippetRepositoryProvider.overrideWithValue(snippetRepository),
-            ],
-            child: const MaterialApp(home: SnippetsScreen()),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpScreen(tester, snippetRepository, const SnippetsScreen());
 
         expect(find.text('Deploy (2)'), findsOneWidget);
         expect(find.text('Deploy'), findsNWidgets(2));

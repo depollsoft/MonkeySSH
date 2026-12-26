@@ -5,13 +5,18 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/socks_browser_proxy_service.dart';
 
+import '../../helpers/fake_server_socket.dart';
+
 const _channel = MethodChannel(SocksBrowserProxyService.channelName);
 const _sinkPort = 9;
 // Saved forward ids of two SOCKS rules.
 const _office = 7;
 const _lab = 8;
 
-/// Registers tests from socks_browser_proxy_service_test.dart.
+Matcher _failsWith(String code) => throwsA(
+  isA<SocksBrowserProxyException>().having((error) => error.code, 'code', code),
+);
+
 void registerDomainServicesSocksBrowserProxyServiceTests() {
   group('socks_browser_proxy_service', () {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -36,6 +41,12 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
               },
       );
     }
+
+    // Fails [refused], as [calls] records it, and answers every other call.
+    void refuse(String refused, String code) => handle((_) async {
+      if (calls.last == refused) throw PlatformException(code: code);
+      return null;
+    });
 
     tearDown(() => messenger.setMockMethodCallHandler(_channel, null));
 
@@ -147,13 +158,7 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
       // host's cookies, through the other forward's host.
       await expectLater(
         proxy.hold(41090, owner: _lab),
-        throwsA(
-          isA<SocksBrowserProxyException>().having(
-            (error) => error.code,
-            'code',
-            'held_elsewhere',
-          ),
-        ),
+        _failsWith('held_elsewhere'),
       );
       expect(calls, ['apply:41080']);
       expect(proxy.routedPort, 41080);
@@ -175,13 +180,7 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
       // The lab forward binds the freed port number.
       await expectLater(
         proxy.hold(41080, owner: _lab),
-        throwsA(
-          isA<SocksBrowserProxyException>().having(
-            (error) => error.code,
-            'code',
-            'held_elsewhere',
-          ),
-        ),
+        _failsWith('held_elsewhere'),
       );
       expect(calls, ['apply:41080', 'apply:$_sinkPort']);
     });
@@ -214,13 +213,7 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
     test(
       'a release after a failed re-route sinks the unknown target',
       () async {
-        handle((call) async {
-          if (call.method == 'apply' &&
-              (call.arguments as Map)['port'] == 41090) {
-            throw PlatformException(code: 'apply_failed');
-          }
-          return null;
-        });
+        refuse('apply:41090', 'apply_failed');
         final proxy = service();
 
         await proxy.hold(41080, owner: _office);
@@ -309,13 +302,7 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
       // The process-wide override would route the direct browser's pages too.
       await expectLater(
         proxy.hold(41080, owner: _office),
-        throwsA(
-          isA<SocksBrowserProxyException>().having(
-            (error) => error.code,
-            'code',
-            'held_elsewhere',
-          ),
-        ),
+        _failsWith('held_elsewhere'),
       );
       expect(proxy.isHeld, isFalse);
 
@@ -349,12 +336,7 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
     });
 
     test('a failed clear does not count a direct browser', () async {
-      handle((call) async {
-        if (call.method == 'clear') {
-          throw PlatformException(code: 'clear_failed');
-        }
-        return null;
-      });
+      refuse('clear', 'clear_failed');
       final proxy = service();
 
       await expectLater(
@@ -378,23 +360,12 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
     );
 
     test('a failed clear is reported, not treated as success', () async {
-      handle((call) async {
-        if (call.method == 'clear') {
-          throw PlatformException(code: 'clear_failed');
-        }
-        return null;
-      });
+      refuse('clear', 'clear_failed');
       final proxy = service();
 
       await expectLater(
         proxy.clearBeforeDirectBrowsing(),
-        throwsA(
-          isA<SocksBrowserProxyException>().having(
-            (error) => error.code,
-            'code',
-            'clear_failed',
-          ),
-        ),
+        _failsWith('clear_failed'),
       );
       // Still unresolved, so the next attempt tries again.
       await expectLater(
@@ -405,24 +376,12 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
     });
 
     test('a refused proxy fails and the release still sinks it', () async {
-      handle((call) async {
-        if (call.method == 'apply' &&
-            (call.arguments as Map)['port'] == 41080) {
-          throw PlatformException(code: 'apply_failed');
-        }
-        return null;
-      });
+      refuse('apply:41080', 'apply_failed');
       final proxy = service();
 
       await expectLater(
         proxy.hold(41080, owner: _office),
-        throwsA(
-          isA<SocksBrowserProxyException>().having(
-            (error) => error.code,
-            'code',
-            'apply_failed',
-          ),
-        ),
+        _failsWith('apply_failed'),
       );
       expect(proxy.routedPort, isNull);
       await expectLater(
@@ -435,13 +394,7 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
     });
 
     test('reports when the sink could not be applied', () async {
-      handle((call) async {
-        if (call.method == 'apply' &&
-            (call.arguments as Map)['port'] == _sinkPort) {
-          throw PlatformException(code: 'apply_failed');
-        }
-        return null;
-      });
+      refuse('apply:$_sinkPort', 'apply_failed');
       final proxy = service();
 
       await proxy.hold(41080, owner: _office);
@@ -454,11 +407,11 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
     group('iOS sink', () {
       test('a lost sink is replaced and the proxy moved off it', () async {
         handle((_) async => null);
-        final sinks = <_FakeSink>[];
+        final sinks = <FakeServerSocket>[];
         final proxy = SocksBrowserProxyService(
           platform: TargetPlatform.iOS,
           bindSink: () async {
-            final sink = _FakeSink(50000 + sinks.length);
+            final sink = FakeServerSocket(50000 + sinks.length);
             sinks.add(sink);
             return sink;
           },
@@ -487,11 +440,11 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
             }
             return null;
           });
-          final sinks = <_FakeSink>[];
+          final sinks = <FakeServerSocket>[];
           final proxy = SocksBrowserProxyService(
             platform: TargetPlatform.iOS,
             bindSink: () async {
-              final sink = _FakeSink(50020 + sinks.length);
+              final sink = FakeServerSocket(50020 + sinks.length);
               sinks.add(sink);
               return sink;
             },
@@ -523,7 +476,7 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
             if (attempts == 1) {
               throw const SocketException('too many open files');
             }
-            return _FakeSink(50010);
+            return FakeServerSocket(50010);
           },
         );
 
@@ -535,36 +488,4 @@ void registerDomainServicesSocksBrowserProxyServiceTests() {
       });
     });
   });
-}
-
-/// A sink listener whose accept stream the test can fail, like iOS
-/// reclaiming it.
-class _FakeSink extends Stream<Socket> implements ServerSocket {
-  _FakeSink(this.port);
-
-  // Ended by the test, or left open when the test finishes.
-  // ignore: close_sinks
-  final connections = StreamController<Socket>();
-
-  @override
-  final int port;
-
-  @override
-  InternetAddress get address => InternetAddress.loopbackIPv4;
-
-  @override
-  StreamSubscription<Socket> listen(
-    void Function(Socket event)? onData, {
-    Function? onError,
-    void Function()? onDone,
-    bool? cancelOnError,
-  }) => connections.stream.listen(
-    onData,
-    onError: onError,
-    onDone: onDone,
-    cancelOnError: cancelOnError,
-  );
-
-  @override
-  Future<ServerSocket> close() async => this;
 }

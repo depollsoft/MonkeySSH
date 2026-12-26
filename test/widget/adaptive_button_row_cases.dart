@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -27,7 +25,6 @@ Future<void> _pump(WidgetTester tester, double width) => tester.pumpWidget(
   ),
 );
 
-/// Registers tests from adaptive_button_row_test.dart.
 void registerWidgetAdaptiveButtonRowTests() {
   group('adaptive_button_row', () {
     testWidgets('sits side by side at equal size when the labels fit', (

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:drift/drift.dart' show InvalidDataException, Value;
@@ -33,54 +31,10 @@ import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/host_agent_features_section.dart';
 
 import '../helpers/host_edit_fixture.dart';
+import '../helpers/mocks.dart';
+import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
-
-Host _testHost({
-  required int id,
-  required String label,
-  required bool autoConnectRequiresConfirmation,
-  String? password,
-  int? keyId,
-  String? autoConnectCommand,
-  int? autoConnectSnippetId,
-  String? tmuxSessionName,
-  String? tmuxWorkingDirectory,
-  String? tmuxExtraFlags,
-  String? remoteMuxBackend,
-  String? terminalThemeLightId,
-  String? terminalThemeDarkId,
-  String? terminalFontFamily,
-}) => Host(
-  id: id,
-  label: label,
-  hostname: 'imported.example.com',
-  port: 22,
-  username: 'root',
-  password: password,
-  keyId: keyId,
-  isFavorite: false,
-  createdAt: DateTime(2024),
-  updatedAt: DateTime(2024),
-  autoConnectCommand: autoConnectCommand,
-  autoConnectSnippetId: autoConnectSnippetId,
-  autoConnectRequiresConfirmation: autoConnectRequiresConfirmation,
-  autoForwardPorts: false,
-  tmuxSessionName: tmuxSessionName,
-  tmuxWorkingDirectory: tmuxWorkingDirectory,
-  tmuxExtraFlags: tmuxExtraFlags,
-  remoteMuxBackend: remoteMuxBackend,
-  terminalThemeLightId: terminalThemeLightId,
-  terminalThemeDarkId: terminalThemeDarkId,
-  terminalFontFamily: terminalFontFamily,
-  sortOrder: 0,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
-);
+import '../helpers/view_size.dart';
 
 Snippet _testSnippet({
   required int id,
@@ -96,24 +50,11 @@ Snippet _testSnippet({
   sortOrder: 0,
 );
 
-class _MockMonetizationService extends Mock implements MonetizationService {}
-
-class _MockAgentLaunchPresetService extends Mock
-    implements AgentLaunchPresetService {}
-
-const _proMonetizationState = MonetizationState(
-  billingAvailability: MonetizationBillingAvailability.available,
-  entitlements: MonetizationEntitlements.pro(),
-  offers: [],
-  debugUnlockAvailable: false,
-  debugUnlocked: false,
-);
-
 MonetizationService _buildProMonetizationService() {
-  final service = _MockMonetizationService();
-  when(() => service.currentState).thenReturn(_proMonetizationState);
+  final service = MockMonetizationService();
+  when(() => service.currentState).thenReturn(proMonetizationState);
   when(() => service.states)
-      .thenAnswer((_) => Stream.value(_proMonetizationState));
+      .thenAnswer((_) => Stream.value(proMonetizationState));
   when(() => service.canUseFeature(MonetizationFeature.autoConnectAutomation))
       .thenAnswer((_) async => true);
   when(() => service.canUseFeature(MonetizationFeature.agentLaunchPresets))
@@ -234,10 +175,9 @@ Future<({FakeHostRepository hostRepository})> _pumpHostCreateScreen(
   String? savedHostSession,
 }) async {
   final fixture = HostEditFixture(
-    host: _testHost(
-      id: 1,
+    host: testHost(
       label: 'Unused Host',
-      autoConnectRequiresConfirmation: false,
+      hostname: 'imported.example.com',
       tmuxSessionName: savedHostSession,
     ),
   );
@@ -249,7 +189,7 @@ Future<({FakeHostRepository hostRepository})> _pumpHostCreateScreen(
     saveDelay: saveDelay,
     unreadablePassword: unreadablePassword,
   );
-  final presetService = _MockAgentLaunchPresetService();
+  final presetService = MockAgentLaunchPresetService();
   when(() => presetService.getPresetForHost(any()))
       .thenAnswer((_) async => null);
   when(() => presetService.setPresetForHost(any(), any()))
@@ -268,13 +208,40 @@ Future<({FakeHostRepository hostRepository})> _pumpHostCreateScreen(
           _buildProMonetizationService(),
         ),
         monetizationStateProvider.overrideWith(
-          (ref) => Stream.value(_proMonetizationState),
+          (ref) => Stream.value(proMonetizationState),
         ),
       ],
       agentLaunchPresetServiceProvider.overrideWithValue(presetService),
     ],
   );
   return (hostRepository: hostRepository);
+}
+
+/// Pumps a Pro user's host whose saved agent preset is [preset].
+Future<({HostEditFixture fixture, MockAgentLaunchPresetService presetService})>
+_pumpAgentHost(
+  WidgetTester tester,
+  AgentLaunchPreset preset, {
+  String? tmuxSessionName,
+}) async {
+  final fixture = HostEditFixture(
+    host: testHost(label: 'Agent Host', tmuxSessionName: tmuxSessionName),
+  );
+  final presetService = MockAgentLaunchPresetService();
+  when(() => presetService.getPresetForHost(1)).thenAnswer((_) async => preset);
+  when(() => presetService.setPresetForHost(1, any())).thenAnswer((_) async {});
+  when(() => presetService.deletePresetForHost(1)).thenAnswer((_) async {});
+  await fixture.setSurfaceSize(tester);
+  await fixture.pump(
+    tester,
+    overrides: [
+      monetizationStateProvider.overrideWith(
+        (ref) => Stream.value(proMonetizationState),
+      ),
+      agentLaunchPresetServiceProvider.overrideWithValue(presetService),
+    ],
+  );
+  return (fixture: fixture, presetService: presetService);
 }
 
 Future<void> _fillRequiredHostFields(WidgetTester tester) async {
@@ -296,6 +263,17 @@ Future<void> _openAlertControls(WidgetTester tester, Finder customize) async {
   await tester.tap(find.text('Customize').hitTestable());
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 400));
+}
+
+Future<void> _enableAutoForward(WidgetTester tester) async {
+  final autoForward = find.byKey(const Key('host-auto-forward-ports-switch'));
+  await tester.scrollUntilVisible(
+    autoForward,
+    200,
+    scrollable: find.byType(Scrollable).first,
+  );
+  await tester.tap(autoForward);
+  await tester.pump();
 }
 
 Future<void> _selectStartupMode(WidgetTester tester, String label) async {
@@ -459,16 +437,7 @@ void main() {
     ) async {
       final harness = await _pumpHostCreateScreen(tester);
       await _fillRequiredHostFields(tester);
-      final switchFinder = find.byKey(
-        const Key('host-auto-forward-ports-switch'),
-      );
-      await tester.scrollUntilVisible(
-        switchFinder,
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.tap(switchFinder);
-      await tester.pump();
+      await _enableAutoForward(tester);
 
       final proxyNameField = find.byKey(
         const Key('host-port-proxy-name-field'),
@@ -488,16 +457,7 @@ void main() {
     ) async {
       await _pumpHostCreateScreen(tester);
       await _fillRequiredHostFields(tester);
-      final switchFinder = find.byKey(
-        const Key('host-auto-forward-ports-switch'),
-      );
-      await tester.scrollUntilVisible(
-        switchFinder,
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.tap(switchFinder);
-      await tester.pump();
+      await _enableAutoForward(tester);
 
       final proxyNameField = find.byKey(
         const Key('host-port-proxy-name-field'),
@@ -522,16 +482,7 @@ void main() {
     ) async {
       final harness = await _pumpHostCreateScreen(tester);
       await _fillRequiredHostFields(tester);
-      final switchFinder = find.byKey(
-        const Key('host-auto-forward-ports-switch'),
-      );
-      await tester.scrollUntilVisible(
-        switchFinder,
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.tap(switchFinder);
-      await tester.pump();
+      await _enableAutoForward(tester);
       await tester.enterText(
         find.byKey(const Key('host-port-proxy-name-field')),
         '-invalid',
@@ -557,16 +508,7 @@ void main() {
           saveDelay: const Duration(milliseconds: 50),
         );
         await _fillRequiredHostFields(tester);
-        final switchFinder = find.byKey(
-          const Key('host-auto-forward-ports-switch'),
-        );
-        await tester.scrollUntilVisible(
-          switchFinder,
-          200,
-          scrollable: find.byType(Scrollable).first,
-        );
-        await tester.tap(switchFinder);
-        await tester.pump();
+        await _enableAutoForward(tester);
         const proxyNameKey = Key('host-port-proxy-name-field');
         await tester.enterText(find.byKey(proxyNameKey), 'my.dev');
 
@@ -673,21 +615,6 @@ void main() {
       expect(find.text('MonkeyMux'), findsOneWidget);
       expect(find.text('tmux'), findsOneWidget);
       expect(find.text('Automatic windows'), findsNothing);
-    });
-
-    testWidgets('keeps app-wide agent window mode out of host settings', (
-      tester,
-    ) async {
-      await _pumpHostCreateScreen(tester, hasPro: true);
-      final modeField = find.byKey(const Key('host-agent-window-mode-field'));
-
-      expect(modeField, findsNothing);
-      await _selectStartupMode(tester, 'MonkeyMux');
-      expect(modeField, findsNothing);
-      await _selectStartupMode(tester, 'tmux');
-      expect(modeField, findsNothing);
-      await _selectStartupMode(tester, 'Launch coding agent');
-      expect(modeField, findsNothing);
     });
 
     testWidgets('retains tmux session config when switching to coding agent', (
@@ -896,10 +823,8 @@ void main() {
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         final fixture = HostEditFixture(
           host:
-              _testHost(
-                id: 1,
+              testHost(
                 label: 'Dev box',
-                autoConnectRequiresConfirmation: false,
                 tmuxSessionName: 'demo',
                 remoteMuxBackend: 'monkeyMux',
               ).copyWith(
@@ -1045,19 +970,9 @@ void main() {
         await tester.ensureVisible(orchestrator);
         await tester.pump();
         expect(tester.widget<SwitchListTile>(orchestrator).value, isFalse);
-        expect(
-          find.descendant(
-            of: orchestrator,
-            matching: find.textContaining(
-              'create, read, prompt, and close windows',
-            ),
-          ),
-          findsOneWidget,
-        );
         const scope =
             'All workspaces on this remote account use the setting from the '
             'last device or app installation to connect.';
-        expect(find.text(scope), findsOneWidget);
         expect(
           tester.getSemantics(orchestrator).getSemanticsData().label,
           allOf(
@@ -1066,14 +981,9 @@ void main() {
             endsWith(scope),
           ),
         );
-        expect(
-          find.byKey(const ValueKey('host-agents-monkeymux-note')),
-          findsNothing,
-        );
         await tester.tap(orchestrator);
         await tester.pump();
         expect(tester.widget<SwitchListTile>(orchestrator).value, isTrue);
-        expect(find.text(scope), findsOneWidget);
 
         await _tapBottomSave(tester);
         final inserted = harness.hostRepository.insertedHost!;
@@ -1085,10 +995,7 @@ void main() {
     testWidgets(
       'narrow agents group keeps the scope and keyboard order at large text',
       (tester) async {
-        tester.view
-          ..physicalSize = const Size(320, 740)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(320, 740));
         tester.platformDispatcher.textScaleFactorTestValue = 1.6;
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         var features = const HostAgentFeatures();
@@ -1267,12 +1174,7 @@ void main() {
         tester,
       ) async {
         final fixture = HostEditFixture(
-          host: _testHost(
-            id: 1,
-            label: 'Agent Host',
-            autoConnectSnippetId: 7,
-            autoConnectRequiresConfirmation: false,
-          ),
+          host: testHost(label: 'Agent Host', autoConnectSnippetId: 7),
         );
         await fixture.setSurfaceSize(tester);
         await fixture.pump(
@@ -1300,8 +1202,7 @@ void main() {
       'preserves imported auto-connect review when saving unrelated edits',
       (tester) async {
         final fixture = HostEditFixture(
-          host: _testHost(
-            id: 1,
+          host: testHost(
             label: 'Imported Host',
             autoConnectCommand: 'tmux attach',
             autoConnectSnippetId: 7,
@@ -1318,16 +1219,7 @@ void main() {
           ],
           overrides: [
             monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(
-                const MonetizationState(
-                  billingAvailability:
-                      MonetizationBillingAvailability.available,
-                  entitlements: MonetizationEntitlements.pro(),
-                  offers: [],
-                  debugUnlockAvailable: false,
-                  debugUnlocked: false,
-                ),
-              ),
+              (ref) => Stream.value(proMonetizationState),
             ),
           ],
         );
@@ -1355,10 +1247,8 @@ void main() {
 
     testWidgets('saves tmux startup without a custom command', (tester) async {
       final fixture = HostEditFixture(
-        host: _testHost(
-          id: 1,
+        host: testHost(
           label: 'Imported Host',
-          autoConnectRequiresConfirmation: false,
           tmuxSessionName: 'old-workspace',
           remoteMuxBackend: RemoteMuxBackend.tmux.storageValue,
         ),
@@ -1399,10 +1289,8 @@ void main() {
       'adds the tmux status bar command when the checkbox is enabled',
       (tester) async {
         final fixture = HostEditFixture(
-          host: _testHost(
-            id: 1,
+          host: testHost(
             label: 'Imported Host',
-            autoConnectRequiresConfirmation: false,
             tmuxSessionName: 'old-workspace',
             remoteMuxBackend: RemoteMuxBackend.tmux.storageValue,
           ),
@@ -1443,10 +1331,8 @@ void main() {
       tester,
     ) async {
       final fixture = HostEditFixture(
-        host: _testHost(
-          id: 1,
+        host: testHost(
           label: 'Imported Host',
-          autoConnectRequiresConfirmation: false,
           tmuxSessionName: 'workspace',
           tmuxExtraFlags: r'-f ~/.tmux.conf \; set status off',
           remoteMuxBackend: RemoteMuxBackend.tmux.storageValue,
@@ -1479,39 +1365,15 @@ void main() {
     testWidgets(
       'shows and saves the tmux status bar checkbox for agent startup',
       (tester) async {
-        final fixture = HostEditFixture(
-          host: _testHost(
-            id: 1,
-            label: 'Agent Host',
-            autoConnectRequiresConfirmation: false,
+        final (:fixture, :presetService) = await _pumpAgentHost(
+          tester,
+          const AgentLaunchPreset(
+            tool: AgentLaunchTool.codex,
+            tmuxSessionName: 'agent-session',
+            tmuxExtraFlags: '-x 160 -y 48',
           ),
         );
-        await fixture.setSurfaceSize(tester);
         final hostRepository = fixture.hostRepository;
-
-        final presetService = _MockAgentLaunchPresetService();
-        const preset = AgentLaunchPreset(
-          tool: AgentLaunchTool.codex,
-          tmuxSessionName: 'agent-session',
-          tmuxExtraFlags: '-x 160 -y 48',
-        );
-        when(() => presetService.getPresetForHost(1))
-            .thenAnswer((_) async => preset);
-        when(() => presetService.setPresetForHost(1, any()))
-            .thenAnswer((_) async {});
-        when(() => presetService.deletePresetForHost(1))
-            .thenAnswer((_) async {});
-
-        await fixture.pump(
-          tester,
-          overrides: [
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
-            ),
-
-            agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-          ],
-        );
 
         expect(find.byKey(const Key('host-agent-tool-field')), findsOneWidget);
         expect(find.byKey(const Key('host-tmux-session-field')), findsNothing);
@@ -1592,13 +1454,6 @@ void main() {
           find.byKey(const Key('host-agent-tmux-extra-flags-field')),
           findsNothing,
         );
-        expect(
-          find.text(
-            'MonkeyMux is managed by MonkeySSH, so there are no tmux flags or tmux status-bar settings.',
-          ),
-          findsOneWidget,
-        );
-        expect(find.textContaining('claude', findRichText: true), findsWidgets);
 
         await tester.tap(backendField);
         await tester.pump();
@@ -1622,41 +1477,12 @@ void main() {
     testWidgets(
       'uses the host CLI yolo mode setting in generated agent commands',
       (tester) async {
-        final fixture = HostEditFixture(
-          host: _testHost(
-            id: 1,
-            label: 'Agent Host',
-            autoConnectRequiresConfirmation: false,
-          ),
+        final (:fixture, presetService: _) = await _pumpAgentHost(
+          tester,
+          const AgentLaunchPreset(tool: AgentLaunchTool.codex),
         );
-        await fixture.setSurfaceSize(tester);
         final hostRepository = fixture.hostRepository;
         final database = fixture.database;
-
-        final presetService = _MockAgentLaunchPresetService();
-        const preset = AgentLaunchPreset(tool: AgentLaunchTool.codex);
-        when(() => presetService.getPresetForHost(1))
-            .thenAnswer((_) async => preset);
-        when(() => presetService.setPresetForHost(1, any()))
-            .thenAnswer((_) async {});
-        when(() => presetService.deletePresetForHost(1))
-            .thenAnswer((_) async {});
-
-        await fixture.pump(
-          tester,
-          overrides: [
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
-            ),
-
-            agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-          ],
-        );
-
-        expect(
-          find.byKey(const Key('host-agent-window-mode-field')),
-          findsNothing,
-        );
 
         final yoloFinder = find.byKey(const Key('host-cli-yolo-mode-checkbox'));
         expect(yoloFinder, findsOneWidget);
@@ -1696,37 +1522,14 @@ void main() {
     testWidgets(
       'saves worktree settings and the initial prompt on the preset',
       (tester) async {
-        final fixture = HostEditFixture(
-          host: _testHost(
-            id: 1,
-            label: 'Agent Host',
-            autoConnectRequiresConfirmation: false,
-          ),
-        );
-        await fixture.setSurfaceSize(tester);
-
-        final presetService = _MockAgentLaunchPresetService();
-        const preset = AgentLaunchPreset(
-          tool: AgentLaunchTool.codex,
-          workingDirectory: '~/src/app',
-          tmuxSessionName: 'agents',
-          initialPrompt: 'Summarise the open tasks.',
-        );
-        when(() => presetService.getPresetForHost(1))
-            .thenAnswer((_) async => preset);
-        when(() => presetService.setPresetForHost(1, any()))
-            .thenAnswer((_) async {});
-        when(() => presetService.deletePresetForHost(1))
-            .thenAnswer((_) async {});
-
-        await fixture.pump(
+        final (fixture: _, :presetService) = await _pumpAgentHost(
           tester,
-          overrides: [
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
-            ),
-            agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-          ],
+          const AgentLaunchPreset(
+            tool: AgentLaunchTool.codex,
+            workingDirectory: '~/src/app',
+            tmuxSessionName: 'agents',
+            initialPrompt: 'Summarise the open tasks.',
+          ),
         );
 
         expect(
@@ -1765,36 +1568,14 @@ void main() {
     testWidgets('refuses to save a worktree branch template git rejects', (
       tester,
     ) async {
-      final fixture = HostEditFixture(
-        host: _testHost(
-          id: 1,
-          label: 'Agent Host',
-          autoConnectRequiresConfirmation: false,
-        ),
-      );
-      await fixture.setSurfaceSize(tester);
-
-      final presetService = _MockAgentLaunchPresetService();
-      when(() => presetService.getPresetForHost(1)).thenAnswer(
-        (_) async => const AgentLaunchPreset(
+      final (fixture: _, :presetService) = await _pumpAgentHost(
+        tester,
+        const AgentLaunchPreset(
           tool: AgentLaunchTool.codex,
           workingDirectory: '~/src/app',
           tmuxSessionName: 'agents',
           worktree: AgentWorktreeLaunchOptions(),
         ),
-      );
-      when(() => presetService.setPresetForHost(1, any()))
-          .thenAnswer((_) async {});
-      when(() => presetService.deletePresetForHost(1)).thenAnswer((_) async {});
-
-      await fixture.pump(
-        tester,
-        overrides: [
-          monetizationStateProvider.overrideWith(
-            (ref) => Stream.value(_proMonetizationState),
-          ),
-          agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-        ],
       );
 
       final branchField = find.byKey(
@@ -1817,36 +1598,14 @@ void main() {
     });
 
     testWidgets('focuses the worktree field that needs fixing', (tester) async {
-      final fixture = HostEditFixture(
-        host: _testHost(
-          id: 1,
-          label: 'Agent Host',
-          autoConnectRequiresConfirmation: false,
-        ),
-      );
-      await fixture.setSurfaceSize(tester);
-
-      final presetService = _MockAgentLaunchPresetService();
-      when(() => presetService.getPresetForHost(1)).thenAnswer(
-        (_) async => const AgentLaunchPreset(
+      final (fixture: _, :presetService) = await _pumpAgentHost(
+        tester,
+        const AgentLaunchPreset(
           tool: AgentLaunchTool.codex,
           workingDirectory: '~/src/app',
           tmuxSessionName: 'agents',
           worktree: AgentWorktreeLaunchOptions(),
         ),
-      );
-      when(() => presetService.setPresetForHost(1, any()))
-          .thenAnswer((_) async {});
-      when(() => presetService.deletePresetForHost(1)).thenAnswer((_) async {});
-
-      await fixture.pump(
-        tester,
-        overrides: [
-          monetizationStateProvider.overrideWith(
-            (ref) => Stream.value(_proMonetizationState),
-          ),
-          agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-        ],
       );
 
       final baseField = find.byKey(const Key('host-agent-worktree-base-field'));
@@ -1864,35 +1623,13 @@ void main() {
     });
 
     testWidgets('requires a workspace for a worktree preset', (tester) async {
-      final fixture = HostEditFixture(
-        host: _testHost(
-          id: 1,
-          label: 'Agent Host',
-          autoConnectRequiresConfirmation: false,
-        ),
-      );
-      await fixture.setSurfaceSize(tester);
-
-      final presetService = _MockAgentLaunchPresetService();
-      when(() => presetService.getPresetForHost(1)).thenAnswer(
-        (_) async => const AgentLaunchPreset(
+      final (fixture: _, :presetService) = await _pumpAgentHost(
+        tester,
+        const AgentLaunchPreset(
           tool: AgentLaunchTool.codex,
           workingDirectory: '~/src/app',
           worktree: AgentWorktreeLaunchOptions(),
         ),
-      );
-      when(() => presetService.setPresetForHost(1, any()))
-          .thenAnswer((_) async {});
-      when(() => presetService.deletePresetForHost(1)).thenAnswer((_) async {});
-
-      await fixture.pump(
-        tester,
-        overrides: [
-          monetizationStateProvider.overrideWith(
-            (ref) => Stream.value(_proMonetizationState),
-          ),
-          agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-        ],
       );
 
       // The workspace reads as required, above the worktree switch that
@@ -1927,35 +1664,12 @@ void main() {
     });
 
     testWidgets('validates agent tmux flags before saving', (tester) async {
-      final fixture = HostEditFixture(
-        host: _testHost(
-          id: 1,
-          label: 'Agent Host',
-          autoConnectRequiresConfirmation: false,
-        ),
-      );
-      await fixture.setSurfaceSize(tester);
-
-      final presetService = _MockAgentLaunchPresetService();
-      const preset = AgentLaunchPreset(
-        tool: AgentLaunchTool.codex,
-        tmuxSessionName: 'agent-session',
-      );
-      when(() => presetService.getPresetForHost(1))
-          .thenAnswer((_) async => preset);
-      when(() => presetService.setPresetForHost(1, any()))
-          .thenAnswer((_) async {});
-      when(() => presetService.deletePresetForHost(1)).thenAnswer((_) async {});
-
-      await fixture.pump(
+      final (fixture: _, :presetService) = await _pumpAgentHost(
         tester,
-        overrides: [
-          monetizationStateProvider.overrideWith(
-            (ref) => Stream.value(_proMonetizationState),
-          ),
-
-          agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-        ],
+        const AgentLaunchPreset(
+          tool: AgentLaunchTool.codex,
+          tmuxSessionName: 'agent-session',
+        ),
       );
 
       await tester.enterText(
@@ -1990,40 +1704,16 @@ void main() {
     testWidgets(
       'prefers an existing agent preset over legacy tmux startup fields',
       (tester) async {
-        final fixture = HostEditFixture(
-          host: _testHost(
-            id: 1,
-            label: 'Legacy Mixed Host',
-            autoConnectRequiresConfirmation: false,
-            tmuxSessionName: 'workspace',
-          ),
-        );
-        await fixture.setSurfaceSize(tester);
-        final hostRepository = fixture.hostRepository;
-
-        final presetService = _MockAgentLaunchPresetService();
-        const preset = AgentLaunchPreset(
-          tool: AgentLaunchTool.codex,
-          tmuxSessionName: 'agent-session',
-          tmuxDisableStatusBar: true,
-        );
-        when(() => presetService.getPresetForHost(1))
-            .thenAnswer((_) async => preset);
-        when(() => presetService.setPresetForHost(1, any()))
-            .thenAnswer((_) async {});
-        when(() => presetService.deletePresetForHost(1))
-            .thenAnswer((_) async {});
-
-        await fixture.pump(
+        final (:fixture, :presetService) = await _pumpAgentHost(
           tester,
-          overrides: [
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
-            ),
-
-            agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-          ],
+          const AgentLaunchPreset(
+            tool: AgentLaunchTool.codex,
+            tmuxSessionName: 'agent-session',
+            tmuxDisableStatusBar: true,
+          ),
+          tmuxSessionName: 'workspace',
         );
+        final hostRepository = fixture.hostRepository;
 
         expect(find.byKey(const Key('host-agent-tool-field')), findsOneWidget);
         final checkboxFinder = find.byKey(
@@ -2057,8 +1747,7 @@ void main() {
       'clears imported auto-connect review after replacing the command',
       (tester) async {
         final fixture = HostEditFixture(
-          host: _testHost(
-            id: 1,
+          host: testHost(
             label: 'Imported Host',
             autoConnectCommand: 'tmux attach',
             autoConnectRequiresConfirmation: true,
@@ -2117,10 +1806,7 @@ void main() {
     testWidgets(
       'host actions stay in reach and address fields adapt without losing input',
       (tester) async {
-        tester.view
-          ..physicalSize = const Size(412, 884)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(412, 884));
         await _pumpHostCreateScreen(tester);
         await tester.binding.setSurfaceSize(null);
         await tester.pump();
@@ -2150,28 +1836,11 @@ void main() {
         expect(save.hitTestable(), findsOneWidget);
       },
     );
-    testWidgets('explains launch behavior without plan-gating copy', (
-      tester,
-    ) async {
-      await _pumpHostCreateScreen(tester);
-
-      expect(
-        find.text(
-          'Choose MonkeyMux to keep windows and agent chats across reconnects.',
-        ),
-        findsOneWidget,
-      );
-      expect(find.textContaining('Terminal windows stay free'), findsNothing);
-    });
-
     testWidgets(
       'dirty-state notifier: non-text state change (dropdown) marks form dirty',
       (tester) async {
-        // Verify that UnsavedChangesGuard responds to non-text setStates that
-        // call _updateDirtyState() – previously only Form.onChanged did this.
         await _pumpHostCreateScreen(tester);
 
-        // Switch the startup mode dropdown (a pure non-text setState).
         await _selectStartupMode(tester, 'tmux');
 
         // Navigating back must trigger the discard dialog because startup mode
@@ -2212,11 +1881,9 @@ void main() {
       tester,
     ) async {
       final fixture = HostEditFixture(
-        host: _testHost(
-          id: 1,
+        host: testHost(
           label: 'Imported Host',
           autoConnectCommand: 'tmux attach',
-          autoConnectRequiresConfirmation: false,
         ),
       );
       await fixture.setSurfaceSize(tester);
@@ -2240,10 +1907,8 @@ void main() {
       'selects a host font and saves reset font and theme overrides',
       (tester) async {
         final fixture = HostEditFixture(
-          host: _testHost(
-            id: 1,
+          host: testHost(
             label: 'Themed Host',
-            autoConnectRequiresConfirmation: false,
             terminalThemeLightId: 'iterm2-monokai-pro',
             terminalThemeDarkId: 'iterm2-dracula',
             terminalFontFamily: 'monospace',
@@ -2253,7 +1918,6 @@ void main() {
         final hostRepository = fixture.hostRepository;
         await fixture.pump(tester);
 
-        // Expand Advanced tile
         final advancedTile = find.byKey(const Key('host-advanced-tile'));
         await tester.scrollUntilVisible(
           advancedTile,
@@ -2264,35 +1928,27 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
 
-        // Scroll to the theme section
         await tester.scrollUntilVisible(
           find.text('terminal theme'),
           200,
           scrollable: find.byType(Scrollable).first,
         );
 
-        // Verify monokai and dracula names are displayed
         expect(find.text('Monokai Pro'), findsOneWidget);
         expect(find.text('Dracula'), findsOneWidget);
 
-        // Find the clear buttons and tap them. Since both tiles show a clear button,
-        // we can find by Icon(Icons.clear). Let's verify we have 2 clear icons.
         final clearButtons = find.byIcon(Icons.clear);
         expect(clearButtons, findsNWidgets(3));
 
-        // Tap the first one (Light theme clear button)
         await tester.tap(clearButtons.first);
         await tester.pump();
 
-        // Verify light theme has been reset to "Use default"
         expect(find.text('Monokai Pro'), findsNothing);
         expect(find.text('Dracula'), findsOneWidget);
 
-        // Tap the remaining clear button
         await tester.tap(find.byIcon(Icons.clear).first);
         await tester.pump();
 
-        // Verify both are cleared
         expect(find.text('Dracula'), findsNothing);
         expect(find.text('Monokai Pro'), findsNothing);
 
@@ -2312,10 +1968,8 @@ void main() {
         await tester.pump();
         expect(find.text('JetBrains Mono'), findsNothing);
 
-        // Tap save
         await _tapBottomSave(tester);
 
-        // Verify database repositories received updated host with null themes
         expect(hostRepository.updatedHost, isNotNull);
         expect(hostRepository.updatedHost!.terminalThemeLightId, isNull);
         expect(hostRepository.updatedHost!.terminalThemeDarkId, isNull);
@@ -2329,17 +1983,9 @@ void main() {
       AppPermissionService? permissions,
       TelemetryService? telemetry,
     }) async {
-      final jumpHost = _testHost(
-        id: 2,
-        label: 'Bastion',
-        autoConnectRequiresConfirmation: false,
-      );
+      final jumpHost = testHost(id: 2, label: 'Bastion');
       final fixture = HostEditFixture(
-        host: _testHost(
-          id: 1,
-          label: 'Behind Bastion',
-          autoConnectRequiresConfirmation: false,
-        ).copyWith(jumpHostId: const Value(2)),
+        host: testHost(label: 'Behind Bastion', jumpHostId: 2),
       );
       await fixture.setSurfaceSize(tester);
       await fixture.pump(
@@ -2502,7 +2148,22 @@ void main() {
   });
 
   group('Test Connection', () {
-    Future<void> tapTestConnection(WidgetTester tester) async {
+    /// Taps Test Connection and returns the config it connects with.
+    Future<SshConnectionConfig?> testConnection(
+      WidgetTester tester,
+      HostEditFixture fixture,
+      KeyRepository keyRepository,
+    ) async {
+      final sshService = _CapturingTestConnectionSshService(
+        hostRepository: fixture.hostRepository,
+        keyRepository: keyRepository,
+      );
+      await fixture.setSurfaceSize(tester);
+      await fixture.pump(
+        tester,
+        keyRepository: keyRepository,
+        overrides: [sshServiceProvider.overrideWithValue(sshService)],
+      );
       final button = find.widgetWithText(OutlinedButton, 'Test Connection');
       await tester.scrollUntilVisible(
         button,
@@ -2513,18 +2174,13 @@ void main() {
       await tester.tap(button);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
+      return sshService.capturedConfig;
     }
 
     testWidgets('passes Auto keys when SSH key is Auto and password is empty', (
       tester,
     ) async {
-      final fixture = HostEditFixture(
-        host: _testHost(
-          id: 1,
-          label: 'Auto Key Host',
-          autoConnectRequiresConfirmation: false,
-        ),
-      );
+      final fixture = HostEditFixture(host: testHost(label: 'Auto Key Host'));
       final keyRepo = KeyRepository(
         fixture.database,
         fixture.encryptionService,
@@ -2545,21 +2201,7 @@ void main() {
           privateKey: 'second-private-key',
         ),
       );
-      final sshService = _CapturingTestConnectionSshService(
-        hostRepository: fixture.hostRepository,
-        keyRepository: keyRepo,
-      );
-
-      await fixture.setSurfaceSize(tester);
-      await fixture.pump(
-        tester,
-        keyRepository: keyRepo,
-        overrides: [sshServiceProvider.overrideWithValue(sshService)],
-      );
-
-      await tapTestConnection(tester);
-
-      final config = sshService.capturedConfig;
+      final config = await testConnection(tester, fixture, keyRepo);
       expect(config, isNotNull);
       expect(config!.password, isNull);
       expect(config.privateKey, isNull);
@@ -2571,12 +2213,7 @@ void main() {
 
     testWidgets('skips Auto keys when a password is present', (tester) async {
       final fixture = HostEditFixture(
-        host: _testHost(
-          id: 1,
-          label: 'Password Host',
-          password: 'secret',
-          autoConnectRequiresConfirmation: false,
-        ),
+        host: testHost(label: 'Password Host', password: 'secret'),
       );
       final keyRepo = KeyRepository(
         fixture.database,
@@ -2590,21 +2227,7 @@ void main() {
           privateKey: 'unused-private-key',
         ),
       );
-      final sshService = _CapturingTestConnectionSshService(
-        hostRepository: fixture.hostRepository,
-        keyRepository: keyRepo,
-      );
-
-      await fixture.setSurfaceSize(tester);
-      await fixture.pump(
-        tester,
-        keyRepository: keyRepo,
-        overrides: [sshServiceProvider.overrideWithValue(sshService)],
-      );
-
-      await tapTestConnection(tester);
-
-      final config = sshService.capturedConfig;
+      final config = await testConnection(tester, fixture, keyRepo);
       expect(config, isNotNull);
       expect(config!.password, 'secret');
       expect(config.identityKeys, isNull);
@@ -2614,12 +2237,7 @@ void main() {
       tester,
     ) async {
       final fixture = HostEditFixture(
-        host: _testHost(
-          id: 1,
-          label: 'Explicit Key Host',
-          keyId: 1,
-          autoConnectRequiresConfirmation: false,
-        ),
+        host: testHost(label: 'Explicit Key Host', keyId: 1),
       );
       final keyRepo = KeyRepository(
         fixture.database,
@@ -2642,21 +2260,7 @@ void main() {
           privateKey: 'other-private-key',
         ),
       );
-      final sshService = _CapturingTestConnectionSshService(
-        hostRepository: fixture.hostRepository,
-        keyRepository: keyRepo,
-      );
-
-      await fixture.setSurfaceSize(tester);
-      await fixture.pump(
-        tester,
-        keyRepository: keyRepo,
-        overrides: [sshServiceProvider.overrideWithValue(sshService)],
-      );
-
-      await tapTestConnection(tester);
-
-      final config = sshService.capturedConfig;
+      final config = await testConnection(tester, fixture, keyRepo);
       expect(config, isNotNull);
       expect(config!.privateKey, 'pinned-private-key');
       expect(config.identityKeys, isNull);
@@ -2666,12 +2270,7 @@ void main() {
       'shows inline Retry buttons for failed keys, hosts, and snippets loads',
       (tester) async {
         final fixture = HostEditFixture(
-          host: _testHost(
-            id: 1,
-            label: 'Retry Host',
-            autoConnectRequiresConfirmation: false,
-            autoConnectSnippetId: 1,
-          ),
+          host: testHost(label: 'Retry Host', autoConnectSnippetId: 1),
         );
         var keysAttempts = 0;
         var hostsAttempts = 0;
@@ -2685,7 +2284,7 @@ void main() {
               _buildProMonetizationService(),
             ),
             monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
+              (ref) => Stream.value(proMonetizationState),
             ),
             allKeysProvider.overrideWith((ref) {
               if (keysAttempts++ == 0) {

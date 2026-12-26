@@ -3,19 +3,10 @@ import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 
-SshSession _session() => SshSession(
-  connectionId: 1,
-  hostId: 1,
-  client: MockSshClient(),
-  config: const SshConnectionConfig(
-    hostname: 'example.com',
-    port: 22,
-    username: 'demo',
-  ),
-);
+SshSession _session() => testSshSession(MockSshClient());
 
-/// Registers tests from ssh_session_kitty_replies_test.dart.
 void registerDomainServicesSshSessionKittyRepliesTests() {
   group('ssh_session_kitty_replies', () {
     test('Kitty graphics acknowledgements are off behind a multiplexer', () {

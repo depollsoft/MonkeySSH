@@ -1,6 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
-import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -9,6 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/socks_browser_proxy_service.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
+
+import 'fake_server_socket.dart';
 
 /// Drives WebView callbacks without a native browser. The HTTP server has
 /// separate tests against real sockets, outside the widget test clock.
@@ -31,7 +30,7 @@ class PreviewWebView extends WebViewPlatform {
           backlog = 0,
           v6Only = false,
           shared = false,
-        }) async => _Socket(),
+        }) async => FakeServerSocket(12345),
       );
     } finally {
       messenger.setMockMethodCallHandler(channel, null);
@@ -66,6 +65,7 @@ class PreviewController extends Fake
   final requests = <Uri>[];
   JavaScriptMode? mode;
   int reloads = 0;
+  void Function(PlatformWebViewPermissionRequest request)? onPermissionRequest;
 
   @override
   Future<void> setJavaScriptMode(JavaScriptMode mode) async => this.mode = mode;
@@ -74,6 +74,16 @@ class PreviewController extends Fake
   Future<void> loadRequest(LoadRequestParams params) async {
     requests.add(params.uri);
     delegate.finished(params.uri.toString());
+  }
+
+  @override
+  Future<String?> getTitle() async => null;
+
+  @override
+  Future<void> setOnPlatformPermissionRequest(
+    void Function(PlatformWebViewPermissionRequest request) onPermissionRequest,
+  ) async {
+    this.onPermissionRequest = onPermissionRequest;
   }
 
   @override
@@ -125,23 +135,4 @@ class _View extends PlatformWebViewWidget {
 
   @override
   Widget build(BuildContext context) => const SizedBox.expand();
-}
-
-class _Socket extends Stream<Socket> implements ServerSocket {
-  @override
-  int get port => 12345;
-
-  @override
-  InternetAddress get address => InternetAddress.loopbackIPv4;
-
-  @override
-  StreamSubscription<Socket> listen(
-    void Function(Socket event)? onData, {
-    Function? onError,
-    void Function()? onDone,
-    bool? cancelOnError,
-  }) => const Stream<Socket>.empty().listen(onData);
-
-  @override
-  Future<ServerSocket> close() async => this;
 }

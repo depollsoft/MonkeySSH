@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:ui';
 
 import 'package:flutter/services.dart';
@@ -11,52 +9,13 @@ import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
 import 'package:monkeyssh/presentation/widgets/full_screen_video.dart';
 import 'package:video_player/video_player.dart';
 
+import '../helpers/fake_video_controller.dart';
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 
 const _portraitPhone = Size(400, 800);
 const _landscapePhone = Size(800, 400);
 const _tablet = Size(834, 1194);
-
-class _FakeVideoController extends ValueNotifier<VideoPlayerValue>
-    implements VideoPlayerController {
-  _FakeVideoController({required this.videoSize, required this.videoDuration})
-    : super(const VideoPlayerValue.uninitialized());
-
-  final Size videoSize;
-  final Duration videoDuration;
-  bool disposed = false;
-
-  @override
-  int get playerId => VideoPlayerController.kUninitializedPlayerId;
-
-  @override
-  Future<void> initialize() async => value = value.copyWith(
-    duration: videoDuration,
-    size: videoSize,
-    isInitialized: true,
-  );
-
-  @override
-  Future<void> play() async => value = value.copyWith(isPlaying: true);
-
-  @override
-  Future<void> pause() async => value = value.copyWith(isPlaying: false);
-
-  @override
-  Future<void> seekTo(Duration position) async =>
-      value = value.copyWith(position: position);
-
-  void fail() => value = const VideoPlayerValue.erroneous('decoder gone');
-
-  @override
-  Future<void> dispose() async {
-    disposed = true;
-    super.dispose();
-  }
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
 
 class _RecordingWakeLock extends TerminalWakeLockService {
   final active = <int>{};
@@ -71,7 +30,7 @@ class _RecordingWakeLock extends TerminalWakeLockService {
 }
 
 typedef _Harness = ({
-  _FakeVideoController controller,
+  FakeVideoController controller,
   _RecordingWakeLock wakeLock,
   List<MethodCall> chrome,
 });
@@ -86,10 +45,7 @@ Future<_Harness> _pumpPreview(
   double textScale = 1,
   bool accessibleNavigation = false,
 }) async {
-  tester.view
-    ..physicalSize = size
-    ..devicePixelRatio = 1;
-  addTearDown(tester.view.reset);
+  useViewSize(tester, size);
   tester.view.display.size = display;
   addTearDown(tester.view.display.reset);
   tester.platformDispatcher.textScaleFactorTestValue = textScale;
@@ -114,9 +70,9 @@ Future<_Harness> _pumpPreview(
     () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
   );
 
-  final controller = _FakeVideoController(
-    videoSize: videoSize,
-    videoDuration: videoDuration,
+  final controller = FakeVideoController(
+    size: videoSize,
+    duration: videoDuration,
   );
   final wakeLock = _RecordingWakeLock();
   await tester.pumpWidget(

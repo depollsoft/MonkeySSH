@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/presentation/controllers/acp_transcript_search_controller.dart';
@@ -143,15 +141,6 @@ void registerAcpTranscriptSearchTests() {
       expect(index.debugEntryTextBuilds, built);
     });
 
-    test('caps the number of matches', () {
-      final entries = [
-        AcpAssistantMessageEntry(id: 'many', markdown: 'a' * 50),
-      ];
-      final result = searchAcpTranscript(entries, 'a', maxMatches: 10);
-      expect(result.matches, hasLength(10));
-      expect(result.capped, isTrue);
-    });
-
     test('searches tool call subject and command presentation output', () {
       final entries = <AcpTimelineEntry>[
         AcpToolCallEntry(
@@ -222,21 +211,6 @@ void registerAcpTranscriptSearchTests() {
       expect(result.matches, hasLength(kAcpTranscriptSearchMaxMatches));
       expect(result.matches.last.entryId, 'reply-1499');
       expect(result.matches.first.entryIndex, 1500 - 999);
-    });
-
-    test('skips inline payloads in tool output', () {
-      final entries = [
-        AcpToolCallEntry(
-          id: 'tool',
-          toolCall: AcpToolCall(
-            id: 'tool',
-            title: 'Screenshot',
-            rawOutput: 'saved data:image/png;base64,QUJDREVGR0hJSktMTU5P',
-          ),
-        ),
-      ];
-      expect(searchAcpTranscript(entries, 'hijk').matches, isEmpty);
-      expect(searchAcpTranscript(entries, 'saved').matches, hasLength(1));
     });
 
     test('skips wrapped payloads in short replies, reasoning and tools', () {

@@ -1,31 +1,63 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 
 class PausingSecretEncryptionService extends SecretEncryptionService {
-  PausingSecretEncryptionService({required this.pausePlaintext})
-    : super.forTesting();
+  PausingSecretEncryptionService() : super.forTesting();
 
-  final String pausePlaintext;
-  final _paused = Completer<void>();
-  final _resume = Completer<void>();
+  Completer<void> started = Completer<void>();
+  Completer<void> resume = Completer<void>();
+  int validationCount = 0;
+  int decryptCount = 0;
 
-  Future<void> get paused => _paused.future;
+  @override
+  bool isValidEncryptedEnvelope(String value) {
+    validationCount++;
+    return super.isValidEncryptedEnvelope(value);
+  }
 
-  void resume() {
-    if (!_resume.isCompleted) {
-      _resume.complete();
-    }
+  bool pauseDecrypt = false;
+  bool pauseEncrypt = false;
+  bool failNextDecrypt = false;
+
+  void resetPause() {
+    started = Completer<void>();
+    resume = Completer<void>();
   }
 
   @override
-  Future<String?> encryptNullable(String? plaintext) async {
-    if (plaintext == pausePlaintext && !_paused.isCompleted) {
-      _paused.complete();
-      await _resume.future;
+  Future<String?> decryptNullable(String? value) async {
+    decryptCount++;
+    final shouldFail = failNextDecrypt;
+    if (shouldFail) {
+      failNextDecrypt = false;
     }
-    return super.encryptNullable(plaintext);
+    if (pauseDecrypt) {
+      pauseDecrypt = false;
+      final currentStarted = started;
+      final currentResume = resume;
+      if (!currentStarted.isCompleted) {
+        currentStarted.complete();
+      }
+      await currentResume.future;
+    }
+    if (shouldFail) {
+      throw StateError('transient decrypt failure');
+    }
+    return super.decryptNullable(value);
+  }
+
+  @override
+  Future<String?> encryptNullable(String? value) async {
+    if (pauseEncrypt) {
+      pauseEncrypt = false;
+      final currentStarted = started;
+      final currentResume = resume;
+      if (!currentStarted.isCompleted) {
+        currentStarted.complete();
+      }
+      await currentResume.future;
+    }
+    return super.encryptNullable(value);
   }
 }

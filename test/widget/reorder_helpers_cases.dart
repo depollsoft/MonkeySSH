@@ -1,10 +1,7 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:monkeyssh/presentation/widgets/reorder_helpers.dart';
 
-/// Registers tests from reorder_helpers_test.dart.
 void registerWidgetReorderHelpersTests() {
   group('reorder_helpers', () {
     group('reorderVisibleIdsInFullOrder', () {

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:flutter/services.dart';
@@ -34,21 +32,11 @@ import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
+import '../helpers/fake_push_messaging_gateway.dart';
 import '../helpers/mocks.dart';
+import '../helpers/notification_fakes.dart';
 import '../helpers/recording_diagnostics_logger.dart';
-
-class _TestAuth extends AuthStateNotifier {
-  _TestAuth(this._initial);
-
-  final AuthState _initial;
-
-  @override
-  AuthState build() => _initial;
-
-  AuthState get current => state;
-
-  set current(AuthState next) => state = next;
-}
+import '../helpers/test_fixtures.dart';
 
 /// Connects instantly, as a stand-in for the SSH session layer.
 class _InstantSessions extends ActiveSessionsNotifier {
@@ -74,75 +62,6 @@ class _InstantSessions extends ActiveSessionsNotifier {
   }
 }
 
-/// Push messages a test taps on.
-class _PushGateway implements PushMessagingGateway {
-  // Closed by the test group's tearDown.
-  // ignore: close_sinks
-  final opened = StreamController<PushRemoteMessage>.broadcast();
-
-  @override
-  Stream<PushRemoteMessage> get onMessage =>
-      const Stream<PushRemoteMessage>.empty();
-
-  @override
-  Stream<PushRemoteMessage> get onMessageOpenedApp => opened.stream;
-
-  @override
-  Future<PushRemoteMessage?> getInitialMessage() async => null;
-
-  @override
-  Stream<String> get onRegistered => const Stream<String>.empty();
-
-  @override
-  Future<void> unregisterInstallation({bool forRepair = false}) async {}
-
-  @override
-  Future<void> deleteInstallation() async {}
-
-  @override
-  Future<bool> hasPermission() async => false;
-
-  @override
-  Future<String?> registerInstallation() async => null;
-
-  @override
-  Future<PushRegistration> register({
-    required String fid,
-    required String platform,
-    String? deviceId,
-    bool appNotifications = false,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<bool> requestPermission() async => false;
-
-  @override
-  Future<void> setAutoInitEnabled({required bool enabled}) async {}
-}
-
-/// Resolves every tap to [target].
-class _PushController extends PushNotificationController {
-  _PushController(this.target);
-
-  final PushNavigationTarget target;
-
-  @override
-  PushNotificationState build() =>
-      const PushNotificationState(available: true, loaded: true);
-
-  @override
-  Future<PushNavigationTarget?> resolve(PushRemoteMessage message) async =>
-      target;
-
-  @override
-  void reportVisibility({
-    required bool foreground,
-    int? viewedHostId,
-    int? viewedConnectionId,
-    PushNativeChat? viewedChat,
-  }) {}
-}
-
 class _NoLaunchNotifications extends LocalNotificationService {
   @override
   Future<String?> consumeLaunchPushPayload() async => null;
@@ -151,57 +70,20 @@ class _NoLaunchNotifications extends LocalNotificationService {
   Future<String?> currentActivityPushPayload() async => null;
 }
 
-const _proState = MonetizationState(
-  billingAvailability: MonetizationBillingAvailability.available,
-  entitlements: MonetizationEntitlements.pro(),
-  offers: [],
-  debugUnlockAvailable: false,
-  debugUnlocked: false,
-);
-
 class _MockRecentSessions extends Mock implements AcpRecentSessionsService {}
 
-class _MockPresetService extends Mock implements AgentLaunchPresetService {}
-
-class _MockCliPreferences extends Mock
-    implements HostCliLaunchPreferencesService {}
-
-Host _host(int id) => Host(
+Host _host(int id) => testHost(
   id: id,
   label: 'build box',
   hostname: 'build.example.com',
   username: 'deploy',
-  port: 22,
-  isFavorite: false,
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
-  sortOrder: 0,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
-/// Registers tests from app_link_navigation_test.dart.
 void registerWidgetAppLinkNavigationTests() {
   group('app_link_navigation', () {
+    late AppLinkService links;
+
     group('takeExternalLocation', () {
-      late AppLinkService links;
-
-      setUp(() {
-        links = AppLinkService(
-          channel: const MethodChannel('test/app_links'),
-          diagnostics: RecordingDiagnosticsLogger(),
-        );
-      });
-
-      tearDown(() => links.dispose());
-
       test('leaves in-app locations to the router', () {
         for (final location in [
           '/',
@@ -270,9 +152,8 @@ void registerWidgetAppLinkNavigationTests() {
 
     late MockHostRepository hosts;
     late _MockRecentSessions recentSessions;
-    late _MockPresetService presets;
-    late _MockCliPreferences cliPreferences;
-    late AppLinkService links;
+    late MockAgentLaunchPresetService presets;
+    late MockHostCliLaunchPreferencesService cliPreferences;
     late GoRouter router;
     late MockMonetizationService monetization;
     late _InstantSessions sessions;
@@ -284,8 +165,8 @@ void registerWidgetAppLinkNavigationTests() {
     setUp(() {
       hosts = MockHostRepository();
       recentSessions = _MockRecentSessions();
-      presets = _MockPresetService();
-      cliPreferences = _MockCliPreferences();
+      presets = MockAgentLaunchPresetService();
+      cliPreferences = MockHostCliLaunchPreferencesService();
       links = AppLinkService(
         channel: const MethodChannel('test/app_links'),
         diagnostics: RecordingDiagnosticsLogger(),
@@ -293,7 +174,7 @@ void registerWidgetAppLinkNavigationTests() {
       monetization = MockMonetizationService();
       when(() => monetization.canUseFeature(any()))
           .thenAnswer((_) async => true);
-      when(() => monetization.currentState).thenReturn(_proState);
+      when(() => monetization.currentState).thenReturn(proMonetizationState);
       sessions = _InstantSessions();
       // Like the production router, no onEnter guard: the bridge takes
       // platform deep links before the router sees them.
@@ -331,12 +212,12 @@ void registerWidgetAppLinkNavigationTests() {
       links.dispose();
     });
 
-    Future<_TestAuth> pumpBridge(
+    Future<TestAuthStateNotifier> pumpBridge(
       WidgetTester tester, {
       AuthState authState = AuthState.notConfigured,
-      _PushGateway? push,
+      FakePushMessagingGateway? push,
     }) async {
-      final auth = _TestAuth(authState);
+      final auth = TestAuthStateNotifier(authState);
       Widget app = AppLinkNavigationBridge(
         child: MaterialApp.router(
           theme: FluttyTheme.dark,
@@ -361,14 +242,14 @@ void registerWidgetAppLinkNavigationTests() {
             ),
             monetizationServiceProvider.overrideWithValue(monetization),
             monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proState),
+              (ref) => Stream.value(proMonetizationState),
             ),
             activeSessionsProvider.overrideWith(() => sessions),
             if (push != null) ...[
               pushNotificationsAvailableProvider.overrideWithValue(true),
               pushMessagingGatewayProvider.overrideWithValue(push),
               pushNotificationControllerProvider.overrideWith(
-                () => _PushController(
+                () => ResolvingPushController(
                   const PushNavigationTarget(
                     hostId: 4,
                     kind: PushEventKind.permission,
@@ -621,10 +502,10 @@ void registerWidgetAppLinkNavigationTests() {
     });
 
     group('with push notifications', () {
-      late _PushGateway push;
+      late FakePushMessagingGateway push;
 
-      setUp(() => push = _PushGateway());
-      tearDown(() => push.opened.close());
+      setUp(() => push = FakePushMessagingGateway());
+      tearDown(() => push.close());
 
       var message = 0;
       void tapPush() => push.opened.add(

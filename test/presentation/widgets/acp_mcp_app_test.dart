@@ -20,6 +20,7 @@ import 'package:monkeyssh/presentation/widgets/acp_resource_text_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 
 import '../../helpers/tooltip_finder.dart';
+import '../../helpers/view_size.dart';
 import '../../support/fake_acp_session_manager.dart';
 
 class _FakeWebViewHarness {
@@ -27,7 +28,6 @@ class _FakeWebViewHarness {
   int unmountCount = 0;
   AcpMcpAppWebViewConfig? lastConfig;
   final List<Map<String, Object?>> hostMessages = <Map<String, Object?>>[];
-  final List<String> hostScripts = <String>[];
 
   Widget build(BuildContext context, AcpMcpAppWebViewConfig config) {
     lastConfig = config;
@@ -40,7 +40,6 @@ class _FakeWebViewHarness {
       onUnmounted: () => unmountCount++,
       onDeliver: (message, script) {
         hostMessages.add(message);
-        hostScripts.add(script);
       },
     );
   }
@@ -160,7 +159,6 @@ class _ModelContextSessionManager extends RecordingAcpSessionManager {
 McpUiAttachment _inlineHtmlAttachment({
   String id = 'att-1',
   String title = 'Metrics Viewer',
-  String html = '<!doctype html><html><body><h1>Metrics</h1></body></html>',
   bool? prefersBorder,
   String? serverId = 'srv-1',
   String? serverName = 'Telemetry',
@@ -171,7 +169,6 @@ McpUiAttachment _inlineHtmlAttachment({
       <String, Object?>{'type': 'text', 'text': 'ok'},
     ],
   },
-  bool isCancelled = false,
 }) => McpUiAttachment(
   id: id,
   resourceUri: 'ui://telemetry/metrics',
@@ -181,12 +178,11 @@ McpUiAttachment _inlineHtmlAttachment({
   toolName: toolName,
   toolInput: toolInput,
   toolResult: toolResult,
-  isCancelled: isCancelled,
   inlineResource: McpUiResourcePayload(
     uri: 'ui://telemetry/metrics',
     mimeType: kMcpUiHtmlMimeType,
     kind: McpUiResourceKind.html,
-    html: html,
+    html: '<!doctype html><html><body><h1>Metrics</h1></body></html>',
     meta: McpUiResourceMeta(prefersBorder: prefersBorder),
   ),
 );
@@ -241,7 +237,6 @@ void main() {
         expect(harness.mountCount, 0);
         expect(find.text('FAKE_MCP_WEBVIEW'), findsNothing);
 
-        // Toggle inline.
         await tester.tap(find.text('Show inline'));
         await tester.pumpAndSettle();
 
@@ -254,60 +249,31 @@ void main() {
           find.byKey(ValueKey('acp-mcp-app-inline-${attachment.id}')),
         );
         expect((inlineContainer.decoration! as BoxDecoration).border, isNull);
-        expect(
-          tester
-              .getSize(
-                find.byKey(ValueKey('acp-mcp-app-inline-${attachment.id}')),
-              )
-              .height,
-          kMcpUiInlineDefaultHeight,
-        );
+        double inlineHeight() => tester
+            .getSize(
+              find.byKey(ValueKey('acp-mcp-app-inline-${attachment.id}')),
+            )
+            .height;
+        Future<void> requestHeight(int height) async {
+          await harness.sendFromGuest(<String, Object?>{
+            'jsonrpc': '2.0',
+            'method': 'ui/notifications/size-changed',
+            'params': <String, Object?>{'height': height},
+          });
+          await tester.pump();
+        }
+
+        expect(inlineHeight(), kMcpUiInlineDefaultHeight);
 
         // Verify size-changed clamping (160..480 px).
-        await harness.sendFromGuest(const <String, Object?>{
-          'jsonrpc': '2.0',
-          'method': 'ui/notifications/size-changed',
-          'params': <String, Object?>{'height': 90},
-        });
-        await tester.pump();
-        expect(
-          tester
-              .getSize(
-                find.byKey(ValueKey('acp-mcp-app-inline-${attachment.id}')),
-              )
-              .height,
-          kMcpUiInlineMinHeight,
-        );
+        await requestHeight(90);
+        expect(inlineHeight(), kMcpUiInlineMinHeight);
 
-        await harness.sendFromGuest(const <String, Object?>{
-          'jsonrpc': '2.0',
-          'method': 'ui/notifications/size-changed',
-          'params': <String, Object?>{'height': 340},
-        });
-        await tester.pump();
-        expect(
-          tester
-              .getSize(
-                find.byKey(ValueKey('acp-mcp-app-inline-${attachment.id}')),
-              )
-              .height,
-          340,
-        );
+        await requestHeight(340);
+        expect(inlineHeight(), 340);
 
-        await harness.sendFromGuest(const <String, Object?>{
-          'jsonrpc': '2.0',
-          'method': 'ui/notifications/size-changed',
-          'params': <String, Object?>{'height': 1200},
-        });
-        await tester.pump();
-        expect(
-          tester
-              .getSize(
-                find.byKey(ValueKey('acp-mcp-app-inline-${attachment.id}')),
-              )
-              .height,
-          kMcpUiInlineMaxHeight,
-        );
+        await requestHeight(1200);
+        expect(inlineHeight(), kMcpUiInlineMaxHeight);
         // Clamped inline height surfaces a subtle expand-to-fullscreen cue.
         expect(find.text('Expand full view'), findsOneWidget);
         expect(
@@ -330,14 +296,12 @@ void main() {
           isTrue,
         );
 
-        // Open fullscreen sheet.
         await tester.tap(find.text('Open'));
         await tester.pumpAndSettle();
         expect(find.byType(AcpMcpAppSheet), findsOneWidget);
         expect(find.byType(VerticalBarAppBar), findsOneWidget);
         expect(find.text('FAKE_MCP_WEBVIEW'), findsOneWidget);
 
-        // Inspect source from sheet AppBar.
         await tester.tap(findTooltip('Inspect source'));
         await tester.pumpAndSettle();
         expect(find.byType(AcpResourceTextSheet), findsOneWidget);
@@ -417,7 +381,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(openedUris, <Uri>[Uri.parse('https://example.com/guide')]);
 
-        // Inspect source opens AcpResourceTextSheet.
         await tester.tap(find.text('Inspect source').first);
         await tester.pumpAndSettle();
         expect(find.byType(AcpResourceTextSheet), findsOneWidget);
@@ -1412,10 +1375,7 @@ void main() {
     testWidgets(
       'confirmMcpUiCallTool scrolls cleanly in short landscape viewports without overflow',
       (tester) async {
-        tester.view.physicalSize = const Size(667, 375);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        useViewSize(tester, const Size(667, 375));
 
         final attachment = _inlineHtmlAttachment(
           id: 'att-landscape-confirm',

@@ -204,19 +204,25 @@ Write-Output 'CONNECTION_CAN_CONTINUE'
     final old = await binary('0.9.7/windows-amd64');
     final pointer = File('$root/.monkeymux-current');
     await pointer.writeAsString('other');
-    final stale = await runCleanup(
-      current,
+    // One PowerShell process carries both the stale and the current cleanup.
+    final staleCleanup = buildMonkeyMuxWindowsCleanupScript(
+      installRoot: root,
+      executablePath: current.path,
+      platform: 'windows-amd64',
       pointerPath: pointer.path,
       relativeTarget: 'this',
     );
-    if (stale == null) return;
-    expect(old.existsSync(), isTrue);
-    await pointer.writeAsString('this\r\n');
-    await runCleanup(
+    final result = await runCleanup(
       current,
+      before:
+          '''
+$staleCleanup
+if (-not (Test-Path -LiteralPath ${powerShellSingleQuote(old.path)})) { throw 'stale cleanup removed the old build' }
+[IO.File]::WriteAllText(${powerShellSingleQuote(pointer.path)}, "this`r`n")''',
       pointerPath: pointer.path,
       relativeTarget: 'this',
     );
+    if (result == null) return;
     expect(old.existsSync(), isFalse);
   }, tags: ['windows-ci']);
 

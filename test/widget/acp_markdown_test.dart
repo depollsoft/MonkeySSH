@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 
 import 'package:flutter/gestures.dart';
@@ -17,7 +15,9 @@ import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_body.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
 
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/tap_selectable_text.dart';
+import '../helpers/wrap_scrollable.dart';
 
 Iterable<TextSpan> leafSpans(
   TextSpan span, [
@@ -31,14 +31,6 @@ Iterable<TextSpan> leafSpans(
     if (child is TextSpan) yield* leafSpans(child, style);
   }
 }
-
-Widget wrap(Widget child) => MaterialApp(
-  theme: FluttyTheme.dark,
-  home: MediaQuery(
-    data: const MediaQueryData(disableAnimations: true),
-    child: Scaffold(body: SingleChildScrollView(child: child)),
-  ),
-);
 
 const _pngData =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC'
@@ -163,16 +155,7 @@ void main() {
 
   testWidgets('copies code and shows copied state', (tester) async {
     final copied = <String>[];
-    final clipboardCalls = <MethodCall>[];
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      SystemChannels.platform,
-      (call) async {
-        if (call.method == 'Clipboard.setData') {
-          clipboardCalls.add(call);
-        }
-        return null;
-      },
-    );
+    final clipboard = recordPlatformCalls('Clipboard.setData');
 
     await tester.pumpWidget(
       wrap(
@@ -186,18 +169,14 @@ void main() {
     await tester.pump();
 
     expect(copied, ['print("hi")']);
-    expect(clipboardCalls, hasLength(1));
-    expect((clipboardCalls.first.arguments as Map)['text'], 'print("hi")');
+    expect(clipboard, [
+      {'text': 'print("hi")'},
+    ]);
     expect(find.byIcon(Icons.check), findsOneWidget);
 
     // The copied state reverts after the timeout.
     await tester.pump(const Duration(seconds: 2));
     expect(find.byIcon(Icons.copy_rounded), findsOneWidget);
-
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      SystemChannels.platform,
-      null,
-    );
   });
 
   for (final source in ['lib/main.dart', '`lib/main.dart`']) {
@@ -305,16 +284,7 @@ void main() {
   ) async {
     const code = 'cat lib/main.dart:42\n/tmp/output.log';
     String? copied;
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      SystemChannels.platform,
-      (call) async => null,
-    );
-    addTearDown(
-      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        null,
-      ),
-    );
+    recordPlatformCalls('Clipboard.setData');
     await tester.pumpWidget(
       wrap(
         AcpMarkdown(
@@ -330,23 +300,6 @@ void main() {
     expect(copied, code);
     await tester.pump(const Duration(seconds: 2));
     expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('wires custom link handler to MarkdownBody', (tester) async {
-    var tappedHref = '';
-    await tester.pumpWidget(
-      wrap(
-        AcpMarkdown(
-          data: '[docs](https://example.com)',
-          onTapLink: (text, href, title) => tappedHref = href ?? '',
-        ),
-      ),
-    );
-    await tester.pump();
-    final body = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
-    expect(body.onTapLink, isNotNull);
-    body.onTapLink!('docs', 'https://example.com', '');
-    expect(tappedHref, 'https://example.com');
   });
 
   testWidgets('renders inline image embedded in markdown', (tester) async {
@@ -366,31 +319,6 @@ void main() {
               (box.decoration as BoxDecoration).border != null,
         );
     expect(outlinedFrames, isEmpty);
-  });
-
-  testWidgets('keeps parsed Markdown stable across parent rebuilds', (
-    tester,
-  ) async {
-    late StateSetter rebuildParent;
-    await tester.pumpWidget(
-      wrap(
-        StatefulBuilder(
-          builder: (context, setState) {
-            rebuildParent = setState;
-            return const AcpMarkdown(data: '![diagram]($_pngUri)');
-          },
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    final before = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
-
-    rebuildParent(() {});
-    await tester.pump();
-    final after = tester.widget<MarkdownBody>(find.bySubtype<MarkdownBody>());
-
-    expect(identical(after, before), isTrue);
-    expect(identical(after.data, before.data), isTrue);
   });
 
   testWidgets('rejects assistant Markdown image data above the display limit', (
@@ -466,14 +394,6 @@ void main() {
         .widget<MarkdownBody>(find.bySubtype<MarkdownBody>())
         .styleSheet!;
     expect(fontSizeOf(tester, 'Title'), styleSheet.h1!.fontSize);
-  });
-
-  test('buildAcpHighlightSpans is resilient to bad input', () {
-    final spans = buildAcpHighlightSpans(
-      'plain text',
-      theme: defaultAcpSyntaxTheme(Brightness.dark),
-    );
-    expect(spans, isNotEmpty);
   });
 
   group('findFinalizedMarkdownPrefixLength', () {

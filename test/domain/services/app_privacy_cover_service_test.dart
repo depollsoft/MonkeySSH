@@ -9,20 +9,7 @@ import 'package:monkeyssh/domain/services/app_privacy_cover_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
-class _MutableAuthStateNotifier extends AuthStateNotifier {
-  _MutableAuthStateNotifier(this._initial);
-
-  final AuthState _initial;
-
-  @override
-  AuthState build() => _initial;
-
-  AuthState get current => state;
-
-  set current(AuthState value) {
-    state = value;
-  }
-}
+import '../../helpers/test_fixtures.dart' show TestAuthStateNotifier;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -39,7 +26,7 @@ void main() {
     });
 
     test('defaults off without app lock and automatically enables when app lock turns on', () {
-      final authNotifier = _MutableAuthStateNotifier(AuthState.notConfigured);
+      final authNotifier = TestAuthStateNotifier(AuthState.notConfigured);
       final container = ProviderContainer(
         overrides: [
           databaseProvider.overrideWithValue(db),
@@ -61,7 +48,7 @@ void main() {
     });
 
     test('persists explicit override regardless of app lock state', () async {
-      final authNotifier = _MutableAuthStateNotifier(AuthState.unlocked);
+      final authNotifier = TestAuthStateNotifier();
       final container = ProviderContainer(
         overrides: [
           databaseProvider.overrideWithValue(db),
@@ -84,9 +71,7 @@ void main() {
         overrides: [
           databaseProvider.overrideWithValue(db),
           settingsServiceProvider.overrideWithValue(settings),
-          authStateProvider.overrideWith(
-            () => _MutableAuthStateNotifier(AuthState.unlocked),
-          ),
+          authStateProvider.overrideWith(TestAuthStateNotifier.new),
         ],
       );
       addTearDown(reloaded.dispose);
@@ -103,7 +88,7 @@ void main() {
           databaseProvider.overrideWithValue(db),
           settingsServiceProvider.overrideWithValue(settings2),
           authStateProvider.overrideWith(
-            () => _MutableAuthStateNotifier(AuthState.notConfigured),
+            () => TestAuthStateNotifier(AuthState.notConfigured),
           ),
         ],
       );

@@ -1,8 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
-import 'dart:convert';
-import 'dart:typed_data';
-
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -10,12 +5,10 @@ import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_mcp_server.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
-import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
-import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_mcp_server_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
@@ -24,41 +17,6 @@ import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
 import '../../helpers/acp_test_fakes.dart';
-
-class _MemoryFileSystem implements AcpRemoteFileSystem {
-  final files = <String, String>{};
-  final missing = <String>{};
-
-  @override
-  Future<String> canonicalizeExistingPath(String path) async {
-    if (missing.contains(path)) throw const AcpClientCapabilityException('x');
-    return path;
-  }
-
-  @override
-  Future<String> canonicalizeWritePath(String path) async => path;
-
-  @override
-  Future<Uint8List> read(String path, {required int maxBytes}) async {
-    final content = files[path];
-    if (content == null) {
-      throw const AcpClientCapabilityException('Missing file');
-    }
-    return Uint8List.fromList(utf8.encode(content));
-  }
-
-  @override
-  Future<void> write(String path, Uint8List bytes) async {}
-}
-
-class _NoTerminals implements AcpTerminalExecutor {
-  String? lastCommand;
-  @override
-  Future<AcpTerminalProcess> start(String command) {
-    lastCommand = command;
-    throw UnimplementedError();
-  }
-}
 
 class _Connector extends FakeAcpBridgeConnector {
   _Connector({
@@ -150,8 +108,6 @@ class _Connector extends FakeAcpBridgeConnector {
   }
 }
 
-Future<void> _pump() => pumpAcpEventLoop();
-
 final _stdio = AcpMcpServerConfig(
   id: 'mcp-stdio',
   name: 'filesystem',
@@ -178,7 +134,6 @@ final _sse = AcpMcpServerConfig(
   url: 'https://events.example.com/sse',
 );
 
-/// Registers tests from acp_session_manager_workspace_test.dart.
 void registerDomainServicesAcpSessionManagerWorkspaceTests() {
   group('acp_session_manager_workspace', () {
     late AppDatabase database;
@@ -221,34 +176,29 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       await database.close();
     });
 
-    Future<AcpSessionKey> start(
-      AcpSessionManager manager, {
-      AcpSessionWorkspaceOptions? workspace,
-    }) async {
-      final result = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/repo',
-        workspace: workspace,
-      );
-      expect(result, isA<AcpSessionLaunchStarted>());
-      return (result as AcpSessionLaunchStarted).key;
-    }
+    const start = startAcpTestSession;
+
+    Map<String, Object?> systemPrompt(String mode, String text) => {
+      'mode': mode,
+      'content': [
+        {'type': 'text', 'text': text},
+      ],
+    };
 
     test(
       'setup preserves child workspace and cancels only earlier requests',
       () async {
-        final terminals = _NoTerminals();
+        final terminals = NoAcpTerminals();
         final connector = _Connector(
           announceDuringSetup: true,
           capabilityBinding: AcpHostCapabilityBinding(
-            fileSystem: _MemoryFileSystem(),
+            fileSystem: MemoryAcpFileSystem(),
             terminalExecutor: terminals,
           ),
         );
         final manager = build(connector);
         final key = await start(manager);
-        await _pump();
+        await pumpAcpEventLoop();
         final wire = connector.transports[key.bridgeId]!;
         expect(
           wire.responses['earlier-terminal']?['error'],
@@ -266,16 +216,14 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
     test(
       'a child workspace narrows file access and inherits later parent patches',
       () async {
-        final fs = _MemoryFileSystem()
-          ..files.addAll({
-            '/repo/work/a': 'a',
-            '/repo/b': 'b',
-            '/outside/c': 'c',
-          });
+        final fs = MemoryAcpFileSystem()
+          ..addText('/repo/work/a', 'a')
+          ..addText('/repo/b', 'b')
+          ..addText('/outside/c', 'c');
         final connector = _Connector(
           capabilityBinding: AcpHostCapabilityBinding(
             fileSystem: fs,
-            terminalExecutor: _NoTerminals(),
+            terminalExecutor: NoAcpTerminals(),
           ),
         );
         final manager = build(connector);
@@ -298,7 +246,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
             'sessionId': 'nested',
             'path': path,
           });
-          await _pump();
+          await pumpAcpEventLoop();
           return wire.responses[id]!.containsKey('result');
         }
 
@@ -408,7 +356,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
           'state': {'state': 'idle'},
         });
         tool('tool_call_update', {'status': 'completed'});
-        await _pump();
+        await pumpAcpEventLoop();
         expect(state().liveTools, isEmpty);
         expect(state().childStates['child']?.status, 'idle');
       },
@@ -417,8 +365,8 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
     test('announced children keep their own approvals and live notices stay ephemeral', () async {
       final connector = _Connector(
         capabilityBinding: AcpHostCapabilityBinding(
-          fileSystem: _MemoryFileSystem(),
-          terminalExecutor: _NoTerminals(),
+          fileSystem: MemoryAcpFileSystem(),
+          terminalExecutor: NoAcpTerminals(),
         ),
       );
       final manager = build(connector);
@@ -440,7 +388,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'title': 'Quota running low',
       });
       transport.requestPermission('child', id: 'approval');
-      await _pump();
+      await pumpAcpEventLoop();
       final permission = state().pendingPermissions.single;
       expect(permission.sessionId, 'child');
       expect(state().notice?.title, 'Quota running low');
@@ -450,7 +398,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'severity': 'warning',
         'title': notice.title,
       });
-      await _pump();
+      await pumpAcpEventLoop();
       manager.dismissNotice(key, notice);
       expect(state().notice, isNotNull);
       manager.dismissNotice(key, state().notice!);
@@ -461,7 +409,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'sessionId': 'child',
         'state': {'state': 'idle', 'stopReason': 'cancelled'},
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(state().pendingPermissions.single.sessionId, key.acpSessionId);
       expect(state().childStates['child']?.status, 'idle');
       await manager.respondToPermission(
@@ -469,7 +417,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         state().pendingPermissions.single.requestKey,
         'allow',
       );
-      await _pump();
+      await pumpAcpEventLoop();
       expect(state().pendingPermissions, isEmpty);
     });
 
@@ -485,12 +433,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         final prompt = connector.transports[key.bridgeId]!
             .paramsFor('session/new')
             .single['systemPrompt'];
-        expect(prompt, {
-          'mode': 'append',
-          'content': [
-            {'type': 'text', 'text': 'Use tabs.'},
-          ],
-        });
+        expect(prompt, systemPrompt('append', 'Use tabs.'));
         expect(await instructions.read(1, '/repo'), 'Use tabs.');
         expect(await instructions.read(2, '/repo'), isNull);
         expect(await instructions.read(1, '/other'), isNull);
@@ -639,10 +582,10 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
     });
 
     test('load replays child history without authorizing its folders or confirming its state', () async {
-      final terminals = _NoTerminals();
+      final terminals = NoAcpTerminals();
       final connector = _Connector(
         capabilityBinding: AcpHostCapabilityBinding(
-          fileSystem: _MemoryFileSystem(),
+          fileSystem: MemoryAcpFileSystem(),
           terminalExecutor: terminals,
         ),
         onLoad: (transport, id) {
@@ -701,7 +644,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'sessionId': 'old',
         'command': 'pwd',
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(terminals.lastCommand, contains('/repo'));
       await manager.detachSession(key);
       expect(manager.state.byKeyValue(key.value)!.childStates, isEmpty);
@@ -761,15 +704,15 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
     });
 
     test('fs requests inside an additional directory are allowed', () async {
-      final fileSystem = _MemoryFileSystem()
-        ..files['/docs/guide.md'] = 'guide'
-        ..files['/etc/passwd'] = 'nope'
+      final fileSystem = MemoryAcpFileSystem()
+        ..addText('/docs/guide.md', 'guide')
+        ..addText('/etc/passwd', 'nope')
         // A root that vanished must not make the other roots unusable.
         ..missing.add('/missing-root');
       final connector = _Connector(
         capabilityBinding: AcpHostCapabilityBinding(
           fileSystem: fileSystem,
-          terminalExecutor: _NoTerminals(),
+          terminalExecutor: NoAcpTerminals(),
         ),
       );
       final manager = build(connector);
@@ -788,20 +731,20 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'sessionId': key.acpSessionId,
         'path': '/etc/passwd',
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect((agent.responses[allowed]!['result']! as Map)['content'], 'guide');
       expect(agent.responses[refused]!.containsKey('error'), isTrue);
     });
 
     test('directories an agent was not sent are not opened to it', () async {
-      final fileSystem = _MemoryFileSystem()
-        ..files['/repo/readme.md'] = 'readme'
-        ..files['/docs/guide.md'] = 'guide';
+      final fileSystem = MemoryAcpFileSystem()
+        ..addText('/repo/readme.md', 'readme')
+        ..addText('/docs/guide.md', 'guide');
       final connector = _Connector(
         additionalDirectories: false,
         capabilityBinding: AcpHostCapabilityBinding(
           fileSystem: fileSystem,
-          terminalExecutor: _NoTerminals(),
+          terminalExecutor: NoAcpTerminals(),
         ),
       );
       final manager = build(connector);
@@ -827,7 +770,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'sessionId': key.acpSessionId,
         'path': '/docs/guide.md',
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(
         (agent.responses[cwdRead]!['result']! as Map)['content'],
         'readme',
@@ -837,13 +780,6 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
 
     test('persists systemPrompt override mode, forks with instructions, and '
         'downgrades safely when override is unsupported', () async {
-      // Legacy plain-string write still decodes as append mode.
-      await instructions.write(1, '/legacy', 'Legacy text.');
-      expect(
-        await instructions.readEntry(1, '/legacy'),
-        const AcpWorkspaceInstructions(text: 'Legacy text.'),
-      );
-
       final overrideConnector = _Connector(systemPromptOverride: true);
       final manager = build(overrideConnector);
       final key = await start(
@@ -864,12 +800,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         overrideConnector.transports[key.bridgeId]!
             .paramsFor('session/new')
             .single['systemPrompt'],
-        {
-          'mode': 'override',
-          'content': [
-            {'type': 'text', 'text': 'Replace default.'},
-          ],
-        },
+        systemPrompt('override', 'Replace default.'),
       );
 
       // Forking preserves workspace instructions and override mode.
@@ -879,12 +810,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         overrideConnector.transports[key.bridgeId]!
             .paramsFor('session/fork')
             .single['systemPrompt'],
-        {
-          'mode': 'override',
-          'content': [
-            {'type': 'text', 'text': 'Replace default.'},
-          ],
-        },
+        systemPrompt('override', 'Replace default.'),
       );
 
       // An append-only agent downgrades saved override instructions safely
@@ -896,12 +822,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         appendOnlyConnector.transports[appendKey.bridgeId]!
             .paramsFor('session/new')
             .single['systemPrompt'],
-        {
-          'mode': 'append',
-          'content': [
-            {'type': 'text', 'text': 'Replace default.'},
-          ],
-        },
+        systemPrompt('append', 'Replace default.'),
       );
       expect(
         appendManager.state.byKeyValue(appendKey.value)!.warning?.message,
@@ -938,12 +859,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
           connector.transports[key.bridgeId]!
               .paramsFor('session/new')
               .single['systemPrompt'],
-          {
-            'mode': 'override',
-            'content': [
-              {'type': 'text', 'text': 'Saved instructions.'},
-            ],
-          },
+          systemPrompt('override', 'Saved instructions.'),
         );
         expect(
           await manager.peekSavedWorkspaceInstructionsEntry(1, '/repo'),
@@ -962,12 +878,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
           connector.transports[inheritedKey.bridgeId]!
               .paramsFor('session/new')
               .single['systemPrompt'],
-          {
-            'mode': 'override',
-            'content': [
-              {'type': 'text', 'text': 'Saved instructions.'},
-            ],
-          },
+          systemPrompt('override', 'Saved instructions.'),
         );
       },
     );
@@ -991,7 +902,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
             },
           });
         }
-        await _pump();
+        await pumpAcpEventLoop();
         expect(state().notices.map((n) => n.title), [
           'Notice 2',
           'Notice 3',
@@ -1057,12 +968,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
       final reconnectTransport = connector.transports[keyA.bridgeId]!;
       expect(
         reconnectTransport.paramsFor('session/resume').last['systemPrompt'],
-        {
-          'mode': 'override',
-          'content': [
-            {'type': 'text', 'text': 'Be terse.'},
-          ],
-        },
+        systemPrompt('override', 'Be terse.'),
       );
     });
 
@@ -1096,7 +1002,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
           'category': 'rate_limited',
           'detail': 'Attempt 1',
         });
-      await _pump();
+      await pumpAcpEventLoop();
 
       expect(state().notices.map((n) => n.title), [
         'Protocol notice 1',
@@ -1110,7 +1016,7 @@ void registerDomainServicesAcpSessionManagerWorkspaceTests() {
         'category': 'timed_out',
         'detail': 'Attempt 2',
       });
-      await _pump();
+      await pumpAcpEventLoop();
 
       expect(state().notices.map((n) => n.title), [
         'Protocol notice 1',

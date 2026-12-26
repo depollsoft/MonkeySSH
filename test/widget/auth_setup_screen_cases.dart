@@ -9,17 +9,6 @@ import 'package:monkeyssh/presentation/screens/auth_setup_screen.dart';
 
 class _BiometricAvailableAuthService extends AuthService {
   @override
-  Future<bool> isDeviceAuthSupported() async => true;
-
-  @override
-  Future<bool> isBiometricHardwareSupported() async => true;
-
-  @override
-  Future<List<BiometricType>> getAvailableBiometrics() async => [
-    BiometricType.fingerprint,
-  ];
-
-  @override
   Future<BiometricAvailability> getBiometricAvailability() async =>
       const BiometricAvailability(
         isDeviceAuthSupported: true,
@@ -46,15 +35,6 @@ class _ThrowingPinService extends _BiometricAvailableAuthService {
 
 class _BiometricSupportedAuthService extends AuthService {
   @override
-  Future<bool> isDeviceAuthSupported() async => true;
-
-  @override
-  Future<bool> isBiometricHardwareSupported() async => true;
-
-  @override
-  Future<List<BiometricType>> getAvailableBiometrics() async => [];
-
-  @override
   Future<BiometricAvailability> getBiometricAvailability() async =>
       const BiometricAvailability(
         isDeviceAuthSupported: true,
@@ -63,7 +43,16 @@ class _BiometricSupportedAuthService extends AuthService {
       );
 }
 
-/// Registers tests from auth_setup_screen_test.dart.
+Future<void> _pumpSetup(WidgetTester tester, AuthService service) async {
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [authServiceProvider.overrideWithValue(service)],
+      child: const MaterialApp(home: AuthSetupScreen()),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
 void registerWidgetAuthSetupScreenTests() {
   group('auth_setup_screen', () {
     testWidgets('finishing a PIN save after leaving setup refreshes auth', (
@@ -99,17 +88,7 @@ void registerWidgetAuthSetupScreenTests() {
       testWidgets(
         'requires six digits to advance via ${keyboard ? 'keyboard' : 'Next'}',
         (tester) async {
-          await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                authServiceProvider.overrideWithValue(
-                  _BiometricAvailableAuthService(),
-                ),
-              ],
-              child: const MaterialApp(home: AuthSetupScreen()),
-            ),
-          );
-          await tester.pumpAndSettle();
+          await _pumpSetup(tester, _BiometricAvailableAuthService());
           await tester.tap(find.text('PIN Code'));
           await tester.pumpAndSettle();
           final nextButton = find.widgetWithText(ElevatedButton, 'Next');
@@ -155,17 +134,7 @@ void registerWidgetAuthSetupScreenTests() {
     testWidgets('explains when biometrics are supported but not enrolled', (
       tester,
     ) async {
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            authServiceProvider.overrideWithValue(
-              _BiometricSupportedAuthService(),
-            ),
-          ],
-          child: const MaterialApp(home: AuthSetupScreen()),
-        ),
-      );
-      await tester.pumpAndSettle();
+      await _pumpSetup(tester, _BiometricSupportedAuthService());
 
       expect(find.text('Biometrics not ready'), findsOneWidget);
       expect(
@@ -202,15 +171,7 @@ void registerWidgetAuthSetupScreenTests() {
         final reportedErrors = <FlutterErrorDetails>[];
         final originalOnError = FlutterError.onError;
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              authServiceProvider.overrideWithValue(_ThrowingPinService()),
-            ],
-            child: const MaterialApp(home: AuthSetupScreen()),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await _pumpSetup(tester, _ThrowingPinService());
         await tester.tap(find.text('PIN Code'));
         await tester.pumpAndSettle();
 

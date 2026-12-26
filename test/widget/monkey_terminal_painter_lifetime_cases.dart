@@ -44,18 +44,23 @@ class _ParagraphCanvas extends Fake implements Canvas {
   throw StateError('no collision');
 }
 
+MonkeyTerminalPainter _painter() {
+  final painter = MonkeyTerminalPainter(
+    theme: TerminalThemes.defaultTheme,
+    textStyle: const TerminalStyle(fontSize: 17),
+    textScaler: TextScaler.noScaling,
+  );
+  addTearDown(painter.dispose);
+  return painter;
+}
+
 void registerMonkeyTerminalPainterLifetimeTests() {
   group('monkey_terminal_painter_lifetime', () {
     test('cells whose hashes collide get their own paragraphs', () {
       // A cache keyed by the hash drew one cell with the other's glyph and
       // colours, a different pair each run.
       final (first, second) = _collidingCells();
-      final painter = MonkeyTerminalPainter(
-        theme: TerminalThemes.defaultTheme,
-        textStyle: const TerminalStyle(fontSize: 17),
-        textScaler: TextScaler.noScaling,
-      );
-      addTearDown(painter.dispose);
+      final painter = _painter();
       final canvas = _ParagraphCanvas();
       painter
         ..paintCellForeground(canvas, Offset.zero, first)
@@ -69,12 +74,7 @@ void registerMonkeyTerminalPainterLifetimeTests() {
     });
 
     test('grapheme clusters are drawn whole, outside style runs', () {
-      final painter = MonkeyTerminalPainter(
-        theme: TerminalThemes.defaultTheme,
-        textStyle: const TerminalStyle(fontSize: 17),
-        textScaler: TextScaler.noScaling,
-      );
-      addTearDown(painter.dispose);
+      final painter = _painter();
       BufferLine lineOf(String text) {
         final terminal = Terminal()
           ..resize(8, 1)
@@ -102,12 +102,7 @@ void registerMonkeyTerminalPainterLifetimeTests() {
     });
 
     test('a space with a mark joined to it is drawn', () async {
-      final painter = MonkeyTerminalPainter(
-        theme: TerminalThemes.defaultTheme,
-        textStyle: const TerminalStyle(fontSize: 17),
-        textScaler: TextScaler.noScaling,
-      );
-      addTearDown(painter.dispose);
+      final painter = _painter();
       final terminal = Terminal()
         ..resize(4, 1)
         ..write(' \u0301');
@@ -132,11 +127,7 @@ void registerMonkeyTerminalPainterLifetimeTests() {
     });
 
     test('painter disposal clears glyph, underline, and style-run caches', () {
-      final painter = MonkeyTerminalPainter(
-        theme: TerminalThemes.defaultTheme,
-        textStyle: const TerminalStyle(fontSize: 17),
-        textScaler: TextScaler.noScaling,
-      );
+      final painter = _painter();
       final terminal = Terminal()
         ..resize(8, 1)
         ..write('ABCD');
@@ -165,12 +156,7 @@ void registerMonkeyTerminalPainterLifetimeTests() {
     test(
       'recorded glyph pictures remain drawable after font cache clearing',
       () async {
-        final painter = MonkeyTerminalPainter(
-          theme: TerminalThemes.defaultTheme,
-          textStyle: const TerminalStyle(fontSize: 17),
-          textScaler: TextScaler.noScaling,
-        );
-        addTearDown(painter.dispose);
+        final painter = _painter();
         final terminal = Terminal()
           ..resize(8, 1)
           ..write('ABCD');
@@ -197,12 +183,7 @@ void registerMonkeyTerminalPainterLifetimeTests() {
     );
 
     test('contrast resolvers run once per distinct cell colour pair', () {
-      final painter = MonkeyTerminalPainter(
-        theme: TerminalThemes.defaultTheme,
-        textStyle: const TerminalStyle(fontSize: 17),
-        textScaler: TextScaler.noScaling,
-      );
-      addTearDown(painter.dispose);
+      final painter = _painter();
       final terminal = Terminal()
         ..resize(16, 2)
         ..write('\x1b[41mred red\x1b[0m\x1b[44mblue\x1b[0m\r\n')
@@ -245,12 +226,7 @@ void registerMonkeyTerminalPainterLifetimeTests() {
     test(
       'paintLineInlineUnderlines draws coalesced lines without paragraphs',
       () {
-        final painter = MonkeyTerminalPainter(
-          theme: TerminalThemes.defaultTheme,
-          textStyle: const TerminalStyle(fontSize: 17),
-          textScaler: TextScaler.noScaling,
-        );
-        addTearDown(painter.dispose);
+        final painter = _painter();
         final terminal = Terminal()
           ..resize(32, 1)
           ..write('lib/main.dart \x1b[31merr\x1b[0m');

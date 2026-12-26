@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
@@ -56,11 +54,6 @@ class TerminalScreenMuxFixture {
   /// single-subscription controller that was never listened to (for
   /// example when the tmux backend is active) never completes `close()`.
   void dispose() => unawaited(windowEvents.close());
-
-  void stubPrefetch() {
-    when(() => tmuxService.prefetchInstalledAgentTools(session))
-        .thenAnswer((_) async {});
-  }
 
   void stubForegroundClient() {
     when(
@@ -143,5 +136,17 @@ class TerminalScreenMuxFixture {
         ),
       ),
     );
+  }
+
+  /// Pumps the screen until it shows the workspace's handle bar.
+  Future<void> pumpReady(
+    WidgetTester tester, {
+    List<Override> overrides = const [],
+  }) async {
+    await pump(tester, overrides: overrides);
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('tmux-handle-bar')), findsOneWidget);
   }
 }

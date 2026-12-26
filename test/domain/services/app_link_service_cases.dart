@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/app_link.dart';
@@ -7,7 +5,6 @@ import 'package:monkeyssh/domain/services/app_link_service.dart';
 
 import '../../helpers/recording_diagnostics_logger.dart';
 
-/// Registers tests from app_link_service_test.dart.
 void registerDomainServicesAppLinkServiceTests() {
   group('app_link_service', () {
     TestWidgetsFlutterBinding.ensureInitialized();

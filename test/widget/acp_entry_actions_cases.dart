@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,6 +13,7 @@ import 'package:monkeyssh/presentation/widgets/acp_user_prompt.dart';
 
 import '../helpers/test_png.dart';
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 
 final _now = DateTime(2026, 11, 29, 22, 5);
 final _sent = DateTime(2026, 11, 29, 21, 42);
@@ -28,13 +27,12 @@ Future<void> _pumpThread(
   Map<String, List<AcpForkPoint>> forkPoints = const {},
   Size size = const Size(400, 800),
   double textScale = 1,
-  Widget? below,
+  ScrollController? controller,
+  bool followTail = false,
 }) async {
   FluttyTheme.debugUseSystemFonts = true;
   addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
-  tester.view.physicalSize = size;
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.reset);
+  useViewSize(tester, size);
   _copies.clear();
   _forks.clear();
   await tester.pumpWidget(
@@ -46,21 +44,16 @@ Future<void> _pumpThread(
           textScaler: TextScaler.linear(textScale),
         ),
         child: Scaffold(
-          body: Column(
-            children: [
-              Expanded(
-                child: AcpMessageThread(
-                  entries: entries,
-                  entryActions: AcpEntryActions(
-                    forkPoints: forkPoints,
-                    onFork: (point) => _forks.add(point.cursorId),
-                    onCopy: (text, label) => _copies.add((text, label)),
-                    now: () => _now,
-                  ),
-                ),
-              ),
-              ?below,
-            ],
+          body: AcpMessageThread(
+            controller: controller,
+            followTail: followTail,
+            entries: entries,
+            entryActions: AcpEntryActions(
+              forkPoints: forkPoints,
+              onFork: (point) => _forks.add(point.cursorId),
+              onCopy: (text, label) => _copies.add((text, label)),
+              now: () => _now,
+            ),
           ),
         ),
       ),
@@ -528,35 +521,10 @@ void registerWidgetAcpEntryActionsTests() {
     testWidgets('a corner reaching into the row above leaves its taps', (
       tester,
     ) async {
-      FluttyTheme.debugUseSystemFonts = true;
-      addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
-      tester.view.physicalSize = const Size(400, 800);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: FluttyTheme.light,
-          home: MediaQuery(
-            data: const MediaQueryData(
-              size: Size(400, 800),
-              textScaler: TextScaler.linear(8 / 15),
-            ),
-            child: Scaffold(
-              body: AcpMessageThread(
-                entries: [
-                  _reply('msg-1', '${List.filled(60, 'w').join(' ')} end'),
-                  _reply('msg-2', 'Next.'),
-                ],
-                entryActions: AcpEntryActions(
-                  onCopy: (text, label) {},
-                  now: () => _now,
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
+      await _pumpThread(tester, [
+        _reply('msg-1', '${List.filled(60, 'w').join(' ')} end'),
+        _reply('msg-2', 'Next.'),
+      ], textScale: 8 / 15);
       final row = tester.getRect(find.byType(AcpTrailingCorner).first);
       final below = tester.getRect(_corner.last);
       // The second reply's tap area reaches up into the first reply.
@@ -576,39 +544,19 @@ void registerWidgetAcpEntryActionsTests() {
     testWidgets('a corner hanging across the earlier history seam', (
       tester,
     ) async {
-      FluttyTheme.debugUseSystemFonts = true;
-      addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
-      tester.view.physicalSize = const Size(400, 600);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
       final controller = ScrollController();
       addTearDown(controller.dispose);
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: FluttyTheme.light,
-          home: MediaQuery(
-            data: const MediaQueryData(
-              size: Size(400, 600),
-              textScaler: TextScaler.linear(8 / 15),
-            ),
-            child: Scaffold(
-              body: AcpMessageThread(
-                controller: controller,
-                followTail: true,
-                entries: [
-                  for (var i = 0; i < 200; i++)
-                    _reply('msg-$i', '${List.filled(30, 'w').join(' ')} $i'),
-                ],
-                entryActions: AcpEntryActions(
-                  onCopy: (text, label) {},
-                  now: () => _now,
-                ),
-              ),
-            ),
-          ),
-        ),
+      await _pumpThread(
+        tester,
+        [
+          for (var i = 0; i < 200; i++)
+            _reply('msg-$i', '${List.filled(30, 'w').join(' ')} $i'),
+        ],
+        size: const Size(400, 600),
+        textScale: 8 / 15,
+        controller: controller,
+        followTail: true,
       );
-      await tester.pumpAndSettle();
       controller.jumpTo(-120);
       await tester.pumpAndSettle();
 

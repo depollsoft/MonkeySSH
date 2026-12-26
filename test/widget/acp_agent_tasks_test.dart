@@ -10,7 +10,8 @@ import 'package:monkeyssh/domain/models/acp_timeline.dart' as domain;
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
-import 'package:monkeyssh/domain/models/terminal_theme.dart';
+import 'package:monkeyssh/domain/models/terminal_theme.dart' show contrastRatio;
+import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -25,13 +26,35 @@ import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_plan.dart';
 import 'package:monkeyssh/presentation/widgets/acp_task_section.dart';
 
+import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 
-class _MockSshService extends Mock implements SshService {}
-
-class _MockHostCliLaunchPreferencesService extends Mock
-    implements HostCliLaunchPreferencesService {}
+/// A board with one plan: finished steps, one step in progress, then the rest.
+AcpTaskBoard _planBoard({
+  required List<String> completed,
+  required String active,
+  List<String> pending = const [],
+  ui.AcpPlanPriority? activePriority,
+}) => AcpTaskBoard(
+  current: AcpTaskList(
+    id: 'plan',
+    plan: ui.AcpPlan(
+      items: [
+        for (final title in completed)
+          ui.AcpPlanItem(title: title, status: ui.AcpPlanItemStatus.completed),
+        ui.AcpPlanItem(
+          title: active,
+          status: ui.AcpPlanItemStatus.inProgress,
+          priority: activePriority,
+        ),
+        for (final title in pending) ui.AcpPlanItem(title: title),
+      ],
+    ),
+    target: const AcpActivityEntryTarget(0, 'plan'),
+    updateSequence: 1,
+  ),
+);
 
 Widget _wrapWidget(Widget child, {ThemeData? theme}) => MaterialApp(
   theme: theme ?? FluttyTheme.dark,
@@ -46,8 +69,8 @@ Widget _wrapChat(
   AcpChatActionsController? chatActions,
 }) {
   final sessionKey = key ?? fakeAcpKey();
-  final ssh = _MockSshService();
-  final launchPreferences = _MockHostCliLaunchPreferencesService();
+  final ssh = MockSshService();
+  final launchPreferences = MockHostCliLaunchPreferencesService();
   when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
   when(() => launchPreferences.getPreferencesForHost(any()))
       .thenAnswer((_) async => const HostCliLaunchPreferences());
@@ -133,34 +156,11 @@ void main() {
       'collapses 3+ completed tasks and expands them on tap, plus Show in chat',
       (tester) async {
         AcpActivityEntryTarget? jumpedTo;
-        final board = AcpTaskBoard(
-          current: AcpTaskList(
-            id: 'plan',
-            plan: ui.AcpPlan(
-              items: const [
-                ui.AcpPlanItem(
-                  title: 'Step 1',
-                  status: ui.AcpPlanItemStatus.completed,
-                ),
-                ui.AcpPlanItem(
-                  title: 'Step 2',
-                  status: ui.AcpPlanItemStatus.completed,
-                ),
-                ui.AcpPlanItem(
-                  title: 'Step 3',
-                  status: ui.AcpPlanItemStatus.completed,
-                ),
-                ui.AcpPlanItem(
-                  title: 'Step 4 active',
-                  status: ui.AcpPlanItemStatus.inProgress,
-                  priority: ui.AcpPlanPriority.high,
-                ),
-                ui.AcpPlanItem(title: 'Step 5 pending'),
-              ],
-            ),
-            target: const AcpActivityEntryTarget(3, 'plan'),
-            updateSequence: 1,
-          ),
+        final board = _planBoard(
+          completed: ['Step 1', 'Step 2', 'Step 3'],
+          active: 'Step 4 active',
+          activePriority: ui.AcpPlanPriority.high,
+          pending: ['Step 5 pending'],
         );
 
         await tester.pumpWidget(
@@ -200,30 +200,10 @@ void main() {
       'compact mode shows 3 representative rows and All N tasks button',
       (tester) async {
         var expandedAll = false;
-        final board = AcpTaskBoard(
-          current: AcpTaskList(
-            id: 'plan',
-            plan: ui.AcpPlan(
-              items: const [
-                ui.AcpPlanItem(
-                  title: 'Step 1',
-                  status: ui.AcpPlanItemStatus.completed,
-                ),
-                ui.AcpPlanItem(
-                  title: 'Step 2',
-                  status: ui.AcpPlanItemStatus.completed,
-                ),
-                ui.AcpPlanItem(
-                  title: 'Step 3 active',
-                  status: ui.AcpPlanItemStatus.inProgress,
-                ),
-                ui.AcpPlanItem(title: 'Step 4 next'),
-                ui.AcpPlanItem(title: 'Step 5 later'),
-              ],
-            ),
-            target: const AcpActivityEntryTarget(1, 'plan'),
-            updateSequence: 1,
-          ),
+        final board = _planBoard(
+          completed: ['Step 1', 'Step 2'],
+          active: 'Step 3 active',
+          pending: ['Step 4 next', 'Step 5 later'],
         );
 
         await tester.pumpWidget(
@@ -271,53 +251,11 @@ void main() {
       tester,
     ) async {
       final lightTheme = FluttyTheme.fromTerminalTheme(
-        const TerminalThemeData(
-          id: 'test-light',
-          name: 'Test Light',
-          isDark: false,
-          background: Color(0xFFFDF6E3),
-          foreground: Color(0xFF657B83),
-          cursor: Color(0xFF268BD2),
-          selection: Color(0xFFEEE8D5),
-          black: Color(0xFF073642),
-          red: Color(0xFFDC322F),
-          green: Color(0xFF859900),
-          yellow: Color(0xFFB58900),
-          blue: Color(0xFF268BD2),
-          magenta: Color(0xFFD33682),
-          cyan: Color(0xFF2AA198),
-          white: Color(0xFFEEE8D5),
-          brightBlack: Color(0xFF002B36),
-          brightRed: Color(0xFFCB4B16),
-          brightGreen: Color(0xFF586E75),
-          brightYellow: Color(0xFF657B83),
-          brightBlue: Color(0xFF839496),
-          brightMagenta: Color(0xFF6C71C4),
-          brightCyan: Color(0xFF93A1A1),
-          brightWhite: Color(0xFFFDF6E3),
-        ),
+        TerminalThemes.solarizedLight.copyWith(cursor: const Color(0xFF268BD2)),
         brightness: Brightness.light,
       );
 
-      final board = AcpTaskBoard(
-        current: AcpTaskList(
-          id: 'plan',
-          plan: ui.AcpPlan(
-            items: const [
-              ui.AcpPlanItem(
-                title: 'Done',
-                status: ui.AcpPlanItemStatus.completed,
-              ),
-              ui.AcpPlanItem(
-                title: 'Active',
-                status: ui.AcpPlanItemStatus.inProgress,
-              ),
-            ],
-          ),
-          target: const AcpActivityEntryTarget(0, 'plan'),
-          updateSequence: 1,
-        ),
-      );
+      final board = _planBoard(completed: ['Done'], active: 'Active');
 
       await tester.pumpWidget(
         _wrapWidget(
@@ -504,33 +442,10 @@ void main() {
       (tester) async {
         final semantics = tester.ensureSemantics();
         try {
-          final board = AcpTaskBoard(
-            current: AcpTaskList(
-              id: 'plan',
-              plan: ui.AcpPlan(
-                items: const [
-                  ui.AcpPlanItem(
-                    title: 'Step 1',
-                    status: ui.AcpPlanItemStatus.completed,
-                  ),
-                  ui.AcpPlanItem(
-                    title: 'Step 2',
-                    status: ui.AcpPlanItemStatus.completed,
-                  ),
-                  ui.AcpPlanItem(
-                    title: 'Step 3',
-                    status: ui.AcpPlanItemStatus.completed,
-                  ),
-                  ui.AcpPlanItem(
-                    title: 'Step 4',
-                    status: ui.AcpPlanItemStatus.inProgress,
-                  ),
-                  ui.AcpPlanItem(title: 'Step 5'),
-                ],
-              ),
-              target: const AcpActivityEntryTarget(0, 'plan'),
-              updateSequence: 1,
-            ),
+          final board = _planBoard(
+            completed: ['Step 1', 'Step 2', 'Step 3'],
+            active: 'Step 4',
+            pending: ['Step 5'],
           );
 
           await tester.pumpWidget(

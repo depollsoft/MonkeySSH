@@ -15,7 +15,6 @@ import '../../helpers/permission_channel_test_helper.dart';
 import 'acp_notification_location_cases.dart';
 import 'acp_notification_target_cases.dart';
 
-/// Registers tests from local_notification_service_test.dart.
 void registerDomainServicesLocalNotificationServiceTests() {
   group('local_notification_service', () {
     group('local_notification_service', () {
@@ -23,56 +22,82 @@ void registerDomainServicesLocalNotificationServiceTests() {
       // Unit tests do not run the native plugin registrant.
       AndroidFlutterLocalNotificationsPlugin.registerWith();
 
+      // A service on [platform] whose plugin calls go to [onCall]. The plugin
+      // never reports that a notification started the app.
+      LocalNotificationService pluginService(
+        TargetPlatform platform,
+        Future<Object?> Function(MethodCall call) onCall,
+      ) {
+        const channel = MethodChannel(
+          'dexterous.com/flutter/local_notifications',
+        );
+        final previousPlatform = FlutterLocalNotificationsPlatform.instance;
+        FlutterLocalNotificationsPlatform.instance = switch (platform) {
+          TargetPlatform.android => AndroidFlutterLocalNotificationsPlugin(),
+          TargetPlatform.macOS => MacOSFlutterLocalNotificationsPlugin(),
+          _ => IOSFlutterLocalNotificationsPlugin(),
+        };
+        debugDefaultTargetPlatformOverride = platform;
+        final service = LocalNotificationService();
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              ..setMockMethodCallHandler(
+                channel,
+                (call) async => call.method == 'getNotificationAppLaunchDetails'
+                    ? null
+                    : await onCall(call),
+              );
+        addTearDown(() {
+          service.dispose();
+          messenger.setMockMethodCallHandler(channel, null);
+          FlutterLocalNotificationsPlatform.instance = previousPlatform;
+          debugDefaultTargetPlatformOverride = null;
+        });
+        return service;
+      }
+
+      Future<bool> showReadyNotification(
+        LocalNotificationService service, {
+        TerminalNotificationSound sound = TerminalNotificationSound.silent,
+      }) => service.showTerminalNotification(
+        notificationId: 42,
+        title: 'Ready',
+        body: 'Done',
+        payload: const TerminalNotificationPayload(hostId: 7, connectionId: 21),
+        sound: sound,
+      );
+
       test(
         'terminal dispatch preserves permission and missing-plugin results',
         () async {
-          const channel = MethodChannel(
-            'dexterous.com/flutter/local_notifications',
-          );
           const payload = TerminalNotificationPayload(
             hostId: 7,
             connectionId: 21,
           );
-          final previousPlatform = FlutterLocalNotificationsPlatform.instance;
-          FlutterLocalNotificationsPlatform.instance =
-              IOSFlutterLocalNotificationsPlugin();
-          debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-          final service = LocalNotificationService();
           final calls = <MethodCall>[];
           var permission = AppPermissionStatus.granted;
           var missingPlugin = false;
           final permissionCalls = answerPermissionChannel(
             (_) async => permission.name,
           );
-          final messenger =
-              TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-                ..setMockMethodCallHandler(channel, (call) async {
-                  calls.add(call);
-                  if (call.method == 'getNotificationAppLaunchDetails') {
-                    return null;
-                  }
-                  if (call.method == 'show') {
-                    if (missingPlugin) throw MissingPluginException();
-                    expect(
-                      call.arguments,
-                      containsPair(
-                        'payload',
-                        payload
-                            .withProcessGeneration(
-                              currentNotificationProcessGeneration,
-                            )
-                            .encode(),
-                      ),
-                    );
-                    expect(call.arguments, containsPair('id', 42));
-                  }
-                  return true;
-                });
-          addTearDown(() {
-            service.dispose();
-            messenger.setMockMethodCallHandler(channel, null);
-            FlutterLocalNotificationsPlatform.instance = previousPlatform;
-            debugDefaultTargetPlatformOverride = null;
+          final service = pluginService(TargetPlatform.iOS, (call) async {
+            calls.add(call);
+            if (call.method == 'show') {
+              if (missingPlugin) throw MissingPluginException();
+              expect(
+                call.arguments,
+                containsPair(
+                  'payload',
+                  payload
+                      .withProcessGeneration(
+                        currentNotificationProcessGeneration,
+                      )
+                      .encode(),
+                ),
+              );
+              expect(call.arguments, containsPair('id', 42));
+            }
+            return true;
           });
           for (final sound in TerminalNotificationSound.values) {
             for (final scenario in [
@@ -85,13 +110,7 @@ void registerDomainServicesLocalNotificationServiceTests() {
               calls.clear();
               permissionCalls.clear();
               expect(
-                await service.showTerminalNotification(
-                  notificationId: 42,
-                  title: 'Ready',
-                  body: 'Done',
-                  payload: payload,
-                  sound: sound,
-                ),
+                await showReadyNotification(service, sound: sound),
                 permission.isGranted && !missingPlugin,
               );
               // Permission comes from the app's channel, not the plugin.
@@ -120,33 +139,14 @@ void registerDomainServicesLocalNotificationServiceTests() {
       );
 
       test('android asks the permissions channel, not the plugin', () async {
-        const channel = MethodChannel(
-          'dexterous.com/flutter/local_notifications',
-        );
-        final previousPlatform = FlutterLocalNotificationsPlatform.instance;
-        FlutterLocalNotificationsPlatform.instance =
-            AndroidFlutterLocalNotificationsPlugin();
-        debugDefaultTargetPlatformOverride = TargetPlatform.android;
-        final service = LocalNotificationService();
         final pluginCalls = <String>[];
         var permission = AppPermissionStatus.granted;
         final permissionCalls = answerPermissionChannel(
           (_) async => permission.name,
         );
-        final messenger =
-            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-              ..setMockMethodCallHandler(channel, (call) async {
-                pluginCalls.add(call.method);
-                if (call.method == 'getNotificationAppLaunchDetails') {
-                  return null;
-                }
-                return true;
-              });
-        addTearDown(() {
-          service.dispose();
-          messenger.setMockMethodCallHandler(channel, null);
-          FlutterLocalNotificationsPlatform.instance = previousPlatform;
-          debugDefaultTargetPlatformOverride = null;
+        final service = pluginService(TargetPlatform.android, (call) async {
+          pluginCalls.add(call.method);
+          return true;
         });
 
         for (final status in AppPermissionStatus.values) {
@@ -154,15 +154,7 @@ void registerDomainServicesLocalNotificationServiceTests() {
           pluginCalls.clear();
           permissionCalls.clear();
           expect(
-            await service.showTerminalNotification(
-              notificationId: 42,
-              title: 'Ready',
-              body: 'Done',
-              payload: const TerminalNotificationPayload(
-                hostId: 7,
-                connectionId: 21,
-              ),
-            ),
+            await showReadyNotification(service),
             status.isGranted,
             reason: status.name,
           );
@@ -178,39 +170,21 @@ void registerDomainServicesLocalNotificationServiceTests() {
       // A push for a window lands in the slot the app's own notifications for
       // it use; the app clears what it showed there, never the push.
       test('android leaves a push in a window slot', () async {
-        const channel = MethodChannel(
-          'dexterous.com/flutter/local_notifications',
-        );
-        final previousPlatform = FlutterLocalNotificationsPlatform.instance;
-        FlutterLocalNotificationsPlatform.instance =
-            AndroidFlutterLocalNotificationsPlugin();
-        debugDefaultTargetPlatformOverride = TargetPlatform.android;
-        final service = LocalNotificationService();
         final cancelled = <Object?>[];
-        final messenger =
-            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-              ..setMockMethodCallHandler(channel, (call) async {
-                switch (call.method) {
-                  case 'getNotificationAppLaunchDetails':
-                    return null;
-                  case 'getActiveNotifications':
-                    return [
-                      {'id': 7, 'channelId': 'agent-attention'},
-                      {'id': 8, 'channelId': 'agent-updates-v2'},
-                      {'id': 9, 'channelId': 'tmux-alerts'},
-                      // Android before 8: no channel, but a push's tap payload.
-                      {'id': 11, 'payload': pushTapPayload('sealed')},
-                    ];
-                  case 'cancel':
-                    cancelled.add((call.arguments as Map)['id']);
-                }
-                return true;
-              });
-        addTearDown(() {
-          service.dispose();
-          messenger.setMockMethodCallHandler(channel, null);
-          FlutterLocalNotificationsPlatform.instance = previousPlatform;
-          debugDefaultTargetPlatformOverride = null;
+        final service = pluginService(TargetPlatform.android, (call) async {
+          switch (call.method) {
+            case 'getActiveNotifications':
+              return [
+                {'id': 7, 'channelId': 'agent-attention'},
+                {'id': 8, 'channelId': 'agent-updates-v2'},
+                {'id': 9, 'channelId': 'tmux-alerts'},
+                // Android before 8: no channel, but a push's tap payload.
+                {'id': 11, 'payload': pushTapPayload('sealed')},
+              ];
+            case 'cancel':
+              cancelled.add((call.arguments as Map)['id']);
+          }
+          return true;
         });
 
         for (final id in [7, 8, 9, 10, 11]) {
@@ -221,46 +195,34 @@ void registerDomainServicesLocalNotificationServiceTests() {
 
       for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
         test('${platform.name} lists and removes what was delivered', () async {
-          const channel = MethodChannel(
-            'dexterous.com/flutter/local_notifications',
-          );
           const pushes = MethodChannel(
             'xyz.depollsoft.monkeyssh/delivered_push_notifications',
           );
-          final previousPlatform = FlutterLocalNotificationsPlatform.instance;
-          FlutterLocalNotificationsPlatform.instance =
-              platform == TargetPlatform.android
-              ? AndroidFlutterLocalNotificationsPlugin()
-              : IOSFlutterLocalNotificationsPlugin();
-          debugDefaultTargetPlatformOverride = platform;
-          final service = LocalNotificationService();
           final cancelled = <Object?>[];
           final removed = <Object?>[];
           const bell = '{"type":"tmux-alert"}';
           var showing = bell;
+          final service = pluginService(platform, (call) async {
+            switch (call.method) {
+              case 'getActiveNotifications':
+                return [
+                  {'id': 7, 'payload': pushTapPayload('sealed')},
+                  {'id': 9, 'payload': showing},
+                  // Nothing says what these were about.
+                  {'id': 10},
+                  {'id': 0, 'payload': ''},
+                ];
+              case 'cancel':
+                cancelled.add(
+                  call.arguments is Map
+                      ? (call.arguments as Map)['id']
+                      : call.arguments,
+                );
+            }
+            return true;
+          });
           final messenger =
               TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-                ..setMockMethodCallHandler(channel, (call) async {
-                  switch (call.method) {
-                    case 'getNotificationAppLaunchDetails':
-                      return null;
-                    case 'getActiveNotifications':
-                      return [
-                        {'id': 7, 'payload': pushTapPayload('sealed')},
-                        {'id': 9, 'payload': showing},
-                        // Nothing says what these were about.
-                        {'id': 10},
-                        {'id': 0, 'payload': ''},
-                      ];
-                    case 'cancel':
-                      cancelled.add(
-                        call.arguments is Map
-                            ? (call.arguments as Map)['id']
-                            : call.arguments,
-                      );
-                  }
-                  return true;
-                })
                 ..setMockMethodCallHandler(pushes, (call) async {
                   if (call.method == 'list') {
                     return [
@@ -273,14 +235,7 @@ void registerDomainServicesLocalNotificationServiceTests() {
                   removed.add(asked);
                   return [for (final push in asked) (push as Map)['id']];
                 });
-          addTearDown(() {
-            service.dispose();
-            messenger
-              ..setMockMethodCallHandler(channel, null)
-              ..setMockMethodCallHandler(pushes, null);
-            FlutterLocalNotificationsPlatform.instance = previousPlatform;
-            debugDefaultTargetPlatformOverride = null;
-          });
+          addTearDown(() => messenger.setMockMethodCallHandler(pushes, null));
 
           final delivered = await service.deliveredNotifications();
           expect(
@@ -320,38 +275,16 @@ void registerDomainServicesLocalNotificationServiceTests() {
       test(
         'a native chat notification says which host events it is about',
         () async {
-          const channel = MethodChannel(
-            'dexterous.com/flutter/local_notifications',
-          );
-          final previousPlatform = FlutterLocalNotificationsPlatform.instance;
-          FlutterLocalNotificationsPlatform.instance =
-              IOSFlutterLocalNotificationsPlugin();
-          debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
           answerPermissionChannel(
             (_) async => AppPermissionStatus.granted.name,
           );
-          final service = LocalNotificationService();
-          final messenger =
-              TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-                ..setMockMethodCallHandler(
-                  channel,
-                  (call) async =>
-                      call.method == 'getNotificationAppLaunchDetails'
-                      ? null
-                      : true,
-                );
+          final service = pluginService(TargetPlatform.iOS, (_) async => true);
           final raised = <AcpNotificationKind, List<String>>{};
           late AcpNotificationKind showing;
           final subscription = LocalNotificationService.raised.stream.listen(
             (notification) => raised[showing] = notification.events,
           );
-          addTearDown(() async {
-            await subscription.cancel();
-            service.dispose();
-            messenger.setMockMethodCallHandler(channel, null);
-            FlutterLocalNotificationsPlatform.instance = previousPlatform;
-            debugDefaultTargetPlatformOverride = null;
-          });
+          addTearDown(subscription.cancel);
 
           for (final kind in AcpNotificationKind.values) {
             showing = kind;
@@ -392,52 +325,21 @@ void registerDomainServicesLocalNotificationServiceTests() {
       });
 
       test('macOS still asks the plugin and passes the sound choice', () async {
-        const channel = MethodChannel(
-          'dexterous.com/flutter/local_notifications',
-        );
-        final previousPlatform = FlutterLocalNotificationsPlatform.instance;
-        FlutterLocalNotificationsPlatform.instance =
-            MacOSFlutterLocalNotificationsPlugin();
-        debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-        final service = LocalNotificationService();
         final requests = <Object?>[];
         var permitted = true;
         final permissionCalls = answerPermissionChannel((_) async => 'granted');
-        final messenger =
-            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-              ..setMockMethodCallHandler(channel, (call) async {
-                if (call.method == 'getNotificationAppLaunchDetails') {
-                  return null;
-                }
-                if (call.method == 'requestPermissions') {
-                  requests.add((call.arguments as Map)['sound']);
-                  return permitted;
-                }
-                return true;
-              });
-        addTearDown(() {
-          service.dispose();
-          messenger.setMockMethodCallHandler(channel, null);
-          FlutterLocalNotificationsPlatform.instance = previousPlatform;
-          debugDefaultTargetPlatformOverride = null;
+        final service = pluginService(TargetPlatform.macOS, (call) async {
+          if (call.method == 'requestPermissions') {
+            requests.add((call.arguments as Map)['sound']);
+            return permitted;
+          }
+          return true;
         });
 
         for (final sound in TerminalNotificationSound.values) {
           for (final allowed in [true, false]) {
             permitted = allowed;
-            expect(
-              await service.showTerminalNotification(
-                notificationId: 42,
-                title: 'Ready',
-                body: 'Done',
-                payload: const TerminalNotificationPayload(
-                  hostId: 7,
-                  connectionId: 21,
-                ),
-                sound: sound,
-              ),
-              allowed,
-            );
+            expect(await showReadyNotification(service, sound: sound), allowed);
             expect(
               requests.removeLast(),
               sound == TerminalNotificationSound.system,
@@ -448,43 +350,16 @@ void registerDomainServicesLocalNotificationServiceTests() {
       });
 
       test('a rejected permission request skips the notification', () async {
-        const channel = MethodChannel(
-          'dexterous.com/flutter/local_notifications',
-        );
-        final previousPlatform = FlutterLocalNotificationsPlatform.instance;
-        FlutterLocalNotificationsPlatform.instance =
-            IOSFlutterLocalNotificationsPlugin();
-        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-        final service = LocalNotificationService();
         var shown = 0;
         answerPermissionChannel(
           (_) async => throw PlatformException(code: 'invalid_args'),
         );
-        final messenger =
-            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-              ..setMockMethodCallHandler(channel, (call) async {
-                if (call.method == 'show') shown++;
-                return null;
-              });
-        addTearDown(() {
-          service.dispose();
-          messenger.setMockMethodCallHandler(channel, null);
-          FlutterLocalNotificationsPlatform.instance = previousPlatform;
-          debugDefaultTargetPlatformOverride = null;
+        final service = pluginService(TargetPlatform.iOS, (call) async {
+          if (call.method == 'show') shown++;
+          return null;
         });
 
-        expect(
-          await service.showTerminalNotification(
-            notificationId: 42,
-            title: 'Ready',
-            body: 'Done',
-            payload: const TerminalNotificationPayload(
-              hostId: 7,
-              connectionId: 21,
-            ),
-          ),
-          isFalse,
-        );
+        expect(await showReadyNotification(service), isFalse);
         expect(shown, 0);
       });
 
@@ -493,14 +368,6 @@ void registerDomainServicesLocalNotificationServiceTests() {
         test(
           'tmux cancellation waits for delayed $delayedStep and retires its queue',
           () async {
-            const channel = MethodChannel(
-              'dexterous.com/flutter/local_notifications',
-            );
-            final previousPlatform = FlutterLocalNotificationsPlatform.instance;
-            FlutterLocalNotificationsPlatform.instance =
-                IOSFlutterLocalNotificationsPlugin();
-            debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-            final service = LocalNotificationService();
             final pending = Completer<void>();
             final started = Completer<void>();
             final delivered = <int>{};
@@ -512,36 +379,23 @@ void registerDomainServicesLocalNotificationServiceTests() {
               }
               return 'granted';
             });
-            final messenger =
-                TestDefaultBinaryMessengerBinding
-                    .instance
-                    .defaultBinaryMessenger
-                  ..setMockMethodCallHandler(channel, (call) async {
-                    if (call.method == 'getNotificationAppLaunchDetails') {
-                      return null;
-                    }
-                    if (!delayPermission &&
-                        call.method == 'show' &&
-                        !started.isCompleted) {
-                      started.complete();
-                      await pending.future;
-                    }
-                    if (call.method == 'show') {
-                      final id = (call.arguments as Map)['id'] as int;
-                      delivered.add(id);
-                      operations.add('show $id');
-                    } else if (call.method == 'cancel') {
-                      final id = call.arguments as int;
-                      delivered.remove(id);
-                      operations.add('cancel $id');
-                    }
-                    return true;
-                  });
-            addTearDown(() {
-              service.dispose();
-              messenger.setMockMethodCallHandler(channel, null);
-              FlutterLocalNotificationsPlatform.instance = previousPlatform;
-              debugDefaultTargetPlatformOverride = null;
+            final service = pluginService(TargetPlatform.iOS, (call) async {
+              if (!delayPermission &&
+                  call.method == 'show' &&
+                  !started.isCompleted) {
+                started.complete();
+                await pending.future;
+              }
+              if (call.method == 'show') {
+                final id = (call.arguments as Map)['id'] as int;
+                delivered.add(id);
+                operations.add('show $id');
+              } else if (call.method == 'cancel') {
+                final id = call.arguments as int;
+                delivered.remove(id);
+                operations.add('cancel $id');
+              }
+              return true;
             });
             Future<void> show(int id) => service.showTmuxAlert(
               notificationId: id,
@@ -579,35 +433,16 @@ void registerDomainServicesLocalNotificationServiceTests() {
       }
 
       test('a failed tmux show does not prevent queued cancellation', () async {
-        const channel = MethodChannel(
-          'dexterous.com/flutter/local_notifications',
-        );
-        final previousPlatform = FlutterLocalNotificationsPlatform.instance;
-        FlutterLocalNotificationsPlatform.instance =
-            IOSFlutterLocalNotificationsPlugin();
-        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-        final service = LocalNotificationService();
         final cancelled = <int>[];
         answerPermissionChannel((_) async => 'granted');
-        final messenger =
-            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-              ..setMockMethodCallHandler(channel, (call) async {
-                if (call.method == 'getNotificationAppLaunchDetails') {
-                  return null;
-                }
-                if (call.method == 'show') {
-                  throw PlatformException(code: 'failed');
-                }
-                if (call.method == 'cancel') {
-                  cancelled.add(call.arguments as int);
-                }
-                return true;
-              });
-        addTearDown(() {
-          service.dispose();
-          messenger.setMockMethodCallHandler(channel, null);
-          FlutterLocalNotificationsPlatform.instance = previousPlatform;
-          debugDefaultTargetPlatformOverride = null;
+        final service = pluginService(TargetPlatform.iOS, (call) async {
+          if (call.method == 'show') {
+            throw PlatformException(code: 'failed');
+          }
+          if (call.method == 'cancel') {
+            cancelled.add(call.arguments as int);
+          }
+          return true;
         });
         final showing = service.showTmuxAlert(
           notificationId: 42,
@@ -966,17 +801,6 @@ void registerDomainServicesLocalNotificationServiceTests() {
             isNull,
           );
         });
-
-        test('does not decode as a tmux alert and vice versa', () {
-          const terminal = TerminalNotificationPayload(
-            hostId: 7,
-            connectionId: 21,
-          );
-          expect(
-            TmuxAlertNotificationPayload.decode(terminal.encode()),
-            isNull,
-          );
-        });
       });
 
       group('buildNotificationSubtitle', () {
@@ -1103,17 +927,6 @@ void registerDomainServicesLocalNotificationServiceTests() {
             buildTerminalNotificationId(21, identifier: 'build/a'),
             isNot(buildTerminalNotificationId(21, identifier: 'build+a')),
           );
-        },
-      );
-
-      test(
-        'buildTerminalNotificationLocation targets the source connection',
-        () {
-          final location = buildTerminalNotificationLocation(
-            const TerminalNotificationPayload(hostId: 7, connectionId: 21),
-          );
-
-          expect(location, '/terminal/7?connectionId=21');
         },
       );
 

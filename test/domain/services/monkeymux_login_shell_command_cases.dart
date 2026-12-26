@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -38,7 +36,6 @@ Future<String?> _which(String name) async {
   return path.isEmpty ? null : path;
 }
 
-/// Registers tests from monkeymux_login_shell_command_test.dart.
 void registerDomainServicesMonkeymuxLoginShellCommandTests() {
   group('monkeymux_login_shell_command', () {
     test('user bytes never reach the login shell in plain text', () {
@@ -55,7 +52,6 @@ void registerDomainServicesMonkeymuxLoginShellCommandTests() {
       // Every backslash is followed by a digit, so fish's single-quote escapes
       // (`\'` and `\\`) can never occur.
       expect(RegExp(r'\\[^0-7]').hasMatch(line), isFalse);
-      expect(line, isNot(endsWith(r"\'")));
       expect(decodeMonkeyMuxLoginShellSafeCommand(line), [
         '/bin/sh',
         '-c',

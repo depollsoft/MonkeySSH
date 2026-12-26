@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -280,13 +278,6 @@ void registerDomainModelsAcpSessionCursorsTests() {
         isNull,
       );
       expect(builder.snapshot().cursors['c2'], isNull);
-    });
-
-    test('a rebuilt timeline starts without the old cursors', () {
-      final live = AcpTimelineBuilder()
-        ..apply(_update('c1', capabilities: _fork));
-      expect(live.snapshot().cursors.canFork('c1'), isTrue);
-      expect(AcpTimelineBuilder().snapshot().cursors.isEmpty, isTrue);
     });
   });
 

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'acp_attachment_picker_adapters_cases.dart';
 import 'acp_background_activity_cases.dart';
 import 'acp_elicitation_questions_cases.dart';
@@ -13,7 +11,6 @@ import 'acp_transcript_markdown_cases.dart';
 import 'acp_transcript_search_cases.dart';
 import 'acp_unread_cases.dart';
 
-/// Registers tests from acp_presentation_models_test.dart.
 void registerPresentationModelsAcpPresentationModelsTests() {
   registerAcpAttachmentPickerAdaptersTests();
   registerAcpBackgroundActivityTests();

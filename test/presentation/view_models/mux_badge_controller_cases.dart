@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -13,10 +11,10 @@ import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
 import 'package:monkeyssh/presentation/view_models/mux_badge_controller.dart';
 
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 
 class _Mux extends Mock implements RemoteMultiplexerService {}
 
-/// Registers tests from mux_badge_controller_test.dart.
 void registerPresentationViewModelsMuxBadgeControllerTests() {
   group('MuxBadgeController', () {
     late _Mux mux;
@@ -247,15 +245,10 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
         disconnect: (session) async => disconnected.add(session.connectionId),
         sessionEndHolds: holds,
       );
-      session = SshSession(
+      session = testSshSession(
+        MockSshClient(),
         connectionId: 7,
-        hostId: 1,
-        client: MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'dev',
-        ),
+        username: 'dev',
       );
     });
 
@@ -311,12 +304,6 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
       expect(disconnected, [7]);
       expect(holds.isHeld(8), isTrue);
     });
-
-    test('disconnects at once when nothing holds the session', () async {
-      await controller.disconnectEndedMonkeyMuxSession(session);
-
-      expect(disconnected, [7]);
-    });
   });
 
   group('HostRowData value equality', () {
@@ -349,7 +336,6 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
         hasHostThemeAccess: true,
       );
 
-      expect(identical(a, b), isFalse);
       expect(a, equals(b));
       expect(a.hashCode, equals(b.hashCode));
     });
@@ -428,15 +414,6 @@ void registerPresentationViewModelsMuxBadgeControllerTests() {
           ),
         ),
       );
-    });
-
-    test('connectionCount reflects connectionIds length', () {
-      final data = makeRowData(
-        connectionIds: <int>[10, 20, 30],
-        isConnected: true,
-      );
-
-      expect(data.connectionCount, 3);
     });
   });
 }

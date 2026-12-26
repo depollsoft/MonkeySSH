@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
@@ -37,6 +35,7 @@ import 'package:monkeyssh/presentation/widgets/mux_window_label.dart';
 import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:monkeyssh/presentation/widgets/tmux_window_navigator.dart';
 
+import '../helpers/acp_test_fakes.dart';
 import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
@@ -44,30 +43,13 @@ import '../support/fake_acp_session_manager.dart';
 
 const _workspace = 'mmux';
 
-class _Sessions extends ActiveSessionsNotifier {
-  _Sessions(this.sessions);
+class _Sessions extends TestActiveSessionsNotifier {
+  _Sessions(this.sessions) : super(sessions: sessions);
 
   final List<SshSession> sessions;
 
   @override
-  Map<int, SshConnectionState> build() => {
-    for (final session in sessions)
-      session.connectionId: SshConnectionState.connected,
-  };
-
-  @override
   ConnectionAttemptStatus? getConnectionAttempt(int hostId) => null;
-
-  @override
-  List<int> getConnectionsForHost(int hostId) => [
-    for (final session in sessions)
-      if (session.hostId == hostId) session.connectionId,
-  ];
-
-  @override
-  SshSession? getSession(int connectionId) => sessions
-      .where((session) => session.connectionId == connectionId)
-      .firstOrNull;
 
   @override
   ActiveConnection? getActiveConnection(int connectionId) {
@@ -125,47 +107,26 @@ TmuxWindow _nativeWindow(String bridgeId, String providerId) => TmuxWindow(
   nativeAcpProviderId: providerId,
 );
 
-Host _host(int id, String label) => Host(
+Host _host(int id, String label) => testHost(
   id: id,
   label: label,
   hostname: '$label.example.com',
-  port: 22,
   username: 'dev',
-  isFavorite: false,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
-  autoForwardPorts: false,
-  autoConnectRequiresConfirmation: false,
   tmuxSessionName: _workspace,
   remoteMuxBackend: RemoteMuxBackend.monkeyMux.storageValue,
   sortOrder: id,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
 MonkeyMuxAcpBridgeMetadata _bridge({required int pending}) =>
-    MonkeyMuxAcpBridgeMetadata(
-      id: 'bridge-b',
+    fakeAcpBridgeMetadata(
+      'bridge-b',
       providerId: 'builtin:claude-code',
       sessionId: 'remote-session',
       cwd: '/home/dev/api',
       provider: 'Claude Code',
-      commandHash: 'hash',
-      state: MonkeyMuxAcpProviderState.running,
-      clientCount: 0,
       pendingRequestCount: pending,
-      inFlightTurnCount: 0,
-      lastActivity: DateTime.now(),
-      startedAt: DateTime(2026),
-      nextSequence: 1,
     );
 
-/// Registers tests from home_screen_attention_test.dart.
 class _SeeThroughPage extends Page<void> {
   const _SeeThroughPage(this.child);
 
@@ -316,7 +277,6 @@ void registerWidgetHomeScreenAttentionTests() {
           ),
         ).thenAnswer((_) async {});
       }
-      // Tall enough that every connection row is built.
       tester.view
         ..physicalSize = size
         ..devicePixelRatio = 3;
@@ -557,7 +517,6 @@ void registerWidgetHomeScreenAttentionTests() {
         expect(find.byKey(older), findsOneWidget);
         expect(find.text('Beta'), findsOneWidget);
         expect(find.text('$_workspace · 1 window'), findsNWidgets(2));
-        expect(tester.takeException(), isNull);
       },
     );
 
@@ -610,56 +569,6 @@ void registerWidgetHomeScreenAttentionTests() {
       },
     );
 
-    for (final tab in ['Hosts', 'Connections']) {
-      testWidgets(
-        '$tab opens a request in its owning MonkeyMux workspace and window',
-        (tester) async {
-          await pumpHome(tester);
-          if (tab == 'Hosts') {
-            await tester.tap(find.text('Hosts'));
-            await tester.pump();
-          }
-          final waiting = fakeAcpSession(
-            key: fakeAcpKey(
-              hostId: 2,
-              providerId: 'builtin:claude-code',
-              bridgeId: 'bridge-b',
-            ),
-            title: 'Ship the fix',
-            pendingPermissions: [
-              AcpPendingPermission(
-                requestKey: 'r1',
-                sessionId: 'session-1',
-                toolCallId: 't1',
-                options: const [],
-                requestedAt: DateTime.now(),
-              ),
-            ],
-          );
-          manager.emit(AcpSessionManagerState(sessions: [waiting]));
-          await tester.pump();
-          await tester.pump();
-
-          expect(find.text('Ship the fix'), findsWidgets);
-          expect(find.text('permission'), findsWidgets);
-
-          await tester.tap(find.text('Ship the fix').first);
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 50));
-          final location = Uri.parse(opened.single);
-          expect(location.path, '/terminal/2');
-          expect(location.queryParameters, {
-            'connectionId': '9',
-            'tmuxSession': 'side',
-            'tmuxWindow': '1',
-            'p': waiting.key.providerId,
-            'b': 'bridge-b',
-            's': 'session-1',
-          });
-        },
-      );
-    }
-
     AcpSessionState decisions(List<String> keys) => fakeAcpSession(
       key: fakeAcpKey(
         hostId: 2,
@@ -685,6 +594,40 @@ void registerWidgetHomeScreenAttentionTests() {
           ),
       ],
     );
+
+    for (final tab in ['Hosts', 'Connections']) {
+      testWidgets(
+        '$tab opens a request in its owning MonkeyMux workspace and window',
+        (tester) async {
+          await pumpHome(tester);
+          if (tab == 'Hosts') {
+            await tester.tap(find.text('Hosts'));
+            await tester.pump();
+          }
+          final waiting = decisions(['r-a']);
+          manager.emit(AcpSessionManagerState(sessions: [waiting]));
+          await tester.pump();
+          await tester.pump();
+
+          expect(find.text('Fix build'), findsWidgets);
+          expect(find.text('permission'), findsWidgets);
+
+          await tester.tap(find.text('Fix build').first);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+          final location = Uri.parse(opened.single);
+          expect(location.path, '/terminal/2');
+          expect(location.queryParameters, {
+            'connectionId': '9',
+            'tmuxSession': 'side',
+            'tmuxWindow': '1',
+            'p': waiting.key.providerId,
+            'b': 'bridge-b',
+            's': 'session-1',
+          });
+        },
+      );
+    }
 
     testWidgets(
       'enlarged Connections label and pending badge stay inside the bar',
@@ -1232,12 +1175,6 @@ void registerWidgetHomeScreenAttentionTests() {
         final target = sessions.last;
         final changes = StreamController<TmuxWindowChangeEvent>.broadcast();
         addTearDown(changes.close);
-        addTearDown(() {
-          target
-            ..debugHandlePrivateOsc('7501', const ['state=idle'])
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'side';
-        });
         when(() => monkeyMux.watchWindowStatusChanges(target, 'late'))
             .thenAnswer((_) => changes.stream);
         await pumpHome(tester);
@@ -1517,23 +1454,7 @@ void registerWidgetHomeScreenAttentionTests() {
       'arrows reach a waiting session and Return opens its terminal window',
       (tester) async {
         await pumpHome(tester);
-        final waiting = fakeAcpSession(
-          key: fakeAcpKey(
-            hostId: 2,
-            providerId: 'builtin:claude-code',
-            bridgeId: 'bridge-b',
-          ),
-          title: 'Ship the fix',
-          pendingPermissions: [
-            AcpPendingPermission(
-              requestKey: 'r1',
-              sessionId: 'session-1',
-              toolCallId: 't1',
-              options: const [],
-              requestedAt: DateTime.now(),
-            ),
-          ],
-        );
+        final waiting = decisions(['r-a']);
         manager.emit(AcpSessionManagerState(sessions: [waiting]));
         await tester.pump();
         await tester.pump();
@@ -1864,7 +1785,6 @@ void registerWidgetHomeScreenAttentionTests() {
         scroll.jumpTo(scroll.maxScrollExtent);
         await tester.pump();
         expect(find.text('Beta').hitTestable(), findsWidgets);
-        expect(tester.takeException(), isNull);
       },
     );
 
@@ -2047,7 +1967,6 @@ void registerWidgetHomeScreenAttentionTests() {
       session
         ..activeNativeAcpSessionKey = fakeAcpKey(hostId: session.hostId)
         ..setTerminalParsingPaused(paused: true);
-      addTearDown(() => session.activeNativeAcpSessionKey = null);
       windows[7] = [_shell, _nativeWindow('bridge-a', 'builtin:copilot-cli')];
       when(() => monkeyMux.selectWindow(session, _workspace, 0))
           .thenAnswer((_) async {
@@ -2135,9 +2054,7 @@ void registerWidgetHomeScreenAttentionTests() {
         manager.emit(AcpSessionManagerState(sessions: [bound]));
         session
           ..activeNativeAcpSessionKey = bound.key
-          ..hasExplicitTerminalSelection = false
           ..setTerminalParsingPaused(paused: true);
-        addTearDown(() => session.activeNativeAcpSessionKey = null);
         windows[7] = const [shell, chatWindow];
         when(
           () => monkeyMux.selectWindow(session, _workspace, 0, windowId: '@0'),

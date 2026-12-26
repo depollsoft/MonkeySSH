@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,285 +8,125 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
-import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
-import 'package:monkeyssh/domain/services/acp_client.dart';
-import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/acp_transport.dart';
-import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
-class _StreamingFakeTransport implements AcpTransport {
-  _StreamingFakeTransport({
-    this.supportsLoadSession = true,
-    this.supportsResumeSession = false,
-    this.supportsForkSession = false,
-    this.recordedMethods,
-    this.onLoadSession,
-  });
+import '../../helpers/acp_test_fakes.dart';
 
-  final bool supportsLoadSession;
-  final bool supportsResumeSession;
-  final bool supportsForkSession;
-  final List<String>? recordedMethods;
-  final void Function(_StreamingFakeTransport transport, String sessionId)?
-  onLoadSession;
+/// An agent that answers everything but prompts, which the test completes.
+class _StreamingAgent extends FakeAcpTransport {
+  _StreamingAgent({
+    required super.agentCapabilities,
+    required List<String> recordedMethods,
+    void Function(_StreamingAgent agent, String sessionId)? onLoadSession,
+  }) : super(
+         sync: false,
+         sessionIdPrefix: 'sess-',
+         onRequest: (transport, id, method, params) {
+           final agent = transport as _StreamingAgent;
+           recordedMethods.add(method);
+           switch (method) {
+             case 'session/load':
+               final sessionId = params['sessionId']! as String;
+               onLoadSession?.call(agent, sessionId);
+               agent.reply(id, {'sessionId': sessionId});
+             case 'session/resume':
+               agent.reply(id, {'sessionId': params['sessionId']});
+             case 'session/prompt':
+               agent.pendingPromptId = id;
+             default:
+               return false;
+           }
+           return true;
+         },
+       );
 
-  final _incoming = StreamController<Uint8List>.broadcast();
-  final _closed = Completer<void>();
-  int _nextNewSession = 1;
-  bool isClosed = false;
   Object? pendingPromptId;
 
-  @override
-  Stream<Uint8List> get incoming => _incoming.stream;
+  void emitAgentChunk(String sessionId, String text) =>
+      _emitChunk(sessionId, 'agent_message_chunk', text);
 
-  void emitNotification(String method, Map<String, Object?> params) {
-    if (isClosed) return;
-    final line =
-        '${jsonEncode({'jsonrpc': '2.0', 'method': method, 'params': params})}\n';
-    _incoming.add(Uint8List.fromList(utf8.encode(line)));
-  }
+  void emitUserChunk(String sessionId, String text) =>
+      _emitChunk(sessionId, 'user_message_chunk', text);
 
-  void emitAgentChunk(String sessionId, String text) {
-    emitNotification('session/update', {
-      'sessionId': sessionId,
-      'update': {
-        'sessionUpdate': 'agent_message_chunk',
-        'content': {'type': 'text', 'text': text},
-      },
-    });
-  }
+  void _emitChunk(String sessionId, String kind, String text) =>
+      notify('session/update', {
+        'sessionId': sessionId,
+        'update': {
+          'sessionUpdate': kind,
+          'content': {'type': 'text', 'text': text},
+        },
+      });
 
-  void emitUserChunk(String sessionId, String text) {
-    emitNotification('session/update', {
-      'sessionId': sessionId,
-      'update': {
-        'sessionUpdate': 'user_message_chunk',
-        'content': {'type': 'text', 'text': text},
-      },
-    });
-  }
-
-  void completePendingPrompt({String stopReason = 'end_turn'}) {
+  void completePendingPrompt() {
     final id = pendingPromptId;
     if (id == null) return;
     pendingPromptId = null;
-    _reply(id, {'stopReason': stopReason});
-  }
-
-  @override
-  Future<void> write(List<int> bytes) async {
-    final text = utf8.decode(bytes);
-    for (final line in text.split('\n')) {
-      final trimmed = line.trim();
-      if (trimmed.isEmpty) continue;
-      final frame = jsonDecode(trimmed) as Map<String, Object?>;
-      final id = frame['id'];
-      final method = frame['method'] as String?;
-      final params = frame['params'] as Map<String, Object?>?;
-      if (id == null || method == null) continue;
-      recordedMethods?.add(method);
-      switch (method) {
-        case 'initialize':
-          final sessionCaps = <String, Object?>{
-            if (supportsResumeSession) 'resume': const <String, Object?>{},
-            if (supportsForkSession) 'fork': const <String, Object?>{},
-          };
-          _reply(id, {
-            'protocolVersion': 1,
-            'agentCapabilities': {
-              'loadSession': supportsLoadSession,
-              if (sessionCaps.isNotEmpty) 'sessionCapabilities': sessionCaps,
-            },
-            'agentInfo': {'name': 'fake', 'version': '1.0.0'},
-          });
-        case 'session/new':
-          _reply(id, {'sessionId': 'sess-${_nextNewSession++}'});
-        case 'session/fork':
-          _reply(id, {'sessionId': 'fork-${_nextNewSession++}'});
-        case 'session/load':
-          final sessionId = params?['sessionId'] as String? ?? '';
-          onLoadSession?.call(this, sessionId);
-          _reply(id, {'sessionId': sessionId});
-        case 'session/resume':
-          final sessionId = params?['sessionId'] as String? ?? '';
-          _reply(id, {'sessionId': sessionId});
-        case 'session/prompt':
-          pendingPromptId = id;
-        default:
-          _reply(id, const <String, Object?>{});
-      }
-    }
-  }
-
-  void _reply(Object id, Map<String, Object?> result) {
-    if (isClosed) return;
-    final line =
-        '${jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': result})}\n';
-    _incoming.add(Uint8List.fromList(utf8.encode(line)));
-  }
-
-  @override
-  Future<void> close() async {
-    if (isClosed) return;
-    isClosed = true;
-    await _incoming.close();
-    if (!_closed.isCompleted) _closed.complete();
+    reply(id, {'stopReason': 'end_turn'});
   }
 }
 
-class _StreamingFakeConnector implements AcpBridgeConnector {
-  final Map<String, _StreamingFakeTransport> transports = {};
-  final Map<String, String> startedBridgeProviders = {};
-  final Map<String, List<int>> connectSequences = {};
+/// Connects each bridge to its own [_StreamingAgent].
+class _StreamingConnector extends FakeAcpBridgeConnector {
   final Map<String, List<String>> bridgeMethods = {};
-  final Map<String, int> deliveredSequences = {};
   final Map<String, int> inFlightTurnCounts = {};
-  final Map<String, bool> loadSessionByBridge = {};
-  final Map<String, bool> resumeSessionByBridge = {};
-  final Map<String, bool> forkSessionByBridge = {};
-  final Map<
-    String,
-    void Function(_StreamingFakeTransport transport, String sessionId)
-  >
+  final Map<String, void Function(_StreamingAgent agent, String sessionId)>
   onLoadByBridge = {};
-
   bool defaultLoadSession = true;
   bool defaultResumeSession = false;
   bool defaultForkSession = false;
-  int _nextBridge = 1;
 
-  String _allocBridgeId() => (_nextBridge++).toRadixString(16).padLeft(32, '0');
-
-  MonkeyMuxAcpBridgeMetadata _metadata(String bridgeId, String providerId) {
-    final now = DateTime.utc(2026, 12, 10);
-    return MonkeyMuxAcpBridgeMetadata(
-      id: bridgeId,
-      providerId: providerId,
-      provider: providerId,
-      commandHash: '0' * 64,
-      cwd: '/repo',
-      state: MonkeyMuxAcpProviderState.running,
-      clientCount: 1,
-      pendingRequestCount: 0,
-      inFlightTurnCount: inFlightTurnCounts[bridgeId] ?? 0,
-      lastActivity: now,
-      startedAt: now,
-      nextSequence: (deliveredSequences[bridgeId] ?? 1) + 1,
-    );
-  }
+  _StreamingAgent agentOf(String bridgeId) =>
+      transports[bridgeId]! as _StreamingAgent;
 
   @override
-  Future<MonkeyMuxAcpBridgeStartResult> startBridge({
-    required int hostId,
-    required String providerId,
-    required String providerLabel,
-    required List<String> launchArgv,
-    required String cwd,
-    String? resumeSessionId,
-    bool Function()? cancelled,
-    MonkeyMuxInstallConfirmation? confirmInstall,
-  }) async {
-    final bridgeId = _allocBridgeId();
-    startedBridgeProviders[bridgeId] = providerId;
-    return MonkeyMuxAcpBridgeStartResult(bridgeId: bridgeId);
-  }
+  MonkeyMuxAcpBridgeMetadata Function(String bridgeId) get metadataBuilder =>
+      (bridgeId) => fakeAcpBridgeMetadata(
+        bridgeId,
+        providerId: AcpBuiltinProviderIds.claudeAgent,
+        cwd: '/repo',
+        clientCount: 1,
+        inFlightTurnCount: inFlightTurnCounts[bridgeId] ?? 0,
+        lastActivity: DateTime.utc(2026, 12, 10),
+        nextSequence: (deliveredSequences[bridgeId] ?? 1) + 1,
+      );
 
   @override
-  AcpBridgeSession connect({
-    required int hostId,
-    required String bridgeId,
-    required String providerId,
-    int lastAcknowledgedSequence = 0,
-    bool takeOver = false,
-  }) {
-    connectSequences
-        .putIfAbsent(bridgeId, () => <int>[])
-        .add(lastAcknowledgedSequence);
-    final methods = bridgeMethods.putIfAbsent(bridgeId, () => <String>[]);
-    final existing = transports[bridgeId];
-    final transport = existing != null && !existing.isClosed
-        ? existing
-        : transports[bridgeId] = _StreamingFakeTransport(
-            supportsLoadSession:
-                loadSessionByBridge[bridgeId] ?? defaultLoadSession,
-            supportsResumeSession:
-                resumeSessionByBridge[bridgeId] ?? defaultResumeSession,
-            supportsForkSession:
-                forkSessionByBridge[bridgeId] ?? defaultForkSession,
-            recordedMethods: methods,
-            onLoadSession: onLoadByBridge[bridgeId],
-          );
-    final connection = AcpJsonRpcConnection(transport: transport);
-    final client = AcpClient(connection);
-    final states = StreamController<MonkeyMuxAcpTransportState>.broadcast();
-    final errors = StreamController<MonkeyMuxAcpBridgeException>.broadcast();
-    return AcpBridgeSession(
-      client: client,
-      readStatus: () async => _metadata(bridgeId, providerId),
-      transportStates: states.stream,
-      transportErrors: errors.stream,
-      onClose: () async {
-        await client.close();
-        await states.close();
-        await errors.close();
-      },
-      isTransportConnected: () => !transport.isClosed,
-      lastDeliveredSequence: () => deliveredSequences[bridgeId] ?? 0,
-    );
-  }
-
-  @override
-  Future<MonkeyMuxAcpBridgeMetadata> bridgeStatus(
+  FakeAcpTransport Function(
     int hostId,
     String bridgeId,
-  ) async => _metadata(bridgeId, AcpBuiltinProviderIds.claudeAgent);
-
-  @override
-  Future<List<MonkeyMuxAcpBridgeMetadata>> listBridges(
-    int hostId, {
-    MonkeyMuxInstallConfirmation? confirmInstall,
-  }) async => [
-    for (final entry in startedBridgeProviders.entries)
-      _metadata(entry.key, entry.value),
-  ];
-
-  @override
-  Future<AcpHostCapabilityBinding?> resolveCapabilityBinding(
-    int hostId,
-  ) async => null;
-
-  @override
-  Future<String> resolveWorkingDirectory(
-    int hostId,
-    String cwd, {
-    bool trustAbsolute = false,
-  }) async => cwd;
-
-  @override
-  Future<void> stopBridge(
-    int hostId,
-    String bridgeId, {
-    bool waitForExit = false,
-    bool Function()? cancelled,
-  }) async {
-    await transports[bridgeId]?.close();
-  }
+    StreamController<MonkeyMuxAcpTransportState> states, {
+    required bool takeOver,
+  })
+  get transportFactory => (_, bridgeId, _, {required takeOver}) {
+    isTransportConnectedByBridge[bridgeId] = true;
+    return _StreamingAgent(
+      agentCapabilities: {
+        'loadSession': defaultLoadSession,
+        if (defaultResumeSession || defaultForkSession)
+          'sessionCapabilities': {
+            if (defaultResumeSession) 'resume': const <String, Object?>{},
+            if (defaultForkSession) 'fork': const <String, Object?>{},
+          },
+      },
+      recordedMethods: bridgeMethods.putIfAbsent(bridgeId, () => []),
+      onLoadSession: onLoadByBridge[bridgeId],
+    );
+  };
 }
 
 void main() {
   late AppDatabase db;
   late SettingsService settings;
   late AcpRecentSessionsService recents;
-  late _StreamingFakeConnector connector;
+  late _StreamingConnector connector;
 
   setUp(() {
     db = AppDatabase.forTesting(NativeDatabase.memory());
     settings = SettingsService(db);
     recents = AcpRecentSessionsService(settings);
-    connector = _StreamingFakeConnector();
+    connector = _StreamingConnector();
   });
 
   tearDown(() async {
@@ -313,7 +151,7 @@ void main() {
     );
     expect(launch, isA<AcpSessionLaunchStarted>());
     final key = (launch as AcpSessionLaunchStarted).key;
-    final transport = connector.transports[key.bridgeId]!;
+    final transport = connector.agentOf(key.bridgeId);
     final sessionId = key.acpSessionId;
 
     final promptFuture = manager.prompt(key, const [AcpTextContent('hello')]);
@@ -347,7 +185,7 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 180));
     expect(emissions, 2);
 
-    final streamedText = manager.state
+    String agentText() => manager.state
         .byKeyValue(key.value)!
         .timeline
         .entries
@@ -358,8 +196,8 @@ void main() {
         .whereType<AcpTextContent>()
         .map((c) => c.text)
         .join();
-    expect(streamedText, contains('t0 '));
-    expect(streamedText, contains('t14 '));
+    expect(agentText(), contains('t0 '));
+    expect(agentText(), contains('t14 '));
 
     // Rapid trailing chunk followed immediately by turn completion flushes
     // without waiting for the coalesce timer.
@@ -370,18 +208,7 @@ void main() {
     transport.completePendingPrompt();
     await promptFuture;
 
-    final finalText = manager.state
-        .byKeyValue(key.value)!
-        .timeline
-        .entries
-        .whereType<AcpMessageEntry>()
-        .where((e) => e.role == AcpMessageRole.agent)
-        .single
-        .content
-        .whereType<AcpTextContent>()
-        .map((c) => c.text)
-        .join();
-    expect(finalText, endsWith('final-token'));
+    expect(agentText(), endsWith('final-token'));
   });
 
   test(
@@ -393,12 +220,7 @@ void main() {
         isProUnlocked: () => true,
         streamCoalesceInterval: const Duration(milliseconds: 500),
       );
-      var disposed = false;
-      addTearDown(() async {
-        if (!disposed) {
-          await manager.dispose();
-        }
-      });
+      addTearDown(manager.dispose);
 
       final launch = await manager.startNewSession(
         hostId: 1,
@@ -407,7 +229,7 @@ void main() {
       );
       expect(launch, isA<AcpSessionLaunchStarted>());
       final key = (launch as AcpSessionLaunchStarted).key;
-      final transport = connector.transports[key.bridgeId]!;
+      final transport = connector.agentOf(key.bridgeId);
       final sessionId = key.acpSessionId;
 
       manager.prompt(key, const [AcpTextContent('hello')]).ignore();
@@ -425,9 +247,34 @@ void main() {
         manager.dispose().timeout(const Duration(seconds: 2)),
         completes,
       );
-      disposed = true;
     },
   );
+
+  // Runs one turn in a new session, which leaves ~2000 bytes in its timeline.
+  // Two such sessions exceed a detached budget of 3000 bytes.
+  Future<AcpSessionState> runTurn(
+    AcpSessionManager manager,
+    String label, {
+    int? deliveredSequence,
+  }) async {
+    final launch = await manager.startNewSession(
+      hostId: 1,
+      providerId: AcpBuiltinProviderIds.claudeAgent,
+      cwd: '/repo/$label',
+    );
+    final key = (launch as AcpSessionLaunchStarted).key;
+    if (deliveredSequence != null) {
+      connector.deliveredSequences[key.bridgeId] = deliveredSequence;
+    }
+    final transport = connector.agentOf(key.bridgeId);
+    final prompt = manager.prompt(key, [AcpTextContent('prompt-$label')]);
+    await pumpEventQueue();
+    transport.emitAgentChunk(key.acpSessionId, label * 2000);
+    await pumpEventQueue();
+    transport.completePendingPrompt();
+    await prompt;
+    return manager.state.byKeyValue(key.value)!;
+  }
 
   test('enforces global detached timeline memory budget by trimming oldest viewed detached sessions while preserving metadata', () async {
     var now = DateTime.utc(2026, 12, 23, 12);
@@ -442,24 +289,9 @@ void main() {
     );
     addTearDown(manager.dispose);
 
-    Future<AcpSessionState> createWithPayload(String label) async {
+    Future<AcpSessionState> createWithPayload(String label) {
       now = now.add(const Duration(minutes: 1));
-      final launch = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        cwd: '/repo/$label',
-      );
-      final key = (launch as AcpSessionLaunchStarted).key;
-      final transport = connector.transports[key.bridgeId]!;
-      final prompt = manager.prompt(key, [AcpTextContent('prompt-$label')]);
-      await pumpEventQueue();
-      // ~2000 bytes of timeline content per session (so two detached sessions
-      // exceed the 3000-byte global detached budget).
-      transport.emitAgentChunk(key.acpSessionId, label * 2000);
-      await pumpEventQueue();
-      transport.completePendingPrompt();
-      await prompt;
-      return manager.state.byKeyValue(key.value)!;
+      return runTurn(manager, label);
     }
 
     final sessionA = await createWithPayload('a');
@@ -507,23 +339,9 @@ void main() {
     );
     addTearDown(manager.dispose);
 
-    Future<AcpSessionState> createWithPayload(String label) async {
+    Future<AcpSessionState> createWithPayload(String label) {
       now = now.add(const Duration(minutes: 1));
-      final launch = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        cwd: '/repo/$label',
-      );
-      final key = (launch as AcpSessionLaunchStarted).key;
-      connector.deliveredSequences[key.bridgeId] = 42;
-      final transport = connector.transports[key.bridgeId]!;
-      final prompt = manager.prompt(key, [AcpTextContent('prompt-$label')]);
-      await pumpEventQueue();
-      transport.emitAgentChunk(key.acpSessionId, label * 2000);
-      await pumpEventQueue();
-      transport.completePendingPrompt();
-      await prompt;
-      return manager.state.byKeyValue(key.value)!;
+      return runTurn(manager, label, deliveredSequence: 42);
     }
 
     final sessionA = await createWithPayload('a');
@@ -597,23 +415,9 @@ void main() {
     );
     addTearDown(manager.dispose);
 
-    Future<AcpSessionState> createWithPayload(String label) async {
+    Future<AcpSessionState> createWithPayload(String label) {
       now = now.add(const Duration(minutes: 1));
-      final launch = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        cwd: '/repo/$label',
-      );
-      final key = (launch as AcpSessionLaunchStarted).key;
-      connector.deliveredSequences[key.bridgeId] = 17;
-      final transport = connector.transports[key.bridgeId]!;
-      final prompt = manager.prompt(key, [AcpTextContent('prompt-$label')]);
-      await pumpEventQueue();
-      transport.emitAgentChunk(key.acpSessionId, label * 2000);
-      await pumpEventQueue();
-      transport.completePendingPrompt();
-      await prompt;
-      return manager.state.byKeyValue(key.value)!;
+      return runTurn(manager, label, deliveredSequence: 17);
     }
 
     final sessionA = await createWithPayload('a');
@@ -699,7 +503,7 @@ void main() {
       cwd: '/repo/no-load',
     );
     final noLoadKey = (noLoadLaunch as AcpSessionLaunchStarted).key;
-    final noLoadTransport = connector.transports[noLoadKey.bridgeId]!;
+    final noLoadTransport = connector.agentOf(noLoadKey.bridgeId);
     final noLoadPrompt = manager.prompt(noLoadKey, const [
       AcpTextContent('no-load'),
     ]);
@@ -718,7 +522,7 @@ void main() {
       cwd: '/repo/active-turn',
     );
     final activeTurnKey = (activeTurnLaunch as AcpSessionLaunchStarted).key;
-    final activeTurnTransport = connector.transports[activeTurnKey.bridgeId]!;
+    final activeTurnTransport = connector.agentOf(activeTurnKey.bridgeId);
     final inFlightPrompt = manager.prompt(activeTurnKey, const [
       AcpTextContent('in-flight'),
     ]);
@@ -736,7 +540,7 @@ void main() {
       cwd: '/repo/shared',
     );
     final parentKey = (parentLaunch as AcpSessionLaunchStarted).key;
-    final sharedTransport = connector.transports[parentKey.bridgeId]!;
+    final sharedTransport = connector.agentOf(parentKey.bridgeId);
     final parentPrompt = manager.prompt(parentKey, const [
       AcpTextContent('parent'),
     ]);
@@ -781,22 +585,9 @@ void main() {
     );
     addTearDown(manager.dispose);
 
-    Future<AcpSessionState> createWithPayload(String label) async {
+    Future<AcpSessionState> createWithPayload(String label) {
       now = now.add(const Duration(minutes: 1));
-      final launch = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        cwd: '/repo/$label',
-      );
-      final key = (launch as AcpSessionLaunchStarted).key;
-      final transport = connector.transports[key.bridgeId]!;
-      final prompt = manager.prompt(key, [AcpTextContent('prompt-$label')]);
-      await pumpEventQueue();
-      transport.emitAgentChunk(key.acpSessionId, label * 2000);
-      await pumpEventQueue();
-      transport.completePendingPrompt();
-      await prompt;
-      return manager.state.byKeyValue(key.value)!;
+      return runTurn(manager, label);
     }
 
     final sessionA = await createWithPayload('a');

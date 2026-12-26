@@ -22,7 +22,6 @@ FrameTiming _frame({required int buildMicros, required int rasterMicros}) {
   );
 }
 
-/// Registers tests from performance_diagnostics_service_test.dart.
 void registerDomainServicesPerformanceDiagnosticsServiceTests() {
   group('performance_diagnostics_service', () {
     group('PerformanceDiagnosticsService frame jank', () {

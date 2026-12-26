@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'app_link_handler_cases.dart';
 import 'app_shell_cases.dart';
 import 'push_native_config_cases.dart';

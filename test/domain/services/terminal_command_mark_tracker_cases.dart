@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/terminal_command_mark_tracker.dart';
 import 'package:xterm/xterm.dart';
 
-/// Registers tests from terminal_command_mark_tracker_test.dart.
 void registerDomainServicesTerminalCommandMarkTrackerTests() {
   group('terminal_command_mark_tracker', () {
     test('tracks OSC 133/633 command starts and iTerm2 marks', () {

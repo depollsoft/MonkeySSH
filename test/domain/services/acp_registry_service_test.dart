@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 
@@ -9,7 +7,8 @@ import 'package:http/testing.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_registry.dart';
 import 'package:monkeyssh/domain/services/acp_registry_service.dart';
-import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
+
+import '../../helpers/recording_diagnostics_logger.dart';
 
 Map<String, Object?> _sampleRegistryJson() => <String, Object?>{
   'version': '1.0.0',
@@ -91,66 +90,6 @@ Map<String, Object?> _sampleRegistryJson() => <String, Object?>{
   ],
   'extensions': <Object?>[],
 };
-
-class _RecordingDiagnosticsLogger implements DiagnosticsLogger {
-  final events =
-      <
-        ({
-          String level,
-          String category,
-          String message,
-          Map<String, Object?> fields,
-        })
-      >[];
-
-  @override
-  void debug(
-    String category,
-    String message, {
-    Map<String, Object?> fields = const <String, Object?>{},
-  }) => events.add((
-    level: 'debug',
-    category: category,
-    message: message,
-    fields: fields,
-  ));
-
-  @override
-  void info(
-    String category,
-    String message, {
-    Map<String, Object?> fields = const <String, Object?>{},
-  }) => events.add((
-    level: 'info',
-    category: category,
-    message: message,
-    fields: fields,
-  ));
-
-  @override
-  void warning(
-    String category,
-    String message, {
-    Map<String, Object?> fields = const <String, Object?>{},
-  }) => events.add((
-    level: 'warning',
-    category: category,
-    message: message,
-    fields: fields,
-  ));
-
-  @override
-  void error(
-    String category,
-    String message, {
-    Map<String, Object?> fields = const <String, Object?>{},
-  }) => events.add((
-    level: 'error',
-    category: category,
-    message: message,
-    fields: fields,
-  ));
-}
 
 void main() {
   group('AcpRegistry models & validation', () {
@@ -598,7 +537,7 @@ void main() {
     test('fetches catalog, caches within TTL, refreshes on expiry and forceRefresh', () async {
       var now = DateTime.utc(2026, 4, 1, 12);
       var requestCount = 0;
-      final diagnostics = _RecordingDiagnosticsLogger();
+      final diagnostics = RecordingDiagnosticsLogger();
       final client = MockClient((request) async {
         requestCount += 1;
         expect(request.url, defaultAcpRegistryUri);

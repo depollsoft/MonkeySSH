@@ -6,26 +6,24 @@ import 'package:monkeyssh/presentation/widgets/monkey_terminal_gesture_handler.d
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:xterm/xterm.dart';
 
+Future<MonkeyTerminalViewState> _pumpViewState(WidgetTester tester) async {
+  final key = GlobalKey<MonkeyTerminalViewState>();
+  await tester.pumpWidget(
+    MaterialApp(
+      home: SizedBox(
+        width: 300,
+        height: 200,
+        child: MonkeyTerminalView(key: key, Terminal(), readOnly: true),
+      ),
+    ),
+  );
+  return key.currentState!;
+}
+
 void registerMonkeyTerminalGestureHandlerTests() {
   group('monkey_terminal_gesture_handler', () {
     testWidgets('tertiary taps invoke tertiary callbacks', (tester) async {
-      final terminalViewKey = GlobalKey<MonkeyTerminalViewState>();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              key: terminalViewKey,
-              Terminal(),
-              readOnly: true,
-            ),
-          ),
-        ),
-      );
-
-      final terminalViewState = terminalViewKey.currentState!;
+      final terminalViewState = await _pumpViewState(tester);
       var secondaryTapDowns = 0;
       var secondaryTapUps = 0;
       var tertiaryTapDowns = 0;
@@ -70,23 +68,7 @@ void registerMonkeyTerminalGestureHandlerTests() {
     });
 
     testWidgets('link taps bypass terminal mouse callbacks', (tester) async {
-      final terminalViewKey = GlobalKey<MonkeyTerminalViewState>();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              key: terminalViewKey,
-              Terminal(),
-              readOnly: true,
-            ),
-          ),
-        ),
-      );
-
-      final terminalViewState = terminalViewKey.currentState!;
+      final terminalViewState = await _pumpViewState(tester);
       var tapDowns = 0;
       var tapUps = 0;
       var pendingLinkTaps = 0;
@@ -138,23 +120,7 @@ void registerMonkeyTerminalGestureHandlerTests() {
     testWidgets('double taps invoke explicit callback when provided', (
       tester,
     ) async {
-      final terminalViewKey = GlobalKey<MonkeyTerminalViewState>();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              key: terminalViewKey,
-              Terminal(),
-              readOnly: true,
-            ),
-          ),
-        ),
-      );
-
-      final terminalViewState = terminalViewKey.currentState!;
+      final terminalViewState = await _pumpViewState(tester);
       var doubleTapDowns = 0;
 
       await tester.pumpWidget(
@@ -186,23 +152,7 @@ void registerMonkeyTerminalGestureHandlerTests() {
     testWidgets(
       'double taps invoke explicit callback when selection gestures are disabled',
       (tester) async {
-        final terminalViewKey = GlobalKey<MonkeyTerminalViewState>();
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: SizedBox(
-              width: 300,
-              height: 200,
-              child: MonkeyTerminalView(
-                key: terminalViewKey,
-                Terminal(),
-                readOnly: true,
-              ),
-            ),
-          ),
-        );
-
-        final terminalViewState = terminalViewKey.currentState!;
+        final terminalViewState = await _pumpViewState(tester);
         var doubleTapDowns = 0;
 
         await tester.pumpWidget(
@@ -236,23 +186,7 @@ void registerMonkeyTerminalGestureHandlerTests() {
     testWidgets('link taps work when selection gestures are disabled', (
       tester,
     ) async {
-      final terminalViewKey = GlobalKey<MonkeyTerminalViewState>();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              key: terminalViewKey,
-              Terminal(),
-              readOnly: true,
-            ),
-          ),
-        ),
-      );
-
-      final terminalViewState = terminalViewKey.currentState!;
+      final terminalViewState = await _pumpViewState(tester);
       final openedLinks = <String>[];
 
       await tester.pumpWidget(
@@ -288,23 +222,7 @@ void registerMonkeyTerminalGestureHandlerTests() {
     });
 
     testWidgets('touch scroll clears any pending link tap', (tester) async {
-      final terminalViewKey = GlobalKey<MonkeyTerminalViewState>();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              key: terminalViewKey,
-              Terminal(),
-              readOnly: true,
-            ),
-          ),
-        ),
-      );
-
-      final terminalViewState = terminalViewKey.currentState!;
+      final terminalViewState = await _pumpViewState(tester);
       var tapUps = 0;
       final openedLinks = <String>[];
       var touchScrollStarts = 0;
@@ -355,23 +273,7 @@ void registerMonkeyTerminalGestureHandlerTests() {
     testWidgets('nearby consecutive link taps still open links', (
       tester,
     ) async {
-      final terminalViewKey = GlobalKey<MonkeyTerminalViewState>();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              key: terminalViewKey,
-              Terminal(),
-              readOnly: true,
-            ),
-          ),
-        ),
-      );
-
-      final terminalViewState = terminalViewKey.currentState!;
+      final terminalViewState = await _pumpViewState(tester);
       final openedLinks = <String>[];
 
       await tester.pumpWidget(

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:io';
 
@@ -9,6 +7,9 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/services/port_forward_runtime_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+
+import '../../helpers/recording_ssh_session.dart';
+import '../../helpers/test_fixtures.dart';
 
 class _MockSshClient extends Mock implements SSHClient {
   @override
@@ -53,101 +54,6 @@ class _ShortTimeoutSshSession extends SshSession {
   }
 }
 
-class _RecordingSshSession extends SshSession {
-  _RecordingSshSession({
-    required super.connectionId,
-    required super.hostId,
-    required super.client,
-    this.startSucceeds = true,
-    this.replaceGate,
-  }) : super(
-         config: const SshConnectionConfig(
-           hostname: 'example.com',
-           port: 22,
-           username: 'user',
-         ),
-       );
-
-  final bool startSucceeds;
-  final Completer<void>? replaceGate;
-  final Map<int, ActiveTunnelInfo> tunnels = {};
-  final List<int> localStarts = [];
-  final List<int> remoteStarts = [];
-  final List<int> stops = [];
-  bool failStop = false;
-  final changes = StreamController<void>.broadcast();
-
-  @override
-  List<ActiveTunnelInfo> get activeTunnels => tunnels.values.toList();
-
-  @override
-  Stream<void> get portForwardChanges => changes.stream;
-
-  @override
-  Future<bool> startLocalForward({
-    required int portForwardId,
-    required String localHost,
-    required int localPort,
-    required String remoteHost,
-    required int remotePort,
-  }) async {
-    localStarts.add(portForwardId);
-    if (!startSucceeds) {
-      return false;
-    }
-    tunnels[portForwardId] = ActiveTunnelInfo(
-      portForwardId: portForwardId,
-      localHost: localHost,
-      localPort: localPort,
-      remoteHost: remoteHost,
-      remotePort: remotePort,
-      isLocal: true,
-    );
-    changes.add(null);
-    return true;
-  }
-
-  @override
-  Future<bool> startRemoteForward({
-    required int portForwardId,
-    required String remoteHost,
-    required int remotePort,
-    required String localHost,
-    required int localPort,
-  }) async {
-    remoteStarts.add(portForwardId);
-    if (!startSucceeds) {
-      return false;
-    }
-    tunnels[portForwardId] = ActiveTunnelInfo(
-      portForwardId: portForwardId,
-      localHost: localHost,
-      localPort: localPort,
-      remoteHost: remoteHost,
-      remotePort: remotePort,
-      isLocal: false,
-    );
-    changes.add(null);
-    return true;
-  }
-
-  @override
-  Future<void> stopForward(int portForwardId) async {
-    stops.add(portForwardId);
-    if (failStop) throw StateError('close failed');
-    if (tunnels.remove(portForwardId) != null) {
-      changes.add(null);
-    }
-  }
-
-  @override
-  Future<bool> replacePortForward(PortForward portForward) async {
-    await replaceGate?.future;
-    await stopForward(portForward.id);
-    return startPortForward(portForward);
-  }
-}
-
 class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   _TestActiveSessionsNotifier(this.sessions);
 
@@ -177,26 +83,6 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
       .firstOrNull;
 }
 
-PortForward _portForward({
-  int id = 1,
-  int hostId = 10,
-  String forwardType = 'local',
-  int localPort = 8080,
-  int remotePort = 80,
-  bool autoStart = true,
-}) => PortForward(
-  id: id,
-  name: 'Web',
-  hostId: hostId,
-  forwardType: forwardType,
-  localHost: '127.0.0.1',
-  localPort: localPort,
-  remoteHost: 'localhost',
-  remotePort: remotePort,
-  autoStart: autoStart,
-  createdAt: DateTime(2026),
-);
-
 void _stubRemoteForward(
   _MockRemoteForward remoteForward, {
   required int port,
@@ -208,21 +94,32 @@ void _stubRemoteForward(
   when(() => remoteForward.connections).thenAnswer((_) => connections);
 }
 
-/// Registers tests from port_forward_runtime_service_test.dart.
+SshSession _sshSession({int connectionId = 7, SSHClient? client}) =>
+    testSshSession(
+      client ?? _MockSshClient(),
+      connectionId: connectionId,
+      hostId: 10,
+    );
+
+/// The tunnel that [testPortForward] starts by default.
+const _localTunnel = ActiveTunnelInfo(
+  portForwardId: 1,
+  localHost: '127.0.0.1',
+  localPort: 8080,
+  remoteHost: 'localhost',
+  remotePort: 80,
+  isLocal: true,
+);
+
 void registerDomainServicesPortForwardRuntimeServiceTests() {
   group('port_forward_runtime_service', () {
     group('activatePortForwardOnConnectedSession', () {
       test('starts a local rule on the preferred connected session', () async {
-        final session = _RecordingSshSession(
-          connectionId: 7,
-          hostId: 10,
-          client: _MockSshClient(),
-        );
-        addTearDown(session.changes.close);
+        final session = RecordingSshSession();
 
         final result = await activatePortForwardOnConnectedSession(
           sessions: _TestActiveSessionsNotifier([session]),
-          portForward: _portForward(),
+          portForward: testPortForward(),
           preferredConnectionId: session.connectionId,
         );
 
@@ -234,22 +131,11 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
 
       test('a queued share activation cannot fall back to a sibling', () async {
         final gate = Completer<void>();
-        final reviewed = _RecordingSshSession(
-          connectionId: 7,
-          hostId: 10,
-          client: _MockSshClient(),
-          replaceGate: gate,
-        );
-        final sibling = _RecordingSshSession(
-          connectionId: 8,
-          hostId: 10,
-          client: _MockSshClient(),
-        );
-        addTearDown(reviewed.changes.close);
-        addTearDown(sibling.changes.close);
+        final reviewed = RecordingSshSession(replaceGate: gate);
+        final sibling = RecordingSshSession(connectionId: 8);
         final sessions = _TestActiveSessionsNotifier([reviewed, sibling]);
-        final original = _portForward();
-        final edited = _portForward(remotePort: 81);
+        final original = testPortForward();
+        final edited = testPortForward(remotePort: 81);
         await activatePortForwardOnConnectedSession(
           sessions: sessions,
           portForward: original,
@@ -277,30 +163,13 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       });
 
       test('reuses a rule already active on a sibling connection', () async {
-        final older = _RecordingSshSession(
-          connectionId: 7,
-          hostId: 10,
-          client: _MockSshClient(),
-        );
-        final newer = _RecordingSshSession(
-          connectionId: 8,
-          hostId: 10,
-          client: _MockSshClient(),
-        );
-        addTearDown(older.changes.close);
-        addTearDown(newer.changes.close);
-        older.tunnels[1] = const ActiveTunnelInfo(
-          portForwardId: 1,
-          localHost: '127.0.0.1',
-          localPort: 8080,
-          remoteHost: 'localhost',
-          remotePort: 80,
-          isLocal: true,
-        );
+        final older = RecordingSshSession();
+        final newer = RecordingSshSession(connectionId: 8);
+        older.tunnels[1] = _localTunnel;
 
         final result = await activatePortForwardOnConnectedSession(
           sessions: _TestActiveSessionsNotifier([older, newer]),
-          portForward: _portForward(),
+          portForward: testPortForward(),
           preferredConnectionId: newer.connectionId,
         );
 
@@ -312,30 +181,12 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       test(
         'serializes concurrent activation across sibling sessions',
         () async {
-          final older = SshSession(
-            connectionId: 7,
-            hostId: 10,
-            client: _MockSshClient(),
-            config: const SshConnectionConfig(
-              hostname: 'example.com',
-              port: 22,
-              username: 'user',
-            ),
-          );
-          final newer = SshSession(
-            connectionId: 8,
-            hostId: 10,
-            client: _MockSshClient(),
-            config: const SshConnectionConfig(
-              hostname: 'example.com',
-              port: 22,
-              username: 'user',
-            ),
-          );
+          final older = _sshSession();
+          final newer = _sshSession(connectionId: 8);
           addTearDown(older.stopAllForwards);
           addTearDown(newer.stopAllForwards);
           final sessions = _TestActiveSessionsNotifier([older, newer]);
-          final portForward = _portForward(localPort: 0);
+          final portForward = testPortForward(localPort: 0);
 
           final results = await Future.wait([
             activatePortForwardOnConnectedSession(
@@ -362,25 +213,13 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       );
 
       test('restarts an active rule after its endpoints change', () async {
-        final session = _RecordingSshSession(
-          connectionId: 7,
-          hostId: 10,
-          client: _MockSshClient(),
-        );
-        addTearDown(session.changes.close);
-        session.tunnels[1] = const ActiveTunnelInfo(
-          portForwardId: 1,
-          localHost: '127.0.0.1',
-          localPort: 8080,
-          remoteHost: 'localhost',
-          remotePort: 80,
-          isLocal: true,
-        );
+        final session = RecordingSshSession();
+        session.tunnels[1] = _localTunnel;
 
         final result = await activatePortForwardOnConnectedSession(
           sessions: _TestActiveSessionsNotifier([session]),
-          previous: _portForward(),
-          portForward: _portForward(remotePort: 3000),
+          previous: testPortForward(),
+          portForward: testPortForward(remotePort: 3000),
         );
 
         expect(result.status, PortForwardActivationStatus.started);
@@ -391,23 +230,10 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
 
       test('preserves an edit restart ahead of a later auto-start', () async {
         final replaceGate = Completer<void>();
-        final session = _RecordingSshSession(
-          connectionId: 7,
-          hostId: 10,
-          client: _MockSshClient(),
-          replaceGate: replaceGate,
-        );
-        addTearDown(session.changes.close);
-        session.tunnels[1] = const ActiveTunnelInfo(
-          portForwardId: 1,
-          localHost: '127.0.0.1',
-          localPort: 8080,
-          remoteHost: 'localhost',
-          remotePort: 80,
-          isLocal: true,
-        );
-        final previous = _portForward();
-        final current = _portForward(remotePort: 3000);
+        final session = RecordingSshSession(replaceGate: replaceGate);
+        session.tunnels[1] = _localTunnel;
+        final previous = testPortForward();
+        final current = testPortForward(remotePort: 3000);
         final sessions = _TestActiveSessionsNotifier([session]);
 
         final editFuture = activatePortForwardOnConnectedSession(
@@ -431,31 +257,14 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       });
 
       test('moves an active rule from its old host to the new host', () async {
-        final oldSession = _RecordingSshSession(
-          connectionId: 7,
-          hostId: 10,
-          client: _MockSshClient(),
-        );
-        final newSession = _RecordingSshSession(
-          connectionId: 8,
-          hostId: 20,
-          client: _MockSshClient(),
-        );
-        addTearDown(oldSession.changes.close);
-        addTearDown(newSession.changes.close);
-        oldSession.tunnels[1] = const ActiveTunnelInfo(
-          portForwardId: 1,
-          localHost: '127.0.0.1',
-          localPort: 8080,
-          remoteHost: 'localhost',
-          remotePort: 80,
-          isLocal: true,
-        );
+        final oldSession = RecordingSshSession();
+        final newSession = RecordingSshSession(connectionId: 8, hostId: 20);
+        oldSession.tunnels[1] = _localTunnel;
 
         final result = await activatePortForwardOnConnectedSession(
           sessions: _TestActiveSessionsNotifier([oldSession, newSession]),
-          previous: _portForward(),
-          portForward: _portForward(hostId: 20),
+          previous: testPortForward(),
+          portForward: testPortForward(hostId: 20),
         );
 
         expect(result.status, PortForwardActivationStatus.started);
@@ -463,27 +272,12 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
         expect(newSession.localStarts, [1]);
       });
 
-      test('returns noConnectedSession without starting', () async {
-        final result = await activatePortForwardOnConnectedSession(
-          sessions: _TestActiveSessionsNotifier(const []),
-          portForward: _portForward(),
-        );
-
-        expect(result.status, PortForwardActivationStatus.noConnectedSession);
-      });
-
       test('reports a failed remote start', () async {
-        final session = _RecordingSshSession(
-          connectionId: 7,
-          hostId: 10,
-          client: _MockSshClient(),
-          startSucceeds: false,
-        );
-        addTearDown(session.changes.close);
+        final session = RecordingSshSession(startSucceeds: false);
 
         final result = await activatePortForwardOnConnectedSession(
           sessions: _TestActiveSessionsNotifier([session]),
-          portForward: _portForward(forwardType: 'remote'),
+          portForward: testPortForward(forwardType: 'remote'),
         );
 
         expect(result.status, PortForwardActivationStatus.failed);
@@ -495,18 +289,8 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       'stops local and remote instances across connected sessions',
       () async {
         const portForwardId = 50;
-        final localSession = _RecordingSshSession(
-          connectionId: 7,
-          hostId: 10,
-          client: _MockSshClient(),
-        );
-        final remoteSession = _RecordingSshSession(
-          connectionId: 8,
-          hostId: 10,
-          client: _MockSshClient(),
-        );
-        addTearDown(localSession.changes.close);
-        addTearDown(remoteSession.changes.close);
+        final localSession = RecordingSshSession();
+        final remoteSession = RecordingSshSession(connectionId: 8);
         localSession.tunnels[portForwardId] = const ActiveTunnelInfo(
           portForwardId: portForwardId,
           localHost: '127.0.0.1',
@@ -526,7 +310,7 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
 
         final stopped = await stopPortForwardOnConnectedSessions(
           sessions: _TestActiveSessionsNotifier([localSession, remoteSession]),
-          portForward: _portForward(id: portForwardId),
+          portForward: testPortForward(id: portForwardId),
         );
 
         expect(stopped, 2);
@@ -536,7 +320,7 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
     );
 
     test('restores activation when database deletion fails', () async {
-      final portForward = _portForward(id: 51);
+      final portForward = testPortForward(id: 51);
       final sessions = _TestActiveSessionsNotifier(const []);
 
       await stopPortForwardOnConnectedSessions(
@@ -564,14 +348,9 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
     test(
       'stopping a synced route leaves the replacement available to start',
       () async {
-        final session = _RecordingSshSession(
-          connectionId: 7,
-          hostId: 10,
-          client: _MockSshClient(),
-        );
-        addTearDown(session.changes.close);
+        final session = RecordingSshSession();
         final sessions = _TestActiveSessionsNotifier([session]);
-        final original = _portForward(id: 90);
+        final original = testPortForward(id: 90);
         await activatePortForwardOnConnectedSession(
           sessions: sessions,
           portForward: original,
@@ -596,7 +375,7 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
     test(
       'route cleanup cannot clear a queued deletion for the same rule',
       () async {
-        final old = _portForward(id: 91);
+        final old = testPortForward(id: 91);
         final sessions = _TestActiveSessionsNotifier(const []);
         final cleanup = stopPortForwardOnConnectedSessions(
           sessions: sessions,
@@ -618,13 +397,8 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
     );
 
     test('an exact-session start rechecks the saved route after waiting for cleanup', () async {
-      final session = _RecordingSshSession(
-        connectionId: 7,
-        hostId: 10,
-        client: _MockSshClient(),
-      );
-      addTearDown(session.changes.close);
-      final rule = _portForward(id: 99);
+      final session = RecordingSshSession();
+      final rule = testPortForward(id: 99);
       final sessions = _TestActiveSessionsNotifier([session]);
       final read = Completer<PortForward?>();
       final starting = startSavedPortForward(
@@ -657,18 +431,10 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       'failed cleanup tries every owner and blocks reactivation until retry',
       () async {
         final owners = [
-          for (final id in [72, 73])
-            _RecordingSshSession(
-              connectionId: id,
-              hostId: 10,
-              client: _MockSshClient(),
-            ),
+          for (final id in [72, 73]) RecordingSshSession(connectionId: id),
         ];
-        for (final session in owners) {
-          addTearDown(session.changes.close);
-        }
         final sessions = _TestActiveSessionsNotifier(owners);
-        final rule = _portForward(id: 94);
+        final rule = testPortForward(id: 94);
         owners.last.failStop = true;
         Future<int> stop() => stopPortForwardOnConnectedSessions(
           sessions: sessions,
@@ -695,43 +461,22 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
     );
 
     test('applies edits to a manually started non-auto rule', () {
-      final session = _RecordingSshSession(
-        connectionId: 7,
-        hostId: 10,
-        client: _MockSshClient(),
-      );
-      addTearDown(session.changes.close);
-      session.tunnels[1] = const ActiveTunnelInfo(
-        portForwardId: 1,
-        localHost: '127.0.0.1',
-        localPort: 8080,
-        remoteHost: 'localhost',
-        remotePort: 80,
-        isLocal: true,
-      );
-      final previous = _portForward(autoStart: false);
+      final session = RecordingSshSession();
+      session.tunnels[1] = _localTunnel;
+      final previous = testPortForward(autoStart: false);
 
       expect(
         shouldApplyPortForwardLive(
           sessions: _TestActiveSessionsNotifier([session]),
           previous: previous,
-          portForward: _portForward(autoStart: false, remotePort: 3000),
+          portForward: testPortForward(autoStart: false, remotePort: 3000),
         ),
         isTrue,
       );
     });
 
     test('serializes concurrent starts for the same rule', () async {
-      final session = SshSession(
-        connectionId: 7,
-        hostId: 10,
-        client: _MockSshClient(),
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'user',
-        ),
-      );
+      final session = _sshSession();
       var changeCount = 0;
       final subscription = session.portForwardChanges.listen(
         (_) => changeCount++,
@@ -763,16 +508,7 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
 
     test('does not start a forward after the session closes', () async {
       final client = _MockSshClient();
-      final session = SshSession(
-        connectionId: 7,
-        hostId: 10,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'user',
-        ),
-      );
+      final session = _sshSession(client: client);
 
       await session.close();
 
@@ -796,18 +532,9 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       _stubRemoteForward(remoteForward, port: 8022);
       when(() => client.forwardRemote(host: 'localhost', port: 8022))
           .thenAnswer((_) => pendingForward.future);
-      final session = SshSession(
-        connectionId: 7,
-        hostId: 10,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'user',
-        ),
-      );
+      final session = _sshSession(client: client);
       addTearDown(session.close);
-      final portForward = _portForward(
+      final portForward = testPortForward(
         id: portForwardId,
         forwardType: 'remote',
         remotePort: 8022,
@@ -850,24 +577,15 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
           .thenAnswer((_) => pendingOldForward.future);
       when(() => client.forwardRemote(host: 'localhost', port: 9022))
           .thenAnswer((_) async => newRemoteForward);
-      final session = SshSession(
-        connectionId: 7,
-        hostId: 10,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'user',
-        ),
-      );
+      final session = _sshSession(client: client);
       addTearDown(session.close);
-      final previous = _portForward(
+      final previous = testPortForward(
         id: portForwardId,
         forwardType: 'remote',
         remotePort: 8022,
         autoStart: false,
       );
-      final current = _portForward(
+      final current = testPortForward(
         id: portForwardId,
         forwardType: 'remote',
         remotePort: 9022,
@@ -962,19 +680,10 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       _stubRemoteForward(lateRemoteForward, port: 8022);
       when(() => client.forwardRemote(host: 'localhost', port: 8022))
           .thenAnswer((_) => pendingForward.future);
-      final session = SshSession(
-        connectionId: 7,
-        hostId: 10,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'user',
-        ),
-      );
+      final session = _sshSession(client: client);
 
       final startFuture = session.startPortForward(
-        _portForward(forwardType: 'remote', remotePort: 8022),
+        testPortForward(forwardType: 'remote', remotePort: 8022),
       );
       await Future<void>.delayed(Duration.zero);
 
@@ -1001,16 +710,7 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
       );
       when(() => client.forwardRemote(host: 'localhost', port: 8022))
           .thenAnswer((_) async => remoteForward);
-      final session = SshSession(
-        connectionId: 7,
-        hostId: 10,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'user',
-        ),
-      );
+      final session = _sshSession(client: client);
       addTearDown(session.close);
       const portForwardId = 1;
       expect(

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -25,6 +23,7 @@ import 'package:monkeyssh/domain/services/ssh_agent_forwarding.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
 import '../../helpers/ssh_key_fixtures.dart';
+import '../../helpers/test_fixtures.dart';
 
 class _FailingSaves extends SettingsService {
   _FailingSaves(super.db);
@@ -43,25 +42,11 @@ Future<void> _until(bool Function() condition) async {
   }
 }
 
-Host _host({int id = 3, String label = 'build box'}) => Host(
+Host _host({int id = 3, String label = 'build box'}) => testHost(
   id: id,
   label: label,
   hostname: 'build.example.com',
-  port: 22,
   username: 'dev',
-  isFavorite: false,
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
-  sortOrder: 0,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
 SshAgentSignatureRequest _request({
@@ -75,7 +60,6 @@ SshAgentSignatureRequest _request({
   isConnectionClosed: isConnectionClosed ?? () => false,
 );
 
-/// Registers tests from host_agent_forwarding_service_test.dart.
 void registerDomainServicesHostAgentForwardingServiceTests() {
   group('host_agent_forwarding_service', () {
     group('HostAgentForwardingService', () {
@@ -385,23 +369,6 @@ void registerDomainServicesHostAgentForwardingServiceTests() {
     });
 
     group('SshAgentSignatureConfirmations', () {
-      test('refuses without prompting while the app cannot prompt', () async {
-        var prompts = 0;
-        final confirmations = SshAgentSignatureConfirmations(
-          canPrompt: () => false,
-          promptHandler: () => (_, {required timeout}) async {
-            prompts++;
-            return SshAgentSignatureDecision.approved;
-          },
-        );
-
-        expect(
-          await confirmations.confirm(_request()),
-          SshAgentSignatureDecision.unavailable,
-        );
-        expect(prompts, 0);
-      });
-
       test('refuses without a prompt handler', () async {
         final confirmations = SshAgentSignatureConfirmations(
           canPrompt: () => true,

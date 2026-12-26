@@ -1,7 +1,4 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,7 +13,6 @@ import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
-import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
@@ -25,36 +21,12 @@ import 'package:monkeyssh/presentation/screens/acp_quick_selectors.dart';
 
 import '../../helpers/acp_test_fakes.dart';
 
-Future<void> _pump() => pumpAcpEventLoop();
-
-final class _GatedRemoteFileSystem implements AcpRemoteFileSystem {
-  final Completer<void> canonicalizeStarted = Completer<void>();
-  final Completer<void> canonicalizeGate = Completer<void>();
-
-  @override
-  Future<String> canonicalizeExistingPath(String path) async => path;
-
-  @override
-  Future<String> canonicalizeWritePath(String path) async {
-    if (!canonicalizeStarted.isCompleted) {
-      canonicalizeStarted.complete();
-    }
-    await canonicalizeGate.future;
-    return path;
+/// Waits for [condition], which a status poll meets in its own time.
+Future<void> _until(bool Function() condition) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 10));
+  while (!condition() && DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
   }
-
-  @override
-  Future<Uint8List> read(String path, {required int maxBytes}) async =>
-      Uint8List(0);
-
-  @override
-  Future<void> write(String path, Uint8List bytes) async {}
-}
-
-final class _NoopTerminalExecutor implements AcpTerminalExecutor {
-  @override
-  Future<AcpTerminalProcess> start(String command) =>
-      Future<AcpTerminalProcess>.error(UnimplementedError());
 }
 
 /// Registers tests for a chat attached from several devices at once.
@@ -124,13 +96,9 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
     });
 
     Future<AcpSessionKey> start() async {
-      final result = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/repo',
-      );
-      await _pump();
-      return (result as AcpSessionLaunchStarted).key;
+      final key = await startAcpTestSession(manager);
+      await pumpAcpEventLoop();
+      return key;
     }
 
     FakeAcpTransport wireOf(AcpSessionKey key) =>
@@ -148,8 +116,57 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         acpSessionId: key.acpSessionId,
         cwd: '/repo',
       );
-      await _pump();
+      await pumpAcpEventLoop();
     }
+
+    // The bridge says that the other device's turn is over.
+    Future<void> peerTurnEnds(AcpSessionKey key) async {
+      turnsInFlight = 0;
+      await _until(() => stateOf(key).promptStatus == AcpPromptStatus.idle);
+      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+    }
+
+    // Joins an Antigravity chat whose turn already runs.
+    Future<AcpSessionKey> reconnectMidTurn(
+      String bridgeId,
+      String sessionId, {
+      AcpPermissionPolicy policy = AcpPermissionPolicy.yolo,
+    }) async {
+      connector
+        ..sharesAttach = true
+        ..availableBridges.add(bridgeId);
+      turnsInFlight = 1;
+      final result = await manager.reconnectSession(
+        hostId: 1,
+        providerId: AcpBuiltinProviderIds.antigravity,
+        bridgeId: bridgeId,
+        acpSessionId: sessionId,
+        cwd: '/repo',
+        permissionPolicy: policy,
+      );
+      await pumpAcpEventLoop();
+      return (result as AcpSessionLaunchStarted).key;
+    }
+
+    Map<String, Object?> modelOption(String current) => {
+      'id': 'model',
+      'name': 'Model',
+      'category': 'model',
+      'type': 'select',
+      'currentValue': current,
+      'options': [
+        {'value': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
+        {'value': 'claude-opus-4', 'name': 'Claude Opus 4'},
+      ],
+    };
+
+    Map<String, Object?> models(String current) => {
+      'currentModelId': current,
+      'availableModels': [
+        {'modelId': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
+        {'modelId': 'claude-opus-4', 'name': 'Claude Opus 4'},
+      ],
+    };
 
     List<AcpMessageEntry> userMessages(AcpSessionKey key) => [
       for (final entry in stateOf(
@@ -181,7 +198,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       final key = await start();
       turnsInFlight = 1;
       peerPrompt(key, 'from the phone');
-      await _pump();
+      await pumpAcpEventLoop();
 
       final shown = stateOf(key).timeline.entries
           .whereType<AcpMessageEntry>()
@@ -196,9 +213,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
 
       // No response for that request arrives here; the bridge says when
       // the turn is over.
-      turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
-      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+      await peerTurnEnds(key);
     });
 
     test('a prompt too large to announce shows nothing, and the chat is '
@@ -210,13 +225,11 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         'requestId': 'prompt-phone',
         'prompt': const <Object?>[],
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).timeline.entries, isEmpty);
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
-      turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
-      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+      await peerTurnEnds(key);
     });
 
     test("another chat's turn on the same bridge does not keep this one "
@@ -235,9 +248,9 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       final key = await start();
       final wire = wireOf(key);
       final sent = manager.prompt(key, const [AcpTextContent('start')]);
-      await _pump();
+      await pumpAcpEventLoop();
       peerPrompt(key, 'and also this');
-      await _pump();
+      await pumpAcpEventLoop();
       // The agent names the first prompt only now, after the other arrived.
       wire.notify('session/update', {
         'sessionId': key.acpSessionId,
@@ -249,7 +262,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
           ],
         },
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(userMessages(key), hasLength(2));
 
       wire.reply(promptIds.single, const {'stopReason': 'end_turn'});
@@ -261,7 +274,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       turnsInFlight = 1;
       peerPrompt(key, 'kept', requestId: 'steer-1');
       peerPrompt(key, 'declined', requestId: 'steer-2');
-      await _pump();
+      await pumpAcpEventLoop();
       expect(userMessages(key), hasLength(2));
 
       // The other device sends it again later, as a prompt of its own.
@@ -269,7 +282,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         'sessionId': key.acpSessionId,
         'requestId': 'steer-2',
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(
         userMessages(key).single.content
             .whereType<AcpTextContent>()
@@ -305,7 +318,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
           {'type': 'text', 'text': 'not for this chat'},
         ],
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).timeline.entries, isEmpty);
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
@@ -315,19 +328,17 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       final key = await start();
       final wire = wireOf(key);
       final sent = manager.prompt(key, const [AcpTextContent('start')]);
-      await _pump();
+      await pumpAcpEventLoop();
       // The other device stops this turn and starts its own.
       turnsInFlight = 1;
       peerPrompt(key, 'do this instead');
-      await _pump();
+      await pumpAcpEventLoop();
       wire.reply(promptIds.single, const {'stopReason': 'cancelled'});
       await sent;
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
-      turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
-      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+      await peerTurnEnds(key);
     });
 
     test("another device's steer of this one's turn ends with that "
@@ -335,9 +346,9 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       final key = await start();
       final wire = wireOf(key);
       final sent = manager.prompt(key, const [AcpTextContent('start')]);
-      await _pump();
+      await pumpAcpEventLoop();
       peerPrompt(key, 'and also this');
-      await _pump();
+      await pumpAcpEventLoop();
       expect(
         stateOf(key).timeline.entries.whereType<AcpMessageEntry>(),
         hasLength(2),
@@ -345,7 +356,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
 
       wire.reply(promptIds.single, const {'stopReason': 'end_turn'});
       await sent;
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
       expect(stateOf(key).lastStopReason, AcpStopReason.endTurn);
     });
@@ -355,14 +366,14 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       final key = await start();
       final wire = wireOf(key);
       final first = manager.prompt(key, const [AcpTextContent('start')]);
-      await _pump();
+      await pumpAcpEventLoop();
       final second = manager.prompt(key, const [AcpTextContent('next')]);
-      await _pump();
+      await pumpAcpEventLoop();
       expect(promptIds, hasLength(1));
       // The other device stops this turn and starts its own.
       turnsInFlight = 1;
       peerPrompt(key, 'do this instead');
-      await _pump();
+      await pumpAcpEventLoop();
       wire.reply(promptIds.single, const {'stopReason': 'cancelled'});
       await first;
       await Future<void>.delayed(const Duration(milliseconds: 30));
@@ -374,7 +385,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       expect(promptIds, hasLength(2));
       wire.reply(promptIds.last, const {'stopReason': 'end_turn'});
       await second;
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
     });
 
@@ -383,13 +394,13 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       final key = await start();
       final wire = wireOf(key);
       final first = manager.prompt(key, const [AcpTextContent('start')]);
-      await _pump();
+      await pumpAcpEventLoop();
       final second = manager.prompt(key, const [AcpTextContent('next')]);
       peerPrompt(key, 'and also this');
-      await _pump();
+      await pumpAcpEventLoop();
       wire.reply(promptIds.single, const {'stopReason': 'end_turn'});
       await first;
-      await _pump();
+      await pumpAcpEventLoop();
       expect(promptIds, hasLength(2));
       wire.reply(promptIds.last, const {'stopReason': 'end_turn'});
       await second;
@@ -400,21 +411,19 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       final key = await start();
       final wire = wireOf(key);
       final sent = manager.prompt(key, const [AcpTextContent('start')]);
-      await _pump();
+      await pumpAcpEventLoop();
       turnsInFlight = 1;
       peerPrompt(key, 'do this instead');
-      await _pump();
+      await pumpAcpEventLoop();
       statusReadsFail = true;
       wire.reply(promptIds.single, const {'stopReason': 'cancelled'});
       await sent;
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
       // Asked again until it answers.
       statusReadsFail = false;
-      turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
-      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+      await peerTurnEnds(key);
     });
 
     test('a prompt another device sent while this one loaded the '
@@ -435,9 +444,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       );
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
-      turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
-      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+      await peerTurnEnds(key);
     });
 
     test('a prompt the loaded conversation already has is not shown '
@@ -461,9 +468,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       // The turn it started still runs.
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
-      turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
-      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+      await peerTurnEnds(key);
     });
 
     test('a prompt sent after the conversation loaded shows, though the '
@@ -486,9 +491,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       expect(userMessages(key), hasLength(2));
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
 
-      turnsInFlight = 0;
-      await Future<void>.delayed(const Duration(milliseconds: 60));
-      expect(stateOf(key).promptStatus, AcpPromptStatus.idle);
+      await peerTurnEnds(key);
     });
 
     test('a permission another device answered is dropped '
@@ -496,11 +499,11 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       final key = await start();
       final wire = wireOf(key)
         ..requestPermission(key.acpSessionId, id: 'permission-1');
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).pendingPermissions, hasLength(1));
 
       wire.notify(kAcpPeerRequestResolvedMethod, {'requestId': 'permission-1'});
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).pendingPermissions, isEmpty);
       // The bridge already has the other device's answer.
       expect(wire.responses.containsKey('permission-1'), isFalse);
@@ -510,10 +513,6 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         'primed bridge session setup without calling session/load', () async {
       const bridgeId = 'bridge-mcp-antigravity';
       const sessionId = 'agy-session-1';
-      connector
-        ..sharesAttach = true
-        ..availableBridges.add(bridgeId);
-      turnsInFlight = 1;
       onInitialize = (wire) {
         // A stale retained config_option_update arrives right before the
         // authoritative monkeyssh/session/setup in the same synchronous burst;
@@ -523,19 +522,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
             'sessionId': sessionId,
             'update': {
               'sessionUpdate': 'config_option_update',
-              'configOptions': [
-                {
-                  'id': 'model',
-                  'name': 'Model',
-                  'category': 'model',
-                  'type': 'select',
-                  'currentValue': 'claude-opus-4',
-                  'options': [
-                    {'value': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
-                    {'value': 'claude-opus-4', 'name': 'Claude Opus 4'},
-                  ],
-                },
-              ],
+              'configOptions': [modelOption('claude-opus-4')],
             },
           })
           ..notify(kAcpBridgeSessionSetupMethod, {
@@ -547,25 +534,9 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
                 {'id': 'plan', 'name': 'Plan'},
               ],
             },
-            'models': {
-              'currentModelId': 'gemini-3-pro',
-              'availableModels': [
-                {'modelId': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
-                {'modelId': 'claude-opus-4', 'name': 'Claude Opus 4'},
-              ],
-            },
+            'models': models('gemini-3-pro'),
             'configOptions': [
-              {
-                'id': 'model',
-                'name': 'Model',
-                'category': 'model',
-                'type': 'select',
-                'currentValue': 'gemini-3-pro',
-                'options': [
-                  {'value': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
-                  {'value': 'claude-opus-4', 'name': 'Claude Opus 4'},
-                ],
-              },
+              modelOption('gemini-3-pro'),
               {
                 'id': 'approval_mode',
                 'name': 'Approval',
@@ -584,17 +555,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
           });
       };
 
-      final result = await manager.reconnectSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.antigravity,
-        bridgeId: bridgeId,
-        acpSessionId: sessionId,
-        cwd: '/repo',
-        permissionPolicy: AcpPermissionPolicy.yolo,
-      );
-      await _pump();
-
-      final key = (result as AcpSessionLaunchStarted).key;
+      final key = await reconnectMidTurn(bridgeId, sessionId);
       final session = stateOf(key);
       expect(wireOf(key).methods, isNot(contains('session/load')));
       expect(session.modelState?.currentModelId, 'gemini-3-pro');
@@ -618,28 +579,10 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       // Live setup updates from peer option changes stay in sync.
       wireOf(key).notify(kAcpBridgeSessionSetupMethod, {
         'sessionId': sessionId,
-        'models': {
-          'currentModelId': 'claude-opus-4',
-          'availableModels': [
-            {'modelId': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
-            {'modelId': 'claude-opus-4', 'name': 'Claude Opus 4'},
-          ],
-        },
-        'configOptions': [
-          {
-            'id': 'model',
-            'name': 'Model',
-            'category': 'model',
-            'type': 'select',
-            'currentValue': 'claude-opus-4',
-            'options': [
-              {'value': 'gemini-3-pro', 'name': 'Gemini 3 Pro'},
-              {'value': 'claude-opus-4', 'name': 'Claude Opus 4'},
-            ],
-          },
-        ],
+        'models': models('claude-opus-4'),
+        'configOptions': [modelOption('claude-opus-4')],
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).modelState?.currentModelId, 'claude-opus-4');
 
       // Omitted configOptions preserves current options, whereas an explicit
@@ -650,14 +593,14 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
           {'name': 'help', 'description': 'Help'},
         ],
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).configOptions, hasLength(1));
 
       wireOf(key).notify(kAcpBridgeSessionSetupMethod, {
         'sessionId': sessionId,
         'configOptions': const <Object?>[],
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).configOptions, isEmpty);
       turnsInFlight = 0;
     });
@@ -666,25 +609,11 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         'requests replayed during initialize', () async {
       const bridgeId = 'bridge-mcp-yolo';
       const sessionId = 'agy-yolo-1';
-      connector
-        ..sharesAttach = true
-        ..availableBridges.add(bridgeId);
-      turnsInFlight = 1;
       onInitialize = (wire) {
         wire.requestPermission(sessionId, id: 'perm-during-init');
       };
 
-      final result = await manager.reconnectSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.antigravity,
-        bridgeId: bridgeId,
-        acpSessionId: sessionId,
-        cwd: '/repo',
-        permissionPolicy: AcpPermissionPolicy.yolo,
-      );
-      await _pump();
-
-      final key = (result as AcpSessionLaunchStarted).key;
+      final key = await reconnectMidTurn(bridgeId, sessionId);
       expect(stateOf(key).pendingPermissions, isEmpty);
       final response = wireOf(key).responses['perm-during-init'];
       expect(response, isNotNull);
@@ -702,10 +631,6 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         const rootSessionId = 'agy-root-1';
         const inheritedChildId = 'agy-child-inherited';
         const askChildId = 'agy-child-ask';
-        connector
-          ..sharesAttach = true
-          ..availableBridges.add(bridgeId);
-        turnsInFlight = 1;
         onInitialize = (wire) {
           wire
             ..notify('session/update', {
@@ -731,21 +656,11 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
             });
         };
 
-        final result = await manager.reconnectSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.antigravity,
-          bridgeId: bridgeId,
-          acpSessionId: rootSessionId,
-          cwd: '/repo',
-          permissionPolicy: AcpPermissionPolicy.yolo,
-        );
-        await _pump();
-
-        final key = (result as AcpSessionLaunchStarted).key;
+        final key = await reconnectMidTurn(bridgeId, rootSessionId);
         final wire = wireOf(key)
           ..requestPermission(inheritedChildId, id: 'perm-child-inherited')
           ..requestPermission(askChildId, id: 'perm-child-ask');
-        await _pump();
+        await pumpAcpEventLoop();
 
         // Inherited child auto-approved under parent YOLO policy.
         expect(wire.responses.containsKey('perm-child-inherited'), isTrue);
@@ -768,7 +683,7 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         cwd: '/repo',
         permissionPolicy: AcpPermissionPolicy.yolo,
       );
-      await _pump();
+      await pumpAcpEventLoop();
       final key = (result as AcpSessionLaunchStarted).key;
       expect(stateOf(key).permissionPolicy, AcpPermissionPolicy.yolo);
 
@@ -783,11 +698,11 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
         cwd: '/repo',
         permissionPolicy: AcpPermissionPolicy.yolo,
       );
-      await _pump();
+      await pumpAcpEventLoop();
 
       wireOf(key)
           .requestPermission(key.acpSessionId, id: 'perm-after-reconnect');
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).pendingPermissions, isEmpty);
       expect(wireOf(key).responses.containsKey('perm-after-reconnect'), isTrue);
     });
@@ -798,15 +713,12 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
       () async {
         const bridgeId = 'bridge-mcp-auto-edits';
         const sessionId = 'agy-auto-edits-1';
-        final gatedFs = _GatedRemoteFileSystem();
-        connector
-          ..sharesAttach = true
-          ..availableBridges.add(bridgeId)
-          ..capabilityBinding = AcpHostCapabilityBinding(
-            fileSystem: gatedFs,
-            terminalExecutor: _NoopTerminalExecutor(),
-          );
-        turnsInFlight = 1;
+        final gate = Completer<void>();
+        final gatedFs = MemoryAcpFileSystem()..writeCanonicalGate = gate.future;
+        connector.capabilityBinding = AcpHostCapabilityBinding(
+          fileSystem: gatedFs,
+          terminalExecutor: NoAcpTerminals(),
+        );
         onInitialize = (wire) {
           wire.request('perm-edit-in-flight', 'session/request_permission', {
             'sessionId': sessionId,
@@ -824,21 +736,17 @@ void registerDomainServicesAcpSessionManagerSharedAttachTests() {
           });
         };
 
-        final result = await manager.reconnectSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.antigravity,
-          bridgeId: bridgeId,
-          acpSessionId: sessionId,
-          cwd: '/repo',
-          permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
+        final key = await reconnectMidTurn(
+          bridgeId,
+          sessionId,
+          policy: AcpPermissionPolicy.autoAcceptEdits,
         );
-        await gatedFs.canonicalizeStarted.future;
+        await gatedFs.writeCanonicalStarted.future;
         // initialize (and post-initialize _syncPermissionPolicies) has already
         // finished; now let the in-flight SFTP canonicalization resolve.
-        gatedFs.canonicalizeGate.complete();
-        await _pump();
+        gate.complete();
+        await pumpAcpEventLoop();
 
-        final key = (result as AcpSessionLaunchStarted).key;
         expect(stateOf(key).pendingPermissions, isEmpty);
         final response = wireOf(key).responses['perm-edit-in-flight'];
         expect(response, isNotNull);

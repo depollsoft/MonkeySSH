@@ -66,6 +66,39 @@ List<Map<String, Object?>> _applyOptionChange(
       option,
 ];
 
+/// Answers a `session/set_config_option` request with [options] after the
+/// change that [params] ask for.
+bool _replyWithChange(
+  FakeAcpTransport transport,
+  Object id,
+  List<Map<String, Object?>> options,
+  Map<String, Object?> params,
+) {
+  transport.reply(id, {
+    'configOptions': _applyOptionChange(
+      options,
+      params['configId']! as String,
+      params['value']!,
+    ),
+  });
+  return true;
+}
+
+const _optionsWithSandbox = <Map<String, Object?>>[
+  ..._defaultConfigOptions,
+  {
+    'id': 'sandbox',
+    'name': 'Sandbox',
+    'category': 'permissions',
+    'type': 'select',
+    'currentValue': 'yolo',
+    'options': [
+      {'value': 'ask', 'name': 'Ask'},
+      {'value': 'yolo', 'name': 'YOLO'},
+    ],
+  },
+];
+
 void main() {
   group('AcpAgentConfigPreferences', () {
     test('round-trips JSON and ignores malformed values', () {
@@ -390,6 +423,24 @@ void main() {
       addTearDown(manager.dispose);
       return manager;
     }
+
+    FakeAcpBridgeConnector buildConnector({
+      required FutureOr<bool> Function(
+        FakeAcpTransport transport,
+        Object id,
+        String method,
+        Map<String, Object?> params,
+      )
+      onRequest,
+      Map<String, Object?> agentCapabilities = const {'loadSession': true},
+    }) => FakeAcpBridgeConnector(
+      workingDirectoryResolver: (_, _, {required trustAbsolute}) async =>
+          '/home/test',
+      transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+        agentCapabilities: agentCapabilities,
+        onRequest: onRequest,
+      ),
+    );
 
     Future<AcpSessionKey> startNew(
       AcpSessionManager manager, {
@@ -742,40 +793,34 @@ void main() {
         final releaseNew = Completer<void>();
         final promptSent = Completer<void>();
 
-        final connector = FakeAcpBridgeConnector(
-          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-              '/home/test',
-          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-            onRequest: (transport, id, method, params) async {
-              if (method == 'session/new') {
-                await releaseNew.future;
-                order.add('session/new');
-                transport.reply(id, {
-                  'sessionId': 's-1',
-                  'configOptions': _defaultConfigOptions,
-                });
-                return true;
-              }
-              if (method == 'session/set_config_option') {
-                order.add('set:${params['configId']}=${params['value']}');
-                transport.reply(id, {
-                  'configOptions': _applyOptionChange(
-                    _defaultConfigOptions,
-                    params['configId']! as String,
-                    params['value']!,
-                  ),
-                });
-                return true;
-              }
-              if (method == 'session/prompt') {
-                order.add('session/prompt');
-                transport.reply(id, {'stopReason': 'end_turn'});
-                if (!promptSent.isCompleted) promptSent.complete();
-                return true;
-              }
-              return false;
-            },
-          ),
+        final connector = buildConnector(
+          onRequest: (transport, id, method, params) async {
+            if (method == 'session/new') {
+              await releaseNew.future;
+              order.add('session/new');
+              transport.reply(id, {
+                'sessionId': 's-1',
+                'configOptions': _defaultConfigOptions,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              order.add('set:${params['configId']}=${params['value']}');
+              return _replyWithChange(
+                transport,
+                id,
+                _defaultConfigOptions,
+                params,
+              );
+            }
+            if (method == 'session/prompt') {
+              order.add('session/prompt');
+              transport.reply(id, {'stopReason': 'end_turn'});
+              if (!promptSent.isCompleted) promptSent.complete();
+              return true;
+            }
+            return false;
+          },
         );
         final manager = buildManager(connector);
 
@@ -811,37 +856,31 @@ void main() {
       );
       final attempted = <String>[];
 
-      final connector = FakeAcpBridgeConnector(
-        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-            '/home/test',
-        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-          onRequest: (transport, id, method, params) {
-            if (method == 'session/new') {
-              transport.reply(id, {
-                'sessionId': 's-1',
-                'configOptions': _defaultConfigOptions,
-              });
+      final connector = buildConnector(
+        onRequest: (transport, id, method, params) {
+          if (method == 'session/new') {
+            transport.reply(id, {
+              'sessionId': 's-1',
+              'configOptions': _defaultConfigOptions,
+            });
+            return true;
+          }
+          if (method == 'session/set_config_option') {
+            final configId = params['configId']! as String;
+            attempted.add(configId);
+            if (configId == 'effort') {
+              transport.replyError(id, -32602, 'Invalid effort');
               return true;
             }
-            if (method == 'session/set_config_option') {
-              final configId = params['configId']! as String;
-              attempted.add(configId);
-              if (configId == 'effort') {
-                transport.replyError(id, -32602, 'Invalid effort');
-                return true;
-              }
-              transport.reply(id, {
-                'configOptions': _applyOptionChange(
-                  _defaultConfigOptions,
-                  configId,
-                  params['value']!,
-                ),
-              });
-              return true;
-            }
-            return false;
-          },
-        ),
+            return _replyWithChange(
+              transport,
+              id,
+              _defaultConfigOptions,
+              params,
+            );
+          }
+          return false;
+        },
       );
       final manager = buildManager(connector);
       final key = await startNew(manager);
@@ -865,30 +904,26 @@ void main() {
         AcpBuiltinProviderIds.claudeAgent,
         const {'effort': 'high', 'model': 'opus', 'stale': 'gone'},
       );
-      final connector = FakeAcpBridgeConnector(
-        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-            '/home/test',
-        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-          agentCapabilities: const {
-            'loadSession': true,
-            'sessionCapabilities': {'options': <String, Object?>{}},
-          },
-          onRequest: (transport, id, method, params) {
-            if (method == 'session/new') {
-              // Applies model + effort, ignores stale.
-              transport.reply(id, {
-                'sessionId': 's-1',
-                'configOptions': [
-                  {..._defaultConfigOptions[0], 'currentValue': 'low'},
-                  {..._defaultConfigOptions[1], 'currentValue': 'opus'},
-                  _defaultConfigOptions[2],
-                ],
-              });
-              return true;
-            }
-            return false;
-          },
-        ),
+      final connector = buildConnector(
+        agentCapabilities: const {
+          'loadSession': true,
+          'sessionCapabilities': {'options': <String, Object?>{}},
+        },
+        onRequest: (transport, id, method, params) {
+          if (method == 'session/new') {
+            // Applies model + effort, ignores stale.
+            transport.reply(id, {
+              'sessionId': 's-1',
+              'configOptions': [
+                {..._defaultConfigOptions[0], 'currentValue': 'low'},
+                {..._defaultConfigOptions[1], 'currentValue': 'opus'},
+                _defaultConfigOptions[2],
+              ],
+            });
+            return true;
+          }
+          return false;
+        },
       );
       final manager = buildManager(connector);
       final key = await startNew(
@@ -914,44 +949,40 @@ void main() {
     test('remembers and restores legacy setModel and setMode', () async {
       final legacyCalls = <(String method, String sessionId, String value)>[];
       var nextSession = 0;
-      final connector = FakeAcpBridgeConnector(
-        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-            '/home/test',
-        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-          onRequest: (transport, id, method, params) {
-            if (method == 'session/new') {
-              transport.reply(id, {
-                'sessionId': 'legacy-${++nextSession}',
-                'models': {
-                  'currentModelId': 'gpt-5',
-                  'availableModels': [
-                    {'modelId': 'gpt-5', 'name': 'GPT-5'},
-                    {'modelId': 'gpt-5-codex', 'name': 'GPT-5 Codex'},
-                  ],
-                },
-                'modes': {
-                  'currentModeId': 'medium',
-                  'availableModes': [
-                    {'id': 'low', 'name': 'Low'},
-                    {'id': 'medium', 'name': 'Medium'},
-                    {'id': 'high', 'name': 'High'},
-                  ],
-                },
-              });
-              return true;
-            }
-            if (method == 'session/set_model' || method == 'session/set_mode') {
-              legacyCalls.add((
-                method,
-                params['sessionId']! as String,
-                (params['modelId'] ?? params['modeId'])! as String,
-              ));
-              transport.reply(id, const <String, Object?>{});
-              return true;
-            }
-            return false;
-          },
-        ),
+      final connector = buildConnector(
+        onRequest: (transport, id, method, params) {
+          if (method == 'session/new') {
+            transport.reply(id, {
+              'sessionId': 'legacy-${++nextSession}',
+              'models': {
+                'currentModelId': 'gpt-5',
+                'availableModels': [
+                  {'modelId': 'gpt-5', 'name': 'GPT-5'},
+                  {'modelId': 'gpt-5-codex', 'name': 'GPT-5 Codex'},
+                ],
+              },
+              'modes': {
+                'currentModeId': 'medium',
+                'availableModes': [
+                  {'id': 'low', 'name': 'Low'},
+                  {'id': 'medium', 'name': 'Medium'},
+                  {'id': 'high', 'name': 'High'},
+                ],
+              },
+            });
+            return true;
+          }
+          if (method == 'session/set_model' || method == 'session/set_mode') {
+            legacyCalls.add((
+              method,
+              params['sessionId']! as String,
+              (params['modelId'] ?? params['modeId'])! as String,
+            ));
+            transport.reply(id, const <String, Object?>{});
+            return true;
+          }
+          return false;
+        },
       );
       final manager = buildManager(connector);
 
@@ -986,34 +1017,30 @@ void main() {
           const {'model': 'opus', 'effort': 'high'},
         );
         final setCalls = <String>[];
-        final connector = FakeAcpBridgeConnector(
-          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-              '/home/test',
-          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-            agentCapabilities: const {
-              'loadSession': true,
-              'sessionCapabilities': {'fork': <String, Object?>{}},
-            },
-            onRequest: (transport, id, method, params) {
-              if (method == 'session/load') {
-                transport.reply(id, {'configOptions': _defaultConfigOptions});
-                return true;
-              }
-              if (method == 'session/fork') {
-                transport.reply(id, {
-                  'sessionId': 'forked-1',
-                  'configOptions': _defaultConfigOptions,
-                });
-                return true;
-              }
-              if (method == 'session/set_config_option') {
-                setCalls.add(params['configId']! as String);
-                transport.reply(id, {'configOptions': _defaultConfigOptions});
-                return true;
-              }
-              return false;
-            },
-          ),
+        final connector = buildConnector(
+          agentCapabilities: const {
+            'loadSession': true,
+            'sessionCapabilities': {'fork': <String, Object?>{}},
+          },
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/load') {
+              transport.reply(id, {'configOptions': _defaultConfigOptions});
+              return true;
+            }
+            if (method == 'session/fork') {
+              transport.reply(id, {
+                'sessionId': 'forked-1',
+                'configOptions': _defaultConfigOptions,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              setCalls.add(params['configId']! as String);
+              transport.reply(id, {'configOptions': _defaultConfigOptions});
+              return true;
+            }
+            return false;
+          },
         );
         final manager = buildManager(connector);
 
@@ -1033,18 +1060,17 @@ void main() {
       },
     );
 
-    test('flushes early config_option_update before restoring remembered config', () async {
-      await configStore.saveConfigOption(
-        1,
-        AcpBuiltinProviderIds.claudeAgent,
-        configId: 'model',
-        value: 'opus',
-      );
-      final setCalls = <(String, Object)>[];
-      final connector = FakeAcpBridgeConnector(
-        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-            '/home/test',
-        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+    test(
+      'flushes early config_option_update before restoring remembered config',
+      () async {
+        await configStore.saveConfigOption(
+          1,
+          AcpBuiltinProviderIds.claudeAgent,
+          configId: 'model',
+          value: 'opus',
+        );
+        final setCalls = <(String, Object)>[];
+        final connector = buildConnector(
           onRequest: (transport, id, method, params) {
             if (method == 'session/new') {
               // Emits config_option_update before/alongside session/new reply,
@@ -1064,53 +1090,47 @@ void main() {
               final configId = params['configId']! as String;
               final value = params['value']!;
               setCalls.add((configId, value));
-              transport.reply(id, {
-                'configOptions': _applyOptionChange(
-                  _defaultConfigOptions,
-                  configId,
-                  value,
-                ),
-              });
-              return true;
+              return _replyWithChange(
+                transport,
+                id,
+                _defaultConfigOptions,
+                params,
+              );
             }
             return false;
           },
-        ),
-      );
-      final manager = buildManager(connector);
+        );
+        final manager = buildManager(connector);
 
-      final key = await startNew(manager);
-      expect(setCalls, [('model', 'opus')]);
-      final model =
-          manager.state
-                  .byKeyValue(key.value)!
-                  .configOptions
-                  .firstWhere((o) => o.id == 'model')
-              as AcpSelectConfigOption;
-      expect(model.currentValue, 'opus');
-    });
+        final key = await startNew(manager);
+        expect(setCalls, [('model', 'opus')]);
+        final model =
+            manager.state
+                    .byKeyValue(key.value)!
+                    .configOptions
+                    .firstWhere((o) => o.id == 'model')
+                as AcpSelectConfigOption;
+        expect(model.currentValue, 'opus');
+      },
+    );
 
     test('does not remember a config option the idle agent refused', () async {
-      final connector = FakeAcpBridgeConnector(
-        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-            '/home/test',
-        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-          onRequest: (transport, id, method, params) {
-            if (method == 'session/new') {
-              transport.reply(id, {
-                'sessionId': 's-1',
-                'configOptions': _defaultConfigOptions,
-              });
-              return true;
-            }
-            if (method == 'session/set_config_option') {
-              // Agent keeps sonnet instead of opus while idle.
-              transport.reply(id, {'configOptions': _defaultConfigOptions});
-              return true;
-            }
-            return false;
-          },
-        ),
+      final connector = buildConnector(
+        onRequest: (transport, id, method, params) {
+          if (method == 'session/new') {
+            transport.reply(id, {
+              'sessionId': 's-1',
+              'configOptions': _defaultConfigOptions,
+            });
+            return true;
+          }
+          if (method == 'session/set_config_option') {
+            // Agent keeps sonnet instead of opus while idle.
+            transport.reply(id, {'configOptions': _defaultConfigOptions});
+            return true;
+          }
+          return false;
+        },
       );
       final manager = buildManager(connector);
       final key = await startNew(manager);
@@ -1127,18 +1147,14 @@ void main() {
       'host YOLO mode or explicit overrides',
       () async {
         var nextSession = 0;
-        final connector = FakeAcpBridgeConnector(
-          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-              '/home/test',
-          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-            onRequest: (transport, id, method, params) {
-              if (method == 'session/new') {
-                transport.reply(id, {'sessionId': 'perm-${++nextSession}'});
-                return true;
-              }
-              return false;
-            },
-          ),
+        final connector = buildConnector(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {'sessionId': 'perm-${++nextSession}'});
+              return true;
+            }
+            return false;
+          },
         );
         final manager = buildManager(connector);
 
@@ -1217,34 +1233,28 @@ void main() {
 
       final postNewCalls = <(String configId, Object value)>[];
       var nextSession = 0;
-      final connector = FakeAcpBridgeConnector(
-        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-            '/home/test',
-        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-          onRequest: (transport, id, method, params) {
-            if (method == 'session/new') {
-              transport.reply(id, {
-                'sessionId': 's-${++nextSession}',
-                'configOptions': optionsWithPermission,
-              });
-              return true;
-            }
-            if (method == 'session/set_config_option') {
-              final configId = params['configId']! as String;
-              final value = params['value']!;
-              postNewCalls.add((configId, value));
-              transport.reply(id, {
-                'configOptions': _applyOptionChange(
-                  optionsWithPermission,
-                  configId,
-                  value,
-                ),
-              });
-              return true;
-            }
-            return false;
-          },
-        ),
+      final connector = buildConnector(
+        onRequest: (transport, id, method, params) {
+          if (method == 'session/new') {
+            transport.reply(id, {
+              'sessionId': 's-${++nextSession}',
+              'configOptions': optionsWithPermission,
+            });
+            return true;
+          }
+          if (method == 'session/set_config_option') {
+            final configId = params['configId']! as String;
+            final value = params['value']!;
+            postNewCalls.add((configId, value));
+            return _replyWithChange(
+              transport,
+              id,
+              optionsWithPermission,
+              params,
+            );
+          }
+          return false;
+        },
       );
       final manager = buildManager(connector);
 
@@ -1266,45 +1276,27 @@ void main() {
       // Same behavior on agents advertising session/options, including a
       // permission option whose ID ('sandbox') does not contain 'permission'
       // but whose category is 'permissions'.
-      const optionsWithSandbox = <Map<String, Object?>>[
-        ..._defaultConfigOptions,
-        {
-          'id': 'sandbox',
-          'name': 'Sandbox',
-          'category': 'permissions',
-          'type': 'select',
-          'currentValue': 'yolo',
-          'options': [
-            {'value': 'ask', 'name': 'Ask'},
-            {'value': 'yolo', 'name': 'YOLO'},
-          ],
-        },
-      ];
       await configStore.saveConfigOptions(
         1,
         AcpBuiltinProviderIds.claudeAgent,
         const {'model': 'opus', 'sandbox': 'ask'},
         permissionOptionIds: const {'sandbox'},
       );
-      final optionsConnector = FakeAcpBridgeConnector(
-        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-            '/home/test',
-        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-          agentCapabilities: const {
-            'loadSession': true,
-            'sessionCapabilities': {'options': <String, Object?>{}},
-          },
-          onRequest: (transport, id, method, params) {
-            if (method == 'session/new') {
-              transport.reply(id, {
-                'sessionId': 'opt-${++nextSession}',
-                'configOptions': optionsWithSandbox,
-              });
-              return true;
-            }
-            return false;
-          },
-        ),
+      final optionsConnector = buildConnector(
+        agentCapabilities: const {
+          'loadSession': true,
+          'sessionCapabilities': {'options': <String, Object?>{}},
+        },
+        onRequest: (transport, id, method, params) {
+          if (method == 'session/new') {
+            transport.reply(id, {
+              'sessionId': 'opt-${++nextSession}',
+              'configOptions': _optionsWithSandbox,
+            });
+            return true;
+          }
+          return false;
+        },
       );
       final optionsManager = buildManager(optionsConnector);
       final yoloKey = await startNew(
@@ -1342,31 +1334,27 @@ void main() {
         value: 'opus',
       );
       var failNext = true;
-      final connector = FakeAcpBridgeConnector(
-        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-            '/home/test',
-        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-          agentCapabilities: const {
-            'loadSession': true,
-            'sessionCapabilities': {'options': <String, Object?>{}},
-          },
-          onRequest: (transport, id, method, params) {
-            if (method == 'session/new') {
-              if (failNext) {
-                failNext = false;
-                transport.replyError(id, -32000, 'auth required');
-                return true;
-              }
-              // Confirms model reset to default 'sonnet', ignores 'fast'.
-              transport.reply(id, {
-                'sessionId': 's-confirmed',
-                'configOptions': _defaultConfigOptions,
-              });
+      final connector = buildConnector(
+        agentCapabilities: const {
+          'loadSession': true,
+          'sessionCapabilities': {'options': <String, Object?>{}},
+        },
+        onRequest: (transport, id, method, params) {
+          if (method == 'session/new') {
+            if (failNext) {
+              failNext = false;
+              transport.replyError(id, -32000, 'auth required');
               return true;
             }
-            return false;
-          },
-        ),
+            // Confirms model reset to default 'sonnet', ignores 'fast'.
+            transport.reply(id, {
+              'sessionId': 's-confirmed',
+              'configOptions': _defaultConfigOptions,
+            });
+            return true;
+          }
+          return false;
+        },
       );
       final manager = buildManager(connector);
 
@@ -1404,35 +1392,31 @@ void main() {
 
     test('does not save empty setConfigOption reply when authoritative update '
         'kept the old value', () async {
-      final connector = FakeAcpBridgeConnector(
-        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-            '/home/test',
-        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-          onRequest: (transport, id, method, params) {
-            if (method == 'session/new') {
-              transport.reply(id, {
+      final connector = buildConnector(
+        onRequest: (transport, id, method, params) {
+          if (method == 'session/new') {
+            transport.reply(id, {
+              'sessionId': 's-empty-reply',
+              'configOptions': _defaultConfigOptions,
+            });
+            return true;
+          }
+          if (method == 'session/set_config_option') {
+            // Agent emits authoritative update keeping 'sonnet' and sends
+            // an empty RPC reply.
+            transport
+              ..notify('session/update', {
                 'sessionId': 's-empty-reply',
-                'configOptions': _defaultConfigOptions,
-              });
-              return true;
-            }
-            if (method == 'session/set_config_option') {
-              // Agent emits authoritative update keeping 'sonnet' and sends
-              // an empty RPC reply.
-              transport
-                ..notify('session/update', {
-                  'sessionId': 's-empty-reply',
-                  'update': {
-                    'sessionUpdate': 'config_option_update',
-                    'configOptions': _defaultConfigOptions,
-                  },
-                })
-                ..reply(id, const <String, Object?>{});
-              return true;
-            }
-            return false;
-          },
-        ),
+                'update': {
+                  'sessionUpdate': 'config_option_update',
+                  'configOptions': _defaultConfigOptions,
+                },
+              })
+              ..reply(id, const <String, Object?>{});
+            return true;
+          }
+          return false;
+        },
       );
       final manager = buildManager(connector);
       final key = await startNew(manager);
@@ -1475,53 +1459,47 @@ void main() {
             ],
           },
         ];
-        final connector = FakeAcpBridgeConnector(
-          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-              '/home/test',
-          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-            onRequest: (transport, id, method, params) {
-              if (method == 'session/new') {
-                transport.reply(id, {
+        final connector = buildConnector(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'hybrid-1',
+                'models': {
+                  'currentModelId': 'gpt-5',
+                  'availableModels': [
+                    {'modelId': 'gpt-5', 'name': 'GPT-5'},
+                    {'modelId': 'gpt-5-pro', 'name': 'GPT-5 Pro'},
+                  ],
+                },
+                'configOptions': effortOptions(allowMax: false),
+              });
+              return true;
+            }
+            if (method == 'session/set_model') {
+              calls.add('set_model:${params['modelId']}');
+              transport
+                ..notify('session/update', {
                   'sessionId': 'hybrid-1',
-                  'models': {
-                    'currentModelId': 'gpt-5',
-                    'availableModels': [
-                      {'modelId': 'gpt-5', 'name': 'GPT-5'},
-                      {'modelId': 'gpt-5-pro', 'name': 'GPT-5 Pro'},
-                    ],
+                  'update': {
+                    'sessionUpdate': 'config_option_update',
+                    'configOptions': effortOptions(allowMax: true),
                   },
-                  'configOptions': effortOptions(allowMax: false),
-                });
-                return true;
-              }
-              if (method == 'session/set_model') {
-                calls.add('set_model:${params['modelId']}');
-                transport
-                  ..notify('session/update', {
-                    'sessionId': 'hybrid-1',
-                    'update': {
-                      'sessionUpdate': 'config_option_update',
-                      'configOptions': effortOptions(allowMax: true),
-                    },
-                  })
-                  ..reply(id, const <String, Object?>{});
-                return true;
-              }
-              if (method == 'session/set_config_option') {
-                calls.add(
-                  'set_config:${params['configId']}=${params['value']}',
-                );
-                transport.reply(id, {
-                  'configOptions': effortOptions(
-                    allowMax: true,
-                    current: params['value']! as String,
-                  ),
-                });
-                return true;
-              }
-              return false;
-            },
-          ),
+                })
+                ..reply(id, const <String, Object?>{});
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              calls.add('set_config:${params['configId']}=${params['value']}');
+              transport.reply(id, {
+                'configOptions': effortOptions(
+                  allowMax: true,
+                  current: params['value']! as String,
+                ),
+              });
+              return true;
+            }
+            return false;
+          },
         );
         final manager = buildManager(connector);
         await startNew(manager, providerId: AcpBuiltinProviderIds.codex);
@@ -1539,75 +1517,71 @@ void main() {
       );
       await configStore.saveLegacyMode(1, AcpBuiltinProviderIds.codex, 'high');
       var nextSession = 0;
-      final connector = FakeAcpBridgeConnector(
-        workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-            '/home/test',
-        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-          onRequest: (transport, id, method, params) {
-            if (method == 'session/new') {
-              if (++nextSession == 1) {
-                // Generic option has category 'mode' but is actually a
-                // permission selector: must NOT suppress legacy Plan mode.
-                transport.reply(id, {
-                  'sessionId': 'claude-mode',
-                  'configOptions': [
-                    {
-                      'id': 'approval_mode',
-                      'name': 'Approval',
-                      'category': 'mode',
-                      'type': 'select',
-                      'currentValue': 'ask',
-                      'options': [
-                        {'value': 'ask', 'name': 'Ask'},
-                        {'value': 'yolo', 'name': 'YOLO'},
-                      ],
-                    },
-                  ],
-                  'modes': {
-                    'currentModeId': 'build',
-                    'availableModes': [
-                      {'id': 'build', 'name': 'Build'},
-                      {'id': 'plan', 'name': 'Plan'},
+      final connector = buildConnector(
+        onRequest: (transport, id, method, params) {
+          if (method == 'session/new') {
+            if (++nextSession == 1) {
+              // Generic option has category 'mode' but is actually a
+              // permission selector: must NOT suppress legacy Plan mode.
+              transport.reply(id, {
+                'sessionId': 'claude-mode',
+                'configOptions': [
+                  {
+                    'id': 'approval_mode',
+                    'name': 'Approval',
+                    'category': 'mode',
+                    'type': 'select',
+                    'currentValue': 'ask',
+                    'options': [
+                      {'value': 'ask', 'name': 'Ask'},
+                      {'value': 'yolo', 'name': 'YOLO'},
                     ],
                   },
-                });
-              } else {
-                // Generic effort option MUST suppress legacy effort mode.
-                transport.reply(id, {
-                  'sessionId': 'codex-mode',
-                  'configOptions': [
-                    {
-                      'id': 'effort',
-                      'name': 'Effort',
-                      'category': 'thought_level',
-                      'type': 'select',
-                      'currentValue': 'medium',
-                      'options': [
-                        {'value': 'medium', 'name': 'Medium'},
-                        {'value': 'high', 'name': 'High'},
-                      ],
-                    },
+                ],
+                'modes': {
+                  'currentModeId': 'build',
+                  'availableModes': [
+                    {'id': 'build', 'name': 'Build'},
+                    {'id': 'plan', 'name': 'Plan'},
                   ],
-                  'modes': {
-                    'currentModeId': 'medium',
-                    'availableModes': [
-                      {'id': 'low', 'name': 'Low'},
-                      {'id': 'medium', 'name': 'Medium'},
-                      {'id': 'high', 'name': 'High'},
+                },
+              });
+            } else {
+              // Generic effort option MUST suppress legacy effort mode.
+              transport.reply(id, {
+                'sessionId': 'codex-mode',
+                'configOptions': [
+                  {
+                    'id': 'effort',
+                    'name': 'Effort',
+                    'category': 'thought_level',
+                    'type': 'select',
+                    'currentValue': 'medium',
+                    'options': [
+                      {'value': 'medium', 'name': 'Medium'},
+                      {'value': 'high', 'name': 'High'},
                     ],
                   },
-                });
-              }
-              return true;
+                ],
+                'modes': {
+                  'currentModeId': 'medium',
+                  'availableModes': [
+                    {'id': 'low', 'name': 'Low'},
+                    {'id': 'medium', 'name': 'Medium'},
+                    {'id': 'high', 'name': 'High'},
+                  ],
+                },
+              });
             }
-            if (method == 'session/set_mode') {
-              modeCalls.add('${params['sessionId']}:${params['modeId']}');
-              transport.reply(id, const <String, Object?>{});
-              return true;
-            }
-            return false;
-          },
-        ),
+            return true;
+          }
+          if (method == 'session/set_mode') {
+            modeCalls.add('${params['sessionId']}:${params['modeId']}');
+            transport.reply(id, const <String, Object?>{});
+            return true;
+          }
+          return false;
+        },
       );
       final manager = buildManager(connector);
       await startNew(manager);
@@ -1618,20 +1592,6 @@ void main() {
     test(
       'preserves host YOLO protection when restarting an empty session',
       () async {
-        const optionsWithSandbox = <Map<String, Object?>>[
-          ..._defaultConfigOptions,
-          {
-            'id': 'sandbox',
-            'name': 'Sandbox',
-            'category': 'permissions',
-            'type': 'select',
-            'currentValue': 'yolo',
-            'options': [
-              {'value': 'ask', 'name': 'Ask'},
-              {'value': 'yolo', 'name': 'YOLO'},
-            ],
-          },
-        ];
         await configStore.saveConfigOptions(
           1,
           AcpBuiltinProviderIds.claudeAgent,
@@ -1640,32 +1600,26 @@ void main() {
         );
         final setCalls = <String>[];
         var nextSession = 0;
-        final connector = FakeAcpBridgeConnector(
-          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-              '/home/test',
-          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-            onRequest: (transport, id, method, params) {
-              if (method == 'session/new') {
-                transport.reply(id, {
-                  'sessionId': 'restart-${++nextSession}',
-                  'configOptions': optionsWithSandbox,
-                });
-                return true;
-              }
-              if (method == 'session/set_config_option') {
-                setCalls.add('${params['configId']}=${params['value']}');
-                transport.reply(id, {
-                  'configOptions': _applyOptionChange(
-                    optionsWithSandbox,
-                    params['configId']! as String,
-                    params['value']!,
-                  ),
-                });
-                return true;
-              }
-              return false;
-            },
-          ),
+        final connector = buildConnector(
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              transport.reply(id, {
+                'sessionId': 'restart-${++nextSession}',
+                'configOptions': _optionsWithSandbox,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              setCalls.add('${params['configId']}=${params['value']}');
+              return _replyWithChange(
+                transport,
+                id,
+                _optionsWithSandbox,
+                params,
+              );
+            }
+            return false;
+          },
         );
         final manager = buildManager(connector);
         final key = await startNew(manager, autoApprovePermissions: true);
@@ -1704,48 +1658,42 @@ void main() {
         final setCalls = <String>[];
         final newPayloads = <Object?>[];
         var nextSession = 0;
-        final connector = FakeAcpBridgeConnector(
-          workingDirectoryResolver: (_, cwd, {required trustAbsolute}) async =>
-              '/home/test',
-          transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
-            agentCapabilities: const {
-              'loadSession': true,
-              'sessionCapabilities': {'options': <String, Object?>{}},
-            },
-            onRequest: (transport, id, method, params) {
-              if (method == 'session/new') {
-                newPayloads.add(params['configOptions']);
-                var opts = optionsWithoutCategory;
-                final sent = params['configOptions'];
-                if (sent is List) {
-                  for (final entry in sent.whereType<Map>()) {
-                    opts = _applyOptionChange(
-                      opts,
-                      entry['configId']! as String,
-                      entry['value']!,
-                    );
-                  }
+        final connector = buildConnector(
+          agentCapabilities: const {
+            'loadSession': true,
+            'sessionCapabilities': {'options': <String, Object?>{}},
+          },
+          onRequest: (transport, id, method, params) {
+            if (method == 'session/new') {
+              newPayloads.add(params['configOptions']);
+              var opts = optionsWithoutCategory;
+              final sent = params['configOptions'];
+              if (sent is List) {
+                for (final entry in sent.whereType<Map>()) {
+                  opts = _applyOptionChange(
+                    opts,
+                    entry['configId']! as String,
+                    entry['value']!,
+                  );
                 }
-                transport.reply(id, {
-                  'sessionId': 's-${++nextSession}',
-                  'configOptions': opts,
-                });
-                return true;
               }
-              if (method == 'session/set_config_option') {
-                setCalls.add('${params['configId']}=${params['value']}');
-                transport.reply(id, {
-                  'configOptions': _applyOptionChange(
-                    optionsWithoutCategory,
-                    params['configId']! as String,
-                    params['value']!,
-                  ),
-                });
-                return true;
-              }
-              return false;
-            },
-          ),
+              transport.reply(id, {
+                'sessionId': 's-${++nextSession}',
+                'configOptions': opts,
+              });
+              return true;
+            }
+            if (method == 'session/set_config_option') {
+              setCalls.add('${params['configId']}=${params['value']}');
+              return _replyWithChange(
+                transport,
+                id,
+                optionsWithoutCategory,
+                params,
+              );
+            }
+            return false;
+          },
         );
         final manager = buildManager(connector);
 

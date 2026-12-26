@@ -1,11 +1,11 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/presentation/widgets/acp_native_starting_view.dart';
 import 'package:monkeyssh/presentation/widgets/agent_tool_icon.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
+
+import '../helpers/view_size.dart';
 
 void registerAcpNativeStartingViewTests() {
   group('acp_native_starting_view', () {
@@ -43,10 +43,7 @@ void registerAcpNativeStartingViewTests() {
     testWidgets('updates to resume phase without overflowing a narrow phone', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(240, 480);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      useViewSize(tester, const Size(240, 480));
 
       await tester.pumpWidget(
         const MaterialApp(

@@ -25,7 +25,6 @@
 - Prior service/settings/Pro registration, telemetry allowlist, and navigation/layout regression coverage remains in the branch. The post-change navigator/layout checks were rerun for the expanded agent support.
 
 Native fixture entry point: `tool/usage_rings_feature_preview.dart`.
-Capture test: `integration_test/usage_rings_feature_test.dart`.
 Current PNGs: `/tmp/monkeymux-usage-rings-expanded/`, including `android-meter-states.png` and `ipad-extra-agent-states.png`. These are labeled sample-data fixtures using production components, not screenshots of authenticated account readings.
 
 ## Claude usage throttling follow-up

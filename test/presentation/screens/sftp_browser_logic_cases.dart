@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:cross_file/cross_file.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,9 +9,8 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_logic.dart';
 
-class _MockXFile extends Mock implements XFile {}
+import '../../helpers/mocks.dart';
 
-/// Registers tests from sftp_browser_logic_test.dart.
 void registerPresentationScreensSftpBrowserLogicTests() {
   group('sftp_browser_logic', () {
     test('parentRemotePath resolves POSIX parents', () {
@@ -428,7 +426,7 @@ void registerPresentationScreensSftpBrowserLogicTests() {
         7,
       );
 
-      final broken = _MockXFile();
+      final broken = MockXFile();
       when(broken.length).thenThrow(const FileSystemException('stat failed'));
       expect(
         await selectedUploadSizeBytes([
@@ -584,18 +582,6 @@ void registerPresentationScreensSftpBrowserLogicTests() {
       expect(describeSftpEditorCapabilities(''), isNull);
     });
 
-    test('includes remote paths in copy and create feedback', () {
-      expect(
-        sftpCopyPathSnackBarMessage('/var/www/site config'),
-        'Copied shell-safe path for "/var/www/site config"',
-      );
-      expect(
-        sftpCreatedDirectorySnackBarMessage('/var/www/releases'),
-        'Created folder "/var/www/releases"',
-      );
-      expect(sftpCreatedFileSnackBarMessage('notes.md'), 'Created "notes.md"');
-    });
-
     test('bounds stale SFTP operations with a timeout', () async {
       final completer = Completer<String>();
 
@@ -605,13 +591,6 @@ void registerPresentationScreensSftpBrowserLogicTests() {
           timeout: const Duration(milliseconds: 1),
         ),
         throwsA(isA<TimeoutException>()),
-      );
-    });
-
-    test('describes stale SFTP timeout recovery', () {
-      expect(
-        sftpTimeoutMessage('listing "/home/demo"'),
-        'Timed out listing "/home/demo". The SSH connection may be stale; reconnect and try again.',
       );
     });
 

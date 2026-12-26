@@ -2,7 +2,6 @@ import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 
 /// One diagnostics event with fields captured at logging time.
 class RecordedDiagnosticsEvent {
-  /// Creates a recorded event.
   const RecordedDiagnosticsEvent(
     this.level,
     this.category,
@@ -10,10 +9,8 @@ class RecordedDiagnosticsEvent {
     this.fields,
   );
 
-  /// Severity of the event.
   final DiagnosticsLogLevel level;
 
-  /// Event category.
   final String category;
 
   /// Event name.

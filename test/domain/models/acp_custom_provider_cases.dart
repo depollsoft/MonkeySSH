@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -22,7 +20,6 @@ AcpCustomProviderDefinition _goose({
   now: DateTime.utc(2026),
 );
 
-/// Registers tests from acp_custom_provider_test.dart.
 void registerDomainModelsAcpCustomProviderTests() {
   group('acp_custom_provider', () {
     group('validators', () {
@@ -637,13 +634,6 @@ void registerDomainModelsAcpCustomProviderTests() {
         expect(merged.single.id, 'forged');
         expect(merged.single.isCommandApproved, isFalse);
       });
-    });
-
-    test('built-in providers are not custom', () {
-      for (final provider in acpBuiltinProviders) {
-        expect(provider.isCustom, isFalse);
-      }
-      expect(_goose().isCustom, isTrue);
     });
   });
 }

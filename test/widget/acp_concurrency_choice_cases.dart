@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async' show Completer;
 
 import 'package:flutter_test/flutter_test.dart';
@@ -49,6 +47,8 @@ void registerAcpConcurrencyChoiceTests() {
       await tester.pumpAndSettle();
       expect(find.text('one native chat on free'), findsOneWidget);
       expect(find.text('Busy session'), findsOneWidget);
+      expect(find.text('Stop and continue free'), findsOneWidget);
+      expect(find.text('Unlock parallel native chats'), findsOneWidget);
 
       await tester.tap(find.text(buttonText));
       await tester.pumpAndSettle();
@@ -107,40 +107,8 @@ void registerAcpConcurrencyChoiceTests() {
     });
 
     testWidgets('offers both the stop and upgrade choices', (tester) async {
-      final blockingKey = fakeAcpKey(acpSessionId: 'blocking');
-      final managerState = AcpSessionManagerState(
-        sessions: [fakeAcpSession(key: blockingKey)],
-      );
-      AcpConcurrencyChoice? result;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Builder(
-              builder: (context) => ElevatedButton(
-                onPressed: () async {
-                  result = await showAcpConcurrencyChoice(
-                    context,
-                    decision: AcpConcurrencyRequiresChoice(
-                      blockingSessionKeys: [blockingKey.value],
-                    ),
-                    managerState: managerState,
-                  );
-                },
-                child: const Text('open'),
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.tap(find.text('open'));
-      await tester.pumpAndSettle();
-
-      expect(find.text('Stop and continue free'), findsOneWidget);
-      expect(find.text('Unlock parallel native chats'), findsOneWidget);
-
-      await tester.tap(find.text('Unlock parallel native chats'));
-      await tester.pumpAndSettle();
-      expect(result, AcpConcurrencyChoice.upgrade);
+      final choice = await showAndTap(tester, 'Unlock parallel native chats');
+      expect(choice, AcpConcurrencyChoice.upgrade);
     });
   });
 }

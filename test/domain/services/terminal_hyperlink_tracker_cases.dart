@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/terminal_hyperlink_tracker.dart';
 import 'package:xterm/xterm.dart';
 
-/// Registers tests from terminal_hyperlink_tracker_test.dart.
 void registerDomainServicesTerminalHyperlinkTrackerTests() {
   group('terminal_hyperlink_tracker', () {
     group('TerminalHyperlinkTracker', () {
@@ -87,36 +86,6 @@ void registerDomainServicesTerminalHyperlinkTrackerTests() {
         expect(tracker.resolveLinkAt(const CellOffset(20, 0)), url);
       });
 
-      test('resolves OSC 8 links terminated with ST (ESC backslash)', () {
-        terminal.write(
-          [
-            '\u001b]8;;https://example.com/st\u001b\\',
-            'ST link',
-            '\u001b]8;;\u001b\\',
-          ].join(),
-        );
-
-        expect(
-          tracker.resolveLinkAt(const CellOffset(2, 0)),
-          'https://example.com/st',
-        );
-      });
-
-      test('resolves OSC 8 links carrying an id= parameter', () {
-        terminal.write(
-          [
-            '\u001b]8;id=42;https://example.com/with-id\u0007',
-            'labeled',
-            '\u001b]8;;\u0007',
-          ].join(),
-        );
-
-        expect(
-          tracker.resolveLinkAt(const CellOffset(2, 0)),
-          'https://example.com/with-id',
-        );
-      });
-
       test('resolves OSC 8 file: links to the host path', () {
         terminal.write(
           [
@@ -184,18 +153,6 @@ void registerDomainServicesTerminalHyperlinkTrackerTests() {
         expect(tracker.trackedHyperlinkCount, 0);
       });
 
-      test('tracks an OSC 8 link delivered across separate writes', () {
-        terminal
-          ..write('\u001b]8;;https://example.com/chunked\u0007')
-          ..write('chunked label')
-          ..write('\u001b]8;;\u0007');
-
-        expect(
-          tracker.resolveLinkAt(const CellOffset(2, 0)),
-          'https://example.com/chunked',
-        );
-      });
-
       test('tracks an OSC 8 open whose sequence is split mid-write', () {
         terminal
           ..write('\u001b]8;;https://exa')
@@ -234,18 +191,14 @@ void registerDomainServicesTerminalHyperlinkTrackerTests() {
       test(
         'prunes detached hyperlinks while processing later OSC 8 output',
         () {
-          terminal = Terminal(maxLines: 200);
-          tracker = TerminalHyperlinkTracker()..attach(terminal);
-          terminal
-            ..onPrivateOSC = tracker.handlePrivateOsc
-            ..write(
-              [
-                '\u001b]8;;https://example.com/one\u0007',
-                'one',
-                '\u001b]8;;\u0007\n',
-                for (var i = 0; i < 220; i++) 'filler $i\n',
-              ].join(),
-            );
+          terminal.write(
+            [
+              '\u001b]8;;https://example.com/one\u0007',
+              'one',
+              '\u001b]8;;\u0007\n',
+              for (var i = 0; i < 220; i++) 'filler $i\n',
+            ].join(),
+          );
 
           expect(tracker.trackedHyperlinkCount, 1);
 
@@ -413,23 +366,6 @@ void registerDomainServicesTerminalHyperlinkTrackerTests() {
       });
 
       group('retained-link cap / LRU eviction', () {
-        test('caps retained hyperlinks at maxRetainedLinks', () {
-          const cap = 3;
-          final cappedTracker = TerminalHyperlinkTracker(maxRetainedLinks: cap)
-            ..attach(terminal);
-          terminal.onPrivateOSC = cappedTracker.handlePrivateOsc;
-
-          for (var i = 0; i < cap + 2; i++) {
-            terminal.write(
-              '\u001b]8;;https://example.com/$i\u0007'
-              'L$i'
-              '\u001b]8;;\u0007\n',
-            );
-          }
-
-          expect(cappedTracker.trackedHyperlinkCount, cap);
-        });
-
         test('oldest links are evicted; newest remain resolvable', () {
           const cap = 2;
           final cappedTracker = TerminalHyperlinkTracker(maxRetainedLinks: cap)

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart' as monkey_themes;
@@ -13,6 +11,26 @@ double _contrastRatio(Color a, Color b) {
   final darkest = luminanceA > luminanceB ? luminanceB : luminanceA;
   return (brightest + 0.05) / (darkest + 0.05);
 }
+
+typedef _Resize = ({int width, int height, int pixelWidth, int pixelHeight});
+
+/// Collects every size [terminal] reports from now on.
+List<_Resize> _recordResizes(Terminal terminal) {
+  final events = <_Resize>[];
+  terminal.onResize = (width, height, pixelWidth, pixelHeight) => events.add((
+    width: width,
+    height: height,
+    pixelWidth: pixelWidth,
+    pixelHeight: pixelHeight,
+  ));
+  return events;
+}
+
+MonkeyTerminalPainter _painter(TerminalTheme theme) => MonkeyTerminalPainter(
+  theme: theme,
+  textStyle: const TerminalStyle(),
+  textScaler: TextScaler.noScaling,
+);
 
 void registerMonkeyTerminalViewResizeTests() {
   group('monkey_terminal_view_resize', () {
@@ -51,16 +69,7 @@ void registerMonkeyTerminalViewResizeTests() {
 
     testWidgets('auto resize reports total viewport pixels', (tester) async {
       final terminal = Terminal();
-      final resizeEvents =
-          <({int width, int height, int pixelWidth, int pixelHeight})>[];
-      terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-        resizeEvents.add((
-          width: width,
-          height: height,
-          pixelWidth: pixelWidth,
-          pixelHeight: pixelHeight,
-        ));
-      };
+      final resizeEvents = _recordResizes(terminal);
 
       await tester.pumpWidget(
         buildTerminal(terminal: terminal, size: const Size(320, 240)),
@@ -79,16 +88,7 @@ void registerMonkeyTerminalViewResizeTests() {
       (tester) async {
         final terminal = Terminal()..resize(160, 48);
         final terminalKey = GlobalKey<MonkeyTerminalViewState>();
-        final resizeEvents =
-            <({int width, int height, int pixelWidth, int pixelHeight})>[];
-        terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-          resizeEvents.add((
-            width: width,
-            height: height,
-            pixelWidth: pixelWidth,
-            pixelHeight: pixelHeight,
-          ));
-        };
+        final resizeEvents = _recordResizes(terminal);
 
         await tester.pumpWidget(
           buildTerminal(
@@ -130,23 +130,14 @@ void registerMonkeyTerminalViewResizeTests() {
     );
 
     test('host-requested resize does not echo a resize event', () {
-      final resizeEvents =
-          <({int width, int height, int pixelWidth, int pixelHeight})>[];
       final hostResizeEvents = <({int width, int height})>[];
       final terminal = Terminal()
         ..canResizeFromHost = (() => true)
-        ..onResize = (width, height, pixelWidth, pixelHeight) {
-          resizeEvents.add((
-            width: width,
-            height: height,
-            pixelWidth: pixelWidth,
-            pixelHeight: pixelHeight,
-          ));
-        }
         ..onHostResize = (width, height) {
           hostResizeEvents.add((width: width, height: height));
-        }
-        ..write('\x1b[?8;50;160t');
+        };
+      final resizeEvents = _recordResizes(terminal);
+      terminal.write('\x1b[?8;50;160t');
 
       expect(terminal.viewWidth, 160);
       expect(terminal.viewHeight, 50);
@@ -160,18 +151,9 @@ void registerMonkeyTerminalViewResizeTests() {
     });
 
     test('standard host resize still reports the new size', () {
-      final resizeEvents =
-          <({int width, int height, int pixelWidth, int pixelHeight})>[];
-      final terminal = Terminal()
-        ..onResize = (width, height, pixelWidth, pixelHeight) {
-          resizeEvents.add((
-            width: width,
-            height: height,
-            pixelWidth: pixelWidth,
-            pixelHeight: pixelHeight,
-          ));
-        }
-        ..write('\x1b[8;40;120t');
+      final terminal = Terminal();
+      final resizeEvents = _recordResizes(terminal);
+      terminal.write('\x1b[8;40;120t');
 
       expect(terminal.viewWidth, 120);
       expect(terminal.viewHeight, 40);
@@ -185,16 +167,7 @@ void registerMonkeyTerminalViewResizeTests() {
       (tester) async {
         final terminal = Terminal()..resize(160, 50);
         final terminalKey = GlobalKey<MonkeyTerminalViewState>();
-        final resizeEvents =
-            <({int width, int height, int pixelWidth, int pixelHeight})>[];
-        terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-          resizeEvents.add((
-            width: width,
-            height: height,
-            pixelWidth: pixelWidth,
-            pixelHeight: pixelHeight,
-          ));
-        };
+        final resizeEvents = _recordResizes(terminal);
 
         await tester.pumpWidget(
           buildTerminal(
@@ -228,16 +201,7 @@ void registerMonkeyTerminalViewResizeTests() {
     ) async {
       final terminal = Terminal();
       final terminalKey = GlobalKey<MonkeyTerminalViewState>();
-      final resizeEvents =
-          <({int width, int height, int pixelWidth, int pixelHeight})>[];
-      terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-        resizeEvents.add((
-          width: width,
-          height: height,
-          pixelWidth: pixelWidth,
-          pixelHeight: pixelHeight,
-        ));
-      };
+      final resizeEvents = _recordResizes(terminal);
 
       await tester.pumpWidget(
         buildTerminal(
@@ -262,16 +226,7 @@ void registerMonkeyTerminalViewResizeTests() {
     ) async {
       final terminal = Terminal();
       final terminalKey = GlobalKey<MonkeyTerminalViewState>();
-      final resizeEvents =
-          <({int width, int height, int pixelWidth, int pixelHeight})>[];
-      terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-        resizeEvents.add((
-          width: width,
-          height: height,
-          pixelWidth: pixelWidth,
-          pixelHeight: pixelHeight,
-        ));
-      };
+      final resizeEvents = _recordResizes(terminal);
 
       await tester.pumpWidget(
         buildTerminal(
@@ -297,16 +252,7 @@ void registerMonkeyTerminalViewResizeTests() {
       tester,
     ) async {
       final terminal = Terminal();
-      final resizeEvents =
-          <({int width, int height, int pixelWidth, int pixelHeight})>[];
-      terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-        resizeEvents.add((
-          width: width,
-          height: height,
-          pixelWidth: pixelWidth,
-          pixelHeight: pixelHeight,
-        ));
-      };
+      final resizeEvents = _recordResizes(terminal);
 
       await tester.pumpWidget(
         buildTerminal(terminal: terminal, size: const Size(320, 240)),
@@ -328,16 +274,7 @@ void registerMonkeyTerminalViewResizeTests() {
     ) async {
       final terminal = Terminal();
       final terminalKey = GlobalKey<MonkeyTerminalViewState>();
-      final resizeEvents =
-          <({int width, int height, int pixelWidth, int pixelHeight})>[];
-      terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-        resizeEvents.add((
-          width: width,
-          height: height,
-          pixelWidth: pixelWidth,
-          pixelHeight: pixelHeight,
-        ));
-      };
+      final resizeEvents = _recordResizes(terminal);
 
       await tester.pumpWidget(
         buildTerminal(
@@ -369,16 +306,7 @@ void registerMonkeyTerminalViewResizeTests() {
     ) async {
       final terminal = Terminal();
       final terminalKey = GlobalKey<MonkeyTerminalViewState>();
-      final resizeEvents =
-          <({int width, int height, int pixelWidth, int pixelHeight})>[];
-      terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-        resizeEvents.add((
-          width: width,
-          height: height,
-          pixelWidth: pixelWidth,
-          pixelHeight: pixelHeight,
-        ));
-      };
+      final resizeEvents = _recordResizes(terminal);
 
       await tester.pumpWidget(
         buildTerminal(
@@ -406,16 +334,7 @@ void registerMonkeyTerminalViewResizeTests() {
     ) async {
       final terminal = Terminal();
       final terminalKey = GlobalKey<MonkeyTerminalViewState>();
-      final resizeEvents =
-          <({int width, int height, int pixelWidth, int pixelHeight})>[];
-      terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-        resizeEvents.add((
-          width: width,
-          height: height,
-          pixelWidth: pixelWidth,
-          pixelHeight: pixelHeight,
-        ));
-      };
+      final resizeEvents = _recordResizes(terminal);
 
       await tester.pumpWidget(
         buildTerminal(
@@ -460,16 +379,7 @@ void registerMonkeyTerminalViewResizeTests() {
       tester,
     ) async {
       final terminal = Terminal();
-      final resizeEvents =
-          <({int width, int height, int pixelWidth, int pixelHeight})>[];
-      terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-        resizeEvents.add((
-          width: width,
-          height: height,
-          pixelWidth: pixelWidth,
-          pixelHeight: pixelHeight,
-        ));
-      };
+      final resizeEvents = _recordResizes(terminal);
 
       await tester.pumpWidget(
         buildTerminal(terminal: terminal, size: const Size(320, 400)),
@@ -558,16 +468,7 @@ void registerMonkeyTerminalViewResizeTests() {
     ) async {
       final terminal = Terminal();
       final terminalKey = GlobalKey<MonkeyTerminalViewState>();
-      final resizeEvents =
-          <({int width, int height, int pixelWidth, int pixelHeight})>[];
-      terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-        resizeEvents.add((
-          width: width,
-          height: height,
-          pixelWidth: pixelWidth,
-          pixelHeight: pixelHeight,
-        ));
-      };
+      final resizeEvents = _recordResizes(terminal);
 
       await tester.pumpWidget(
         buildTerminal(
@@ -608,16 +509,7 @@ void registerMonkeyTerminalViewResizeTests() {
       'rapid continuous viewport resizes coalesce onto a trailing resize',
       (tester) async {
         final terminal = Terminal();
-        final resizeEvents =
-            <({int width, int height, int pixelWidth, int pixelHeight})>[];
-        terminal.onResize = (width, height, pixelWidth, pixelHeight) {
-          resizeEvents.add((
-            width: width,
-            height: height,
-            pixelWidth: pixelWidth,
-            pixelHeight: pixelHeight,
-          ));
-        };
+        final resizeEvents = _recordResizes(terminal);
 
         await tester.pumpWidget(
           buildTerminal(terminal: terminal, size: const Size(320, 240)),
@@ -928,16 +820,8 @@ void registerMonkeyTerminalViewResizeTests() {
           .toXtermTheme();
       final lightTheme = monkey_themes.TerminalThemes.defaultLightTheme
           .toXtermTheme();
-      final darkPainter = MonkeyTerminalPainter(
-        theme: darkTheme,
-        textStyle: const TerminalStyle(),
-        textScaler: TextScaler.noScaling,
-      );
-      final lightPainter = MonkeyTerminalPainter(
-        theme: lightTheme,
-        textStyle: const TerminalStyle(),
-        textScaler: TextScaler.noScaling,
-      );
+      final darkPainter = _painter(darkTheme);
+      final lightPainter = _painter(lightTheme);
 
       for (final painter in [darkPainter, lightPainter]) {
         expect(
@@ -960,11 +844,7 @@ void registerMonkeyTerminalViewResizeTests() {
             },
           )
           .toXtermTheme();
-      final painter = MonkeyTerminalPainter(
-        theme: theme,
-        textStyle: const TerminalStyle(),
-        textScaler: TextScaler.noScaling,
-      );
+      final painter = _painter(theme);
 
       expect(
         painter.resolveForegroundColor(CellColor.palette | 16),
@@ -981,16 +861,8 @@ void registerMonkeyTerminalViewResizeTests() {
           .toXtermTheme();
       final lightTheme = monkey_themes.TerminalThemes.defaultLightTheme
           .toXtermTheme();
-      final darkPainter = MonkeyTerminalPainter(
-        theme: darkTheme,
-        textStyle: const TerminalStyle(),
-        textScaler: TextScaler.noScaling,
-      );
-      final lightPainter = MonkeyTerminalPainter(
-        theme: lightTheme,
-        textStyle: const TerminalStyle(),
-        textScaler: TextScaler.noScaling,
-      );
+      final darkPainter = _painter(darkTheme);
+      final lightPainter = _painter(lightTheme);
 
       expect(
         darkPainter.resolveForegroundColor(CellColor.named | 8),

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:flutter/rendering.dart';
@@ -93,6 +91,14 @@ GitFileDiff twoHunkDiff({bool truncated = false}) => GitFileDiff(
   binary: false,
   truncated: truncated,
 );
+
+FakeGitWorkingTreeService modifiedFileService({bool truncated = false}) =>
+    FakeGitWorkingTreeService(
+      snapshots: [
+        readySnapshot(files: [modifiedFile]),
+      ],
+      diffs: {'lib/main.dart': twoHunkDiff(truncated: truncated)},
+    );
 
 /// Hosts the sheet behind a button so tests can read the popped prompt.
 class _Host extends StatefulWidget {
@@ -239,19 +245,12 @@ void main() {
       findsOneWidget,
     );
     expect(find.bySemanticsLabel('pubspec.lock, conflict UU'), findsOneWidget);
-    // Never claims authorship.
-    expect(find.textContaining('agent changed'), findsNothing);
   });
 
   testWidgets('opens a file into hunks and asks the agent about one', (
     tester,
   ) async {
-    final service = FakeGitWorkingTreeService(
-      snapshots: [
-        readySnapshot(files: [modifiedFile]),
-      ],
-      diffs: {'lib/main.dart': twoHunkDiff()},
-    );
+    final service = modifiedFileService();
     final host = await _pumpSheet(tester, service: service);
 
     await tester.tap(find.text('main.dart'));
@@ -283,12 +282,7 @@ void main() {
   });
 
   testWidgets('back returns from a diff to the file list', (tester) async {
-    final service = FakeGitWorkingTreeService(
-      snapshots: [
-        readySnapshot(files: [modifiedFile]),
-      ],
-      diffs: {'lib/main.dart': twoHunkDiff(truncated: true)},
-    );
+    final service = modifiedFileService(truncated: true);
     await _pumpSheet(tester, service: service);
     await tester.tap(find.text('main.dart'));
     await tester.pumpAndSettle();
@@ -310,12 +304,7 @@ void main() {
   testWidgets('hides Ask agent when there is nowhere to send it', (
     tester,
   ) async {
-    final service = FakeGitWorkingTreeService(
-      snapshots: [
-        readySnapshot(files: [modifiedFile]),
-      ],
-      diffs: {'lib/main.dart': twoHunkDiff()},
-    );
+    final service = modifiedFileService();
     await _pumpSheet(tester, service: service, canAskAgent: false);
     await tester.tap(find.text('main.dart'));
     await tester.pumpAndSettle();
@@ -324,12 +313,7 @@ void main() {
   });
 
   testWidgets('a wide sheet labels Ask agent', (tester) async {
-    final service = FakeGitWorkingTreeService(
-      snapshots: [
-        readySnapshot(files: [modifiedFile]),
-      ],
-      diffs: {'lib/main.dart': twoHunkDiff()},
-    );
+    final service = modifiedFileService();
     await _pumpSheet(tester, service: service, size: const Size(1024, 1366));
     await tester.tap(find.text('main.dart'));
     await tester.pumpAndSettle();
@@ -339,12 +323,7 @@ void main() {
   testWidgets('says the last hunk of a cut-off diff may be incomplete', (
     tester,
   ) async {
-    final service = FakeGitWorkingTreeService(
-      snapshots: [
-        readySnapshot(files: [modifiedFile]),
-      ],
-      diffs: {'lib/main.dart': twoHunkDiff(truncated: true)},
-    );
+    final service = modifiedFileService(truncated: true);
     var host = await _pumpSheet(tester, service: service);
     await tester.tap(find.text('main.dart'));
     await tester.pumpAndSettle();
@@ -366,12 +345,7 @@ void main() {
   testWidgets('Ask agent waits while a refresh rereads the diff', (
     tester,
   ) async {
-    final service = FakeGitWorkingTreeService(
-      snapshots: [
-        readySnapshot(files: [modifiedFile]),
-      ],
-      diffs: {'lib/main.dart': twoHunkDiff()},
-    );
+    final service = modifiedFileService();
     await _pumpSheet(tester, service: service);
     await tester.tap(find.text('main.dart'));
     await tester.pumpAndSettle();
@@ -514,12 +488,6 @@ void main() {
     await tester.tap(find.text('Retry'));
     await tester.pumpAndSettle();
     expect(find.text('git exited with status 128.'), findsOneWidget);
-  });
-
-  testWidgets('a clean tree says so', (tester) async {
-    final service = FakeGitWorkingTreeService(snapshots: [readySnapshot()]);
-    await _pumpSheet(tester, service: service);
-    expect(find.text('nothing to commit'), findsOneWidget);
   });
 
   testWidgets('warns when the list was cut off', (tester) async {

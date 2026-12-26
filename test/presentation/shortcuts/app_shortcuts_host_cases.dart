@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:flutter/services.dart';
@@ -15,6 +13,15 @@ Widget _app({required Widget home}) => MaterialApp(
       AppShortcutsHost(holdToPeekDelay: _peekDelay, child: child!),
   home: home,
 );
+
+const _focusedHome = Scaffold(
+  body: Focus(autofocus: true, child: SizedBox.expand()),
+);
+
+Future<void> _pumpFocused(WidgetTester tester) async {
+  await tester.pumpWidget(_app(home: _focusedHome));
+  await tester.pump();
+}
 
 Future<bool> _press(
   WidgetTester tester,
@@ -35,7 +42,6 @@ Future<bool> _press(
   return handled;
 }
 
-/// Registers tests from app_shortcuts_host_test.dart.
 void registerPresentationShortcutsAppShortcutsHostTests() {
   group('app_shortcuts_host', () {
     final ios = TargetPlatformVariant.only(TargetPlatform.iOS);
@@ -210,14 +216,7 @@ void registerPresentationShortcutsAppShortcutsHostTests() {
     }, variant: ios);
 
     testWidgets('⌘/ opens and closes the shortcuts sheet', (tester) async {
-      await tester.pumpWidget(
-        _app(
-          home: const Scaffold(
-            body: Focus(autofocus: true, child: SizedBox.expand()),
-          ),
-        ),
-      );
-      await tester.pump();
+      await _pumpFocused(tester);
 
       await _press(tester, LogicalKeyboardKey.slash, meta: true);
       await tester.pumpAndSettle();
@@ -234,14 +233,7 @@ void registerPresentationShortcutsAppShortcutsHostTests() {
     testWidgets('Ctrl+Shift+/ opens the shortcuts sheet on Android', (
       tester,
     ) async {
-      await tester.pumpWidget(
-        _app(
-          home: const Scaffold(
-            body: Focus(autofocus: true, child: SizedBox.expand()),
-          ),
-        ),
-      );
-      await tester.pump();
+      await _pumpFocused(tester);
 
       await _press(
         tester,
@@ -258,14 +250,7 @@ void registerPresentationShortcutsAppShortcutsHostTests() {
     testWidgets('holding ⌘ alone peeks at the shortcuts until release', (
       tester,
     ) async {
-      await tester.pumpWidget(
-        _app(
-          home: const Scaffold(
-            body: Focus(autofocus: true, child: SizedBox.expand()),
-          ),
-        ),
-      );
-      await tester.pump();
+      await _pumpFocused(tester);
       final peek = find.byKey(const ValueKey('keyboard-shortcuts-peek'));
 
       await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
@@ -308,9 +293,7 @@ void registerPresentationShortcutsAppShortcutsHostTests() {
             data: MediaQuery.of(context).copyWith(disableAnimations: true),
             child: AppShortcutsHost(holdToPeekDelay: _peekDelay, child: child!),
           ),
-          home: const Scaffold(
-            body: Focus(autofocus: true, child: SizedBox.expand()),
-          ),
+          home: _focusedHome,
         ),
       );
       await tester.pump();
@@ -328,14 +311,7 @@ void registerPresentationShortcutsAppShortcutsHostTests() {
     }, variant: ios);
 
     testWidgets('Android has no hold-to-peek', (tester) async {
-      await tester.pumpWidget(
-        _app(
-          home: const Scaffold(
-            body: Focus(autofocus: true, child: SizedBox.expand()),
-          ),
-        ),
-      );
-      await tester.pump();
+      await _pumpFocused(tester);
 
       await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
       await tester.pump(_peekDelay * 2);

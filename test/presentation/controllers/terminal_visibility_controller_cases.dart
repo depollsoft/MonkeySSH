@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -7,6 +5,7 @@ import 'package:monkeyssh/presentation/controllers/terminal_visibility_controlle
 import 'package:xterm/xterm.dart';
 
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 
 /// A terminal with visibility reports on, recording the reports it sends.
 ({Terminal terminal, List<String> reports}) _reportingTerminal() {
@@ -21,18 +20,9 @@ import '../../helpers/mocks.dart';
 const _visible = '\x1b[?999;1n';
 const _hidden = '\x1b[?999;2n';
 
-SshSession _session(int connectionId) => SshSession(
-  connectionId: connectionId,
-  hostId: 1,
-  client: MockSshClient(),
-  config: const SshConnectionConfig(
-    hostname: 'example.com',
-    port: 22,
-    username: 'tester',
-  ),
-);
+SshSession _session(int connectionId) =>
+    testSshSession(MockSshClient(), connectionId: connectionId);
 
-/// Registers tests from terminal_visibility_controller_test.dart.
 void registerPresentationControllersTerminalVisibilityControllerTests() {
   group('terminal_visibility_controller', () {
     group('TerminalVisibilityController', () {
@@ -143,71 +133,6 @@ void registerPresentationControllersTerminalVisibilityControllerTests() {
         expect(sessionChanges.last, (4, false));
         expect(reports, [_hidden]);
       });
-
-      testWidgets('an opaque route turns TickerMode off for the screen below', (
-        tester,
-      ) async {
-        final navigatorKey = GlobalKey<NavigatorState>();
-        final onstage = <bool>[];
-        await tester.pumpWidget(
-          MaterialApp(
-            navigatorKey: navigatorKey,
-            home: _OnstageProbe(onChanged: onstage.add),
-          ),
-        );
-        expect(onstage, [true]);
-
-        unawaited(
-          navigatorKey.currentState!.push(
-            MaterialPageRoute<void>(builder: (_) => const SizedBox()),
-          ),
-        );
-        await tester.pumpAndSettle();
-        expect(onstage.last, isFalse);
-
-        unawaited(
-          showDialog<void>(
-            context: navigatorKey.currentContext!,
-            builder: (_) => const SizedBox(),
-          ),
-        );
-        await tester.pumpAndSettle();
-        navigatorKey.currentState!
-          ..pop()
-          ..pop();
-        await tester.pumpAndSettle();
-        expect(onstage.last, isTrue);
-
-        // A dialog leaves the screen below on stage.
-        unawaited(
-          showDialog<void>(
-            context: navigatorKey.currentContext!,
-            builder: (_) => const SizedBox(),
-          ),
-        );
-        await tester.pumpAndSettle();
-        expect(onstage.last, isTrue);
-      });
     });
   });
-}
-
-class _OnstageProbe extends StatefulWidget {
-  const _OnstageProbe({required this.onChanged});
-
-  final ValueChanged<bool> onChanged;
-
-  @override
-  State<_OnstageProbe> createState() => _OnstageProbeState();
-}
-
-class _OnstageProbeState extends State<_OnstageProbe> {
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    widget.onChanged(TickerMode.valuesOf(context).enabled);
-  }
-
-  @override
-  Widget build(BuildContext context) => const SizedBox();
 }

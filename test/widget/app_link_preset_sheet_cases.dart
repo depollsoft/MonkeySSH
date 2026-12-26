@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
@@ -8,6 +6,7 @@ import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/presentation/widgets/app_link_preset_sheet.dart';
 
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 
 const _preset = AgentLaunchPreset(
   tool: AgentLaunchTool.claudeCode,
@@ -30,23 +29,17 @@ AppLinkPresetReview _review({bool yolo = false}) => AppLinkPresetReview(
 Future<List<bool>> _openSheet(
   WidgetTester tester,
   AppLinkPresetReview review, {
-  ThemeData? theme,
-  bool disableAnimations = false,
   Size size = const Size(390, 844),
   double textScale = 1,
 }) async {
   final answers = <bool>[];
-  tester.view
-    ..physicalSize = size
-    ..devicePixelRatio = 1;
-  addTearDown(tester.view.reset);
+  useViewSize(tester, size);
   await tester.pumpWidget(
     MaterialApp(
-      theme: theme ?? FluttyTheme.dark,
+      theme: FluttyTheme.dark,
       home: MediaQuery(
         data: MediaQueryData(
           size: size,
-          disableAnimations: disableAnimations,
           textScaler: TextScaler.linear(textScale),
         ),
         child: Builder(
@@ -68,7 +61,6 @@ Future<List<bool>> _openSheet(
   return answers;
 }
 
-/// Registers tests from app_link_preset_sheet_test.dart.
 void registerWidgetAppLinkPresetSheetTests() {
   group('app_link_preset_sheet', () {
     testWidgets('shows the host, agent, workspace and exact command', (

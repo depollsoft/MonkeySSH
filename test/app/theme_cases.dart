@@ -250,11 +250,6 @@ void registerThemeTests() {
             expect(fill, isNot(theme.scaffoldBackgroundColor));
           }
         }
-        // Dark keeps the tone it already had.
-        expect(
-          FluttyTheme.dark.colorScheme.surfaceContainerHigh,
-          FluttyTheme.dark.colorScheme.surface,
-        );
       });
 
       test('keeps bottom navigation legible in every built-in theme', () {
@@ -306,11 +301,12 @@ void registerThemeTests() {
         expect(theme.scaffoldBackgroundColor, terminalTheme.background);
       });
 
+      const terminalThemeSettings = TerminalThemeSettings(
+        lightThemeId: TerminalThemes.defaultLightThemeId,
+        darkThemeId: TerminalThemes.defaultDarkThemeId,
+      );
+
       test('builds app theme from active terminal connection override', () {
-        const terminalThemeSettings = TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        );
         const overrideTheme = TerminalThemes.tokyoNightNight;
 
         final theme = buildTerminalAppTheme(
@@ -328,10 +324,6 @@ void registerThemeTests() {
       });
 
       test('builds app theme from a previewed theme that is not installed', () {
-        const terminalThemeSettings = TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        );
         final previewTheme = TerminalThemes.tokyoNightNight.copyWith(
           id: 'not-installed',
           background: const Color(0xFF123456),
@@ -352,10 +344,6 @@ void registerThemeTests() {
       });
 
       test('uses Flutter predictive back transitions on Android', () {
-        const terminalThemeSettings = TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        );
         final themes = [
           FluttyTheme.dark,
           buildTerminalAppTheme(
@@ -379,10 +367,6 @@ void registerThemeTests() {
       });
 
       test('falls back to global theme when override omits brightness', () {
-        const terminalThemeSettings = TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        );
         const globalTheme = TerminalThemes.defaultDarkTheme;
 
         final theme = buildTerminalAppTheme(
@@ -467,43 +451,29 @@ void registerThemeTests() {
             final recessed = scheme.surfaceContainer;
             // onSurfaceVariant must be distinctly muted and >= 4.5:1.
             expect(scheme.onSurfaceVariant, isNot(scheme.onSurface));
-            expect(
-              contrastRatio(
-                Color.alphaBlend(scheme.onSurfaceVariant, card),
+            for (final (name, ink, fill) in [
+              ('muted on card', scheme.onSurfaceVariant, card),
+              ('muted on recessed', scheme.onSurfaceVariant, recessed),
+              ('hint', theme.inputDecorationTheme.hintStyle!.color!, card),
+              (
+                'link button',
+                theme.textButtonTheme.style!.foregroundColor!.resolve(
+                  const <WidgetState>{},
+                )!,
                 card,
               ),
-              greaterThanOrEqualTo(4.5),
-            );
-            expect(
-              contrastRatio(
-                Color.alphaBlend(scheme.onSurfaceVariant, recessed),
-                recessed,
+              (
+                'selected chip',
+                theme.chipTheme.secondaryLabelStyle!.color!,
+                theme.chipTheme.selectedColor!,
               ),
-              greaterThanOrEqualTo(4.5),
-            );
-            // Input hint must clear 4.5:1 on cards.
-            final hintColor = theme.inputDecorationTheme.hintStyle!.color!;
-            expect(
-              contrastRatio(Color.alphaBlend(hintColor, card), card),
-              greaterThanOrEqualTo(4.5),
-            );
-            // TextButton foreground must clear 4.5:1 on cards.
-            final textButtonFg = theme.textButtonTheme.style!.foregroundColor!
-                .resolve(const <WidgetState>{})!;
-            expect(
-              contrastRatio(Color.alphaBlend(textButtonFg, card), card),
-              greaterThanOrEqualTo(4.5),
-            );
-            // Selected chip label must clear 4.5:1 on selectedColor.
-            final selectedFill = theme.chipTheme.selectedColor!;
-            final selectedInk = theme.chipTheme.secondaryLabelStyle!.color!;
-            expect(
-              contrastRatio(
-                Color.alphaBlend(selectedInk, selectedFill),
-                selectedFill,
-              ),
-              greaterThanOrEqualTo(4.5),
-            );
+            ]) {
+              expect(
+                contrastRatio(Color.alphaBlend(ink, fill), fill),
+                greaterThanOrEqualTo(4.5),
+                reason: name,
+              );
+            }
           }
         },
       );

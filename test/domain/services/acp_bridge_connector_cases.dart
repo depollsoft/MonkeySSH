@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -32,24 +30,29 @@ MonkeyMuxAcpBridgeService _unusedBridgeService() => MonkeyMuxAcpBridgeService(
   ),
 );
 
-/// Registers tests from acp_bridge_connector_test.dart.
+/// A session with [client]. Give each test its own [id]: hosts and connections
+/// share their exec queues.
+SshSession _sshSession(MockSshClient client, int id) {
+  when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+  return SshSession(
+    connectionId: id,
+    hostId: id,
+    client: client,
+    config: const SshConnectionConfig(
+      hostname: 'example.test',
+      port: 22,
+      username: 'dev',
+    ),
+  );
+}
+
 void registerDomainServicesAcpBridgeConnectorTests() {
   group('acp_bridge_connector', () {
     test(
       'side chat quotes the approved launch and releases its SSH channel',
       () async {
         final client = MockSshClient();
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-        final session = SshSession(
-          connectionId: 42,
-          hostId: 42,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.test',
-            port: 22,
-            username: 'dev',
-          ),
-        );
+        final session = _sshSession(client, 42);
         final commands = <String>[];
         final channel = MockSessionWithChannel();
         final done = Completer<void>();
@@ -101,17 +104,7 @@ void registerDomainServicesAcpBridgeConnectorTests() {
 
     test('a verified side adapter needs no discovery slot after its path cache expires', () async {
       final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-      final session = SshSession(
-        connectionId: 49,
-        hostId: 49,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.test',
-          port: 22,
-          username: 'dev',
-        ),
-      );
+      final session = _sshSession(client, 49);
       for (var i = 0; i < 2; i++) {
         final attachment = MockSessionWithChannel();
         final end = Completer<void>();
@@ -161,17 +154,7 @@ void registerDomainServicesAcpBridgeConnectorTests() {
       'restoring Antigravity rejects an alias without built-in ACP',
       () async {
         final client = MockSshClient();
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-        final session = SshSession(
-          connectionId: 42,
-          hostId: 42,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.test',
-            port: 22,
-            username: 'dev',
-          ),
-        );
+        final session = _sshSession(client, 42);
         final commands = <String>[];
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((call) async {
@@ -346,19 +329,9 @@ void registerDomainServicesAcpBridgeConnectorTests() {
       'replaceBridge rejects detached workspace without probing executables',
       () async {
         final client = MockSshClient();
-        final session =
-            SshSession(
-                connectionId: 43,
-                hostId: 43,
-                client: client,
-                config: const SshConnectionConfig(
-                  hostname: 'example.test',
-                  port: 22,
-                  username: 'dev',
-                ),
-              )
-              ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-              ..remoteMuxSessionName = null;
+        final session = _sshSession(client, 43)
+          ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+          ..remoteMuxSessionName = null;
         final installer = MonkeyMuxInstallerService(
           manifestFuture: Future.value(
             const MonkeyMuxManifest(version: 'test', entries: []),

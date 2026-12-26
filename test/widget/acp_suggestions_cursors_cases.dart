@@ -1,70 +1,26 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:flutter/semantics.dart';
-import 'package:flutter/services.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart' as d;
 import 'package:monkeyssh/domain/models/acp_updates.dart'
     show AcpPromptSuggestion, AcpSessionUpdate;
-import 'package:monkeyssh/domain/models/host_agent_features.dart';
-import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/acp_fork_points.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
-import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_entry_actions.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
 import 'package:monkeyssh/presentation/widgets/acp_ongoing_activity_bar.dart';
 
-import '../helpers/mocks.dart';
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/tooltip_finder.dart';
+import '../support/agent_chat_app.dart';
 import '../support/fake_acp_session_manager.dart';
-
-Widget _chat(FakeAcpSessionManager manager) {
-  final ssh = MockSshService();
-  final preferences = MockHostCliLaunchPreferencesService();
-  when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
-  when(() => preferences.getPreferencesForHost(any()))
-      .thenAnswer((_) async => const HostCliLaunchPreferences());
-  final key = fakeAcpKey();
-  return ProviderScope(
-    overrides: [
-      acpSessionManagerProvider.overrideWithValue(manager),
-      sshServiceProvider.overrideWithValue(ssh),
-      hostAgentFeaturesProvider.overrideWith(
-        (_, _) => Stream.value(const HostAgentFeatures()),
-      ),
-      hostCliLaunchPreferencesServiceProvider.overrideWithValue(preferences),
-    ],
-    child: MaterialApp(
-      theme: FluttyTheme.dark,
-      home: MediaQuery(
-        data: const MediaQueryData(size: Size(390, 800)),
-        child: AgentChatScreen(
-          hostId: key.hostId,
-          providerId: key.providerId,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          attachmentActionsBuilder: (_, _) =>
-              const AcpComposerAttachmentActions(),
-          connectOnMount: false,
-        ),
-      ),
-    ),
-  );
-}
 
 Future<FakeAcpSessionManager> _pumpChat(
   WidgetTester tester,
@@ -76,7 +32,7 @@ Future<FakeAcpSessionManager> _pumpChat(
     manager.dispose();
     FluttyTheme.debugUseSystemFonts = false;
   });
-  await tester.pumpWidget(_chat(manager));
+  await tester.pumpWidget(agentChatApp(manager, theme: FluttyTheme.dark));
   await tester.pumpAndSettle();
   return manager;
 }
@@ -359,15 +315,9 @@ void registerWidgetAcpSuggestionsCursorsTests() {
       await tester.pumpAndSettle();
     }
 
-    Future<FakeAcpSessionManager> pump(
-      WidgetTester tester, {
-      AcpPromptStatus promptStatus = AcpPromptStatus.idle,
-    }) => _pumpChat(
+    Future<FakeAcpSessionManager> pump(WidgetTester tester) => _pumpChat(
       tester,
-      fakeAcpSession(
-        timeline: _timelineWithCursor(fork: false, rewind: true),
-        promptStatus: promptStatus,
-      ),
+      fakeAcpSession(timeline: _timelineWithCursor(fork: false, rewind: true)),
     );
 
     testWidgets('confirms, rewinds and fills the composer', (tester) async {
@@ -450,7 +400,7 @@ void registerWidgetAcpSuggestionsCursorsTests() {
         manager.dispose();
         FluttyTheme.debugUseSystemFonts = false;
       });
-      await tester.pumpWidget(_chat(manager));
+      await tester.pumpWidget(agentChatApp(manager, theme: FluttyTheme.dark));
       await tester.pump(const Duration(milliseconds: 300));
       await tester.tap(find.byKey(const ValueKey('acp-entry-corner')).first);
       await tester.pump(const Duration(milliseconds: 300));
@@ -548,22 +498,7 @@ void registerWidgetAcpSuggestionsCursorsTests() {
     testWidgets('Copy puts the reply on the clipboard and confirms it', (
       tester,
     ) async {
-      String? clipboard;
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async {
-          if (call.method == 'Clipboard.setData') {
-            clipboard = (call.arguments as Map)['text'] as String?;
-          }
-          return null;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        ),
-      );
+      final copies = recordPlatformCalls('Clipboard.setData');
       await _pumpChat(
         tester,
         fakeAcpSession(timeline: _timelineWithCursor(fork: false)),
@@ -573,7 +508,9 @@ void registerWidgetAcpSuggestionsCursorsTests() {
       await tester.pumpAndSettle();
       await tester.tap(findTooltip('Copy message'));
       await tester.pumpAndSettle();
-      expect(clipboard, 'Done.');
+      expect(copies, [
+        {'text': 'Done.'},
+      ]);
       expect(find.text('Message copied'), findsOneWidget);
     });
   });

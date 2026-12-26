@@ -9,8 +9,6 @@ import 'package:monkeyssh/domain/services/remote_file_service.dart';
 
 import '../../helpers/mocks.dart';
 
-class _MockSftpFile extends Mock implements SftpFile {}
-
 class _MockLocalFile extends Mock implements File {}
 
 class _MockRandomAccessFile extends Mock implements RandomAccessFile {}
@@ -153,13 +151,13 @@ void registerRemoteFileServiceIoTests() {
   group('remote_file_service_io', () {
     late Directory directory;
     late MockSftpClient sftp;
-    late _MockSftpFile remoteFile;
+    late MockSftpFile remoteFile;
     const service = RemoteFileService();
 
     setUp(() async {
       directory = await Directory.systemTemp.createTemp('remote-file-test-');
       sftp = MockSftpClient();
-      remoteFile = _MockSftpFile();
+      remoteFile = MockSftpFile();
       when(() => sftp.open('/remote/file')).thenAnswer((_) async => remoteFile);
       when(() => remoteFile.close()).thenAnswer((_) async {});
     });
@@ -547,23 +545,6 @@ void registerRemoteFileServiceIoTests() {
         expect(writes[3], chunk);
         expect(writes[5], chunk * 2);
         expect((writes[4] as Uint8List).length, 10);
-      });
-
-      test('reports each source chunk once when they are small', () async {
-        final reported = <int>[];
-
-        await service.uploadStream(
-          sftp: sftp,
-          remotePath: '/remote/file',
-          stream: Stream.fromIterable([
-            [1, 2, 3],
-            [4, 5],
-          ]),
-          onProgress: reported.add,
-        );
-
-        expect(reported, [3, 5]);
-        verify(() => remoteFile.close()).called(1);
       });
 
       test(

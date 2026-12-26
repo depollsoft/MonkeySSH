@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:drift/drift.dart' show Value;
@@ -28,28 +26,22 @@ import '../../helpers/test_fixtures.dart';
 
 HostEditDraft _draft({
   String label = 'Host',
-  String hostname = 'example.com',
-  String port = '22',
-  String username = 'root',
   HostStartupMode startupMode = HostStartupMode.none,
   AutoConnectCommandMode autoConnectMode = AutoConnectCommandMode.none,
   String autoConnectCommand = '',
   String tmuxSession = '',
   String agentTmuxSession = '',
-  String agentTmuxExtraFlags = '',
   String portProxyName = '',
   bool autoForwardPorts = false,
-  HostAgentFeatures agentFeatures = const HostAgentFeatures(),
-  RemoteMuxBackend selectedAgentMuxBackend = RemoteMuxBackend.monkeyMux,
   int? snippetId,
   String agentWorkingDirectory = '',
   AgentWorktreeLaunchOptions? agentWorktree,
   String agentInitialPrompt = '',
 }) => (
   label: label,
-  hostname: hostname,
-  port: port,
-  username: username,
+  hostname: 'example.com',
+  port: '22',
+  username: 'root',
   password: '',
   tags: '',
   autoConnectCommand: autoConnectCommand,
@@ -58,12 +50,12 @@ HostEditDraft _draft({
   tmuxExtraFlags: '',
   agentWorkingDirectory: agentWorkingDirectory,
   agentTmuxSession: agentTmuxSession,
-  agentTmuxExtraFlags: agentTmuxExtraFlags,
+  agentTmuxExtraFlags: '',
   agentArguments: '',
   agentWorktree: agentWorktree,
   agentInitialPrompt: agentInitialPrompt,
   portProxyName: portProxyName,
-  selectedAgentMuxBackend: selectedAgentMuxBackend,
+  selectedAgentMuxBackend: RemoteMuxBackend.monkeyMux,
   selectedKeyId: null,
   selectedGroupId: null,
   selectedJumpHostId: null,
@@ -81,10 +73,27 @@ HostEditDraft _draft({
   startClisInYoloMode: false,
   autoForwardPorts: autoForwardPorts,
   notificationPrefs: const HostNotificationPrefs(),
-  agentFeatures: agentFeatures,
+  agentFeatures: const HostAgentFeatures(),
 );
 
-/// Registers tests from host_edit_view_model_test.dart.
+({AppDatabase database, HostRepository repository, ProviderContainer container})
+_createStore() {
+  final database = AppDatabase.forTesting(NativeDatabase.memory());
+  addTearDown(database.close);
+  final repository = HostRepository(
+    database,
+    SecretEncryptionService.forTesting(),
+  );
+  final container = ProviderContainer(
+    overrides: [
+      databaseProvider.overrideWithValue(database),
+      hostRepositoryProvider.overrideWithValue(repository),
+    ],
+  );
+  addTearDown(container.dispose);
+  return (database: database, repository: repository, container: container);
+}
+
 void registerPresentationViewModelsHostEditViewModelTests() {
   group('host_edit_view_model', () {
     group('host_edit_view_model', () {
@@ -165,12 +174,7 @@ void registerPresentationViewModelsHostEditViewModelTests() {
 
       group('HostEditViewModel', () {
         test('unrelated host saves preserve ignored presets until explicit changes', () async {
-          final database = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(database.close);
-          final repository = HostRepository(
-            database,
-            SecretEncryptionService.forTesting(),
-          );
+          final (:database, :repository, :container) = _createStore();
           final id = await repository.insert(
             HostsCompanion.insert(
               label: 'Host',
@@ -183,13 +187,6 @@ void registerPresentationViewModelsHostEditViewModelTests() {
           await settings.setJson(SettingKeys.agentLaunchPresets, {
             '$id': legacy,
           });
-          final container = ProviderContainer(
-            overrides: [
-              databaseProvider.overrideWithValue(database),
-              hostRepositoryProvider.overrideWithValue(repository),
-            ],
-          );
-          addTearDown(container.dispose);
           final viewModel = container.read(
             hostEditViewModelProvider(id).notifier,
           );
@@ -255,19 +252,7 @@ void registerPresentationViewModelsHostEditViewModelTests() {
         test(
           'a new plain-shell host is offered MonkeyMux on first connect',
           () async {
-            final database = AppDatabase.forTesting(NativeDatabase.memory());
-            addTearDown(database.close);
-            final repository = HostRepository(
-              database,
-              SecretEncryptionService.forTesting(),
-            );
-            final container = ProviderContainer(
-              overrides: [
-                databaseProvider.overrideWithValue(database),
-                hostRepositoryProvider.overrideWithValue(repository),
-              ],
-            );
-            addTearDown(container.dispose);
+            final (:database, :repository, :container) = _createStore();
             Future<int> create(HostEditDraft draft) => container
                 .read(hostEditViewModelProvider(null).notifier)
                 .save(
@@ -297,12 +282,7 @@ void registerPresentationViewModelsHostEditViewModelTests() {
         test(
           'saves clear, edit, or preserve automation fields by access level',
           () async {
-            final database = AppDatabase.forTesting(NativeDatabase.memory());
-            addTearDown(database.close);
-            final repository = HostRepository(
-              database,
-              SecretEncryptionService.forTesting(),
-            );
+            final (:database, :repository, :container) = _createStore();
             final id = await repository.insert(
               HostsCompanion.insert(
                 label: 'Host',
@@ -316,13 +296,6 @@ void registerPresentationViewModelsHostEditViewModelTests() {
                 remoteMuxBackend: const Value('tmux'),
               ),
             );
-            final container = ProviderContainer(
-              overrides: [
-                databaseProvider.overrideWithValue(database),
-                hostRepositoryProvider.overrideWithValue(repository),
-              ],
-            );
-            addTearDown(container.dispose);
             final viewModel = container.read(
               hostEditViewModelProvider(id).notifier,
             );
@@ -397,12 +370,7 @@ void registerPresentationViewModelsHostEditViewModelTests() {
         );
 
         test('caches an upgraded snippet as auto-connect sends it', () async {
-          final database = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(database.close);
-          final repository = HostRepository(
-            database,
-            SecretEncryptionService.forTesting(),
-          );
+          final (:database, :repository, :container) = _createStore();
           final snippetId = await SnippetRepository(database).insert(
             SnippetsCompanion.insert(
               name: 'Index',
@@ -416,13 +384,6 @@ void registerPresentationViewModelsHostEditViewModelTests() {
               username: 'root',
             ),
           );
-          final container = ProviderContainer(
-            overrides: [
-              databaseProvider.overrideWithValue(database),
-              hostRepositoryProvider.overrideWithValue(repository),
-            ],
-          );
-          addTearDown(container.dispose);
           final viewModel = container.read(
             hostEditViewModelProvider(id).notifier,
           );

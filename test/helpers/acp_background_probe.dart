@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 /// Synthetic `session/update` payloads shaped like the ones claude-agent-acp
 /// 0.113 sends for background work (recorded with MonkeySSH's client
 /// capabilities), and the display terminal form 0.115 sends instead. Ids and
@@ -10,14 +8,37 @@ import 'dart:convert';
 
 const probeOutputPath = '/tmp/acp-probe/tasks/bk1.output';
 
+/// The `content` of a tool call that holds only [text].
+List<Map<String, Object?>> probeTextContent(String text) => [
+  {
+    'type': 'content',
+    'content': {'type': 'text', 'text': text},
+  },
+];
+
+/// One update of the tool call [id], with only the fields that are set.
+Map<String, Object?> probeTool(
+  String id, {
+  String? name,
+  bool update = false,
+  String status = 'completed',
+  Map<String, Object?>? input,
+  Object? output,
+}) => {
+  'sessionUpdate': update ? 'tool_call_update' : 'tool_call',
+  'toolCallId': id,
+  'name': ?name,
+  'status': status,
+  'rawInput': ?input,
+  'rawOutput': ?output,
+};
+
 /// A Bash call with `run_in_background`, through its detached result. The
 /// command's end comes later, as [probeBackgroundBashExit].
 List<Map<String, Object?>> probeBackgroundBash({
   String id = 'toolu_bg',
   String taskId = 'bk1',
-  String outputPath = probeOutputPath,
   String command = 'sleep 20; echo done',
-  String? description = 'Sleep 20s then print a marker',
 }) => [
   {
     'sessionUpdate': 'tool_call',
@@ -52,7 +73,7 @@ List<Map<String, Object?>> probeBackgroundBash({
     'toolCallId': id,
     'rawInput': {
       'command': command,
-      'description': ?description,
+      'description': 'Sleep 20s then print a marker',
       'run_in_background': true,
     },
   },
@@ -78,7 +99,7 @@ List<Map<String, Object?>> probeBackgroundBash({
         'terminal_id': id,
         'data':
             'Command running in background with ID: $taskId. Output is '
-            'being written to: $outputPath. You will be notified when it '
+            'being written to: $probeOutputPath. You will be notified when it '
             'completes. To check interim output, use Read on that file path.',
       },
     },
@@ -180,8 +201,6 @@ List<Map<String, Object?>> probeDisplayTerminalExit({String id = 'toolu_bg'}) =>
 List<Map<String, Object?>> probeMonitor({
   String id = 'toolu_mon',
   String taskId = 'mt1',
-  String description = 'probe ticks',
-  int timeoutMs = 60000,
   bool structured = true,
 }) => [
   {
@@ -204,8 +223,8 @@ List<Map<String, Object?>> probeMonitor({
     },
     'toolCallId': id,
     'rawInput': {
-      'description': description,
-      'timeout_ms': timeoutMs,
+      'description': 'probe ticks',
+      'timeout_ms': 60000,
       'command': r'for i in 1 2 3; do echo tick-$i; sleep 6; done',
     },
   },
@@ -216,7 +235,7 @@ List<Map<String, Object?>> probeMonitor({
         'claudeCode': {
           'toolResponse': {
             'taskId': taskId,
-            'timeoutMs': timeoutMs,
+            'timeoutMs': 60000,
             'persistent': false,
           },
           'toolName': 'Monitor',
@@ -234,15 +253,9 @@ List<Map<String, Object?>> probeMonitor({
     'rawOutput':
         'Monitor started (task $taskId, expires in 1m unless the source ends '
         'first). You will be notified on each event.',
-    'content': [
-      {
-        'type': 'content',
-        'content': {
-          'type': 'text',
-          'text': 'Monitor started (task $taskId, expires in 1m).',
-        },
-      },
-    ],
+    'content': probeTextContent(
+      'Monitor started (task $taskId, expires in 1m).',
+    ),
   },
 ];
 
@@ -301,12 +314,7 @@ List<Map<String, Object?>> probeTaskStop({
       'toolCallId': id,
       'status': 'completed',
       'rawOutput': result,
-      'content': [
-        {
-          'type': 'content',
-          'content': {'type': 'text', 'text': result},
-        },
-      ],
+      'content': probeTextContent(result),
     },
   ];
 }

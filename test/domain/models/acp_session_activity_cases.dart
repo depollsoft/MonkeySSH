@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_session_activity.dart';
@@ -23,7 +21,6 @@ AcpSessionState _sessionWithChildren(
   },
 );
 
-/// Registers tests for acp_session_activity.dart.
 void registerDomainModelsAcpSessionActivityTests() {
   group('acp_session_activity', () {
     test('a prompt in flight is active work', () {

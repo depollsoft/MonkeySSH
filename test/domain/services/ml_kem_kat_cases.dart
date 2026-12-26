@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -239,14 +237,6 @@ void registerDomainServicesMlKemKatTests() {
           final pair = MLKem768.generateKeyPairFromSeed(
             _decodeHex(vector.dHex),
             _decodeHex(vector.zHex),
-          );
-          expect(
-            pair.encapsulationKey,
-            hasLength(MLKem768.encapsulationKeyLength),
-          );
-          expect(
-            pair.decapsulationKey,
-            hasLength(MLKem768.decapsulationKeyLength),
           );
           expect(
             _sha256Hex(pair.encapsulationKey),

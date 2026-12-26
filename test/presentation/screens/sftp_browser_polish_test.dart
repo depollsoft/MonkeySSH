@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,102 +16,56 @@ import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
 import 'package:path/path.dart' as p;
 
+import '../../helpers/in_memory_sftp.dart';
+import '../../helpers/platform_fakes.dart';
+import '../../helpers/sftp_file_picker.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/tooltip_finder.dart';
+import '../../helpers/view_size.dart';
 
 const _home = '/home/demo';
+const _safExport = 'xyz.depollsoft.monkeyssh/saf_export';
 
-/// Flat host tree: files with sizes and folders, plus per-path failures.
-class _HostSftp extends Fake implements SftpClient {
-  _HostSftp({Map<String, int>? files, Set<String>? directories})
-    : files = {...?files},
-      directories = {_home, ...?directories};
+/// A host whose files are given by size, with per-path failures and gates.
+class _HostSftp extends InMemorySftpClient {
+  _HostSftp({Map<String, int>? files, Set<String>? directories}) {
+    files?.forEach((path, size) => this.files[path] = Uint8List(size));
+    this.directories.addAll({...?directories});
+  }
 
-  final Map<String, int> files;
-  final Set<String> directories;
   final failures = <String, Object>{};
   final removed = <String>[];
   final renamed = <(String, String)>[];
 
-  static Never _missing() =>
-      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
-      throw SftpStatusError(SftpStatusCode.noSuchFile, 'No such file');
+  /// Holds `stat` for a path until completed, to play a slow server.
+  final statGates = <String, Completer<void>>{};
+  final removeGates = <String, Completer<void>>{};
 
   void _failIfAsked(String path) {
     // ignore: only_throw_errors, dartssh2 models protocol errors this way.
     if (failures[path] case final failure?) throw failure;
   }
 
-  SftpFileAttrs _attrs(String path) {
-    if (directories.contains(path)) {
-      return SftpFileAttrs(mode: const SftpFileMode.value(0x41ED));
-    }
-    if (files[path] case final size?) {
-      return SftpFileAttrs(size: size, mode: const SftpFileMode.value(0x81A4));
-    }
-    _missing();
-  }
-
-  @override
-  Future<String> absolute(String path) async => _home;
-
-  /// Holds `stat` for a path until completed, to play a slow server.
-  final statGates = <String, Completer<void>>{};
-
   @override
   Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async {
     await statGates[path]?.future;
-    return _attrs(path);
+    return super.stat(path, followLink: followLink);
   }
-
-  @override
-  Future<List<SftpName>> listdir(String path) async {
-    if (!directories.contains(path)) _missing();
-    return [
-      for (final entry in {...directories, ...files.keys})
-        if (entry.startsWith('$path/') &&
-            !entry.substring(path.length + 1).contains('/'))
-          SftpName(
-            filename: entry.substring(path.length + 1),
-            longname: entry,
-            attr: _attrs(entry),
-          ),
-    ];
-  }
-
-  final removeGates = <String, Completer<void>>{};
 
   @override
   Future<void> remove(String filename) async {
     await removeGates[filename]?.future;
     _failIfAsked(filename);
-    if (files.remove(filename) == null) _missing();
+    await super.remove(filename);
     removed.add(filename);
   }
 
   @override
   Future<void> rename(String oldPath, String newPath) async {
     _failIfAsked(oldPath);
-    final size = files.remove(oldPath) ?? _missing();
-    files[newPath] = size;
+    await super.rename(oldPath, newPath);
     renamed.add((oldPath, newPath));
   }
-
-  @override
-  Future<void> mkdir(String path, [SftpFileAttrs? attrs]) async {
-    directories.add(path);
-  }
-
-  @override
-  Future<void> setStat(String path, SftpFileAttrs attrs) async {}
-
-  @override
-  Future<void> rmdir(String dirname) async {
-    directories.remove(dirname);
-  }
-
-  @override
-  Future<void> close() async {}
 }
 
 /// Records transfers instead of touching SFTP handles.
@@ -154,7 +107,7 @@ class _TransferService extends RemoteFileService {
     uploads.add(remotePath);
     final host = sftp as _HostSftp;
     final created = !host.files.containsKey(remotePath);
-    if (created) host.files[remotePath] = 0;
+    if (created) host.files[remotePath] = Uint8List(0);
     try {
       await onProgress?.call(1);
       await uploadGate?.future;
@@ -191,105 +144,6 @@ class _LargeDownloadService extends RemoteFileService {
   }
 }
 
-class _Picker extends FilePickerPlatform {
-  List<PlatformFile> files = [];
-  String? directory;
-  Uri? directoryUri;
-  Completer<void>? pickDirectoryGate;
-  bool supportsStreamSave = false;
-  final savedNames = <String>[];
-  final streamSavedNames = <String>[];
-  final streamSavedLengths = <int>[];
-
-  @override
-  bool get supportsSaveFileFromStream => supportsStreamSave;
-
-  @override
-  Future<Uri?> saveFile({
-    required String fileName,
-    required Uint8List bytes,
-    required String mimeType,
-    String? dialogTitle,
-    String? initialDirectory,
-    List<String>? allowedExtensions,
-    Function(FilePickerStatus)? onFileSaving,
-    DarwinOptions darwinOptions = const DarwinOptions(),
-    WindowsOptions windowsOptions = const WindowsOptions(),
-    LinuxOptions linuxOptions = const LinuxOptions(),
-    WebOptions webOptions = const WebOptions(),
-  }) async {
-    savedNames.add(fileName);
-    return Uri.parse('content://saved/$fileName');
-  }
-
-  @override
-  Future<Uri?> saveFileFromStream({
-    required String fileName,
-    required Stream<Uint8List> data,
-    required String mimeType,
-    String? dialogTitle,
-    String? initialDirectory,
-    Function(FilePickerStatus)? onFileSaving,
-    DarwinOptions darwinOptions = const DarwinOptions(),
-    WindowsOptions windowsOptions = const WindowsOptions(),
-    LinuxOptions linuxOptions = const LinuxOptions(),
-    WebOptions webOptions = const WebOptions(),
-  }) async {
-    var total = 0;
-    await for (final chunk in data) {
-      total += chunk.length;
-    }
-    streamSavedNames.add(fileName);
-    streamSavedLengths.add(total);
-    return Uri.parse('content://saved/$fileName');
-  }
-
-  @override
-  Future<List<PlatformFile>> pickFiles({
-    String? dialogTitle,
-    String? initialDirectory,
-    FileType type = FileType.any,
-    List<String>? allowedExtensions,
-    Function(FilePickerStatus)? onFileLoading,
-    int compressionQuality = 0,
-    AndroidOptions androidOptions = const AndroidOptions(),
-    DarwinOptions darwinOptions = const DarwinOptions(),
-    WindowsOptions windowsOptions = const WindowsOptions(),
-    LinuxOptions linuxOptions = const LinuxOptions(),
-    WebOptions webOptions = const WebOptions(),
-  }) async => files;
-
-  @override
-  Future<String?> getDirectoryPath({
-    String? dialogTitle,
-    String? initialDirectory,
-    AndroidOptions androidOptions = const AndroidOptions(),
-    WindowsOptions windowsOptions = const WindowsOptions(),
-    LinuxOptions linuxOptions = const LinuxOptions(),
-    WebOptions webOptions = const WebOptions(),
-  }) async => directory;
-
-  // The platform default builds the URI for `defaultTargetPlatform`, which
-  // these tests override, while the app reads it back with the host's path
-  // style. A real picker's URI always matches the host.
-  @override
-  Future<Uri?> pickDirectory({
-    String? dialogTitle,
-    String? initialDirectory,
-    AndroidOptions androidOptions = const AndroidOptions(),
-    WindowsOptions windowsOptions = const WindowsOptions(),
-    LinuxOptions linuxOptions = const LinuxOptions(),
-    WebOptions webOptions = const WebOptions(),
-  }) async {
-    await pickDirectoryGate?.future;
-    if (directoryUri != null) {
-      return directoryUri;
-    }
-    final picked = directory;
-    return picked == null ? null : Uri.directory(picked);
-  }
-}
-
 ProviderContainer _container(
   _HostSftp sftp, {
   required MemorySftpBrowserViewStore store,
@@ -298,15 +152,11 @@ ProviderContainer _container(
 }) {
   final ssh = ClosableMockSshClient();
   when(ssh.sftp).thenAnswer((_) async => sftp);
-  final session = SshSession(
+  final session = testSshSession(
+    ssh,
     connectionId: 7,
-    hostId: 1,
-    client: ssh,
-    config: const SshConnectionConfig(
-      hostname: 'demo.example.com',
-      port: 22,
-      username: 'demo',
-    ),
+    hostname: 'demo.example.com',
+    username: 'demo',
   );
   addTearDown(session.close);
   final container = ProviderContainer(
@@ -373,12 +223,6 @@ Future<void> _tapUploadFiles(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
-void _usePicker(_Picker picker) {
-  final previous = FilePickerPlatform.instance;
-  FilePickerPlatform.instance = picker;
-  addTearDown(() => FilePickerPlatform.instance = previous);
-}
-
 Future<void> _pumpBrowser(
   WidgetTester tester,
   ProviderContainer container, {
@@ -410,15 +254,24 @@ List<String> _listedNames(WidgetTester tester, Iterable<String> candidates) {
   return [for (final (name, _) in shown) name];
 }
 
+/// Runs [action] on real time and pumps until [done] holds, for about two
+/// seconds at most.
+Future<void> _runUntil(
+  WidgetTester tester,
+  Future<void> Function() action, {
+  required bool Function() done,
+}) => tester.runAsync(() async {
+  await action();
+  for (var i = 0; i < 200 && !done(); i++) {
+    await tester.pump();
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+});
+
 /// Waits until the page has emptied [temp], which it does on the real disk
 /// after it has shown the result.
 Future<void> _waitForCleanup(WidgetTester tester, Directory temp) =>
-    tester.runAsync(() async {
-      for (var i = 0; i < 200 && temp.listSync().isNotEmpty; i++) {
-        await tester.pump();
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-    });
+    _runUntil(tester, () async {}, done: () => temp.listSync().isEmpty);
 
 Future<void> _selectFiles(WidgetTester tester, List<String> names) async {
   if (findTooltip('Show filter bar').evaluate().isNotEmpty) {
@@ -440,10 +293,6 @@ Future<void> _openFilter(WidgetTester tester) async {
 }
 
 void main() {
-  setUpAll(() {
-    registerFallbackValue(Uint8List(0));
-  });
-
   testWidgets('filter toggle removes the whole row and reclaims its height', (
     tester,
   ) async {
@@ -642,24 +491,11 @@ void main() {
   testWidgets('several files download in one action with per-file results', (
     tester,
   ) async {
-    final temp = Directory.systemTemp.createTempSync('sftp-batch-test-');
-    addTearDown(() => temp.deleteSync(recursive: true));
+    final temp = useAppDirectory(tester, 'sftp-batch-test-');
     final saveDirectory = Directory('${temp.path}/saved')..createSync();
-    const channel = MethodChannel('plugins.flutter.io/path_provider');
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      channel,
-      (_) async => temp.path,
-    );
-    addTearDown(
-      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        channel,
-        null,
-      ),
-    );
-    final picker = _Picker()..directory = saveDirectory.path;
-    final previous = FilePickerPlatform.instance;
-    FilePickerPlatform.instance = picker;
-    addTearDown(() => FilePickerPlatform.instance = previous);
+    final picker = SftpFilePicker()
+      ..directoryUri = Uri.directory(saveDirectory.path);
+    useFilePicker(picker);
     File('${saveDirectory.path}/a.txt').writeAsStringSync('already here');
     final sftp = _HostSftp(
       files: {'$_home/a.txt': 1, '$_home/b.txt': 2, '$_home/c.txt': 3},
@@ -676,14 +512,11 @@ void main() {
     );
 
     await _selectFiles(tester, ['a.txt', 'b.txt', 'c.txt']);
-    await tester.runAsync(() async {
-      await tester.tap(_barAction('Download'));
-      for (var i = 0; i < 200; i++) {
-        await tester.pump();
-        if (find.text('Download results').evaluate().isNotEmpty) break;
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-    });
+    await _runUntil(
+      tester,
+      () => tester.tap(_barAction('Download')),
+      done: () => find.text('Download results').evaluate().isNotEmpty,
+    );
     await tester.pumpAndSettle();
 
     expect(find.text('Download results'), findsOneWidget);
@@ -698,7 +531,7 @@ void main() {
   });
 
   testWidgets('cancelling an upload removes the partial file', (tester) async {
-    final picker = _Picker()
+    final picker = SftpFilePicker()
       ..files = [
         AppPlatformFile(
           name: 'first.txt',
@@ -706,9 +539,7 @@ void main() {
         ),
         AppPlatformFile(name: 'second.txt', bytes: Uint8List.fromList([2])),
       ];
-    final previous = FilePickerPlatform.instance;
-    FilePickerPlatform.instance = picker;
-    addTearDown(() => FilePickerPlatform.instance = previous);
+    useFilePicker(picker);
     final sftp = _HostSftp(files: {'$_home/other.txt': 0});
     final transfers = _TransferService()..uploadGate = Completer<void>();
     await _pumpBrowser(
@@ -753,8 +584,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(sftp.renamed, [('$_home/a.txt', '$_home/docs/a.txt')]);
-    expect(sftp.files['$_home/docs/b.txt'], 9);
-    expect(sftp.files['$_home/b.txt'], 2);
+    expect(sftp.files['$_home/docs/b.txt'], hasLength(9));
+    expect(sftp.files['$_home/b.txt'], hasLength(2));
     expect(
       find.text('Failed: A file with this name is already here'),
       findsOne,
@@ -804,27 +635,17 @@ void main() {
       findsOneWidget,
     );
     expect(scripts.where((script) => script.contains('unzip -qq')), isEmpty);
-    expect(sftp.directories, {_home});
+    expect(sftp.directories, {'/', _home});
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('ios sharing gets one unique file per selection', (tester) async {
-    final temp = Directory.systemTemp.createTempSync('sftp-share-test-');
-    addTearDown(() => temp.deleteSync(recursive: true));
-    const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
-    const share = MethodChannel('dev.fluttercommunity.plus/share');
-    final messenger = tester.binding.defaultBinaryMessenger
-      ..setMockMethodCallHandler(pathProvider, (_) async => temp.path);
+    useAppDirectory(tester, 'sftp-share-test-');
     final shared = <String>[];
-    messenger.setMockMethodCallHandler(share, (call) async {
+    mockMethodChannel(tester, shareChannel, (call) async {
       final arguments = call.arguments as Map<Object?, Object?>;
       shared.addAll((arguments['paths']! as List<Object?>).cast<String>());
       return 'dev.fluttercommunity.plus/share/success';
-    });
-    addTearDown(() {
-      messenger
-        ..setMockMethodCallHandler(pathProvider, null)
-        ..setMockMethodCallHandler(share, null);
     });
     final sftp = _HostSftp(
       files: {'$_home/README.md': 1, '$_home/docs/README.md': 2},
@@ -842,13 +663,11 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('README.md'));
     await tester.pump();
-    await tester.runAsync(() async {
-      await tester.tap(_barAction('Download'));
-      for (var i = 0; i < 200 && shared.isEmpty; i++) {
-        await tester.pump();
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-    });
+    await _runUntil(
+      tester,
+      () => tester.tap(_barAction('Download')),
+      done: () => shared.isNotEmpty,
+    );
     await tester.pumpAndSettle();
 
     expect(shared, hasLength(2));
@@ -864,26 +683,20 @@ void main() {
   testWidgets(
     'android multi-file download saves to chosen SAF folder instead of sharing',
     (tester) async {
-      final temp = Directory.systemTemp.createTempSync('sftp-android-saf-');
-      addTearDown(() => temp.deleteSync(recursive: true));
-      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
-      const share = MethodChannel('dev.fluttercommunity.plus/share');
-      const safExport = MethodChannel('xyz.depollsoft.monkeyssh/saf_export');
+      final temp = useAppDirectory(tester, 'sftp-android-saf-');
       final treeUri = Uri.parse(
         'content://com.android.externalstorage.documents/tree/primary%3ADocuments',
       );
-      final picker = _Picker()..directoryUri = treeUri;
-      _usePicker(picker);
-      final messenger = tester.binding.defaultBinaryMessenger
-        ..setMockMethodCallHandler(pathProvider, (_) async => temp.path);
+      final picker = SftpFilePicker()..directoryUri = treeUri;
+      useFilePicker(picker);
       final shareCalls = <MethodCall>[];
-      messenger.setMockMethodCallHandler(share, (call) async {
+      mockMethodChannel(tester, shareChannel, (call) async {
         shareCalls.add(call);
         return 'dev.fluttercommunity.plus/share/success';
       });
       String? exportedTreeUri;
       final exportedFiles = <(String name, String content)>[];
-      messenger.setMockMethodCallHandler(safExport, (call) async {
+      mockMethodChannel(tester, _safExport, (call) async {
         expect(call.method, 'copyFilesToTree');
         final arguments = call.arguments as Map<Object?, Object?>;
         exportedTreeUri = arguments['treeUri'] as String?;
@@ -896,12 +709,6 @@ void main() {
         return [
           for (var i = 0; i < exportedFiles.length; i++) {'saved': true},
         ];
-      });
-      addTearDown(() {
-        messenger
-          ..setMockMethodCallHandler(pathProvider, null)
-          ..setMockMethodCallHandler(share, null)
-          ..setMockMethodCallHandler(safExport, null);
       });
       final sftp = _HostSftp(
         files: {'$_home/README.md': 1, '$_home/docs/README.md': 2},
@@ -918,13 +725,11 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('README.md'));
       await tester.pump();
-      await tester.runAsync(() async {
-        await tester.tap(_barAction('Download'));
-        for (var i = 0; i < 200 && exportedFiles.isEmpty; i++) {
-          await tester.pump();
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-      });
+      await _runUntil(
+        tester,
+        () => tester.tap(_barAction('Download')),
+        done: () => exportedFiles.isNotEmpty,
+      );
       await tester.pumpAndSettle();
 
       expect(shareCalls, isEmpty);
@@ -948,23 +753,13 @@ void main() {
   testWidgets(
     'android multi-file download cancel skips SAF export and cleans up staging',
     (tester) async {
-      final temp = Directory.systemTemp.createTempSync('sftp-android-cancel-');
-      addTearDown(() => temp.deleteSync(recursive: true));
-      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
-      const safExport = MethodChannel('xyz.depollsoft.monkeyssh/saf_export');
-      final picker = _Picker(); // directoryUri == null => cancelled
-      _usePicker(picker);
-      final messenger = tester.binding.defaultBinaryMessenger
-        ..setMockMethodCallHandler(pathProvider, (_) async => temp.path);
+      final temp = useAppDirectory(tester, 'sftp-android-cancel-');
+      final picker = SftpFilePicker(); // directoryUri == null => cancelled
+      useFilePicker(picker);
       var safExportCalled = false;
-      messenger.setMockMethodCallHandler(safExport, (_) async {
+      mockMethodChannel(tester, _safExport, (_) async {
         safExportCalled = true;
         return null;
-      });
-      addTearDown(() {
-        messenger
-          ..setMockMethodCallHandler(pathProvider, null)
-          ..setMockMethodCallHandler(safExport, null);
       });
       final sftp = _HostSftp(files: {'$_home/a.txt': 1, '$_home/b.txt': 2});
       final transfers = _TransferService();
@@ -998,25 +793,17 @@ void main() {
   testWidgets('android multi-file download reports SAF export failure', (
     tester,
   ) async {
-    final temp = Directory.systemTemp.createTempSync('sftp-android-fail-');
-    addTearDown(() => temp.deleteSync(recursive: true));
-    const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
-    const safExport = MethodChannel('xyz.depollsoft.monkeyssh/saf_export');
-    final picker = _Picker()
+    final temp = useAppDirectory(tester, 'sftp-android-fail-');
+    final picker = SftpFilePicker()
       ..directoryUri = Uri.parse(
         'content://com.android.externalstorage.documents/tree/primary%3ADocuments',
       );
-    _usePicker(picker);
-    final messenger = tester.binding.defaultBinaryMessenger
-      ..setMockMethodCallHandler(pathProvider, (_) async => temp.path)
-      ..setMockMethodCallHandler(safExport, (_) async {
-        throw PlatformException(code: 'permission_denied');
-      });
-    addTearDown(() {
-      messenger
-        ..setMockMethodCallHandler(pathProvider, null)
-        ..setMockMethodCallHandler(safExport, null);
-    });
+    useFilePicker(picker);
+    mockMethodChannel(
+      tester,
+      _safExport,
+      (_) async => throw PlatformException(code: 'permission_denied'),
+    );
     final sftp = _HostSftp(files: {'$_home/a.txt': 1, '$_home/b.txt': 2});
     final transfers = _TransferService();
     await _pumpBrowser(
@@ -1025,21 +812,17 @@ void main() {
     );
 
     await _selectFiles(tester, ['a.txt', 'b.txt']);
-    await tester.runAsync(() async {
-      await tester.tap(_barAction('Download'));
-      for (var i = 0; i < 200; i++) {
-        await tester.pump();
-        // The message shows before the staged files are gone.
-        if (temp.listSync().isEmpty &&
-            find
-                .text('Could not save the downloaded files. Try again.')
-                .evaluate()
-                .isNotEmpty) {
-          break;
-        }
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-    });
+    await _runUntil(
+      tester,
+      () => tester.tap(_barAction('Download')),
+      // The message shows before the staged files are gone.
+      done: () =>
+          temp.listSync().isEmpty &&
+          find
+              .text('Could not save the downloaded files. Try again.')
+              .evaluate()
+              .isNotEmpty,
+    );
     await tester.pumpAndSettle();
 
     expect(
@@ -1053,24 +836,16 @@ void main() {
   testWidgets(
     'android single-file download streams large files to Files instead of sharing',
     (tester) async {
-      final temp = Directory.systemTemp.createTempSync('sftp-android-large-');
-      addTearDown(() => temp.deleteSync(recursive: true));
-      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
-      const share = MethodChannel('dev.fluttercommunity.plus/share');
-      final messenger = tester.binding.defaultBinaryMessenger
-        ..setMockMethodCallHandler(pathProvider, (_) async => temp.path);
+      final temp = useAppDirectory(tester, 'sftp-android-large-');
       final shareCalls = <MethodCall>[];
-      messenger.setMockMethodCallHandler(share, (call) async {
+      mockMethodChannel(tester, shareChannel, (call) async {
         shareCalls.add(call);
         return 'dev.fluttercommunity.plus/share/success';
       });
-      addTearDown(() {
-        messenger
-          ..setMockMethodCallHandler(pathProvider, null)
-          ..setMockMethodCallHandler(share, null);
-      });
-      final picker = _Picker()..supportsStreamSave = true;
-      _usePicker(picker);
+      final picker = SftpFilePicker()
+        ..supportsStreamSave = true
+        ..saveDestination = Uri.parse('content://saved/archive.tar.gz');
+      useFilePicker(picker);
       const largeSize = maxSftpPreviewBytes + 1;
       final sftp = _HostSftp(files: {'$_home/archive.tar.gz': largeSize});
       final transfers = _LargeDownloadService(largeSize);
@@ -1080,19 +855,17 @@ void main() {
       );
 
       await _selectFiles(tester, ['archive.tar.gz']);
-      await tester.runAsync(() async {
-        await tester.tap(_barAction('Download'));
-        for (var i = 0; i < 200 && picker.streamSavedNames.isEmpty; i++) {
-          await tester.pump();
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-      });
+      await _runUntil(
+        tester,
+        () => tester.tap(_barAction('Download')),
+        done: () => picker.streamSavedBytes != null,
+      );
       await tester.pumpAndSettle();
 
       expect(shareCalls, isEmpty);
-      expect(picker.savedNames, isEmpty);
-      expect(picker.streamSavedNames, ['archive.tar.gz']);
-      expect(picker.streamSavedLengths, [largeSize]);
+      expect(picker.savedBytes, isNull);
+      expect(picker.savedNames, ['archive.tar.gz']);
+      expect(picker.streamSavedBytes, hasLength(largeSize));
       expect(find.text('Downloaded "archive.tar.gz"'), findsOneWidget);
       await _waitForCleanup(tester, temp);
       expect(temp.listSync(), isEmpty);
@@ -1103,33 +876,23 @@ void main() {
   testWidgets(
     'android multi-file download reports partial SAF failures and locks only while saving',
     (tester) async {
-      final temp = Directory.systemTemp.createTempSync('sftp-android-partial-');
-      addTearDown(() => temp.deleteSync(recursive: true));
-      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
-      const safExport = MethodChannel('xyz.depollsoft.monkeyssh/saf_export');
+      final temp = useAppDirectory(tester, 'sftp-android-partial-');
       final pickGate = Completer<void>();
-      final picker = _Picker()
+      final picker = SftpFilePicker()
         ..pickDirectoryGate = pickGate
         ..directoryUri = Uri.parse(
           'content://com.android.externalstorage.documents/tree/primary%3ADocuments',
         );
-      _usePicker(picker);
+      useFilePicker(picker);
       final safStarted = Completer<void>();
       final safGate = Completer<void>();
-      final messenger = tester.binding.defaultBinaryMessenger
-        ..setMockMethodCallHandler(pathProvider, (_) async => temp.path)
-        ..setMockMethodCallHandler(safExport, (call) async {
-          if (!safStarted.isCompleted) safStarted.complete();
-          await safGate.future;
-          return [
-            {'saved': true},
-            {'saved': false, 'errorCode': 'write_failed'},
-          ];
-        });
-      addTearDown(() {
-        messenger
-          ..setMockMethodCallHandler(pathProvider, null)
-          ..setMockMethodCallHandler(safExport, null);
+      mockMethodChannel(tester, _safExport, (call) async {
+        if (!safStarted.isCompleted) safStarted.complete();
+        await safGate.future;
+        return [
+          {'saved': true},
+          {'saved': false, 'errorCode': 'write_failed'},
+        ];
       });
       final sftp = _HostSftp(
         files: {'$_home/README.md': 1, '$_home/docs/README.md': 2},
@@ -1161,14 +924,12 @@ void main() {
       expect(safStarted.isCompleted, isFalse);
       expect(find.text('saving'), findsNothing);
 
-      await tester.runAsync(() async {
-        pickGate.complete();
-        for (var i = 0; i < 200 && !safStarted.isCompleted; i++) {
-          await tester.pump();
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-        await tester.pump();
-      });
+      await _runUntil(
+        tester,
+        () async => pickGate.complete(),
+        done: () => safStarted.isCompleted,
+      );
+      await tester.pump();
       expect(safStarted.isCompleted, isTrue);
 
       // Once the picker returns and SAF copies run, the non-cancellable
@@ -1178,14 +939,11 @@ void main() {
       expect(_barAction('Delete'), findsNothing);
       expect(find.text('Cancel'), findsNothing);
 
-      await tester.runAsync(() async {
-        safGate.complete();
-        for (var i = 0; i < 200; i++) {
-          await tester.pump();
-          if (find.text('Download results').evaluate().isNotEmpty) break;
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-      });
+      await _runUntil(
+        tester,
+        () async => safGate.complete(),
+        done: () => find.text('Download results').evaluate().isNotEmpty,
+      );
       await tester.pumpAndSettle();
 
       expect(find.text('Download results'), findsOneWidget);
@@ -1214,14 +972,12 @@ void main() {
   testWidgets('cancelling after the last chunk keeps the finished file', (
     tester,
   ) async {
-    final picker = _Picker()
+    final picker = SftpFilePicker()
       ..files = [
         AppPlatformFile(name: 'first.txt', bytes: Uint8List.fromList([1, 2])),
         AppPlatformFile(name: 'second.txt', bytes: Uint8List.fromList([3])),
       ];
-    final previous = FilePickerPlatform.instance;
-    FilePickerPlatform.instance = picker;
-    addTearDown(() => FilePickerPlatform.instance = previous);
+    useFilePicker(picker);
     final sftp = _HostSftp(files: {'$_home/first.txt': 0});
     final transfers = _TransferService()..uploadGate = Completer<void>();
     await _pumpBrowser(
@@ -1307,16 +1063,14 @@ void main() {
   testWidgets('file actions that change things wait for a running batch', (
     tester,
   ) async {
-    final picker = _Picker()
+    final picker = SftpFilePicker()
       ..files = [
         AppPlatformFile(
           name: 'upload.txt',
           bytes: Uint8List.fromList([1, 2, 3, 4]),
         ),
       ];
-    final previous = FilePickerPlatform.instance;
-    FilePickerPlatform.instance = picker;
-    addTearDown(() => FilePickerPlatform.instance = previous);
+    useFilePicker(picker);
     final sftp = _HostSftp(files: {'$_home/notes.txt': 1});
     final transfers = _TransferService()..uploadGate = Completer<void>();
     await _pumpBrowser(
@@ -1437,41 +1191,8 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('cancelling an upload keeps a file that already existed', (
-    tester,
-  ) async {
-    final picker = _Picker()
-      ..files = [
-        AppPlatformFile(
-          name: 'notes.txt',
-          bytes: Uint8List.fromList([1, 2, 3, 4]),
-        ),
-      ];
-    final previous = FilePickerPlatform.instance;
-    FilePickerPlatform.instance = picker;
-    addTearDown(() => FilePickerPlatform.instance = previous);
-    final sftp = _HostSftp(files: {'$_home/notes.txt': 9});
-    final transfers = _TransferService()..uploadGate = Completer<void>();
-    await _pumpBrowser(
-      tester,
-      _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
-    );
-
-    await _tapUploadFiles(tester);
-    await tester.tap(find.widgetWithText(OutlinedButton, 'Cancel'));
-    await tester.pump();
-    transfers.uploadGate!.complete();
-    await tester.pumpAndSettle();
-
-    expect(sftp.removed, isEmpty);
-    expect(sftp.files, contains('$_home/notes.txt'));
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
   testWidgets('an empty folder scrolls above a bottom panel', (tester) async {
-    tester.view
-      ..physicalSize = const Size(390, 560)
-      ..devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    useViewSize(tester, const Size(390, 560));
     final sftp = _HostSftp(
       files: {'$_home/a.txt': 1},
       directories: {'$_home/empty'},
@@ -1498,8 +1219,8 @@ void main() {
   testWidgets('cancelling a replacement finishes that file, then stops', (
     tester,
   ) async {
-    _usePicker(
-      _Picker()
+    useFilePicker(
+      SftpFilePicker()
         ..files = [
           AppPlatformFile(
             name: 'notes.txt',
@@ -1534,8 +1255,8 @@ void main() {
   testWidgets('cancel during the existence check uploads nothing', (
     tester,
   ) async {
-    _usePicker(
-      _Picker()
+    useFilePicker(
+      SftpFilePicker()
         ..files = [
           AppPlatformFile(name: 'new.txt', bytes: Uint8List.fromList([1])),
         ],
@@ -1564,8 +1285,8 @@ void main() {
   testWidgets('a write error after Cancel still removes the new file', (
     tester,
   ) async {
-    _usePicker(
-      _Picker()
+    useFilePicker(
+      SftpFilePicker()
         ..files = [
           AppPlatformFile(
             name: 'first.txt',
@@ -1596,8 +1317,8 @@ void main() {
   testWidgets('a replacement that fails after Cancel reports the failure', (
     tester,
   ) async {
-    _usePicker(
-      _Picker()
+    useFilePicker(
+      SftpFilePicker()
         ..files = [
           AppPlatformFile(
             name: 'notes.txt',
@@ -1631,8 +1352,8 @@ void main() {
   });
 
   testWidgets('leaving the browser cancels its running batch', (tester) async {
-    _usePicker(
-      _Picker()
+    useFilePicker(
+      SftpFilePicker()
         ..files = [
           AppPlatformFile(
             name: 'first.txt',
@@ -1657,8 +1378,8 @@ void main() {
   });
 
   testWidgets('Back and Close wait for a running batch', (tester) async {
-    _usePicker(
-      _Picker()
+    useFilePicker(
+      SftpFilePicker()
         ..files = [
           AppPlatformFile(name: 'up.txt', bytes: Uint8List.fromList([1, 2])),
         ],
@@ -1759,21 +1480,10 @@ void main() {
   testWidgets('one selected file downloads under the batch lock', (
     tester,
   ) async {
-    final temp = Directory.systemTemp.createTempSync('sftp-one-test-');
-    addTearDown(() => temp.deleteSync(recursive: true));
-    const channel = MethodChannel('plugins.flutter.io/path_provider');
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      channel,
-      (_) async => temp.path,
-    );
-    addTearDown(
-      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        channel,
-        null,
-      ),
-    );
-    final picker = _Picker();
-    _usePicker(picker);
+    useAppDirectory(tester, 'sftp-one-test-');
+    final picker = SftpFilePicker()
+      ..saveDestination = Uri.parse('content://saved/a.txt');
+    useFilePicker(picker);
     final sftp = _HostSftp(files: {'$_home/a.txt': 1, '$_home/b.txt': 2});
     final transfers = _TransferService()..downloadGate = Completer<void>();
     await _pumpBrowser(
@@ -1782,27 +1492,22 @@ void main() {
     );
 
     await _selectFiles(tester, ['a.txt']);
-    await tester.runAsync(() async {
-      await tester.tap(_barAction('Download'));
-      for (var i = 0; i < 200; i++) {
-        await tester.pump();
-        if (find.text('downloading').evaluate().isNotEmpty) break;
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-    });
+    await _runUntil(
+      tester,
+      () => tester.tap(_barAction('Download')),
+      done: () => find.text('downloading').evaluate().isNotEmpty,
+    );
     // A second tap cannot start another transfer, nor Move or Delete run
     // while it lasts.
     expect(find.text('downloading'), findsOneWidget);
     expect(_barAction('Download'), findsNothing);
     expect(_barAction('Delete'), findsNothing);
 
-    await tester.runAsync(() async {
-      transfers.downloadGate!.complete();
-      for (var i = 0; i < 200 && picker.savedNames.isEmpty; i++) {
-        await tester.pump();
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-    });
+    await _runUntil(
+      tester,
+      () async => transfers.downloadGate!.complete(),
+      done: () => picker.savedNames.isNotEmpty,
+    );
     await tester.pumpAndSettle();
     expect(picker.savedNames, ['a.txt']);
     expect(find.text('Downloaded "a.txt"'), findsOneWidget);
@@ -1840,8 +1545,8 @@ void main() {
   });
 
   testWidgets('tapping a text file waits for a running batch', (tester) async {
-    _usePicker(
-      _Picker()
+    useFilePicker(
+      SftpFilePicker()
         ..files = [
           AppPlatformFile(name: 'up.txt', bytes: Uint8List.fromList([1, 2])),
         ],

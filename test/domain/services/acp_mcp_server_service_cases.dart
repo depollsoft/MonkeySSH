@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 
 import 'package:drift/drift.dart'
@@ -84,7 +82,6 @@ class _ServerRowReads extends QueryInterceptor {
   }
 }
 
-/// Registers tests from acp_mcp_server_service_test.dart.
 void registerDomainServicesAcpMcpServerServiceTests() {
   group('acp_mcp_server_service', () {
     group('AcpMcpServerConfig.toAcpJson', () {

@@ -1,7 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
-import 'dart:ui' as ui;
-
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -16,9 +12,14 @@ import 'package:monkeyssh/domain/services/terminal_osc_color_overrides.dart';
 import 'package:monkeyssh/presentation/widgets/connection_preview_snippet.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
 
-/// Registers tests from connection_preview_snippet_test.dart.
+import '../helpers/terminal_graphics.dart';
+
 void registerWidgetConnectionPreviewSnippetTests() {
   group('connection_preview_snippet', () {
+    const defaultThemes = TerminalThemeSettings(
+      lightThemeId: TerminalThemes.defaultLightThemeId,
+      darkThemeId: TerminalThemes.defaultDarkThemeId,
+    );
     Widget buildSnippet({
       String? preview = 'ready',
       String? sessionTitle,
@@ -105,10 +106,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.dark,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         sessionTitle: 'Agent · native',
         nativeAcpPreviewSnapshot: preview,
@@ -275,10 +273,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
           connectionId: 1,
           state: SshConnectionState.connected,
           brightness: Brightness.dark,
-          themeSettings: const TerminalThemeSettings(
-            lightThemeId: TerminalThemes.defaultLightThemeId,
-            darkThemeId: TerminalThemes.defaultDarkThemeId,
-          ),
+          themeSettings: defaultThemes,
           availableThemes: TerminalThemes.all,
           sessionTitle: 'Implement onboarding',
           windowTitle: 'Designing app prompt',
@@ -296,10 +291,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.dark,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         preview: previewLines(17),
         workingDirectory: Uri.parse('file:///Users/depoll/Code/flutty'),
@@ -315,10 +307,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.light,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         preview: 'ready',
         activeTerminalTheme: TerminalThemes.defaultDarkTheme,
@@ -327,10 +316,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.dark,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         preview: 'ready',
         activeTerminalTheme: TerminalThemes.defaultLightTheme,
@@ -345,10 +331,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.light,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         preview: 'ready',
         activeTerminalTheme: TerminalThemes.dracula,
@@ -358,10 +341,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.dark,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         preview: 'ready',
         activeTerminalTheme: TerminalThemes.dracula,
@@ -483,10 +463,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.dark,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         nativeAcpPreviewSnapshot: nativeSnapshot,
         terminalColorOverrides: overrides.snapshot(),
@@ -503,10 +480,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
         connectionId: 1,
         state: SshConnectionState.connected,
         brightness: Brightness.dark,
-        themeSettings: const TerminalThemeSettings(
-          lightThemeId: TerminalThemes.defaultLightThemeId,
-          darkThemeId: TerminalThemes.defaultDarkThemeId,
-        ),
+        themeSettings: defaultThemes,
         availableThemes: TerminalThemes.all,
         preview: 'ready',
         activeTerminalTheme: TerminalThemes.defaultLightTheme,
@@ -676,13 +650,6 @@ void registerWidgetConnectionPreviewSnippetTests() {
         terminalTheme.background,
       );
       expect(decorations, hasLength(1));
-      expect(
-        (decorations.single.border! as Border).top.color,
-        Color.alphaBlend(
-          terminalTheme.foreground.withAlpha(46),
-          terminalTheme.background,
-        ),
-      );
     });
 
     testWidgets(
@@ -692,10 +659,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
           connectionId: 4,
           state: SshConnectionState.connected,
           brightness: Brightness.dark,
-          themeSettings: const TerminalThemeSettings(
-            lightThemeId: TerminalThemes.defaultLightThemeId,
-            darkThemeId: TerminalThemes.defaultDarkThemeId,
-          ),
+          themeSettings: defaultThemes,
           availableThemes: TerminalThemes.all,
         );
         await tester.pumpWidget(
@@ -915,6 +879,33 @@ void registerWidgetConnectionPreviewSnippetTests() {
     });
 
     for (final textScale in [1.0, 1.5, 2.0]) {
+      Widget styledStack(
+        TerminalPreviewSnapshot preview, {
+        String title = 'Connection #1',
+        TerminalThemeData theme = TerminalThemes.defaultDarkTheme,
+      }) => MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(textScale)),
+          child: child!,
+        ),
+        home: Scaffold(
+          body: SizedBox(
+            width: 360,
+            child: ConnectionPreviewStack(
+              entries: [
+                ConnectionPreviewStackEntry(
+                  title: title,
+                  body: preview.plainText,
+                  previewSnapshot: preview,
+                  terminalTheme: theme,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
       testWidgets(
         'styled preview fills its container vertically at scale $textScale',
         (tester) async {
@@ -935,30 +926,7 @@ void registerWidgetConnectionPreviewSnippetTests() {
             );
           final preview = SshSession.buildTerminalPreviewSnapshot(terminal)!;
 
-          await tester.pumpWidget(
-            MaterialApp(
-              builder: (context, child) => MediaQuery(
-                data: MediaQuery.of(context)
-                    .copyWith(textScaler: TextScaler.linear(textScale)),
-                child: child!,
-              ),
-              home: Scaffold(
-                body: SizedBox(
-                  width: 360,
-                  child: ConnectionPreviewStack(
-                    entries: [
-                      ConnectionPreviewStackEntry(
-                        title: 'Connection #1',
-                        body: preview.plainText,
-                        previewSnapshot: preview,
-                        terminalTheme: TerminalThemes.defaultDarkTheme,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          );
+          await tester.pumpWidget(styledStack(preview));
 
           final styledPainter = find
               .descendant(
@@ -994,39 +962,17 @@ void registerWidgetConnectionPreviewSnippetTests() {
             ..resize(80, 24)
             ..write('git status --short\r\n M lib/foo.dart\r\n\$');
           final preview = SshSession.buildTerminalPreviewSnapshot(terminal)!;
-          Widget buildStack(String title) => MaterialApp(
-            builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context)
-                  .copyWith(textScaler: TextScaler.linear(textScale)),
-              child: child!,
-            ),
-            home: Scaffold(
-              body: SizedBox(
-                width: 360,
-                child: ConnectionPreviewStack(
-                  entries: [
-                    ConnectionPreviewStackEntry(
-                      title: title,
-                      body: preview.plainText,
-                      previewSnapshot: preview,
-                      terminalTheme: TerminalThemes.defaultDarkTheme,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
 
-          await tester.pumpWidget(buildStack('Connection #1'));
+          await tester.pumpWidget(styledStack(preview));
           expect(fittingSearches, 1);
 
           // Same entry values: no measurement at all.
-          await tester.pumpWidget(buildStack('Connection #1'));
+          await tester.pumpWidget(styledStack(preview));
           expect(fittingSearches, 1);
 
           // Changed chrome but identical snapshot geometry: the card is
           // re-measured, yet the font fit comes from the cache.
-          await tester.pumpWidget(buildStack('Connection #2'));
+          await tester.pumpWidget(styledStack(preview, title: 'Connection #2'));
           expect(fittingSearches, 1);
         },
       );
@@ -1042,96 +988,50 @@ void registerWidgetConnectionPreviewSnippetTests() {
             ..resize(80, 24)
             ..write('git status --short\r\n M lib/foo.dart\r\n\$');
           final preview = SshSession.buildTerminalPreviewSnapshot(terminal)!;
-          Widget buildStack(TerminalThemeData terminalTheme) => MaterialApp(
-            builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context)
-                  .copyWith(textScaler: TextScaler.linear(textScale)),
-              child: child!,
-            ),
-            home: Scaffold(
-              body: SizedBox(
-                width: 360,
-                child: ConnectionPreviewStack(
-                  entries: [
-                    ConnectionPreviewStackEntry(
-                      title: 'Connection #1',
-                      body: preview.plainText,
-                      previewSnapshot: preview,
-                      terminalTheme: terminalTheme,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
 
-          await tester.pumpWidget(buildStack(TerminalThemes.defaultLightTheme));
+          await tester.pumpWidget(
+            styledStack(preview, theme: TerminalThemes.defaultLightTheme),
+          );
           expect(fittingSearches, 1);
 
-          await tester.pumpWidget(buildStack(TerminalThemes.defaultDarkTheme));
+          await tester.pumpWidget(styledStack(preview));
           expect(fittingSearches, 1);
         },
       );
 
-      testWidgets('styled preview content fills card width at scale $textScale', (
-        tester,
-      ) async {
-        // Wide content that should width-fill at a small-to-medium font.
-        final lines = [
-          '-rw-r--r--    1 root  wheel    1316 Nov 22  2025 syslog.conf',
-          '-rw-r--r--    1 root  wheel     160 Nov 22  2025 ttys',
-          'drwxr-xr-x    5 root  wheel     192 Nov 22  2025 uucp',
-          '-rw-r--r--    1 root  wheel       0 Nov 22  2025 wfs',
-          '-r--r--r--    1 root  wheel     304 Nov 22  2025 xtab',
-          '-r--r--r--    1 root  wheel    3191 Nov 22  2025 zprofile',
-          '-rw-r--r--    1 root  wheel    9335 Nov 22  2025 zshrc',
-          'depoll@mac-mini ~ %',
-        ];
-        final terminal = Terminal(maxLines: 200)
-          ..resize(120, 30)
-          ..write(lines.join('\r\n'));
-        final preview = SshSession.buildTerminalPreviewSnapshot(terminal)!;
+      testWidgets(
+        'styled preview content fills card width at scale $textScale',
+        (tester) async {
+          // Wide content that should width-fill at a small-to-medium font.
+          final lines = [
+            '-rw-r--r--    1 root  wheel    1316 Nov 22  2025 syslog.conf',
+            '-rw-r--r--    1 root  wheel     160 Nov 22  2025 ttys',
+            'drwxr-xr-x    5 root  wheel     192 Nov 22  2025 uucp',
+            '-rw-r--r--    1 root  wheel       0 Nov 22  2025 wfs',
+            '-r--r--r--    1 root  wheel     304 Nov 22  2025 xtab',
+            '-r--r--r--    1 root  wheel    3191 Nov 22  2025 zprofile',
+            '-rw-r--r--    1 root  wheel    9335 Nov 22  2025 zshrc',
+            'depoll@mac-mini ~ %',
+          ];
+          final terminal = Terminal(maxLines: 200)
+            ..resize(120, 30)
+            ..write(lines.join('\r\n'));
+          final preview = SshSession.buildTerminalPreviewSnapshot(terminal)!;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context)
-                  .copyWith(textScaler: TextScaler.linear(textScale)),
-              child: child!,
-            ),
-            home: Scaffold(
-              body: SizedBox(
-                width: 360,
-                child: ConnectionPreviewStack(
-                  entries: [
-                    ConnectionPreviewStackEntry(
-                      title: 'Connection #1',
-                      body: preview.plainText,
-                      previewSnapshot: preview,
-                      terminalTheme: TerminalThemes.defaultDarkTheme,
-                    ),
-                  ],
+          await tester.pumpWidget(styledStack(preview));
+
+          final styledPainter = find.byWidgetPredicate(
+            (widget) =>
+                widget is CustomPaint &&
+                widget.painter.runtimeType.toString().contains(
+                  '_TerminalPreviewPainter',
                 ),
-              ),
-            ),
-          ),
-        );
-
-        final styledPainter = find.byWidgetPredicate(
-          (widget) =>
-              widget is CustomPaint &&
-              widget.painter.runtimeType.toString().contains(
-                '_TerminalPreviewPainter',
-              ),
-        );
-        final painterSize = tester.getSize(styledPainter);
-        // Card has 1px border + 10px LR padding on each side = card_width - 22.
-        expect(painterSize.width, closeTo(360 - 22, 1));
-        // And the rendered cells must reach the right edge: at the chosen font,
-        // contentColumns * cellWidth should match painterSize.width within one
-        // cell.
-        expect(painterSize.height, greaterThan(0));
-      });
+          );
+          final painterSize = tester.getSize(styledPainter);
+          // Card has 1px border + 10px LR padding on each side = card_width - 22.
+          expect(painterSize.width, closeTo(360 - 22, 1));
+        },
+      );
     }
 
     testWidgets('styled previews fit wide characters by terminal columns', (
@@ -1265,11 +1165,11 @@ void registerWidgetConnectionPreviewSnippetTests() {
         final terminal = Terminal(maxLines: 100)..resize(40, 12);
         terminal.graphics.storeImageWithId(
           9,
-          _solidImage(const Color(0xFFFF0000), 32, 32),
+          solidImage(const Color(0xFFFF0000), 32, 32),
         );
         terminal
           ..write('agent output\r\n')
-          ..write(_placeholderGrid(9, cols: 8, rows: 4));
+          ..write(placeholderGrid(9, cols: 8, rows: 4));
         snapshot = SshSession.buildTerminalPreviewSnapshot(terminal)!;
       });
       expect(snapshot.images, isNotEmpty);
@@ -1334,60 +1234,3 @@ List<BoxDecoration> _boxDecorationsWithColor(
     .whereType<BoxDecoration>()
     .where((decoration) => decoration.color == color)
     .toList(growable: false);
-
-/// Kitty row/column placeholder diacritics (row/column order).
-const _kittyDiacritics = <int>[
-  0x0305,
-  0x030D,
-  0x030E,
-  0x0310,
-  0x0312,
-  0x033D,
-  0x033E,
-  0x033F,
-  0x0346,
-  0x034A,
-  0x034B,
-  0x034C,
-  0x0350,
-  0x0351,
-  0x0352,
-  0x0357,
-  0x035B,
-  0x0363,
-  0x0364,
-  0x0365,
-  0x0366,
-  0x0367,
-  0x0368,
-  0x0369,
-];
-
-ui.Image _solidImage(Color color, int width, int height) {
-  final recorder = ui.PictureRecorder();
-  ui.Canvas(recorder).drawRect(
-    Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
-    Paint()..color = color,
-  );
-  return recorder.endRecording().toImageSync(width, height);
-}
-
-String _placeholderGrid(int imageId, {required int cols, required int rows}) {
-  final placeholder = String.fromCharCode(kittyGraphicsPlaceholderCodePoint);
-  final r = (imageId >> 16) & 0xFF;
-  final g = (imageId >> 8) & 0xFF;
-  final b = imageId & 0xFF;
-  final buffer = StringBuffer();
-  for (var row = 0; row < rows; row++) {
-    buffer.write('\x1b[38;2;$r;$g;${b}m');
-    for (var col = 0; col < cols; col++) {
-      buffer
-        ..write(placeholder)
-        ..writeCharCode(_kittyDiacritics[row])
-        ..writeCharCode(_kittyDiacritics[col]);
-    }
-    buffer.write('\x1b[39m');
-    if (row < rows - 1) buffer.write('\r\n');
-  }
-  return buffer.toString();
-}

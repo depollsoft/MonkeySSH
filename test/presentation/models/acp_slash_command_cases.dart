@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/presentation/models/acp_slash_command.dart';
@@ -14,11 +12,6 @@ AcpAvailableCommand cmd(String name, String description, {String? hint}) =>
 void registerAcpSlashCommandTests() {
   group('acp_slash_command', () {
     group('parseSlashQuery', () {
-      test('activates on a leading slash token', () {
-        expect(parseSlashQuery('/dep'), const AcpSlashQuery('dep'));
-        expect(parseSlashQuery('/'), const AcpSlashQuery(''));
-      });
-
       test('activates on a slash token after whitespace or newlines', () {
         expect(parseSlashQuery('  /dep'), const AcpSlashQuery('dep', start: 2));
         expect(

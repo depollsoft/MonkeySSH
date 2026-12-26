@@ -65,6 +65,21 @@ class _Network extends Fake implements NearbyNetwork {
   late void Function(Object) report;
   late Future<SyncLibrary> Function() capture;
 
+  /// The [NearbyNetworkFactory] that hands out this network.
+  NearbyNetwork attach({
+    required NearbyGroup group,
+    required Future<SyncLibrary> Function() snapshot,
+    required Future<void> Function(SyncLibrary) accept,
+    required void Function() onReceipt,
+    required void Function(Object) onError,
+  }) {
+    capture = snapshot;
+    this.accept = accept;
+    receipt = onReceipt;
+    report = onError;
+    return this;
+  }
+
   @override
   Future<void> start() async {
     started.complete();
@@ -130,6 +145,16 @@ class _Device {
     await sync.reconcile(enrollment: link, active: () => true, remote: remote);
   }
 
+  Future<SyncLibrary> resolve(
+    Map<String, String> decisions, {
+    SyncLibrary remote = const {},
+  }) => sync.reconcile(
+    enrollment: link,
+    active: () => true,
+    remote: remote,
+    decisions: decisions,
+  );
+
   Future<int> add(String label) => hosts.insert(
     HostsCompanion.insert(
       label: label,
@@ -137,6 +162,43 @@ class _Device {
       username: 'user',
     ),
   );
+
+  Future<int> addKey(String name) => keys.insert(
+    SshKeysCompanion.insert(
+      name: name,
+      keyType: 'rsa',
+      publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
+      privateKey: 'private',
+    ),
+  );
+
+  Future<int> addForward(
+    int host,
+    String name,
+    int localPort, {
+    int remotePort = 80,
+  }) => db
+      .into(db.portForwards)
+      .insert(
+        PortForwardsCompanion.insert(
+          name: name,
+          hostId: host,
+          forwardType: 'local',
+          localPort: localPort,
+          remoteHost: 'localhost',
+          remotePort: remotePort,
+        ),
+      );
+}
+
+/// Returns the conflict that stops [sync].
+Future<SyncConflict> _conflictOf(Future<void> sync) async {
+  try {
+    await sync;
+  } on SyncConflict catch (conflict) {
+    return conflict;
+  }
+  fail('Missing conflict');
 }
 
 Future<void> _exchange(
@@ -161,6 +223,7 @@ Future<void> _exchange(
             snapshot: a.snapshot,
             accept: preview == null ? a.accept : (data) async => preview(data),
             active: () => true,
+            proofTimeout: const Duration(seconds: 30),
           ),
       NearbyGroup(b.code).exchange(
         server,
@@ -172,6 +235,7 @@ Future<void> _exchange(
             ? (_) async => throw StateError('Commit failed')
             : b.accept,
         active: () => true,
+        proofTimeout: const Duration(seconds: 30),
       ),
     ]);
   } finally {
@@ -301,19 +365,7 @@ void main() {
           autoForwardPorts: const Value(true),
         ),
       );
-      await a.db
-          .into(a.db.portForwards)
-          .insert(
-            PortForwardsCompanion.insert(
-              name: 'web',
-              hostId: host,
-              forwardType: 'local',
-              localPort: 8000,
-              remoteHost: 'localhost',
-              remotePort: 80,
-              autoStart: const Value(true),
-            ),
-          );
+      await a.addForward(host, 'web', 8000);
       await SettingsService(a.db)
           .setString(SettingKeys.hostAgentForwarding, 'local-only');
       await a.db
@@ -406,19 +458,7 @@ void main() {
       final network = _Network();
       final controller = NearbySyncController(
         a.sync,
-        networkFactory:
-            ({
-              required group,
-              required snapshot,
-              required accept,
-              required onReceipt,
-              required onError,
-            }) {
-              network
-                ..receipt = onReceipt
-                ..capture = snapshot;
-              return network;
-            },
+        networkFactory: network.attach,
       );
       addTearDown(controller.dispose);
       controller.setAllowed(allowed: true);
@@ -451,20 +491,9 @@ void main() {
         const HostsCompanion(label: Value('right')),
       );
       final remote = await b.snapshot();
-      late final SyncConflict issue;
-      try {
-        await a.accept(remote);
-        fail('Missing conflict');
-      } on SyncConflict catch (error) {
-        issue = error;
-      }
+      final issue = await _conflictOf(a.accept(remote));
       expect((await a.hosts.getById(id))!.label, 'left');
-      await a.sync.reconcile(
-        enrollment: a.link,
-        active: () => true,
-        remote: remote,
-        decisions: {issue.id: issue.choices.keys.last},
-      );
+      await a.resolve({issue.id: issue.choices.keys.last}, remote: remote);
       await _exchange(a, b);
       expect((await a.hosts.getById(id))!.label, 'right');
       expect((await b.hosts.getAll()).single.label, 'right');
@@ -525,12 +554,7 @@ void main() {
     final decisions = <String, String>{};
     for (var i = 0; i < 2; i++) {
       try {
-        await a.sync.reconcile(
-          enrollment: a.link,
-          active: () => true,
-          remote: remote,
-          decisions: decisions,
-        );
+        await a.resolve(decisions, remote: remote);
         fail('Expected another conflict');
       } on SyncConflict catch (e) {
         expect(decisions, isNot(contains(e.id)));
@@ -539,12 +563,7 @@ void main() {
             : e.choices.keys.first;
       }
     }
-    await a.sync.reconcile(
-      enrollment: a.link,
-      active: () => true,
-      remote: remote,
-      decisions: decisions,
-    );
+    await a.resolve(decisions, remote: remote);
     await _exchange(a, b);
     for (final device in [a, b]) {
       final host = (await device.hosts.getAll()).single;
@@ -579,12 +598,7 @@ void main() {
           [e.explanation, ...e.choices.values].join(),
           isNot(contains('confidential')),
         );
-        await a.sync.reconcile(
-          enrollment: a.link,
-          active: () => true,
-          remote: remote,
-          decisions: {e.id: e.choices.keys.first},
-        );
+        await a.resolve({e.id: e.choices.keys.first}, remote: remote);
       }
       await _exchange(a, b);
       expect((await b.hosts.getAll()).single.password, isNull);
@@ -592,14 +606,7 @@ void main() {
   );
 
   test('a new host referencing a deleted key requires a decision', () async {
-    final id = await a.keys.insert(
-      SshKeysCompanion.insert(
-        name: 'Shared',
-        keyType: 'rsa',
-        publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
-        privateKey: 'private',
-      ),
-    );
+    final id = await a.addKey('Shared');
     await _exchange(a, b);
     await a.keys.delete(id);
     await b.hosts.insert(
@@ -611,21 +618,10 @@ void main() {
       ),
     );
     final remote = await b.snapshot();
-    late final SyncConflict issue;
-    try {
-      await a.accept(remote);
-      fail('Missing conflict');
-    } on SyncConflict catch (error) {
-      issue = error;
-    }
+    final issue = await _conflictOf(a.accept(remote));
     expect(await a.keys.getAll(), isEmpty);
     expect(await a.hosts.getAll(), isEmpty);
-    await a.sync.reconcile(
-      enrollment: a.link,
-      active: () => true,
-      remote: remote,
-      decisions: {issue.id: issue.choices.keys.first},
-    );
+    await a.resolve({issue.id: issue.choices.keys.first}, remote: remote);
     await _exchange(a, b);
     expect(
       (await a.hosts.getAll()).single.keyId,
@@ -657,14 +653,7 @@ void main() {
   test(
     'missing local references need an explicit decision before detaching',
     () async {
-      final id = await a.keys.insert(
-        SshKeysCompanion.insert(
-          name: 'Old',
-          keyType: 'rsa',
-          publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
-          privateKey: 'private',
-        ),
-      );
+      final id = await a.addKey('Old');
       final host = await a.hosts.insert(
         HostsCompanion.insert(
           label: 'Linked',
@@ -677,19 +666,9 @@ void main() {
       // Versions that did not detach hosts left the deleted key's id behind.
       await a.db.customStatement('PRAGMA foreign_keys = OFF');
       await a.db.delete(a.db.sshKeys).go();
-      late final SyncConflict issue;
-      try {
-        await a.snapshot();
-        fail('Missing local decision');
-      } on SyncConflict catch (error) {
-        issue = error;
-      }
+      final issue = await _conflictOf(a.snapshot());
       expect((await a.hosts.getById(host))!.keyId, id);
-      await a.sync.reconcile(
-        enrollment: a.link,
-        active: () => true,
-        decisions: {issue.id: issue.choices.keys.single},
-      );
+      await a.resolve({issue.id: issue.choices.keys.single});
       await _exchange(a, b);
       expect((await b.hosts.getAll()).single.keyId, isNull);
       expect(await b.keys.getAll(), isEmpty);
@@ -697,14 +676,7 @@ void main() {
   );
 
   test('deleting a key detaches its hosts on every device', () async {
-    final id = await a.keys.insert(
-      SshKeysCompanion.insert(
-        name: 'Old',
-        keyType: 'rsa',
-        publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
-        privateKey: 'private',
-      ),
-    );
+    final id = await a.addKey('Old');
     await a.hosts.insert(
       HostsCompanion.insert(
         label: 'Linked',
@@ -728,18 +700,7 @@ void main() {
       const hostCount = 12;
       for (var i = 0; i < hostCount; i++) {
         final host = await a.add('host $i');
-        await a.db
-            .into(a.db.portForwards)
-            .insert(
-              PortForwardsCompanion.insert(
-                name: 'rule $i',
-                hostId: host,
-                forwardType: 'local',
-                localPort: 5000 + i,
-                remoteHost: 'localhost',
-                remotePort: 80,
-              ),
-            );
+        await a.addForward(host, 'rule $i', 5000 + i);
       }
       await _exchange(a, b);
 
@@ -839,14 +800,7 @@ void main() {
   test(
     'separate decisions handle two dependents and a cascading deletion',
     () async {
-      final id = await a.keys.insert(
-        SshKeysCompanion.insert(
-          name: 'Shared',
-          keyType: 'rsa',
-          publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
-          privateKey: 'private',
-        ),
-      );
+      final id = await a.addKey('Shared');
       await _exchange(a, b);
       await a.keys.delete(id);
       final key = (await b.keys.getAll()).single.id;
@@ -860,42 +814,21 @@ void main() {
           ),
         );
         if (name == 'one') {
-          await b.db
-              .into(b.db.portForwards)
-              .insert(
-                PortForwardsCompanion.insert(
-                  name: 'web',
-                  hostId: host,
-                  forwardType: 'local',
-                  localPort: 5000,
-                  remoteHost: 'localhost',
-                  remotePort: 80,
-                ),
-              );
+          await b.addForward(host, 'web', 5000);
         }
       }
       final remote = await b.snapshot();
       final choices = <String, String>{};
       for (var i = 0; i < 3; i++) {
         try {
-          await a.sync.reconcile(
-            enrollment: a.link,
-            active: () => true,
-            remote: remote,
-            decisions: choices,
-          );
+          await a.resolve(choices, remote: remote);
           fail('Expected a choice for each dependent');
         } on SyncConflict catch (issue) {
           expect(choices.containsKey(issue.id), isFalse);
           choices[issue.id] = issue.choices.keys.last;
         }
       }
-      await a.sync.reconcile(
-        enrollment: a.link,
-        active: () => true,
-        remote: remote,
-        decisions: choices,
-      );
+      await a.resolve(choices, remote: remote);
       await _exchange(a, b);
       expect(await b.hosts.getAll(), isEmpty);
       expect(await b.keys.getAll(), isEmpty);
@@ -965,20 +898,11 @@ void main() {
         HostsCompanion(jumpHostId: Value(bx.id)),
       );
       final remote = await b.snapshot();
-      late final SyncConflict conflict;
-      try {
-        await a.accept(remote);
-        fail('Expected cycle conflict');
-      } on SyncConflict catch (error) {
-        conflict = error;
-      }
+      final conflict = await _conflictOf(a.accept(remote));
       expect(conflict.choices, hasLength(2));
-      await a.sync.reconcile(
-        enrollment: a.link,
-        active: () => true,
-        remote: remote,
-        decisions: {conflict.id: conflict.choices.keys.first},
-      );
+      await a.resolve({
+        conflict.id: conflict.choices.keys.first,
+      }, remote: remote);
       await _exchange(a, b);
       for (final device in [a, b]) {
         final all = await device.hosts.getAll();
@@ -1007,21 +931,7 @@ void main() {
       final network = _Network();
       final controller = NearbySyncController(
         a.sync,
-        networkFactory:
-            ({
-              required group,
-              required snapshot,
-              required accept,
-              required onReceipt,
-              required onError,
-            }) {
-              network
-                ..accept = accept
-                ..report = onError
-                ..capture = snapshot
-                ..receipt = onReceipt;
-              return network;
-            },
+        networkFactory: network.attach,
       );
       addTearDown(controller.dispose);
       controller.setAllowed(allowed: true);
@@ -1038,12 +948,9 @@ void main() {
       await network.accept(stale);
       network.receipt();
       expect(controller.conflict, same(issue));
-      final resolved = await a.sync.reconcile(
-        enrollment: a.link,
-        active: () => true,
-        remote: remote,
-        decisions: {issue.id: issue.choices.keys.last},
-      );
+      final resolved = await a.resolve({
+        issue.id: issue.choices.keys.last,
+      }, remote: remote);
       await network.accept(resolved);
       expect(controller.conflict, isNull);
       network.report(const SyncSizeLimitExceeded());
@@ -1136,26 +1043,11 @@ void main() {
   });
 
   test('pairing waits through an inactive biometric callback and sync awaits startup', () async {
-    final network = _Network();
     final open = Completer<void>();
+    final network = _Network()..startGate = open.future;
     final controller = NearbySyncController(
       a.sync,
-      networkFactory:
-          ({
-            required group,
-            required snapshot,
-            required accept,
-            required onReceipt,
-            required onError,
-          }) {
-            network
-              ..capture = snapshot
-              ..accept = accept
-              ..receipt = onReceipt
-              ..report = onError
-              ..startGate = open.future;
-            return network;
-          },
+      networkFactory: network.attach,
     );
     addTearDown(controller.dispose);
     final waiting = controller.waitForPairing();
@@ -1237,18 +1129,7 @@ void main() {
     'live tunnels stop after route changes and cascaded deletes commit',
     () async {
       final host = await a.add('server');
-      final forward = await a.db
-          .into(a.db.portForwards)
-          .insert(
-            PortForwardsCompanion.insert(
-              name: 'web',
-              hostId: host,
-              forwardType: 'local',
-              localPort: 8080,
-              remoteHost: 'localhost',
-              remotePort: 80,
-            ),
-          );
+      final forward = await a.addForward(host, 'web', 8080);
       await _exchange(a, b);
       final previous = await b.db.select(b.db.portForwards).getSingle();
       await b.db
@@ -1461,13 +1342,7 @@ void main() {
       );
       await a.snapshot();
       await a.hosts.delete(jump);
-      late final SyncConflict conflict;
-      try {
-        await a.snapshot();
-        fail('missing link must be reviewed');
-      } on SyncConflict catch (error) {
-        conflict = error;
-      }
+      final conflict = await _conflictOf(a.snapshot());
       var checks = 0;
       final repository = NearbySyncRepository(
         a.db,
@@ -1538,18 +1413,7 @@ void main() {
   test('failed cleanup survives the committed deletion and retries only unfinished rules', () async {
     final host = await a.add('host');
     for (final port in [80, 81]) {
-      await a.db
-          .into(a.db.portForwards)
-          .insert(
-            PortForwardsCompanion.insert(
-              name: 'web-$port',
-              hostId: host,
-              forwardType: 'local',
-              localPort: 8000 + port,
-              remoteHost: 'localhost',
-              remotePort: port,
-            ),
-          );
+      await a.addForward(host, 'web-$port', 8000 + port, remotePort: port);
     }
     await _exchange(a, b);
     final attempts = <int, int>{};
@@ -1977,14 +1841,7 @@ void main() {
     );
 
     test('independent split folders with a shared key do not multiply the search space', () async {
-      final key = await b.keys.insert(
-        SshKeysCompanion.insert(
-          name: 'shared',
-          keyType: 'rsa',
-          publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwEkW+K+T0BVhCHT/6o4p9FdlaUJD/yPJfHziYQuwnK test',
-          privateKey: 'private value',
-        ),
-      );
+      final key = await b.addKey('shared');
       await a.keys.insert((await b.keys.getAll()).single.toCompanion(false));
       for (var i = 0; i < 8; i++) {
         final group = await b.db

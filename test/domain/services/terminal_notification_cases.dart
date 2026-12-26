@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 
-/// Registers tests from terminal_notification_test.dart.
 void registerDomainServicesTerminalNotificationTests() {
   group('terminal_notification', () {
     late TerminalNotificationParser parser;

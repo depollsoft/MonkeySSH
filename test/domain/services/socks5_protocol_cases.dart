@@ -49,7 +49,6 @@ Matcher _failsWith(Socks5HandshakeFailure failure) => throwsA(
   ),
 );
 
-/// Registers tests from socks5_protocol_test.dart.
 void registerDomainServicesSocks5ProtocolTests() {
   group('socks5_protocol', () {
     test(

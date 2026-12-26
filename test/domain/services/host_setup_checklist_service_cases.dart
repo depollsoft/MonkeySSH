@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:drift/native.dart';
@@ -11,31 +9,17 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 
 import '../../helpers/mocks.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
+import '../../helpers/test_fixtures.dart';
 
-Host _host({int? keyId, String? password = 'secret', DateTime? connected}) =>
-    Host(
-      id: 4,
-      label: 'box',
-      hostname: 'box.example.com',
-      port: 22,
-      username: 'me',
-      password: password,
-      keyId: keyId,
-      isFavorite: false,
-      createdAt: DateTime(2026),
-      updatedAt: DateTime(2026),
-      lastConnectedAt: connected ?? DateTime(2026, 10),
-      autoConnectRequiresConfirmation: false,
-      autoForwardPorts: false,
-      sortOrder: 0,
-      notifyAgentAttention: true,
-      notifyAgentFinished: true,
-      notifyWindowAlerts: true,
-      notifyShellNotifications: true,
-      pushWhenClosed: true,
-      agentHandoff: false,
-      agentOrchestrator: false,
-    );
+Host _host({int? keyId, String? password = 'secret'}) => testHost(
+  id: 4,
+  label: 'box',
+  hostname: 'box.example.com',
+  username: 'me',
+  password: password,
+  keyId: keyId,
+  lastConnectedAt: DateTime(2026, 10),
+);
 
 HostSetupChecklist _checklist({
   Host? host,
@@ -49,7 +33,6 @@ HostSetupChecklist _checklist({
   hasAgentSession: hasAgentSession,
 );
 
-/// Registers tests from host_setup_checklist_service_test.dart.
 void registerDomainServicesHostSetupChecklistServiceTests() {
   group('host_setup_checklist_service', () {
     group('computeHostSetupChecklist', () {

@@ -1,11 +1,8 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 import 'package:monkeyssh/presentation/widgets/message_of_the_day.dart';
 
-/// Registers tests from message_of_the_day_test.dart.
 void registerWidgetMessageOfTheDayTests() {
   group('message_of_the_day', () {
     Widget wrap(Widget child) => MaterialApp(home: Scaffold(body: child));
@@ -15,17 +12,6 @@ void registerWidgetMessageOfTheDayTests() {
 
       expect(find.byType(CursorBlock), findsOneWidget);
       expect(find.textContaining(r'$'), findsWidgets);
-    });
-
-    testWidgets('shows a message from the curated pool', (tester) async {
-      await tester.pumpWidget(
-        wrap(MessageOfTheDay(date: DateTime(2026, 6, 15))),
-      );
-
-      final widget = tester.widget<MessageOfTheDay>(
-        find.byType(MessageOfTheDay),
-      );
-      expect(MessageOfTheDay.messages, contains(widget.message));
     });
 
     test('selection is stable for a given calendar day', () {

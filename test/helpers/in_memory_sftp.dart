@@ -1,4 +1,8 @@
+// dartssh2 models protocol errors as plain objects.
+// ignore_for_file: only_throw_errors
+
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -26,14 +30,14 @@ class InMemorySftpClient extends Fake implements SftpClient {
   /// File contents by absolute path.
   final files = <String, Uint8List>{};
 
+  /// The file at [path] as UTF-8 text.
+  String text(String path) => utf8.decode(files[path]!);
+
   /// Permission bits by file path.
   final modes = <String, int>{};
 
   /// Group IDs by file path; files without an entry are in group 1000.
   final groups = <String, int>{};
-
-  /// Group that files this client creates land in.
-  int newFileGroup = 1000;
 
   /// Groups this client's user belongs to, and so can move files into.
   final memberGroups = <int>{1000};
@@ -130,7 +134,6 @@ class InMemorySftpClient extends Fake implements SftpClient {
     if (!files.containsKey(path)) return;
     if (attrs.groupID case final group? when attrs.userID != null) {
       if (!memberGroups.contains(group)) {
-        // ignore: only_throw_errors, dartssh2 models protocol errors this way.
         throw SftpStatusError(SftpStatusCode.permissionDenied, 'Not a member');
       }
       groups[path] = group;
@@ -141,7 +144,6 @@ class InMemorySftpClient extends Fake implements SftpClient {
   String _resolve(String path) => links[path] ?? path;
 
   Never _missing(String path) =>
-      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw SftpStatusError(SftpStatusCode.noSuchFile, 'No such file');
 
   SftpFileAttrs _attrsFor(String path) {
@@ -211,12 +213,10 @@ class InMemorySftpClient extends Fake implements SftpClient {
             links.containsKey(path) ||
             directories.contains(path))) {
       // SFTP v3 has no "already exists" status code.
-      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw SftpStatusError(SftpStatusCode.failure, 'Failure');
     }
     final target = _resolve(path);
     if (directories.contains(target)) {
-      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw SftpStatusError(SftpStatusCode.failure, 'Is a directory');
     }
     final exists = files.containsKey(target);
@@ -225,7 +225,7 @@ class InMemorySftpClient extends Fake implements SftpClient {
       if (!directories.contains(target.substring(0, target.lastIndexOf('/')))) {
         _missing(target);
       }
-      writeFile(target, const [], mode: createMode, group: newFileGroup);
+      writeFile(target, const [], mode: createMode, group: 1000);
     } else if (has(SftpFileOpenMode.truncate)) {
       writeFile(target, const []);
     }
@@ -234,7 +234,6 @@ class InMemorySftpClient extends Fake implements SftpClient {
 
   @override
   Future<void> setStat(String path, SftpFileAttrs attrs) async {
-    // ignore: only_throw_errors, dartssh2 models protocol errors this way.
     if (setStatFailure case final failure?) throw failure;
     setStats.add(path);
     _applyAttrs(_resolve(path), attrs);
@@ -242,10 +241,8 @@ class InMemorySftpClient extends Fake implements SftpClient {
 
   @override
   Future<void> mkdir(String path, [SftpFileAttrs? attrs]) async {
-    // ignore: only_throw_errors, dartssh2 models protocol errors this way.
     if (mkdirFailure case final failure?) throw failure;
     if (directories.contains(path) || files.containsKey(path)) {
-      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw SftpStatusError(SftpStatusCode.failure, 'Failure');
     }
     directories.add(path);
@@ -255,7 +252,6 @@ class InMemorySftpClient extends Fake implements SftpClient {
   Future<void> rmdir(String dirname) async {
     final prefix = '$dirname/';
     if ([...files.keys, ...directories].any((p) => p.startsWith(prefix))) {
-      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw SftpStatusError(SftpStatusCode.failure, 'Failure');
     }
     directories.remove(dirname);
@@ -267,7 +263,6 @@ class InMemorySftpClient extends Fake implements SftpClient {
         links.containsKey(newPath) ||
         directories.contains(newPath)) {
       // Standard SFTP v3 SSH_FXP_RENAME refuses any existing destination.
-      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw SftpStatusError(SftpStatusCode.failure, 'Failure');
     }
     await rename(oldPath, newPath);
@@ -276,7 +271,6 @@ class InMemorySftpClient extends Fake implements SftpClient {
   @override
   Future<void> rename(String oldPath, String newPath) async {
     if (directories.contains(newPath)) {
-      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw SftpStatusError(SftpStatusCode.failure, 'Is a directory');
     }
     if (directories.contains(oldPath)) {
@@ -300,7 +294,6 @@ class InMemorySftpClient extends Fake implements SftpClient {
     if (!posixRename &&
         (files.containsKey(newPath) || links.containsKey(newPath))) {
       onRefusedRename?.call(oldPath, newPath);
-      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw SftpStatusError(SftpStatusCode.failure, 'Failure');
     }
     final bytes = files.remove(oldPath) ?? _missing(oldPath);
@@ -331,7 +324,6 @@ class InMemorySftpFile extends Fake implements SftpFile {
   @override
   Future<SftpFileAttrs> stat() async {
     if (_server.rejectFstat) {
-      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
       throw SftpStatusError(SftpStatusCode.opUnsupported, 'Unsupported');
     }
     _server.fstatCount++;
@@ -342,7 +334,6 @@ class InMemorySftpFile extends Fake implements SftpFile {
 
   @override
   Future<void> setStat(SftpFileAttrs attrs) async {
-    // ignore: only_throw_errors, dartssh2 models protocol errors this way.
     if (_server.setStatFailure case final failure?) throw failure;
     _server
       ..setStats.add(_path)
@@ -376,7 +367,6 @@ class InMemorySftpFile extends Fake implements SftpFile {
     int chunkSize = 0,
     int maxPendingRequests = 0,
   }) async {
-    // ignore: only_throw_errors, dartssh2 models protocol errors this way.
     if (_server.writeFailure case final failure?) throw failure;
     final current = _server.files[_path] ?? _server._missing(_path);
     final next =

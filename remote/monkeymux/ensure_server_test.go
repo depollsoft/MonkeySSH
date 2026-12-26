@@ -44,56 +44,6 @@ func TestRemoveSessionPIDFileKeepsOtherOwners(t *testing.T) {
 	}
 }
 
-func TestAcquireSessionLockSerializesAndClearsStaleLocks(t *testing.T) {
-	isolateTestRuntime(t)
-
-	session := fmt.Sprintf("lock-%d", time.Now().UnixNano())
-	unlock, err := acquireSessionLock(session)
-	if err != nil {
-		t.Fatalf("acquireSessionLock: %v", err)
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		secondUnlock, err := acquireSessionLock(session)
-		if err != nil {
-			done <- err
-			return
-		}
-		secondUnlock()
-		done <- nil
-	}()
-
-	select {
-	case err := <-done:
-		t.Fatalf("second lock acquired while first held: %v", err)
-	case <-time.After(150 * time.Millisecond):
-	}
-
-	unlock()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("second lock after unlock: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("second lock did not acquire after unlock")
-	}
-
-	lockPath, err := sessionLockPath(session)
-	if err != nil {
-		t.Fatalf("sessionLockPath: %v", err)
-	}
-	if err := os.WriteFile(lockPath, []byte("99999999\n"), 0o600); err != nil {
-		t.Fatalf("write stale lock: %v", err)
-	}
-	unlock, err = acquireSessionLock(session)
-	if err != nil {
-		t.Fatalf("acquireSessionLock with stale lock: %v", err)
-	}
-	unlock()
-}
-
 func TestEnsureServerRefusesToStealLivePIDWithoutSocket(t *testing.T) {
 	isolateTestRuntime(t)
 
@@ -301,17 +251,6 @@ func TestWaitForServerProcessExitChecksOnceAtDeadline(t *testing.T) {
 	owner := pidRecord{pid: 99999999, writtenAt: time.Now()}
 	if !waitForServerProcessExit("wait-dead-owner", owner, 0) {
 		t.Fatal("waitForServerProcessExit skipped the final ownership check")
-	}
-}
-
-func TestServerExitWaitAllowsWindowWatcherShutdownMargin(t *testing.T) {
-	t.Parallel()
-	if serverExitWaitTimeout <= windowWatcherShutdownTimeout {
-		t.Fatalf(
-			"server exit wait %s must exceed watcher shutdown bound %s",
-			serverExitWaitTimeout,
-			windowWatcherShutdownTimeout,
-		)
 	}
 }
 

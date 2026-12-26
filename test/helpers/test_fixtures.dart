@@ -2,9 +2,13 @@
 
 import 'dart:async';
 
+import 'package:dartssh2/dartssh2.dart';
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
+import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/home_screen_shortcut_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/transfer_intent_service.dart';
@@ -46,30 +50,51 @@ class ClosableMockSshClient extends MockSshClient {
   Future<void> close() async {}
 }
 
+/// An [AuthStateNotifier] that starts at [initial] and changes only when a test
+/// sets [current].
+class TestAuthStateNotifier extends AuthStateNotifier {
+  TestAuthStateNotifier([this.initial = AuthState.unlocked]);
+
+  final AuthState initial;
+
+  @override
+  AuthState build() => initial;
+
+  AuthState get current => state;
+  set current(AuthState value) => state = value;
+}
+
 /// Configurable [ActiveSessionsNotifier] for widget tests that need zero, one,
 /// or more active sessions without touching real SSH sockets.
 class TestActiveSessionsNotifier extends ActiveSessionsNotifier {
-  /// Creates a notifier pre-populated with [sessions] (or empty by default).
+  /// Creates a notifier over [sessions], which the test may still change.
   TestActiveSessionsNotifier({
     List<SshSession> sessions = const <SshSession>[],
     Map<int, SshConnectionState>? states,
-  }) : _sessions = {
-         for (final session in sessions) session.connectionId: session,
-       },
+  }) : _sessions = sessions,
        _initialStates = states;
 
-  final Map<int, SshSession> _sessions;
+  final List<SshSession> _sessions;
   final Map<int, SshConnectionState>? _initialStates;
 
   @override
   Map<int, SshConnectionState> build() =>
       _initialStates ??
       <int, SshConnectionState>{
-        for (final id in _sessions.keys) id: SshConnectionState.connected,
+        for (final session in _sessions)
+          session.connectionId: SshConnectionState.connected,
       };
 
   @override
-  SshSession? getSession(int connectionId) => _sessions[connectionId];
+  SshSession? getSession(int connectionId) => _sessions
+      .where((session) => session.connectionId == connectionId)
+      .firstOrNull;
+
+  @override
+  List<int> getConnectionsForHost(int hostId) => [
+    for (final session in _sessions)
+      if (session.hostId == hostId) session.connectionId,
+  ];
 
   @override
   Future<void> syncBackgroundStatus() async {}
@@ -142,6 +167,48 @@ class NoopHomeScreenShortcutService extends HomeScreenShortcutService {
   @override
   Future<void> dispose() async {}
 }
+
+/// Builds a local [PortForward] that starts with its host.
+PortForward testPortForward({
+  int id = 1,
+  int hostId = 10,
+  String name = 'Web',
+  String forwardType = 'local',
+  String localHost = '127.0.0.1',
+  int localPort = 8080,
+  String remoteHost = 'localhost',
+  int remotePort = 80,
+  bool autoStart = true,
+}) => PortForward(
+  id: id,
+  name: name,
+  hostId: hostId,
+  forwardType: forwardType,
+  localHost: localHost,
+  localPort: localPort,
+  remoteHost: remoteHost,
+  remotePort: remotePort,
+  autoStart: autoStart,
+  createdAt: DateTime(2026),
+);
+
+/// Builds a SOCKS [PortForward] on a port that the system picks.
+PortForward testSocksForward({
+  int id = 7,
+  int hostId = 42,
+  String name = 'Office',
+  String localHost = '127.0.0.1',
+}) => testPortForward(
+  id: id,
+  hostId: hostId,
+  name: name,
+  forwardType: 'dynamic',
+  localHost: localHost,
+  localPort: 0,
+  remoteHost: '',
+  remotePort: 0,
+  autoStart: false,
+);
 
 /// Builds a [Host] fixture with sensible defaults for all required columns.
 Host testHost({
@@ -223,4 +290,25 @@ Host testHost({
     agentHandoff: agentHandoff,
     agentOrchestrator: agentOrchestrator,
   );
+}
+
+/// A plain [SshSession] over [client], on port 22.
+SshSession testSshSession(
+  SSHClient client, {
+  int connectionId = 1,
+  int hostId = 1,
+  String hostname = 'example.com',
+  String username = 'tester',
+}) => SshSession(
+  connectionId: connectionId,
+  hostId: hostId,
+  client: client,
+  config: SshConnectionConfig(hostname: hostname, port: 22, username: username),
+);
+
+/// An in-memory [AppDatabase] that closes after the test.
+AppDatabase openTestDatabase() {
+  final database = AppDatabase.forTesting(NativeDatabase.memory());
+  addTearDown(database.close);
+  return database;
 }

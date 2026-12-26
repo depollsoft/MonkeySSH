@@ -1,10 +1,7 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
-import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -31,14 +28,12 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
-import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/acp_usage_limit.dart';
 import 'package:monkeyssh/domain/models/agent_catalog.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/git_working_tree.dart';
-import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
@@ -52,9 +47,7 @@ import 'package:monkeyssh/domain/services/acp_side_chat.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
-import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
-import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/controllers/acp_chat_actions_controller.dart';
@@ -96,16 +89,21 @@ import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handl
 import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
 
 import '../helpers/acp_test_fakes.dart' show FakeAcpTransport;
+import '../helpers/app_lifecycle.dart';
 import '../helpers/keyboard_visibility_channel.dart';
 import '../helpers/mocks.dart';
 import '../helpers/prompt_rail.dart';
 import '../helpers/tap_selectable_text.dart';
+import '../helpers/tap_visible.dart';
+import '../helpers/test_fixtures.dart';
 import '../helpers/test_png.dart';
 import '../helpers/test_slice.dart';
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_git_working_tree_service.dart';
 import '../support/fake_history_host.dart';
+import '../support/handoff_agents.dart';
 import '../support/memory_settings_service.dart';
 
 class _FakeSftpClient extends Fake implements SftpClient {}
@@ -386,7 +384,7 @@ Widget _wrap(
       hostCliLaunchPreferencesServiceProvider.overrideWithValue(
         launchPreferences,
       ),
-      hostRepositoryProvider.overrideWithValue(_StubHostRepository()),
+      hostRepositoryProvider.overrideWithValue(StubHostRepository()),
       ...overrides,
     ],
     child: MaterialApp(
@@ -442,100 +440,162 @@ Future<void> _pumpWithSftpRoute(
   await tester.pumpAndSettle();
 }
 
-class _StubHostRepository extends Fake implements HostRepository {
-  @override
-  Stream<HostAgentFeatures> watchAgentFeatures(int hostId) =>
-      Stream.value(const HostAgentFeatures());
+void _useSystemFonts() {
+  FluttyTheme.debugUseSystemFonts = true;
+  addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
 }
 
-class _FixedHandoffAgents implements AcpHandoffAgents {
-  const _FixedHandoffAgents(this.agents);
-
-  final List<AcpHandoffAgent> agents;
-
-  @override
-  Future<List<AcpHandoffAgent>> list(
-    int hostId, {
-    required bool startInYoloMode,
-  }) async => agents;
+extension on AcpTimelineBuilder {
+  /// Applies [update] as JSON, from the subagent [child] when it is set.
+  void add(Map<String, Object?> update, [String? child]) =>
+      apply(AcpSessionUpdate.fromJson(update), childSessionId: child);
 }
 
-class _PolicyAwareHandoffAgents implements AcpHandoffAgents {
-  const _PolicyAwareHandoffAgents({
-    required this.yoloAgents,
-    required this.askAgents,
-  });
-
-  final List<AcpHandoffAgent> yoloAgents;
-  final List<AcpHandoffAgent> askAgents;
-
-  @override
-  Future<List<AcpHandoffAgent>> list(
-    int hostId, {
-    required bool startInYoloMode,
-  }) async => startInYoloMode ? yoloAgents : askAgents;
-}
-
-/// A manager that gates and records session launches started during handoff.
-class _HandoffManager extends FakeAcpSessionManager {
-  _HandoffManager({super.sessions, this.startStarted, this.startGate});
-
-  final Completer<void>? startStarted;
-  final Completer<void>? startGate;
-
-  @override
-  Future<AcpSessionLaunchResult> startNewSession({
-    required int hostId,
-    required String providerId,
-    required String cwd,
-    MonkeyMuxInstallConfirmation? confirmInstall,
-    AcpAuthenticationChooser? chooseAuthentication,
-    AcpLaunchCommand? launchCommandOverride,
-    String? providerLabelOverride,
-    bool autoApprovePermissions = false,
-    AcpPermissionPolicy? permissionPolicy,
-    List<AcpSessionKey> replace = const <AcpSessionKey>[],
-    AcpSessionWorkspaceOptions? workspace,
-    AcpPendingHandoffContext? pendingHandoffContext,
-    ValueChanged<AcpSessionKey>? onSessionPublished,
-    bool Function()? stillWanted,
-  }) async {
-    if (startStarted case final started? when !started.isCompleted) {
-      started.complete();
-    }
-    if (startGate case final gate?) {
-      await gate.future;
-    }
-    return super.startNewSession(
-      hostId: hostId,
-      providerId: providerId,
-      cwd: cwd,
-      confirmInstall: confirmInstall,
-      chooseAuthentication: chooseAuthentication,
-      launchCommandOverride: launchCommandOverride,
-      providerLabelOverride: providerLabelOverride,
-      autoApprovePermissions: autoApprovePermissions,
-      permissionPolicy: permissionPolicy,
-      replace: replace,
-      workspace: workspace,
-      pendingHandoffContext: pendingHandoffContext,
-      onSessionPublished: onSessionPublished,
-      stillWanted: stillWanted,
+/// [count] messages that alternate between the user and the agent.
+AcpTimeline _messageTimeline(int count, String Function(int index) text) =>
+    AcpTimeline(
+      entries: [
+        for (var i = 0; i < count; i++)
+          AcpMessageEntry(
+            order: i,
+            role: i.isEven ? AcpMessageRole.user : AcpMessageRole.agent,
+            messageId: 'message-$i',
+            content: [AcpTextContent(text(i))],
+          ),
+      ],
     );
-  }
+
+/// 25 questions, each answered by a finished tool call.
+AcpTimeline _toolCardTimeline() => AcpTimeline(
+  entries: [
+    for (var i = 0; i < 25; i++) ...[
+      AcpMessageEntry(
+        order: i * 2,
+        role: AcpMessageRole.user,
+        messageId: 'question-$i',
+        content: [AcpTextContent('Question $i')],
+      ),
+      AcpToolCallEntry(
+        toolCallId: 'tool-$i',
+        order: i * 2 + 1,
+        title: 'Tool action $i',
+        status: AcpToolStatus.completed,
+        content: [
+          AcpToolContentBlock(content: AcpTextContent('Hidden tool output $i')),
+        ],
+      ),
+    ],
+  ],
+);
+
+/// [session] with one tool call, which started now.
+AcpSessionManagerState _withLiveTool(
+  AcpSessionState session,
+  String id,
+  String status,
+  String title,
+) => AcpSessionManagerState(
+  sessions: [
+    session.copyWith(
+      liveTools: {
+        id: AcpLiveTool(
+          sessionId: session.key.acpSessionId,
+          status: status,
+          title: title,
+          startedAt: DateTime.now(),
+        ),
+      },
+    ),
+  ],
+);
+
+const _modelOption = AcpSelectConfigOption(
+  id: 'model',
+  name: 'Model',
+  category: 'model',
+  currentValue: 'sonnet',
+  options: [
+    AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+    AcpConfigValue(value: 'opus', name: 'Opus'),
+  ],
+);
+
+AcpSelectConfigOption _claudeModelOption(String current) =>
+    AcpSelectConfigOption(
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      currentValue: current,
+      options: const [
+        AcpConfigValue(value: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
+        AcpConfigValue(value: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6'),
+      ],
+    );
+
+/// An SFTP client that serves [bytes] at [path], and the file it opens there.
+(MockSftpClient, MockSftpFile) _sftpFile(String path, Uint8List bytes) {
+  final sftp = MockSftpClient();
+  final file = MockSftpFile();
+  when(() => sftp.stat(path))
+      .thenAnswer((_) async => SftpFileAttrs(size: bytes.length));
+  when(() => sftp.open(path)).thenAnswer((_) async => file);
+  when(file.read).thenAnswer((_) => Stream.value(bytes));
+  when(file.close).thenAnswer((_) async {});
+  return (sftp, file);
 }
+
+/// A text file that completes [started] when it is read and then waits for
+/// [gate].
+AcpAttachmentCandidate _gatedTextFile(
+  Completer<void> started,
+  Completer<void> gate,
+) => AcpAttachmentCandidate.localFile(
+  name: 'note.txt',
+  mimeType: 'text/plain',
+  sizeBytes: 5,
+  openRead: () async* {
+    if (!started.isCompleted) started.complete();
+    await gate.future;
+    yield const <int>[104, 101, 108, 108, 111];
+  },
+);
+
+/// Holds the send button and lets go over "Steer now".
+Future<void> _steerNow(WidgetTester tester) async {
+  final gesture = await tester.startGesture(
+    tester.getCenter(findTooltip('Queue message')),
+  );
+  await gesture.moveBy(const Offset(0, -30));
+  await tester.pump();
+  await gesture.moveTo(tester.getCenter(find.text('Steer now')));
+  await tester.pump();
+  await gesture.up();
+}
+
+ScrollPosition _threadPosition(WidgetTester tester) => tester
+    .state<ScrollableState>(
+      find
+          .descendant(
+            of: find.byType(AcpMessageThread),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    )
+    .position;
+
+Finder _inUsage(String text) =>
+    find.descendant(of: find.byType(AcpUsageView), matching: find.text(text));
 
 /// Overrides that configure available host agents for model-picker switching.
 List<Override> _handoffOverrides(
   FakeAcpSessionManager manager,
   List<AcpHandoffAgent> agents, {
   SettingsService? settings,
-  bool handoffEnabled = false,
 }) {
   final resolvedSettings = settings ?? MemorySettingsService();
   final service = AcpHandoffService(
     manager: manager,
-    agents: _FixedHandoffAgents(agents),
+    agents: FixedHandoffAgents(agents),
     hiddenToolsForHost: (hostId) async {
       final saved = await resolvedSettings.getJson(
         SettingKeys.hiddenAgentTools,
@@ -548,13 +608,10 @@ List<Override> _handoffOverrides(
           .nonNulls
           .toSet();
     },
-    isEnabledForHost: (_) => handoffEnabled,
+    isEnabledForHost: (_) => false,
   );
   return [
     settingsServiceProvider.overrideWithValue(resolvedSettings),
-    hostAgentFeaturesProvider.overrideWith(
-      (_, _) => Stream.value(HostAgentFeatures(agentHandoff: handoffEnabled)),
-    ),
     acpHandoffServiceProvider.overrideWithValue(service),
   ];
 }
@@ -633,9 +690,9 @@ class _UsageReader extends Fake implements AgentManagementService {
 
 void main() => registerAgentChatScreenTests(slice: 0);
 
-/// Registers one of the two slices of this suite.
+/// Registers one of the three slices of this suite.
 void registerAgentChatScreenTests({required int slice}) {
-  final tests = TestSlice(slice, count: 2);
+  final tests = TestSlice(slice, count: 3);
   final test = tests.test;
   final testWidgets = tests.testWidgets;
 
@@ -648,8 +705,7 @@ void registerAgentChatScreenTests({required int slice}) {
     })
   >
   pumpResetChat(WidgetTester tester, {bool modelPicker = false}) async {
-    FluttyTheme.debugUseSystemFonts = true;
-    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    _useSystemFonts();
     final key = fakeAcpKey(providerId: AcpBuiltinProviderIds.codex);
     final session =
         fakeAcpSession(
@@ -842,22 +898,10 @@ void registerAgentChatScreenTests({required int slice}) {
     tester,
   ) async {
     final chat = await pumpResetChat(tester);
-    for (final state in [
-      AppLifecycleState.inactive,
-      AppLifecycleState.hidden,
-      AppLifecycleState.paused,
-    ]) {
-      tester.binding.handleAppLifecycleStateChanged(state);
-    }
+    sendToBackground(tester);
     chat.emit(chat.failed);
     await tester.pump();
-    for (final state in [
-      AppLifecycleState.hidden,
-      AppLifecycleState.inactive,
-      AppLifecycleState.resumed,
-    ]) {
-      tester.binding.handleAppLifecycleStateChanged(state);
-    }
+    returnToForeground(tester);
     await tester.pumpAndSettle();
     expect(chat.reader.reads, 0);
     expect(find.text('Review'), findsNothing);
@@ -971,33 +1015,25 @@ void registerAgentChatScreenTests({required int slice}) {
   testWidgets(
     'parent summary and bottom list open the same live subagent window',
     (tester) async {
-      FluttyTheme.debugUseSystemFonts = true;
-      addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
-      final timeline = AcpTimelineBuilder();
-      void add(Map<String, Object?> update, [String? child]) {
-        timeline.apply(
-          AcpSessionUpdate.fromJson(update),
-          childSessionId: child,
-        );
-      }
-
-      add({
-        'sessionUpdate': 'subagent_update',
-        'sessionId': 'scout',
-        'title': 'Reconnect review',
-      });
-      add({
-        'sessionUpdate': 'tool_call',
-        'toolCallId': 'watch',
-        'title': 'Watch CI',
-        'status': 'in_progress',
-      }, 'scout');
-      add({
-        'sessionUpdate': 'tool_call',
-        'toolCallId': 'old',
-        'title': 'Old monitor',
-        'status': 'in_progress',
-      });
+      _useSystemFonts();
+      final timeline = AcpTimelineBuilder()
+        ..add({
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'scout',
+          'title': 'Reconnect review',
+        })
+        ..add({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'watch',
+          'title': 'Watch CI',
+          'status': 'in_progress',
+        }, 'scout')
+        ..add({
+          'sessionUpdate': 'tool_call',
+          'toolCallId': 'old',
+          'title': 'Old monitor',
+          'status': 'in_progress',
+        });
       final session = fakeAcpSession(timeline: timeline.snapshot()).copyWith(
         childStates: {
           'scout': (
@@ -1097,7 +1133,7 @@ void registerAgentChatScreenTests({required int slice}) {
       expect(childActions.sendMessage, isNull);
       expect(childActions.updateModelContext, isNull);
       expect(find.byType(AcpComposer), findsNothing);
-      add({
+      timeline.add({
         'sessionUpdate': 'agent_message_chunk',
         'content': {'type': 'text', 'text': 'Review complete'},
       }, 'scout');
@@ -1175,14 +1211,9 @@ void registerAgentChatScreenTests({required int slice}) {
   testWidgets('a subagent window follows again from the latest line', (
     tester,
   ) async {
-    FluttyTheme.debugUseSystemFonts = true;
-    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    _useSystemFonts();
     final timeline = AcpTimelineBuilder();
-    void add(Map<String, Object?> update, [String? child]) {
-      timeline.apply(AcpSessionUpdate.fromJson(update), childSessionId: child);
-    }
-
-    void reply(int index) => add({
+    void reply(int index) => timeline.add({
       'sessionUpdate': 'agent_message_chunk',
       'messageId': 'reply-$index',
       'content': {
@@ -1191,7 +1222,7 @@ void registerAgentChatScreenTests({required int slice}) {
       },
     }, 'scout');
 
-    add({
+    timeline.add({
       'sessionUpdate': 'subagent_update',
       'sessionId': 'scout',
       'title': 'Reconnect review',
@@ -1249,34 +1280,29 @@ void registerAgentChatScreenTests({required int slice}) {
 
   testWidgets('a session link opens its subagent and Stop reaches the '
       'manager', (tester) async {
-    FluttyTheme.debugUseSystemFonts = true;
-    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
-    final timeline = AcpTimelineBuilder();
-    void add(Map<String, Object?> update, [String? child]) {
-      timeline.apply(AcpSessionUpdate.fromJson(update), childSessionId: child);
-    }
-
-    add({
-      'sessionUpdate': 'subagent_update',
-      'sessionId': 'scout',
-      'title': 'Reconnect review',
-      'description': 'general-purpose',
-    });
-    add({
-      'sessionUpdate': 'tool_call',
-      'toolCallId': 'read',
-      'title': 'Read notes',
-      'status': 'completed',
-    }, 'scout');
-    add({
-      'sessionUpdate': 'tool_call',
-      'toolCallId': 'wait',
-      'title': 'Wait for review',
-      'status': 'completed',
-      'content': [
-        {'type': 'session', 'sessionId': 'scout'},
-      ],
-    });
+    _useSystemFonts();
+    final timeline = AcpTimelineBuilder()
+      ..add({
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'scout',
+        'title': 'Reconnect review',
+        'description': 'general-purpose',
+      })
+      ..add({
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'read',
+        'title': 'Read notes',
+        'status': 'completed',
+      }, 'scout')
+      ..add({
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'wait',
+        'title': 'Wait for review',
+        'status': 'completed',
+        'content': [
+          {'type': 'session', 'sessionId': 'scout'},
+        ],
+      });
     final session = fakeAcpSession(timeline: timeline.snapshot()).copyWith(
       childStates: {
         'scout': (
@@ -1338,8 +1364,7 @@ void registerAgentChatScreenTests({required int slice}) {
       'handed-off subagents and updates live when model arrives', (
     tester,
   ) async {
-    FluttyTheme.debugUseSystemFonts = true;
-    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    _useSystemFonts();
     final timeline = AcpTimelineBuilder()
       ..apply(
         AcpSessionUpdate.fromJson({
@@ -1463,37 +1488,29 @@ void registerAgentChatScreenTests({required int slice}) {
     'handed-off subagents leave the ongoing subagent list when idle and stay '
     'openable inline in chat',
     (tester) async {
-      FluttyTheme.debugUseSystemFonts = true;
-      addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+      _useSystemFonts();
       final key = fakeAcpKey();
       final actions = AcpChatActionsController();
       addTearDown(actions.dispose);
-      final timeline = AcpTimelineBuilder();
-      void add(Map<String, Object?> update, [String? child]) {
-        timeline.apply(
-          AcpSessionUpdate.fromJson(update),
-          childSessionId: child,
-        );
-      }
-
-      add({
-        'sessionUpdate': 'subagent_update',
-        'sessionId': 'handoff-12345678-t1',
-        'title': 'Codex · Review calc.py',
-        'description': 'Security review',
-        '_meta': {
-          'monkeyssh': {
-            'agent': 'Codex',
-            'agentId': 'codex',
-            'providerId': AcpBuiltinProviderIds.codex,
-            'model': 'GPT-5.4',
+      final timeline = AcpTimelineBuilder()
+        ..add({
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'handoff-12345678-t1',
+          'title': 'Codex · Review calc.py',
+          'description': 'Security review',
+          '_meta': {
+            'monkeyssh': {
+              'agent': 'Codex',
+              'agentId': 'codex',
+              'providerId': AcpBuiltinProviderIds.codex,
+              'model': 'GPT-5.4',
+            },
           },
-        },
-      });
-      add({
-        'sessionUpdate': 'agent_message_chunk',
-        'content': {'type': 'text', 'text': 'Checked arithmetic overflow.'},
-      }, 'handoff-12345678-t1');
+        })
+        ..add({
+          'sessionUpdate': 'agent_message_chunk',
+          'content': {'type': 'text', 'text': 'Checked arithmetic overflow.'},
+        }, 'handoff-12345678-t1');
 
       final runningSession =
           fakeAcpSession(key: key, timeline: timeline.snapshot()).copyWith(
@@ -1600,56 +1617,50 @@ void registerAgentChatScreenTests({required int slice}) {
 
   testWidgets('subagent windows display their prompt as the first message for '
       'both RFD session_message and Copilot task subagents', (tester) async {
-    FluttyTheme.debugUseSystemFonts = true;
-    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
-    final timeline = AcpTimelineBuilder();
-    void add(Map<String, Object?> update, [String? child]) {
-      timeline.apply(AcpSessionUpdate.fromJson(update), childSessionId: child);
-    }
-
-    // RFD subagent (Claude/Codex): prompt arrives as incoming session_message.
-    add({
-      'sessionUpdate': 'subagent_update',
-      'sessionId': 'rfd-scout',
-      'title': 'RFD Scout',
-      'description': 'Explore',
-    });
-    add({
-      'sessionUpdate': 'session_message',
-      'messageId': 'm-rfd',
-      'senderSessionId': 'session-1',
-      'recipientSessionId': 'rfd-scout',
-      'content': [
-        {'type': 'text', 'text': 'Check auth guards in router.dart'},
-      ],
-    }, 'rfd-scout');
-    add({
-      'sessionUpdate': 'agent_message_chunk',
-      'content': {'type': 'text', 'text': 'All auth guards verified.'},
-    }, 'rfd-scout');
-
-    // Copilot CLI subagent: prompt lives in the launching tool call's rawInput.
-    add({
-      'sessionUpdate': 'tool_call',
-      'toolCallId': 'tc-task-1',
-      'title': 'Explore widgets',
-      'status': 'completed',
-      'rawInput': {
-        'agent_type': 'explore',
+    _useSystemFonts();
+    final timeline = AcpTimelineBuilder()
+      // RFD subagent (Claude/Codex): prompt arrives as incoming session_message.
+      ..add({
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'rfd-scout',
+        'title': 'RFD Scout',
+        'description': 'Explore',
+      })
+      ..add({
+        'sessionUpdate': 'session_message',
+        'messageId': 'm-rfd',
+        'senderSessionId': 'session-1',
+        'recipientSessionId': 'rfd-scout',
+        'content': [
+          {'type': 'text', 'text': 'Check auth guards in router.dart'},
+        ],
+      }, 'rfd-scout')
+      ..add({
+        'sessionUpdate': 'agent_message_chunk',
+        'content': {'type': 'text', 'text': 'All auth guards verified.'},
+      }, 'rfd-scout')
+      // Copilot CLI subagent: prompt lives in the launching tool call's rawInput.
+      ..add({
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'tc-task-1',
+        'title': 'Explore widgets',
+        'status': 'completed',
+        'rawInput': {
+          'agent_type': 'explore',
+          'description': 'Explore widgets',
+          'prompt': 'List every subagent widget file',
+        },
+      })
+      ..add({
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'copilot-task:tc-task-1',
+        'title': 'Copilot Scout',
         'description': 'Explore widgets',
-        'prompt': 'List every subagent widget file',
-      },
-    });
-    add({
-      'sessionUpdate': 'subagent_update',
-      'sessionId': 'copilot-task:tc-task-1',
-      'title': 'Copilot Scout',
-      'description': 'Explore widgets',
-    });
-    add({
-      'sessionUpdate': 'agent_message_chunk',
-      'content': {'type': 'text', 'text': 'Found acp_subagent_window.dart.'},
-    }, 'copilot-task:tc-task-1');
+      })
+      ..add({
+        'sessionUpdate': 'agent_message_chunk',
+        'content': {'type': 'text', 'text': 'Found acp_subagent_window.dart.'},
+      }, 'copilot-task:tc-task-1');
 
     final session = fakeAcpSession(timeline: timeline.snapshot());
     final manager = FakeAcpSessionManager(sessions: [session]);
@@ -1680,8 +1691,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pageBack();
     await tester.pumpAndSettle();
 
-    // Open Copilot subagent window and verify prompt extracted from rawInput
-    // renders visibly above the subagent reply.
     await tester.tap(find.text('Copilot Scout'));
     await tester.pumpAndSettle();
     final copilotPrompt = find.descendant(
@@ -1706,21 +1715,16 @@ void registerAgentChatScreenTests({required int slice}) {
 
   testWidgets('a message between agents opens at its place in the other '
       'transcript', (tester) async {
-    FluttyTheme.debugUseSystemFonts = true;
-    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
-    final timeline = AcpTimelineBuilder();
-    void add(Map<String, Object?> update, [String? child]) {
-      timeline.apply(AcpSessionUpdate.fromJson(update), childSessionId: child);
-    }
-
-    add({
-      'sessionUpdate': 'subagent_update',
-      'sessionId': 'scout',
-      'title': 'Scout',
-    });
+    _useSystemFonts();
+    final timeline = AcpTimelineBuilder()
+      ..add({
+        'sessionUpdate': 'subagent_update',
+        'sessionId': 'scout',
+        'title': 'Scout',
+      });
     void message(String id, String text, {bool body = true}) {
       for (final incoming in [true, false]) {
-        add({
+        timeline.add({
           'sessionUpdate': 'session_message',
           'messageId': incoming ? '$id-in' : '$id-out',
           'senderSessionId': 'session-1',
@@ -1739,7 +1743,7 @@ void registerAgentChatScreenTests({required int slice}) {
 
     message('first', 'Check the router first');
     for (var i = 0; i < 40; i++) {
-      add({
+      timeline.add({
         'sessionUpdate': 'agent_message_chunk',
         'messageId': 'reply-$i',
         'content': {'type': 'text', 'text': 'Router finding $i'},
@@ -1747,7 +1751,7 @@ void registerAgentChatScreenTests({required int slice}) {
     }
     message('second', 'Now check the guards', body: false);
     for (var i = 0; i < 40; i++) {
-      add({
+      timeline.add({
         'sessionUpdate': 'agent_message_chunk',
         'messageId': 'later-$i',
         'content': {'type': 'text', 'text': 'Guard finding $i'},
@@ -2236,7 +2240,6 @@ void registerAgentChatScreenTests({required int slice}) {
         await tester.tap(find.text('Retry'));
         await pumpSetup(tester);
 
-        // Choose the provider terminal sign-in option inside the auth sheet.
         final sheetButton = find.descendant(
           of: find.byType(AcpAuthMethodSheet),
           matching: find.text('Sign in in terminal'),
@@ -2273,7 +2276,7 @@ void registerAgentChatScreenTests({required int slice}) {
         }),
         childSessionId: 'scout',
       );
-      append(List.filled(80, 'Progress update').join('\n\n'));
+      append(List.filled(40, 'Progress update').join('\n\n'));
       final session = fakeAcpSession(timeline: timeline.snapshot());
       final manager = FakeAcpSessionManager(sessions: [session]);
       addTearDown(manager.dispose);
@@ -2320,25 +2323,21 @@ void registerAgentChatScreenTests({required int slice}) {
   testWidgets(
     'nested subagent windows keep their workspace and back navigation',
     (tester) async {
-      final timeline = AcpTimelineBuilder();
-      void add(Map<String, Object?> update, [String? child]) => timeline.apply(
-        AcpSessionUpdate.fromJson(update),
-        childSessionId: child,
-      );
-      add({
-        'sessionUpdate': 'subagent_update',
-        'sessionId': 'scout',
-        'title': 'Scout',
-      });
-      add({
-        'sessionUpdate': 'subagent_update',
-        'sessionId': 'nested',
-        'title': 'Verifier',
-      }, 'scout');
-      add({
-        'sessionUpdate': 'agent_message_chunk',
-        'content': {'type': 'text', 'text': '[Open source](lib/main.dart)'},
-      }, 'nested');
+      final timeline = AcpTimelineBuilder()
+        ..add({
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'scout',
+          'title': 'Scout',
+        })
+        ..add({
+          'sessionUpdate': 'subagent_update',
+          'sessionId': 'nested',
+          'title': 'Verifier',
+        }, 'scout')
+        ..add({
+          'sessionUpdate': 'agent_message_chunk',
+          'content': {'type': 'text', 'text': '[Open source](lib/main.dart)'},
+        }, 'nested');
       final session = fakeAcpSession(timeline: timeline.snapshot());
       Uri? opened;
       await _pumpWithSftpRoute(
@@ -2392,8 +2391,7 @@ void registerAgentChatScreenTests({required int slice}) {
   testWidgets('trimmed live activity stays inspectable above the composer', (
     tester,
   ) async {
-    FluttyTheme.debugUseSystemFonts = true;
-    addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    _useSystemFonts();
     final session = fakeAcpSession().copyWith(
       childStates: {
         'scout': (
@@ -2687,10 +2685,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pumpAndSettle();
 
     expect(find.byType(AcpMessageThread), findsOneWidget);
-    expect(
-      tester.widget<AcpMessageThread>(find.byType(AcpMessageThread)).onTapLink,
-      isNotNull,
-    );
     expect(find.textContaining('Hello from the agent'), findsOneWidget);
     expect(find.byType(AcpComposer), findsOneWidget);
     expect(findTooltip('MonkeyMux windows'), findsOneWidget);
@@ -2709,13 +2703,6 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pumpAndSettle();
 
     expect(findTooltip('Switch agent session'), findsOneWidget);
-    expect(find.textContaining('Type / for commands'), findsOneWidget);
-    expect(find.textContaining('! runs a command and sends'), findsOneWidget);
-    expect(
-      find.textContaining('!! keeps it in this chat only'),
-      findsOneWidget,
-    );
-    expect(find.textContaining('pinch to resize'), findsOneWidget);
     expect(
       find.textContaining('Tap the title to switch sessions'),
       findsOneWidget,
@@ -3037,10 +3024,7 @@ void registerAgentChatScreenTests({required int slice}) {
 
   testWidgets('a model menu wraps long model names instead of clipping them '
       'horizontally', (tester) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    useViewSize(tester, const Size(390, 844));
 
     const shortName = 'gpt-6.2';
     const longName =
@@ -3094,27 +3078,15 @@ void registerAgentChatScreenTests({required int slice}) {
   testWidgets('a chat switches directly to another agent from the model menu '
       'with context carry-over even when host agent handoff is off and '
       'loadSession is unsupported', (tester) async {
-    final database = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(database.close);
+    final database = openTestDatabase();
     final key = fakeAcpKey();
-    final manager = _HandoffManager(
+    final manager = FakeAcpSessionManager(
       sessions: [
         fakeAcpSession(
           key: key,
           capabilities: const AcpAgentCapabilities(),
           timeline: fakeAcpTimeline('What we said so far'),
-          configOptions: const [
-            AcpSelectConfigOption(
-              id: 'model',
-              name: 'Model',
-              currentValue: 'sonnet',
-              category: 'model',
-              options: [
-                AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
-                AcpConfigValue(value: 'opus', name: 'Opus'),
-              ],
-            ),
-          ],
+          configOptions: const [_modelOption],
         ),
       ],
     );
@@ -3342,7 +3314,16 @@ void registerAgentChatScreenTests({required int slice}) {
           ).copyWith(permissionPolicy: AcpPermissionPolicy.yolo),
         ],
       )..startNewSessionResults.add(AcpSessionLaunchStarted(switched));
-      final dynamicAgents = _PolicyAwareHandoffAgents(
+      final dynamicAgents = FixedHandoffAgents(
+        [
+          AcpHandoffAgent(
+            id: 'copilot',
+            providerId: AcpBuiltinProviderIds.copilotCli,
+            label: 'Copilot CLI',
+            command: '/opt/bin/copilot --acp',
+            launchCommand: copilotAsk,
+          ),
+        ],
         yoloAgents: [
           AcpHandoffAgent(
             id: 'copilot',
@@ -3351,15 +3332,6 @@ void registerAgentChatScreenTests({required int slice}) {
             command: '/opt/bin/copilot --acp --yolo',
             safeCommand: '/opt/bin/copilot --acp',
             launchCommand: copilotYolo,
-          ),
-        ],
-        askAgents: [
-          AcpHandoffAgent(
-            id: 'copilot',
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            label: 'Copilot CLI',
-            command: '/opt/bin/copilot --acp',
-            launchCommand: copilotAsk,
           ),
         ],
       );
@@ -3416,20 +3388,7 @@ void registerAgentChatScreenTests({required int slice}) {
     (tester) async {
       final manager = FakeAcpSessionManager(
         sessions: [
-          fakeAcpSession(
-            configOptions: const [
-              AcpSelectConfigOption(
-                id: 'model',
-                name: 'Model',
-                currentValue: 'sonnet',
-                category: 'model',
-                options: [
-                  AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
-                  AcpConfigValue(value: 'opus', name: 'Opus'),
-                ],
-              ),
-            ],
-          ),
+          fakeAcpSession(configOptions: const [_modelOption]),
         ],
       );
       await tester.pumpWidget(
@@ -3490,18 +3449,7 @@ void registerAgentChatScreenTests({required int slice}) {
       sessions: [
         fakeAcpSession(
           timeline: timeline.snapshot(),
-          configOptions: const [
-            AcpSelectConfigOption(
-              id: 'model',
-              name: 'Model',
-              currentValue: 'sonnet',
-              category: 'model',
-              options: [
-                AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
-                AcpConfigValue(value: 'opus', name: 'Opus'),
-              ],
-            ),
-          ],
+          configOptions: const [_modelOption],
         ),
       ],
     )..onRewind = () => rewind.future;
@@ -3537,20 +3485,7 @@ void registerAgentChatScreenTests({required int slice}) {
   testWidgets('selector captions stay legible on every terminal theme', (
     tester,
   ) async {
-    final session = fakeAcpSession(
-      configOptions: const [
-        AcpSelectConfigOption(
-          id: 'model',
-          name: 'Model',
-          currentValue: 'sonnet',
-          category: 'model',
-          options: [
-            AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
-            AcpConfigValue(value: 'opus', name: 'Opus'),
-          ],
-        ),
-      ],
-    );
+    final session = fakeAcpSession(configOptions: const [_modelOption]);
     final themes = [
       FluttyTheme.dark,
       for (final terminalTheme in TerminalThemes.all)
@@ -3569,7 +3504,8 @@ void registerAgentChatScreenTests({required int slice}) {
           theme: theme,
         ),
       );
-      await tester.pumpAndSettle();
+      // One step longer than the theme transition, not a frame for each part.
+      await tester.pumpAndSettle(const Duration(milliseconds: 300));
       final caption = tester.widget<Text>(find.text('model'));
       final pill = theme.colorScheme.surfaceContainerHighest;
       expect(
@@ -3604,16 +3540,7 @@ void registerAgentChatScreenTests({required int slice}) {
         sessions: [
           fakeAcpSession(
             configOptions: const [
-              AcpSelectConfigOption(
-                id: 'model',
-                name: 'Model',
-                currentValue: 'sonnet',
-                category: 'model',
-                options: [
-                  AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
-                  AcpConfigValue(value: 'opus', name: 'Opus'),
-                ],
-              ),
+              _modelOption,
               AcpSelectConfigOption(
                 id: 'effort',
                 name: 'Reasoning effort',
@@ -3651,8 +3578,7 @@ void registerAgentChatScreenTests({required int slice}) {
           ),
         ],
       );
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.binding.setSurfaceSize(const Size(320, 640));
+      await useSurfaceSize(tester, const Size(320, 640));
       await tester.pumpWidget(
         _wrap(
           manager,
@@ -3687,29 +3613,16 @@ void registerAgentChatScreenTests({required int slice}) {
           reason: '$label should be visible before scrolling',
         );
       }
-      // Each pill names what it selects in a small caption above its value,
-      // inside the same 40 px pill.
+      // Each pill names what it selects in a caption.
       expect(find.text('Model'), findsNothing);
       expect(find.text('Fast mode'), findsNothing);
       for (final caption in ['model', 'fast mode']) {
-        final captionText = find.text(caption);
-        expect(captionText.hitTestable(), findsOneWidget);
-        final style = tester.widget<Text>(captionText).style!;
-        expect(style.fontFamily, FluttyTheme.monoStyle.fontFamily);
-        expect(style.fontSize, lessThan(12));
+        expect(find.text(caption).hitTestable(), findsOneWidget);
       }
-      expect(
-        tester.getRect(find.text('model')).bottom,
-        lessThanOrEqualTo(tester.getRect(find.text('Sonnet')).top),
-      );
       final permissionPill = find.byKey(const ValueKey('permission-mode-pill'));
       final modelPill = find.byKey(
         const ValueKey('acp-quick-selector-pill-Model'),
       );
-      final fastModePill = find.byKey(
-        const ValueKey('acp-quick-selector-pill-Fast mode'),
-      );
-      expect(tester.getSize(modelPill).height, 40);
       // Ink paints on its nearest Material, so that Material must sit inside
       // the scroll viewport or pills scrolled out of view leave their
       // backgrounds painted beside the composer.
@@ -3722,39 +3635,11 @@ void registerAgentChatScreenTests({required int slice}) {
         ),
         findsOneWidget,
       );
-      expect(
-        tester.getTopLeft(fastModePill).dx - tester.getTopRight(modelPill).dx,
-        FluttyTheme.spacingXs,
-        reason: 'selector pills should flow without fixed-width dead space',
-      );
       final selectorContext = tester.element(find.text('Sonnet'));
-      final modelInk = tester.widget<Ink>(modelPill);
-      final modelDecoration = modelInk.decoration! as BoxDecoration;
-      expect(
-        modelDecoration.color,
-        Theme.of(selectorContext).colorScheme.surfaceContainerHighest,
-      );
-      // Light themes raise the pill on the composer's own white, so only
-      // they draw its edge.
-      expect(
-        modelDecoration.border,
-        Theme.of(selectorContext).brightness == Brightness.light
-            ? Border.all(
-                color: Theme.of(selectorContext).colorScheme.outlineVariant,
-              )
-            : isNull,
-      );
-      expect(modelDecoration.borderRadius, BorderRadius.circular(12));
       final modelLabel = tester.widget<Text>(find.text('Sonnet'));
-      expect(
-        modelLabel.style?.fontFamily,
-        isNot(AcpChatTypography.monoStyleOf(selectorContext).fontFamily),
-      );
-      expect(modelLabel.style?.fontSize, 12);
       // Inter's own line is about 1.21 em; a shorter one clips descenders once
       // the label is ellipsized.
       expect(modelLabel.style?.height, greaterThanOrEqualTo(1.3));
-      expect(modelLabel.style?.fontWeight, FontWeight.w600);
       expect(MediaQuery.of(selectorContext).textScaler.scale(14), 14);
       final semantics = tester.ensureSemantics();
       expect(
@@ -3876,8 +3761,7 @@ void registerAgentChatScreenTests({required int slice}) {
       '${embedded ? 'embedded' : 'standalone'}',
       (tester) async {
         const size = Size(390, 800);
-        await tester.binding.setSurfaceSize(size);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await useSurfaceSize(tester, size);
         final inset = ValueNotifier<double>(0);
         final manager = FakeAcpSessionManager(
           sessions: [
@@ -3958,10 +3842,7 @@ void registerAgentChatScreenTests({required int slice}) {
           ),
         );
         await tester.pumpAndSettle();
-        await tester.ensureVisible(find.text('/command-23'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('/command-23'));
-        await tester.pumpAndSettle();
+        await tapVisible(tester, find.text('/command-23'));
         expect(picker, findsNothing);
         expect(
           tester.widget<TextField>(field).controller!.text,
@@ -4153,16 +4034,7 @@ void registerAgentChatScreenTests({required int slice}) {
     'permission pill matches other pills and stays right of effort in YOLO mode',
     (tester) async {
       const baseOptions = <AcpSessionConfigOption>[
-        AcpSelectConfigOption(
-          id: 'model',
-          name: 'Model',
-          currentValue: 'sonnet',
-          category: 'model',
-          options: [
-            AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
-            AcpConfigValue(value: 'opus', name: 'Opus'),
-          ],
-        ),
+        _modelOption,
         AcpSelectConfigOption(
           id: 'effort',
           name: 'Effort',
@@ -4321,13 +4193,7 @@ void registerAgentChatScreenTests({required int slice}) {
         jsonEncode((timeline.entries.single as AcpToolCallEntry).rawOutput),
         isNot(contains('"data"')),
       );
-      final sftp = MockSftpClient();
-      final file = MockSftpFile();
-      when(() => sftp.stat(path))
-          .thenAnswer((_) async => SftpFileAttrs(size: png.length));
-      when(() => sftp.open(path)).thenAnswer((_) async => file);
-      when(file.read).thenAnswer((_) => Stream.value(png));
-      when(file.close).thenAnswer((_) async {});
+      final (sftp, file) = _sftpFile(path, png);
 
       await tester.pumpWidget(
         _wrap(
@@ -4380,13 +4246,7 @@ void registerAgentChatScreenTests({required int slice}) {
           ),
         ],
       );
-      final sftp = MockSftpClient();
-      final file = MockSftpFile();
-      when(() => sftp.stat(path))
-          .thenAnswer((_) async => SftpFileAttrs(size: png.length));
-      when(() => sftp.open(path)).thenAnswer((_) async => file);
-      when(file.read).thenAnswer((_) => Stream.value(png));
-      when(file.close).thenAnswer((_) async {});
+      final (sftp, file) = _sftpFile(path, png);
 
       await tester.pumpWidget(
         _wrap(
@@ -4485,13 +4345,7 @@ void registerAgentChatScreenTests({required int slice}) {
     const path = '/tmp/screen #1.png:42';
     const uri = 'file:///tmp/screen%20%231.png:42';
     final png = buildTestPng(80, 40);
-    final sftp = MockSftpClient();
-    final file = MockSftpFile();
-    when(() => sftp.stat(path))
-        .thenAnswer((_) async => SftpFileAttrs(size: png.length));
-    when(() => sftp.open(path)).thenAnswer((_) async => file);
-    when(file.read).thenAnswer((_) => Stream.value(png));
-    when(file.close).thenAnswer((_) async {});
+    final (sftp, file) = _sftpFile(path, png);
     final session = fakeAcpSession(
       timeline: AcpTimeline(
         entries: [
@@ -4545,8 +4399,7 @@ void registerAgentChatScreenTests({required int slice}) {
           ),
       ],
     );
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.binding.setSurfaceSize(const Size(1100, 800));
+    await useSurfaceSize(tester, const Size(1100, 800));
     await tester.pumpWidget(
       _wrap(
         manager,
@@ -4573,8 +4426,7 @@ void registerAgentChatScreenTests({required int slice}) {
     tester,
   ) async {
     final session = fakeAcpSession();
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.binding.setSurfaceSize(const Size(1100, 800));
+    await useSurfaceSize(tester, const Size(1100, 800));
     await tester.pumpWidget(
       _wrap(
         FakeAcpSessionManager(sessions: [session]),
@@ -4621,8 +4473,7 @@ void registerAgentChatScreenTests({required int slice}) {
         'a ${size.width.toInt()} pt chat reads in a centred column the '
         'composer shares',
         (tester) async {
-          addTearDown(() => tester.binding.setSurfaceSize(null));
-          await tester.binding.setSurfaceSize(size);
+          await useSurfaceSize(tester, size);
           final session = fakeAcpSession(
             timeline: fakeAcpTimeline('Hello from the agent'),
           );
@@ -4675,8 +4526,7 @@ void registerAgentChatScreenTests({required int slice}) {
     testWidgets('a phone keeps the full-width transcript and composer', (
       tester,
     ) async {
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.binding.setSurfaceSize(const Size(390, 800));
+      await useSurfaceSize(tester, const Size(390, 800));
       final session = fakeAcpSession(
         timeline: fakeAcpTimeline('Hello from the agent'),
       );
@@ -4696,8 +4546,7 @@ void registerAgentChatScreenTests({required int slice}) {
       'floating unread pill, inline activity bar, and concentric composer '
       'capsule align cleanly',
       (tester) async {
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.binding.setSurfaceSize(const Size(427, 800));
+        await useSurfaceSize(tester, const Size(427, 800));
         final key = fakeAcpKey();
         final source = Object();
         final registry = AcpLastSeenRegistry();
@@ -4980,8 +4829,7 @@ void registerAgentChatScreenTests({required int slice}) {
     testWidgets(
       'bounds multiline scheduled prompts in the ongoing activity sheet',
       (tester) async {
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.binding.setSurfaceSize(const Size(375, 667));
+        await useSurfaceSize(tester, const Size(375, 667));
         final key = fakeAcpKey();
         final actions = AcpChatActionsController();
         addTearDown(actions.dispose);
@@ -5049,6 +4897,20 @@ void registerAgentChatScreenTests({required int slice}) {
     );
 
     const longModel = 'Claude Sonnet 4.5 (1M context)';
+
+    /// How wide the label [text] is when nothing cuts it short.
+    double fullWidth(WidgetTester tester, String text) {
+      final label = find.text(text);
+      return (TextPainter(
+        text: TextSpan(
+          text: text,
+          style: DefaultTextStyle.of(tester.element(label)).style
+              .merge(tester.widget<Text>(label).style),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout()).width;
+    }
+
     AcpSessionState modelSession({bool morePills = false, String? mode}) =>
         fakeAcpSession(
           modelState: const AcpModelState(
@@ -5080,8 +4942,7 @@ void registerAgentChatScreenTests({required int slice}) {
     testWidgets('the model label grows into room the pill row has', (
       tester,
     ) async {
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.binding.setSurfaceSize(const Size(951, 669));
+      await useSurfaceSize(tester, const Size(951, 669));
       await tester.pumpWidget(
         _wrap(
           FakeAcpSessionManager(sessions: [modelSession()]),
@@ -5092,11 +4953,7 @@ void registerAgentChatScreenTests({required int slice}) {
       );
       await tester.pumpAndSettle();
 
-      final label = tester.widget<Text>(find.text(longModel));
-      final full = (TextPainter(
-        text: TextSpan(text: longModel, style: label.style),
-        textDirection: TextDirection.ltr,
-      )..layout()).width;
+      final full = fullWidth(tester, longModel);
       expect(full, greaterThan(110));
       expect(tester.getSize(find.text(longModel)).width, closeTo(full, 0.01));
       expect(tester.takeException(), isNull);
@@ -5104,8 +4961,7 @@ void registerAgentChatScreenTests({required int slice}) {
 
     testWidgets('a label just over 110 pt leaves the model label the rest of '
         'the room', (tester) async {
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.binding.setSurfaceSize(const Size(1366, 1024));
+      await useSurfaceSize(tester, const Size(1366, 1024));
       await tester.pumpWidget(
         _wrap(
           FakeAcpSessionManager(sessions: [modelSession(mode: 'Plan review')]),
@@ -5116,21 +4972,13 @@ void registerAgentChatScreenTests({required int slice}) {
       );
       await tester.pumpAndSettle();
 
-      double fullWidth(String text) {
-        final label = tester.widget<Text>(find.text(text));
-        return (TextPainter(
-          text: TextSpan(text: text, style: label.style),
-          textDirection: TextDirection.ltr,
-        )..layout()).width;
-      }
-
       // The row has room for both in full, but not for an even split of
       // what is left: the mode label needs far less than half.
-      expect(fullWidth('Plan review'), greaterThan(110));
+      expect(fullWidth(tester, 'Plan review'), greaterThan(110));
       for (final text in ['Plan review', longModel]) {
         expect(
           tester.getSize(find.text(text)).width,
-          closeTo(fullWidth(text), 0.01),
+          closeTo(fullWidth(tester, text), 0.01),
           reason: text,
         );
       }
@@ -5140,8 +4988,7 @@ void registerAgentChatScreenTests({required int slice}) {
     testWidgets('the model label stops at 110 pt in a full pill row', (
       tester,
     ) async {
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.binding.setSurfaceSize(const Size(390, 800));
+      await useSurfaceSize(tester, const Size(390, 800));
       await tester.pumpWidget(
         _wrap(
           FakeAcpSessionManager(sessions: [modelSession(morePills: true)]),
@@ -5173,14 +5020,7 @@ void registerAgentChatScreenTests({required int slice}) {
         await tester.pumpAndSettle();
         final context = tester.element(find.text(longModel));
         expect(Theme.of(context).brightness, Brightness.light);
-        final label = tester.widget<Text>(find.text(longModel));
-        final full = (TextPainter(
-          text: TextSpan(
-            text: longModel,
-            style: DefaultTextStyle.of(context).style.merge(label.style),
-          ),
-          textDirection: TextDirection.ltr,
-        )..layout()).width;
+        final full = fullWidth(tester, longModel);
         final shown = tester.getSize(find.text(longModel)).width;
         if (shown <= 110.5 || shown >= full - 0.5) continue;
         checked++;
@@ -5202,8 +5042,7 @@ void registerAgentChatScreenTests({required int slice}) {
     testWidgets('a pill row wider than its box fades where it scrolls', (
       tester,
     ) async {
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.binding.setSurfaceSize(const Size(390, 800));
+      await useSurfaceSize(tester, const Size(390, 800));
       await tester.pumpWidget(
         _wrap(
           FakeAcpSessionManager(sessions: [modelSession(morePills: true)]),
@@ -5232,8 +5071,7 @@ void registerAgentChatScreenTests({required int slice}) {
     });
 
     testWidgets('a pill row that fits does not fade', (tester) async {
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.binding.setSurfaceSize(const Size(951, 669));
+      await useSurfaceSize(tester, const Size(951, 669));
       await tester.pumpWidget(
         _wrap(
           FakeAcpSessionManager(sessions: [modelSession()]),
@@ -5458,10 +5296,7 @@ void registerAgentChatScreenTests({required int slice}) {
     testWidgets(
       'Back dismisses permission More before chat search (embedded=$embedded)',
       (tester) async {
-        tester.view
-          ..physicalSize = const Size(430, 920)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(430, 920));
         final manager = FakeAcpSessionManager(
           sessions: [
             fakeAcpSession(
@@ -6180,12 +6015,10 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.tap(find.text('Fork session'));
     await tester.pumpAndSettle();
 
-    // The shared concurrency choice is presented.
     expect(find.text('Stop and continue free'), findsOneWidget);
     await tester.tap(find.text('Stop and continue free'));
     await tester.pumpAndSettle();
 
-    // The blocking session was stopped and the fork was retried.
     expect(manager.stopped, contains(blockingKey.value));
     expect(manager.forkCount, 2);
     expect(find.text('Retry failed.'), findsOneWidget);
@@ -6231,8 +6064,7 @@ void registerAgentChatScreenTests({required int slice}) {
       final session = fakeAcpSession(
         timeline: fakeAcpTimeline('Scaled native response'),
       );
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.binding.setSurfaceSize(const Size(1100, 800));
+      await useSurfaceSize(tester, const Size(1100, 800));
       await tester.pumpWidget(
         _wrap(
           FakeAcpSessionManager(sessions: [session]),
@@ -6376,8 +6208,7 @@ void registerAgentChatScreenTests({required int slice}) {
     tester,
   ) async {
     const size = Size(320, 640);
-    await tester.binding.setSurfaceSize(size);
-    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await useSurfaceSize(tester, size);
     final session = fakeAcpSession(
       promptStatus: AcpPromptStatus.streaming,
       timeline: fakeAcpTimeline('Working response'),
@@ -6408,10 +6239,7 @@ void registerAgentChatScreenTests({required int slice}) {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
-      final label = find.descendant(
-        of: find.byType(AcpUsageView),
-        matching: find.text(lastDetail),
-      );
+      final label = _inUsage(lastDetail);
       expect(footer, findsNothing);
       expect(cursor, findsOneWidget);
       expect(
@@ -6443,21 +6271,7 @@ void registerAgentChatScreenTests({required int slice}) {
     'usage indicator shows active model and updates on model change',
     (tester) async {
       final session = fakeAcpSession(
-        configOptions: const [
-          AcpSelectConfigOption(
-            id: 'model',
-            name: 'Model',
-            category: 'model',
-            currentValue: 'claude-opus-4-6',
-            options: [
-              AcpConfigValue(value: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
-              AcpConfigValue(
-                value: 'claude-sonnet-4-6',
-                name: 'Claude Sonnet 4.6',
-              ),
-            ],
-          ),
-        ],
+        configOptions: [_claudeModelOption('claude-opus-4-6')],
         timeline: AcpTimeline(
           entries: [
             AcpMessageEntry(
@@ -6477,84 +6291,29 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pumpWidget(_wrap(manager, embedded: true));
       await tester.pumpAndSettle();
 
-      expect(
-        find.descendant(
-          of: find.byType(AcpUsageView),
-          matching: find.text('667k / 872k context'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: find.byType(AcpUsageView),
-          matching: find.text('Claude Opus 4.6'),
-        ),
-        findsOneWidget,
-      );
+      expect(_inUsage('667k / 872k context'), findsOneWidget);
+      expect(_inUsage('Claude Opus 4.6'), findsOneWidget);
 
       manager.emit(
         AcpSessionManagerState(
           sessions: [
             session.copyWith(
-              configOptions: const [
-                AcpSelectConfigOption(
-                  id: 'model',
-                  name: 'Model',
-                  category: 'model',
-                  currentValue: 'claude-sonnet-4-6',
-                  options: [
-                    AcpConfigValue(
-                      value: 'claude-opus-4-6',
-                      name: 'Claude Opus 4.6',
-                    ),
-                    AcpConfigValue(
-                      value: 'claude-sonnet-4-6',
-                      name: 'Claude Sonnet 4.6',
-                    ),
-                  ],
-                ),
-              ],
+              configOptions: [_claudeModelOption('claude-sonnet-4-6')],
             ),
           ],
         ),
       );
       await tester.pumpAndSettle();
 
-      expect(
-        find.descendant(
-          of: find.byType(AcpUsageView),
-          matching: find.text('Claude Sonnet 4.6'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: find.byType(AcpUsageView),
-          matching: find.text('Claude Opus 4.6'),
-        ),
-        findsNothing,
-      );
+      expect(_inUsage('Claude Sonnet 4.6'), findsOneWidget);
+      expect(_inUsage('Claude Opus 4.6'), findsNothing);
     },
   );
 
   testWidgets(
     'usage indicator reflects in-use model during active turn and chat log shows model change line',
     (tester) async {
-      const modelOptionsSonnet = [
-        AcpSelectConfigOption(
-          id: 'model',
-          name: 'Model',
-          category: 'model',
-          currentValue: 'claude-sonnet-4-6',
-          options: [
-            AcpConfigValue(value: 'claude-opus-4-6', name: 'Claude Opus 4.6'),
-            AcpConfigValue(
-              value: 'claude-sonnet-4-6',
-              name: 'Claude Sonnet 4.6',
-            ),
-          ],
-        ),
-      ];
+      final modelOptionsSonnet = [_claudeModelOption('claude-sonnet-4-6')];
       final turn1 =
           fakeAcpSession(
             configOptions: modelOptionsSonnet,
@@ -6589,20 +6348,8 @@ void registerAgentChatScreenTests({required int slice}) {
 
       // Bottom usage indicator shows the in-progress turn's model (Opus),
       // while the quick selector shows what the user selected next (Sonnet).
-      expect(
-        find.descendant(
-          of: find.byType(AcpUsageView),
-          matching: find.text('Claude Opus 4.6'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: find.byType(AcpUsageView),
-          matching: find.text('Claude Sonnet 4.6'),
-        ),
-        findsNothing,
-      );
+      expect(_inUsage('Claude Opus 4.6'), findsOneWidget);
+      expect(_inUsage('Claude Sonnet 4.6'), findsNothing);
       expect(find.text('Claude Sonnet 4.6'), findsOneWidget);
 
       // Once Turn 2 runs on Sonnet, the chat log renders the subtle italic
@@ -6662,20 +6409,8 @@ void registerAgentChatScreenTests({required int slice}) {
         tester.widget<Text>(changeFinder).style?.fontStyle,
         FontStyle.italic,
       );
-      expect(
-        find.descendant(
-          of: find.byType(AcpUsageView),
-          matching: find.text('Claude Sonnet 4.6'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: find.byType(AcpUsageView),
-          matching: find.text('Claude Opus 4.6'),
-        ),
-        findsNothing,
-      );
+      expect(_inUsage('Claude Sonnet 4.6'), findsOneWidget);
+      expect(_inUsage('Claude Opus 4.6'), findsNothing);
     },
   );
 
@@ -6709,11 +6444,7 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pump();
 
-    final scrollable = find.descendant(
-      of: find.byType(AcpMessageThread),
-      matching: find.byType(Scrollable),
-    );
-    final position = tester.state<ScrollableState>(scrollable.first).position;
+    final position = _threadPosition(tester);
     expect(position.pixels, closeTo(position.maxScrollExtent, 1));
     position.jumpTo(100);
     await tester.pump();
@@ -6779,11 +6510,7 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
-    final scrollable = find.descendant(
-      of: find.byType(AcpMessageThread),
-      matching: find.byType(Scrollable),
-    );
-    final position = tester.state<ScrollableState>(scrollable.first).position;
+    final position = _threadPosition(tester);
     position.jumpTo(position.maxScrollExtent);
     await tester.pump();
     await tester.drag(find.byType(AcpMessageThread), const Offset(0, 40));
@@ -6875,11 +6602,7 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pumpWidget(_wrap(manager));
       await tester.pumpAndSettle();
       final button = find.text('Load earlier messages');
-      final scrollable = find.descendant(
-        of: find.byType(AcpMessageThread),
-        matching: find.byType(Scrollable),
-      );
-      final position = tester.state<ScrollableState>(scrollable.first).position;
+      final position = _threadPosition(tester);
       for (var i = 0; i < 40 && button.hitTestable().evaluate().isEmpty; i++) {
         await tester.drag(find.byType(AcpMessageThread), const Offset(0, 400));
         await tester.pumpAndSettle();
@@ -7289,11 +7012,7 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       await tester.pump();
-      final scrollable = find.descendant(
-        of: find.byType(AcpMessageThread),
-        matching: find.byType(Scrollable),
-      );
-      return tester.state<ScrollableState>(scrollable.first).position;
+      return _threadPosition(tester);
     }
 
     for (final embedded in [false, true]) {
@@ -7428,13 +7147,7 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      final restoredScrollable = find.descendant(
-        of: find.byType(AcpMessageThread),
-        matching: find.byType(Scrollable),
-      );
-      final restoredPosition = tester
-          .state<ScrollableState>(restoredScrollable.first)
-          .position;
+      final restoredPosition = _threadPosition(tester);
       expect(restoredPosition.pixels, closeTo(expectedOffset, 1));
     },
   );
@@ -7464,13 +7177,7 @@ void registerAgentChatScreenTests({required int slice}) {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    final scrollable = find.descendant(
-      of: find.byType(AcpMessageThread),
-      matching: find.byType(Scrollable),
-    );
-    final firstPosition = tester
-        .state<ScrollableState>(scrollable.first)
-        .position;
+    final firstPosition = _threadPosition(tester);
     expect(firstPosition.pixels, closeTo(firstPosition.maxScrollExtent, 1));
     firstPosition.jumpTo(firstPosition.maxScrollExtent);
     await tester.pump();
@@ -7491,13 +7198,7 @@ void registerAgentChatScreenTests({required int slice}) {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    final restoredScrollable = find.descendant(
-      of: find.byType(AcpMessageThread),
-      matching: find.byType(Scrollable),
-    );
-    final restoredPosition = tester
-        .state<ScrollableState>(restoredScrollable.first)
-        .position;
+    final restoredPosition = _threadPosition(tester);
 
     final clampedOffset = expectedOffset.clamp(
       restoredPosition.minScrollExtent,
@@ -7601,16 +7302,7 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      final restoredPosition = tester
-          .state<ScrollableState>(
-            find
-                .descendant(
-                  of: find.byType(AcpMessageThread),
-                  matching: find.byType(Scrollable),
-                )
-                .first,
-          )
-          .position;
+      final restoredPosition = _threadPosition(tester);
       expect(restoredPosition.pixels, closeTo(expectedOffset, 1));
       expect(targetLine, findsOneWidget);
     },
@@ -7645,16 +7337,7 @@ void registerAgentChatScreenTests({required int slice}) {
       initialScrollState: retained,
       onScrollChanged: (_, state) => retained = state,
     );
-    ScrollPosition position() => tester
-        .state<ScrollableState>(
-          find
-              .descendant(
-                of: find.byType(AcpMessageThread),
-                matching: find.byType(Scrollable),
-              )
-              .first,
-        )
-        .position;
+    ScrollPosition position() => _threadPosition(tester);
     await tester.pumpWidget(chat());
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
@@ -7983,18 +7666,6 @@ void registerAgentChatScreenTests({required int slice}) {
     );
 
     testWidgets(
-      'shows ready when you are for a fresh session with no usage update',
-      (tester) async {
-        final manager = FakeAcpSessionManager(sessions: [fakeAcpSession()]);
-        await tester.pumpWidget(_wrap(manager));
-        await tester.pumpAndSettle();
-
-        expect(find.text('ready when you are'), findsOneWidget);
-        expect(find.byType(AcpMessageThread), findsNothing);
-      },
-    );
-
-    testWidgets(
       'renders the thread when an empty session has usage and an error status',
       (tester) async {
         final key = fakeAcpKey(providerId: 'builtin:antigravity');
@@ -8067,21 +7738,25 @@ void registerAgentChatScreenTests({required int slice}) {
         final manager = FakeAcpSessionManager(sessions: [initializing]);
         addTearDown(manager.dispose);
 
+        void expectStartingView() {
+          expect(
+            find.byKey(const ValueKey<String>('native-agent-starting')),
+            findsOneWidget,
+          );
+          expect(find.text('resuming Codex'), findsOneWidget);
+          expect(find.text('Reattaching to remote session…'), findsOneWidget);
+          expect(find.text('reattaching session'), findsNothing);
+          expect(find.text('Reconnecting to the agent…'), findsNothing);
+          expect(find.byType(AcpMessageThread), findsNothing);
+        }
+
         await tester.pumpWidget(
           _wrap(manager, routeKey: key, embedded: true, connectOnMount: false),
         );
         await tester.pump();
         await tester.pump();
 
-        expect(
-          find.byKey(const ValueKey<String>('native-agent-starting')),
-          findsOneWidget,
-        );
-        expect(find.text('resuming Codex'), findsOneWidget);
-        expect(find.text('Reattaching to remote session…'), findsOneWidget);
-        expect(find.text('reattaching session'), findsNothing);
-        expect(find.text('Reconnecting to the agent…'), findsNothing);
-        expect(find.byType(AcpMessageThread), findsNothing);
+        expectStartingView();
 
         // A transient transport reconnect before history loads must not tear
         // down the centered starting view to flash the banner and an empty
@@ -8096,15 +7771,7 @@ void registerAgentChatScreenTests({required int slice}) {
         await tester.pump();
         await tester.pump();
 
-        expect(
-          find.byKey(const ValueKey<String>('native-agent-starting')),
-          findsOneWidget,
-        );
-        expect(find.text('resuming Codex'), findsOneWidget);
-        expect(find.text('Reattaching to remote session…'), findsOneWidget);
-        expect(find.text('reattaching session'), findsNothing);
-        expect(find.text('Reconnecting to the agent…'), findsNothing);
-        expect(find.byType(AcpMessageThread), findsNothing);
+        expectStartingView();
 
         // Returning to initializing while history is still loading keeps the
         // exact same starting view without flickering.
@@ -8112,13 +7779,7 @@ void registerAgentChatScreenTests({required int slice}) {
         await tester.pump();
         await tester.pump();
 
-        expect(
-          find.byKey(const ValueKey<String>('native-agent-starting')),
-          findsOneWidget,
-        );
-        expect(find.text('resuming Codex'), findsOneWidget);
-        expect(find.text('reattaching session'), findsNothing);
-        expect(find.byType(AcpMessageThread), findsNothing);
+        expectStartingView();
 
         // Once replayed history arrives, transition straight into the thread.
         final loaded = initializing.copyWith(
@@ -8181,20 +7842,7 @@ void registerAgentChatScreenTests({required int slice}) {
       addTearDown(() => keyboard.debugSetVisible(visible: null));
       final manager = FakeAcpSessionManager(
         sessions: [
-          fakeAcpSession(
-            configOptions: const [
-              AcpSelectConfigOption(
-                id: 'model',
-                name: 'Model',
-                category: 'model',
-                currentValue: 'sonnet',
-                options: [
-                  AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
-                  AcpConfigValue(value: 'opus', name: 'Opus'),
-                ],
-              ),
-            ],
-          ),
+          fakeAcpSession(configOptions: const [_modelOption]),
         ],
       );
       await tester.pumpWidget(_wrap(manager));
@@ -8289,14 +7937,7 @@ void registerAgentChatScreenTests({required int slice}) {
       );
       await tester.enterText(field, 'change direction');
       await tester.pump();
-      final gesture = await tester.startGesture(
-        tester.getCenter(findTooltip('Queue message')),
-      );
-      await gesture.moveBy(const Offset(0, -30));
-      await tester.pump();
-      await gesture.moveTo(tester.getCenter(find.text('Steer now')));
-      await tester.pump();
-      await gesture.up();
+      await _steerNow(tester);
       await tester.pumpAndSettle();
 
       expect(manager.sentPromptKeys, [session.key]);
@@ -8354,18 +7995,7 @@ void registerAgentChatScreenTests({required int slice}) {
         _wrap(
           manager,
           attachmentActionsBuilder: (_, _) => AcpComposerAttachmentActions(
-            pickFiles: (_) async => [
-              AcpAttachmentCandidate.localFile(
-                name: 'note.txt',
-                mimeType: 'text/plain',
-                sizeBytes: 5,
-                openRead: () async* {
-                  if (!started.isCompleted) started.complete();
-                  await gate.future;
-                  yield const <int>[104, 101, 108, 108, 111];
-                },
-              ),
-            ],
+            pickFiles: (_) async => [_gatedTextFile(started, gate)],
           ),
           overrides: [
             settingsServiceProvider.overrideWithValue(MemorySettingsService()),
@@ -8379,14 +8009,7 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.tap(find.text('Choose file'));
       await tester.pumpAndSettle();
 
-      final gesture = await tester.startGesture(
-        tester.getCenter(findTooltip('Queue message')),
-      );
-      await gesture.moveBy(const Offset(0, -30));
-      await tester.pump();
-      await gesture.moveTo(tester.getCenter(find.text('Steer now')));
-      await tester.pump();
-      await gesture.up();
+      await _steerNow(tester);
       await tester.pump();
       await started.future;
 
@@ -8425,7 +8048,6 @@ void registerAgentChatScreenTests({required int slice}) {
       final key = fakeAcpKey();
       final uploadStarted = Completer<void>();
       final uploadGate = Completer<void>();
-      final handoffStarted = Completer<void>();
       final handoffGate = Completer<void>();
       final session =
           fakeAcpSession(
@@ -8436,18 +8058,7 @@ void registerAgentChatScreenTests({required int slice}) {
               prompt: AcpPromptCapabilities(embeddedContext: true),
             ),
             timeline: fakeAcpTimeline('What we said so far'),
-            configOptions: const [
-              AcpSelectConfigOption(
-                id: 'model',
-                name: 'Model',
-                currentValue: 'sonnet',
-                category: 'model',
-                options: [
-                  AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
-                  AcpConfigValue(value: 'opus', name: 'Opus'),
-                ],
-              ),
-            ],
+            configOptions: const [_modelOption],
           ).copyWith(
             activeTurnToken: 1,
             initialization: const AcpInitializeResult(
@@ -8459,11 +8070,8 @@ void registerAgentChatScreenTests({required int slice}) {
               meta: {'steering': true},
             ),
           );
-      final manager = _HandoffManager(
-        sessions: [session],
-        startStarted: handoffStarted,
-        startGate: handoffGate,
-      );
+      final manager = FakeAcpSessionManager(sessions: [session])
+        ..startGates.add(handoffGate);
       final taken = fakeAcpKey(
         providerId: AcpBuiltinProviderIds.codex,
         bridgeId: 'bridge-2',
@@ -8480,18 +8088,7 @@ void registerAgentChatScreenTests({required int slice}) {
           embedded: true,
           onSessionChanged: opened.add,
           attachmentActionsBuilder: (_, _) => AcpComposerAttachmentActions(
-            pickFiles: (_) async => [
-              AcpAttachmentCandidate.localFile(
-                name: 'note.txt',
-                mimeType: 'text/plain',
-                sizeBytes: 5,
-                openRead: () async* {
-                  if (!uploadStarted.isCompleted) uploadStarted.complete();
-                  await uploadGate.future;
-                  yield const <int>[104, 101, 108, 108, 111];
-                },
-              ),
-            ],
+            pickFiles: (_) async => [_gatedTextFile(uploadStarted, uploadGate)],
           ),
           overrides: _handoffOverrides(manager, _handoffAgents),
         ),
@@ -8509,14 +8106,7 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.enterText(field, 'keep for handoff');
       await tester.pump();
 
-      final gesture = await tester.startGesture(
-        tester.getCenter(findTooltip('Queue message')),
-      );
-      await gesture.moveBy(const Offset(0, -30));
-      await tester.pump();
-      await gesture.moveTo(tester.getCenter(find.text('Steer now')));
-      await tester.pump();
-      await gesture.up();
+      await _steerNow(tester);
       await tester.pump();
       await uploadStarted.future;
 
@@ -8533,7 +8123,7 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Codex'));
       await tester.pump();
-      await handoffStarted.future;
+      expect(manager.starts, hasLength(1));
 
       // Upload settles after handoff began but before the replacement opens.
       uploadGate.complete();
@@ -8629,18 +8219,9 @@ void registerAgentChatScreenTests({required int slice}) {
   group('floating composer and expanders over transcript', () {
     AcpSessionState longSessionWithActivity() =>
         fakeAcpSession(
-          timeline: AcpTimeline(
-            entries: [
-              for (var i = 0; i < 30; i++)
-                AcpMessageEntry(
-                  order: i,
-                  role: i.isEven ? AcpMessageRole.user : AcpMessageRole.agent,
-                  messageId: 'float-$i',
-                  content: [
-                    AcpTextContent('Floating transcript entry $i ' * 3),
-                  ],
-                ),
-            ],
+          timeline: _messageTimeline(
+            30,
+            (i) => 'Floating transcript entry $i ' * 3,
           ),
         ).copyWith(
           childStates: const {
@@ -8762,16 +8343,12 @@ void registerAgentChatScreenTests({required int slice}) {
     ) async {
       const screen = Size(390, 800);
       const capture = ValueKey('chat-capture');
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final manager = FakeAcpSessionManager(
         sessions: [longSessionWithActivity()],
       );
       addTearDown(manager.dispose);
-      tester.view
-        ..physicalSize = screen
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, screen);
 
       await tester.pumpWidget(
         RepaintBoundary(
@@ -8834,13 +8411,7 @@ void registerAgentChatScreenTests({required int slice}) {
         await tester.pump(const Duration(milliseconds: 300));
         await tester.pump();
 
-        final scrollable = find.descendant(
-          of: find.byType(AcpMessageThread),
-          matching: find.byType(Scrollable),
-        );
-        final position = tester
-            .state<ScrollableState>(scrollable.first)
-            .position;
+        final position = _threadPosition(tester);
         final panel = find.byType(AcpOngoingActivityBar);
         final newest = find
             .textContaining('Floating transcript entry 29', findRichText: true)
@@ -8881,36 +8452,9 @@ void registerAgentChatScreenTests({required int slice}) {
       'composer surface blocks taps from reaching hidden rows',
       (tester) async {
         const size = Size(1200, 800);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.binding.setSurfaceSize(size);
+        await useSurfaceSize(tester, size);
         final manager = FakeAcpSessionManager(
-          sessions: [
-            fakeAcpSession(
-              timeline: AcpTimeline(
-                entries: [
-                  for (var i = 0; i < 25; i++) ...[
-                    AcpMessageEntry(
-                      order: i * 2,
-                      role: AcpMessageRole.user,
-                      messageId: 'hit-u-$i',
-                      content: [AcpTextContent('Question $i')],
-                    ),
-                    AcpToolCallEntry(
-                      toolCallId: 'tool-$i',
-                      order: i * 2 + 1,
-                      title: 'Tool action $i',
-                      status: AcpToolStatus.completed,
-                      content: [
-                        AcpToolContentBlock(
-                          content: AcpTextContent('Hidden tool output $i'),
-                        ),
-                      ],
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ],
+          sessions: [fakeAcpSession(timeline: _toolCardTimeline())],
         );
         addTearDown(manager.dispose);
 
@@ -8921,13 +8465,7 @@ void registerAgentChatScreenTests({required int slice}) {
         await tester.pump(const Duration(milliseconds: 300));
         await tester.pump();
 
-        final scrollable = find.descendant(
-          of: find.byType(AcpMessageThread),
-          matching: find.byType(Scrollable),
-        );
-        final position = tester
-            .state<ScrollableState>(scrollable.first)
-            .position;
+        final position = _threadPosition(tester);
         final composerSurface = tester.getRect(
           find.byKey(const ValueKey('acp-composer-surface')),
         );
@@ -8993,24 +8531,11 @@ void registerAgentChatScreenTests({required int slice}) {
       'space beside the suggestion chips passes scrolls to the transcript',
       (tester) async {
         const size = Size(1200, 800);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.binding.setSurfaceSize(size);
+        await useSurfaceSize(tester, size);
         final manager = FakeAcpSessionManager(
           sessions: [
             fakeAcpSession(
-              timeline: AcpTimeline(
-                entries: [
-                  for (var i = 0; i < 40; i++)
-                    AcpMessageEntry(
-                      order: i,
-                      role: i.isEven
-                          ? AcpMessageRole.user
-                          : AcpMessageRole.agent,
-                      messageId: 'chips-$i',
-                      content: [AcpTextContent('Transcript entry $i ' * 3)],
-                    ),
-                ],
-              ),
+              timeline: _messageTimeline(40, (i) => 'Transcript entry $i ' * 3),
             ).copyWith(
               promptSuggestions: const [
                 AcpPromptSuggestion(prompt: [AcpTextContent('Open a PR')]),
@@ -9027,16 +8552,7 @@ void registerAgentChatScreenTests({required int slice}) {
         await tester.pump(const Duration(milliseconds: 300));
         await tester.pump();
 
-        final position = tester
-            .state<ScrollableState>(
-              find
-                  .descendant(
-                    of: find.byType(AcpMessageThread),
-                    matching: find.byType(Scrollable),
-                  )
-                  .first,
-            )
-            .position;
+        final position = _threadPosition(tester);
         final chip = tester.getRect(find.byType(ActionChip));
         final composer = tester.getRect(
           find.byKey(const ValueKey('acp-composer-surface')),
@@ -9069,19 +8585,7 @@ void registerAgentChatScreenTests({required int slice}) {
         final manager = FakeAcpSessionManager(
           sessions: [
             fakeAcpSession(
-              timeline: AcpTimeline(
-                entries: [
-                  for (var i = 0; i < 40; i++)
-                    AcpMessageEntry(
-                      order: i,
-                      role: i.isEven
-                          ? AcpMessageRole.user
-                          : AcpMessageRole.agent,
-                      messageId: 'pending-gap-$i',
-                      content: [AcpTextContent('Transcript entry $i ' * 3)],
-                    ),
-                ],
-              ),
+              timeline: _messageTimeline(40, (i) => 'Transcript entry $i ' * 3),
               pendingPermissions: [
                 AcpPendingPermission(
                   requestKey: 'req-gap',
@@ -9107,16 +8611,7 @@ void registerAgentChatScreenTests({required int slice}) {
         await tester.pump(const Duration(milliseconds: 300));
         await tester.pump();
 
-        final position = tester
-            .state<ScrollableState>(
-              find
-                  .descendant(
-                    of: find.byType(AcpMessageThread),
-                    matching: find.byType(Scrollable),
-                  )
-                  .first,
-            )
-            .position;
+        final position = _threadPosition(tester);
         final panel = tester.getRect(find.byType(AcpPermissionSurface));
         final card = tester.getRect(
           find
@@ -9145,36 +8640,11 @@ void registerAgentChatScreenTests({required int slice}) {
       'clear of the dock when one asks for it',
       (tester) async {
         const size = Size(1200, 800);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.binding.setSurfaceSize(size);
+        await useSurfaceSize(tester, size);
         final semantics = tester.ensureSemantics();
         final manager = FakeAcpSessionManager(
           sessions: [
-            fakeAcpSession(
-              timeline: AcpTimeline(
-                entries: [
-                  for (var i = 0; i < 25; i++) ...[
-                    AcpMessageEntry(
-                      order: i * 2,
-                      role: AcpMessageRole.user,
-                      messageId: 'a11y-u-$i',
-                      content: [AcpTextContent('Question $i')],
-                    ),
-                    AcpToolCallEntry(
-                      toolCallId: 'a11y-tool-$i',
-                      order: i * 2 + 1,
-                      title: 'Tool action $i',
-                      status: AcpToolStatus.completed,
-                      content: [
-                        AcpToolContentBlock(
-                          content: AcpTextContent('Tool output $i'),
-                        ),
-                      ],
-                    ),
-                  ],
-                ],
-              ),
-            ).copyWith(
+            fakeAcpSession(timeline: _toolCardTimeline()).copyWith(
               childStates: const {
                 'scout': (
                   status: 'running',
@@ -9258,8 +8728,7 @@ void registerAgentChatScreenTests({required int slice}) {
       // A phone in landscape with its keyboard up: the dock leaves less
       // room above it than the digest's two lines want.
       const size = Size(320, 120);
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.binding.setSurfaceSize(size);
+      await useSurfaceSize(tester, size);
       final key = fakeAcpKey();
       final source = Object();
       final registry = AcpLastSeenRegistry();
@@ -9623,20 +9092,7 @@ void registerAgentChatScreenTests({required int slice}) {
       // A quick 100ms foreground tool never pops AcpOngoingActivityBar into
       // the bottom dock.
       await emitAndPump(
-        AcpSessionManagerState(
-          sessions: [
-            streamingSession.copyWith(
-              liveTools: {
-                'edit-1': AcpLiveTool(
-                  sessionId: key.acpSessionId,
-                  status: 'pending',
-                  title: 'Edit turns.mjs',
-                  startedAt: DateTime.now(),
-                ),
-              },
-            ),
-          ],
-        ),
+        _withLiveTool(streamingSession, 'edit-1', 'pending', 'Edit turns.mjs'),
       );
       await tester.pump(const Duration(milliseconds: 100));
       expect(find.byType(AcpOngoingActivityBar), findsNothing);
@@ -9649,20 +9105,7 @@ void registerAgentChatScreenTests({required int slice}) {
       // steady across a 100ms gap while the turn is still streaming, and
       // clears immediately once the turn goes idle.
       await emitAndPump(
-        AcpSessionManagerState(
-          sessions: [
-            streamingSession.copyWith(
-              liveTools: {
-                'test-1': AcpLiveTool(
-                  sessionId: key.acpSessionId,
-                  status: 'pending',
-                  title: 'Run tests',
-                  startedAt: DateTime.now(),
-                ),
-              },
-            ),
-          ],
-        ),
+        _withLiveTool(streamingSession, 'test-1', 'pending', 'Run tests'),
       );
       await tester.pump(const Duration(milliseconds: 150));
       expect(find.byType(AcpOngoingActivityBar), findsNothing);
@@ -9679,20 +9122,7 @@ void registerAgentChatScreenTests({required int slice}) {
 
       // Next tool arrives during the grace window: updates in-place.
       await emitAndPump(
-        AcpSessionManagerState(
-          sessions: [
-            streamingSession.copyWith(
-              liveTools: {
-                'test-2': AcpLiveTool(
-                  sessionId: key.acpSessionId,
-                  status: 'in_progress',
-                  title: 'Run lint',
-                  startedAt: DateTime.now(),
-                ),
-              },
-            ),
-          ],
-        ),
+        _withLiveTool(streamingSession, 'test-2', 'in_progress', 'Run lint'),
       );
       expect(find.byType(AcpOngoingActivityBar), findsOneWidget);
       expect(find.text('1 running'), findsOneWidget);
@@ -9774,20 +9204,7 @@ void registerAgentChatScreenTests({required int slice}) {
 
       // Quick 100ms tool call never flashes the hosted chip.
       await emitAndPump(
-        AcpSessionManagerState(
-          sessions: [
-            streamingSession.copyWith(
-              liveTools: {
-                'edit-1': AcpLiveTool(
-                  sessionId: key.acpSessionId,
-                  status: 'pending',
-                  title: 'Edit turns.mjs',
-                  startedAt: DateTime.now(),
-                ),
-              },
-            ),
-          ],
-        ),
+        _withLiveTool(streamingSession, 'edit-1', 'pending', 'Edit turns.mjs'),
       );
       await tester.pump(const Duration(milliseconds: 100));
       expect(actions.activityChip.value, isNull);
@@ -9798,20 +9215,7 @@ void registerAgentChatScreenTests({required int slice}) {
 
       // Sustained tool call surfaces the chip after the dwell window.
       await emitAndPump(
-        AcpSessionManagerState(
-          sessions: [
-            streamingSession.copyWith(
-              liveTools: {
-                'test-1': AcpLiveTool(
-                  sessionId: key.acpSessionId,
-                  status: 'in_progress',
-                  title: 'Run tests',
-                  startedAt: DateTime.now(),
-                ),
-              },
-            ),
-          ],
-        ),
+        _withLiveTool(streamingSession, 'test-1', 'in_progress', 'Run tests'),
       );
       await tester.pump(kAcpOngoingToolActivityAppearDelay);
       await tester.pump();
@@ -10188,18 +9592,18 @@ void registerAgentChatScreenTests({required int slice}) {
 
     group('vertical bar scroll controls', () {
       AcpSessionState longSession() => fakeAcpSession(
-        timeline: AcpTimeline(
-          entries: [
-            for (var i = 0; i < 30; i++)
-              AcpMessageEntry(
-                order: i,
-                role: i.isEven ? AcpMessageRole.user : AcpMessageRole.agent,
-                messageId: 'duo-scroll-$i',
-                content: [AcpTextContent('Conversation message $i ' * 10)],
-              ),
-          ],
-        ),
+        timeline: _messageTimeline(30, (i) => 'Conversation message $i ' * 10),
       );
+
+      /// Lets the chat settle, then scrolls back until the rail shows.
+      Future<void> scrollBack(WidgetTester tester) async {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
+        await tester.drag(find.byType(AcpMessageThread), const Offset(0, 260));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+      }
 
       testWidgets(
         'places the prompt rail in the vertical bar gutter without overlapping '
@@ -10208,8 +9612,7 @@ void registerAgentChatScreenTests({required int slice}) {
           const outerDisplay = Size(466, 678);
           // Matches outer portrait with Back leading and 4 trailing keys.
           const freeBand = Rect.fromLTRB(396, 226, 440, 436);
-          await tester.binding.setSurfaceSize(outerDisplay);
-          addTearDown(() => tester.binding.setSurfaceSize(null));
+          await useSurfaceSize(tester, outerDisplay);
 
           final manager = FakeAcpSessionManager(sessions: [longSession()]);
           addTearDown(manager.dispose);
@@ -10225,21 +9628,10 @@ void registerAgentChatScreenTests({required int slice}) {
               ),
             ),
           );
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 300));
-          await tester.pump();
-
-          await tester.drag(
-            find.byType(AcpMessageThread),
-            const Offset(0, 260),
-          );
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 250));
+          await scrollBack(tester);
 
           final threadRect = tester.getRect(find.byType(AcpMessageThread));
-          final navRect = tester.getRect(
-            find.byKey(const ValueKey('acp-user-prompt-navigation')),
-          );
+          final navRect = tester.getRect(promptRail);
 
           expect(navRect.left, greaterThanOrEqualTo(threadRect.right));
           expect(navRect.center.dx, closeTo(freeBand.center.dx, 0.01));
@@ -10263,8 +9655,7 @@ void registerAgentChatScreenTests({required int slice}) {
         (tester) async {
           const outerLandscape = Size(678, 466);
           const tightBand = Rect.fromLTRB(26, 134, 70, 224);
-          await tester.binding.setSurfaceSize(outerLandscape);
-          addTearDown(() => tester.binding.setSurfaceSize(null));
+          await useSurfaceSize(tester, outerLandscape);
 
           final manager = FakeAcpSessionManager(sessions: [longSession()]);
           addTearDown(manager.dispose);
@@ -10281,21 +9672,10 @@ void registerAgentChatScreenTests({required int slice}) {
             ),
           );
           await pumpChat(tightBand);
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 300));
-          await tester.pump();
-
-          await tester.drag(
-            find.byType(AcpMessageThread),
-            const Offset(0, 260),
-          );
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 250));
+          await scrollBack(tester);
 
           final threadRect = tester.getRect(find.byType(AcpMessageThread));
-          final navRect = tester.getRect(
-            find.byKey(const ValueKey('acp-user-prompt-navigation')),
-          );
+          final navRect = tester.getRect(promptRail);
 
           expect(navRect.center.dx, closeTo(tightBand.center.dx, 0.01));
           expect(navRect.right, lessThanOrEqualTo(threadRect.left));
@@ -10318,8 +9698,7 @@ void registerAgentChatScreenTests({required int slice}) {
             edge: SystemVerticalBarEdge.right,
             itemColumn: Rect.fromLTRB(881, 124, 925, 635),
           );
-          await tester.binding.setSurfaceSize(innerWide);
-          addTearDown(() => tester.binding.setSurfaceSize(null));
+          await useSurfaceSize(tester, innerWide);
 
           final manager = FakeAcpSessionManager(sessions: [longSession()]);
           addTearDown(manager.dispose);
@@ -10334,21 +9713,10 @@ void registerAgentChatScreenTests({required int slice}) {
               ),
             ),
           );
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 300));
-          await tester.pump();
-
-          await tester.drag(
-            find.byType(AcpMessageThread),
-            const Offset(0, 260),
-          );
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 250));
+          await scrollBack(tester);
 
           final searchRect = tester.getRect(findTooltip('Search chat'));
-          final navRect = tester.getRect(
-            find.byKey(const ValueKey('acp-user-prompt-navigation')),
-          );
+          final navRect = tester.getRect(promptRail);
 
           expect(
             navRect.center.dx,

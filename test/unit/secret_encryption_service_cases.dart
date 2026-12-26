@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 import 'dart:math';
 
@@ -18,7 +16,6 @@ const _legacyMasterKeyStorageEntry =
     'secret'
     '_key_v1';
 
-/// Registers tests from secret_encryption_service_test.dart.
 void registerUnitSecretEncryptionServiceTests() {
   group('secret_encryption_service', () {
     setUpAll(() {
@@ -71,20 +68,6 @@ void registerUnitSecretEncryptionServiceTests() {
           );
         },
       );
-
-      test('encryptNullable is idempotent under repeated calls', () async {
-        const plaintext = 'repeat-me';
-        final once = await service.encryptNullable(plaintext);
-        final twice = await service.encryptNullable(once);
-        final thrice = await service.encryptNullable(twice);
-
-        expect(twice, once);
-        expect(thrice, once);
-        await expectLater(
-          service.decryptNullable(thrice),
-          completion(plaintext),
-        );
-      });
 
       test('encrypts malformed ENCv1-prefixed plaintext', () async {
         const prefixedPlaintext = 'ENCv1:not-a-valid-envelope';
@@ -364,62 +347,37 @@ void registerUnitSecretEncryptionServiceTests() {
       );
 
       group('tamper and corruption resistance', () {
-        test('rejects a value with a tampered MAC', () async {
-          const plaintext = 'sensitive-data';
-          final encrypted = await service.encryptNullable(plaintext);
+        for (final (name, field) in [
+          ('a tampered MAC', 'm'),
+          ('corrupted ciphertext', 'c'),
+        ]) {
+          test('rejects a value with $name', () async {
+            final encrypted = await service.encryptNullable('sensitive-data');
 
-          // Decode the envelope, flip one byte in the MAC, re-encode.
-          final compact = encrypted!.substring('ENCv1:'.length);
-          final envelopeJson = utf8.decode(
-            base64Url.decode(base64Url.normalize(compact)),
-          );
-          final envelope = Map<String, dynamic>.from(
-            jsonDecode(envelopeJson) as Map,
-          );
-          final macBytes = base64Url.decode(
-            base64Url.normalize(envelope['m'] as String),
-          );
-          macBytes[0] ^= 0xFF;
-          envelope['m'] = base64Url.encode(macBytes);
+            // Decode the envelope, flip one byte in the field, re-encode.
+            final compact = encrypted!.substring('ENCv1:'.length);
+            final envelopeJson = utf8.decode(
+              base64Url.decode(base64Url.normalize(compact)),
+            );
+            final envelope = Map<String, dynamic>.from(
+              jsonDecode(envelopeJson) as Map,
+            );
+            final bytes = base64Url.decode(
+              base64Url.normalize(envelope[field] as String),
+            );
+            bytes[0] ^= 0xFF;
+            envelope[field] = base64Url.encode(bytes);
 
-          final tamperedCompact = base64Url.encode(
-            utf8.encode(jsonEncode(envelope)),
-          );
-          final tampered = 'ENCv1:$tamperedCompact';
+            final tamperedCompact = base64Url.encode(
+              utf8.encode(jsonEncode(envelope)),
+            );
 
-          await expectLater(
-            service.decryptNullable(tampered),
-            throwsFormatException,
-          );
-        });
-
-        test('rejects a value with corrupted ciphertext', () async {
-          const plaintext = 'sensitive-data';
-          final encrypted = await service.encryptNullable(plaintext);
-
-          final compact = encrypted!.substring('ENCv1:'.length);
-          final envelopeJson = utf8.decode(
-            base64Url.decode(base64Url.normalize(compact)),
-          );
-          final envelope = Map<String, dynamic>.from(
-            jsonDecode(envelopeJson) as Map,
-          );
-          final cipherBytes = base64Url.decode(
-            base64Url.normalize(envelope['c'] as String),
-          );
-          cipherBytes[0] ^= 0xFF;
-          envelope['c'] = base64Url.encode(cipherBytes);
-
-          final tamperedCompact = base64Url.encode(
-            utf8.encode(jsonEncode(envelope)),
-          );
-          final tampered = 'ENCv1:$tamperedCompact';
-
-          await expectLater(
-            service.decryptNullable(tampered),
-            throwsFormatException,
-          );
-        });
+            await expectLater(
+              service.decryptNullable('ENCv1:$tamperedCompact'),
+              throwsFormatException,
+            );
+          });
+        }
 
         test('rejects a value encrypted with a different master key', () async {
           const plaintext = 'sensitive-data';

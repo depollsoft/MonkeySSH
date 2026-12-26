@@ -1,8 +1,5 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,8 +12,6 @@ import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
-import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
-import 'package:monkeyssh/domain/services/acp_history_load_worker.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
@@ -75,29 +70,6 @@ class _FramedTransport extends FakeAcpTransport implements AcpDecodedTransport {
   }
 }
 
-class _NoFiles implements AcpRemoteFileSystem {
-  @override
-  Future<String> canonicalizeExistingPath(String path) async => path;
-
-  @override
-  Future<String> canonicalizeWritePath(String path) async => path;
-
-  @override
-  Future<Uint8List> read(String path, {required int maxBytes}) =>
-      throw const AcpClientCapabilityException('Missing file');
-
-  @override
-  Future<void> write(String path, Uint8List bytes) async {}
-}
-
-class _NoTerminals implements AcpTerminalExecutor {
-  @override
-  Future<AcpTerminalProcess> start(String command) =>
-      throw UnimplementedError();
-}
-
-Future<void> _pump() => pumpAcpEventLoop();
-
 /// Registers manager tests for stopping subagents and their live state.
 void registerDomainServicesAcpSessionManagerSubagentTests() {
   group('acp_session_manager subagents', () {
@@ -129,8 +101,8 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         transportFactory: (_, _, _, {required takeOver}) =>
             _FramedTransport(onRequest: onRequest),
         capabilityBinding: AcpHostCapabilityBinding(
-          fileSystem: _NoFiles(),
-          terminalExecutor: _NoTerminals(),
+          fileSystem: MemoryAcpFileSystem(),
+          terminalExecutor: NoAcpTerminals(),
         ),
       );
       final manager = AcpSessionManager(
@@ -147,15 +119,32 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
       );
     }
 
-    Future<AcpSessionKey> start(AcpSessionManager manager) async {
-      final result = await manager.startNewSession(
+    const start = startAcpTestSession;
+
+    Future<AcpSessionKey> resumeRoot(
+      AcpSessionManager manager, {
+      String providerId = AcpBuiltinProviderIds.claudeAgent,
+    }) async {
+      final result = await manager.resumeProviderSession(
         hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
+        providerId: providerId,
+        acpSessionId: 'root',
         cwd: '/repo',
       );
-      expect(result, isA<AcpSessionLaunchStarted>());
       return (result as AcpSessionLaunchStarted).key;
     }
+
+    void transportIs(
+      FakeAcpBridgeConnector connector,
+      AcpSessionKey key,
+      MonkeyMuxAcpTransportStatus status,
+    ) => connector.stateControllers.single.add(
+      MonkeyMuxAcpTransportState(
+        status: status,
+        bridgeId: key.bridgeId,
+        lastDeliveredSequence: 0,
+      ),
+    );
 
     void announce(
       FakeAcpTransport wire,
@@ -186,7 +175,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
           'capabilities': {'cancel': <String, Object?>{}},
           'state': {'state': 'running'},
         });
-        await _pump();
+        await pumpAcpEventLoop();
         expect(child(), (
           status: 'running',
           title: 'probe subagent',
@@ -197,7 +186,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
 
         // Omitted fields keep their values.
         announce(transport, key.acpSessionId, 'child', {'title': 'Renamed'});
-        await _pump();
+        await pumpAcpEventLoop();
         expect(child()?.canCancel, isTrue);
         expect(child()?.description, 'general-purpose');
 
@@ -211,11 +200,11 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
           announce(transport, key.acpSessionId, 'child', {
             'capabilities': capabilities,
           });
-          await _pump();
+          await pumpAcpEventLoop();
           expect(child()?.canCancel, expected, reason: '$capabilities');
         }
         announce(transport, key.acpSessionId, 'child', {'description': null});
-        await _pump();
+        await pumpAcpEventLoop();
         expect(child()?.description, isNull);
         expect(child()?.title, 'Renamed');
       },
@@ -233,13 +222,13 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
           'capabilities': {'cancel': <String, Object?>{}},
           'state': {'state': 'running'},
         });
-        await _pump();
+        await pumpAcpEventLoop();
         transport.requestPermission('child', id: 'child-ask');
-        await _pump();
+        await pumpAcpEventLoop();
         expect(state().pendingPermissions.single.sessionId, 'child');
 
         await manager.cancelSubagent(key, 'child');
-        await _pump();
+        await pumpAcpEventLoop();
         expect(transport.cancels, ['child']);
         expect(state().childStates['child']?.stopping, isTrue);
         expect(state().promptStatus, AcpPromptStatus.idle);
@@ -254,14 +243,14 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         announce(transport, key.acpSessionId, 'child', {
           'state': {'state': 'requires_action'},
         });
-        await _pump();
+        await pumpAcpEventLoop();
         expect(transport.cancels, ['child']);
         expect(state().childStates['child']?.stopping, isTrue);
 
         announce(transport, key.acpSessionId, 'child', {
           'state': {'state': 'idle', 'stopReason': 'cancelled'},
         });
-        await _pump();
+        await pumpAcpEventLoop();
         expect(state().childStates['child']?.status, 'idle');
         expect(state().childStates['child']?.stopping, isFalse);
 
@@ -270,7 +259,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         announce(transport, key.acpSessionId, 'child', {
           'state': {'state': 'running'},
         });
-        await _pump();
+        await pumpAcpEventLoop();
         await manager.cancelPrompt(key);
         expect(transport.cancels, ['child', key.acpSessionId]);
         expect(state().childStates['child']?.status, 'running');
@@ -291,11 +280,11 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
           'capabilities': {'cancel': <String, Object?>{}},
           'state': {'state': 'idle'},
         });
-        await _pump();
+        await pumpAcpEventLoop();
         await manager.cancelSubagent(key, 'plain');
         await manager.cancelSubagent(key, 'idle');
         await manager.cancelSubagent(key, 'unknown');
-        await _pump();
+        await pumpAcpEventLoop();
         expect(transport.cancels, isEmpty);
       },
     );
@@ -317,14 +306,11 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
           return true;
         },
       );
-      final result = await manager.resumeProviderSession(
-        hostId: 1,
+      final key = await resumeRoot(
+        manager,
         providerId: AcpBuiltinProviderIds.copilotCli,
-        acpSessionId: 'root',
-        cwd: '/repo',
       );
-      final key = (result as AcpSessionLaunchStarted).key;
-      await _pump();
+      await pumpAcpEventLoop();
       final transport = wire(key.bridgeId);
       AcpSessionState state() => manager.state.byKeyValue(key.value)!;
       expect(state().childStates.keys, ['current']);
@@ -335,7 +321,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         'capabilities': {'cancel': <String, Object?>{}},
         'state': {'state': 'running'},
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(state().childStates.containsKey('replayed'), isFalse);
 
       await manager.cancelSubagent(key, 'old');
@@ -350,34 +336,24 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
       final (:manager, :connector, :wire) = build();
       final key = await start(manager);
       final transport = wire(key.bridgeId);
-      // The connector owns and closes this controller.
-      // ignore: close_sinks
-      final states = connector.stateControllers.single;
       AcpSessionState state() => manager.state.byKeyValue(key.value)!;
-      void transportState(MonkeyMuxAcpTransportStatus status) => states.add(
-        MonkeyMuxAcpTransportState(
-          status: status,
-          bridgeId: key.bridgeId,
-          lastDeliveredSequence: 4,
-        ),
-      );
       announce(transport, key.acpSessionId, 'child', {
         'title': 'probe subagent',
         'capabilities': {'cancel': <String, Object?>{}},
         'state': {'state': 'running'},
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(state().childStates['child']?.canCancel, isTrue);
 
-      transportState(MonkeyMuxAcpTransportStatus.reconnecting);
-      await _pump();
+      transportIs(connector, key, MonkeyMuxAcpTransportStatus.reconnecting);
+      await pumpAcpEventLoop();
       expect(state().status, AcpConnectionStatus.reconnecting);
       expect(state().childStates, isEmpty);
       await manager.cancelSubagent(key, 'child');
       expect(transport.cancels, isEmpty);
 
-      transportState(MonkeyMuxAcpTransportStatus.connected);
-      await _pump();
+      transportIs(connector, key, MonkeyMuxAcpTransportStatus.connected);
+      await pumpAcpEventLoop();
       // Output replayed from before the drop is history: its running state
       // and cancel do not come back.
       transport.replaying = true;
@@ -385,7 +361,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         'capabilities': {'cancel': <String, Object?>{}},
         'state': {'state': 'running'},
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(state().status, AcpConnectionStatus.ready);
       expect(state().childStates, isEmpty);
 
@@ -395,7 +371,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         'capabilities': {'cancel': <String, Object?>{}},
         'state': {'state': 'running'},
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(state().childStates['child']?.status, 'running');
       expect(state().childStates['child']?.canCancel, isTrue);
       await manager.cancelSubagent(key, 'child');
@@ -406,9 +382,9 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         'through session setup', () async {
       final (:manager, :connector, :wire) = build();
       final key = await start(manager);
-      await _pump();
+      await pumpAcpEventLoop();
       await manager.detachSession(key);
-      await _pump();
+      await pumpAcpEventLoop();
       // The bridge primes its association snapshot of children that are
       // still running as the client reattaches, before session setup.
       var primed = false;
@@ -421,15 +397,10 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
           return;
         }
         primed = true;
-        wire(key.bridgeId).notify('session/update', {
-          'sessionId': key.acpSessionId,
-          'update': {
-            'sessionUpdate': 'subagent_update',
-            'sessionId': 'child',
-            'title': 'probe subagent',
-            'capabilities': {'cancel': <String, Object?>{}},
-            'state': {'state': 'running'},
-          },
+        announce(wire(key.bridgeId), key.acpSessionId, 'child', {
+          'title': 'probe subagent',
+          'capabilities': {'cancel': <String, Object?>{}},
+          'state': {'state': 'running'},
         });
       });
       addTearDown(watch.cancel);
@@ -441,7 +412,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         cwd: '/repo',
       );
       expect(result, isA<AcpSessionLaunchStarted>());
-      await _pump();
+      await pumpAcpEventLoop();
       expect(primed, isTrue);
       final state = manager.state.byKeyValue(key.value)!;
       expect(state.status, AcpConnectionStatus.ready);
@@ -455,27 +426,17 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         onRequest: (transport, id, method, params) {
           if (method != 'session/new') return false;
           // The response and the child's announcement share one read.
-          transport
-            ..push({
-              'jsonrpc': '2.0',
-              'id': id,
-              'result': {'sessionId': 'early-session'},
-            })
-            ..notify('session/update', {
-              'sessionId': 'early-session',
-              'update': {
-                'sessionUpdate': 'subagent_update',
-                'sessionId': 'child',
-                'title': 'probe subagent',
-                'capabilities': {'cancel': <String, Object?>{}},
-                'state': {'state': 'running'},
-              },
-            });
+          transport.reply(id, {'sessionId': 'early-session'});
+          announce(transport, 'early-session', 'child', {
+            'title': 'probe subagent',
+            'capabilities': {'cancel': <String, Object?>{}},
+            'state': {'state': 'running'},
+          });
           return true;
         },
       );
       final key = await start(manager);
-      await _pump();
+      await pumpAcpEventLoop();
       expect(key.acpSessionId, 'early-session');
       final state = manager.state.byKeyValue(key.value)!;
       expect(state.childStates['child']?.status, 'running');
@@ -531,14 +492,8 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
           return true;
         },
       );
-      final result = await manager.resumeProviderSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        acpSessionId: 'root',
-        cwd: '/repo',
-      );
-      final key = (result as AcpSessionLaunchStarted).key;
-      await _pump();
+      final key = await resumeRoot(manager);
+      await pumpAcpEventLoop();
       final state = manager.state.byKeyValue(key.value)!;
       expect(state.childStates['early'], (
         status: 'idle',
@@ -617,16 +572,10 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
                     }),
                   );
             onTimeline(built, 3);
-            return _CompletedHistoryLoad();
+            return FinishedAcpHistoryLoad();
           };
-      final result = await manager.resumeProviderSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        acpSessionId: 'root',
-        cwd: '/repo',
-      );
-      final key = (result as AcpSessionLaunchStarted).key;
-      await _pump();
+      final key = await resumeRoot(manager);
+      await pumpAcpEventLoop();
       final state = manager.state.byKeyValue(key.value)!;
       expect(state.childStates['early'], (
         status: 'idle',
@@ -643,36 +592,21 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         final (:manager, :connector, :wire) = build();
         final key = await start(manager);
         final transport = wire(key.bridgeId);
-        // The connector owns and closes this controller.
-        // ignore: close_sinks
-        final states = connector.stateControllers.single;
         announce(transport, key.acpSessionId, 'child', {
           'title': 'probe subagent',
           'description': 'Explore',
           'capabilities': {'cancel': <String, Object?>{}},
           'state': {'state': 'running'},
         });
-        await _pump();
-        states.add(
-          MonkeyMuxAcpTransportState(
-            status: MonkeyMuxAcpTransportStatus.reconnecting,
-            bridgeId: key.bridgeId,
-            lastDeliveredSequence: 2,
-          ),
-        );
-        await _pump();
-        states.add(
-          MonkeyMuxAcpTransportState(
-            status: MonkeyMuxAcpTransportStatus.connected,
-            bridgeId: key.bridgeId,
-            lastDeliveredSequence: 2,
-          ),
-        );
-        await _pump();
+        await pumpAcpEventLoop();
+        transportIs(connector, key, MonkeyMuxAcpTransportStatus.reconnecting);
+        await pumpAcpEventLoop();
+        transportIs(connector, key, MonkeyMuxAcpTransportStatus.connected);
+        await pumpAcpEventLoop();
         announce(transport, key.acpSessionId, 'child', {
           'state': {'state': 'idle'},
         });
-        await _pump();
+        await pumpAcpEventLoop();
         expect(manager.state.byKeyValue(key.value)!.childStates['child'], (
           status: 'idle',
           title: 'probe subagent',
@@ -695,34 +629,24 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
           });
           // Error response and live state-only update arrive together before
           // `_loadExistingSession`'s `finally` runs.
-          transport.push({
-            'jsonrpc': '2.0',
-            'id': id,
-            'error': {'code': -32603, 'message': 'load failed'},
-          });
+          transport.replyError(id, -32603, 'load failed');
           announce(transport, 'root', 'child', {
             'state': {'state': 'idle'},
           });
           return true;
         },
       );
-      final result = await manager.resumeProviderSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        acpSessionId: 'root',
-        cwd: '/repo',
-      );
-      final key = (result as AcpSessionLaunchStarted).key;
-      await _pump();
+      final key = await resumeRoot(manager);
+      await pumpAcpEventLoop();
       final transport = wire(key.bridgeId);
       announce(transport, 'root', 'child', {
         'title': 'Live title',
         'description': 'Explore',
         'state': {'state': 'running'},
       });
-      await _pump();
+      await pumpAcpEventLoop();
       await manager.detachSession(key);
-      await _pump();
+      await pumpAcpEventLoop();
       // Reconnecting clears childStates while the controller still retains the
       // live labels; a failing load must keep them intact.
       failLoad = true;
@@ -734,7 +658,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         cwd: '/repo',
       );
       expect(reconnected, isA<AcpSessionLaunchFailed>());
-      await _pump();
+      await pumpAcpEventLoop();
       // A subsequent state-only update after reconnect still resolves the live
       // label rather than the discarded replay label.
       failLoad = false;
@@ -746,11 +670,11 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         cwd: '/repo',
       );
       expect(recovered, isA<AcpSessionLaunchStarted>());
-      await _pump();
+      await pumpAcpEventLoop();
       announce(wire(key.bridgeId), 'root', 'child', {
         'state': {'state': 'idle'},
       });
-      await _pump();
+      await pumpAcpEventLoop();
       expect(manager.state.byKeyValue(key.value)!.childStates['child'], (
         status: 'idle',
         title: 'Live title',
@@ -764,14 +688,8 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
       'idle subagent_update clears lingering liveTools for that child only',
       () async {
         final (:manager, connector: _, :wire) = build();
-        final result = await manager.resumeProviderSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.claudeAgent,
-          acpSessionId: 'root',
-          cwd: '/repo',
-        );
-        final key = (result as AcpSessionLaunchStarted).key;
-        await _pump();
+        final key = await resumeRoot(manager);
+        await pumpAcpEventLoop();
         final transport = wire(key.bridgeId);
 
         announce(transport, 'root', 'handoff-12345678-t1', {
@@ -783,33 +701,25 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
           'state': {'state': 'running'},
         });
         transport
-          ..push({
-            'jsonrpc': '2.0',
-            'method': 'session/update',
-            'params': {
-              'sessionId': 'handoff-12345678-t1',
-              'update': {
-                'sessionUpdate': 'tool_call',
-                'toolCallId': 'unfinished',
-                'title': 'Run check',
-                'status': 'in_progress',
-              },
+          ..notify('session/update', {
+            'sessionId': 'handoff-12345678-t1',
+            'update': {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'unfinished',
+              'title': 'Run check',
+              'status': 'in_progress',
             },
           })
-          ..push({
-            'jsonrpc': '2.0',
-            'method': 'session/update',
-            'params': {
-              'sessionId': 'other-child',
-              'update': {
-                'sessionUpdate': 'tool_call',
-                'toolCallId': 'still-running',
-                'title': 'Keep watching',
-                'status': 'in_progress',
-              },
+          ..notify('session/update', {
+            'sessionId': 'other-child',
+            'update': {
+              'sessionUpdate': 'tool_call',
+              'toolCallId': 'still-running',
+              'title': 'Keep watching',
+              'status': 'in_progress',
             },
           });
-        await _pump();
+        await pumpAcpEventLoop();
         final handoffToolId = acpScopedToolId(
           'handoff-12345678-t1',
           'unfinished',
@@ -823,7 +733,7 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
         announce(transport, 'root', 'handoff-12345678-t1', {
           'state': {'state': 'idle', 'stopReason': 'end_turn'},
         });
-        await _pump();
+        await pumpAcpEventLoop();
 
         final updated = manager.state.byKeyValue(key.value)!;
         expect(updated.childStates['handoff-12345678-t1']?.status, 'idle');
@@ -832,9 +742,4 @@ void registerDomainServicesAcpSessionManagerSubagentTests() {
       },
     );
   });
-}
-
-class _CompletedHistoryLoad implements AcpHistoryLoad {
-  @override
-  Future<void> finish() async {}
 }

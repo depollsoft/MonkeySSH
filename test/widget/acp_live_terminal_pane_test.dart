@@ -1,6 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
@@ -10,29 +7,32 @@ import 'package:monkeyssh/presentation/widgets/acp_live_terminal_pane.dart';
 import 'package:monkeyssh/presentation/widgets/acp_tool_chrome.dart';
 import 'package:monkeyssh/presentation/widgets/cursor_block.dart';
 
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/tooltip_finder.dart';
-
-Widget _wrap(Widget child, {ThemeData? theme}) => MaterialApp(
-  theme: theme ?? FluttyTheme.dark,
-  home: MediaQuery(
-    data: const MediaQueryData(disableAnimations: true),
-    child: Scaffold(body: SingleChildScrollView(child: child)),
-  ),
-);
+import '../helpers/wrap_scrollable.dart';
 
 void main() {
+  setUp(() => FluttyTheme.debugUseSystemFonts = true);
+  tearDown(() => FluttyTheme.debugUseSystemFonts = false);
+
   group('acp_ansi_text', () {
-    setUp(() => FluttyTheme.debugUseSystemFonts = true);
-    tearDown(() => FluttyTheme.debugUseSystemFonts = false);
+    const darkBase = TextStyle(fontSize: 12, color: Color(0xFFF0F0F5));
+    List<TextSpan> darkSpans(String output) => acpStyledTerminalSpans(
+      output,
+      baseStyle: darkBase,
+      palette: AcpAnsiPalette.of(
+        FluttyTheme.dark.colorScheme,
+        brightness: Brightness.dark,
+      ),
+    );
 
     test('parses 16-color, bold, dim, 256-color, truecolor, and resets', () {
       final scheme = FluttyTheme.dark.colorScheme;
       final palette = AcpAnsiPalette.of(scheme, brightness: Brightness.dark);
-      const base = TextStyle(fontSize: 12, color: Color(0xFFF0F0F5));
 
       final spans = acpStyledTerminalSpans(
         '\x1B[1;32mPASS\x1B[0m \x1B[38;5;208mwarn\x1B[0m \x1B[38;2;100;200;250mrgb\x1B[0m',
-        baseStyle: base,
+        baseStyle: darkBase,
         palette: palette,
       );
 
@@ -40,17 +40,17 @@ void main() {
       expect(combined, 'PASS warn rgb');
       expect(spans.first.text, 'PASS');
       expect(spans.first.style?.fontWeight, FontWeight.w700);
-      expect(spans.first.style?.color, isNot(equals(base.color)));
+      expect(spans.first.style?.color, isNot(equals(darkBase.color)));
       expect(
         contrastRatio(spans.first.style!.color!, palette.surface),
         greaterThanOrEqualTo(4.5),
       );
       expect(
-        spans.any((s) => s.text == 'warn' && s.style?.color != base.color),
+        spans.any((s) => s.text == 'warn' && s.style?.color != darkBase.color),
         isTrue,
       );
       expect(
-        spans.any((s) => s.text == 'rgb' && s.style?.color != base.color),
+        spans.any((s) => s.text == 'rgb' && s.style?.color != darkBase.color),
         isTrue,
       );
     });
@@ -79,40 +79,20 @@ void main() {
     );
 
     test('replays carriage return overwrites while preserving SGR styles', () {
-      final scheme = FluttyTheme.dark.colorScheme;
-      final palette = AcpAnsiPalette.of(scheme, brightness: Brightness.dark);
-      const base = TextStyle(fontSize: 12, color: Color(0xFFF0F0F5));
-
-      final spans = acpStyledTerminalSpans(
-        'loading 50%\r\x1B[32mdone\x1B[K\nnext',
-        baseStyle: base,
-        palette: palette,
-      );
+      final spans = darkSpans('loading 50%\r\x1B[32mdone\x1B[K\nnext');
 
       expect(spans.map((s) => s.text ?? '').join(), 'done\nnext');
       expect(spans.first.text, 'done');
-      expect(spans.first.style?.color, isNot(equals(base.color)));
+      expect(spans.first.style?.color, isNot(equals(darkBase.color)));
     });
 
     test('caps CSI G and C cursor jumps so malformed escapes stay bounded', () {
-      final scheme = FluttyTheme.dark.colorScheme;
-      final palette = AcpAnsiPalette.of(scheme, brightness: Brightness.dark);
-      const base = TextStyle(fontSize: 12, color: Color(0xFFF0F0F5));
-
-      final spansG = acpStyledTerminalSpans(
-        '\x1B[9999999GX',
-        baseStyle: base,
-        palette: palette,
-      );
+      final spansG = darkSpans('\x1B[9999999GX');
       final textG = spansG.map((s) => s.text ?? '').join();
       expect(textG.length, lessThanOrEqualTo(4097));
       expect(textG.endsWith('X'), isTrue);
 
-      final spansC = acpStyledTerminalSpans(
-        'A\x1B[9999999CB',
-        baseStyle: base,
-        palette: palette,
-      );
+      final spansC = darkSpans('A\x1B[9999999CB');
       final textC = spansC.map((s) => s.text ?? '').join();
       expect(textC.length, lessThanOrEqualTo(4097));
       expect(textC.startsWith('A'), isTrue);
@@ -151,14 +131,11 @@ void main() {
   });
 
   group('AcpLiveTerminalPane', () {
-    setUp(() => FluttyTheme.debugUseSystemFonts = true);
-    tearDown(() => FluttyTheme.debugUseSystemFonts = false);
-
     testWidgets('shows command, cwd, ANSI output, stderr, and exit pill', (
       tester,
     ) async {
       await tester.pumpWidget(
-        _wrap(
+        wrap(
           AcpLiveTerminalPane(
             command: 'dart test',
             cwd: '/repo/monkeyssh',
@@ -186,21 +163,10 @@ void main() {
     testWidgets('shows CursorBlock while running and copies plain output', (
       tester,
     ) async {
-      String? copiedText;
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-            if (call.method == 'Clipboard.setData') {
-              copiedText = (call.arguments as Map)['text'] as String?;
-            }
-            return null;
-          });
-      addTearDown(
-        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(SystemChannels.platform, null),
-      );
+      final copied = recordPlatformCalls('Clipboard.setData');
 
       await tester.pumpWidget(
-        _wrap(
+        wrap(
           const AcpLiveTerminalPane(
             command: 'flutter test',
             stdout: '\x1B[32m+42:\x1B[0m running',
@@ -213,7 +179,9 @@ void main() {
       expect(find.byType(CursorBlock), findsOneWidget);
       await tester.tap(findTooltip('Copy output'));
       await tester.pump();
-      expect(copiedText, '+42: running');
+      expect(copied, [
+        {'text': '+42: running'},
+      ]);
       expect(findTooltip('Copied'), findsOneWidget);
     });
 
@@ -222,7 +190,7 @@ void main() {
       (tester) async {
         for (final command in ['flutter test', null]) {
           await tester.pumpWidget(
-            _wrap(
+            wrap(
               SizedBox(
                 width: 320,
                 child: AcpLiveTerminalPane(
@@ -257,7 +225,7 @@ void main() {
         ).join('\n');
         for (final running in [true, false]) {
           await tester.pumpWidget(
-            _wrap(
+            wrap(
               AcpLiveTerminalPane(
                 key: ValueKey('pane-$running'),
                 command: 'tail -n 40 log',
@@ -287,7 +255,7 @@ void main() {
     ) async {
       final longOutput = List.generate(40, (i) => 'line $i output').join('\n');
       await tester.pumpWidget(
-        _wrap(
+        wrap(
           AcpLiveTerminalPane(
             command: 'tail -f log',
             stdout: longOutput,
@@ -315,25 +283,12 @@ void main() {
     testWidgets(
       'provides at least a 44x44 copy target in header and headerless overlay modes',
       (tester) async {
-        String? copiedText;
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-              if (call.method == 'Clipboard.setData') {
-                copiedText = (call.arguments as Map)['text'] as String?;
-              }
-              return null;
-            });
-        addTearDown(
-          () => TestDefaultBinaryMessengerBinding
-              .instance
-              .defaultBinaryMessenger
-              .setMockMethodCallHandler(SystemChannels.platform, null),
-        );
+        final copied = recordPlatformCalls('Clipboard.setData');
 
         for (final withHeader in [true, false]) {
-          copiedText = null;
+          copied.clear();
           await tester.pumpWidget(
-            _wrap(
+            wrap(
               AcpLiveTerminalPane(
                 key: ValueKey('copy-$withHeader'),
                 command: withHeader ? 'echo hi' : null,
@@ -353,7 +308,9 @@ void main() {
 
           await tester.tap(inkWell);
           await tester.pump();
-          expect(copiedText, 'single line output');
+          expect(copied, [
+            {'text': 'single line output'},
+          ]);
           expect(tester.takeException(), isNull);
         }
       },
@@ -361,9 +318,6 @@ void main() {
   });
 
   group('acp_tool_chrome', () {
-    setUp(() => FluttyTheme.debugUseSystemFonts = true);
-    tearDown(() => FluttyTheme.debugUseSystemFonts = false);
-
     test('formats durations concisely', () {
       expect(formatAcpToolDuration(Duration.zero), '0ms');
       expect(formatAcpToolDuration(const Duration(milliseconds: 245)), '245ms');
@@ -380,7 +334,7 @@ void main() {
     ) async {
       for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
         await tester.pumpWidget(
-          _wrap(
+          wrap(
             const AcpDiffStatBadge(addedLines: 14, removedLines: 3),
             theme: theme,
           ),
@@ -395,7 +349,7 @@ void main() {
       final start = DateTime(2026, 1, 1, 12);
       final end = start.add(const Duration(milliseconds: 2300));
       await tester.pumpWidget(
-        _wrap(
+        wrap(
           AcpToolElapsedLabel(
             startedAt: start,
             completedAt: end,
@@ -413,7 +367,7 @@ void main() {
         for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
           late AcpToolSurfaces resolved;
           await tester.pumpWidget(
-            _wrap(
+            wrap(
               Builder(
                 builder: (context) {
                   resolved = AcpToolSurfaces.of(context);

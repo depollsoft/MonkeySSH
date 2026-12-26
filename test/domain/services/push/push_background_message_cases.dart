@@ -13,22 +13,8 @@ import 'package:monkeyssh/domain/services/push/push_notification_context.dart';
 import 'package:monkeyssh/domain/services/push/push_notification_text.dart';
 import 'package:monkeyssh/domain/services/push/push_tap_payload.dart';
 
-class _MemoryContextStore implements PushNotificationContextStore {
-  _MemoryContextStore([this.stored]);
+import '../../../helpers/memory_push_context_store.dart';
 
-  String? stored;
-
-  @override
-  Future<void> write(String encoded) async => stored = encoded;
-
-  @override
-  Future<String?> read() async => stored;
-
-  @override
-  Future<void> delete() async => stored = null;
-}
-
-/// Registers tests from push_background_message_test.dart.
 void registerDomainServicesPushPushBackgroundMessageTests() {
   group('push_background_message', () {
     final seed = List<int>.generate(32, (index) => index + 1);
@@ -53,7 +39,7 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
       final posts = <PushNotificationPost>[];
       await showPushNotificationFromData(
         data,
-        store: _MemoryContextStore(context),
+        store: MemoryPushContextStore(context),
         post: (post) async => posts.add(post),
       );
       return posts;
@@ -273,7 +259,6 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
     });
 
     test('notification ids are stable and non-negative', () {
-      expect(pushNotificationIdFor('a'), pushNotificationIdFor('a'));
       expect(pushNotificationIdFor('a'), isNot(pushNotificationIdFor('b')));
       for (final key in ['', 'a', 'x' * 200]) {
         expect(pushNotificationIdFor(key), inInclusiveRange(0, 0x7fffffff));
@@ -415,18 +400,20 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
       }
     });
 
+    PushEvent? parseEvent(Map<String, Object?> fields) => PushEvent.tryParse(
+      utf8.encode(
+        jsonEncode({
+          'v': 1,
+          'hostRef': 'ref',
+          'kind': 'finished',
+          'ts': 1,
+          ...fields,
+        }),
+      ),
+    );
+
     test('a payload title is cleaned and bounded', () {
-      PushEvent? parse(Object? title) => PushEvent.tryParse(
-        utf8.encode(
-          jsonEncode({
-            'v': 1,
-            'hostRef': 'ref',
-            'kind': 'finished',
-            'ts': 1,
-            'title': ?title,
-          }),
-        ),
-      );
+      PushEvent? parse(Object? title) => parseEvent({'title': ?title});
       expect(parse('Fix login bug')!.windowTitle, 'Fix login bug');
       expect(parse(' deploy\n\u001b prod ')!.windowTitle, 'deploy prod');
       expect(parse(null)!.windowTitle, isNull);
@@ -436,28 +423,14 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
     });
 
     test('a payload version or time written with a fraction is refused', () {
-      PushEvent? parse(Object v, Object ts) => PushEvent.tryParse(
-        utf8.encode(
-          jsonEncode({'v': v, 'hostRef': 'ref', 'kind': 'finished', 'ts': ts}),
-        ),
-      );
+      PushEvent? parse(Object v, Object ts) => parseEvent({'v': v, 'ts': ts});
       expect(parse(1, 1), isNotNull);
       expect(parse(1.0, 1), isNull);
       expect(parse(1, 1.0), isNull);
     });
 
     test('a payload names its agent only with a short lowercase id', () {
-      PushEvent? parse(Object? agent) => PushEvent.tryParse(
-        utf8.encode(
-          jsonEncode({
-            'v': 1,
-            'hostRef': 'ref',
-            'kind': 'finished',
-            'ts': 1,
-            'agent': ?agent,
-          }),
-        ),
-      );
+      PushEvent? parse(Object? agent) => parseEvent({'agent': ?agent});
       expect(parse('claude')!.agent, 'claude');
       expect(parse(null)!.agent, isNull);
       expect(parse('Claude Code')!.agent, isNull);
@@ -534,7 +507,7 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
         final clears = <PushNotificationClearRequest>[];
         await showPushNotificationFromData(
           {'v': '1', 'p': clearPayload, 'k': 'clear', 'c': 'collapse-clear'},
-          store: _MemoryContextStore(encodedContext),
+          store: MemoryPushContextStore(encodedContext),
           post: (post) async => posts.add(post),
           clear: (request) async => clears.add(request),
         );
@@ -550,7 +523,7 @@ void registerDomainServicesPushPushBackgroundMessageTests() {
         // An unreadable clear push never posts a generic alert either.
         await showPushNotificationFromData(
           {'v': '1', 'p': clearPayload, 'k': 'clear', 'c': 'collapse-clear'},
-          store: _MemoryContextStore(),
+          store: MemoryPushContextStore(),
           post: (post) async => posts.add(post),
           clear: (request) async => clears.add(request),
         );

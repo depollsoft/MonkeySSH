@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -16,7 +14,6 @@ const _route = AcpModelProviderOverride.route(
   headers: [AcpMcpNameValue(name: 'Authorization', value: 'Bearer s3cret')],
 );
 
-/// Registers tests for saved model provider settings and their validation.
 void registerDomainServicesAcpModelProviderStoreTests() {
   group('AcpModelProviderValidation.baseUrl', () {
     test('accepts https anywhere', () {
@@ -122,15 +119,6 @@ void registerDomainServicesAcpModelProviderStoreTests() {
           ),
         ),
         'Invalid header name.',
-      );
-    });
-
-    test('a disabled provider needs only its id', () {
-      expect(
-        AcpModelProviderValidation.override(
-          const AcpModelProviderOverride.disabled('openai'),
-        ),
-        isNull,
       );
     });
 

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -31,7 +29,6 @@ final class _FakeSignInProcess implements AcpSignInProcess {
   final outputController = StreamController<List<int>>.broadcast();
   final exit = Completer<int?>();
   final List<List<int>> written = <List<int>>[];
-  final List<(int, int)> resizes = <(int, int)>[];
   bool closed = false;
 
   @override
@@ -44,7 +41,7 @@ final class _FakeSignInProcess implements AcpSignInProcess {
   void write(List<int> bytes) => written.add(bytes);
 
   @override
-  void resize(int columns, int rows) => resizes.add((columns, rows));
+  void resize(int columns, int rows) {}
 
   @override
   void close() {
@@ -71,8 +68,9 @@ final _launch = AcpTerminalAuthLaunch.forMethod(
 );
 
 Future<({List<_FakeSignInProcess> processes, bool? Function() result})> _open(
-  WidgetTester tester,
-) async {
+  WidgetTester tester, {
+  bool canStart = true,
+}) async {
   final processes = <_FakeSignInProcess>[];
   bool? result;
   var completed = false;
@@ -90,6 +88,7 @@ Future<({List<_FakeSignInProcess> processes, bool? Function() result})> _open(
                     required rows,
                     required cancelled,
                   }) async {
+                    if (!canStart) throw StateError('no channel');
                     final process = _FakeSignInProcess();
                     processes.add(process);
                     return process;
@@ -108,7 +107,29 @@ Future<({List<_FakeSignInProcess> processes, bool? Function() result})> _open(
   return (processes: processes, result: () => completed ? result : null);
 }
 
-/// Registers tests from acp_sign_in_terminal_test.dart.
+/// Pumps the screen [build] returns, with a fake process for it to start.
+Future<_FakeSignInProcess> _pumpScreen(
+  WidgetTester tester,
+  AcpSignInTerminalScreen Function(AcpSignInProcessStarter start) build,
+) async {
+  final process = _FakeSignInProcess();
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: ThemeData(platform: TargetPlatform.iOS),
+      home: build(({required columns, required rows}) async => process),
+    ),
+  );
+  await tester.pump();
+  await tester.pump();
+  return process;
+}
+
+/// Picks [snippet] from the keyboard toolbar without waiting for the paste.
+void _pasteSnippet(WidgetTester tester, KeyboardToolbarSnippet snippet) {
+  final toolbar = tester.widget<KeyboardToolbar>(find.byType(KeyboardToolbar));
+  unawaited(Future<void>.sync(() => toolbar.onSnippetPasteRequested!(snippet)));
+}
+
 void registerWidgetAcpSignInTerminalTests() {
   group('acp_sign_in_terminal', () {
     test('SSH sign-in keeps output sent before the terminal listens', () async {
@@ -265,30 +286,7 @@ void registerWidgetAcpSignInTerminalTests() {
     testWidgets('a process that cannot start reports it without crashing', (
       tester,
     ) async {
-      bool? result;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (context) => ElevatedButton(
-              onPressed: () async {
-                result = await showAcpSignInTerminal(
-                  context,
-                  launch: _launch,
-                  start:
-                      ({required columns, required rows, required cancelled}) =>
-                          Future<AcpSignInProcess>.error(
-                            StateError('no channel'),
-                          ),
-                );
-              },
-              child: const Text('open'),
-            ),
-          ),
-        ),
-      );
-      await tester.tap(find.text('open'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
+      final opened = await _open(tester, canStart: false);
 
       expect(
         find.text('couldn’t open a terminal on this host'),
@@ -298,7 +296,7 @@ void registerWidgetAcpSignInTerminalTests() {
       await tester.tap(findTooltip('Cancel sign-in'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
-      expect(result, isFalse);
+      expect(opened.result(), isFalse);
     });
 
     test('AcpSignInBrowserOscFilter extracts split frames and rejects wrong nonces', () {
@@ -344,19 +342,15 @@ void registerWidgetAcpSignInTerminalTests() {
           },
           platform: TargetPlatform.iOS,
         );
-        final process = _FakeSignInProcess();
-        await tester.pumpWidget(
-          MaterialApp(
-            home: AcpSignInTerminalScreen(
-              launch: _launch,
-              browserNonce: nonce,
-              createBrowserSession: () => browserSession,
-              start: ({required columns, required rows}) async => process,
-            ),
+        final process = await _pumpScreen(
+          tester,
+          (start) => AcpSignInTerminalScreen(
+            launch: _launch,
+            start: start,
+            browserNonce: nonce,
+            createBrowserSession: () => browserSession,
           ),
         );
-        await tester.pump();
-        await tester.pump();
 
         process.emit(
           '\x1b]$acpSignInBrowserOscPrefix$nonce;'
@@ -389,20 +383,16 @@ void registerWidgetAcpSignInTerminalTests() {
             return true;
           },
         );
-        final process = _FakeSignInProcess();
-        await tester.pumpWidget(
-          MaterialApp(
-            home: AcpSignInTerminalScreen(
-              launch: _launch,
-              browserNonce: nonce,
-              createBrowserSession: () => browser,
-              cancelled: () => revoked,
-              start: ({required columns, required rows}) async => process,
-            ),
+        final process = await _pumpScreen(
+          tester,
+          (start) => AcpSignInTerminalScreen(
+            launch: _launch,
+            start: start,
+            browserNonce: nonce,
+            createBrowserSession: () => browser,
+            cancelled: () => revoked,
           ),
         );
-        await tester.pump();
-        await tester.pump();
         revoked = true;
         process.emit(
           '\x1b]$acpSignInBrowserOscPrefix$nonce;https://example.org/login\x07',
@@ -515,23 +505,18 @@ void registerWidgetAcpSignInTerminalTests() {
     testWidgets(
       'uses normal mobile terminal IME, selection, zoom, and dynamic password detection',
       (tester) async {
-        final process = _FakeSignInProcess();
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(platform: TargetPlatform.iOS),
-            home: AcpSignInTerminalScreen(
-              launch: _launch,
-              terminalTheme: TerminalThemes.dracula,
-              fontFamily: 'JetBrains Mono',
-              fontSize: 16,
-              start: ({required columns, required rows}) async => process,
-            ),
+        final process = await _pumpScreen(
+          tester,
+          (start) => AcpSignInTerminalScreen(
+            launch: _launch,
+            start: start,
+            terminalTheme: TerminalThemes.dracula,
+            fontFamily: 'JetBrains Mono',
+            fontSize: 16,
           ),
         );
-        await tester.pump();
-        await tester.pump();
 
-        var imeHandler = tester.widget<TerminalTextInputHandler>(
+        final imeHandler = tester.widget<TerminalTextInputHandler>(
           find.byType(TerminalTextInputHandler),
         );
         expect(imeHandler.sensitiveInput, isFalse);
@@ -548,64 +533,44 @@ void registerWidgetAcpSignInTerminalTests() {
         expect(find.byType(TerminalPinchZoomGestureHandler), findsOneWidget);
         expect(findTooltip('Show keyboard'), findsOneWidget);
 
+        bool sensitive() => tester
+            .widget<TerminalTextInputHandler>(
+              find.byType(TerminalTextInputHandler),
+            )
+            .sensitiveInput;
+
         // Password prompts dynamically enable sensitiveInput, stay latched
         // across echoed masking characters, and clear on Enter.
         process.emit('Password: ');
         await tester.pump();
         await tester.pump();
-        imeHandler = tester.widget<TerminalTextInputHandler>(
-          find.byType(TerminalTextInputHandler),
-        );
-        expect(imeHandler.sensitiveInput, isTrue);
+        expect(sensitive(), isTrue);
 
         process.emit('*');
         await tester.pump();
         await tester.pump();
-        imeHandler = tester.widget<TerminalTextInputHandler>(
-          find.byType(TerminalTextInputHandler),
-        );
-        expect(imeHandler.sensitiveInput, isTrue);
+        expect(sensitive(), isTrue);
 
         process.emit('**');
         await tester.pump();
         await tester.pump();
-        imeHandler = tester.widget<TerminalTextInputHandler>(
-          find.byType(TerminalTextInputHandler),
-        );
-        expect(imeHandler.sensitiveInput, isTrue);
+        expect(sensitive(), isTrue);
 
         imeHandler.terminal.onOutput?.call('\r');
         await tester.pump();
         await tester.pump();
-        imeHandler = tester.widget<TerminalTextInputHandler>(
-          find.byType(TerminalTextInputHandler),
-        );
-        expect(imeHandler.sensitiveInput, isFalse);
+        expect(sensitive(), isFalse);
 
         // Moving to a new line or overwriting the same line in-place clears a
         // latched sensitive prompt.
         process.emit('\r\nPassphrase: ');
         await tester.pump();
         await tester.pump();
-        expect(
-          tester
-              .widget<TerminalTextInputHandler>(
-                find.byType(TerminalTextInputHandler),
-              )
-              .sensitiveInput,
-          isTrue,
-        );
+        expect(sensitive(), isTrue);
         process.emit('\r\x1b[KEmail: ');
         await tester.pump();
         await tester.pump();
-        expect(
-          tester
-              .widget<TerminalTextInputHandler>(
-                find.byType(TerminalTextInputHandler),
-              )
-              .sensitiveInput,
-          isFalse,
-        );
+        expect(sensitive(), isFalse);
       },
     );
 
@@ -613,32 +578,22 @@ void registerWidgetAcpSignInTerminalTests() {
       'revoked share stops delayed sign-in snippet input while still mounted',
       (tester) async {
         var revoked = false;
-        final process = _FakeSignInProcess();
         const snippet = KeyboardToolbarSnippet(
           id: 1,
           name: 'Login',
           command: 'first{delay:500}second{key:enter}',
         );
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(platform: TargetPlatform.iOS),
-            home: AcpSignInTerminalScreen(
-              launch: _launch,
-              snippets: const [snippet],
-              snippetKeyTokensReady: true,
-              cancelled: () => revoked,
-              start: ({required columns, required rows}) async => process,
-            ),
+        final process = await _pumpScreen(
+          tester,
+          (start) => AcpSignInTerminalScreen(
+            launch: _launch,
+            start: start,
+            snippets: const [snippet],
+            snippetKeyTokensReady: true,
+            cancelled: () => revoked,
           ),
         );
-        await tester.pump();
-        await tester.pump();
-        final toolbar = tester.widget<KeyboardToolbar>(
-          find.byType(KeyboardToolbar),
-        );
-        unawaited(
-          Future<void>.sync(() => toolbar.onSnippetPasteRequested!(snippet)),
-        );
+        _pasteSnippet(tester, snippet);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
         String writes() =>
@@ -654,32 +609,22 @@ void registerWidgetAcpSignInTerminalTests() {
     testWidgets(
       'expands snippet variables and executes key-sequence tokens from keyboard toolbar',
       (tester) async {
-        final process = _FakeSignInProcess();
         const snippet = KeyboardToolbarSnippet(
           id: 1,
           name: 'Login code',
           command: '{{code}}{key:enter}',
         );
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(platform: TargetPlatform.iOS),
-            home: AcpSignInTerminalScreen(
-              launch: _launch,
-              snippets: const [snippet],
-              snippetKeyTokensReady: true,
-              start: ({required columns, required rows}) async => process,
-            ),
+        final process = await _pumpScreen(
+          tester,
+          (start) => AcpSignInTerminalScreen(
+            launch: _launch,
+            start: start,
+            snippets: const [snippet],
+            snippetKeyTokensReady: true,
           ),
         );
-        await tester.pump();
-        await tester.pump();
 
-        final toolbar = tester.widget<KeyboardToolbar>(
-          find.byType(KeyboardToolbar),
-        );
-        unawaited(
-          Future<void>.sync(() => toolbar.onSnippetPasteRequested!(snippet)),
-        );
+        _pasteSnippet(tester, snippet);
         await tester.pumpAndSettle();
 
         expect(find.text('Variables for "Login code"'), findsOneWidget);
@@ -695,7 +640,6 @@ void registerWidgetAcpSignInTerminalTests() {
     testWidgets(
       'keeps cached snippet key tokens literal until keyTokensReady is verified',
       (tester) async {
-        final process = _FakeSignInProcess();
         const legacySnippet = KeyboardToolbarSnippet(
           id: 1,
           name: 'Mongo index',
@@ -709,30 +653,19 @@ void registerWidgetAcpSignInTerminalTests() {
                 bool keyTokensReady,
               })
             >();
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(platform: TargetPlatform.iOS),
-            home: AcpSignInTerminalScreen(
-              launch: _launch,
-              snippets: const [legacySnippet],
-              onLoadSnippets: () => loaderCompleter.future,
-              start: ({required columns, required rows}) async => process,
-            ),
+        final process = await _pumpScreen(
+          tester,
+          (start) => AcpSignInTerminalScreen(
+            launch: _launch,
+            start: start,
+            snippets: const [legacySnippet],
+            onLoadSnippets: () => loaderCompleter.future,
           ),
         );
-        await tester.pump();
-        await tester.pump();
 
         // Selecting a cached snippet before readiness loads must paste the
         // literal text rather than sending ESC (\x1b).
-        final toolbar = tester.widget<KeyboardToolbar>(
-          find.byType(KeyboardToolbar),
-        );
-        unawaited(
-          Future<void>.sync(
-            () => toolbar.onSnippetPasteRequested!(legacySnippet),
-          ),
-        );
+        _pasteSnippet(tester, legacySnippet);
         await tester.pumpAndSettle();
 
         expect(
@@ -744,11 +677,7 @@ void registerWidgetAcpSignInTerminalTests() {
         process.written.clear();
         loaderCompleter.completeError(StateError('db read failed'));
         await tester.pumpAndSettle();
-        unawaited(
-          Future<void>.sync(
-            () => toolbar.onSnippetPasteRequested!(legacySnippet),
-          ),
-        );
+        _pasteSnippet(tester, legacySnippet);
         await tester.pumpAndSettle();
 
         expect(
@@ -849,14 +778,7 @@ void registerWidgetAcpSignInTerminalTests() {
         await tester.tap(find.text('open'));
         await tester.pumpAndSettle();
 
-        final toolbar = tester.widget<KeyboardToolbar>(
-          find.byType(KeyboardToolbar),
-        );
-        unawaited(
-          Future<void>.sync(
-            () => toolbar.onSnippetPasteRequested!(cachedSnippet),
-          ),
-        );
+        _pasteSnippet(tester, cachedSnippet);
         await tester.pumpAndSettle();
 
         expect(utf8.decode(written.expand((b) => b).toList()), '{key:esc}');
@@ -871,14 +793,7 @@ void registerWidgetAcpSignInTerminalTests() {
         await tester.tap(find.text('open'));
         await tester.pumpAndSettle();
 
-        final migratedToolbar = tester.widget<KeyboardToolbar>(
-          find.byType(KeyboardToolbar),
-        );
-        unawaited(
-          Future<void>.sync(
-            () => migratedToolbar.onSnippetPasteRequested!(cachedSnippet),
-          ),
-        );
+        _pasteSnippet(tester, cachedSnippet);
         await tester.pumpAndSettle();
 
         expect(utf8.decode(written.expand((b) => b).toList()), '\x1b');
@@ -888,18 +803,10 @@ void registerWidgetAcpSignInTerminalTests() {
     testWidgets(
       'forwards mobile touch taps to mouse-tracking TUIs and OSC 133 prompts',
       (tester) async {
-        final process = _FakeSignInProcess();
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(platform: TargetPlatform.iOS),
-            home: AcpSignInTerminalScreen(
-              launch: _launch,
-              start: ({required columns, required rows}) async => process,
-            ),
-          ),
+        final process = await _pumpScreen(
+          tester,
+          (start) => AcpSignInTerminalScreen(launch: _launch, start: start),
         );
-        await tester.pump();
-        await tester.pump();
 
         // Enable SGR mouse tracking and verify a touch tap is forwarded.
         process.emit('\x1b[?1000h\x1b[?1006h');

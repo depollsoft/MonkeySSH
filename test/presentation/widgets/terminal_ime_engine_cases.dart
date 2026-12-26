@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 // These packages are supplied by Flutter and flutter_test respectively.
@@ -17,19 +15,10 @@ import 'package:monkeyssh/presentation/widgets/keyboard_toolbar.dart';
 import 'package:monkeyssh/presentation/widgets/terminal_ime_engine.dart';
 import 'package:xterm/xterm.dart';
 
-import '../../helpers/terminal_input_helpers.dart'
-    show terminalTextFromEvents, terminalStateFromEvents;
+import '../../helpers/terminal_input_helpers.dart';
 
 const _deleteDetectionMarker = '\u200B\u200B';
 const _terminalShiftEnterNewlineInput = '\n';
-
-typedef _LoggedEditingState = ({
-  String text,
-  int selectionBase,
-  int selectionExtent,
-  int composingBase,
-  int composingExtent,
-});
 
 typedef _MatrixScenario = ({
   String name,
@@ -581,7 +570,7 @@ Future<void> _applyResetTrigger(
     case _ResetTrigger.trailingBackspace:
       final shortenedText = _dropLastGrapheme(initialText);
       driver.updateEditingValue(
-        _editingValue(shortenedText, selectionOffset: shortenedText.length),
+        editingValue(shortenedText, selectionOffset: shortenedText.length),
       );
       await driver.flush();
       break;
@@ -592,7 +581,7 @@ Future<void> _applyResetTrigger(
     case _ResetTrigger.newlineText:
       final textWithNewline = '$initialText\n';
       driver.updateEditingValue(
-        _editingValue(textWithNewline, selectionOffset: textWithNewline.length),
+        editingValue(textWithNewline, selectionOffset: textWithNewline.length),
       );
       await driver.flush();
       break;
@@ -624,7 +613,7 @@ Future<void> _expectResetContinuationScenario(
   );
 
   driver.updateEditingValue(
-    _editingValue(initialText, selectionOffset: initialText.length),
+    editingValue(initialText, selectionOffset: initialText.length),
   );
   await driver.flush();
 
@@ -642,7 +631,7 @@ Future<void> _expectResetContinuationScenario(
   driver.log.clear();
 
   driver.updateEditingValue(
-    _editingValue(followUpText, selectionOffset: followUpText.length),
+    editingValue(followUpText, selectionOffset: followUpText.length),
   );
   await driver.flush();
 
@@ -650,26 +639,7 @@ Future<void> _expectResetContinuationScenario(
     terminalTextFromEvents(harness.terminalOutput),
     scenario.shouldTrim ? 'beta' : ' beta',
   );
-
-  await _disposeImeHarness(driver, harness);
 }
-
-TextEditingValue _editingValue(
-  String userText, {
-  required int selectionOffset,
-  TextRange composing = TextRange.empty,
-}) => TextEditingValue(
-  text: '$_deleteDetectionMarker$userText',
-  selection: TextSelection.collapsed(
-    offset: _deleteDetectionMarker.length + selectionOffset,
-  ),
-  composing: composing == TextRange.empty
-      ? TextRange.empty
-      : TextRange(
-          start: _deleteDetectionMarker.length + composing.start,
-          end: _deleteDetectionMarker.length + composing.end,
-        ),
-);
 
 String _iosBackspaceRunwayPayload(int length) =>
     String.fromCharCodes(List<int>.filled(length, 0x200B));
@@ -698,165 +668,11 @@ TextEditingValue _iosBackspaceRunwayComposingValue(
   );
 }
 
-String _terminalKeyOutput(
-  TerminalKey key, {
-  bool shift = false,
-  bool alt = false,
-  bool ctrl = false,
-}) {
-  final output = <String>[];
-  Terminal(onOutput: output.add)
-      .keyInput(key, shift: shift, alt: alt, ctrl: ctrl);
-  return output.join();
-}
-
-int _normalizeOffsetToUserSpace(int offset, int prefixLength, int maxLength) {
-  if (offset < 0) {
-    return offset;
-  }
-  final normalized = offset - prefixLength;
-  if (normalized < 0) {
-    return 0;
-  }
-  if (normalized > maxLength) {
-    return maxLength;
-  }
-  return normalized;
-}
-
-_LoggedEditingState _loggedStateFromTextEditingValue(TextEditingValue value) =>
-    (
-      text: value.text,
-      selectionBase: value.selection.baseOffset,
-      selectionExtent: value.selection.extentOffset,
-      composingBase: value.composing.start,
-      composingExtent: value.composing.end,
-    );
-
-TextEditingValue _terminalEditingValueFromUserValue(TextEditingValue value) {
-  const prefixLength = _deleteDetectionMarker.length;
-  final selection = value.selection.isValid
-      ? TextSelection(
-          baseOffset: prefixLength + value.selection.baseOffset,
-          extentOffset: prefixLength + value.selection.extentOffset,
-          affinity: value.selection.affinity,
-          isDirectional: value.selection.isDirectional,
-        )
-      : value.selection;
-  final composing = value.composing.isValid && !value.composing.isCollapsed
-      ? TextRange(
-          start: prefixLength + value.composing.start,
-          end: prefixLength + value.composing.end,
-        )
-      : value.composing;
-  return TextEditingValue(
-    text: '$_deleteDetectionMarker${value.text}',
-    selection: selection,
-    composing: composing,
-  );
-}
-
-_LoggedEditingState _loggedStateFromSetEditingStateCall(
-  MethodCall call, {
-  bool stripTerminalMarker = false,
-}) {
-  final arguments = call.arguments as Map<dynamic, dynamic>;
-  var text = arguments['text'] as String? ?? '';
-  var selectionBase = arguments['selectionBase'] as int? ?? -1;
-  var selectionExtent = arguments['selectionExtent'] as int? ?? -1;
-  var composingBase = arguments['composingBase'] as int? ?? -1;
-  var composingExtent = arguments['composingExtent'] as int? ?? -1;
-
-  if (stripTerminalMarker && text.startsWith(_deleteDetectionMarker)) {
-    const prefixLength = _deleteDetectionMarker.length;
-    text = text.substring(prefixLength);
-    selectionBase = _normalizeOffsetToUserSpace(
-      selectionBase,
-      prefixLength,
-      text.length,
-    );
-    selectionExtent = _normalizeOffsetToUserSpace(
-      selectionExtent,
-      prefixLength,
-      text.length,
-    );
-    if (composingBase >= 0) {
-      composingBase = _normalizeOffsetToUserSpace(
-        composingBase,
-        prefixLength,
-        text.length,
-      );
-      composingExtent = _normalizeOffsetToUserSpace(
-        composingExtent,
-        prefixLength,
-        text.length,
-      );
-    }
-  }
-
-  return (
-    text: text,
-    selectionBase: selectionBase,
-    selectionExtent: selectionExtent,
-    composingBase: composingBase,
-    composingExtent: composingExtent,
-  );
-}
-
-List<_LoggedEditingState> _setEditingStateStates(
-  Iterable<MethodCall> log, {
-  bool stripTerminalMarker = false,
-}) => log
-    .where((call) => call.method == 'TextInput.setEditingState')
-    .map(
-      (call) => _loggedStateFromSetEditingStateCall(
-        call,
-        stripTerminalMarker: stripTerminalMarker,
-      ),
-    )
-    .toList(growable: false);
-
-_LoggedEditingState _loggedTerminalClientState(TextEditingValue value) {
-  const prefixLength = _deleteDetectionMarker.length;
-  final text = value.text.startsWith(_deleteDetectionMarker)
-      ? value.text.substring(prefixLength)
-      : value.text;
-  return (
-    text: text,
-    selectionBase: _normalizeOffsetToUserSpace(
-      value.selection.baseOffset,
-      prefixLength,
-      text.length,
-    ),
-    selectionExtent: _normalizeOffsetToUserSpace(
-      value.selection.extentOffset,
-      prefixLength,
-      text.length,
-    ),
-    composingBase: value.composing.isValid && !value.composing.isCollapsed
-        ? _normalizeOffsetToUserSpace(
-            value.composing.start,
-            prefixLength,
-            text.length,
-          )
-        : -1,
-    composingExtent: value.composing.isValid && !value.composing.isCollapsed
-        ? _normalizeOffsetToUserSpace(
-            value.composing.end,
-            prefixLength,
-            text.length,
-          )
-        : -1,
-  );
-}
-
-/// Registers tests from terminal_ime_engine_test.dart.
 void registerPresentationWidgetsTerminalImeEngineTests() {
   group('terminal_ime_engine', () {
     for (final key in [TerminalKey.enter, TerminalKey.numpadEnter]) {
       test('${key.name} collapses LNM CRLF and maps Alt to ESC CR', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         harness.terminal.write('\x1b[20h');
         harness.terminalOutput.clear();
@@ -873,34 +689,25 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         test(
           '${platform.name} shell completion allows the same next command after Enter, hardware=$hardwareEnter',
           () async {
-            final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
-            final harness = await _createImeHarness(
-              driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
-            );
-            driver.engine.resetAfterShellCompletion();
-            harness.terminalOutput.clear();
+            final (driver, harness) = await _afterShellCompletion(platform);
             if (hardwareEnter) {
               await driver.hardwareKey(TerminalKey.enter);
             } else {
               await driver.receiveAction(TextInputAction.done);
               await driver.flush();
             }
-            driver.updateEditingValue(
-              _editingValue('pi\n', selectionOffset: 3),
-            );
+            driver.updateEditingValue(editingValue('pi\n', selectionOffset: 3));
             await driver.flush();
             expect(
               harness.terminalOutput.join(),
-              _terminalKeyOutput(TerminalKey.enter),
+              terminalKeyOutput(TerminalKey.enter),
             );
             await driver.flush(hardwareEnterStaleEditWindow);
-            driver.updateEditingValue(_editingValue('pi', selectionOffset: 2));
+            driver.updateEditingValue(editingValue('pi', selectionOffset: 2));
             await driver.flush();
             expect(
               harness.terminalOutput.join(),
-              '${_terminalKeyOutput(TerminalKey.enter)}pi',
+              '${terminalKeyOutput(TerminalKey.enter)}pi',
             );
           },
         );
@@ -908,14 +715,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
       test('${platform.name} shell completion discards uncommitted composition', () async {
         final driver = _ImeDriver(platform: platform);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
-          initialEditingValue: _editingValue('pi', selectionOffset: 2),
+          initialEditingValue: editingValue('pi', selectionOffset: 2),
         );
         // The keyboard starts a suggestion after the prefix reached the shell.
         driver.updateEditingValue(
-          _editingValue(
+          editingValue(
             'pip',
             selectionOffset: 3,
             composing: const TextRange(start: 0, end: 3),
@@ -924,9 +730,9 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await driver.flush();
         driver.engine.resetAfterShellCompletion();
         harness.terminalOutput.clear();
-        driver.updateEditingValue(_editingValue('pip', selectionOffset: 3));
+        driver.updateEditingValue(editingValue('pip', selectionOffset: 3));
         await driver.flush();
-        driver.updateEditingValue(_editingValue('pi', selectionOffset: 2));
+        driver.updateEditingValue(editingValue('pi', selectionOffset: 2));
         await driver.flush();
         expect(harness.terminalOutput, isEmpty);
         expect(driver.engine.editingValue, driver.engine.initEditingState);
@@ -934,31 +740,24 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await driver.flush();
         expect(
           harness.terminalOutput.join(),
-          _terminalKeyOutput(TerminalKey.enter),
+          terminalKeyOutput(TerminalKey.enter),
         );
       });
 
       test(
         '${platform.name} shell completion preserves fresh arguments and backspace',
         () async {
-          final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
-          final harness = await _createImeHarness(
-            driver,
-            initialEditingValue: _editingValue('pi', selectionOffset: 2),
-          );
-          driver.engine.resetAfterShellCompletion();
-          harness.terminalOutput.clear();
-          driver.updateEditingValue(_editingValue('x', selectionOffset: 1));
+          final (driver, harness) = await _afterShellCompletion(platform);
+          driver.updateEditingValue(editingValue('x', selectionOffset: 1));
           await driver.flush();
-          driver.updateEditingValue(_editingValue('xpi', selectionOffset: 3));
+          driver.updateEditingValue(editingValue('xpi', selectionOffset: 3));
           await driver.flush();
           expect(harness.terminalOutput.join(), 'xpi');
-          driver.updateEditingValue(_editingValue('xp', selectionOffset: 2));
+          driver.updateEditingValue(editingValue('xp', selectionOffset: 2));
           await driver.flush();
           expect(
             harness.terminalOutput.join(),
-            'xpi${_terminalKeyOutput(TerminalKey.backspace)}',
+            'xpi${terminalKeyOutput(TerminalKey.backspace)}',
           );
         },
       );
@@ -970,11 +769,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           '${platform.name} shell completion still submits on Ctrl+Alt Enter via $source',
           () async {
             final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
             var activeModifier = true;
             final harness = await _createImeHarness(
               driver,
-              initialEditingValue: _editingValue('h', selectionOffset: 1),
+              initialEditingValue: editingValue('h', selectionOffset: 1),
               resolveTerminalKeyModifiers: () =>
                   (ctrl: activeModifier, alt: activeModifier, shift: false),
               consumeTerminalKeyModifiers: () => activeModifier = false,
@@ -993,9 +791,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               await driver.receiveAction(TextInputAction.done);
               await driver.flush();
             } else {
-              driver.updateEditingValue(
-                _editingValue('\n', selectionOffset: 1),
-              );
+              driver.updateEditingValue(editingValue('\n', selectionOffset: 1));
               await driver.flush();
               await driver.receiveAction(TextInputAction.done);
               await driver.flush();
@@ -1003,11 +799,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             final submitted = harness.terminalOutput.join();
             expect(submitted, isNotEmpty);
             await driver.flush(const Duration(milliseconds: 100));
-            driver.updateEditingValue(_editingValue('h', selectionOffset: 1));
+            driver.updateEditingValue(editingValue('h', selectionOffset: 1));
             await driver.flush();
             expect(harness.terminalOutput.join(), submitted);
             await driver.flush(hardwareEnterStaleEditWindow);
-            driver.updateEditingValue(_editingValue('h', selectionOffset: 1));
+            driver.updateEditingValue(editingValue('h', selectionOffset: 1));
             await driver.flush();
             expect(harness.terminalOutput.join(), '${submitted}h');
           },
@@ -1021,11 +817,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               '${platform.name} shell completion does not submit on $chord Enter via $source, replay=$delayedReplay',
               () async {
                 final driver = _ImeDriver(platform: platform);
-                addTearDown(driver.dispose);
                 var activeModifier = true;
                 final harness = await _createImeHarness(
                   driver,
-                  initialEditingValue: _editingValue('h', selectionOffset: 1),
+                  initialEditingValue: editingValue('h', selectionOffset: 1),
                   resolveTerminalKeyModifiers: () => (
                     ctrl: false,
                     alt: activeModifier && chord == 'alt',
@@ -1048,7 +843,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   await driver.flush();
                 } else {
                   driver.updateEditingValue(
-                    _editingValue('\n', selectionOffset: 1),
+                    editingValue('\n', selectionOffset: 1),
                   );
                   await driver.flush();
                   await driver.receiveAction(TextInputAction.done);
@@ -1061,13 +856,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                 );
                 if (delayedReplay) {
                   driver.updateEditingValue(
-                    _editingValue('h\n', selectionOffset: 2),
+                    editingValue('h\n', selectionOffset: 2),
                   );
                   await driver.flush();
                   expect(harness.terminalOutput.join(), chordOutput);
                 }
                 driver.updateEditingValue(
-                  _editingValue('h', selectionOffset: 1),
+                  editingValue('h', selectionOffset: 1),
                 );
                 await driver.flush();
                 expect(harness.terminalOutput.join(), '${chordOutput}h');
@@ -1112,17 +907,16 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             '${platform.name} shell completion restores only the last key-path Return tail, bracketed=$bracketed, suffix=${scenario.suffix.codeUnits}',
             () async {
               final driver = _ImeDriver(platform: platform);
-              addTearDown(driver.dispose);
               final harness = await _createImeHarness(
                 driver,
-                initialEditingValue: _editingValue('pi', selectionOffset: 2),
+                initialEditingValue: editingValue('pi', selectionOffset: 2),
               );
               if (bracketed) harness.terminal.write('\x1b[?2004h');
               driver.engine.resetAfterShellCompletion();
               harness.terminalOutput.clear();
               final rawText = 'pi${scenario.suffix}';
               driver.updateEditingValue(
-                _editingValue(rawText, selectionOffset: rawText.length - 1),
+                editingValue(rawText, selectionOffset: rawText.length - 1),
               );
               await driver.flush();
               final baseline = bracketed
@@ -1131,7 +925,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               final caret = baseline.isEmpty ? 0 : baseline.length - 1;
               expect(
                 driver.engine.editingValue,
-                _editingValue(baseline, selectionOffset: caret),
+                editingValue(baseline, selectionOffset: caret),
               );
               final expectedOutput =
                   (bracketed
@@ -1139,7 +933,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                       : scenario.plain) +
                   (baseline.isEmpty
                       ? ''
-                      : _terminalKeyOutput(TerminalKey.arrowLeft));
+                      : terminalKeyOutput(TerminalKey.arrowLeft));
               String unframedOutput() => harness.terminalOutput
                   .join()
                   .replaceAll('\x1b[200~', '')
@@ -1154,7 +948,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               }
               final freshText = baseline.replaceRange(caret, caret, 'a');
               driver.updateEditingValue(
-                _editingValue(freshText, selectionOffset: caret + 1),
+                editingValue(freshText, selectionOffset: caret + 1),
               );
               await driver.flush();
               expect(unframedOutput(), '${expectedOutput}a');
@@ -1174,16 +968,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             '${platform.name} shell completion rejects delayed multi-Return native commit, bracketed=$bracketed, suffix=${scenario.suffix.codeUnits}',
             () async {
               final driver = _ImeDriver(platform: platform);
-              addTearDown(driver.dispose);
               final harness = await _createImeHarness(
                 driver,
-                initialEditingValue: _editingValue('pi', selectionOffset: 2),
+                initialEditingValue: editingValue('pi', selectionOffset: 2),
               );
               if (bracketed) harness.terminal.write('\x1b[?2004h');
               driver.engine.resetAfterShellCompletion();
               harness.terminalOutput.clear();
               final rawText = 'pi${scenario.suffix}';
-              final nativeValue = _editingValue(
+              final nativeValue = editingValue(
                 rawText,
                 selectionOffset: rawText.length - 1,
                 composing: TextRange(start: 0, end: rawText.length),
@@ -1198,153 +991,78 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   : scenario.plainBaseline;
               expect(
                 driver.engine.editingValue,
-                _editingValue(
+                editingValue(
                   baseline,
                   selectionOffset: baseline.isEmpty ? 0 : baseline.length - 1,
                 ),
               );
               final output = harness.terminalOutput.join();
-              final editingValue = driver.engine.editingValue;
+              final settledValue = driver.engine.editingValue;
               await driver.flush(const Duration(milliseconds: 500));
               driver.updateEditingValue(
                 nativeValue.copyWith(composing: TextRange.empty),
               );
               await driver.flush();
               expect(harness.terminalOutput.join(), output);
-              expect(driver.engine.editingValue, editingValue);
+              expect(driver.engine.editingValue, settledValue);
             },
           );
         }
       }
 
-      for (final newline in ['\n', '\r\n']) {
-        for (final prefixes in [
-          (preview: ' pi ', commit: 'pi '),
-          (preview: ' pi', commit: 'pi'),
-          (preview: 'pi ', commit: 'pi'),
-        ]) {
-          test(
-            '${platform.name} shell completion recognizes normalized multi-Return commit, prefixes=$prefixes, newline=${newline.codeUnits}',
-            () async {
-              final driver = _ImeDriver(platform: platform);
-              addTearDown(driver.dispose);
-              final harness = await _createImeHarness(
-                driver,
-                initialEditingValue: _editingValue('pi', selectionOffset: 2),
-              );
-              driver.engine.resetAfterShellCompletion();
-              harness.terminalOutput.clear();
-              final previewText = '${prefixes.preview}${newline}x$newline';
-              driver.updateEditingValue(
-                _editingValue(
-                  previewText,
-                  selectionOffset: previewText.length,
-                  composing: TextRange(start: 0, end: previewText.length),
-                ),
-              );
-              await driver.flush();
-              await driver.receiveAction(TextInputAction.done);
-              await driver.flush();
-              final expected =
-                  '${_terminalKeyOutput(TerminalKey.enter)}x${_terminalKeyOutput(TerminalKey.enter)}';
-              expect(harness.terminalOutput.join(), expected);
-              await driver.flush(const Duration(milliseconds: 500));
-              final commitText = '${prefixes.commit}${newline}x$newline';
-              driver.updateEditingValue(
-                _editingValue(commitText, selectionOffset: commitText.length),
-              );
-              await driver.flush();
-              expect(harness.terminalOutput.join(), expected);
-              expect(
-                driver.engine.editingValue,
-                _editingValue('', selectionOffset: 0),
-              );
-            },
-          );
-        }
-      }
-
-      for (final previewNewline in ['\n', '\r', '\r\n']) {
-        for (final commitNewline in [
-          '\n',
-          '\r',
-          '\r\n',
-        ].where((value) => value != previewNewline)) {
-          test(
-            '${platform.name} shell completion recognizes changed native Return representation, preview=${previewNewline.codeUnits}, commit=${commitNewline.codeUnits}',
-            () async {
-              final driver = _ImeDriver(platform: platform);
-              addTearDown(driver.dispose);
-              final harness = await _createImeHarness(
-                driver,
-                initialEditingValue: _editingValue('pi', selectionOffset: 2),
-              );
-              driver.engine.resetAfterShellCompletion();
-              harness.terminalOutput.clear();
-              final preview = 'pi${previewNewline}x$previewNewline';
-              driver.updateEditingValue(
-                _editingValue(
-                  preview,
-                  selectionOffset: preview.length,
-                  composing: TextRange(start: 0, end: preview.length),
-                ),
-              );
-              await driver.flush();
-              await driver.receiveAction(TextInputAction.done);
-              await driver.flush();
-              final expected =
-                  '${_terminalKeyOutput(TerminalKey.enter)}x${_terminalKeyOutput(TerminalKey.enter)}';
-              expect(harness.terminalOutput.join(), expected);
-              await driver.flush(const Duration(milliseconds: 500));
-              final commit = 'pi${commitNewline}x$commitNewline';
-              driver.updateEditingValue(
-                _editingValue(commit, selectionOffset: commit.length),
-              );
-              await driver.flush();
-              expect(harness.terminalOutput.join(), expected);
-              expect(
-                driver.engine.editingValue,
-                _editingValue('', selectionOffset: 0),
-              );
-            },
-          );
-        }
-      }
-
-      for (final nativePrefix in ['pi ', ' pi', ' pi ']) {
+      for (final (name, preview, commit) in [
+        for (final newline in ['\n', '\r\n'])
+          for (final (preview, commit) in [
+            (' pi ', 'pi '),
+            (' pi', 'pi'),
+            ('pi ', 'pi'),
+          ])
+            (
+              'recognizes normalized multi-Return commit',
+              '$preview${newline}x$newline',
+              '$commit${newline}x$newline',
+            ),
+        for (final preview in ['\n', '\r', '\r\n'])
+          for (final commit in ['\n', '\r', '\r\n'])
+            if (commit != preview)
+              (
+                'recognizes changed native Return representation',
+                'pi${preview}x$preview',
+                'pi${commit}x$commit',
+              ),
+        for (final prefix in ['pi ', ' pi', ' pi '])
+          (
+            'retains multi-Return native prefix artifacts',
+            '$prefix\nx\n',
+            '$prefix\nx\n',
+          ),
+      ]) {
         test(
-          '${platform.name} shell completion retains multi-Return native prefix artifacts, prefix=$nativePrefix',
+          '${platform.name} shell completion $name, preview=${preview.codeUnits}, commit=${commit.codeUnits}',
           () async {
-            final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
-            final harness = await _createImeHarness(
-              driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
+            final (driver, harness) = await _afterShellCompletion(platform);
+            driver.updateEditingValue(
+              editingValue(
+                preview,
+                selectionOffset: preview.length,
+                composing: TextRange(start: 0, end: preview.length),
+              ),
             );
-            driver.engine.resetAfterShellCompletion();
-            harness.terminalOutput.clear();
-            final text = '$nativePrefix\nx\n';
-            final preview = _editingValue(
-              text,
-              selectionOffset: text.length,
-              composing: TextRange(start: 0, end: text.length),
-            );
-            driver.updateEditingValue(preview);
             await driver.flush();
             await driver.receiveAction(TextInputAction.done);
             await driver.flush();
             final expected =
-                '${_terminalKeyOutput(TerminalKey.enter)}x${_terminalKeyOutput(TerminalKey.enter)}';
+                '${terminalKeyOutput(TerminalKey.enter)}x${terminalKeyOutput(TerminalKey.enter)}';
             expect(harness.terminalOutput.join(), expected);
             await driver.flush(const Duration(milliseconds: 500));
             driver.updateEditingValue(
-              preview.copyWith(composing: TextRange.empty),
+              editingValue(commit, selectionOffset: commit.length),
             );
             await driver.flush();
             expect(harness.terminalOutput.join(), expected);
             expect(
               driver.engine.editingValue,
-              _editingValue('', selectionOffset: 0),
+              editingValue('', selectionOffset: 0),
             );
           },
         );
@@ -1353,16 +1071,9 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
       test(
         '${platform.name} shell completion matches expanded obsolete prefix before Return tail',
         () async {
-          final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
-          final harness = await _createImeHarness(
-            driver,
-            initialEditingValue: _editingValue('pi', selectionOffset: 2),
-          );
-          driver.engine.resetAfterShellCompletion();
-          harness.terminalOutput.clear();
+          final (driver, harness) = await _afterShellCompletion(platform);
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               'pip',
               selectionOffset: 3,
               composing: const TextRange(start: 0, end: 3),
@@ -1370,7 +1081,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
           await driver.flush();
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               'pip\nxyz',
               selectionOffset: 7,
               composing: const TextRange(start: 0, end: 7),
@@ -1382,20 +1093,20 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
           expect(
             harness.terminalOutput.join(),
-            '${_terminalKeyOutput(TerminalKey.enter)}xyz',
+            '${terminalKeyOutput(TerminalKey.enter)}xyz',
           );
           await driver.flush(const Duration(milliseconds: 500));
           driver.updateEditingValue(
-            _editingValue('pip\nxyz', selectionOffset: 7),
+            editingValue('pip\nxyz', selectionOffset: 7),
           );
           await driver.flush();
           expect(
             harness.terminalOutput.join(),
-            '${_terminalKeyOutput(TerminalKey.enter)}xyz',
+            '${terminalKeyOutput(TerminalKey.enter)}xyz',
           );
           expect(
             driver.engine.editingValue,
-            _editingValue('xyz', selectionOffset: 3),
+            editingValue('xyz', selectionOffset: 3),
           );
         },
       );
@@ -1405,12 +1116,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           '${platform.name} shell completion keeps Return ownership when a repeated echo is consumed during review, approved=$approve',
           () async {
             final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
             final decision = Completer<bool>();
             var reviewCount = 0;
             final harness = await _createImeHarness(
               driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
+              initialEditingValue: editingValue('pi', selectionOffset: 2),
               onReviewInsertedText: (_) {
                 reviewCount++;
                 return decision.future;
@@ -1419,13 +1129,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             driver.engine.resetAfterShellCompletion();
             harness.terminalOutput.clear();
             driver.updateEditingValue(
-              _editingValue('pi\nx', selectionOffset: 4),
+              editingValue('pi\nx', selectionOffset: 4),
             );
             await driver.flush();
             await driver.receiveAction(TextInputAction.done);
             await driver.flush();
             driver.updateEditingValue(
-              _editingValue('pi\nx', selectionOffset: 4),
+              editingValue('pi\nx', selectionOffset: 4),
             );
             await driver.flush();
             expect(reviewCount, 1);
@@ -1435,12 +1145,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             await driver.flush();
             expect(
               harness.terminalOutput.join(),
-              approve ? '${_terminalKeyOutput(TerminalKey.enter)}x' : '',
+              approve ? '${terminalKeyOutput(TerminalKey.enter)}x' : '',
             );
             if (approve) {
               expect(
                 driver.engine.editingValue,
-                _editingValue('x', selectionOffset: 1),
+                editingValue('x', selectionOffset: 1),
               );
             }
           },
@@ -1452,12 +1162,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           '${platform.name} shell completion coalesced Return waits for review, approved=$approve',
           () async {
             final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
             final decision = Completer<bool>();
             var reviewCount = 0;
             final harness = await _createImeHarness(
               driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
+              initialEditingValue: editingValue('pi', selectionOffset: 2),
               onReviewInsertedText: (_) {
                 reviewCount++;
                 return decision.future;
@@ -1466,7 +1175,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             driver.engine.resetAfterShellCompletion();
             harness.terminalOutput.clear();
             driver.updateEditingValue(
-              _editingValue('pi\nx', selectionOffset: 4),
+              editingValue('pi\nx', selectionOffset: 4),
             );
             await driver.flush();
             expect(reviewCount, 1);
@@ -1475,7 +1184,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             await driver.flush();
             expect(harness.terminalOutput, isEmpty);
             // Ignoring a stale word must not supersede the reviewed revision.
-            driver.updateEditingValue(_editingValue('pi', selectionOffset: 2));
+            driver.updateEditingValue(editingValue('pi', selectionOffset: 2));
             await driver.flush();
             expect(reviewCount, 1);
             decision.complete(approve);
@@ -1483,12 +1192,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             await driver.flush();
             expect(
               harness.terminalOutput.join(),
-              approve ? '${_terminalKeyOutput(TerminalKey.enter)}x' : '',
+              approve ? '${terminalKeyOutput(TerminalKey.enter)}x' : '',
             );
             if (approve) {
               expect(
                 driver.engine.editingValue,
-                _editingValue('x', selectionOffset: 1),
+                editingValue('x', selectionOffset: 1),
               );
             }
           },
@@ -1500,27 +1209,20 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           test(
             '${platform.name} shell completion preserves already-forwarded tail on rejected $replay, composing=$activeComposition',
             () async {
-              final driver = _ImeDriver(platform: platform);
-              addTearDown(driver.dispose);
-              final harness = await _createImeHarness(
-                driver,
-                initialEditingValue: _editingValue('pi', selectionOffset: 2),
-              );
-              driver.engine.resetAfterShellCompletion();
-              harness.terminalOutput.clear();
+              final (driver, harness) = await _afterShellCompletion(platform);
               driver.updateEditingValue(
-                _editingValue('pi\nxyz', selectionOffset: 5),
+                editingValue('pi\nxyz', selectionOffset: 5),
               );
               await driver.flush();
               await driver.receiveAction(TextInputAction.done);
               await driver.flush();
               expect(
                 driver.engine.editingValue,
-                _editingValue('xyz', selectionOffset: 2),
+                editingValue('xyz', selectionOffset: 2),
               );
               if (activeComposition) {
                 driver.updateEditingValue(
-                  _editingValue(
+                  editingValue(
                     'pi\nxyzt',
                     selectionOffset: 7,
                     composing: const TextRange(start: 6, end: 7),
@@ -1531,7 +1233,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               final baseline = driver.engine.editingValue;
               final output = harness.terminalOutput.join();
               driver.updateEditingValue(
-                _editingValue(replay, selectionOffset: replay.length),
+                editingValue(replay, selectionOffset: replay.length),
               );
               await driver.flush();
               expect(harness.terminalOutput.join(), output);
@@ -1547,20 +1249,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             test(
               '${platform.name} shell completion preserves coalesced Return tail, newline=${newline.codeUnits}, actionFirst=$actionFirst, composing=$composingTail',
               () async {
-                final driver = _ImeDriver(platform: platform);
-                addTearDown(driver.dispose);
-                final harness = await _createImeHarness(
-                  driver,
-                  initialEditingValue: _editingValue('pi', selectionOffset: 2),
-                );
-                driver.engine.resetAfterShellCompletion();
-                harness.terminalOutput.clear();
+                final (driver, harness) = await _afterShellCompletion(platform);
                 if (actionFirst) {
                   await driver.receiveAction(TextInputAction.done);
                   await driver.flush();
                 }
                 final prefix = 'pi$newline';
-                final value = _editingValue(
+                final value = editingValue(
                   '${prefix}xyz',
                   selectionOffset: prefix.length + 2,
                   composing: composingTail
@@ -1575,11 +1270,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                 if (composingTail) {
                   expect(
                     harness.terminalOutput.join(),
-                    actionFirst ? _terminalKeyOutput(TerminalKey.enter) : '',
+                    actionFirst ? terminalKeyOutput(TerminalKey.enter) : '',
                   );
                   expect(
                     driver.engine.editingValue,
-                    _editingValue(
+                    editingValue(
                       actionFirst ? 'xyz' : '${newline}xyz',
                       selectionOffset: actionFirst ? 2 : newline.length + 2,
                       composing: TextRange(
@@ -1604,23 +1299,23 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                 }
                 expect(
                   harness.terminalOutput.join(),
-                  '${_terminalKeyOutput(TerminalKey.enter)}xyz${_terminalKeyOutput(TerminalKey.arrowLeft)}',
+                  '${terminalKeyOutput(TerminalKey.enter)}xyz${terminalKeyOutput(TerminalKey.arrowLeft)}',
                 );
                 expect(
                   driver.engine.editingValue,
-                  _editingValue('xyz', selectionOffset: 2),
+                  editingValue('xyz', selectionOffset: 2),
                 );
                 driver.updateEditingValue(
-                  _editingValue('xyaz', selectionOffset: 3),
+                  editingValue('xyaz', selectionOffset: 3),
                 );
                 await driver.flush();
                 expect(
                   harness.terminalOutput.join(),
-                  '${_terminalKeyOutput(TerminalKey.enter)}xyz${_terminalKeyOutput(TerminalKey.arrowLeft)}a',
+                  '${terminalKeyOutput(TerminalKey.enter)}xyz${terminalKeyOutput(TerminalKey.arrowLeft)}a',
                 );
                 expect(
                   driver.engine.editingValue,
-                  _editingValue('xyaz', selectionOffset: 3),
+                  editingValue('xyaz', selectionOffset: 3),
                 );
               },
             );
@@ -1635,33 +1330,22 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         test(
           '${platform.name} shell completion filters delayed commit-first Return after $delay',
           () async {
-            final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
-            final harness = await _createImeHarness(
-              driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
-            );
-            driver.engine.resetAfterShellCompletion();
-            harness.terminalOutput.clear();
+            final (driver, harness) = await _afterShellCompletion(platform);
             await driver.flush(delay);
-            driver.updateEditingValue(
-              _editingValue('pi\n', selectionOffset: 3),
-            );
+            driver.updateEditingValue(editingValue('pi\n', selectionOffset: 3));
             await driver.flush();
             await driver.receiveAction(TextInputAction.done);
             await driver.flush();
             expect(
               harness.terminalOutput.join(),
-              _terminalKeyOutput(TerminalKey.enter),
+              terminalKeyOutput(TerminalKey.enter),
             );
             await driver.flush(hardwareEnterStaleEditWindow);
-            driver.updateEditingValue(
-              _editingValue('pi\n', selectionOffset: 3),
-            );
+            driver.updateEditingValue(editingValue('pi\n', selectionOffset: 3));
             await driver.flush();
             expect(
               harness.terminalOutput.join(),
-              '${_terminalKeyOutput(TerminalKey.enter)}pi${_terminalKeyOutput(TerminalKey.enter)}',
+              '${terminalKeyOutput(TerminalKey.enter)}pi${terminalKeyOutput(TerminalKey.enter)}',
             );
           },
         );
@@ -1671,17 +1355,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         test(
           '${platform.name} shell completion retains the guard across repeated taps, composing=$composingReplay',
           () async {
-            final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
-            final harness = await _createImeHarness(
-              driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
-            );
-            driver.engine.resetAfterShellCompletion();
-            harness.terminalOutput.clear();
+            final (driver, harness) = await _afterShellCompletion(platform);
             if (composingReplay) {
               driver.updateEditingValue(
-                _editingValue(
+                editingValue(
                   'pip',
                   selectionOffset: 3,
                   composing: const TextRange(start: 0, end: 3),
@@ -1696,7 +1373,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             }
             final replay = composingReplay ? 'pip' : 'pi';
             driver.updateEditingValue(
-              _editingValue(replay, selectionOffset: replay.length),
+              editingValue(replay, selectionOffset: replay.length),
             );
             await driver.flush();
             expect(harness.terminalOutput, isEmpty);
@@ -1704,7 +1381,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             await driver.flush();
             expect(
               harness.terminalOutput.join(),
-              _terminalKeyOutput(TerminalKey.enter),
+              terminalKeyOutput(TerminalKey.enter),
             );
           },
         );
@@ -1713,18 +1390,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
       test(
         '${platform.name} shell completion repeated tap does not restart the bare-prefix window',
         () async {
-          final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
-          final harness = await _createImeHarness(
-            driver,
-            initialEditingValue: _editingValue('pi', selectionOffset: 2),
-          );
-          driver.engine.resetAfterShellCompletion();
-          harness.terminalOutput.clear();
+          final (driver, harness) = await _afterShellCompletion(platform);
           await driver.flush(const Duration(milliseconds: 200));
           driver.engine.resetAfterShellCompletion();
           await driver.flush(const Duration(milliseconds: 75));
-          driver.updateEditingValue(_editingValue('pi', selectionOffset: 2));
+          driver.updateEditingValue(editingValue('pi', selectionOffset: 2));
           await driver.flush();
           expect(harness.terminalOutput.join(), 'pi');
         },
@@ -1734,16 +1404,9 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         test(
           '${platform.name} shell completion defers Return preview and deduplicates its commit, actionBetween=$actionBetween',
           () async {
-            final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
-            final harness = await _createImeHarness(
-              driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
-            );
-            driver.engine.resetAfterShellCompletion();
-            harness.terminalOutput.clear();
+            final (driver, harness) = await _afterShellCompletion(platform);
             driver.updateEditingValue(
-              _editingValue(
+              editingValue(
                 'pi\n',
                 selectionOffset: 3,
                 composing: const TextRange(start: 0, end: 3),
@@ -1756,12 +1419,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               await driver.flush();
               expect(
                 harness.terminalOutput.join(),
-                _terminalKeyOutput(TerminalKey.enter),
+                terminalKeyOutput(TerminalKey.enter),
               );
             }
-            driver.updateEditingValue(
-              _editingValue('pi\n', selectionOffset: 3),
-            );
+            driver.updateEditingValue(editingValue('pi\n', selectionOffset: 3));
             await driver.flush();
             if (!actionBetween) {
               await driver.receiveAction(TextInputAction.done);
@@ -1769,7 +1430,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             }
             expect(
               harness.terminalOutput.join(),
-              _terminalKeyOutput(TerminalKey.enter),
+              terminalKeyOutput(TerminalKey.enter),
             );
           },
         );
@@ -1779,16 +1440,9 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         test(
           '${platform.name} shell completion keeps a Return preview with trailing text across a second tap, actionFirst=$actionFirst',
           () async {
-            final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
-            final harness = await _createImeHarness(
-              driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
-            );
-            driver.engine.resetAfterShellCompletion();
-            harness.terminalOutput.clear();
+            final (driver, harness) = await _afterShellCompletion(platform);
             driver.updateEditingValue(
-              _editingValue(
+              editingValue(
                 'pi\nx',
                 selectionOffset: 4,
                 composing: const TextRange(start: 0, end: 4),
@@ -1803,7 +1457,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               await driver.flush();
             }
             driver.updateEditingValue(
-              _editingValue('pi\nx', selectionOffset: 4),
+              editingValue('pi\nx', selectionOffset: 4),
             );
             await driver.flush();
             if (!actionFirst) {
@@ -1813,7 +1467,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             expect(harness.terminalOutput.join(), isNot(contains('pi')));
             expect(
               harness.terminalOutput.join(),
-              startsWith(_terminalKeyOutput(TerminalKey.enter)),
+              startsWith(terminalKeyOutput(TerminalKey.enter)),
             );
             expect(
               RegExp('\r').allMatches(harness.terminalOutput.join()),
@@ -1831,18 +1485,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         test(
           '${platform.name} shell completion action-first extra Return survives replay, commits=$commits',
           () async {
-            final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
-            final harness = await _createImeHarness(
-              driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
-            );
-            driver.engine.resetAfterShellCompletion();
-            harness.terminalOutput.clear();
+            final (driver, harness) = await _afterShellCompletion(platform);
             await driver.receiveAction(TextInputAction.done);
             await driver.flush();
             driver.updateEditingValue(
-              _editingValue(
+              editingValue(
                 commits.first,
                 selectionOffset: commits.first.length,
               ),
@@ -1851,11 +1498,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             final output = harness.terminalOutput.join();
             expect(
               output,
-              '${_terminalKeyOutput(TerminalKey.enter)}${_terminalKeyOutput(TerminalKey.enter)}xyz',
+              '${terminalKeyOutput(TerminalKey.enter)}${terminalKeyOutput(TerminalKey.enter)}xyz',
             );
             await driver.flush(const Duration(milliseconds: 100));
             driver.updateEditingValue(
-              _editingValue(
+              editingValue(
                 commits.replay,
                 selectionOffset: commits.replay.length,
               ),
@@ -1864,7 +1511,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             expect(harness.terminalOutput.join(), output);
             expect(
               driver.engine.editingValue,
-              _editingValue('xyz', selectionOffset: 3),
+              editingValue('xyz', selectionOffset: 3),
             );
           },
         );
@@ -1874,26 +1521,19 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         test(
           '${platform.name} shell completion action-first tail survives delayed $replay',
           () async {
-            final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
-            final harness = await _createImeHarness(
-              driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
-            );
-            driver.engine.resetAfterShellCompletion();
-            harness.terminalOutput.clear();
+            final (driver, harness) = await _afterShellCompletion(platform);
             await driver.receiveAction(TextInputAction.done);
             await driver.flush();
             driver.updateEditingValue(
-              _editingValue('pi\nxyz', selectionOffset: 6),
+              editingValue('pi\nxyz', selectionOffset: 6),
             );
             await driver.flush();
             final output = harness.terminalOutput.join();
-            expect(output, '${_terminalKeyOutput(TerminalKey.enter)}xyz');
+            expect(output, '${terminalKeyOutput(TerminalKey.enter)}xyz');
             final baseline = driver.engine.editingValue;
             await driver.flush(const Duration(milliseconds: 100));
             driver.updateEditingValue(
-              _editingValue(replay, selectionOffset: replay.length),
+              editingValue(replay, selectionOffset: replay.length),
             );
             await driver.flush();
             expect(harness.terminalOutput.join(), output);
@@ -1902,48 +1542,17 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         );
       }
 
-      test(
-        '${platform.name} shell completion action-first keeps additional Returns',
-        () async {
-          final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
-          final harness = await _createImeHarness(
-            driver,
-            initialEditingValue: _editingValue('pi', selectionOffset: 2),
-          );
-          driver.engine.resetAfterShellCompletion();
-          harness.terminalOutput.clear();
-          await driver.receiveAction(TextInputAction.done);
-          await driver.flush();
-          driver.updateEditingValue(
-            _editingValue('pi\n\nxyz', selectionOffset: 7),
-          );
-          await driver.flush();
-          expect(
-            harness.terminalOutput.join(),
-            '${_terminalKeyOutput(TerminalKey.enter)}${_terminalKeyOutput(TerminalKey.enter)}xyz',
-          );
-        },
-      );
-
       for (final actionFirst in [false, true]) {
         test(
           '${platform.name} shell completion ignores a late empty reset acknowledgment after a forwarded tail, actionFirst=$actionFirst',
           () async {
-            final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
-            final harness = await _createImeHarness(
-              driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
-            );
-            driver.engine.resetAfterShellCompletion();
-            harness.terminalOutput.clear();
+            final (driver, harness) = await _afterShellCompletion(platform);
             if (actionFirst) {
               await driver.receiveAction(TextInputAction.done);
               await driver.flush();
             }
             driver.updateEditingValue(
-              _editingValue('pi\nxyz', selectionOffset: 6),
+              editingValue('pi\nxyz', selectionOffset: 6),
             );
             await driver.flush();
             if (!actionFirst) {
@@ -1951,15 +1560,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               await driver.flush();
             }
             final output = harness.terminalOutput.join();
-            driver.updateEditingValue(_editingValue('', selectionOffset: 0));
+            driver.updateEditingValue(editingValue('', selectionOffset: 0));
             await driver.flush();
             expect(harness.terminalOutput.join(), output);
             expect(
               driver.engine.editingValue,
-              _editingValue('xyz', selectionOffset: 3),
+              editingValue('xyz', selectionOffset: 3),
             );
             // A genuine deletion afterwards still reaches the terminal.
-            driver.updateEditingValue(_editingValue('xy', selectionOffset: 2));
+            driver.updateEditingValue(editingValue('xy', selectionOffset: 2));
             await driver.flush();
             expect(harness.terminalOutput.join(), '$output\x7f');
           },
@@ -1970,16 +1579,9 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         test(
           '${platform.name} shell completion retains Return preview across a second tap or delayed native commit, secondTap=$secondTap',
           () async {
-            final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
-            final harness = await _createImeHarness(
-              driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
-            );
-            driver.engine.resetAfterShellCompletion();
-            harness.terminalOutput.clear();
+            final (driver, harness) = await _afterShellCompletion(platform);
             driver.updateEditingValue(
-              _editingValue(
+              editingValue(
                 'pi\n',
                 selectionOffset: 3,
                 composing: const TextRange(start: 0, end: 3),
@@ -1994,12 +1596,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               await driver.flush(const Duration(milliseconds: 500));
               expect(
                 harness.terminalOutput.join(),
-                _terminalKeyOutput(TerminalKey.enter),
+                terminalKeyOutput(TerminalKey.enter),
               );
             }
-            driver.updateEditingValue(
-              _editingValue('pi\n', selectionOffset: 3),
-            );
+            driver.updateEditingValue(editingValue('pi\n', selectionOffset: 3));
             await driver.flush();
             if (secondTap) {
               await driver.receiveAction(TextInputAction.done);
@@ -2007,7 +1607,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             }
             expect(
               harness.terminalOutput.join(),
-              _terminalKeyOutput(TerminalKey.enter),
+              terminalKeyOutput(TerminalKey.enter),
             );
           },
         );
@@ -2017,13 +1617,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         '${platform.name} shell completion retains composition active at the tap for a delayed commit',
         () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(
             driver,
-            initialEditingValue: _editingValue('pi', selectionOffset: 2),
+            initialEditingValue: editingValue('pi', selectionOffset: 2),
           );
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               'pip',
               selectionOffset: 3,
               composing: const TextRange(start: 0, end: 3),
@@ -2033,7 +1632,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           driver.engine.resetAfterShellCompletion();
           harness.terminalOutput.clear();
           await driver.flush(const Duration(milliseconds: 500));
-          driver.updateEditingValue(_editingValue('pip', selectionOffset: 3));
+          driver.updateEditingValue(editingValue('pip', selectionOffset: 3));
           await driver.flush();
           expect(harness.terminalOutput, isEmpty);
         },
@@ -2042,16 +1641,9 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
       test(
         '${platform.name} shell completion expires an abandoned composing replay',
         () async {
-          final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
-          final harness = await _createImeHarness(
-            driver,
-            initialEditingValue: _editingValue('pi', selectionOffset: 2),
-          );
-          driver.engine.resetAfterShellCompletion();
-          harness.terminalOutput.clear();
+          final (driver, harness) = await _afterShellCompletion(platform);
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               'pip',
               selectionOffset: 3,
               composing: const TextRange(start: 0, end: 3),
@@ -2059,18 +1651,18 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
           await driver.flush();
           // The keyboard applies the reset instead of committing its old candidate.
-          driver.updateEditingValue(_editingValue('', selectionOffset: 0));
+          driver.updateEditingValue(editingValue('', selectionOffset: 0));
           await driver.flush(const Duration(seconds: 3));
           // A later swipe of that exact word is fresh input, not the lost commit.
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               'pip',
               selectionOffset: 3,
               composing: const TextRange(start: 0, end: 3),
             ),
           );
           await driver.flush();
-          driver.updateEditingValue(_editingValue('pip ', selectionOffset: 4));
+          driver.updateEditingValue(editingValue('pip ', selectionOffset: 4));
           await driver.flush();
           expect(harness.terminalOutput.join(), 'pip ');
         },
@@ -2097,14 +1689,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           '${platform.name} shell completion protection ends on explicit ${reset.name} reset',
           () async {
             final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
             final harness = await _createImeHarness(
               driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
+              initialEditingValue: editingValue('pi', selectionOffset: 2),
             );
             driver.engine.resetAfterShellCompletion();
             driver.updateEditingValue(
-              _editingValue(
+              editingValue(
                 'pip',
                 selectionOffset: 3,
                 composing: const TextRange(start: 0, end: 3),
@@ -2113,7 +1704,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             await driver.flush();
             reset.apply(driver.engine);
             harness.terminalOutput.clear();
-            driver.updateEditingValue(_editingValue('pip', selectionOffset: 3));
+            driver.updateEditingValue(editingValue('pip', selectionOffset: 3));
             await driver.flush();
             expect(harness.terminalOutput.join(), 'pip');
           },
@@ -2125,10 +1716,9 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           '${platform.name} shell completion survives same-prompt refresh before $replay',
           () async {
             final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
             final harness = await _createImeHarness(
               driver,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
+              initialEditingValue: editingValue('pi', selectionOffset: 2),
               resolveTextBeforeCursor: () => '> ',
             );
             driver.engine.resetAfterShellCompletion();
@@ -2137,19 +1727,19 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             await driver.flush(const Duration(milliseconds: 100));
             driver.engine.handleExternalTerminalOutput();
             driver.updateEditingValue(
-              _editingValue(replay, selectionOffset: replay.length),
+              editingValue(replay, selectionOffset: replay.length),
             );
             await driver.flush();
             expect(
               harness.terminalOutput.join(),
-              _terminalKeyOutput(TerminalKey.enter),
+              terminalKeyOutput(TerminalKey.enter),
             );
             await driver.flush(hardwareEnterStaleEditWindow);
-            driver.updateEditingValue(_editingValue('pi', selectionOffset: 2));
+            driver.updateEditingValue(editingValue('pi', selectionOffset: 2));
             await driver.flush();
             expect(
               harness.terminalOutput.join(),
-              '${_terminalKeyOutput(TerminalKey.enter)}pi',
+              '${terminalKeyOutput(TerminalKey.enter)}pi',
             );
           },
         );
@@ -2160,17 +1750,16 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           '${platform.name} shell completion rejects normalized suggestion-space replay, actionFirst=$actionFirst',
           () async {
             final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
             final harness = await _createImeHarness(driver);
             driver.updateEditingValue(
-              _editingValue(
+              editingValue(
                 ' pi',
                 selectionOffset: 3,
                 composing: const TextRange(start: 1, end: 3),
               ),
             );
             await driver.flush();
-            driver.updateEditingValue(_editingValue(' pi', selectionOffset: 3));
+            driver.updateEditingValue(editingValue(' pi', selectionOffset: 3));
             await driver.flush();
             expect(
               driver.engine.editingValue.text,
@@ -2183,7 +1772,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               await driver.flush();
             }
             driver.updateEditingValue(
-              _editingValue(' pi\n', selectionOffset: 4),
+              editingValue(' pi\n', selectionOffset: 4),
             );
             await driver.flush();
             if (!actionFirst) {
@@ -2192,7 +1781,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             }
             expect(
               harness.terminalOutput.join(),
-              _terminalKeyOutput(TerminalKey.enter),
+              terminalKeyOutput(TerminalKey.enter),
             );
           },
         );
@@ -2202,17 +1791,16 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         '${platform.name} shell completion accepts matching fresh arguments after a pause',
         () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(
             driver,
-            initialEditingValue: _editingValue('h', selectionOffset: 1),
+            initialEditingValue: editingValue('h', selectionOffset: 1),
           );
           driver.engine.resetAfterShellCompletion();
           harness.terminalOutput.clear();
           await driver.flush(const Duration(milliseconds: 500));
           for (final text in ['h', 'ho', 'hot', 'hotf', 'hotfi', 'hotfix']) {
             driver.updateEditingValue(
-              _editingValue(text, selectionOffset: text.length),
+              editingValue(text, selectionOffset: text.length),
             );
             await driver.flush();
             expect(harness.terminalOutput.join(), text);
@@ -2227,29 +1815,22 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
       test(
         '${platform.name} shell completion retains expanded queued composition through commit',
         () async {
-          final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
-          final harness = await _createImeHarness(
-            driver,
-            initialEditingValue: _editingValue('pi', selectionOffset: 2),
-          );
-          driver.engine.resetAfterShellCompletion();
-          harness.terminalOutput.clear();
+          final (driver, harness) = await _afterShellCompletion(platform);
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               'pip',
               selectionOffset: 3,
               composing: const TextRange(start: 0, end: 3),
             ),
           );
           await driver.flush(const Duration(seconds: 1));
-          driver.updateEditingValue(_editingValue('pip', selectionOffset: 3));
+          driver.updateEditingValue(editingValue('pip', selectionOffset: 3));
           await driver.flush();
           await driver.receiveAction(TextInputAction.done);
           await driver.flush();
           expect(
             harness.terminalOutput.join(),
-            _terminalKeyOutput(TerminalKey.enter),
+            terminalKeyOutput(TerminalKey.enter),
           );
         },
       );
@@ -2257,56 +1838,28 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
       test(
         '${platform.name} shell completion preserves fresh composition and intentional whitespace after a pause',
         () async {
-          final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
-          final harness = await _createImeHarness(
-            driver,
-            initialEditingValue: _editingValue('pi', selectionOffset: 2),
-          );
-          driver.engine.resetAfterShellCompletion();
-          harness.terminalOutput.clear();
+          final (driver, harness) = await _afterShellCompletion(platform);
           await driver.flush(const Duration(milliseconds: 500));
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               'pip',
               selectionOffset: 3,
               composing: const TextRange(start: 0, end: 3),
             ),
           );
           await driver.flush();
-          driver.updateEditingValue(_editingValue('pip', selectionOffset: 3));
+          driver.updateEditingValue(editingValue('pip', selectionOffset: 3));
           await driver.flush();
           expect(harness.terminalOutput.join(), 'pip');
           driver.engine.resetAfterShellCompletion();
           harness.terminalOutput.clear();
-          driver.updateEditingValue(_editingValue('  pip', selectionOffset: 5));
+          driver.updateEditingValue(editingValue('  pip', selectionOffset: 5));
           await driver.flush();
           expect(harness.terminalOutput.join(), '  pip');
         },
       );
     }
 
-    test('generated emoji scenarios use UTF-16 selection boundaries', () {
-      final scenarios = _buildGeneratedComparisonScenarios().where(
-        (scenario) => scenario.name.startsWith('emoji-boundary:'),
-      );
-      expect(
-        [
-          for (final scenario in scenarios)
-            [
-              for (final value in scenario.sequence)
-                (value.selection.baseOffset, value.selection.extentOffset),
-            ],
-        ],
-        [
-          [(14, 14), (3, 3), (4, 4)],
-          [(14, 14), (10, 10), (11, 11)],
-          [(14, 14), (3, 10), (5, 5)],
-          [(14, 14), (10, 10), (3, 3)],
-          [(14, 14), (3, 10), (3, 3)],
-        ],
-      );
-    });
     _batchTests();
     _pasteSplitTests();
     _dictationTests();
@@ -2317,8 +1870,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'disables autocorrect while preserving keyboard suggestions',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          final harness = await _createImeHarness(driver);
+          await _createImeHarness(driver);
           final configuration = driver.engine
               .buildTextInputConfiguration()
               .toJson();
@@ -2329,15 +1881,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           expect(configuration['autocorrect'], isFalse);
           expect(configuration['enableSuggestions'], isTrue);
           expect(configuration['enableIMEPersonalizedLearning'], isTrue);
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('uses a password-friendly IME configuration for secrets', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
-        final harness = await _createImeHarness(driver, sensitiveInput: true);
+        await _createImeHarness(driver, sensitiveInput: true);
         final configuration = driver.engine
             .buildTextInputConfiguration()
             .toJson();
@@ -2348,13 +1897,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         expect(configuration['autocorrect'], isFalse);
         expect(configuration['enableSuggestions'], isFalse);
         expect(configuration['enableIMEPersonalizedLearning'], isFalse);
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('preserves swipe typing context across short pauses', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final terminalOutput = <String>[];
         final terminal = Terminal(onOutput: terminalOutput.add);
 
@@ -2387,34 +1933,27 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'drops a spurious leading newline before first swipe text',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
           final terminalOutput = harness.terminalOutput;
 
           await _commitSwipeText(driver, '$_deleteDetectionMarker\nhello');
 
           expect(terminalOutput.join(), 'hello');
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('drops a leading space before first swipe text', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         final terminalOutput = harness.terminalOutput;
 
         await _commitSwipeText(driver, '$_deleteDetectionMarker hello');
 
         expect(terminalOutput.join(), 'hello');
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('drops a leading swipe space after a committed newline', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         final terminalOutput = harness.terminalOutput;
 
@@ -2430,15 +1969,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
         expect(
           terminalOutput.join(),
-          'echo hi${_terminalKeyOutput(TerminalKey.enter)}next',
+          'echo hi${terminalKeyOutput(TerminalKey.enter)}next',
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('preserves the swipe separator after an input reset when text already exists', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
           resolveTextBeforeCursor: () => 'echo ready',
@@ -2448,13 +1984,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await _commitSwipeText(driver, '$_deleteDetectionMarker world');
 
         expect(terminalTextFromEvents(terminalOutput), ' world');
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('trims a swipe separator after an input reset when the current line is only a prompt marker', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         await _swipeSeparatorAfterPromptReset(driver);
       });
 
@@ -2462,7 +1995,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'resolves the text before the cursor once per editing update',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           var resolveCount = 0;
           final harness = await _createImeHarness(
             driver,
@@ -2495,14 +2027,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
           expect(terminalTextFromEvents(harness.terminalOutput), ' world');
           expect(resolveCount, 1);
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('trims a duplicate swipe separator after an input reset when text already ends with whitespace', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
           resolveTextBeforeCursor: () => 'echo ready ',
@@ -2512,13 +2041,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await _commitSwipeText(driver, '$_deleteDetectionMarker world');
 
         expect(terminalTextFromEvents(terminalOutput), 'world');
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('preserves leading spaces for first non-swipe commit', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         final terminalOutput = harness.terminalOutput;
 
@@ -2531,26 +2057,20 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await driver.flush();
 
         expect(terminalOutput.join(), '  hello');
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('drops a swipe newline followed by a stray leading space', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         final terminalOutput = harness.terminalOutput;
 
         await _commitSwipeText(driver, '$_deleteDetectionMarker\n hello');
 
         expect(terminalOutput.join(), 'hello');
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('preserves later swipe spaces after trimming first input', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         final terminalOutput = harness.terminalOutput;
 
@@ -2565,15 +2085,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await driver.flush();
 
         expect(terminalOutput.join(), 'hello world ');
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test(
         'preserves a separator after typed input is fully backspaced away',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(
             driver,
             resolveTextBeforeCursor: () => 'echo ready',
@@ -2581,11 +2098,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           final terminalOutput = harness.terminalOutput;
 
           driver.updateEditingValue(
-            _editingValue('tmp', selectionOffset: 'tmp'.length),
+            editingValue('tmp', selectionOffset: 'tmp'.length),
           );
           await driver.flush();
 
-          driver.updateEditingValue(_editingValue('', selectionOffset: 0));
+          driver.updateEditingValue(editingValue('', selectionOffset: 0));
           await driver.flush();
 
           await _commitSwipeText(driver, '$_deleteDetectionMarker hello');
@@ -2598,20 +2115,17 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             ),
             (text: 'echo ready hello', cursorOffset: 'echo ready hello'.length),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('trims a leading swipe space after swipe input is fully backspaced away', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         final terminalOutput = harness.terminalOutput;
 
         await _commitSwipeText(driver, '$_deleteDetectionMarker hello');
 
-        driver.updateEditingValue(_editingValue('', selectionOffset: 0));
+        driver.updateEditingValue(editingValue('', selectionOffset: 0));
         await driver.flush();
 
         terminalOutput.clear();
@@ -2619,21 +2133,18 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await _commitSwipeText(driver, '$_deleteDetectionMarker world');
 
         expect(terminalTextFromEvents(terminalOutput), 'world');
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test(
         'trims a leading suggestion space after input is fully backspaced away',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
           final terminalOutput = harness.terminalOutput;
 
           await _commitSwipeText(driver, '$_deleteDetectionMarker hello');
 
-          driver.updateEditingValue(_editingValue('', selectionOffset: 0));
+          driver.updateEditingValue(editingValue('', selectionOffset: 0));
           await driver.flush();
 
           terminalOutput.clear();
@@ -2649,8 +2160,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
 
           expect(terminalTextFromEvents(terminalOutput), 'world');
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -2658,7 +2167,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'resyncs delete-detection marker after backspacing past it',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
           final terminalOutput = harness.terminalOutput;
 
@@ -2691,14 +2199,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             text: 're',
             cursorOffset: 2,
           ));
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('forwards a terminal backspace when delete detection loses the marker with no buffered text', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         final terminalOutput = harness.terminalOutput;
 
@@ -2710,10 +2215,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         );
         await driver.flush();
 
-        expect(
-          terminalOutput.join(),
-          _terminalKeyOutput(TerminalKey.backspace),
-        );
+        expect(terminalOutput.join(), terminalKeyOutput(TerminalKey.backspace));
         expect(
           driver.engine.editingValue,
           const TextEditingValue(
@@ -2721,18 +2223,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             selection: TextSelection.collapsed(offset: 2),
           ),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('clears all buffered text when the IME loses the marker', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         final terminalOutput = harness.terminalOutput;
 
         driver.updateEditingValue(
-          _editingValue('hello', selectionOffset: 'hello'.length),
+          editingValue('hello', selectionOffset: 'hello'.length),
         );
         await driver.flush();
 
@@ -2747,7 +2246,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           terminalOutput.join(),
           List.filled(
             'hello'.length,
-            _terminalKeyOutput(TerminalKey.backspace),
+            terminalKeyOutput(TerminalKey.backspace),
           ).join(),
         );
         expect(
@@ -2765,13 +2264,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             selection: TextSelection.collapsed(offset: 2),
           ),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('keeps IME replacement selections intact', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         final terminalOutput = harness.terminalOutput;
 
@@ -2818,18 +2314,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           ),
           isEmpty,
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('keeps the tracked cursor aligned after a hardware left arrow before IME insertion', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         final terminalOutput = harness.terminalOutput;
 
         driver.updateEditingValue(
-          _editingValue('hello', selectionOffset: 'hello'.length),
+          editingValue('hello', selectionOffset: 'hello'.length),
         );
         await driver.flush();
 
@@ -2840,12 +2333,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         terminalOutput.clear();
 
         driver.updateEditingValue(
-          _editingValue('hello', selectionOffset: 'hell'.length),
+          editingValue('hello', selectionOffset: 'hell'.length),
         );
         await driver.flush();
 
         driver.updateEditingValue(
-          _editingValue('hellXo', selectionOffset: 'hellX'.length),
+          editingValue('hellXo', selectionOffset: 'hellX'.length),
         );
         await driver.flush();
 
@@ -2858,16 +2351,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           ),
           (text: 'hellXo', cursorOffset: 'hellX'.length),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('moves the terminal cursor when the IME caret moves without text changes', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'echo teh world',
             selectionOffset: 'echo teh world'.length,
           ),
@@ -2875,13 +2365,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         final terminalOutput = harness.terminalOutput..clear();
 
         driver.updateEditingValue(
-          _editingValue('echo teh world', selectionOffset: 'echo teh '.length),
+          editingValue('echo teh world', selectionOffset: 'echo teh '.length),
         );
         await driver.flush();
 
         expect(
           terminalOutput.join(),
-          List.filled(5, _terminalKeyOutput(TerminalKey.arrowLeft)).join(),
+          List.filled(5, terminalKeyOutput(TerminalKey.arrowLeft)).join(),
         );
         expect(
           terminalStateFromEvents(
@@ -2891,18 +2381,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           ),
           (text: 'echo teh world', cursorOffset: 'echo teh '.length),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test(
         'resyncs the IME state when the caret moves within existing text',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(
             driver,
-            initialEditingValue: _editingValue(
+            initialEditingValue: editingValue(
               'echo teh world',
               selectionOffset: 'echo teh world'.length,
             ),
@@ -2911,7 +2398,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           driver.log.clear();
 
           driver.updateEditingValue(
-            _editingValue('echo teh world', selectionOffset: 'echo '.length),
+            editingValue('echo teh world', selectionOffset: 'echo '.length),
           );
           await driver.flush();
 
@@ -2921,17 +2408,14 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             ),
             hasLength(1),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('resyncs the IME state when a replacement selection collapses to a different caret position', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'echo teh world',
             selectionOffset: 'echo teh world'.length,
           ),
@@ -2950,13 +2434,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         driver.log.clear();
 
         driver.updateEditingValue(
-          _editingValue('echo the world', selectionOffset: 'echo '.length),
+          editingValue('echo the world', selectionOffset: 'echo '.length),
         );
         await driver.flush();
 
         expect(
           terminalOutput.join(),
-          List.filled(3, _terminalKeyOutput(TerminalKey.arrowLeft)).join(),
+          List.filled(3, terminalKeyOutput(TerminalKey.arrowLeft)).join(),
         );
         expect(
           driver.log.where(
@@ -2964,14 +2448,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           ),
           hasLength(1),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       for (final testCase in [
         (
           name: 'keeps the cursor aligned when a replacement is followed by a later move and backspace elsewhere',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'echo teh world',
             selectionOffset: 'echo teh world'.length,
           ),
@@ -2980,19 +2462,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             cursorOffset: 'echo teh world'.length,
           ),
           steps: [
-            _editingValue(
-              'echo teh world',
-              selectionOffset: 'echo teh '.length,
-            ),
-            _editingValue(
-              'echo the world',
-              selectionOffset: 'echo the '.length,
-            ),
-            _editingValue(
+            editingValue('echo teh world', selectionOffset: 'echo teh '.length),
+            editingValue('echo the world', selectionOffset: 'echo the '.length),
+            editingValue(
               'echo the world',
               selectionOffset: 'echo the world'.length,
             ),
-            _editingValue(
+            editingValue(
               'echo the worl',
               selectionOffset: 'echo the worl'.length,
             ),
@@ -3005,7 +2481,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         ),
         (
           name: 'keeps the cursor aligned when a replacement is followed by a later replacement elsewhere',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'echo teh world',
             selectionOffset: 'echo teh world'.length,
           ),
@@ -3014,21 +2490,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             cursorOffset: 'echo teh world'.length,
           ),
           steps: [
-            _editingValue(
-              'echo teh world',
-              selectionOffset: 'echo teh '.length,
-            ),
-            _editingValue(
-              'echo the world',
-              selectionOffset: 'echo the '.length,
-            ),
+            editingValue('echo teh world', selectionOffset: 'echo teh '.length),
+            editingValue('echo the world', selectionOffset: 'echo the '.length),
             const TextEditingValue(
               text:
                   '$_deleteDetectionMarker'
                   'echo the world',
               selection: TextSelection(baseOffset: 11, extentOffset: 16),
             ),
-            _editingValue(
+            editingValue(
               'echo the earth',
               selectionOffset: 'echo the earth'.length,
             ),
@@ -3041,7 +2511,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         ),
         (
           name: 'keeps the cursor aligned when replacement selection is followed by immediate backspace',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'echo teh world',
             selectionOffset: 'echo teh world'.length,
           ),
@@ -3062,14 +2532,14 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   'echo the world',
               selection: TextSelection(baseOffset: 7, extentOffset: 10),
             ),
-            _editingValue('echo th world', selectionOffset: 'echo th'.length),
+            editingValue('echo th world', selectionOffset: 'echo th'.length),
           ],
           expected: (text: 'echo th world', cursorOffset: 'echo th'.length),
           expectedOutput: null,
         ),
         (
           name: 'keeps the cursor aligned when a replacement selection includes a trailing space before backspace',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'echo teh world',
             selectionOffset: 'echo teh world'.length,
           ),
@@ -3084,18 +2554,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   'echo teh world',
               selection: TextSelection(baseOffset: 7, extentOffset: 11),
             ),
-            _editingValue(
-              'echo the world',
-              selectionOffset: 'echo the '.length,
-            ),
-            _editingValue('echo theworld', selectionOffset: 'echo the'.length),
+            editingValue('echo the world', selectionOffset: 'echo the '.length),
+            editingValue('echo theworld', selectionOffset: 'echo the'.length),
           ],
           expected: (text: 'echo theworld', cursorOffset: 'echo the'.length),
           expectedOutput: null,
         ),
         (
           name: 'keeps the cursor aligned when deleting and then reinserting a replacement separator',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'echo teh world',
             selectionOffset: 'echo teh world'.length,
           ),
@@ -3110,22 +2577,16 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   'echo teh world',
               selection: TextSelection(baseOffset: 7, extentOffset: 11),
             ),
-            _editingValue(
-              'echo the world',
-              selectionOffset: 'echo the '.length,
-            ),
-            _editingValue('echo theworld', selectionOffset: 'echo the'.length),
-            _editingValue(
-              'echo the world',
-              selectionOffset: 'echo the '.length,
-            ),
+            editingValue('echo the world', selectionOffset: 'echo the '.length),
+            editingValue('echo theworld', selectionOffset: 'echo the'.length),
+            editingValue('echo the world', selectionOffset: 'echo the '.length),
           ],
           expected: (text: 'echo the world', cursorOffset: 'echo the '.length),
           expectedOutput: null,
         ),
         (
           name: 'keeps the cursor aligned when whitespace-cluster replacement collapses two spaces before backspace',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'foo  bar',
             selectionOffset: 'foo  bar'.length,
           ),
@@ -3137,15 +2598,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   'foo  bar',
               selection: TextSelection(baseOffset: 6, extentOffset: 10),
             ),
-            _editingValue('foo baz', selectionOffset: 'foo baz'.length),
-            _editingValue('foo ba', selectionOffset: 'foo ba'.length),
+            editingValue('foo baz', selectionOffset: 'foo baz'.length),
+            editingValue('foo ba', selectionOffset: 'foo ba'.length),
           ],
           expected: (text: 'foo ba', cursorOffset: 'foo ba'.length),
           expectedOutput: null,
         ),
         (
           name: 'keeps the cursor aligned across repeated non-collapsed replacements before backspace',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'echo teh world',
             selectionOffset: 'echo teh world'.length,
           ),
@@ -3178,14 +2639,14 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   'echo the world',
               selection: TextSelection(baseOffset: 7, extentOffset: 10),
             ),
-            _editingValue('echo th world', selectionOffset: 'echo th'.length),
+            editingValue('echo th world', selectionOffset: 'echo th'.length),
           ],
           expected: (text: 'echo th world', cursorOffset: 'echo th'.length),
           expectedOutput: null,
         ),
         (
           name: 'keeps the cursor aligned across repeated-word non-collapsed replacements before backspace',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'bar bar bar',
             selectionOffset: 'bar bar bar'.length,
           ),
@@ -3218,30 +2679,30 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   'bar baz bar',
               selection: TextSelection(baseOffset: 6, extentOffset: 9),
             ),
-            _editingValue('bar ba bar', selectionOffset: 'bar ba'.length),
+            editingValue('bar ba bar', selectionOffset: 'bar ba'.length),
           ],
           expected: (text: 'bar ba bar', cursorOffset: 'bar ba'.length),
           expectedOutput: null,
         ),
         (
           name: 'keeps the cursor aligned when editing inside a triple-space cluster after an internal move',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'foo   bar',
             selectionOffset: 'foo   bar'.length,
           ),
           initialState: (text: 'foo   bar', cursorOffset: 'foo   bar'.length),
           steps: [
-            _editingValue('foo   bar', selectionOffset: 5),
-            _editingValue('foo  X bar', selectionOffset: 6),
-            _editingValue('foo  X bar', selectionOffset: 5),
-            _editingValue('foo X bar', selectionOffset: 4),
+            editingValue('foo   bar', selectionOffset: 5),
+            editingValue('foo  X bar', selectionOffset: 6),
+            editingValue('foo  X bar', selectionOffset: 5),
+            editingValue('foo X bar', selectionOffset: 4),
           ],
           expected: (text: 'foo X bar', cursorOffset: 4),
           expectedOutput: null,
         ),
         (
           name: 'keeps the cursor aligned after replacing a repeated word and then backspacing a later repeated match',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'bar bar bar',
             selectionOffset: 'bar bar bar'.length,
           ),
@@ -3256,9 +2717,9 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   'bar bar bar',
               selection: TextSelection(baseOffset: 6, extentOffset: 9),
             ),
-            _editingValue('bar baz bar', selectionOffset: 'bar baz'.length),
-            _editingValue('bar baz bar', selectionOffset: 'bar baz bar'.length),
-            _editingValue('bar baz ba', selectionOffset: 'bar baz ba'.length),
+            editingValue('bar baz bar', selectionOffset: 'bar baz'.length),
+            editingValue('bar baz bar', selectionOffset: 'bar baz bar'.length),
+            editingValue('bar baz ba', selectionOffset: 'bar baz ba'.length),
           ],
           expected: (text: 'bar baz ba', cursorOffset: 'bar baz ba'.length),
           expectedOutput: null,
@@ -3266,134 +2727,134 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         (
           name:
               'inserts at a moved caret without rewriting the unchanged suffix',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'foo bar',
             selectionOffset: 'foo bar'.length,
           ),
           initialState: (text: 'foo bar', cursorOffset: 'foo bar'.length),
           steps: [
-            _editingValue('foo bar', selectionOffset: 'foo '.length),
-            _editingValue('foo Xbar', selectionOffset: 'foo X'.length),
+            editingValue('foo bar', selectionOffset: 'foo '.length),
+            editingValue('foo Xbar', selectionOffset: 'foo X'.length),
           ],
           expected: (text: 'foo Xbar', cursorOffset: 'foo X'.length),
           expectedOutput:
-              '${List.filled(3, _terminalKeyOutput(TerminalKey.arrowLeft)).join()}X',
+              '${List.filled(3, terminalKeyOutput(TerminalKey.arrowLeft)).join()}X',
         ),
         (
           name: 'inserts at the beginning of the line without rewriting the existing text',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'hello',
             selectionOffset: 'hello'.length,
           ),
           initialState: (text: 'hello', cursorOffset: 'hello'.length),
           steps: [
-            _editingValue('hello', selectionOffset: 0),
-            _editingValue('Xhello', selectionOffset: 1),
+            editingValue('hello', selectionOffset: 0),
+            editingValue('Xhello', selectionOffset: 1),
           ],
           expected: (text: 'Xhello', cursorOffset: 1),
           expectedOutput:
-              '${List.filled(5, _terminalKeyOutput(TerminalKey.arrowLeft)).join()}X',
+              '${List.filled(5, terminalKeyOutput(TerminalKey.arrowLeft)).join()}X',
         ),
         (
           name:
               'deletes at a moved caret without rewriting the unchanged suffix',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'foo Xbar',
             selectionOffset: 'foo Xbar'.length,
           ),
           initialState: (text: 'foo Xbar', cursorOffset: 'foo Xbar'.length),
           steps: [
-            _editingValue('foo Xbar', selectionOffset: 'foo X'.length),
-            _editingValue('foo bar', selectionOffset: 'foo '.length),
+            editingValue('foo Xbar', selectionOffset: 'foo X'.length),
+            editingValue('foo bar', selectionOffset: 'foo '.length),
           ],
           expected: (text: 'foo bar', cursorOffset: 'foo '.length),
           expectedOutput:
-              List.filled(3, _terminalKeyOutput(TerminalKey.arrowLeft)).join() +
-              _terminalKeyOutput(TerminalKey.backspace),
+              List.filled(3, terminalKeyOutput(TerminalKey.arrowLeft)).join() +
+              terminalKeyOutput(TerminalKey.backspace),
         ),
         (
           name: 'inserts an identical character at a moved caret without rewriting the unchanged suffix',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'aaaa',
             selectionOffset: 'aaaa'.length,
           ),
           initialState: (text: 'aaaa', cursorOffset: 'aaaa'.length),
           steps: [
-            _editingValue('aaaa', selectionOffset: 1),
-            _editingValue('aaaaa', selectionOffset: 2),
+            editingValue('aaaa', selectionOffset: 1),
+            editingValue('aaaaa', selectionOffset: 2),
           ],
           expected: (text: 'aaaaa', cursorOffset: 2),
           expectedOutput:
-              '${List.filled(3, _terminalKeyOutput(TerminalKey.arrowLeft)).join()}a',
+              '${List.filled(3, terminalKeyOutput(TerminalKey.arrowLeft)).join()}a',
         ),
         (
           name: 'moves and inserts around an emoji using grapheme-aware cursor offsets',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'a🎉b',
             selectionOffset: 'a🎉b'.length,
           ),
           initialState: (text: 'a🎉b', cursorOffset: 3),
           steps: [
-            _editingValue('a🎉b', selectionOffset: 1),
-            _editingValue('aX🎉b', selectionOffset: 2),
+            editingValue('a🎉b', selectionOffset: 1),
+            editingValue('aX🎉b', selectionOffset: 2),
           ],
           expected: (text: 'aX🎉b', cursorOffset: 2),
           expectedOutput:
-              '${List.filled(2, _terminalKeyOutput(TerminalKey.arrowLeft)).join()}X',
+              '${List.filled(2, terminalKeyOutput(TerminalKey.arrowLeft)).join()}X',
         ),
         (
           name: 'deletes an identical character at a moved caret without rewriting the unchanged suffix',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'aaaaa',
             selectionOffset: 'aaaaa'.length,
           ),
           initialState: (text: 'aaaaa', cursorOffset: 'aaaaa'.length),
           steps: [
-            _editingValue('aaaaa', selectionOffset: 2),
-            _editingValue('aaaa', selectionOffset: 1),
+            editingValue('aaaaa', selectionOffset: 2),
+            editingValue('aaaa', selectionOffset: 1),
           ],
           expected: (text: 'aaaa', cursorOffset: 1),
           expectedOutput:
-              '${List.filled(3, _terminalKeyOutput(TerminalKey.arrowLeft)).join()}'
-              '${_terminalKeyOutput(TerminalKey.backspace)}',
+              '${List.filled(3, terminalKeyOutput(TerminalKey.arrowLeft)).join()}'
+              '${terminalKeyOutput(TerminalKey.backspace)}',
         ),
         (
           name: 'keeps the cursor aligned when inserting and then backspacing at a space boundary',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'foo bar',
             selectionOffset: 'foo bar'.length,
           ),
           initialState: (text: 'foo bar', cursorOffset: 'foo bar'.length),
           steps: [
-            _editingValue('foo bar', selectionOffset: 'foo '.length),
-            _editingValue('foo Xbar', selectionOffset: 'foo X'.length),
-            _editingValue('foo bar', selectionOffset: 'foo '.length),
+            editingValue('foo bar', selectionOffset: 'foo '.length),
+            editingValue('foo Xbar', selectionOffset: 'foo X'.length),
+            editingValue('foo bar', selectionOffset: 'foo '.length),
           ],
           expected: (text: 'foo bar', cursorOffset: 'foo '.length),
           expectedOutput:
-              '${List.filled(3, _terminalKeyOutput(TerminalKey.arrowLeft)).join()}'
-              'X${_terminalKeyOutput(TerminalKey.backspace)}',
+              '${List.filled(3, terminalKeyOutput(TerminalKey.arrowLeft)).join()}'
+              'X${terminalKeyOutput(TerminalKey.backspace)}',
         ),
         (
           name: 'keeps the cursor aligned when inserting and then backspacing between repeated spaces',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'foo  bar',
             selectionOffset: 'foo  bar'.length,
           ),
           initialState: (text: 'foo  bar', cursorOffset: 'foo  bar'.length),
           steps: [
-            _editingValue('foo  bar', selectionOffset: 'foo '.length),
-            _editingValue('foo X bar', selectionOffset: 'foo X'.length),
-            _editingValue('foo  bar', selectionOffset: 'foo '.length),
+            editingValue('foo  bar', selectionOffset: 'foo '.length),
+            editingValue('foo X bar', selectionOffset: 'foo X'.length),
+            editingValue('foo  bar', selectionOffset: 'foo '.length),
           ],
           expected: (text: 'foo  bar', cursorOffset: 'foo '.length),
           expectedOutput:
-              '${List.filled(4, _terminalKeyOutput(TerminalKey.arrowLeft)).join()}'
-              'X${_terminalKeyOutput(TerminalKey.backspace)}',
+              '${List.filled(4, terminalKeyOutput(TerminalKey.arrowLeft)).join()}'
+              'X${terminalKeyOutput(TerminalKey.backspace)}',
         ),
         (
           name: 'replaces punctuation at a moved caret without rewriting the trailing word',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'hello, world',
             selectionOffset: 'hello, world'.length,
           ),
@@ -3402,17 +2863,17 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             cursorOffset: 'hello, world'.length,
           ),
           steps: [
-            _editingValue('hello, world', selectionOffset: 'hello,'.length),
-            _editingValue('hello; world', selectionOffset: 'hello;'.length),
+            editingValue('hello, world', selectionOffset: 'hello,'.length),
+            editingValue('hello; world', selectionOffset: 'hello;'.length),
           ],
           expected: (text: 'hello; world', cursorOffset: 'hello;'.length),
           expectedOutput:
-              '${List.filled(6, _terminalKeyOutput(TerminalKey.arrowLeft)).join()}'
-              '${_terminalKeyOutput(TerminalKey.backspace)};',
+              '${List.filled(6, terminalKeyOutput(TerminalKey.arrowLeft)).join()}'
+              '${terminalKeyOutput(TerminalKey.backspace)};',
         ),
         (
           name: 'keeps the cursor aligned when replacing punctuation and double-space clusters before backspace',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'hello,  world',
             selectionOffset: 'hello,  world'.length,
           ),
@@ -3427,15 +2888,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   'hello,  world',
               selection: TextSelection(baseOffset: 7, extentOffset: 10),
             ),
-            _editingValue('hello; world', selectionOffset: 'hello; '.length),
-            _editingValue('hello;world', selectionOffset: 'hello;'.length),
+            editingValue('hello; world', selectionOffset: 'hello; '.length),
+            editingValue('hello;world', selectionOffset: 'hello;'.length),
           ],
           expected: (text: 'hello;world', cursorOffset: 'hello;'.length),
           expectedOutput: null,
         ),
         (
           name: 'replaces the middle repeated word without touching the trailing match',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'go go go',
             selectionOffset: 'go go go'.length,
           ),
@@ -3447,14 +2908,14 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   'go go go',
               selection: TextSelection(baseOffset: 5, extentOffset: 7),
             ),
-            _editingValue('go gone go', selectionOffset: 'go gone'.length),
+            editingValue('go gone go', selectionOffset: 'go gone'.length),
           ],
           expected: (text: 'go gone go', cursorOffset: 'go gone'.length),
           expectedOutput: null,
         ),
         (
           name: 'keeps the cursor aligned after replacing a repeated word and then backspacing',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'go go go',
             selectionOffset: 'go go go'.length,
           ),
@@ -3466,17 +2927,17 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   'go go go',
               selection: TextSelection(baseOffset: 5, extentOffset: 7),
             ),
-            _editingValue('go gone go', selectionOffset: 'go gone'.length),
-            _editingValue('go gon go', selectionOffset: 'go gon'.length),
+            editingValue('go gone go', selectionOffset: 'go gone'.length),
+            editingValue('go gon go', selectionOffset: 'go gon'.length),
           ],
           expected: (text: 'go gon go', cursorOffset: 'go gon'.length),
           expectedOutput:
-              '${List.filled(3, _terminalKeyOutput(TerminalKey.arrowLeft)).join()}'
-              'ne${_terminalKeyOutput(TerminalKey.backspace)}',
+              '${List.filled(3, terminalKeyOutput(TerminalKey.arrowLeft)).join()}'
+              'ne${terminalKeyOutput(TerminalKey.backspace)}',
         ),
         (
           name: 'keeps the cursor aligned when a repeated-word replacement commits from composition before backspace',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'go go go',
             selectionOffset: 'go go go'.length,
           ),
@@ -3495,15 +2956,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               selection: TextSelection.collapsed(offset: 9),
               composing: TextRange(start: 5, end: 9),
             ),
-            _editingValue('go gone go', selectionOffset: 'go gone'.length),
-            _editingValue('go gon go', selectionOffset: 'go gon'.length),
+            editingValue('go gone go', selectionOffset: 'go gone'.length),
+            editingValue('go gon go', selectionOffset: 'go gon'.length),
           ],
           expected: (text: 'go gon go', cursorOffset: 'go gon'.length),
           expectedOutput: null,
         ),
         (
           name: 'keeps the cursor aligned when composition moves away before collapsing and a later backspace follows',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'echo teh world',
             selectionOffset: 'echo teh world'.length,
           ),
@@ -3526,11 +2987,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               selection: TextSelection.collapsed(offset: 16),
               composing: TextRange(start: 7, end: 10),
             ),
-            _editingValue(
+            editingValue(
               'echo the world',
               selectionOffset: 'echo the world'.length,
             ),
-            _editingValue(
+            editingValue(
               'echo the worl',
               selectionOffset: 'echo the worl'.length,
             ),
@@ -3543,7 +3004,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         ),
         (
           name: 'keeps the cursor aligned when an autocorrected word is punctuated and then backspaced',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'hi teh world',
             selectionOffset: 'hi teh world'.length,
           ),
@@ -3558,16 +3019,16 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   'hi teh world',
               selection: TextSelection(baseOffset: 5, extentOffset: 9),
             ),
-            _editingValue('hi the world', selectionOffset: 'hi the'.length),
-            _editingValue('hi the. world', selectionOffset: 'hi the.'.length),
-            _editingValue('hi the world', selectionOffset: 'hi the'.length),
+            editingValue('hi the world', selectionOffset: 'hi the'.length),
+            editingValue('hi the. world', selectionOffset: 'hi the.'.length),
+            editingValue('hi the world', selectionOffset: 'hi the'.length),
           ],
           expected: (text: 'hi the world', cursorOffset: 'hi the'.length),
           expectedOutput: null,
         ),
         (
           name: 'keeps the cursor aligned across repeated backspaces after an autocorrected repeated token',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'go teh go',
             selectionOffset: 'go teh go'.length,
           ),
@@ -3579,29 +3040,29 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                   'go teh go',
               selection: TextSelection(baseOffset: 5, extentOffset: 9),
             ),
-            _editingValue('go the go', selectionOffset: 'go the'.length),
-            _editingValue('go th go', selectionOffset: 'go th'.length),
-            _editingValue('go t go', selectionOffset: 'go t'.length),
+            editingValue('go the go', selectionOffset: 'go the'.length),
+            editingValue('go th go', selectionOffset: 'go th'.length),
+            editingValue('go t go', selectionOffset: 'go t'.length),
           ],
           expected: (text: 'go t go', cursorOffset: 'go t'.length),
           expectedOutput: null,
         ),
         (
           name: 'rewrites a short trailing tail when an autocorrect-on-space edits the word before it',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'teh ',
             selectionOffset: 'teh '.length,
           ),
           initialState: (text: 'teh ', cursorOffset: 'teh '.length),
-          steps: [_editingValue('the ', selectionOffset: 'the '.length)],
+          steps: [editingValue('the ', selectionOffset: 'the '.length)],
           expected: (text: 'the ', cursorOffset: 'the '.length),
           expectedOutput:
-              '${List.filled(3, _terminalKeyOutput(TerminalKey.backspace)).join()}'
+              '${List.filled(3, terminalKeyOutput(TerminalKey.backspace)).join()}'
               'he ',
         ),
         (
           name: 'keeps using arrow keys when the unchanged trailing tail is longer than the rewrite limit',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'i am going home ',
             selectionOffset: 'i am going home '.length,
           ),
@@ -3610,7 +3071,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             cursorOffset: 'i am going home '.length,
           ),
           steps: [
-            _editingValue(
+            editingValue(
               'I am going home ',
               selectionOffset: 'I am going home '.length,
             ),
@@ -3620,15 +3081,14 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             cursorOffset: 'I am going home '.length,
           ),
           expectedOutput:
-              '${List.filled(15, _terminalKeyOutput(TerminalKey.arrowLeft)).join()}'
-              '${_terminalKeyOutput(TerminalKey.backspace)}'
+              '${List.filled(15, terminalKeyOutput(TerminalKey.arrowLeft)).join()}'
+              '${terminalKeyOutput(TerminalKey.backspace)}'
               'I'
-              '${List.filled(15, _terminalKeyOutput(TerminalKey.arrowRight)).join()}',
+              '${List.filled(15, terminalKeyOutput(TerminalKey.arrowRight)).join()}',
         ),
       ]) {
         test(testCase.name, () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(
             driver,
             initialEditingValue: testCase.initialEditingValue,
@@ -3649,16 +3109,14 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             ),
             testCase.expected,
           );
-          await _disposeImeHarness(driver, harness);
         });
       }
 
       test('keeps using arrow keys when the unchanged trailing tail is control input', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'teh\t',
             selectionOffset: 'teh\t'.length,
           ),
@@ -3668,25 +3126,21 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         // Retyping the tab would rerun shell completion, so the edit before
         // it must still navigate around the tail instead of resending it.
         driver.updateEditingValue(
-          _editingValue('the\t', selectionOffset: 'the\t'.length),
+          editingValue('the\t', selectionOffset: 'the\t'.length),
         );
         await driver.flush();
 
         final output = terminalOutput.join();
-        expect(output, contains(_terminalKeyOutput(TerminalKey.arrowLeft)));
+        expect(output, contains(terminalKeyOutput(TerminalKey.arrowLeft)));
         expect(
-          _terminalKeyOutput(TerminalKey.backspace).allMatches(output).length,
+          terminalKeyOutput(TerminalKey.backspace).allMatches(output).length,
           2,
         );
         expect(output, isNot(contains('he\t')));
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('does not review the retyped context of a framed double-space period as inserted text', () async {
-        final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
-        driver.platform = TargetPlatform.iOS;
+        final driver = _ImeDriver(platform: TargetPlatform.iOS);
 
         var reviewCount = 0;
         final harness = await _createImeHarness(
@@ -3696,7 +3150,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             return true;
           },
           initialTerminalOutput: '\x1b[?2004h',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             r'echo $(date) hi ',
             selectionOffset: r'echo $(date) hi '.length,
           ),
@@ -3707,7 +3161,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         final reviewCountAfterSeed = reviewCount;
 
         driver.updateEditingValue(
-          _editingValue(
+          editingValue(
             r'echo $(date) hi. ',
             selectionOffset: r'echo $(date) hi. '.length,
           ),
@@ -3716,18 +3170,14 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
         expect(reviewCount, reviewCountAfterSeed);
         expect(terminalOutput, ['\x7f', '\x7f', '\x1b[200~i. \x1b[201~']);
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('rewrites the trailing space instead of arrowing around it for a double-space period', () async {
-        final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
-        driver.platform = TargetPlatform.iOS;
+        final driver = _ImeDriver(platform: TargetPlatform.iOS);
 
         final harness = await _createImeHarness(
           driver,
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'hello ',
             selectionOffset: 'hello '.length,
           ),
@@ -3737,8 +3187,8 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         // Gboard and iOS turn the second space into ". " while the caret stays
         // at the end of the buffer, then the user keeps typing.
         for (final value in [
-          _editingValue('hello. ', selectionOffset: 'hello. '.length),
-          _editingValue('hello. w', selectionOffset: 'hello. w'.length),
+          editingValue('hello. ', selectionOffset: 'hello. '.length),
+          editingValue('hello. w', selectionOffset: 'hello. w'.length),
         ]) {
           driver.updateEditingValue(value);
           await driver.flush();
@@ -3746,11 +3196,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
         expect(
           terminalOutput.join(),
-          '${_terminalKeyOutput(TerminalKey.backspace)}. w',
+          '${terminalKeyOutput(TerminalKey.backspace)}. w',
         );
         expect(
           terminalOutput.join(),
-          isNot(contains(_terminalKeyOutput(TerminalKey.arrowLeft))),
+          isNot(contains(terminalKeyOutput(TerminalKey.arrowLeft))),
         );
         expect(
           terminalStateFromEvents(
@@ -3760,13 +3210,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           ),
           (text: 'hello. w', cursorOffset: 'hello. w'.length),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('preserves replacement text after a later word delete drops part of the marker', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
           initialEditingValue: const TextEditingValue(
@@ -3803,13 +3250,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await driver.flush();
 
         expect(terminalTextFromEvents(terminalOutput), 'the ');
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('keeps the cursor aligned when replacing across an emoji boundary and trailing space', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         const initialText = 'go 👩🏽‍💻 now';
         const selectionStart = _deleteDetectionMarker.length + 'go '.length;
         const selectionEnd =
@@ -3818,7 +3262,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         final harness = await _createImeHarness(driver);
 
         driver.updateEditingValue(
-          _editingValue(initialText, selectionOffset: initialText.length),
+          editingValue(initialText, selectionOffset: initialText.length),
         );
         await driver.flush();
 
@@ -3836,12 +3280,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await driver.flush();
 
         driver.updateEditingValue(
-          _editingValue('go later now', selectionOffset: 'go later'.length),
+          editingValue('go later now', selectionOffset: 'go later'.length),
         );
         await driver.flush();
 
         driver.updateEditingValue(
-          _editingValue('go late now', selectionOffset: 'go late'.length),
+          editingValue('go late now', selectionOffset: 'go late'.length),
         );
         await driver.flush();
 
@@ -3853,20 +3297,17 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           ),
           (text: 'go late now', cursorOffset: 'go late'.length),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('keeps the cursor aligned when replacing the first word and trailing space at the buffer start', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         const initialText = 'teh world';
         const selectionEnd = _deleteDetectionMarker.length + 'teh '.length;
 
         final harness = await _createImeHarness(driver);
 
         driver.updateEditingValue(
-          _editingValue(initialText, selectionOffset: initialText.length),
+          editingValue(initialText, selectionOffset: initialText.length),
         );
         await driver.flush();
 
@@ -3884,12 +3325,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await driver.flush();
 
         driver.updateEditingValue(
-          _editingValue('the world', selectionOffset: 'the'.length),
+          editingValue('the world', selectionOffset: 'the'.length),
         );
         await driver.flush();
 
         driver.updateEditingValue(
-          _editingValue('th world', selectionOffset: 'th'.length),
+          editingValue('th world', selectionOffset: 'th'.length),
         );
         await driver.flush();
 
@@ -3901,13 +3342,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           ),
           (text: 'th world', cursorOffset: 'th'.length),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('keeps the cursor aligned when replacing the last word and leading space at the buffer end', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         const initialText = 'hello teh';
         const selectionStart = _deleteDetectionMarker.length + 'hello'.length;
         const selectionEnd = _deleteDetectionMarker.length + initialText.length;
@@ -3915,7 +3353,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         final harness = await _createImeHarness(driver);
 
         driver.updateEditingValue(
-          _editingValue(initialText, selectionOffset: initialText.length),
+          editingValue(initialText, selectionOffset: initialText.length),
         );
         await driver.flush();
 
@@ -3933,12 +3371,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await driver.flush();
 
         driver.updateEditingValue(
-          _editingValue('hello the', selectionOffset: 'hello the'.length),
+          editingValue('hello the', selectionOffset: 'hello the'.length),
         );
         await driver.flush();
 
         driver.updateEditingValue(
-          _editingValue('hello th', selectionOffset: 'hello th'.length),
+          editingValue('hello th', selectionOffset: 'hello th'.length),
         );
         await driver.flush();
 
@@ -3950,16 +3388,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           ),
           (text: 'hello th', cursorOffset: 'hello th'.length),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('soft-keyboard newline text sends terminal Enter', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'echo',
             selectionOffset: 'echo'.length,
           ),
@@ -3967,11 +3402,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         final terminalOutput = harness.terminalOutput..clear();
 
         driver.updateEditingValue(
-          _editingValue('echo\n', selectionOffset: 'echo\n'.length),
+          editingValue('echo\n', selectionOffset: 'echo\n'.length),
         );
         await driver.flush();
 
-        expect(terminalOutput.join(), _terminalKeyOutput(TerminalKey.enter));
+        expect(terminalOutput.join(), terminalKeyOutput(TerminalKey.enter));
         expect(
           driver.engine.editingValue,
           const TextEditingValue(
@@ -3981,16 +3416,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             ),
           ),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('suppresses the first follow-up newline action after a committed newline update', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'echo\n',
             selectionOffset: 'echo\n'.length,
           ),
@@ -4009,14 +3441,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
         await performNewlineAction();
 
-        expect(terminalOutput.join(), _terminalKeyOutput(TerminalKey.enter));
-
-        await _disposeImeHarness(driver, harness);
+        expect(terminalOutput.join(), terminalKeyOutput(TerminalKey.enter));
       });
 
       test('newline actions consume one-shot toolbar modifiers', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         var shiftActive = true;
         final harness = await _createImeHarness(
           driver,
@@ -4033,58 +3462,45 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         expect(
           harness.terminalOutput.join(),
           _terminalShiftEnterNewlineInput +
-              _terminalKeyOutput(TerminalKey.enter),
+              terminalKeyOutput(TerminalKey.enter),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test(
         'Android IME replacement after HID Backspace does not delete twice',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          driver.platform = TargetPlatform.android;
           final controller = _ImeController(driver);
-          _ImeHarness? harness;
+          final harness = await _createImeHarness(
+            driver,
+            initialTerminalOutput: '\x1b[>1u',
+            controller: controller,
+          );
+          final terminalOutput = harness.terminalOutput;
 
-          try {
-            harness = await _createImeHarness(
-              driver,
-              initialTerminalOutput: '\x1b[>1u',
-              controller: controller,
+          driver.updateEditingValue(editingValue('CC', selectionOffset: 2));
+          await driver.flush();
+          terminalOutput.clear();
+
+          controller
+            ..debugHandleAndroidImeKey(
+              TerminalKey.backspace,
+              TerminalKeyEventType.press,
+            )
+            ..debugHandleAndroidImeKey(
+              TerminalKey.backspace,
+              TerminalKeyEventType.repeat,
+            )
+            ..debugHandleAndroidImeKey(
+              TerminalKey.backspace,
+              TerminalKeyEventType.release,
             );
-            final terminalOutput = harness.terminalOutput;
+          await driver.flush();
 
-            driver.updateEditingValue(_editingValue('CC', selectionOffset: 2));
-            await driver.flush();
-            terminalOutput.clear();
+          driver.updateEditingValue(editingValue('D', selectionOffset: 1));
+          await driver.flush();
 
-            controller
-              ..debugHandleAndroidImeKey(
-                TerminalKey.backspace,
-                TerminalKeyEventType.press,
-              )
-              ..debugHandleAndroidImeKey(
-                TerminalKey.backspace,
-                TerminalKeyEventType.repeat,
-              )
-              ..debugHandleAndroidImeKey(
-                TerminalKey.backspace,
-                TerminalKeyEventType.release,
-              );
-            await driver.flush();
-
-            driver.updateEditingValue(_editingValue('D', selectionOffset: 1));
-            await driver.flush();
-
-            expect(terminalOutput, <String>['\x7f', '\x7f', 'D']);
-          } finally {
-            if (harness != null) {
-              await _disposeImeHarness(driver, harness);
-            }
-            controller.dispose();
-          }
+          expect(terminalOutput, <String>['\x7f', '\x7f', 'D']);
         },
       );
 
@@ -4092,46 +3508,35 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'Android IME append after omitted Backspace drops stale buffer text',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          driver.platform = TargetPlatform.android;
           final controller = _ImeController(driver);
-          _ImeHarness? harness;
+          final harness = await _createImeHarness(
+            driver,
+            initialTerminalOutput: '\x1b[>1u',
+            controller: controller,
+          );
+          final terminalOutput = harness.terminalOutput;
 
-          try {
-            harness = await _createImeHarness(
-              driver,
-              initialTerminalOutput: '\x1b[>1u',
-              controller: controller,
+          driver.updateEditingValue(editingValue('A', selectionOffset: 1));
+          await driver.flush();
+          terminalOutput.clear();
+
+          controller
+            ..debugHandleAndroidImeKey(
+              TerminalKey.backspace,
+              TerminalKeyEventType.press,
+            )
+            ..debugHandleAndroidImeKey(
+              TerminalKey.backspace,
+              TerminalKeyEventType.release,
             );
-            final terminalOutput = harness.terminalOutput;
+          driver.updateEditingValue(editingValue('AB', selectionOffset: 2));
+          await driver.flush();
 
-            driver.updateEditingValue(_editingValue('A', selectionOffset: 1));
-            await driver.flush();
-            terminalOutput.clear();
-
-            controller
-              ..debugHandleAndroidImeKey(
-                TerminalKey.backspace,
-                TerminalKeyEventType.press,
-              )
-              ..debugHandleAndroidImeKey(
-                TerminalKey.backspace,
-                TerminalKeyEventType.release,
-              );
-            driver.updateEditingValue(_editingValue('AB', selectionOffset: 2));
-            await driver.flush();
-
-            expect(terminalOutput, <String>['\x7f', 'B']);
-            expect(
-              driver.engine.editingValue,
-              _editingValue('B', selectionOffset: 1),
-            );
-          } finally {
-            if (harness != null) {
-              await _disposeImeHarness(driver, harness);
-            }
-            controller.dispose();
-          }
+          expect(terminalOutput, <String>['\x7f', 'B']);
+          expect(
+            driver.engine.editingValue,
+            editingValue('B', selectionOffset: 1),
+          );
         },
       );
 
@@ -4139,54 +3544,41 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'rejected replacement preserves an applied Android IME Backspace',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          driver.platform = TargetPlatform.android;
           final controller = _ImeController(driver);
-          _ImeHarness? harness;
+          final harness = await _createImeHarness(
+            driver,
+            initialTerminalOutput: '\x1b[>1u',
+            onReviewInsertedText: (_) async => false,
+            controller: controller,
+          );
+          final terminalOutput = harness.terminalOutput;
 
-          try {
-            harness = await _createImeHarness(
-              driver,
-              initialTerminalOutput: '\x1b[>1u',
-              onReviewInsertedText: (_) async => false,
-              controller: controller,
+          driver.updateEditingValue(editingValue('AB', selectionOffset: 2));
+          await driver.flush();
+          terminalOutput.clear();
+
+          controller
+            ..debugHandleAndroidImeKey(
+              TerminalKey.backspace,
+              TerminalKeyEventType.press,
+            )
+            ..debugHandleAndroidImeKey(
+              TerminalKey.backspace,
+              TerminalKeyEventType.release,
             );
-            final terminalOutput = harness.terminalOutput;
+          driver.updateEditingValue(editingValue('x\ny', selectionOffset: 3));
+          await driver.flush();
 
-            driver.updateEditingValue(_editingValue('AB', selectionOffset: 2));
-            await driver.flush();
-            terminalOutput.clear();
+          expect(terminalOutput, <String>['\x7f']);
+          expect(
+            driver.engine.editingValue,
+            editingValue('A', selectionOffset: 1),
+          );
 
-            controller
-              ..debugHandleAndroidImeKey(
-                TerminalKey.backspace,
-                TerminalKeyEventType.press,
-              )
-              ..debugHandleAndroidImeKey(
-                TerminalKey.backspace,
-                TerminalKeyEventType.release,
-              );
-            driver.updateEditingValue(
-              _editingValue('x\ny', selectionOffset: 3),
-            );
-            await driver.flush();
+          driver.updateEditingValue(editingValue('AC', selectionOffset: 2));
+          await driver.flush();
 
-            expect(terminalOutput, <String>['\x7f']);
-            expect(
-              driver.engine.editingValue,
-              _editingValue('A', selectionOffset: 1),
-            );
-
-            driver.updateEditingValue(_editingValue('AC', selectionOffset: 2));
-            await driver.flush();
-
-            expect(terminalOutput, <String>['\x7f', 'C']);
-          } finally {
-            if (harness != null) {
-              await _disposeImeHarness(driver, harness);
-            }
-            controller.dispose();
-          }
+          expect(terminalOutput, <String>['\x7f', 'C']);
         },
       );
 
@@ -4194,7 +3586,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'notifies when soft-keyboard input is sent to the terminal',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final terminal = Terminal();
           var callbackCount = 0;
 
@@ -4217,11 +3608,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         },
       );
 
-      test(
-        'ignores a stale newline edit when the IME action arrives first',
-        () async {
+      for (final (name, typedNext) in [
+        ('ignores a stale newline edit when the IME action arrives first', ''),
+        (
+          'accepts new text after swallowing an action-first newline commit',
+          'n',
+        ),
+      ]) {
+        test(name, () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           var reviewCount = 0;
 
           final harness = await _createImeHarness(
@@ -4246,82 +3641,29 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
 
           driver.updateEditingValue(
-            const TextEditingValue(
-              text: '\u200B\u200Becho hi\n',
-              selection: TextSelection.collapsed(offset: 10),
+            TextEditingValue(
+              text: '\u200B\u200Becho hi\n$typedNext',
+              selection: TextSelection.collapsed(offset: 10 + typedNext.length),
             ),
           );
           await driver.flush();
 
-          expect(harness.terminalOutput.join(), '\r');
+          expect(harness.terminalOutput.join(), '\r$typedNext');
           expect(reviewCount, 0);
           expect(
             driver.engine.editingValue,
-            const TextEditingValue(
-              text: '\u200B\u200B',
-              selection: TextSelection.collapsed(offset: 2),
+            TextEditingValue(
+              text: '\u200B\u200B$typedNext',
+              selection: TextSelection.collapsed(offset: 2 + typedNext.length),
             ),
           );
-
-          await _disposeImeHarness(driver, harness);
-        },
-      );
-
-      test(
-        'accepts new text after swallowing an action-first newline commit',
-        () async {
-          final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          var reviewCount = 0;
-
-          final harness = await _createImeHarness(
-            driver,
-            onReviewInsertedText: (_) async {
-              reviewCount++;
-              return true;
-            },
-          );
-
-          driver.updateEditingValue(
-            const TextEditingValue(
-              text: '\u200B\u200Becho hi',
-              selection: TextSelection.collapsed(offset: 9),
-            ),
-          );
-          await driver.flush();
-
-          harness.terminalOutput.clear();
-
-          driver.engine.performAction(TextInputAction.newline);
-          await driver.flush();
-
-          driver.updateEditingValue(
-            const TextEditingValue(
-              text: '\u200B\u200Becho hi\nn',
-              selection: TextSelection.collapsed(offset: 11),
-            ),
-          );
-          await driver.flush();
-
-          expect(harness.terminalOutput.join(), '\rn');
-          expect(reviewCount, 0);
-          expect(
-            driver.engine.editingValue,
-            const TextEditingValue(
-              text: '\u200B\u200Bn',
-              selection: TextSelection.collapsed(offset: 3),
-            ),
-          );
-
-          await _disposeImeHarness(driver, harness);
-        },
-      );
+        });
+      }
 
       for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
         test('moves a caret stranded before the delete markers back after them '
             '(${platform.name})', () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
           driver.log.clear();
 
@@ -4343,7 +3685,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
           expect(
             driver.engine.editingValue,
-            _editingValue('', selectionOffset: 0),
+            editingValue('', selectionOffset: 0),
           );
 
           driver.updateEditingValue(
@@ -4355,23 +3697,20 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
 
           expect(harness.terminalOutput.join(), '\x7f');
-
-          await _disposeImeHarness(driver, harness);
         });
 
         test('swallows the newline echo of a key-event Enter '
             '(${platform.name})', () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
 
-          driver.updateEditingValue(_editingValue('ls', selectionOffset: 2));
+          driver.updateEditingValue(editingValue('ls', selectionOffset: 2));
           await driver.flush();
           await driver.hardwareKey(TerminalKey.enter);
           // Some keyboards also commit the Return into their stale field.
-          driver.updateEditingValue(_editingValue('ls\n', selectionOffset: 3));
+          driver.updateEditingValue(editingValue('ls\n', selectionOffset: 3));
           await driver.flush();
-          driver.updateEditingValue(_editingValue('c', selectionOffset: 1));
+          driver.updateEditingValue(editingValue('c', selectionOffset: 1));
           await driver.flush();
 
           expect(harness.terminalOutput.join(), 'ls\rc');
@@ -4379,31 +3718,26 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           // The echo can also arrive together with the next character.
           harness.terminalOutput.clear();
           await driver.hardwareKey(TerminalKey.enter);
-          driver.updateEditingValue(_editingValue('c\nd', selectionOffset: 3));
+          driver.updateEditingValue(editingValue('c\nd', selectionOffset: 3));
           await driver.flush();
 
           expect(harness.terminalOutput.join(), '\rd');
-
-          await _disposeImeHarness(driver, harness);
         });
 
         test('accepts the same text again after a key-event Enter '
             '(${platform.name})', () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
 
           // Answering "y" to two prompts in a row.
           for (var round = 0; round < 2; round++) {
-            driver.updateEditingValue(_editingValue('y', selectionOffset: 1));
+            driver.updateEditingValue(editingValue('y', selectionOffset: 1));
             await driver.flush();
             await driver.hardwareKey(TerminalKey.enter);
             await driver.flush(hardwareEnterStaleEditWindow);
           }
 
           expect(harness.terminalOutput.join(), 'y\ry\r');
-
-          await _disposeImeHarness(driver, harness);
         });
 
         test('drops keyboard updates that predate a key-event Enter reset '
@@ -4415,35 +3749,31 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             ('hello?', 'hello\r?'),
           ]) {
             final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
             final harness = await _createImeHarness(driver);
 
             driver.updateEditingValue(
-              _editingValue('hello', selectionOffset: 5),
+              editingValue('hello', selectionOffset: 5),
             );
             await driver.flush();
             await driver.hardwareKey(TerminalKey.enter);
             driver.updateEditingValue(
-              _editingValue(late, selectionOffset: late.length),
+              editingValue(late, selectionOffset: late.length),
             );
             await driver.flush();
             // The engine resynced the field to what it kept of the update.
             final kept = late.substring('hello'.length);
             driver.updateEditingValue(
-              _editingValue('${kept}x', selectionOffset: kept.length + 1),
+              editingValue('${kept}x', selectionOffset: kept.length + 1),
             );
             await driver.flush();
 
             expect(harness.terminalOutput.join(), '${expected}x', reason: late);
-
-            await _disposeImeHarness(driver, harness);
           }
         });
 
         test('drops the deferred IME deletion of a Backspace before Enter '
             '(${platform.name})', () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
 
           // The IME reports the Backspace's deletion only after Enter, alone,
@@ -4455,7 +3785,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           ]) {
             harness.terminalOutput.clear();
             driver.updateEditingValue(
-              _editingValue('hello', selectionOffset: 5),
+              editingValue('hello', selectionOffset: 5),
             );
             await driver.flush();
             driver.engine
@@ -4469,7 +3799,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               );
             await driver.hardwareKey(TerminalKey.enter);
             driver.updateEditingValue(
-              _editingValue(late, selectionOffset: late.length),
+              editingValue(late, selectionOffset: late.length),
             );
             await driver.flush();
 
@@ -4481,27 +3811,22 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             driver.engine.clearImeBufferForFreshInput();
             await driver.flush(hardwareEnterStaleEditWindow);
           }
-
-          await _disposeImeHarness(driver, harness);
         });
 
         test(
           'sends BS for Backspace under DECBKM (${platform.name})',
           () async {
             final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
             final harness = await _createImeHarness(driver);
             harness.terminal.write('\x1b[?67h');
 
             // An IME deletion.
             driver.updateEditingValue(
-              _editingValue('hello', selectionOffset: 5),
+              editingValue('hello', selectionOffset: 5),
             );
             await driver.flush();
             harness.terminalOutput.clear();
-            driver.updateEditingValue(
-              _editingValue('hell', selectionOffset: 4),
-            );
+            driver.updateEditingValue(editingValue('hell', selectionOffset: 4));
             await driver.flush();
             expect(harness.terminalOutput.join(), '\b');
 
@@ -4517,20 +3842,17 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
                 toolbarModifiers: null,
               );
             expect(harness.terminalOutput.join(), '\b');
-
-            await _disposeImeHarness(driver, harness);
           },
         );
 
         test('leaves an active composition alone on a shortcut Enter key '
             '(${platform.name})', () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           await _createImeHarness(driver);
 
-          driver.updateEditingValue(_editingValue('ls ', selectionOffset: 3));
+          driver.updateEditingValue(editingValue('ls ', selectionOffset: 3));
           await driver.flush();
-          final composing = _editingValue(
+          final composing = editingValue(
             'ls wor',
             selectionOffset: 6,
             composing: const TextRange(start: 3, end: 6),
@@ -4546,57 +3868,50 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         test('accepts the same line later after a toolbar-modified Enter '
             '(${platform.name})', () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
 
-          driver.updateEditingValue(_editingValue('hello', selectionOffset: 5));
+          driver.updateEditingValue(editingValue('hello', selectionOffset: 5));
           await driver.flush();
           await driver.hardwareKey(TerminalKey.enter, shift: true);
           driver.engine.recordHardwareEnter();
           await driver.flush(hardwareEnterStaleEditWindow);
-          driver.updateEditingValue(_editingValue('hello', selectionOffset: 5));
+          driver.updateEditingValue(editingValue('hello', selectionOffset: 5));
           await driver.flush();
 
           expect(
             harness.terminalOutput.join(),
-            'hello${_terminalKeyOutput(TerminalKey.enter, shift: true)}hello',
+            'hello${terminalKeyOutput(TerminalKey.enter, shift: true)}hello',
           );
-
-          await _disposeImeHarness(driver, harness);
         });
 
         test('ignores a late newline commit after a toolbar-modified Enter '
             '(${platform.name})', () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
 
-          driver.updateEditingValue(_editingValue('hello', selectionOffset: 5));
+          driver.updateEditingValue(editingValue('hello', selectionOffset: 5));
           await driver.flush();
           await driver.hardwareKey(TerminalKey.enter, shift: true);
           driver.engine.recordHardwareEnter();
           // The keyboard commits its Return after applying the reset.
-          driver.updateEditingValue(_editingValue('\n', selectionOffset: 1));
+          driver.updateEditingValue(editingValue('\n', selectionOffset: 1));
           await driver.flush();
 
           expect(
             harness.terminalOutput.join(),
-            'hello${_terminalKeyOutput(TerminalKey.enter, shift: true)}',
+            'hello${terminalKeyOutput(TerminalKey.enter, shift: true)}',
           );
-
-          await _disposeImeHarness(driver, harness);
         });
 
         test('keeps an uncommitted composition across a forwarded click '
             '(${platform.name})', () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
 
-          driver.updateEditingValue(_editingValue('ls ', selectionOffset: 3));
+          driver.updateEditingValue(editingValue('ls ', selectionOffset: 3));
           await driver.flush();
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               'ls wor',
               selectionOffset: 6,
               composing: const TextRange(start: 3, end: 6),
@@ -4605,7 +3920,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
           driver.engine.resetForExternalCursorMove();
           driver.updateEditingValue(
-            _editingValue('ls world ', selectionOffset: 9),
+            editingValue('ls world ', selectionOffset: 9),
           );
           await driver.flush();
 
@@ -4615,30 +3930,27 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           driver.engine.resetForExternalCursorMove();
           expect(
             driver.engine.editingValue,
-            _editingValue('', selectionOffset: 0),
+            editingValue('', selectionOffset: 0),
           );
-
-          await _disposeImeHarness(driver, harness);
         });
 
         test('starts a fresh IME buffer after a key-event Enter '
             '(${platform.name})', () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
 
-          driver.updateEditingValue(_editingValue('ls', selectionOffset: 2));
+          driver.updateEditingValue(editingValue('ls', selectionOffset: 2));
           await driver.flush();
           // Gboard sends Return as a key event, not an IME action.
           await driver.hardwareKey(TerminalKey.enter);
 
           expect(
             driver.engine.editingValue,
-            _editingValue('', selectionOffset: 0),
+            editingValue('', selectionOffset: 0),
           );
           expect(
-            _setEditingStateStates(driver.log, stripTerminalMarker: true).last,
-            _loggedStateFromTextEditingValue(
+            setEditingStateStates(driver.log, stripTerminalMarker: true).last,
+            loggedStateFromTextEditingValue(
               const TextEditingValue(
                 selection: TextSelection.collapsed(offset: 0),
               ),
@@ -4660,30 +3972,27 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           expect(harness.terminalOutput, isEmpty);
           expect(
             driver.engine.editingValue,
-            _editingValue('', selectionOffset: 0),
+            editingValue('', selectionOffset: 0),
           );
 
-          driver.updateEditingValue(_editingValue('x', selectionOffset: 1));
+          driver.updateEditingValue(editingValue('x', selectionOffset: 1));
           await driver.flush();
 
           expect(harness.terminalOutput.join(), 'x');
-
-          await _disposeImeHarness(driver, harness);
         });
 
         test('forwards Backspace when the caret sits before unchanged IME text '
             '(${platform.name})', () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
 
-          driver.updateEditingValue(_editingValue('ab', selectionOffset: 2));
+          driver.updateEditingValue(editingValue('ab', selectionOffset: 2));
           await driver.flush();
-          driver.updateEditingValue(_editingValue('ab', selectionOffset: 0));
+          driver.updateEditingValue(editingValue('ab', selectionOffset: 0));
           await driver.flush();
           expect(
             harness.terminalOutput.join(),
-            'ab${_terminalKeyOutput(TerminalKey.arrowLeft) * 2}',
+            'ab${terminalKeyOutput(TerminalKey.arrowLeft) * 2}',
           );
           harness.terminalOutput.clear();
 
@@ -4699,16 +4008,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           expect(harness.terminalOutput.join(), '\x7f');
           expect(
             driver.engine.editingValue,
-            _editingValue('ab', selectionOffset: 0),
+            editingValue('ab', selectionOffset: 0),
           );
-
-          await _disposeImeHarness(driver, harness);
         });
 
         test('drops the swipe separator after an empty-line Enter echo '
             '(${platform.name})', () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
 
           for (final echo in ['\n hello', '\r\n hello', '\n\nhello']) {
@@ -4716,15 +4022,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             driver.engine.performAction(TextInputAction.newline);
             await driver.flush();
             driver.updateEditingValue(
-              _editingValue(echo, selectionOffset: echo.length),
+              editingValue(echo, selectionOffset: echo.length),
             );
             await driver.flush();
 
             expect(harness.terminalOutput.join(), '\rhello', reason: echo);
             driver.engine.clearImeBufferForFreshInput();
           }
-
-          await _disposeImeHarness(driver, harness);
         });
 
         test(
@@ -4732,7 +4036,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           '(${platform.name})',
           () async {
             final driver = _ImeDriver(platform: platform);
-            addTearDown(driver.dispose);
             var reviewCount = 0;
             final harness = await _createImeHarness(
               driver,
@@ -4744,7 +4047,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
             for (final typed in [' ', ' a', ' ab', ' ab ']) {
               driver.updateEditingValue(
-                _editingValue(typed, selectionOffset: typed.length),
+                editingValue(typed, selectionOffset: typed.length),
               );
               await driver.flush();
             }
@@ -4756,7 +4059,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             // iOS inserts the Return into its own copy of the line after the
             // action, so the echo still carries the leading space.
             driver.updateEditingValue(
-              _editingValue(' ab \n', selectionOffset: 5),
+              editingValue(' ab \n', selectionOffset: 5),
             );
             await driver.flush();
 
@@ -4764,17 +4067,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             expect(reviewCount, 0);
             expect(
               driver.engine.editingValue,
-              _editingValue('', selectionOffset: 0),
+              editingValue('', selectionOffset: 0),
             );
 
-            driver.updateEditingValue(_editingValue('c', selectionOffset: 1));
+            driver.updateEditingValue(editingValue('c', selectionOffset: 1));
             await driver.flush();
-            driver.updateEditingValue(_editingValue('', selectionOffset: 0));
+            driver.updateEditingValue(editingValue('', selectionOffset: 0));
             await driver.flush();
 
             expect(harness.terminalOutput.join(), '\rc\x7f');
-
-            await _disposeImeHarness(driver, harness);
           },
         );
       }
@@ -4783,13 +4084,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'commits active IME composition before an action-first newline',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
           const committedPrefix = 'git reset --';
           const command = '${committedPrefix}hard';
 
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               committedPrefix,
               selectionOffset: committedPrefix.length,
             ),
@@ -4797,7 +4097,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
 
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               command,
               selectionOffset: command.length,
               composing: const TextRange(
@@ -4814,13 +4114,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
 
           driver.updateEditingValue(
-            _editingValue('$command\n', selectionOffset: command.length + 1),
+            editingValue('$command\n', selectionOffset: command.length + 1),
           );
           await driver.flush();
 
           expect(
             harness.terminalOutput.join(),
-            '$command${_terminalKeyOutput(TerminalKey.enter)}',
+            '$command${terminalKeyOutput(TerminalKey.enter)}',
           );
           expect(
             driver.engine.editingValue,
@@ -4831,8 +4131,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               ),
             ),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -4840,7 +4138,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'preserves action modifiers while committing active IME composition',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           var shiftActive = true;
           var consumeCount = 0;
           final harness = await _createImeHarness(
@@ -4856,7 +4153,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           const command = '${committedPrefix}hi';
 
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               committedPrefix,
               selectionOffset: committedPrefix.length,
             ),
@@ -4864,7 +4161,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
 
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               command,
               selectionOffset: command.length,
               composing: const TextRange(
@@ -4884,8 +4181,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
           expect(consumeCount, 1);
           expect(shiftActive, isFalse);
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -4893,7 +4188,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'does not submit when reviewed IME composition is rejected on Enter',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final decision = Completer<bool>();
           var reviewCount = 0;
           final harness = await _createImeHarness(
@@ -4905,20 +4199,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
           const command = 'echo \x07(id)';
 
-          driver.updateEditingValue(
-            _editingValue(
-              command,
-              selectionOffset: command.length,
-              composing: const TextRange(start: 0, end: command.length),
-            ),
-          );
-          await driver.flush();
-
-          driver.engine.performAction(TextInputAction.newline);
-          await driver.flush();
+          await _enterWhileComposing(driver, command);
 
           driver.updateEditingValue(
-            _editingValue('$command\n', selectionOffset: command.length + 1),
+            editingValue('$command\n', selectionOffset: command.length + 1),
           );
           await driver.flush();
 
@@ -4940,8 +4224,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               ),
             ),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -4949,7 +4231,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'preserves reviewed Enter while coalescing the IME newline follow-up',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final decision = Completer<bool>();
           var reviewCount = 0;
           var shiftActive = true;
@@ -4969,20 +4250,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
           const command = 'echo \x07(id)';
 
-          driver.updateEditingValue(
-            _editingValue(
-              command,
-              selectionOffset: command.length,
-              composing: const TextRange(start: 0, end: command.length),
-            ),
-          );
-          await driver.flush();
-
-          driver.engine.performAction(TextInputAction.newline);
-          await driver.flush();
+          await _enterWhileComposing(driver, command);
 
           driver.updateEditingValue(
-            _editingValue('$command\n', selectionOffset: command.length + 1),
+            editingValue('$command\n', selectionOffset: command.length + 1),
           );
           await driver.flush();
 
@@ -5000,59 +4271,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
           expect(consumeCount, 1);
           expect(shiftActive, isFalse);
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
-      test('defers edit-first Enter until command review approves', () async {
-        final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
-        final decision = Completer<bool>();
-        var reviewCount = 0;
-        final harness = await _createImeHarness(
-          driver,
-          onReviewInsertedText: (_) {
-            reviewCount++;
-            return decision.future;
-          },
-        );
-        const command = 'echo \x07(id)';
-
-        driver.updateEditingValue(
-          _editingValue(command, selectionOffset: command.length),
-        );
-        await driver.flush();
-
-        driver.engine.performAction(TextInputAction.newline);
-        await driver.flush();
-
-        driver.updateEditingValue(
-          _editingValue('$command\n', selectionOffset: command.length + 1),
-        );
-        await driver.flush();
-
-        expect(reviewCount, 1);
-        expect(harness.terminalOutput, isEmpty);
-
-        decision.complete(true);
-        await driver.flush();
-        await driver.flush();
-
-        expect(reviewCount, 1);
-        expect(
-          harness.terminalOutput.join(),
-          '$command${_terminalKeyOutput(TerminalKey.enter)}',
-        );
-
-        await _disposeImeHarness(driver, harness);
-      });
-
-      test(
-        'does not submit edit-first Enter when command review rejects',
-        () async {
+      for (final (name, approve) in [
+        ('defers edit-first Enter until command review approves', true),
+        ('does not submit edit-first Enter when command review rejects', false),
+      ]) {
+        test(name, () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final decision = Completer<bool>();
           var reviewCount = 0;
           final harness = await _createImeHarness(
@@ -5065,7 +4292,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           const command = 'echo \x07(id)';
 
           driver.updateEditingValue(
-            _editingValue(command, selectionOffset: command.length),
+            editingValue(command, selectionOffset: command.length),
           );
           await driver.flush();
 
@@ -5073,26 +4300,29 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
 
           driver.updateEditingValue(
-            _editingValue('$command\n', selectionOffset: command.length + 1),
+            editingValue('$command\n', selectionOffset: command.length + 1),
           );
-          await driver.flush();
-
-          decision.complete(false);
-          await driver.flush();
           await driver.flush();
 
           expect(reviewCount, 1);
           expect(harness.terminalOutput, isEmpty);
 
-          await _disposeImeHarness(driver, harness);
-        },
-      );
+          decision.complete(approve);
+          await driver.flush();
+          await driver.flush();
+
+          expect(reviewCount, 1);
+          expect(
+            harness.terminalOutput.join(),
+            approve ? '$command${terminalKeyOutput(TerminalKey.enter)}' : '',
+          );
+        });
+      }
 
       test(
         'stale review does not clear a newer composing Enter action',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final decisions = <Completer<bool>>[];
           var shiftActive = true;
           var consumeCount = 0;
@@ -5114,13 +4344,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           const currentCommand = 'printf \x07(pwd)';
 
           driver.updateEditingValue(
-            _editingValue(staleCommand, selectionOffset: staleCommand.length),
+            editingValue(staleCommand, selectionOffset: staleCommand.length),
           );
           await driver.flush();
           expect(decisions, hasLength(1));
 
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               currentCommand,
               selectionOffset: currentCommand.length,
               composing: const TextRange(start: 0, end: currentCommand.length),
@@ -5137,7 +4367,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           expect(decisions, hasLength(2));
 
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               '$currentCommand\n',
               selectionOffset: currentCommand.length + 1,
             ),
@@ -5154,14 +4384,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
           expect(consumeCount, 1);
           expect(shiftActive, isFalse);
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('reviewed newline uses captured modifiers without suppressing next Enter', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final decision = Completer<bool>();
         var shiftActive = true;
         var consumeCount = 0;
@@ -5178,7 +4405,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         const command = 'echo \x07(id)';
 
         driver.updateEditingValue(
-          _editingValue('$command\n', selectionOffset: command.length + 1),
+          editingValue('$command\n', selectionOffset: command.length + 1),
         );
         await driver.flush();
 
@@ -5201,17 +4428,14 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         expect(
           harness.terminalOutput.join(),
           '$command$_terminalShiftEnterNewlineInput'
-          '${_terminalKeyOutput(TerminalKey.enter)}',
+          '${terminalKeyOutput(TerminalKey.enter)}',
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test(
         'rejection preserves text typed after the pending newline',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final decision = Completer<bool>();
           final harness = await _createImeHarness(
             driver,
@@ -5220,20 +4444,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           const command = 'echo \x07(id)';
           const followUpText = 'next';
 
-          driver.updateEditingValue(
-            _editingValue(
-              command,
-              selectionOffset: command.length,
-              composing: const TextRange(start: 0, end: command.length),
-            ),
-          );
-          await driver.flush();
-
-          driver.engine.performAction(TextInputAction.newline);
-          await driver.flush();
+          await _enterWhileComposing(driver, command);
 
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               '$command\n$followUpText',
               selectionOffset: command.length + 1 + followUpText.length,
               composing: const TextRange(
@@ -5251,7 +4465,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           expect(harness.terminalOutput, isEmpty);
 
           driver.updateEditingValue(
-            _editingValue(followUpText, selectionOffset: followUpText.length),
+            editingValue(followUpText, selectionOffset: followUpText.length),
           );
           await driver.flush();
 
@@ -5265,14 +4479,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               ),
             ),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('canonicalizes a previous stale Enter prefix before replaying follow-up', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final decision = Completer<bool>();
         var reviewCount = 0;
         final harness = await _createImeHarness(
@@ -5287,7 +4498,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         const stalePrefix = '$previousCommand\n';
 
         driver.updateEditingValue(
-          _editingValue(
+          editingValue(
             previousCommand,
             selectionOffset: previousCommand.length,
           ),
@@ -5297,7 +4508,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await driver.flush();
 
         driver.updateEditingValue(
-          _editingValue(
+          editingValue(
             '$stalePrefix$currentCommand',
             selectionOffset: stalePrefix.length + currentCommand.length,
             composing: const TextRange(
@@ -5312,7 +4523,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await driver.flush();
 
         driver.updateEditingValue(
-          _editingValue(
+          editingValue(
             '$stalePrefix$currentCommand\n',
             selectionOffset: stalePrefix.length + currentCommand.length + 1,
           ),
@@ -5326,16 +4537,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
         expect(
           harness.terminalOutput.join(),
-          '$previousCommand${_terminalKeyOutput(TerminalKey.enter)}'
-          '$currentCommand${_terminalKeyOutput(TerminalKey.enter)}',
+          '$previousCommand${terminalKeyOutput(TerminalKey.enter)}'
+          '$currentCommand${terminalKeyOutput(TerminalKey.enter)}',
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('locked Alt preserves composed input and deferred Enter', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final toolbarController = KeyboardToolbarController()..lockAlt();
         addTearDown(toolbarController.dispose);
         final harness = await _createImeHarness(
@@ -5353,7 +4561,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         );
 
         driver.updateEditingValue(
-          _editingValue(
+          editingValue(
             'x',
             selectionOffset: 1,
             composing: const TextRange(start: 0, end: 1),
@@ -5370,13 +4578,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           '\x1bx\x1b\r',
         );
         expect(toolbarController.isAltActive, isTrue);
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('edit-first approval preserves next-line suffix input', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final decision = Completer<bool>();
         var reviewCount = 0;
         final harness = await _createImeHarness(
@@ -5390,7 +4595,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         const followUpText = 'next';
 
         driver.updateEditingValue(
-          _editingValue('$command\n', selectionOffset: command.length + 1),
+          editingValue('$command\n', selectionOffset: command.length + 1),
         );
         await driver.flush();
 
@@ -5398,7 +4603,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         await driver.flush();
 
         driver.updateEditingValue(
-          _editingValue(
+          editingValue(
             '$command\n$followUpText',
             selectionOffset: command.length + 1 + followUpText.length,
             composing: const TextRange(
@@ -5416,17 +4621,17 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
         expect(
           harness.terminalOutput.join(),
-          '$command${_terminalKeyOutput(TerminalKey.enter)}',
+          '$command${terminalKeyOutput(TerminalKey.enter)}',
         );
 
         driver.updateEditingValue(
-          _editingValue(followUpText, selectionOffset: followUpText.length),
+          editingValue(followUpText, selectionOffset: followUpText.length),
         );
         await driver.flush();
 
         expect(
           harness.terminalOutput.join(),
-          '$command${_terminalKeyOutput(TerminalKey.enter)}$followUpText',
+          '$command${terminalKeyOutput(TerminalKey.enter)}$followUpText',
         );
         expect(
           driver.engine.editingValue,
@@ -5437,47 +4642,32 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             ),
           ),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test(
         'exact stale composing text does not block later Enter actions',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
           const command = 'echo ready';
 
           driver.updateEditingValue(
-            _editingValue(command, selectionOffset: command.length),
+            editingValue(command, selectionOffset: command.length),
           );
           await driver.flush();
           driver.engine.performAction(TextInputAction.newline);
           await driver.flush();
 
-          driver.updateEditingValue(
-            _editingValue(
-              command,
-              selectionOffset: command.length,
-              composing: const TextRange(start: 0, end: command.length),
-            ),
-          );
-          await driver.flush();
-
-          driver.engine.performAction(TextInputAction.newline);
-          await driver.flush();
+          await _enterWhileComposing(driver, command);
           driver.engine.performAction(TextInputAction.newline);
           await driver.flush();
 
           expect(
             harness.terminalOutput.join(),
-            '$command${_terminalKeyOutput(TerminalKey.enter)}'
-            '${_terminalKeyOutput(TerminalKey.enter)}'
-            '${_terminalKeyOutput(TerminalKey.enter)}',
+            '$command${terminalKeyOutput(TerminalKey.enter)}'
+            '${terminalKeyOutput(TerminalKey.enter)}'
+            '${terminalKeyOutput(TerminalKey.enter)}',
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -5485,7 +4675,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'captures composing next-line input while command review is pending',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final decision = Completer<bool>();
           var reviewCount = 0;
           final harness = await _createImeHarness(
@@ -5498,19 +4687,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           const command = 'echo \x07(id)';
           const followUpText = 'next';
 
-          driver.updateEditingValue(
-            _editingValue(
-              command,
-              selectionOffset: command.length,
-              composing: const TextRange(start: 0, end: command.length),
-            ),
-          );
-          await driver.flush();
-          driver.engine.performAction(TextInputAction.newline);
-          await driver.flush();
+          await _enterWhileComposing(driver, command);
 
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               '$command\n$followUpText',
               selectionOffset: command.length + 1 + followUpText.length,
               composing: const TextRange(
@@ -5529,20 +4709,18 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           expect(reviewCount, 1);
           expect(
             harness.terminalOutput.join(),
-            '$command${_terminalKeyOutput(TerminalKey.enter)}',
+            '$command${terminalKeyOutput(TerminalKey.enter)}',
           );
 
           driver.updateEditingValue(
-            _editingValue(followUpText, selectionOffset: followUpText.length),
+            editingValue(followUpText, selectionOffset: followUpText.length),
           );
           await driver.flush();
 
           expect(
             harness.terminalOutput.join(),
-            '$command${_terminalKeyOutput(TerminalKey.enter)}$followUpText',
+            '$command${terminalKeyOutput(TerminalKey.enter)}$followUpText',
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -5550,7 +4728,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'multiline composition still sends the final deferred Enter',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final decision = Completer<bool>();
           var shiftActive = true;
           final harness = await _createImeHarness(
@@ -5562,16 +4739,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
           const command = 'printf one\nprintf two';
 
-          driver.updateEditingValue(
-            _editingValue(
-              command,
-              selectionOffset: command.length,
-              composing: const TextRange(start: 0, end: command.length),
-            ),
-          );
-          await driver.flush();
-          driver.engine.performAction(TextInputAction.newline);
-          await driver.flush();
+          await _enterWhileComposing(driver, command);
 
           decision.complete(true);
           await driver.flush();
@@ -5579,11 +4747,9 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
           expect(
             harness.terminalOutput.join(),
-            'printf one${_terminalKeyOutput(TerminalKey.enter)}'
+            'printf one${terminalKeyOutput(TerminalKey.enter)}'
             'printf two$_terminalShiftEnterNewlineInput',
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -5591,7 +4757,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'trailing composed newline does not consume the deferred Enter',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           var shiftActive = true;
           final harness = await _createImeHarness(
             driver,
@@ -5601,24 +4766,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
           const command = 'printf one\n';
 
-          driver.updateEditingValue(
-            _editingValue(
-              command,
-              selectionOffset: command.length,
-              composing: const TextRange(start: 0, end: command.length),
-            ),
-          );
-          await driver.flush();
-          driver.engine.performAction(TextInputAction.newline);
-          await driver.flush();
+          await _enterWhileComposing(driver, command);
 
           expect(
             harness.terminalOutput.join(),
-            'printf one${_terminalKeyOutput(TerminalKey.enter)}'
+            'printf one${terminalKeyOutput(TerminalKey.enter)}'
             '$_terminalShiftEnterNewlineInput',
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -5626,7 +4780,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'trailing-newline composition replays only next-line suffix input',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final decision = Completer<bool>();
           final harness = await _createImeHarness(
             driver,
@@ -5635,19 +4788,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           const command = 'printf `one`\n';
           const followUpText = 'next';
 
-          driver.updateEditingValue(
-            _editingValue(
-              command,
-              selectionOffset: command.length,
-              composing: const TextRange(start: 0, end: command.length),
-            ),
-          );
-          await driver.flush();
-          driver.engine.performAction(TextInputAction.newline);
-          await driver.flush();
+          await _enterWhileComposing(driver, command);
 
           driver.updateEditingValue(
-            _editingValue(
+            editingValue(
               '$command$followUpText',
               selectionOffset: command.length + followUpText.length,
               composing: const TextRange(
@@ -5664,11 +4808,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
           expect(
             harness.terminalOutput.join(),
-            'printf `one`${_terminalKeyOutput(TerminalKey.enter)}'
-            '${_terminalKeyOutput(TerminalKey.enter)}',
+            'printf `one`${terminalKeyOutput(TerminalKey.enter)}'
+            '${terminalKeyOutput(TerminalKey.enter)}',
           );
           expect(
-            _setEditingStateStates(driver.log, stripTerminalMarker: true).last,
+            setEditingStateStates(driver.log, stripTerminalMarker: true).last,
             const (
               text: followUpText,
               selectionBase: followUpText.length,
@@ -5679,23 +4823,20 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
 
           driver.updateEditingValue(
-            _editingValue(followUpText, selectionOffset: followUpText.length),
+            editingValue(followUpText, selectionOffset: followUpText.length),
           );
           await driver.flush();
 
           expect(
             harness.terminalOutput.join(),
-            'printf `one`${_terminalKeyOutput(TerminalKey.enter)}'
-            '${_terminalKeyOutput(TerminalKey.enter)}$followUpText',
+            'printf `one`${terminalKeyOutput(TerminalKey.enter)}'
+            '${terminalKeyOutput(TerminalKey.enter)}$followUpText',
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('reviews high-risk multi-character IME insertion', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final decision = Completer<bool>();
         final reviews = <TerminalCommandReview>[];
         final harness = await _createImeHarness(
@@ -5738,16 +4879,22 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           'user input',
           ('output', 'echo \x07(id)'),
         ]);
-        await _disposeImeHarness(driver, harness);
       });
 
-      test(
-        'does not review quoted shell-like IME text as suspicious paste',
-        () async {
+      for (final (name, text) in [
+        (
+          'does not review quoted shell-like IME text as suspicious paste',
+          'printf "%s" "fish & chips | <html>"',
+        ),
+        ('does not review a long keyboard payload', 'a' * 1000),
+        (
+          'does not review harmless IME text with standalone ampersand',
+          'echo ready & echo done',
+        ),
+      ]) {
+        test(name, () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final reviews = <TerminalCommandReview>[];
-          const benignCommand = 'printf "%s" "fish & chips | <html>"';
           final harness = await _createImeHarness(
             driver,
             onReviewInsertedText: (review) async {
@@ -5758,26 +4905,18 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           final terminalOutput = harness.terminalOutput;
 
           driver.updateEditingValue(
-            const TextEditingValue(
-              text: '$_deleteDetectionMarker$benignCommand',
-              selection: TextSelection.collapsed(
-                offset: _deleteDetectionMarker.length + benignCommand.length,
-              ),
-            ),
+            editingValue(text, selectionOffset: text.length),
           );
           await driver.flush();
           await driver.flush();
 
           expect(reviews, isEmpty);
-          expect(terminalOutput.join(), benignCommand);
-
-          await _disposeImeHarness(driver, harness);
-        },
-      );
+          expect(terminalOutput.join(), text);
+        });
+      }
 
       test('does not review a short swipe-composed word', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final reviews = <TerminalCommandReview>[];
         final harness = await _createImeHarness(
           driver,
@@ -5810,39 +4949,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
         expect(reviews, isEmpty);
         expect(terminalOutput.join(), 'copilot ');
-
-        await _disposeImeHarness(driver, harness);
-      });
-
-      test('does not review a long keyboard payload', () async {
-        final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
-        final reviews = <TerminalCommandReview>[];
-        final insertedText = List.filled(1000, 'a').join();
-        final harness = await _createImeHarness(
-          driver,
-          onReviewInsertedText: (review) async {
-            reviews.add(review);
-            return false;
-          },
-        );
-        final terminalOutput = harness.terminalOutput;
-
-        driver.updateEditingValue(
-          TextEditingValue(
-            text: '$_deleteDetectionMarker$insertedText',
-            selection: TextSelection.collapsed(
-              offset: _deleteDetectionMarker.length + insertedText.length,
-            ),
-          ),
-        );
-        await driver.flush();
-        await driver.flush();
-
-        expect(reviews, isEmpty);
-        expect(terminalOutput.join(), insertedText);
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test(
@@ -5850,7 +4956,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'ends',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final decision = Completer<bool>();
           final reviews = <TerminalCommandReview>[];
           final harness = await _createImeHarness(
@@ -5891,38 +4996,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
 
           expect(terminalOutput, [r'echo $(id)', '\r']);
-
-          await _disposeImeHarness(driver, harness);
-        },
-      );
-
-      test(
-        'does not review harmless IME text with standalone ampersand',
-        () async {
-          final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          final reviews = <TerminalCommandReview>[];
-          final harness = await _createImeHarness(
-            driver,
-            onReviewInsertedText: (review) async {
-              reviews.add(review);
-              return true;
-            },
-          );
-          final terminalOutput = harness.terminalOutput;
-
-          driver.updateEditingValue(
-            const TextEditingValue(
-              text: '\u200B\u200Becho ready & echo done',
-              selection: TextSelection.collapsed(offset: 24),
-            ),
-          );
-          await driver.flush();
-
-          expect(reviews, isEmpty);
-          expect(terminalOutput.join(), 'echo ready & echo done');
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -5930,7 +5003,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'reviews a high-risk committed IME payload while keeping its selection',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final decision = Completer<bool>();
           final reviews = <TerminalCommandReview>[];
           final harness = await _createImeHarness(
@@ -5992,14 +5064,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             ),
             isEmpty,
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('rejects high-risk IME insertion until the user approves', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
           onReviewInsertedText: (_) async => false,
@@ -6018,15 +5087,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         final client = driver.engine;
         expect(terminalOutput, isEmpty);
         expect(client.editingValue.text, _deleteDetectionMarker);
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test(
         'reviews IME text that presses Return against the full terminal line',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final reviews = <TerminalCommandReview>[];
           final harness = await _createImeHarness(
             driver,
@@ -6072,8 +5138,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             reviews.single.reasons,
             contains(TerminalCommandReviewReason.commandSubstitution),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -6081,7 +5145,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'ignores stale review approvals when a newer editing value arrives',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final decision = Completer<bool>();
           final reviews = <TerminalCommandReview>[];
           final harness = await _createImeHarness(
@@ -6123,8 +5186,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
           final client = driver.engine;
           expect(client.editingValue.text, '${_deleteDetectionMarker}ls');
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -6132,7 +5193,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'ignores stale review approvals after an external IME buffer clear',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final decision = Completer<bool>();
           final reviews = <TerminalCommandReview>[];
           final harness = await _createImeHarness(
@@ -6168,14 +5228,11 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
           expect(terminalOutput, isEmpty);
           expect(client.editingValue.text, _deleteDetectionMarker);
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('trims a swipe-leading space even when a composing update is overwritten in the review queue', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final decision = Completer<bool>();
         final harness = await _createImeHarness(
           driver,
@@ -6219,13 +5276,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           text: 'hello',
           cursorOffset: 'hello'.length,
         ));
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('reviews IME text that presses Return after input resets', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final terminalOutput = <String>[];
         final terminal = Terminal(onOutput: terminalOutput.add);
         final reviews = <TerminalCommandReview>[];
@@ -6318,78 +5372,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           terminalEchoes: 1,
         ),
         (
-          name: 'matches beginning-of-line insertion',
-          sequence: const [
-            TextEditingValue(
-              text: 'hello',
-              selection: TextSelection.collapsed(offset: 5),
-            ),
-            TextEditingValue(
-              text: 'hello',
-              selection: TextSelection.collapsed(offset: 0),
-            ),
-            TextEditingValue(
-              text: 'Xhello',
-              selection: TextSelection.collapsed(offset: 1),
-            ),
-          ],
-          terminalEchoes: 1,
-        ),
-        (
-          name: 'matches identical-character insertion at a moved caret',
-          sequence: const [
-            TextEditingValue(
-              text: 'aaaa',
-              selection: TextSelection.collapsed(offset: 4),
-            ),
-            TextEditingValue(
-              text: 'aaaa',
-              selection: TextSelection.collapsed(offset: 1),
-            ),
-            TextEditingValue(
-              text: 'aaaaa',
-              selection: TextSelection.collapsed(offset: 2),
-            ),
-          ],
-          terminalEchoes: 1,
-        ),
-        (
-          name: 'matches punctuation replacement at a moved caret',
-          sequence: const [
-            TextEditingValue(
-              text: 'hello, world',
-              selection: TextSelection.collapsed(offset: 12),
-            ),
-            TextEditingValue(
-              text: 'hello, world',
-              selection: TextSelection.collapsed(offset: 6),
-            ),
-            TextEditingValue(
-              text: 'hello; world',
-              selection: TextSelection.collapsed(offset: 6),
-            ),
-          ],
-          terminalEchoes: 1,
-        ),
-        (
-          name: 'matches emoji insertion after a caret move',
-          sequence: const [
-            TextEditingValue(
-              text: 'a🎉b',
-              selection: TextSelection.collapsed(offset: 4),
-            ),
-            TextEditingValue(
-              text: 'a🎉b',
-              selection: TextSelection.collapsed(offset: 1),
-            ),
-            TextEditingValue(
-              text: 'aX🎉b',
-              selection: TextSelection.collapsed(offset: 2),
-            ),
-          ],
-          terminalEchoes: 1,
-        ),
-        (
           name: 'matches earlier-word replacement after deleting newer text',
           sequence: const [
             TextEditingValue(
@@ -6442,7 +5424,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
       for (final scenario in matrixScenarios) {
         test(scenario.name, () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           await _expectRecordedTextFieldSequence(
             driver,
             sequence: scenario.sequence,
@@ -6456,28 +5437,23 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
       for (final scenario in opusResetScenarios) {
         test(scenario.name, () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           await _expectResetContinuationScenario(driver, scenario);
         });
       }
 
       test('clears the IME buffer after trailing backspace', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         driver.log.clear();
 
-        // Type "hello".
-        driver.updateEditingValue(_editingValue('hello', selectionOffset: 5));
+        driver.updateEditingValue(editingValue('hello', selectionOffset: 5));
         await driver.flush();
 
         driver.log.clear();
 
-        // Backspace to "hell".
-        driver.updateEditingValue(_editingValue('hell', selectionOffset: 4));
+        driver.updateEditingValue(editingValue('hell', selectionOffset: 4));
         await driver.flush();
 
-        // The terminal should show "hell".
         expect(terminalTextFromEvents(harness.terminalOutput), 'hell');
 
         // The IME buffer should be cleared after the backspace.
@@ -6498,22 +5474,18 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             selection: TextSelection.collapsed(offset: 2),
           ),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('defers iOS trailing backspace buffer clears so native repeat stays fast', () async {
-        final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
-        driver.platform = TargetPlatform.iOS;
+        final driver = _ImeDriver(platform: TargetPlatform.iOS);
 
         final harness = await _createImeHarness(driver);
 
-        driver.updateEditingValue(_editingValue('hello', selectionOffset: 5));
+        driver.updateEditingValue(editingValue('hello', selectionOffset: 5));
         await driver.flush();
         driver.log.clear();
 
-        driver.updateEditingValue(_editingValue('hell', selectionOffset: 4));
+        driver.updateEditingValue(editingValue('hell', selectionOffset: 4));
         await driver.flush();
 
         expect(terminalTextFromEvents(harness.terminalOutput), 'hell');
@@ -6525,10 +5497,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         );
         expect(
           driver.engine.editingValue,
-          _editingValue('hell', selectionOffset: 4),
+          editingValue('hell', selectionOffset: 4),
         );
 
-        driver.updateEditingValue(_editingValue('hel', selectionOffset: 3));
+        driver.updateEditingValue(editingValue('hel', selectionOffset: 3));
         await driver.flush();
 
         expect(terminalTextFromEvents(harness.terminalOutput), 'hel');
@@ -6554,25 +5526,21 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               .length,
           1,
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test(
         'keeps the iOS backspace buffer through slow native repeat gaps',
         () async {
-          final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          driver.platform = TargetPlatform.iOS;
+          final driver = _ImeDriver(platform: TargetPlatform.iOS);
 
           final harness = await _createImeHarness(driver);
 
-          driver.updateEditingValue(_editingValue('hello', selectionOffset: 5));
+          driver.updateEditingValue(editingValue('hello', selectionOffset: 5));
           await driver.flush();
           harness.terminalOutput.clear();
           driver.log.clear();
 
-          driver.updateEditingValue(_editingValue('hell', selectionOffset: 4));
+          driver.updateEditingValue(editingValue('hell', selectionOffset: 4));
           await driver.flush();
 
           await driver.flush(const Duration(milliseconds: 600));
@@ -6585,10 +5553,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
           expect(
             driver.engine.editingValue,
-            _editingValue('hell', selectionOffset: 4),
+            editingValue('hell', selectionOffset: 4),
           );
 
-          driver.updateEditingValue(_editingValue('hel', selectionOffset: 3));
+          driver.updateEditingValue(editingValue('hel', selectionOffset: 3));
           await driver.flush();
 
           expect(
@@ -6605,23 +5573,19 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             ),
             isEmpty,
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test(
         'strips leaked iOS backspace runways before a composed slash command',
         () async {
-          final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          driver.platform = TargetPlatform.iOS;
+          final driver = _ImeDriver(platform: TargetPlatform.iOS);
 
           final harness = await _createImeHarness(driver);
 
-          driver.updateEditingValue(_editingValue('x', selectionOffset: 1));
+          driver.updateEditingValue(editingValue('x', selectionOffset: 1));
           await driver.flush();
-          driver.updateEditingValue(_editingValue('', selectionOffset: 0));
+          driver.updateEditingValue(editingValue('', selectionOffset: 0));
           await driver.flush();
 
           expect(
@@ -6652,25 +5616,21 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           expect(harness.terminalOutput, ['/help']);
           expect(
             driver.engine.editingValue,
-            _editingValue('/help', selectionOffset: '/help'.length),
+            editingValue('/help', selectionOffset: '/help'.length),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test(
         'strips duplicated iOS backspace runways before typed text',
         () async {
-          final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          driver.platform = TargetPlatform.iOS;
+          final driver = _ImeDriver(platform: TargetPlatform.iOS);
 
           final harness = await _createImeHarness(driver);
 
-          driver.updateEditingValue(_editingValue('x', selectionOffset: 1));
+          driver.updateEditingValue(editingValue('x', selectionOffset: 1));
           await driver.flush();
-          driver.updateEditingValue(_editingValue('', selectionOffset: 0));
+          driver.updateEditingValue(editingValue('', selectionOffset: 0));
           await driver.flush();
 
           expect(
@@ -6691,25 +5651,21 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           expect(harness.terminalOutput, ['ls ']);
           expect(
             driver.engine.editingValue,
-            _editingValue('ls ', selectionOffset: 'ls '.length),
+            editingValue('ls ', selectionOffset: 'ls '.length),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test(
         'strips stale iOS backspace runways after the platform drops state',
         () async {
-          final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          driver.platform = TargetPlatform.iOS;
+          final driver = _ImeDriver(platform: TargetPlatform.iOS);
 
           final harness = await _createImeHarness(driver);
 
-          driver.updateEditingValue(_editingValue('x', selectionOffset: 1));
+          driver.updateEditingValue(editingValue('x', selectionOffset: 1));
           await driver.flush();
-          driver.updateEditingValue(_editingValue('', selectionOffset: 0));
+          driver.updateEditingValue(editingValue('', selectionOffset: 0));
           await driver.flush();
 
           expect(
@@ -6738,10 +5694,8 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           expect(harness.terminalOutput, ['add ']);
           expect(
             driver.engine.editingValue,
-            _editingValue('add ', selectionOffset: 'add '.length),
+            editingValue('add ', selectionOffset: 'add '.length),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -6749,41 +5703,35 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'preserves leading zero-width text outside iOS backspace runway state',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          driver.platform = TargetPlatform.android;
 
           final harness = await _createImeHarness(driver);
           const input = '\u200B/help';
 
           driver.updateEditingValue(
-            _editingValue(input, selectionOffset: input.length),
+            editingValue(input, selectionOffset: input.length),
           );
           await driver.flush();
 
           expect(harness.terminalOutput, [input]);
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test(
         'keeps iOS held backspace fast after visible text is exhausted',
         () async {
-          final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          driver.platform = TargetPlatform.iOS;
+          final driver = _ImeDriver(platform: TargetPlatform.iOS);
 
           final harness = await _createImeHarness(driver);
-          final backspaceOutput = _terminalKeyOutput(TerminalKey.backspace);
+          final backspaceOutput = terminalKeyOutput(TerminalKey.backspace);
 
-          driver.updateEditingValue(_editingValue('ab', selectionOffset: 2));
+          driver.updateEditingValue(editingValue('ab', selectionOffset: 2));
           await driver.flush();
           harness.terminalOutput.clear();
           driver.log.clear();
 
-          driver.updateEditingValue(_editingValue('a', selectionOffset: 1));
+          driver.updateEditingValue(editingValue('a', selectionOffset: 1));
           await driver.flush();
-          driver.updateEditingValue(_editingValue('', selectionOffset: 0));
+          driver.updateEditingValue(editingValue('', selectionOffset: 0));
           await driver.flush();
 
           expect(
@@ -6830,36 +5778,32 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           expect(harness.terminalOutput, ['x']);
           expect(
             driver.engine.editingValue,
-            _editingValue('x', selectionOffset: 1),
+            editingValue('x', selectionOffset: 1),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test(
         'typing cancels the deferred iOS trailing backspace clear',
         () async {
-          final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
-          driver.platform = TargetPlatform.iOS;
+          final driver = _ImeDriver(platform: TargetPlatform.iOS);
 
           final harness = await _createImeHarness(driver);
 
-          driver.updateEditingValue(_editingValue('hello', selectionOffset: 5));
+          driver.updateEditingValue(editingValue('hello', selectionOffset: 5));
           await driver.flush();
           driver.log.clear();
 
-          driver.updateEditingValue(_editingValue('hell', selectionOffset: 4));
+          driver.updateEditingValue(editingValue('hell', selectionOffset: 4));
           await driver.flush();
-          driver.updateEditingValue(_editingValue('hellp', selectionOffset: 5));
+          driver.updateEditingValue(editingValue('hellp', selectionOffset: 5));
           await driver.flush();
           await driver.flush(terminalIosBackspaceRepeatSettleDelay);
 
           expect(terminalTextFromEvents(harness.terminalOutput), 'hellp');
           expect(
             driver.engine.editingValue,
-            _editingValue('hellp', selectionOffset: 5),
+            editingValue('hellp', selectionOffset: 5),
           );
           expect(
             driver.log.where(
@@ -6867,8 +5811,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             ),
             isEmpty,
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -6876,25 +5818,19 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'typing after trailing backspace inserts from a fresh buffer',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
 
-          // Type "hello".
-          driver.updateEditingValue(_editingValue('hello', selectionOffset: 5));
+          driver.updateEditingValue(editingValue('hello', selectionOffset: 5));
           await driver.flush();
 
-          // Backspace to "hell".
-          driver.updateEditingValue(_editingValue('hell', selectionOffset: 4));
+          driver.updateEditingValue(editingValue('hell', selectionOffset: 4));
           await driver.flush();
 
           // Type "o" from the freshly cleared IME buffer.
-          driver.updateEditingValue(_editingValue('o', selectionOffset: 1));
+          driver.updateEditingValue(editingValue('o', selectionOffset: 1));
           await driver.flush();
 
-          // The terminal should show "hello".
           expect(terminalTextFromEvents(harness.terminalOutput), 'hello');
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -6902,18 +5838,17 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'clears the IME buffer after deleting a corrected contraction tail',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
 
           driver.updateEditingValue(
-            _editingValue("didn't", selectionOffset: "didn't".length),
+            editingValue("didn't", selectionOffset: "didn't".length),
           );
           await driver.flush();
 
           driver.log.clear();
 
           driver.updateEditingValue(
-            _editingValue('didn', selectionOffset: 'didn'.length),
+            editingValue('didn', selectionOffset: 'didn'.length),
           );
           await driver.flush();
 
@@ -6927,22 +5862,17 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               selection: TextSelection.collapsed(offset: 2),
             ),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('trims a leading swipe space after backspace-triggered IME buffer clear', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
 
-        // Type "hello".
-        driver.updateEditingValue(_editingValue('hello', selectionOffset: 5));
+        driver.updateEditingValue(editingValue('hello', selectionOffset: 5));
         await driver.flush();
 
-        // Backspace to "hell".
-        driver.updateEditingValue(_editingValue('hell', selectionOffset: 4));
+        driver.updateEditingValue(editingValue('hell', selectionOffset: 4));
         await driver.flush();
 
         // Swipe-type " world" from the cleared IME buffer.
@@ -6956,105 +5886,82 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           terminalStateFromEvents(harness.terminalOutput).text,
           'hellworld',
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
-      test('trims a leading suggestion space after backspace-triggered IME buffer clear', () async {
-        final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
-        final harness = await _createImeHarness(driver);
+      for (final (name, liveText) in [
+        (
+          'trims a leading suggestion space after backspace-triggered IME buffer clear',
+          null,
+        ),
+        (
+          'preserves the shortened prefix when a delete-reset continuation resumes the same word with the live terminal prefix',
+          'didn',
+        ),
+      ]) {
+        test(name, () async {
+          final driver = _ImeDriver(platform: TargetPlatform.android);
+          final harness = await _createImeHarness(
+            driver,
+            resolveTextBeforeCursor: liveText == null ? null : () => liveText,
+          );
 
-        driver.updateEditingValue(
-          _editingValue('didnt', selectionOffset: 'didnt'.length),
-        );
-        await driver.flush();
+          driver.updateEditingValue(
+            editingValue('didnt', selectionOffset: 'didnt'.length),
+          );
+          await driver.flush();
 
-        driver.updateEditingValue(
-          _editingValue('didn', selectionOffset: 'didn'.length),
-        );
-        await driver.flush();
+          driver.updateEditingValue(
+            editingValue('didn', selectionOffset: 'didn'.length),
+          );
+          await driver.flush();
 
-        driver.updateEditingValue(
-          const TextEditingValue(
-            text: '$_deleteDetectionMarker test',
-            selection: TextSelection.collapsed(offset: 7),
-          ),
-        );
-        await driver.flush();
+          driver.updateEditingValue(
+            const TextEditingValue(
+              text: '$_deleteDetectionMarker test',
+              selection: TextSelection.collapsed(offset: 7),
+            ),
+          );
+          await driver.flush();
 
-        expect(terminalTextFromEvents(harness.terminalOutput), 'didntest');
-
-        await _disposeImeHarness(driver, harness);
-      });
-
-      test('preserves the shortened prefix when a delete-reset continuation resumes the same word with the live terminal prefix', () async {
-        final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
-        final harness = await _createImeHarness(
-          driver,
-          resolveTextBeforeCursor: () => 'didn',
-        );
-
-        driver.updateEditingValue(
-          _editingValue('didnt', selectionOffset: 'didnt'.length),
-        );
-        await driver.flush();
-
-        driver.updateEditingValue(
-          _editingValue('didn', selectionOffset: 'didn'.length),
-        );
-        await driver.flush();
-
-        driver.updateEditingValue(
-          const TextEditingValue(
-            text: '$_deleteDetectionMarker test',
-            selection: TextSelection.collapsed(offset: 7),
-          ),
-        );
-        await driver.flush();
-
-        expect(terminalTextFromEvents(harness.terminalOutput), 'didntest');
-
-        await _disposeImeHarness(driver, harness);
-      });
+          expect(terminalTextFromEvents(harness.terminalOutput), 'didntest');
+        });
+      }
 
       test('replaces a shortened first word after backspace without duplicating the prefix', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         await _suggestionReplacingShortenedFirstWord(driver);
       });
 
       for (final testCase in [
         (
           name: 'preserves a new separator when a trailing-backspace reset is followed by a same-initial unrelated committed word',
-          initialEditingValue: _editingValue('shell', selectionOffset: 5),
-          shortenedEditingValue: _editingValue('shel', selectionOffset: 4),
-          continuation: _editingValue(' story ', selectionOffset: 7),
+          initialEditingValue: editingValue('shell', selectionOffset: 5),
+          shortenedEditingValue: editingValue('shel', selectionOffset: 4),
+          continuation: editingValue(' story ', selectionOffset: 7),
           initialState: (text: 'shel', cursorOffset: 'shel'.length),
           expected: (text: 'shel story ', cursorOffset: 'shel story '.length),
           expectedEditingValue: null,
         ),
         (
           name: 'preserves the deleted suffix when a trailing-backspace reset resumes the same word and continues into the next word',
-          initialEditingValue: _editingValue('things', selectionOffset: 6),
-          shortenedEditingValue: _editingValue('thin', selectionOffset: 4),
-          continuation: _editingValue(' gs are ', selectionOffset: 8),
+          initialEditingValue: editingValue('things', selectionOffset: 6),
+          shortenedEditingValue: editingValue('thin', selectionOffset: 4),
+          continuation: editingValue(' gs are ', selectionOffset: 8),
           initialState: (text: 'thin', cursorOffset: 'thin'.length),
           expected: (text: 'things are ', cursorOffset: 'things are '.length),
           expectedEditingValue: null,
         ),
         (
           name: 'keeps the shortened prefix when later delete-reset words only share letters with the deleted suggestion',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'what do we thinking',
             selectionOffset: 'what do we thinking'.length,
           ),
-          shortenedEditingValue: _editingValue(
+          shortenedEditingValue: editingValue(
             'what do we t',
             selectionOffset: 'what do we t'.length,
           ),
-          continuation: _editingValue(
+          continuation: editingValue(
             ' whatever considering ',
             selectionOffset: ' whatever considering '.length,
           ),
@@ -7070,15 +5977,15 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         ),
         (
           name: 'drops a stale one-letter delete-reset fragment before the next word',
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'what do we thinking',
             selectionOffset: 'what do we thinking'.length,
           ),
-          shortenedEditingValue: _editingValue(
+          shortenedEditingValue: editingValue(
             'what do we t',
             selectionOffset: 'what do we t'.length,
           ),
-          continuation: _editingValue(
+          continuation: editingValue(
             's whatever ',
             selectionOffset: 's whatever '.length,
           ),
@@ -7098,7 +6005,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
       ]) {
         test(testCase.name, () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(
             driver,
             resolveTextBeforeCursor: () => testCase.initialState.text,
@@ -7121,31 +6027,29 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           if (testCase.expectedEditingValue != null) {
             expect(driver.engine.editingValue, testCase.expectedEditingValue);
           }
-          await _disposeImeHarness(driver, harness);
         });
       }
 
       test('trims a leading IME separator during delete-reset replacement when the live terminal prefix is visible', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
-        await _imeSeparatorDuringDeleteReset(driver);
+        await _suggestionReplacingShortenedFirstWord(
+          driver,
+          resolveTextBeforeCursor: () => 'te',
+        );
       });
 
       test('preserves a manual separator when replacing a swiped word after backspacing into it', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
-        await _manualSeparatorAfterSwipeBackspace(driver);
+        await _separatorAfterSwipeBackspace(driver, typedSeparator: true);
       });
 
       test('preserves an IME separator when replacing a swiped word after backspacing into it', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
-        await _imeSeparatorAfterSwipeBackspace(driver);
+        await _separatorAfterSwipeBackspace(driver, typedSeparator: false);
       });
 
       test('does not force-resync the IME during replacement after deleting a later word', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         await _replacementAfterDeletingLaterWord(driver);
       });
 
@@ -7153,7 +6057,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'trims a leading suggestion space after a committed newline',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
 
           driver.updateEditingValue(
@@ -7174,16 +6077,13 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
           expect(
             terminalTextFromEvents(harness.terminalOutput),
-            'echo hi${_terminalKeyOutput(TerminalKey.enter)}next',
+            'echo hi${terminalKeyOutput(TerminalKey.enter)}next',
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('resets IME editing state after modifier chord character', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         var modifierActive = false;
 
         final harness = await _createImeHarness(
@@ -7192,7 +6092,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         );
 
         // Type "ls" normally.
-        driver.updateEditingValue(_editingValue('ls', selectionOffset: 2));
+        driver.updateEditingValue(editingValue('ls', selectionOffset: 2));
         await driver.flush();
         expect(terminalTextFromEvents(harness.terminalOutput), 'ls');
 
@@ -7200,7 +6100,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         modifierActive = true;
 
         // Type 'c' with modifier active (would produce Ctrl+C in practice).
-        driver.updateEditingValue(_editingValue('lsc', selectionOffset: 3));
+        driver.updateEditingValue(editingValue('lsc', selectionOffset: 3));
         await driver.flush();
 
         // The IME editing state should be fully reset after the modified
@@ -7213,13 +6113,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             selection: TextSelection.collapsed(offset: 2),
           ),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('applies modifiers before soft-keyboard text is emitted', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         var modifierActive = true;
         final harness = await _createImeHarness(
           driver,
@@ -7231,7 +6128,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           },
         );
 
-        driver.updateEditingValue(_editingValue('q', selectionOffset: 1));
+        driver.updateEditingValue(editingValue('q', selectionOffset: 1));
         await driver.flush();
 
         expect(harness.terminalOutput, <String>['\x11']);
@@ -7243,15 +6140,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             selection: TextSelection.collapsed(offset: 2),
           ),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test(
         'modifier chords ignore stale multi-character IME batches',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final toolbarController = KeyboardToolbarController()..toggleCtrl();
           addTearDown(toolbarController.dispose);
           final harness = await _createImeHarness(
@@ -7263,7 +6157,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           );
 
           driver.updateEditingValue(
-            _editingValue('staleq', selectionOffset: 'staleq'.length),
+            editingValue('staleq', selectionOffset: 'staleq'.length),
           );
           await driver.flush();
 
@@ -7276,8 +6170,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               selection: TextSelection.collapsed(offset: 2),
             ),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -7285,7 +6177,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'soft-keyboard newline uses Enter key path even with toolbar modifiers',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           var shiftActive = true;
           var textModifierCalls = 0;
           final harness = await _createImeHarness(
@@ -7300,7 +6191,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             },
           );
 
-          driver.updateEditingValue(_editingValue('\n', selectionOffset: 1));
+          driver.updateEditingValue(editingValue('\n', selectionOffset: 1));
           await driver.flush();
 
           // Newline must not go through the single-grapheme text modifier path.
@@ -7309,8 +6200,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             _terminalShiftEnterNewlineInput,
           ]);
           expect(shiftActive, isFalse);
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -7318,11 +6207,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'controller clears the IME buffer after external terminal actions',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
           final controller = harness.controller;
 
-          driver.updateEditingValue(_editingValue('hello', selectionOffset: 5));
+          driver.updateEditingValue(editingValue('hello', selectionOffset: 5));
           await driver.flush();
 
           controller.clearImeBuffer();
@@ -7336,26 +6224,23 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
               selection: TextSelection.collapsed(offset: 2),
             ),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('resets IME after second character of a two-part chord (tmux Ctrl+b, c)', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         var modifierActive = false;
         var fakeNow = DateTime(2026);
         driver.clock = () => fakeNow;
         addTearDown(() => driver.clock = null);
-        final harness = await _createImeHarness(
+        await _createImeHarness(
           driver,
           hasActiveToolbarModifier: () => modifierActive,
         );
 
         // Step 1: Ctrl+b (modifier active, type 'b').
         modifierActive = true;
-        driver.updateEditingValue(_editingValue('b', selectionOffset: 1));
+        driver.updateEditingValue(editingValue('b', selectionOffset: 1));
         await driver.flush();
 
         // Modifier consumed (one-shot).
@@ -7373,7 +6258,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
         // Step 2: 'c' within the chord window (< 500 ms).
         fakeNow = fakeNow.add(const Duration(milliseconds: 100));
-        driver.updateEditingValue(_editingValue('c', selectionOffset: 1));
+        driver.updateEditingValue(editingValue('c', selectionOffset: 1));
         await driver.flush();
 
         // The follow-up character should also trigger a full reset.
@@ -7387,7 +6272,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         );
 
         // Step 3: Type normally — 'l' should accumulate (no more chord).
-        driver.updateEditingValue(_editingValue('l', selectionOffset: 1));
+        driver.updateEditingValue(editingValue('l', selectionOffset: 1));
         await driver.flush();
 
         // Normal typing accumulates in the buffer.
@@ -7399,13 +6284,10 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             selection: TextSelection.collapsed(offset: 3),
           ),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('typing copilot after tmux Ctrl+b, c keeps the leading c when space is pressed', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         var modifierActive = false;
         var fakeNow = DateTime(2026);
         driver.clock = () => fakeNow;
@@ -7419,12 +6301,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         final controller = harness.controller;
 
         modifierActive = true;
-        driver.updateEditingValue(_editingValue('b', selectionOffset: 1));
+        driver.updateEditingValue(editingValue('b', selectionOffset: 1));
         await driver.flush();
         modifierActive = false;
 
         fakeNow = fakeNow.add(const Duration(milliseconds: 100));
-        driver.updateEditingValue(_editingValue('c', selectionOffset: 1));
+        driver.updateEditingValue(editingValue('c', selectionOffset: 1));
         await driver.flush();
 
         terminalOutput.clear();
@@ -7434,27 +6316,22 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
         for (var index = 1; index <= 'copilot'.length; index++) {
           final text = 'copilot'.substring(0, index);
-          driver.updateEditingValue(
-            _editingValue(text, selectionOffset: index),
-          );
+          driver.updateEditingValue(editingValue(text, selectionOffset: index));
           await driver.flush();
         }
 
         driver.updateEditingValue(
-          _editingValue('c opilot ', selectionOffset: 'c opilot '.length),
+          editingValue('c opilot ', selectionOffset: 'c opilot '.length),
         );
         await driver.flush();
 
         expect(terminalTextFromEvents(terminalOutput), 'copilot ');
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test(
         'preserves an intentional space inserted inside the first token',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(
             driver,
             resolveTextBeforeCursor: () => '>',
@@ -7464,14 +6341,14 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
 
           driver.updateEditingValue(
-            _editingValue('copilot', selectionOffset: 'copilot'.length),
+            editingValue('copilot', selectionOffset: 'copilot'.length),
           );
           await driver.flush();
 
           terminalOutput.clear();
 
           driver.updateEditingValue(
-            _editingValue('c opilot', selectionOffset: 2),
+            editingValue('c opilot', selectionOffset: 2),
           );
           await driver.flush();
 
@@ -7483,8 +6360,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             ),
             (text: 'c opilot', cursorOffset: 2),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
@@ -7492,7 +6367,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
         'preserves leading indentation when a split token is normalized',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.android);
-          addTearDown(driver.dispose);
           var modifierActive = false;
           var fakeNow = DateTime(2026);
           driver.clock = () => fakeNow;
@@ -7506,12 +6380,12 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           final controller = harness.controller;
 
           modifierActive = true;
-          driver.updateEditingValue(_editingValue('b', selectionOffset: 1));
+          driver.updateEditingValue(editingValue('b', selectionOffset: 1));
           await driver.flush();
           modifierActive = false;
 
           fakeNow = fakeNow.add(const Duration(milliseconds: 100));
-          driver.updateEditingValue(_editingValue('c', selectionOffset: 1));
+          driver.updateEditingValue(editingValue('c', selectionOffset: 1));
           await driver.flush();
 
           terminalOutput.clear();
@@ -7519,14 +6393,14 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
           await driver.flush();
 
           driver.updateEditingValue(
-            _editingValue('  copilot', selectionOffset: '  copilot'.length),
+            editingValue('  copilot', selectionOffset: '  copilot'.length),
           );
           await driver.flush();
 
           terminalOutput.clear();
 
           driver.updateEditingValue(
-            _editingValue('  c opilot ', selectionOffset: '  c opilot '.length),
+            editingValue('  c opilot ', selectionOffset: '  c opilot '.length),
           );
           await driver.flush();
 
@@ -7538,26 +6412,23 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             ),
             (text: '  copilot ', cursorOffset: '  copilot '.length),
           );
-
-          await _disposeImeHarness(driver, harness);
         },
       );
 
       test('does not reset after modifier chord when follow-up arrives after timeout', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         var modifierActive = false;
         var fakeNow = DateTime(2026);
         driver.clock = () => fakeNow;
         addTearDown(() => driver.clock = null);
-        final harness = await _createImeHarness(
+        await _createImeHarness(
           driver,
           hasActiveToolbarModifier: () => modifierActive,
         );
 
         // Ctrl+C (standalone modifier chord).
         modifierActive = true;
-        driver.updateEditingValue(_editingValue('c', selectionOffset: 1));
+        driver.updateEditingValue(editingValue('c', selectionOffset: 1));
         await driver.flush();
         modifierActive = false;
 
@@ -7576,7 +6447,7 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
 
         // Type 'l' — this should accumulate normally because the chord
         // window has expired.
-        driver.updateEditingValue(_editingValue('l', selectionOffset: 1));
+        driver.updateEditingValue(editingValue('l', selectionOffset: 1));
         await driver.flush();
 
         client = driver.engine;
@@ -7587,31 +6458,25 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             selection: TextSelection.collapsed(offset: 3),
           ),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
 
       test('regular typing accumulates in IME buffer without reset', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
           hasActiveToolbarModifier: () => false,
         );
         final terminalOutput = harness.terminalOutput;
 
-        // Type "hello" one character at a time.
         for (var i = 1; i <= 5; i++) {
           driver.updateEditingValue(
-            _editingValue('hello'.substring(0, i), selectionOffset: i),
+            editingValue('hello'.substring(0, i), selectionOffset: i),
           );
           await driver.flush();
         }
 
-        // The terminal should have "hello".
         expect(terminalTextFromEvents(terminalOutput), 'hello');
 
-        // The IME editing state should still have the full accumulated text.
         final client = driver.engine;
         expect(
           client.editingValue,
@@ -7620,8 +6485,6 @@ void registerPresentationWidgetsTerminalImeEngineTests() {
             selection: TextSelection.collapsed(offset: 7),
           ),
         );
-
-        await _disposeImeHarness(driver, harness);
       });
     });
   });
@@ -7639,55 +6502,15 @@ Future<void> _swipeSeparatorAfterPromptReset(_ImeDriver driver) async {
   await _commitSwipeText(driver, '$_deleteDetectionMarker world');
 
   expect(terminalTextFromEvents(harness.terminalOutput), 'world');
-
-  await _disposeImeHarness(driver, harness);
 }
 
-Future<void> _suggestionReplacingShortenedFirstWord(_ImeDriver driver) async {
-  final harness = await _createImeHarness(driver);
-
-  driver.updateEditingValue(
-    const TextEditingValue(
-      text: '\u200B\u200Bteh ',
-      selection: TextSelection.collapsed(offset: 6),
-    ),
-  );
-  await driver.flush();
-
-  harness.terminalOutput.clear();
-
-  driver.updateEditingValue(
-    const TextEditingValue(
-      text: '\u200B\u200Bte',
-      selection: TextSelection.collapsed(offset: 4),
-    ),
-  );
-  await driver.flush();
-
-  driver.updateEditingValue(
-    const TextEditingValue(
-      text: '\u200B\u200B the ',
-      selection: TextSelection.collapsed(offset: 7),
-    ),
-  );
-  await driver.flush();
-
-  expect(
-    terminalStateFromEvents(
-      harness.terminalOutput,
-      initialText: 'teh ',
-      initialCursorOffset: 'teh '.length,
-    ),
-    (text: 'the ', cursorOffset: 'the '.length),
-  );
-
-  await _disposeImeHarness(driver, harness);
-}
-
-Future<void> _imeSeparatorDuringDeleteReset(_ImeDriver driver) async {
+Future<void> _suggestionReplacingShortenedFirstWord(
+  _ImeDriver driver, {
+  TerminalTextBeforeCursorResolver? resolveTextBeforeCursor,
+}) async {
   final harness = await _createImeHarness(
     driver,
-    resolveTextBeforeCursor: () => 'te',
+    resolveTextBeforeCursor: resolveTextBeforeCursor,
   );
 
   driver.updateEditingValue(
@@ -7724,22 +6547,27 @@ Future<void> _imeSeparatorDuringDeleteReset(_ImeDriver driver) async {
     ),
     (text: 'the ', cursorOffset: 'the '.length),
   );
-
-  await _disposeImeHarness(driver, harness);
 }
 
-Future<void> _manualSeparatorAfterSwipeBackspace(_ImeDriver driver) async {
+Future<void> _separatorAfterSwipeBackspace(
+  _ImeDriver driver, {
+  required bool typedSeparator,
+}) async {
   final harness = await _createImeHarness(driver);
 
-  await _commitSwipeText(driver, '$_deleteDetectionMarker teh');
+  if (typedSeparator) {
+    await _commitSwipeText(driver, '$_deleteDetectionMarker teh');
 
-  driver.updateEditingValue(
-    const TextEditingValue(
-      text: '${_deleteDetectionMarker}teh ',
-      selection: TextSelection.collapsed(offset: 6),
-    ),
-  );
-  await driver.flush();
+    driver.updateEditingValue(
+      const TextEditingValue(
+        text: '${_deleteDetectionMarker}teh ',
+        selection: TextSelection.collapsed(offset: 6),
+      ),
+    );
+    await driver.flush();
+  } else {
+    await _commitSwipeText(driver, '${_deleteDetectionMarker}teh ');
+  }
 
   harness.terminalOutput.clear();
 
@@ -7767,43 +6595,6 @@ Future<void> _manualSeparatorAfterSwipeBackspace(_ImeDriver driver) async {
     ),
     (text: 'the ', cursorOffset: 'the '.length),
   );
-
-  await _disposeImeHarness(driver, harness);
-}
-
-Future<void> _imeSeparatorAfterSwipeBackspace(_ImeDriver driver) async {
-  final harness = await _createImeHarness(driver);
-
-  await _commitSwipeText(driver, '${_deleteDetectionMarker}teh ');
-
-  harness.terminalOutput.clear();
-
-  driver.updateEditingValue(
-    const TextEditingValue(
-      text: '${_deleteDetectionMarker}te',
-      selection: TextSelection.collapsed(offset: 4),
-    ),
-  );
-  await driver.flush();
-
-  driver.updateEditingValue(
-    const TextEditingValue(
-      text: '${_deleteDetectionMarker}the ',
-      selection: TextSelection.collapsed(offset: 6),
-    ),
-  );
-  await driver.flush();
-
-  expect(
-    terminalStateFromEvents(
-      harness.terminalOutput,
-      initialText: 'teh ',
-      initialCursorOffset: 'teh '.length,
-    ),
-    (text: 'the ', cursorOffset: 'the '.length),
-  );
-
-  await _disposeImeHarness(driver, harness);
 }
 
 Future<void> _replacementAfterDeletingLaterWord(_ImeDriver driver) async {
@@ -7848,8 +6639,6 @@ Future<void> _replacementAfterDeletingLaterWord(_ImeDriver driver) async {
     driver.log.where((call) => call.method == 'TextInput.setEditingState'),
     isEmpty,
   );
-
-  await _disposeImeHarness(driver, harness);
 }
 
 Future<void> _commitSwipeText(_ImeDriver driver, String text) async {
@@ -7947,7 +6736,6 @@ void _batchTests() {
       test('double-space stays exact in Pi paste mode on $platform, '
           'Kitty: $kitty', () async {
         final driver = _ImeDriver(platform: platform);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
           initialTerminalOutput: '\x1b[?2004h${kitty ? '\x1b[>1u' : ''}',
@@ -7972,7 +6760,6 @@ void _batchTests() {
           '\x1b[200~w\x1b[201~',
           '\r',
         ]);
-        await _disposeImeHarness(driver, harness);
       });
     }
   }
@@ -7983,7 +6770,6 @@ void _batchTests() {
         'path-like IME suffix $prefix after "$preceding" stays literal',
         () async {
           final driver = _ImeDriver(platform: TargetPlatform.iOS);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(
             driver,
             initialTerminalOutput: '\x1b[?2004h',
@@ -7999,7 +6785,6 @@ void _batchTests() {
             if (retype) '\x7f',
             '\x1b[200~${retype ? preceding : ''}$prefix \x1b[201~',
           ]);
-          await _disposeImeHarness(driver, harness);
         },
       );
     }
@@ -8007,7 +6792,6 @@ void _batchTests() {
 
   test('does not retype context from before Enter on the next line', () async {
     final driver = _ImeDriver(platform: TargetPlatform.iOS);
-    addTearDown(driver.dispose);
     final harness = await _createImeHarness(
       driver,
       initialTerminalOutput: '\x1b[?2004h',
@@ -8019,7 +6803,6 @@ void _batchTests() {
     await driver.flush();
 
     expect(harness.terminalOutput, ['\x7f', '\x1b[200~o.\r. \x1b[201~']);
-    await _disposeImeHarness(driver, harness);
   });
 
   for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
@@ -8027,7 +6810,6 @@ void _batchTests() {
       'keeps dictated paragraph breaks inside bracketed pastes on $platform',
       () async {
         final driver = _ImeDriver(platform: platform);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
           initialTerminalOutput: '\x1b[?2004h',
@@ -8064,7 +6846,6 @@ void _batchTests() {
           '\x1b[200~\r\rPara two.\x1b[201~',
           '\r',
         ]);
-        await _disposeImeHarness(driver, harness);
       },
     );
   }
@@ -8073,7 +6854,6 @@ void _batchTests() {
     test('reviews long dictation only where line breaks execute, '
         'bracketed: $bracketed', () async {
       final driver = _ImeDriver(platform: TargetPlatform.iOS);
-      addTearDown(driver.dispose);
       final reviews = <TerminalCommandReview>[];
       final harness = await _createImeHarness(
         driver,
@@ -8108,7 +6888,6 @@ void _batchTests() {
         expect(reviews.single.reasons, [TerminalCommandReviewReason.multiline]);
         expect(harness.terminalOutput, isEmpty);
       }
-      await _disposeImeHarness(driver, harness);
     });
   }
 
@@ -8116,7 +6895,6 @@ void _batchTests() {
     test('splits composed dictation only away from a shell prompt, '
         'shell prompt: $shellPrompt', () async {
       final driver = _ImeDriver(platform: TargetPlatform.android);
-      addTearDown(driver.dispose);
       final harness = await _createImeHarness(
         driver,
         initialTerminalOutput: '\x1b[?2004h',
@@ -8140,7 +6918,6 @@ void _batchTests() {
       if (!shellPrompt) {
         expect(harness.terminalOutput.length, greaterThan(2));
       }
-      await _disposeImeHarness(driver, harness);
     });
   }
 
@@ -8148,7 +6925,6 @@ void _batchTests() {
     'does not treat a paste after an abandoned composition as composed',
     () async {
       final driver = _ImeDriver(platform: TargetPlatform.android);
-      addTearDown(driver.dispose);
       final harness = await _createImeHarness(
         driver,
         initialTerminalOutput: '\x1b[?2004h',
@@ -8167,13 +6943,11 @@ void _batchTests() {
       await driver.flush();
 
       expect(harness.terminalOutput, ['\x1b[200~$pasted\x1b[201~']);
-      await _disposeImeHarness(driver, harness);
     },
   );
 
   test('sends a long commit the IME never composed as one paste', () async {
     final driver = _ImeDriver(platform: TargetPlatform.iOS);
-    addTearDown(driver.dispose);
     final reviews = <TerminalCommandReview>[];
     final harness = await _createImeHarness(
       driver,
@@ -8197,14 +6971,12 @@ void _batchTests() {
       '\x1b[200~hi\x1b[201~',
       '\x1b[200~ $pasted\r\rmore\x1b[201~',
     ]);
-    await _disposeImeHarness(driver, harness);
   });
 
   test(
     'keeps embedded newlines on the key path while Shift is active',
     () async {
       final driver = _ImeDriver(platform: TargetPlatform.android);
-      addTearDown(driver.dispose);
       var shift = true;
       final harness = await _createImeHarness(
         driver,
@@ -8223,58 +6995,81 @@ void _batchTests() {
         '\x1b[200~two\x1b[201~',
       ]);
       expect(shift, isFalse);
-      await _disposeImeHarness(driver, harness);
     },
   );
 
-  test('sends a final Return hidden behind trailing whitespace', () async {
-    final driver = _ImeDriver(platform: TargetPlatform.iOS);
-    addTearDown(driver.dispose);
-    final harness = await _createImeHarness(
-      driver,
-      initialTerminalOutput: '\x1b[?2004h',
-    );
+  for (final testCase in [
+    (
+      name: 'sends a final Return hidden behind trailing whitespace',
+      platform: TargetPlatform.iOS,
+      initial: null,
+      text: 'one\ntwo\n ',
+      expected: ['\x1b[200~one\rtwo\x1b[201~', '\r', ' '],
+    ),
+    (
+      name: 'keeps trailing spaces inside a paragraph block',
+      platform: TargetPlatform.iOS,
+      initial: null,
+      text: 'one\ntwo ',
+      expected: ['\x1b[200~one\rtwo \x1b[201~'],
+    ),
+    (
+      name: 'sends a leading Return on an empty line as Return',
+      platform: TargetPlatform.iOS,
+      initial: null,
+      text: '\n  text',
+      expected: ['\r', '\x1b[200~  text\x1b[201~'],
+    ),
+    (
+      name: 'sends a Return after leading whitespace as Return',
+      platform: TargetPlatform.iOS,
+      initial: null,
+      text: '  \ntext',
+      expected: ['\x1b[200~  \x1b[201~', '\r', '\x1b[200~text\x1b[201~'],
+    ),
+    (
+      name: 'sends a Return after already sent whitespace as Return',
+      platform: TargetPlatform.iOS,
+      initial: '  ',
+      text: '  \ntext',
+      expected: ['\r', '\x1b[200~text\x1b[201~'],
+    ),
+    (
+      name: 'pastes a paragraph appended to an earlier dictation commit',
+      platform: TargetPlatform.iOS,
+      initial: 'Para one.',
+      text: 'Para one.\n\nPara two.',
+      expected: ['\x1b[200~\r\rPara two.\x1b[201~'],
+    ),
+    (
+      name: 'preserves control characters in IME input',
+      platform: TargetPlatform.android,
+      initial: null,
+      text: 'a\tb',
+      expected: ['a\tb'],
+    ),
+  ]) {
+    test(testCase.name, () async {
+      final driver = _ImeDriver(platform: testCase.platform);
+      final initial = testCase.initial;
+      final harness = await _createImeHarness(
+        driver,
+        initialTerminalOutput: '\x1b[?2004h',
+        initialEditingValue: initial == null
+            ? null
+            : _batchEditingValue(initial),
+      );
+      harness.terminalOutput.clear();
 
-    driver.updateEditingValue(_batchEditingValue('one\ntwo\n '));
-    await driver.flush();
+      driver.updateEditingValue(_batchEditingValue(testCase.text));
+      await driver.flush();
 
-    expect(harness.terminalOutput, ['\x1b[200~one\rtwo\x1b[201~', '\r', ' ']);
-    await _disposeImeHarness(driver, harness);
-  });
-
-  test('keeps trailing spaces inside a paragraph block', () async {
-    final driver = _ImeDriver(platform: TargetPlatform.iOS);
-    addTearDown(driver.dispose);
-    final harness = await _createImeHarness(
-      driver,
-      initialTerminalOutput: '\x1b[?2004h',
-    );
-
-    driver.updateEditingValue(_batchEditingValue('one\ntwo '));
-    await driver.flush();
-
-    expect(harness.terminalOutput, ['\x1b[200~one\rtwo \x1b[201~']);
-    await _disposeImeHarness(driver, harness);
-  });
-
-  test('sends a leading Return on an empty line as Return', () async {
-    final driver = _ImeDriver(platform: TargetPlatform.iOS);
-    addTearDown(driver.dispose);
-    final harness = await _createImeHarness(
-      driver,
-      initialTerminalOutput: '\x1b[?2004h',
-    );
-
-    driver.updateEditingValue(_batchEditingValue('\n  text'));
-    await driver.flush();
-
-    expect(harness.terminalOutput, ['\r', '\x1b[200~  text\x1b[201~']);
-    await _disposeImeHarness(driver, harness);
-  });
+      expect(harness.terminalOutput, testCase.expected);
+    });
+  }
 
   test('keeps iOS backspace runway sentinels out of dictation', () async {
     final driver = _ImeDriver(platform: TargetPlatform.iOS);
-    addTearDown(driver.dispose);
     final reviews = <TerminalCommandReview>[];
     final harness = await _createImeHarness(
       driver,
@@ -8314,48 +7109,10 @@ void _batchTests() {
       ))
         '\x1b[200~$chunk\x1b[201~',
     ]);
-    await _disposeImeHarness(driver, harness);
-  });
-
-  test('sends a Return after leading whitespace as Return', () async {
-    final driver = _ImeDriver(platform: TargetPlatform.iOS);
-    addTearDown(driver.dispose);
-    final harness = await _createImeHarness(
-      driver,
-      initialTerminalOutput: '\x1b[?2004h',
-    );
-
-    driver.updateEditingValue(_batchEditingValue('  \ntext'));
-    await driver.flush();
-
-    expect(harness.terminalOutput, [
-      '\x1b[200~  \x1b[201~',
-      '\r',
-      '\x1b[200~text\x1b[201~',
-    ]);
-    await _disposeImeHarness(driver, harness);
-  });
-
-  test('sends a Return after already sent whitespace as Return', () async {
-    final driver = _ImeDriver(platform: TargetPlatform.iOS);
-    addTearDown(driver.dispose);
-    final harness = await _createImeHarness(
-      driver,
-      initialTerminalOutput: '\x1b[?2004h',
-      initialEditingValue: _batchEditingValue('  '),
-    );
-    harness.terminalOutput.clear();
-
-    driver.updateEditingValue(_batchEditingValue('  \ntext'));
-    await driver.flush();
-
-    expect(harness.terminalOutput, ['\r', '\x1b[200~text\x1b[201~']);
-    await _disposeImeHarness(driver, harness);
   });
 
   test('judges visibility on the current line of a pasted block', () async {
     final driver = _ImeDriver(platform: TargetPlatform.iOS);
-    addTearDown(driver.dispose);
     final harness = await _createImeHarness(
       driver,
       initialTerminalOutput: '\x1b[?2004h',
@@ -8369,14 +7126,12 @@ void _batchTests() {
     await driver.flush();
 
     expect(harness.terminalOutput, ['\r', '\x1b[200~text\x1b[201~']);
-    await _disposeImeHarness(driver, harness);
   });
 
   test(
     'keeps only trailing newlines as Return after a paragraph block',
     () async {
       final driver = _ImeDriver(platform: TargetPlatform.iOS);
-      addTearDown(driver.dispose);
       final harness = await _createImeHarness(
         driver,
         initialTerminalOutput: '\x1b[?2004h',
@@ -8395,45 +7150,24 @@ void _batchTests() {
         '\x1b[200~Para one.\rPara two.\x1b[201~',
         '\r',
       ]);
-      await _disposeImeHarness(driver, harness);
     },
   );
-
-  test('pastes a paragraph appended to an earlier dictation commit', () async {
-    final driver = _ImeDriver(platform: TargetPlatform.iOS);
-    addTearDown(driver.dispose);
-    final harness = await _createImeHarness(
-      driver,
-      initialTerminalOutput: '\x1b[?2004h',
-      initialEditingValue: _batchEditingValue('Para one.'),
-    );
-    harness.terminalOutput.clear();
-
-    driver.updateEditingValue(_batchEditingValue('Para one.\n\nPara two.'));
-    await driver.flush();
-
-    expect(harness.terminalOutput, ['\x1b[200~\r\rPara two.\x1b[201~']);
-    await _disposeImeHarness(driver, harness);
-  });
 
   test(
     'sends dictated paragraphs line by line without bracketed paste',
     () async {
       final driver = _ImeDriver(platform: TargetPlatform.iOS);
-      addTearDown(driver.dispose);
       final harness = await _createImeHarness(driver);
 
       driver.updateEditingValue(_batchEditingValue('Para one.\n\nPara two.'));
       await driver.flush();
 
       expect(harness.terminalOutput, ['Para one.', '\r', '\r', 'Para two.']);
-      await _disposeImeHarness(driver, harness);
     },
   );
 
   test('keeps modified paragraphs off the bracketed paste path', () async {
     final driver = _ImeDriver(platform: TargetPlatform.android);
-    addTearDown(driver.dispose);
     final harness = await _createImeHarness(
       driver,
       initialTerminalOutput: '\x1b[?2004h',
@@ -8444,13 +7178,11 @@ void _batchTests() {
     await driver.flush();
 
     expect(harness.terminalOutput, ['\x1bone', '\r', '\x1btwo']);
-    await _disposeImeHarness(driver, harness);
   });
 
   for (final enter in ['\n', '\r', '\r\n']) {
     test('frames IME batch before Return ${enter.codeUnits}', () async {
       final driver = _ImeDriver(platform: TargetPlatform.android);
-      addTearDown(driver.dispose);
       final harness = await _createImeHarness(
         driver,
         initialTerminalOutput: '\x1b[?2004h',
@@ -8462,7 +7194,6 @@ void _batchTests() {
       await driver.flush();
 
       expect(harness.terminalOutput, ['\x1b[200~hello\x1b[201~', '\r']);
-      await _disposeImeHarness(driver, harness);
     });
   }
 
@@ -8470,7 +7201,6 @@ void _batchTests() {
     for (final composing in [false, true]) {
       test('frames $text before Return, composing: $composing', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
           initialTerminalOutput: '\x1b[?2004h',
@@ -8489,34 +7219,15 @@ void _batchTests() {
         }
 
         expect(harness.terminalOutput, ['\x1b[200~$text\x1b[201~', '\r']);
-        await _disposeImeHarness(driver, harness);
       });
     }
   }
-
-  test('frames a batch committed before a later Return action', () async {
-    final driver = _ImeDriver(platform: TargetPlatform.android);
-    addTearDown(driver.dispose);
-    final harness = await _createImeHarness(
-      driver,
-      initialTerminalOutput: '\x1b[?2004h',
-    );
-    driver.updateEditingValue(_batchEditingValue('hello'));
-    await driver.flush();
-    expect(harness.terminalOutput, ['\x1b[200~hello\x1b[201~']);
-
-    driver.engine.performAction(TextInputAction.newline);
-    await driver.flush();
-    expect(harness.terminalOutput, ['\x1b[200~hello\x1b[201~', '\r']);
-    await _disposeImeHarness(driver, harness);
-  });
 
   for (final suffix in ['?', '!', '.', 'x', ' ']) {
     for (final actionOnly in [false, true]) {
       test('frames separately committed $suffix after swipe before Return, '
           'action only: $actionOnly', () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
           initialTerminalOutput: '\x1b[?2004h',
@@ -8541,7 +7252,6 @@ void _batchTests() {
           '\x1b[200~${suffix == '.' ? 'o' : ''}$suffix\x1b[201~',
           '\r',
         ]);
-        await _disposeImeHarness(driver, harness);
       });
     }
   }
@@ -8557,7 +7267,6 @@ void _batchTests() {
     test('frames a commit ${delay.inMilliseconds} ms after a batch: '
         '$framed', () async {
       final driver = _ImeDriver(platform: TargetPlatform.android);
-      addTearDown(driver.dispose);
       final harness = await _createImeHarness(
         driver,
         initialTerminalOutput: '\x1b[?2004h',
@@ -8571,13 +7280,11 @@ void _batchTests() {
         '\x1b[200~hello\x1b[201~',
         if (framed) '\x1b[200~?\x1b[201~' else '?',
       ]);
-      await _disposeImeHarness(driver, harness);
     });
   }
 
   test('types keystrokes after an autocorrected word as plain input', () async {
     final driver = _ImeDriver(platform: TargetPlatform.android);
-    addTearDown(driver.dispose);
     final harness = await _createImeHarness(
       driver,
       initialTerminalOutput: '\x1b[?2004h',
@@ -8603,12 +7310,10 @@ void _batchTests() {
       'n',
       'i',
     ]);
-    await _disposeImeHarness(driver, harness);
   });
 
   test('a new batch restarts the framing window', () async {
     final driver = _ImeDriver(platform: TargetPlatform.android);
-    addTearDown(driver.dispose);
     final harness = await _createImeHarness(
       driver,
       initialTerminalOutput: '\x1b[?2004h',
@@ -8625,13 +7330,11 @@ void _batchTests() {
       '\x1b[200~ world\x1b[201~',
       '\x1b[200~?\x1b[201~',
     ]);
-    await _disposeImeHarness(driver, harness);
   });
 
   for (final reset in ['Return', 'toolbar key', 'connection']) {
     test('restores standalone shortcuts after $reset resets a batch', () async {
       final driver = _ImeDriver(platform: TargetPlatform.android);
-      addTearDown(driver.dispose);
       final harness = await _createImeHarness(
         driver,
         initialTerminalOutput: '\x1b[?2004h',
@@ -8653,7 +7356,6 @@ void _batchTests() {
       await driver.flush();
 
       expect(harness.terminalOutput, ['?']);
-      await _disposeImeHarness(driver, harness);
     });
   }
 
@@ -8681,7 +7383,6 @@ void _batchTests() {
       ' ${input.key.keyLabel}',
       () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
           initialTerminalOutput: '\x1b[?2004h',
@@ -8714,7 +7415,6 @@ void _batchTests() {
           input.output,
           '?',
         ]);
-        await _disposeImeHarness(driver, harness);
       },
     );
   }
@@ -8725,7 +7425,6 @@ void _batchTests() {
   ]) {
     test('ends framing on ${modifier.keyLabel}+V', () async {
       final driver = _ImeDriver(platform: TargetPlatform.android);
-      addTearDown(driver.dispose);
       var pasteCount = 0;
       final harness = await _createImeHarness(
         driver,
@@ -8743,14 +7442,12 @@ void _batchTests() {
 
       expect(pasteCount, 1);
       expect(harness.terminalOutput, ['\x1b[200~hello\x1b[201~', '?']);
-      await _disposeImeHarness(driver, harness);
     });
   }
 
   for (final repeat in [false, true]) {
     test('ends framing on raw Android Backspace, repeat: $repeat', () async {
       final driver = _ImeDriver(platform: TargetPlatform.android);
-      addTearDown(driver.dispose);
       final harness = await _createImeHarness(
         driver,
         initialTerminalOutput: '\x1b[?2004h',
@@ -8781,7 +7478,6 @@ void _batchTests() {
         if (repeat) '\x7f',
         '?',
       ]);
-      await _disposeImeHarness(driver, harness);
     });
   }
 
@@ -8790,7 +7486,6 @@ void _batchTests() {
       'ends framing before deferred iOS deletion reset, composing: $composing',
       () async {
         final driver = _ImeDriver(platform: TargetPlatform.iOS);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
           initialTerminalOutput: '\x1b[?2004h',
@@ -8809,28 +7504,12 @@ void _batchTests() {
           '\x7f',
           '?',
         ]);
-        await _disposeImeHarness(driver, harness);
       },
     );
   }
 
-  test('preserves control characters in IME input', () async {
-    final driver = _ImeDriver(platform: TargetPlatform.android);
-    addTearDown(driver.dispose);
-    final harness = await _createImeHarness(
-      driver,
-      initialTerminalOutput: '\x1b[?2004h',
-    );
-    driver.updateEditingValue(_batchEditingValue('a\tb'));
-    await driver.flush();
-
-    expect(harness.terminalOutput, ['a\tb']);
-    await _disposeImeHarness(driver, harness);
-  });
-
   test('keeps ordinary typing and unsupported batch input unchanged', () async {
     final driver = _ImeDriver(platform: TargetPlatform.android);
-    addTearDown(driver.dispose);
     final harness = await _createImeHarness(
       driver,
       initialTerminalOutput: '\x1b[?2004h',
@@ -8842,12 +7521,10 @@ void _batchTests() {
     await driver.flush();
 
     expect(harness.terminalOutput, ['h', 'ello', '\r']);
-    await _disposeImeHarness(driver, harness);
   });
 
   test('keeps modified text out of bracketed paste', () async {
     final driver = _ImeDriver(platform: TargetPlatform.android);
-    addTearDown(driver.dispose);
     var alt = false;
     final harness = await _createImeHarness(
       driver,
@@ -8861,12 +7538,10 @@ void _batchTests() {
     await driver.flush();
 
     expect(harness.terminalOutput, ['\x1b[200~hello\x1b[201~', '\x1b. ']);
-    await _disposeImeHarness(driver, harness);
   });
 
   test('stops framing when the application disables bracketed paste', () async {
     final driver = _ImeDriver(platform: TargetPlatform.android);
-    addTearDown(driver.dispose);
     final harness = await _createImeHarness(
       driver,
       initialTerminalOutput: '\x1b[?2004h',
@@ -8880,12 +7555,10 @@ void _batchTests() {
     await driver.flush();
 
     expect(harness.terminalOutput, ['\x1b[200~hello\x1b[201~', '?', '\r']);
-    await _disposeImeHarness(driver, harness);
   });
 
   test('keeps Shift Return separate from a committed batch', () async {
     final driver = _ImeDriver(platform: TargetPlatform.android);
-    addTearDown(driver.dispose);
     var shift = true;
     final harness = await _createImeHarness(
       driver,
@@ -8907,7 +7580,6 @@ void _batchTests() {
       '\x1b[13;2u',
     ]);
     expect(shift, isFalse);
-    await _disposeImeHarness(driver, harness);
   });
 }
 
@@ -8931,7 +7603,6 @@ void _dictationTests() {
         "${'commits dictation with ${prefix.length} delete markers exactly once'} (${platform.name})",
         () async {
           final driver = _ImeDriver(platform: platform);
-          addTearDown(driver.dispose);
           final harness = await _createImeHarness(driver);
           const phrase = 'Please explain this code.';
 
@@ -8961,8 +7632,6 @@ void _dictationTests() {
           );
           await driver.flush();
           expect(harness.terminalOutput.join(), phrase);
-
-          await _disposeImeHarness(driver, harness);
         },
       );
     }
@@ -8973,7 +7642,6 @@ void _dictationTests() {
       "${'replaces dictated text when the IME replaces the whole buffer'} (${platform.name})",
       () async {
         final driver = _ImeDriver(platform: platform);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         for (final phrase in [
           'Explain the coat.',
@@ -8987,8 +7655,6 @@ void _dictationTests() {
             cursorOffset: phrase.characters.length,
           ));
         }
-
-        await _disposeImeHarness(driver, harness);
       },
     );
   }
@@ -8998,7 +7664,6 @@ void _dictationTests() {
       "${'Enter commits dictation that replaced the delete markers'} (${platform.name})",
       () async {
         final driver = _ImeDriver(platform: platform);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         const phrase = 'Explain this code';
         driver.updateEditingValue(
@@ -9009,8 +7674,6 @@ void _dictationTests() {
         await driver.receiveAction(TextInputAction.newline);
         await driver.flush();
         expect(harness.terminalOutput.join(), '$phrase\r');
-
-        await _disposeImeHarness(driver, harness);
       },
     );
   }
@@ -9020,7 +7683,6 @@ void _dictationTests() {
       "${'reviews a marker-free dictation commit before sending it'} (${platform.name})",
       () async {
         final driver = _ImeDriver(platform: platform);
-        addTearDown(driver.dispose);
         var reviewCount = 0;
         const command = 'echo \x07(id)';
         final harness = await _createImeHarness(
@@ -9036,7 +7698,6 @@ void _dictationTests() {
 
         expect(reviewCount, 1);
         expect(harness.terminalOutput, isEmpty);
-        await _disposeImeHarness(driver, harness);
       },
     );
   }
@@ -9046,7 +7707,6 @@ void _dictationTests() {
       'iOS dictation ${preservesBackspaceBuffer ? 'preserves' : 'replaces'} the backspace buffer',
       () async {
         final driver = _ImeDriver(platform: TargetPlatform.iOS);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(driver);
         driver.updateEditingValue(
           _dictationDictationValue('${_dictationMarker}x'),
@@ -9087,8 +7747,6 @@ void _dictationTests() {
         );
         await driver.flush();
         expect(terminalTextFromEvents(harness.terminalOutput), shortened);
-
-        await _disposeImeHarness(driver, harness);
       },
     );
   }
@@ -9121,7 +7779,6 @@ void _unicodeTests() {
     ]) {
       test(testCase.name, () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
         final harness = await _createImeHarness(
           driver,
           initialEditingValue: testCase.initialEditingValue,
@@ -9134,7 +7791,6 @@ void _unicodeTests() {
         );
         await driver.flush();
         expect(harness.terminalOutput.join(), testCase.expectedOutput);
-        await _disposeImeHarness(driver, harness);
       });
     }
 
@@ -9142,20 +7798,14 @@ void _unicodeTests() {
       'does not review a single emoji insertion as suspicious paste',
       () async {
         final driver = _ImeDriver(platform: TargetPlatform.android);
-        addTearDown(driver.dispose);
-        final terminalOutput = <String>[];
-        final terminal = Terminal(onOutput: terminalOutput.add);
         final reviews = <TerminalCommandReview>[];
-
-        await driver.attach(
-          terminal: terminal,
+        final harness = await _createImeHarness(
+          driver,
           onReviewInsertedText: (review) async {
             reviews.add(review);
             return true;
           },
         );
-
-        await driver.flush();
 
         driver.engine.updateEditingValue(
           const TextEditingValue(
@@ -9167,7 +7817,7 @@ void _unicodeTests() {
         await driver.flush();
 
         expect(reviews, isEmpty);
-        expect(terminalOutput.join(), '👍');
+        expect(harness.terminalOutput.join(), '👍');
       },
     );
   });
@@ -9175,8 +7825,12 @@ void _unicodeTests() {
 
 /// Drives the editing boundary without a binding, widget tree or input channel.
 class _ImeDriver {
-  _ImeDriver({required this.platform});
-  TargetPlatform platform;
+  /// Stops the driver at the end of the test.
+  _ImeDriver({required this.platform}) {
+    addTearDown(dispose);
+  }
+
+  final TargetPlatform platform;
   final FakeAsync _timers = FakeAsync();
   final List<TerminalImeEngine> _engines = [];
   final log = <MethodCall>[];
@@ -9189,7 +7843,6 @@ class _ImeDriver {
     required Terminal terminal,
     bool readOnly = false,
     bool sensitiveInput = false,
-    Brightness keyboardAppearance = Brightness.dark,
     VoidCallback? onUserInput,
     TerminalTextInputReviewCallback? onReviewInsertedText,
     TerminalTextInputReviewTextBuilder? buildReviewTextForInsertedText,
@@ -9206,7 +7859,6 @@ class _ImeDriver {
         platform: platform,
         readOnly: readOnly,
         sensitiveInput: sensitiveInput,
-        keyboardAppearance: keyboardAppearance,
       ),
       now: () => clock?.call() ?? DateTime(2026).add(_timers.elapsed),
       schedule: (duration, callback) =>
@@ -9286,7 +7938,6 @@ class _ImeController {
   _ImeController(this.driver);
   final _ImeDriver driver;
   void clearImeBuffer() => driver.engine.clearImeBufferForFreshInput();
-  void resetImeCompletions() => driver.engine.resetImeCompletions();
   void handleExternalTerminalOutput() =>
       driver.engine.handleExternalTerminalOutput();
   void debugHandleAndroidImeKey(TerminalKey key, TerminalKeyEventType type) {
@@ -9297,8 +7948,6 @@ class _ImeController {
           ?.call(),
     );
   }
-
-  void dispose() {}
 }
 
 typedef _ImeHarness = ({
@@ -9307,11 +7956,38 @@ typedef _ImeHarness = ({
   _ImeController controller,
 });
 
+/// An IME that sent "pi" before the shell completed the command itself.
+Future<(_ImeDriver, _ImeHarness)> _afterShellCompletion(
+  TargetPlatform platform,
+) async {
+  final driver = _ImeDriver(platform: platform);
+  final harness = await _createImeHarness(
+    driver,
+    initialEditingValue: editingValue('pi', selectionOffset: 2),
+  );
+  driver.engine.resetAfterShellCompletion();
+  harness.terminalOutput.clear();
+  return (driver, harness);
+}
+
+/// Sends the newline action while the keyboard still composes [command].
+Future<void> _enterWhileComposing(_ImeDriver driver, String command) async {
+  driver.updateEditingValue(
+    editingValue(
+      command,
+      selectionOffset: command.length,
+      composing: TextRange(start: 0, end: command.length),
+    ),
+  );
+  await driver.flush();
+  driver.engine.performAction(TextInputAction.newline);
+  await driver.flush();
+}
+
 Future<_ImeHarness> _createImeHarness(
   _ImeDriver driver, {
   TextEditingValue? initialEditingValue,
   String? initialTerminalOutput,
-  bool readOnly = false,
   bool sensitiveInput = false,
   FutureOr<void> Function()? onPasteText,
   TerminalTextInputReviewCallback? onReviewInsertedText,
@@ -9334,7 +8010,6 @@ Future<_ImeHarness> _createImeHarness(
   driver.onPasteText = onPasteText;
   await driver.attach(
     terminal: terminal,
-    readOnly: readOnly,
     sensitiveInput: sensitiveInput,
     onReviewInsertedText: onReviewInsertedText,
     resolveTextBeforeCursor: resolveTextBeforeCursor,
@@ -9355,11 +8030,6 @@ Future<_ImeHarness> _createImeHarness(
   );
 }
 
-Future<void> _disposeImeHarness(_ImeDriver driver, _ImeHarness harness) async {
-  driver.engine.dispose();
-  await driver.flush();
-}
-
 Future<void> _expectRecordedTextFieldSequence(
   _ImeDriver driver, {
   required List<TextEditingValue> sequence,
@@ -9368,18 +8038,18 @@ Future<void> _expectRecordedTextFieldSequence(
   await _createImeHarness(driver);
   driver.log.clear();
   for (final value in sequence) {
-    driver.updateEditingValue(_terminalEditingValueFromUserValue(value));
+    driver.updateEditingValue(terminalEditingValueFromUserValue(value));
     await driver.flush();
   }
   // TextField accepts these platform values unchanged. Four widget tests keep
   // the live TextField contract; the generated matrix uses its explicit value.
   expect(
-    _loggedTerminalClientState(driver.engine.editingValue),
-    _loggedStateFromTextEditingValue(sequence.last),
+    loggedTerminalClientState(driver.engine.editingValue),
+    loggedStateFromTextEditingValue(sequence.last),
   );
   if (expectedTerminalEchoCount != null) {
     expect(
-      _setEditingStateStates(driver.log, stripTerminalMarker: true),
+      setEditingStateStates(driver.log, stripTerminalMarker: true),
       hasLength(expectedTerminalEchoCount),
     );
   }

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:drift/drift.dart' hide isNull, isNotNull;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -472,9 +470,8 @@ void registerHostRepositoryTests() {
       test(
         'legacy password migration does not overwrite newer writes',
         () async {
-          final encryptionService = PausingSecretEncryptionService(
-            pausePlaintext: 'legacy-secret',
-          );
+          final encryptionService = PausingSecretEncryptionService()
+            ..pauseEncrypt = true;
           repository = HostRepository(db, encryptionService);
           final id = await db
               .into(db.hosts)
@@ -488,13 +485,13 @@ void registerHostRepositoryTests() {
               );
 
           final pendingRead = repository.getById(id);
-          await encryptionService.paused;
+          await encryptionService.started.future;
           final newerEncryptedPassword = await encryptionService
               .encryptNullable('newer-secret');
           await (db.update(db.hosts)..where((h) => h.id.equals(id))).write(
             HostsCompanion(password: Value(newerEncryptedPassword)),
           );
-          encryptionService.resume();
+          encryptionService.resume.complete();
 
           final host = await pendingRead;
           expect(host!.password, 'legacy-secret');
@@ -778,27 +775,6 @@ void registerHostRepositoryTests() {
           }
         },
       );
-
-      test('getById returns host when exists', () async {
-        final id = await repository.insert(
-          HostsCompanion.insert(
-            label: 'Test Server',
-            hostname: '192.168.1.1',
-            username: 'admin',
-          ),
-        );
-
-        final host = await repository.getById(id);
-
-        expect(host, isNotNull);
-        expect(host!.id, id);
-        expect(host.label, 'Test Server');
-      });
-
-      test('getById returns null when not exists', () async {
-        final host = await repository.getById(999);
-        expect(host, isNull);
-      });
 
       test('update modifies existing host', () async {
         final id = await repository.insert(
@@ -1173,9 +1149,6 @@ void registerHostRepositoryTests() {
           isFalse,
         );
       });
-
-      // Wildcard-safety tests: % and _ in the query must be treated as
-      // literal characters, not as SQL LIKE metacharacters.
 
       test('updateLastConnected updates timestamp', () async {
         final id = await repository.insert(

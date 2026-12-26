@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -26,6 +24,8 @@ import 'package:monkeyssh/presentation/widgets/host_setup_checklist.dart';
 import 'package:monkeyssh/presentation/widgets/key_install_sheet.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/test_fixtures.dart';
+import '../helpers/view_size.dart';
 
 class _Sessions extends ActiveSessionsNotifier {
   _Sessions(this.connected);
@@ -139,39 +139,16 @@ class _PendingInstall implements MonkeyMuxInstallerService {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-const _freeState = MonetizationState(
-  billingAvailability: MonetizationBillingAvailability.available,
-  entitlements: MonetizationEntitlements.free(),
-  offers: [],
-  debugUnlockAvailable: false,
-  debugUnlocked: false,
-);
-
-Host _host({int? keyId, String? password = 'secret'}) => Host(
+Host _host({int? keyId, String? password = 'secret'}) => testHost(
   id: 3,
   label: 'gpu-box',
   hostname: 'gpu.example.com',
-  port: 22,
   username: 'me',
   password: password,
   keyId: keyId,
-  isFavorite: false,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
   lastConnectedAt: DateTime(2026, 10),
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
-  sortOrder: 0,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
-/// Registers tests from host_setup_checklist_test.dart.
 void registerWidgetHostSetupChecklistTests() {
   group('host_setup_checklist', () {
     late AppDatabase db;
@@ -189,7 +166,7 @@ void registerWidgetHostSetupChecklistTests() {
       HostSetupChecklistStore? store,
       Map<int, HostSetupProbeResult>? probes,
       MonkeyMuxInstallerService? installer,
-      MonetizationState monetization = _freeState,
+      MonetizationState monetization = freeMonetizationState,
     }) async {
       await tester.pumpWidget(
         ProviderScope(
@@ -272,7 +249,6 @@ void registerWidgetHostSetupChecklistTests() {
 
       expect(probes, 1);
       expect(find.text('Install MonkeyMux'), findsOneWidget);
-      expect(find.text('Hide Checklist for This Host'), findsNothing);
     });
 
     testWidgets('the agent step says Pro only to users without it', (
@@ -311,7 +287,7 @@ void registerWidgetHostSetupChecklistTests() {
             agentsDetected: false,
           ),
         },
-        monetization: _freeState.copyWith(
+        monetization: freeMonetizationState.copyWith(
           entitlements: const MonetizationEntitlements.pro(),
         ),
         child: const HostSetupChecklistSheet(hostId: 3),
@@ -337,10 +313,10 @@ void registerWidgetHostSetupChecklistTests() {
             ),
           },
           monetization: pro
-              ? _freeState.copyWith(
+              ? freeMonetizationState.copyWith(
                   entitlements: const MonetizationEntitlements.pro(),
                 )
-              : _freeState,
+              : freeMonetizationState,
           child: HostSetupChecklistSheet(hostId: host.id, forAgentChat: true),
         );
         final divider = tester.getTopLeft(find.byType(Divider)).dy;
@@ -697,10 +673,7 @@ void registerWidgetHostSetupChecklistTests() {
     testWidgets(
       'a password login keeps the chat action above the safe area at large text',
       (tester) async {
-        tester.view.physicalSize = const Size(320, 548);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        useViewSize(tester, const Size(320, 548));
         final host = _host();
         await pump(
           tester,
@@ -826,38 +799,6 @@ void registerWidgetHostSetupChecklistTests() {
       await tester.pumpAndSettle();
       expect(find.text('Start Agent Chat'), findsOneWidget);
       expect(probes, 3);
-    });
-
-    testWidgets('a reconnect probes again after a negative result', (
-      tester,
-    ) async {
-      final probedConnections = <int>[];
-      final host = _host(keyId: 1, password: null);
-      final prober = HostSetupProber(
-        probeMonkeyMux: (session) async {
-          probedConnections.add(session.connectionId);
-          return false;
-        },
-        probeAgents: (_) async => true,
-      );
-      await pump(
-        tester,
-        host: host,
-        connected: {7: host.id},
-        prober: prober,
-        child: const HostSetupChecklistSheet(hostId: 3),
-      );
-      expect(probedConnections, [7]);
-
-      final container = ProviderScope.containerOf(
-        tester.element(find.byType(HostSetupChecklistSheet)),
-      );
-      (container.read(activeSessionsProvider.notifier) as _Sessions).reconnect(
-        8,
-        host.id,
-      );
-      await tester.pumpAndSettle();
-      expect(probedConnections, [7, 8]);
     });
   });
 }

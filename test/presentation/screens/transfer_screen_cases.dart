@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:cross_file/cross_file.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -15,8 +14,7 @@ import 'package:monkeyssh/presentation/widgets/file_picker_helpers.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../helpers/mocks.dart';
-
-class _MockXFile extends Mock implements XFile {}
+import '../../helpers/test_fixtures.dart' show TestAuthStateNotifier;
 
 class _TransferFilePicker extends FilePickerPlatform {
   PlatformFile? selectedFile;
@@ -59,12 +57,6 @@ class _TransferFilePicker extends FilePickerPlatform {
   }) => save!(bytes);
 }
 
-class _UnlockedAuthStateNotifier extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unlocked;
-}
-
-/// Registers tests from transfer_screen_test.dart.
 void registerPresentationScreensTransferScreenTests() {
   group('transfer_screen', () {
     late MockAuthService authService;
@@ -74,15 +66,26 @@ void registerPresentationScreensTransferScreenTests() {
     setUp(() {
       authService = MockAuthService();
       container = ProviderContainer(
-        overrides: [
-          authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
-        ],
+        overrides: [authStateProvider.overrideWith(TestAuthStateNotifier.new)],
       );
     });
 
     tearDown(() {
       container.dispose();
     });
+
+    Future<void> build(WidgetTester tester) => tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (buildContext) {
+              context = buildContext;
+              return const SizedBox();
+            },
+          ),
+        ),
+      ),
+    );
 
     group('transfer file IO', () {
       late _TransferFilePicker picker;
@@ -100,19 +103,6 @@ void registerPresentationScreensTransferScreenTests() {
           buildSignature: '',
         );
       });
-
-      Future<void> build(WidgetTester tester) => tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Builder(
-              builder: (buildContext) {
-                context = buildContext;
-                return const SizedBox();
-              },
-            ),
-          ),
-        ),
-      );
 
       testWidgets('imports a single memory file and permits cancellation', (
         tester,
@@ -141,7 +131,7 @@ void registerPresentationScreensTransferScreenTests() {
           tester,
         ) async {
           await build(tester);
-          final file = _MockXFile();
+          final file = MockXFile();
           var cancelled = false;
           var chunksRead = 0;
           when(file.openRead).thenAnswer(
@@ -355,18 +345,7 @@ void registerPresentationScreensTransferScreenTests() {
       testWidgets(
         'discloses enabled agent handoff and workspace orchestrator with warning',
         (tester) async {
-          await tester.pumpWidget(
-            MaterialApp(
-              home: Scaffold(
-                body: Builder(
-                  builder: (buildContext) {
-                    context = buildContext;
-                    return const SizedBox();
-                  },
-                ),
-              ),
-            ),
-          );
+          await build(tester);
 
           final payload = TransferPayload(
             type: TransferPayloadType.host,
@@ -406,18 +385,7 @@ void registerPresentationScreensTransferScreenTests() {
       testWidgets(
         'omits remote automation disclosure when host flags are disabled',
         (tester) async {
-          await tester.pumpWidget(
-            MaterialApp(
-              home: Scaffold(
-                body: Builder(
-                  builder: (buildContext) {
-                    context = buildContext;
-                    return const SizedBox();
-                  },
-                ),
-              ),
-            ),
-          );
+          await build(tester);
 
           final payload = TransferPayload(
             type: TransferPayloadType.host,

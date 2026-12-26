@@ -5,7 +5,6 @@ import 'package:monkeyssh/domain/models/acp_updates.dart';
 AcpToolCallUpdate _tool(Map<String, Object?> json) =>
     AcpToolCallUpdate.fromJson(<String, Object?>{'toolCallId': 't', ...json});
 
-/// Registers tests from acp_tool_subject_test.dart.
 void registerDomainModelsAcpToolSubjectTests() {
   group('acp_tool_subject', () {
     test('prefers a command in raw input', () {

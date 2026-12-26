@@ -399,41 +399,28 @@ void main() {
     });
 
     test('returns null while active, alerted, showing progress, or native', () {
-      expect(
-        evaluateTerminalWindowOutdatedRestart(
-          window: _terminalWindow(idleSeconds: 5),
-          installedVersion: '2.1.55',
-        ),
-        isNull,
-      );
-      expect(
-        evaluateTerminalWindowOutdatedRestart(
-          window: _terminalWindow(flags: '#'),
-          installedVersion: '2.1.55',
-        ),
-        isNull,
-      );
-      expect(
-        evaluateTerminalWindowOutdatedRestart(
-          window: _terminalWindow(
-            terminalProgress: const TerminalProgress(
-              state: TerminalProgressState.indeterminate,
-            ),
+      for (final window in [
+        _terminalWindow(idleSeconds: 5),
+        _terminalWindow(flags: '#'),
+        _terminalWindow(
+          terminalProgress: const TerminalProgress(
+            state: TerminalProgressState.indeterminate,
           ),
-          installedVersion: '2.1.55',
         ),
-        isNull,
-      );
-      expect(
-        evaluateTerminalWindowOutdatedRestart(
-          window: _terminalWindow(
-            nativeAcpBridgeId: '0123456789abcdef0123456789abcdef',
-            nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
+        _terminalWindow(
+          nativeAcpBridgeId: '0123456789abcdef0123456789abcdef',
+          nativeAcpProviderId: AcpBuiltinProviderIds.claudeAgent,
+        ),
+      ]) {
+        expect(
+          evaluateTerminalWindowOutdatedRestart(
+            window: window,
+            installedVersion: '2.1.55',
           ),
-          installedVersion: '2.1.55',
-        ),
-        isNull,
-      );
+          isNull,
+          reason: '$window',
+        );
+      }
     });
 
     test('requires confirmed live-agent identity and rejects shell panes retaining agent names or metadata', () {
@@ -663,164 +650,65 @@ void main() {
 
   group('resolveTerminalAgentLaunchProfile and profile-aware restart', () {
     test('extracts explicit profiles for Hermes and OpenClaw and withholds ambiguous launches', () {
-      expect(
-        resolveTerminalAgentLaunchProfile(AgentLaunchTool.claudeCode, null),
-        (determinable: true, launchProfile: null),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          'hermes --profile work --resume 20250305_091523_a1b2',
-        ),
-        (determinable: true, launchProfile: 'work'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          'hermes -p work --resume 20250305_091523_a1b2',
-        ),
-        (determinable: true, launchProfile: 'work'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          'hermes --profile=work --resume 20250305_091523_a1b2',
-        ),
-        (determinable: true, launchProfile: 'work'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
+      const hermes = AgentLaunchTool.hermes;
+      const openclaw = AgentLaunchTool.openclaw;
+      for (final (tool, command, profile) in const [
+        (AgentLaunchTool.claudeCode, null, null),
+        (hermes, 'hermes --profile work --resume 20250305_091523_a1b2', 'work'),
+        (hermes, 'hermes -p work --resume 20250305_091523_a1b2', 'work'),
+        (hermes, 'hermes --profile=work --resume 20250305_091523_a1b2', 'work'),
+        (
+          hermes,
           '"hermes --profile \'work & team\' --resume 20250305_091523_a1b2"',
+          'work & team',
         ),
-        (determinable: true, launchProfile: 'work & team'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
+        (
+          hermes,
           "cd '/srv/app' && /opt/homebrew/bin/hermes --profile default --resume sess-1",
+          'default',
         ),
-        (determinable: true, launchProfile: 'default'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
+        (
+          hermes,
           r'"cd \"\$HOME/app\" && hermes --profile work --resume sess-1"',
+          'work',
         ),
-        (determinable: true, launchProfile: 'work'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          r"hermes --profile '$TEAM' --resume sess-1",
-        ),
-        (determinable: true, launchProfile: r'$TEAM'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          r'''hermes --profile='$TEAM' --resume sess-1''',
-        ),
-        (determinable: true, launchProfile: r'$TEAM'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          r'hermes --profile "\$TEAM" --resume sess-1',
-        ),
-        (determinable: true, launchProfile: r'$TEAM'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          r'hermes --profile="\$TEAM" --resume sess-1',
-        ),
-        (determinable: true, launchProfile: r'$TEAM'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          r'hermes --profile \$TEAM --resume sess-1',
-        ),
-        (determinable: true, launchProfile: r'$TEAM'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          r'"hermes --profile \"\\\$TEAM\" --resume sess-1"',
-        ),
-        (determinable: true, launchProfile: r'$TEAM'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          r'''"hermes --profile '\$TEAM' --resume sess-1"''',
-        ),
-        (determinable: true, launchProfile: r'$TEAM'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          'hermes --resume sess-1',
-        ),
-        (determinable: false, launchProfile: null),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          'hermes --profile default --resume sess-1',
-        ),
-        (determinable: true, launchProfile: 'default'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
-          'hermes -p default --resume sess-1',
-        ),
-        (determinable: true, launchProfile: 'default'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.openclaw,
-          'openclaw --profile ops tui --session main',
-        ),
-        (determinable: true, launchProfile: 'ops'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
+        (hermes, r"hermes --profile '$TEAM' --resume sess-1", r'$TEAM'),
+        (hermes, r'''hermes --profile='$TEAM' --resume sess-1''', r'$TEAM'),
+        (hermes, r'hermes --profile "\$TEAM" --resume sess-1', r'$TEAM'),
+        (hermes, r'hermes --profile="\$TEAM" --resume sess-1', r'$TEAM'),
+        (hermes, r'hermes --profile \$TEAM --resume sess-1', r'$TEAM'),
+        (hermes, r'"hermes --profile \"\\\$TEAM\" --resume sess-1"', r'$TEAM'),
+        (hermes, r'''"hermes --profile '\$TEAM' --resume sess-1"''', r'$TEAM'),
+        (hermes, 'hermes --profile default --resume sess-1', 'default'),
+        (hermes, 'hermes -p default --resume sess-1', 'default'),
+        (openclaw, 'openclaw --profile ops tui --session main', 'ops'),
+        (
+          hermes,
           'hermes --profile work\u00a0team --resume sess-1',
+          'work\u00a0team',
         ),
-        (determinable: true, launchProfile: 'work\u00a0team'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
+        (
+          hermes,
           'hermes --profile=work\u00a0team --resume sess-1',
+          'work\u00a0team',
         ),
-        (determinable: true, launchProfile: 'work\u00a0team'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.hermes,
+        (
+          hermes,
           'hermes --profile work\u2003team --resume sess-1',
+          'work\u2003team',
         ),
-        (determinable: true, launchProfile: 'work\u2003team'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.openclaw,
+        (
+          openclaw,
           'openclaw --profile ops\u00a0team tui --session main',
+          'ops\u00a0team',
         ),
-        (determinable: true, launchProfile: 'ops\u00a0team'),
-      );
-      expect(
-        resolveTerminalAgentLaunchProfile(
-          AgentLaunchTool.openclaw,
-          'openclaw tui --session main',
-        ),
-        (determinable: true, launchProfile: null),
-      );
+        (openclaw, 'openclaw tui --session main', null),
+      ]) {
+        expect(resolveTerminalAgentLaunchProfile(tool, command), (
+          determinable: true,
+          launchProfile: profile,
+        ), reason: 'paneStartCommand: $command');
+      }
 
       for (final ambiguous in [
         null,

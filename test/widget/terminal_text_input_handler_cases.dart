@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -18,187 +16,10 @@ import '../helpers/terminal_input_helpers.dart';
 const _deleteDetectionMarker = '\u200B\u200B';
 const _terminalShiftEnterNewlineInput = '\n';
 
-typedef _LoggedEditingState = ({
-  String text,
-  int selectionBase,
-  int selectionExtent,
-  int composingBase,
-  int composingExtent,
-});
-
 typedef _ComparisonResult = ({
-  _LoggedEditingState finalState,
-  List<_LoggedEditingState> echoedStates,
+  LoggedEditingState finalState,
+  List<LoggedEditingState> echoedStates,
 });
-
-TextEditingValue _editingValue(
-  String userText, {
-  required int selectionOffset,
-  TextRange composing = TextRange.empty,
-}) => TextEditingValue(
-  text: '$_deleteDetectionMarker$userText',
-  selection: TextSelection.collapsed(
-    offset: _deleteDetectionMarker.length + selectionOffset,
-  ),
-  composing: composing == TextRange.empty
-      ? TextRange.empty
-      : TextRange(
-          start: _deleteDetectionMarker.length + composing.start,
-          end: _deleteDetectionMarker.length + composing.end,
-        ),
-);
-
-String _terminalKeyOutput(
-  TerminalKey key, {
-  bool shift = false,
-  bool alt = false,
-  bool ctrl = false,
-}) {
-  final output = <String>[];
-  Terminal(onOutput: output.add)
-      .keyInput(key, shift: shift, alt: alt, ctrl: ctrl);
-  return output.join();
-}
-
-int _normalizeOffsetToUserSpace(int offset, int prefixLength, int maxLength) {
-  if (offset < 0) {
-    return offset;
-  }
-  final normalized = offset - prefixLength;
-  if (normalized < 0) {
-    return 0;
-  }
-  if (normalized > maxLength) {
-    return maxLength;
-  }
-  return normalized;
-}
-
-_LoggedEditingState _loggedStateFromTextEditingValue(TextEditingValue value) =>
-    (
-      text: value.text,
-      selectionBase: value.selection.baseOffset,
-      selectionExtent: value.selection.extentOffset,
-      composingBase: value.composing.start,
-      composingExtent: value.composing.end,
-    );
-
-TextEditingValue _terminalEditingValueFromUserValue(TextEditingValue value) {
-  const prefixLength = _deleteDetectionMarker.length;
-  final selection = value.selection.isValid
-      ? TextSelection(
-          baseOffset: prefixLength + value.selection.baseOffset,
-          extentOffset: prefixLength + value.selection.extentOffset,
-          affinity: value.selection.affinity,
-          isDirectional: value.selection.isDirectional,
-        )
-      : value.selection;
-  final composing = value.composing.isValid && !value.composing.isCollapsed
-      ? TextRange(
-          start: prefixLength + value.composing.start,
-          end: prefixLength + value.composing.end,
-        )
-      : value.composing;
-  return TextEditingValue(
-    text: '$_deleteDetectionMarker${value.text}',
-    selection: selection,
-    composing: composing,
-  );
-}
-
-_LoggedEditingState _loggedStateFromSetEditingStateCall(
-  MethodCall call, {
-  bool stripTerminalMarker = false,
-}) {
-  final arguments = call.arguments as Map<dynamic, dynamic>;
-  var text = arguments['text'] as String? ?? '';
-  var selectionBase = arguments['selectionBase'] as int? ?? -1;
-  var selectionExtent = arguments['selectionExtent'] as int? ?? -1;
-  var composingBase = arguments['composingBase'] as int? ?? -1;
-  var composingExtent = arguments['composingExtent'] as int? ?? -1;
-
-  if (stripTerminalMarker && text.startsWith(_deleteDetectionMarker)) {
-    const prefixLength = _deleteDetectionMarker.length;
-    text = text.substring(prefixLength);
-    selectionBase = _normalizeOffsetToUserSpace(
-      selectionBase,
-      prefixLength,
-      text.length,
-    );
-    selectionExtent = _normalizeOffsetToUserSpace(
-      selectionExtent,
-      prefixLength,
-      text.length,
-    );
-    if (composingBase >= 0) {
-      composingBase = _normalizeOffsetToUserSpace(
-        composingBase,
-        prefixLength,
-        text.length,
-      );
-      composingExtent = _normalizeOffsetToUserSpace(
-        composingExtent,
-        prefixLength,
-        text.length,
-      );
-    }
-  }
-
-  return (
-    text: text,
-    selectionBase: selectionBase,
-    selectionExtent: selectionExtent,
-    composingBase: composingBase,
-    composingExtent: composingExtent,
-  );
-}
-
-List<_LoggedEditingState> _setEditingStateStates(
-  Iterable<MethodCall> log, {
-  bool stripTerminalMarker = false,
-}) => log
-    .where((call) => call.method == 'TextInput.setEditingState')
-    .map(
-      (call) => _loggedStateFromSetEditingStateCall(
-        call,
-        stripTerminalMarker: stripTerminalMarker,
-      ),
-    )
-    .toList(growable: false);
-
-_LoggedEditingState _loggedTerminalClientState(TextEditingValue value) {
-  const prefixLength = _deleteDetectionMarker.length;
-  final text = value.text.startsWith(_deleteDetectionMarker)
-      ? value.text.substring(prefixLength)
-      : value.text;
-  return (
-    text: text,
-    selectionBase: _normalizeOffsetToUserSpace(
-      value.selection.baseOffset,
-      prefixLength,
-      text.length,
-    ),
-    selectionExtent: _normalizeOffsetToUserSpace(
-      value.selection.extentOffset,
-      prefixLength,
-      text.length,
-    ),
-    composingBase: value.composing.isValid && !value.composing.isCollapsed
-        ? _normalizeOffsetToUserSpace(
-            value.composing.start,
-            prefixLength,
-            text.length,
-          )
-        : -1,
-    composingExtent: value.composing.isValid && !value.composing.isCollapsed
-        ? _normalizeOffsetToUserSpace(
-            value.composing.end,
-            prefixLength,
-            text.length,
-          )
-        : -1,
-  );
-}
 
 Future<_ComparisonResult> _runTextFieldSequence(
   WidgetTester tester,
@@ -225,8 +46,8 @@ Future<_ComparisonResult> _runTextFieldSequence(
   }
 
   final result = (
-    finalState: _loggedStateFromTextEditingValue(controller.value),
-    echoedStates: _setEditingStateStates(tester.testTextInput.log),
+    finalState: loggedStateFromTextEditingValue(controller.value),
+    echoedStates: setEditingStateStates(tester.testTextInput.log),
   );
 
   await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
@@ -240,58 +61,82 @@ Future<_ComparisonResult> _runTerminalSequence(
   WidgetTester tester,
   List<TextEditingValue> userValues,
 ) async {
-  final terminal = Terminal();
-  final focusNode = FocusNode();
-
-  await tester.pumpWidget(
-    MaterialApp(
-      home: Scaffold(
-        body: TerminalTextInputHandler(
-          terminal: terminal,
-          focusNode: focusNode,
-          child: Focus(focusNode: focusNode, child: const SizedBox.expand()),
-        ),
-      ),
-    ),
+  final harness = await pumpTerminalInputHarness(
+    tester,
+    attachController: false,
   );
-
-  focusNode.requestFocus();
-  await tester.pump();
   tester.testTextInput.log.clear();
 
   for (final value in userValues) {
     tester.testTextInput.updateEditingValue(
-      _terminalEditingValueFromUserValue(value),
+      terminalEditingValueFromUserValue(value),
     );
     await tester.pump();
   }
 
-  final client =
-      tester.state(find.byType(TerminalTextInputHandler)) as TextInputClient;
+  final client = _terminalTextInputClient(tester);
   final result = (
-    finalState: _loggedTerminalClientState(client.currentTextEditingValue!),
-    echoedStates: _setEditingStateStates(
+    finalState: loggedTerminalClientState(client.currentTextEditingValue!),
+    echoedStates: setEditingStateStates(
       tester.testTextInput.log,
       stripTerminalMarker: true,
     ),
   );
 
-  await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
-  await tester.pump();
-  focusNode.dispose();
+  await disposeTerminalInputHarness(tester, harness);
   return result;
 }
 
 TextInputClient _terminalTextInputClient(WidgetTester tester) =>
     tester.state(find.byType(TerminalTextInputHandler)) as TextInputClient;
 
-Map<dynamic, dynamic> _textInputConfigurationFromCall(MethodCall call) {
-  final arguments = call.arguments;
-  if (call.method == 'TextInput.setClient') {
-    return (arguments as List<dynamic>)[1]! as Map<dynamic, dynamic>;
-  }
-  return arguments as Map<dynamic, dynamic>;
+Future<void> _commitText(WidgetTester tester, String text) async {
+  tester.testTextInput.updateEditingValue(
+    editingValue(text, selectionOffset: text.length),
+  );
+  await tester.pump();
 }
+
+/// Presses a key as [physical], which `tester.sendKeyDownEvent` would pick
+/// itself. Soft keyboards send physical keys of their own.
+void _keyDown(
+  LogicalKeyboardKey logical,
+  PhysicalKeyboardKey physical, {
+  String? character,
+}) => HardwareKeyboard.instance.handleKeyEvent(
+  KeyDownEvent(
+    logicalKey: logical,
+    physicalKey: physical,
+    character: character,
+    timeStamp: Duration.zero,
+  ),
+);
+
+/// Releases a key pressed with [_keyDown].
+void _keyUp(LogicalKeyboardKey logical, PhysicalKeyboardKey physical) =>
+    HardwareKeyboard.instance.handleKeyEvent(
+      KeyUpEvent(
+        logicalKey: logical,
+        physicalKey: physical,
+        timeStamp: Duration.zero,
+      ),
+    );
+
+/// Shows [terminal] in a handler whose state stays when the terminal changes.
+Widget _replaceableTerminalApp(
+  Terminal terminal,
+  FocusNode focusNode, {
+  TerminalTextInputReviewCallback? onReviewInsertedText,
+}) => MaterialApp(
+  home: Scaffold(
+    body: TerminalTextInputHandler(
+      terminal: terminal,
+      focusNode: focusNode,
+      onReviewInsertedText: onReviewInsertedText,
+      child: Focus(focusNode: focusNode, child: const SizedBox.expand()),
+    ),
+  ),
+);
 
 Map<dynamic, dynamic> _latestTextInputSetClientConfiguration(
   WidgetTester tester,
@@ -299,10 +144,9 @@ Map<dynamic, dynamic> _latestTextInputSetClientConfiguration(
   final call = tester.testTextInput.log.lastWhere(
     (call) => call.method == 'TextInput.setClient',
   );
-  return _textInputConfigurationFromCall(call);
+  return (call.arguments as List<dynamic>)[1]! as Map<dynamic, dynamic>;
 }
 
-/// Registers tests from terminal_text_input_handler_test.dart.
 void registerWidgetTerminalTextInputHandlerTests() {
   group('terminal_text_input_handler', () {
     for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
@@ -313,7 +157,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           (tester) async {
             final harness = await pumpTerminalInputHarness(
               tester,
-              initialEditingValue: _editingValue('pi', selectionOffset: 2),
+              initialEditingValue: editingValue('pi', selectionOffset: 2),
             );
             addTearDown(harness.controller.dispose);
 
@@ -339,11 +183,11 @@ void registerWidgetTerminalTextInputHandlerTests() {
 
             // Even an acknowledgment can precede an already queued old commit.
             tester.testTextInput.updateEditingValue(
-              _editingValue('', selectionOffset: 0),
+              editingValue('', selectionOffset: 0),
             );
             await tester.pump();
             tester.testTextInput.updateEditingValue(
-              _editingValue(
+              editingValue(
                 'pi',
                 selectionOffset: 2,
                 composing: const TextRange(start: 0, end: 2),
@@ -351,7 +195,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
             );
             await tester.pump(const Duration(seconds: 1));
             tester.testTextInput.updateEditingValue(
-              _editingValue(commit, selectionOffset: commit.length),
+              editingValue(commit, selectionOffset: commit.length),
             );
             await tester.pump();
             await tester.testTextInput.receiveAction(TextInputAction.done);
@@ -359,18 +203,18 @@ void registerWidgetTerminalTextInputHandlerTests() {
 
             expect(
               harness.terminalOutput.join(),
-              'pi${_terminalKeyOutput(TerminalKey.backspace)}'
-              '${_terminalKeyOutput(TerminalKey.backspace)}pi --help '
-              '${_terminalKeyOutput(TerminalKey.enter)}',
+              'pi${terminalKeyOutput(TerminalKey.backspace)}'
+              '${terminalKeyOutput(TerminalKey.backspace)}pi --help '
+              '${terminalKeyOutput(TerminalKey.enter)}',
             );
 
             // Retyping the same command after submission is still ordinary input.
             tester.testTextInput.updateEditingValue(
-              _editingValue('p', selectionOffset: 1),
+              editingValue('p', selectionOffset: 1),
             );
             await tester.pump();
             tester.testTextInput.updateEditingValue(
-              _editingValue('pi', selectionOffset: 2),
+              editingValue('pi', selectionOffset: 2),
             );
             await tester.pump();
             expect(harness.terminalOutput.join(), endsWith('\rpi'));
@@ -527,7 +371,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           final controller = harness.controller;
 
           tester.testTextInput.updateEditingValue(
-            _editingValue('echo ready', selectionOffset: 'echo ready'.length),
+            editingValue('echo ready', selectionOffset: 'echo ready'.length),
           );
           await tester.pump();
           await tester.testTextInput.receiveAction(TextInputAction.newline);
@@ -559,7 +403,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
           try {
             final harness = await pumpTerminalInputHarness(tester);
-            final backspaceOutput = _terminalKeyOutput(TerminalKey.backspace);
+            final backspaceOutput = terminalKeyOutput(TerminalKey.backspace);
             int backspaceCount() => harness.terminalOutput
                 .where((value) => value == backspaceOutput)
                 .length;
@@ -608,7 +452,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
         final harness = await pumpTerminalInputHarness(
           tester,
           attachController: false,
-          initialEditingValue: _editingValue(
+          initialEditingValue: editingValue(
             'echo teh world',
             selectionOffset: 'echo teh world'.length,
           ),
@@ -619,7 +463,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
         await tester.pump();
 
         tester.testTextInput.updateEditingValue(
-          _editingValue('echo teh world', selectionOffset: 'echo teh '.length),
+          editingValue('echo teh world', selectionOffset: 'echo teh '.length),
         );
         await tester.pump();
 
@@ -633,10 +477,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
         );
         expect(
           _terminalTextInputClient(tester).currentTextEditingValue,
-          const TextEditingValue(
-            text: _deleteDetectionMarker,
-            selection: TextSelection.collapsed(offset: 2),
-          ),
+          editingValue('', selectionOffset: 0),
         );
 
         await disposeTerminalInputHarness(tester, harness);
@@ -648,7 +489,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           final harness = await pumpTerminalInputHarness(
             tester,
             attachController: false,
-            initialEditingValue: _editingValue(
+            initialEditingValue: editingValue(
               'echo teh world',
               selectionOffset: 'echo teh world'.length,
             ),
@@ -659,12 +500,12 @@ void registerWidgetTerminalTextInputHandlerTests() {
           await tester.pump();
 
           tester.testTextInput.updateEditingValue(
-            _editingValue('echo teh world', selectionOffset: 'echo '.length),
+            editingValue('echo teh world', selectionOffset: 'echo '.length),
           );
           await tester.pump();
 
           tester.testTextInput.updateEditingValue(
-            _editingValue('X', selectionOffset: 1),
+            editingValue('X', selectionOffset: 1),
           );
           await tester.pump();
 
@@ -687,7 +528,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           final harness = await pumpTerminalInputHarness(
             tester,
             attachController: false,
-            initialEditingValue: _editingValue(
+            initialEditingValue: editingValue(
               'echo teh world',
               selectionOffset: 'echo teh world'.length,
             ),
@@ -708,7 +549,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           await tester.pump();
 
           tester.testTextInput.updateEditingValue(
-            _editingValue('echo the world', selectionOffset: 'echo '.length),
+            editingValue('echo the world', selectionOffset: 'echo '.length),
           );
           await tester.pump();
 
@@ -722,10 +563,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           );
           expect(
             _terminalTextInputClient(tester).currentTextEditingValue,
-            const TextEditingValue(
-              text: _deleteDetectionMarker,
-              selection: TextSelection.collapsed(offset: 2),
-            ),
+            editingValue('', selectionOffset: 0),
           );
 
           await disposeTerminalInputHarness(tester, harness);
@@ -739,29 +577,23 @@ void registerWidgetTerminalTextInputHandlerTests() {
         final writes = <(String, bool)>[];
         harness.terminal.onOutput = (data) =>
             writes.add((data, isWritingKeyboardSpace));
-        Future<void> commit(String text) async {
-          tester.testTextInput.updateEditingValue(
-            _editingValue(text, selectionOffset: text.length),
-          );
-          await tester.pump();
-        }
 
-        await commit('ok.');
+        await _commitText(tester, 'ok.');
         // A Space key's space is typed, even right before Enter.
         await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
-        await commit('ok. ');
+        await _commitText(tester, 'ok. ');
         await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
-        await commit('ok. a.');
+        await _commitText(tester, 'ok. a.');
         // Gboard commits its space after punctuation as Return is pressed.
-        await commit('ok. a. ');
+        await _commitText(tester, 'ok. a. ');
         // A space after a letter is the user's, key or not.
-        await commit('ok. a. b');
-        await commit('ok. a. b ');
+        await _commitText(tester, 'ok. a. b');
+        await _commitText(tester, 'ok. a. b ');
         // So are pasted spaces, with or without a line break.
-        await commit('ok. a. b c.');
-        await commit('ok. a. b c.  ');
-        await commit('ok. a. b c.  d.');
-        await commit('ok. a. b c.  d. \n');
+        await _commitText(tester, 'ok. a. b c.');
+        await _commitText(tester, 'ok. a. b c.  ');
+        await _commitText(tester, 'ok. a. b c.  d.');
+        await _commitText(tester, 'ok. a. b c.  d. \n');
 
         expect(writes, [
           ('ok.', false),
@@ -788,20 +620,13 @@ void registerWidgetTerminalTextInputHandlerTests() {
         harness.terminal.onOutput = (data) =>
             writes.add((data, isWritingKeyboardSpace));
 
-        Future<void> commit(String text) async {
-          tester.testTextInput.updateEditingValue(
-            _editingValue(text, selectionOffset: text.length),
-          );
-          await tester.pump();
-        }
-
-        await commit('ok.');
+        await _commitText(tester, 'ok.');
         // Ctrl+Space goes out as NUL; the IME commits nothing for it.
         await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
         await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
         await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
         await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
-        await commit('ok. ');
+        await _commitText(tester, 'ok. ');
 
         expect(writes, [('ok.', false), ('\x00', false), (' ', true)]);
 
@@ -820,10 +645,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
             writes.add((data, isWritingKeyboardSpace));
 
         for (final text in ['ok.', 'ok. ']) {
-          tester.testTextInput.updateEditingValue(
-            _editingValue(text, selectionOffset: text.length),
-          );
-          await tester.pump();
+          await _commitText(tester, text);
         }
 
         expect(writes, [('ok.', false), (' ', false)]);
@@ -884,27 +706,9 @@ void registerWidgetTerminalTextInputHandlerTests() {
           // Soft keyboards often leave Shift pressed after capitalization while
           // also emitting a synthetic Enter key event. That used to encode as
           // alternate-enter (newline) in Codex/Cursor instead of submit.
-          HardwareKeyboard.instance.handleKeyEvent(
-            const KeyDownEvent(
-              logicalKey: LogicalKeyboardKey.shiftLeft,
-              physicalKey: virtualShiftKey,
-              timeStamp: Duration.zero,
-            ),
-          );
-          HardwareKeyboard.instance.handleKeyEvent(
-            const KeyDownEvent(
-              logicalKey: LogicalKeyboardKey.enter,
-              physicalKey: virtualEnterKey,
-              timeStamp: Duration.zero,
-            ),
-          );
-          HardwareKeyboard.instance.handleKeyEvent(
-            const KeyUpEvent(
-              logicalKey: LogicalKeyboardKey.enter,
-              physicalKey: virtualEnterKey,
-              timeStamp: Duration.zero,
-            ),
-          );
+          _keyDown(LogicalKeyboardKey.shiftLeft, virtualShiftKey);
+          _keyDown(LogicalKeyboardKey.enter, virtualEnterKey);
+          _keyUp(LogicalKeyboardKey.enter, virtualEnterKey);
           await tester.pump();
 
           expect(harness.terminalOutput, isEmpty);
@@ -915,16 +719,10 @@ void registerWidgetTerminalTextInputHandlerTests() {
 
           expect(
             harness.terminalOutput.join(),
-            _terminalKeyOutput(TerminalKey.enter),
+            terminalKeyOutput(TerminalKey.enter),
           );
 
-          HardwareKeyboard.instance.handleKeyEvent(
-            const KeyUpEvent(
-              logicalKey: LogicalKeyboardKey.shiftLeft,
-              physicalKey: virtualShiftKey,
-              timeStamp: Duration.zero,
-            ),
-          );
+          _keyUp(LogicalKeyboardKey.shiftLeft, virtualShiftKey);
 
           await disposeTerminalInputHarness(tester, harness);
         },
@@ -947,25 +745,13 @@ void registerWidgetTerminalTextInputHandlerTests() {
           );
 
           tester.testTextInput.updateEditingValue(
-            _editingValue('C', selectionOffset: 1),
+            editingValue('C', selectionOffset: 1),
           );
           await tester.pump();
           harness.terminalOutput.clear();
 
-          HardwareKeyboard.instance.handleKeyEvent(
-            const KeyDownEvent(
-              logicalKey: LogicalKeyboardKey.enter,
-              physicalKey: virtualEnterKey,
-              timeStamp: Duration.zero,
-            ),
-          );
-          HardwareKeyboard.instance.handleKeyEvent(
-            const KeyUpEvent(
-              logicalKey: LogicalKeyboardKey.enter,
-              physicalKey: virtualEnterKey,
-              timeStamp: Duration.zero,
-            ),
-          );
+          _keyDown(LogicalKeyboardKey.enter, virtualEnterKey);
+          _keyUp(LogicalKeyboardKey.enter, virtualEnterKey);
           await tester.pump();
 
           expect(harness.terminalOutput, isEmpty);
@@ -1052,41 +838,16 @@ void registerWidgetTerminalTextInputHandlerTests() {
 
         expect(tester.testTextInput.isVisible, isTrue);
 
-        HardwareKeyboard.instance.handleKeyEvent(
-          const KeyDownEvent(
-            logicalKey: LogicalKeyboardKey.shiftLeft,
-            physicalKey: virtualShiftKey,
-            timeStamp: Duration.zero,
-          ),
-        );
-        HardwareKeyboard.instance.handleKeyEvent(
-          const KeyDownEvent(
-            logicalKey: LogicalKeyboardKey.comma,
-            physicalKey: virtualCommaKey,
-            character: '<',
-            timeStamp: Duration.zero,
-          ),
-        );
-        HardwareKeyboard.instance.handleKeyEvent(
-          const KeyUpEvent(
-            logicalKey: LogicalKeyboardKey.comma,
-            physicalKey: virtualCommaKey,
-            timeStamp: Duration.zero,
-          ),
-        );
-        HardwareKeyboard.instance.handleKeyEvent(
-          const KeyUpEvent(
-            logicalKey: LogicalKeyboardKey.shiftLeft,
-            physicalKey: virtualShiftKey,
-            timeStamp: Duration.zero,
-          ),
-        );
+        _keyDown(LogicalKeyboardKey.shiftLeft, virtualShiftKey);
+        _keyDown(LogicalKeyboardKey.comma, virtualCommaKey, character: '<');
+        _keyUp(LogicalKeyboardKey.comma, virtualCommaKey);
+        _keyUp(LogicalKeyboardKey.shiftLeft, virtualShiftKey);
         await tester.pump();
 
         expect(harness.terminalOutput, isEmpty);
 
         tester.testTextInput.updateEditingValue(
-          _editingValue('<', selectionOffset: 1),
+          editingValue('<', selectionOffset: 1),
         );
         await tester.pump();
 
@@ -1112,24 +873,18 @@ void registerWidgetTerminalTextInputHandlerTests() {
             expect(tester.testTextInput.isVisible, isTrue);
 
             tester.testTextInput.updateEditingValue(
-              _editingValue('CC', selectionOffset: 2),
+              editingValue('CC', selectionOffset: 2),
             );
             await tester.pump();
             harness.terminalOutput.clear();
 
-            HardwareKeyboard.instance.handleKeyEvent(
-              const KeyDownEvent(
-                logicalKey: LogicalKeyboardKey.shiftLeft,
-                physicalKey: PhysicalKeyboardKey.shiftLeft,
-                timeStamp: Duration.zero,
-              ),
+            _keyDown(
+              LogicalKeyboardKey.shiftLeft,
+              PhysicalKeyboardKey.shiftLeft,
             );
-            HardwareKeyboard.instance.handleKeyEvent(
-              const KeyDownEvent(
-                logicalKey: LogicalKeyboardKey.backspace,
-                physicalKey: PhysicalKeyboardKey.backspace,
-                timeStamp: Duration.zero,
-              ),
+            _keyDown(
+              LogicalKeyboardKey.backspace,
+              PhysicalKeyboardKey.backspace,
             );
             HardwareKeyboard.instance.handleKeyEvent(
               const KeyRepeatEvent(
@@ -1138,35 +893,23 @@ void registerWidgetTerminalTextInputHandlerTests() {
                 timeStamp: Duration.zero,
               ),
             );
-            HardwareKeyboard.instance.handleKeyEvent(
-              const KeyUpEvent(
-                logicalKey: LogicalKeyboardKey.backspace,
-                physicalKey: PhysicalKeyboardKey.backspace,
-                timeStamp: Duration.zero,
-              ),
-            );
+            _keyUp(LogicalKeyboardKey.backspace, PhysicalKeyboardKey.backspace);
             await tester.pump();
 
             expect(harness.terminalOutput, <String>['\x7f', '\x7f']);
 
             tester.testTextInput.updateEditingValue(
-              _editingValue('', selectionOffset: 0),
+              editingValue('', selectionOffset: 0),
             );
             await tester.pump();
 
             expect(
               harness.terminalOutput.join(),
-              '${_terminalKeyOutput(TerminalKey.backspace)}'
-              '${_terminalKeyOutput(TerminalKey.backspace)}',
+              '${terminalKeyOutput(TerminalKey.backspace)}'
+              '${terminalKeyOutput(TerminalKey.backspace)}',
             );
 
-            HardwareKeyboard.instance.handleKeyEvent(
-              const KeyUpEvent(
-                logicalKey: LogicalKeyboardKey.shiftLeft,
-                physicalKey: PhysicalKeyboardKey.shiftLeft,
-                timeStamp: Duration.zero,
-              ),
-            );
+            _keyUp(LogicalKeyboardKey.shiftLeft, PhysicalKeyboardKey.shiftLeft);
           } finally {
             if (harness != null) {
               await disposeTerminalInputHarness(tester, harness);
@@ -1200,46 +943,28 @@ void registerWidgetTerminalTextInputHandlerTests() {
               TerminalKey.shiftLeft,
               TerminalKeyEventType.press,
             );
-            HardwareKeyboard.instance.handleKeyEvent(
-              const KeyDownEvent(
-                logicalKey: LogicalKeyboardKey.shiftLeft,
-                physicalKey: PhysicalKeyboardKey.shiftLeft,
-                timeStamp: Duration.zero,
-              ),
+            _keyDown(
+              LogicalKeyboardKey.shiftLeft,
+              PhysicalKeyboardKey.shiftLeft,
             );
             controller.debugRecordAndroidPhysicalKey(
               TerminalKey.backspace,
               TerminalKeyEventType.press,
             );
-            HardwareKeyboard.instance.handleKeyEvent(
-              const KeyDownEvent(
-                logicalKey: LogicalKeyboardKey.backspace,
-                physicalKey: PhysicalKeyboardKey.backspace,
-                timeStamp: Duration.zero,
-              ),
+            _keyDown(
+              LogicalKeyboardKey.backspace,
+              PhysicalKeyboardKey.backspace,
             );
             controller.debugRecordAndroidPhysicalKey(
               TerminalKey.backspace,
               TerminalKeyEventType.release,
             );
-            HardwareKeyboard.instance.handleKeyEvent(
-              const KeyUpEvent(
-                logicalKey: LogicalKeyboardKey.backspace,
-                physicalKey: PhysicalKeyboardKey.backspace,
-                timeStamp: Duration.zero,
-              ),
-            );
+            _keyUp(LogicalKeyboardKey.backspace, PhysicalKeyboardKey.backspace);
             controller.debugRecordAndroidPhysicalKey(
               TerminalKey.shiftLeft,
               TerminalKeyEventType.release,
             );
-            HardwareKeyboard.instance.handleKeyEvent(
-              const KeyUpEvent(
-                logicalKey: LogicalKeyboardKey.shiftLeft,
-                physicalKey: PhysicalKeyboardKey.shiftLeft,
-                timeStamp: Duration.zero,
-              ),
-            );
+            _keyUp(LogicalKeyboardKey.shiftLeft, PhysicalKeyboardKey.shiftLeft);
             await tester.pump();
 
             expect(terminalOutput.join(), contains('\x1b[127;2u'));
@@ -1278,24 +1003,15 @@ void registerWidgetTerminalTextInputHandlerTests() {
               TerminalKey.backspace,
               TerminalKeyEventType.press,
             );
-            HardwareKeyboard.instance.handleKeyEvent(
-              const KeyDownEvent(
-                logicalKey: LogicalKeyboardKey.backspace,
-                physicalKey: PhysicalKeyboardKey.backspace,
-                timeStamp: Duration.zero,
-              ),
+            _keyDown(
+              LogicalKeyboardKey.backspace,
+              PhysicalKeyboardKey.backspace,
             );
             controller.debugRecordAndroidPhysicalKey(
               TerminalKey.backspace,
               TerminalKeyEventType.release,
             );
-            HardwareKeyboard.instance.handleKeyEvent(
-              const KeyUpEvent(
-                logicalKey: LogicalKeyboardKey.backspace,
-                physicalKey: PhysicalKeyboardKey.backspace,
-                timeStamp: Duration.zero,
-              ),
-            );
+            _keyUp(LogicalKeyboardKey.backspace, PhysicalKeyboardKey.backspace);
             await tester.pump();
 
             expect(terminalOutput, <String>['\x1b[127;5u']);
@@ -1362,11 +1078,11 @@ void registerWidgetTerminalTextInputHandlerTests() {
           final terminalOutput = harness.terminalOutput;
 
           tester.testTextInput.updateEditingValue(
-            _editingValue('CC', selectionOffset: 2),
+            editingValue('CC', selectionOffset: 2),
           );
           await tester.pump();
           tester.testTextInput.updateEditingValue(
-            _editingValue(
+            editingValue(
               'CC',
               selectionOffset: 2,
               composing: const TextRange(start: 0, end: 2),
@@ -1384,7 +1100,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           expect(terminalOutput, <String>['\x7f']);
 
           tester.testTextInput.updateEditingValue(
-            _editingValue(
+            editingValue(
               'C',
               selectionOffset: 1,
               composing: const TextRange(start: 0, end: 1),
@@ -1427,11 +1143,11 @@ void registerWidgetTerminalTextInputHandlerTests() {
             final terminalOutput = harness.terminalOutput;
 
             tester.testTextInput.updateEditingValue(
-              _editingValue('CC', selectionOffset: 2),
+              editingValue('CC', selectionOffset: 2),
             );
             await tester.pump();
             tester.testTextInput.updateEditingValue(
-              _editingValue(
+              editingValue(
                 'CC',
                 selectionOffset: 2,
                 composing: const TextRange(start: 0, end: 2),
@@ -1450,7 +1166,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
             expect(ctrlActive, isFalse);
 
             tester.testTextInput.updateEditingValue(
-              _editingValue(
+              editingValue(
                 'C',
                 selectionOffset: 1,
                 composing: const TextRange(start: 0, end: 1),
@@ -1494,7 +1210,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
             final terminalOutput = harness.terminalOutput;
 
             tester.testTextInput.updateEditingValue(
-              _editingValue('CC', selectionOffset: 2),
+              editingValue('CC', selectionOffset: 2),
             );
             await tester.pump();
             terminalOutput.clear();
@@ -1522,7 +1238,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
             expect(ctrlActive, isFalse);
 
             tester.testTextInput.updateEditingValue(
-              _editingValue('', selectionOffset: 0),
+              editingValue('', selectionOffset: 0),
             );
             await tester.pump();
 
@@ -1544,65 +1260,27 @@ void registerWidgetTerminalTextInputHandlerTests() {
       testWidgets('physical shifted text keeps Kitty hardware key encoding', (
         tester,
       ) async {
-        final terminalOutput = <String>[];
-        final terminal = Terminal(onOutput: terminalOutput.add)
-          ..write('\x1b[>9u');
-        final focusNode = FocusNode();
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalTextInputHandler(
-                terminal: terminal,
-                focusNode: focusNode,
-                child: Focus(
-                  focusNode: focusNode,
-                  child: const SizedBox.expand(),
-                ),
-              ),
-            ),
-          ),
+        final harness = await pumpTerminalInputHarness(
+          tester,
+          attachController: false,
+          initialTerminalOutput: '\x1b[>9u',
         );
-
-        focusNode.requestFocus();
-        await tester.pump();
 
         expect(tester.testTextInput.isVisible, isTrue);
 
-        HardwareKeyboard.instance.handleKeyEvent(
-          const KeyDownEvent(
-            logicalKey: LogicalKeyboardKey.shiftLeft,
-            physicalKey: PhysicalKeyboardKey.shiftLeft,
-            timeStamp: Duration.zero,
-          ),
+        _keyDown(LogicalKeyboardKey.shiftLeft, PhysicalKeyboardKey.shiftLeft);
+        _keyDown(
+          LogicalKeyboardKey.comma,
+          PhysicalKeyboardKey.comma,
+          character: '<',
         );
-        HardwareKeyboard.instance.handleKeyEvent(
-          const KeyDownEvent(
-            logicalKey: LogicalKeyboardKey.comma,
-            physicalKey: PhysicalKeyboardKey.comma,
-            character: '<',
-            timeStamp: Duration.zero,
-          ),
-        );
-        HardwareKeyboard.instance.handleKeyEvent(
-          const KeyUpEvent(
-            logicalKey: LogicalKeyboardKey.comma,
-            physicalKey: PhysicalKeyboardKey.comma,
-            timeStamp: Duration.zero,
-          ),
-        );
-        HardwareKeyboard.instance.handleKeyEvent(
-          const KeyUpEvent(
-            logicalKey: LogicalKeyboardKey.shiftLeft,
-            physicalKey: PhysicalKeyboardKey.shiftLeft,
-            timeStamp: Duration.zero,
-          ),
-        );
+        _keyUp(LogicalKeyboardKey.comma, PhysicalKeyboardKey.comma);
+        _keyUp(LogicalKeyboardKey.shiftLeft, PhysicalKeyboardKey.shiftLeft);
         await tester.pump();
 
-        expect(terminalOutput.join(), contains('\x1b[44;2u'));
+        expect(harness.terminalOutput.join(), contains('\x1b[44;2u'));
 
-        focusNode.dispose();
+        await disposeTerminalInputHarness(tester, harness);
       });
 
       testWidgets('keeps ctrl combos working while IME composition is active', (
@@ -1662,31 +1340,13 @@ void registerWidgetTerminalTextInputHandlerTests() {
       testWidgets(
         'opens the keyboard after a touch tap when focus keyboard is disabled',
         (tester) async {
-          final terminal = Terminal();
-          final focusNode = FocusNode();
-
-          await tester.pumpWidget(
-            MaterialApp(
-              home: Scaffold(
-                body: TerminalTextInputHandler(
-                  terminal: terminal,
-                  focusNode: focusNode,
-                  showKeyboardOnFocus: false,
-                  child: Focus(
-                    focusNode: focusNode,
-                    child: const SizedBox.expand(
-                      key: ValueKey('terminal-child'),
-                    ),
-                  ),
-                ),
-              ),
-            ),
+          final harness = await pumpTerminalInputHarness(
+            tester,
+            attachController: false,
+            showKeyboardOnFocus: false,
           );
 
-          focusNode.requestFocus();
-          await tester.pump();
-
-          expect(focusNode.hasFocus, isTrue);
+          expect(harness.focusNode.hasFocus, isTrue);
           expect(tester.testTextInput.isVisible, isFalse);
 
           final target =
@@ -1695,10 +1355,10 @@ void registerWidgetTerminalTextInputHandlerTests() {
           await tester.tapAt(target);
           await tester.pump();
 
-          expect(focusNode.hasFocus, isTrue);
+          expect(harness.focusNode.hasFocus, isTrue);
           expect(tester.testTextInput.isVisible, isTrue);
 
-          focusNode.dispose();
+          await disposeTerminalInputHarness(tester, harness);
         },
       );
 
@@ -1714,9 +1374,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           expect(tester.testTextInput.isVisible, isTrue);
 
           tester.testTextInput.log.clear();
-          (tester.state(
-            find.byType(TerminalTextInputHandler),
-          ) as TextInputClient).connectionClosed();
+          _terminalTextInputClient(tester).connectionClosed();
           await tester.pump();
 
           expect(harness.focusNode.hasFocus, isTrue);
@@ -1924,31 +1582,15 @@ void registerWidgetTerminalTextInputHandlerTests() {
 
       testWidgets('does not open the keyboard after a touch tap when tapToShowKeyboard '
           'is false', (tester) async {
-        final terminal = Terminal();
-        final focusNode = FocusNode();
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: TerminalTextInputHandler(
-                terminal: terminal,
-                focusNode: focusNode,
-                tapToShowKeyboard: false,
-                child: Focus(
-                  focusNode: focusNode,
-                  child: const SizedBox.expand(key: ValueKey('terminal-child')),
-                ),
-              ),
-            ),
-          ),
-        );
-
         // Focusing the terminal triggers _onFocusChange.
         // With tapToShowKeyboard off, the connection is attached but not shown.
-        focusNode.requestFocus();
-        await tester.pump();
+        final harness = await pumpTerminalInputHarness(
+          tester,
+          attachController: false,
+          tapToShowKeyboard: false,
+        );
 
-        expect(focusNode.hasFocus, isTrue);
+        expect(harness.focusNode.hasFocus, isTrue);
         expect(tester.testTextInput.isVisible, isFalse);
 
         final target =
@@ -1959,7 +1601,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
 
         expect(tester.testTextInput.isVisible, isFalse);
 
-        focusNode.dispose();
+        await disposeTerminalInputHarness(tester, harness);
       });
 
       testWidgets('does not reopen the keyboard on focus restoration when '
@@ -2024,41 +1666,20 @@ void registerWidgetTerminalTextInputHandlerTests() {
       testWidgets(
         'requestKeyboard still shows keyboard when tapToShowKeyboard is false',
         (tester) async {
-          final terminal = Terminal();
-          final focusNode = FocusNode();
-          final controller = TerminalTextInputHandlerController();
-
-          await tester.pumpWidget(
-            MaterialApp(
-              home: Scaffold(
-                body: TerminalTextInputHandler(
-                  terminal: terminal,
-                  focusNode: focusNode,
-                  controller: controller,
-                  tapToShowKeyboard: false,
-                  child: Focus(
-                    focusNode: focusNode,
-                    child: const SizedBox.expand(
-                      key: ValueKey('terminal-child'),
-                    ),
-                  ),
-                ),
-              ),
-            ),
+          final harness = await pumpTerminalInputHarness(
+            tester,
+            tapToShowKeyboard: false,
           );
-
-          focusNode.requestFocus();
-          await tester.pump();
-          expect(focusNode.hasFocus, isTrue);
+          expect(harness.focusNode.hasFocus, isTrue);
           expect(tester.testTextInput.isVisible, isFalse);
 
           // Explicit requestKeyboard (the toolbar button path) must always work.
-          controller.requestKeyboard();
+          harness.controller.requestKeyboard();
           await tester.pump();
 
           expect(tester.testTextInput.isVisible, isTrue);
 
-          focusNode.dispose();
+          await disposeTerminalInputHarness(tester, harness);
         },
       );
 
@@ -2110,10 +1731,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
         await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
         await tester.pump();
 
-        expect(
-          terminalOutput.join(),
-          _terminalKeyOutput(TerminalKey.arrowLeft),
-        );
+        expect(terminalOutput.join(), terminalKeyOutput(TerminalKey.arrowLeft));
 
         terminalOutput.clear();
         otherFocusNode.requestFocus();
@@ -2132,29 +1750,12 @@ void registerWidgetTerminalTextInputHandlerTests() {
       testWidgets(
         'routes hardware paste shortcuts through the paste callback',
         (tester) async {
-          final terminalOutput = <String>[];
-          final terminal = Terminal(onOutput: terminalOutput.add);
-          final focusNode = FocusNode();
           var pasteCount = 0;
-
-          await tester.pumpWidget(
-            MaterialApp(
-              home: Scaffold(
-                body: TerminalTextInputHandler(
-                  terminal: terminal,
-                  focusNode: focusNode,
-                  onPasteText: () => pasteCount++,
-                  child: Focus(
-                    focusNode: focusNode,
-                    child: const SizedBox.expand(),
-                  ),
-                ),
-              ),
-            ),
+          final harness = await pumpTerminalInputHarness(
+            tester,
+            attachController: false,
+            onPasteText: () => pasteCount++,
           );
-
-          focusNode.requestFocus();
-          await tester.pump();
 
           await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
           await tester.sendKeyDownEvent(LogicalKeyboardKey.keyV);
@@ -2163,9 +1764,9 @@ void registerWidgetTerminalTextInputHandlerTests() {
           await tester.pump();
 
           expect(pasteCount, 1);
-          expect(terminalOutput, isEmpty);
+          expect(harness.terminalOutput, isEmpty);
 
-          focusNode.dispose();
+          await disposeTerminalInputHarness(tester, harness);
         },
       );
 
@@ -2197,7 +1798,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           await tester.pump();
 
           tester.testTextInput.updateEditingValue(
-            _editingValue(
+            editingValue(
               'hello',
               selectionOffset: 'hello'.length,
               composing: const TextRange(start: 0, end: 5),
@@ -2550,15 +2151,10 @@ void registerWidgetTerminalTextInputHandlerTests() {
           controller.resetImeCompletions();
           await tester.pump();
 
-          final client = tester.state(
-            find.byType(TerminalTextInputHandler),
-          ) as TextInputClient;
+          final client = _terminalTextInputClient(tester);
           expect(
             client.currentTextEditingValue,
-            const TextEditingValue(
-              text: _deleteDetectionMarker,
-              selection: TextSelection.collapsed(offset: 2),
-            ),
+            editingValue('', selectionOffset: 0),
           );
           expect(
             tester.testTextInput.log.where(
@@ -2609,15 +2205,10 @@ void registerWidgetTerminalTextInputHandlerTests() {
               (text: 'hello world', cursorOffset: 'hello '.length),
             );
 
-            final client = tester.state(
-              find.byType(TerminalTextInputHandler),
-            ) as TextInputClient;
+            final client = _terminalTextInputClient(tester);
             expect(
               client.currentTextEditingValue,
-              const TextEditingValue(
-                text: _deleteDetectionMarker,
-                selection: TextSelection.collapsed(offset: 2),
-              ),
+              editingValue('', selectionOffset: 0),
             );
 
             terminalOutput.clear();
@@ -2672,15 +2263,10 @@ void registerWidgetTerminalTextInputHandlerTests() {
               (text: 'hello worl', cursorOffset: 'hello worl'.length),
             );
 
-            final client = tester.state(
-              find.byType(TerminalTextInputHandler),
-            ) as TextInputClient;
+            final client = _terminalTextInputClient(tester);
             expect(
               client.currentTextEditingValue,
-              const TextEditingValue(
-                text: _deleteDetectionMarker,
-                selection: TextSelection.collapsed(offset: 2),
-              ),
+              editingValue('', selectionOffset: 0),
             );
 
             await disposeTerminalInputHarness(tester, harness);
@@ -2817,9 +2403,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
             await disposeTerminalInputHarness(tester, harness);
             harness.controller.dispose();
           });
-          final client = tester.state(
-            find.byType(TerminalTextInputHandler),
-          ) as TextInputClient;
+          final client = _terminalTextInputClient(tester);
           tester.testTextInput.updateEditingValue(
             const TextEditingValue(
               text: '${_deleteDetectionMarker}echo \x07(id)',
@@ -2841,10 +2425,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           expect(harness.terminalOutput, isEmpty);
           expect(
             client.currentTextEditingValue,
-            const TextEditingValue(
-              text: _deleteDetectionMarker,
-              selection: TextSelection.collapsed(offset: 2),
-            ),
+            editingValue('', selectionOffset: 0),
           );
           expect(harness.controller.isKeyboardVisible, isFalse);
           expect(harness.focusNode.hasFocus, isTrue);
@@ -2863,21 +2444,13 @@ void registerWidgetTerminalTextInputHandlerTests() {
           final decision = Completer<bool>();
           var reviews = 0;
 
-          Widget build() => MaterialApp(
-            home: Scaffold(
-              body: TerminalTextInputHandler(
-                terminal: terminal,
-                focusNode: focusNode,
-                onReviewInsertedText: (_) {
-                  reviews++;
-                  return decision.future;
-                },
-                child: Focus(
-                  focusNode: focusNode,
-                  child: const SizedBox.expand(),
-                ),
-              ),
-            ),
+          Widget build() => _replaceableTerminalApp(
+            terminal,
+            focusNode,
+            onReviewInsertedText: (_) {
+              reviews++;
+              return decision.future;
+            },
           );
 
           await tester.pumpWidget(build());
@@ -2929,26 +2502,13 @@ void registerWidgetTerminalTextInputHandlerTests() {
         var terminal = Terminal(onOutput: originalOutput.add);
         final focusNode = FocusNode();
 
-        Widget build() => MaterialApp(
-          home: Scaffold(
-            body: TerminalTextInputHandler(
-              terminal: terminal,
-              focusNode: focusNode,
-              child: Focus(
-                focusNode: focusNode,
-                child: const SizedBox.expand(),
-              ),
-            ),
-          ),
-        );
-
-        await tester.pumpWidget(build());
+        await tester.pumpWidget(_replaceableTerminalApp(terminal, focusNode));
         focusNode.requestFocus();
         await tester.pump();
         await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowUp);
         expect(originalOutput, isNotEmpty);
         terminal = Terminal(onOutput: replacementOutput.add);
-        await tester.pumpWidget(build());
+        await tester.pumpWidget(_replaceableTerminalApp(terminal, focusNode));
         await tester.pump(const Duration(milliseconds: 300));
         await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowUp);
         expect(replacementOutput, isEmpty);
@@ -2964,20 +2524,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
           var terminal = Terminal(onOutput: originalOutput.add);
           final focusNode = FocusNode();
 
-          Widget build() => MaterialApp(
-            home: Scaffold(
-              body: TerminalTextInputHandler(
-                terminal: terminal,
-                focusNode: focusNode,
-                child: Focus(
-                  focusNode: focusNode,
-                  child: const SizedBox.expand(),
-                ),
-              ),
-            ),
-          );
-
-          await tester.pumpWidget(build());
+          await tester.pumpWidget(_replaceableTerminalApp(terminal, focusNode));
           focusNode.requestFocus();
           await tester.pump();
           tester.testTextInput.updateEditingValue(
@@ -2988,10 +2535,8 @@ void registerWidgetTerminalTextInputHandlerTests() {
           );
           await tester.pump();
           expect(originalOutput.join(), 'old');
-          final client = tester.state(
-            find.byType(TerminalTextInputHandler),
-          ) as TextInputClient;
-          await tester.pumpWidget(build());
+          final client = _terminalTextInputClient(tester);
+          await tester.pumpWidget(_replaceableTerminalApp(terminal, focusNode));
           expect(
             client.currentTextEditingValue?.text,
             '${_deleteDetectionMarker}old',
@@ -2999,7 +2544,7 @@ void registerWidgetTerminalTextInputHandlerTests() {
 
           tester.testTextInput.log.clear();
           terminal = Terminal(onOutput: replacementOutput.add);
-          await tester.pumpWidget(build());
+          await tester.pumpWidget(_replaceableTerminalApp(terminal, focusNode));
           expect(client.currentTextEditingValue?.text, _deleteDetectionMarker);
           expect(focusNode.hasFocus, isTrue);
           expect(tester.testTextInput.hasAnyClients, isTrue);

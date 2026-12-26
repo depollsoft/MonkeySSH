@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 
 import 'package:drift/native.dart';
@@ -11,10 +9,10 @@ import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 
+import '../../helpers/test_fixtures.dart';
 import 'iterm_color_scheme_service_cases.dart';
 import 'terminal_osc_color_overrides_cases.dart';
 
-/// Registers tests from terminal_theme_service_test.dart.
 void registerDomainServicesTerminalThemeServiceTests() {
   group('terminal_theme_service', () {
     group('terminal_theme_service', () {
@@ -51,27 +49,9 @@ void registerDomainServicesTerminalThemeServiceTests() {
           });
 
           test('ignores host override when disabled', () async {
-            final host = Host(
-              id: 1,
-              label: 'Prod',
-              hostname: 'prod.example.com',
-              port: 22,
-              username: 'root',
-              isFavorite: false,
-              createdAt: DateTime(2024),
-              updatedAt: DateTime(2024),
+            final host = testHost(
               terminalThemeLightId: TerminalThemes.githubLightDefault.id,
               terminalThemeDarkId: TerminalThemes.nord.id,
-              autoConnectRequiresConfirmation: false,
-              autoForwardPorts: false,
-              sortOrder: 0,
-              notifyAgentAttention: true,
-              notifyAgentFinished: true,
-              notifyWindowAlerts: true,
-              notifyShellNotifications: true,
-              pushWhenClosed: true,
-              agentHandoff: false,
-              agentOrchestrator: false,
             );
 
             final theme = await themeService.getThemeForHost(
@@ -84,27 +64,9 @@ void registerDomainServicesTerminalThemeServiceTests() {
           });
 
           test('resolves legacy host override IDs', () async {
-            final host = Host(
-              id: 1,
-              label: 'Prod',
-              hostname: 'prod.example.com',
-              port: 22,
-              username: 'root',
-              isFavorite: false,
-              createdAt: DateTime(2024),
-              updatedAt: DateTime(2024),
+            final host = testHost(
               terminalThemeLightId: 'clean-white',
               terminalThemeDarkId: 'ocean-dark',
-              autoConnectRequiresConfirmation: false,
-              autoForwardPorts: false,
-              sortOrder: 0,
-              notifyAgentAttention: true,
-              notifyAgentFinished: true,
-              notifyWindowAlerts: true,
-              notifyShellNotifications: true,
-              pushWhenClosed: true,
-              agentHandoff: false,
-              agentOrchestrator: false,
             );
 
             final theme = await themeService.getThemeForHost(

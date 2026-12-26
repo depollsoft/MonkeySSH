@@ -8,7 +8,23 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/screens/sftp_batch_operations.dart';
 import 'package:path/path.dart' as path;
 
-/// Registers tests from sftp_batch_operations_test.dart.
+import '../../helpers/view_size.dart';
+
+Widget _selectionBar(Size size, double scale) => MediaQuery(
+  data: MediaQueryData(size: size, textScaler: TextScaler.linear(scale)),
+  child: MaterialApp(
+    home: Scaffold(
+      bottomNavigationBar: SftpBatchSelectionBar(
+        selectedCount: 2,
+        onDone: () {},
+        onDownload: () {},
+        onMove: () {},
+        onDelete: () {},
+      ),
+    ),
+  ),
+);
+
 void registerPresentationScreensSftpBatchOperationsTests() {
   group('sftp_batch_operations', () {
     group('runSftpBatch', () {
@@ -295,10 +311,7 @@ void registerPresentationScreensSftpBatchOperationsTests() {
     });
 
     testWidgets('tablet panels keep their actions to one side', (tester) async {
-      tester.view
-        ..physicalSize = const Size(1024, 1366)
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(1024, 1366));
       final progress = SftpBatchProgress(verb: 'Uploading', total: 1)
         ..start(0, 'a.txt');
       addTearDown(progress.dispose);
@@ -420,29 +433,13 @@ void registerPresentationScreensSftpBatchOperationsTests() {
     testWidgets('large text puts the selection actions on two rows', (
       tester,
     ) async {
-      Widget build(double scale) => MediaQuery(
-        data: MediaQueryData(
-          size: const Size(390, 844),
-          textScaler: TextScaler.linear(scale),
-        ),
-        child: MaterialApp(
-          home: Scaffold(
-            bottomNavigationBar: SftpBatchSelectionBar(
-              selectedCount: 2,
-              onDone: () {},
-              onDownload: () {},
-              onMove: () {},
-              onDelete: () {},
-            ),
-          ),
-        ),
-      );
+      const size = Size(390, 844);
       double rowOf(String label) => tester.getCenter(find.text(label)).dy;
 
-      await tester.pumpWidget(build(1));
+      await tester.pumpWidget(_selectionBar(size, 1));
       expect(rowOf('Download'), rowOf('Done'));
 
-      await tester.pumpWidget(build(2));
+      await tester.pumpWidget(_selectionBar(size, 2));
       expect(rowOf('Download'), rowOf('Move'));
       expect(rowOf('Delete'), greaterThan(rowOf('Download')));
       expect(tester.takeException(), isNull);
@@ -451,29 +448,9 @@ void registerPresentationScreensSftpBatchOperationsTests() {
     testWidgets('large text wraps panel instructions instead of cutting them', (
       tester,
     ) async {
-      tester.view
-        ..physicalSize = const Size(320, 640)
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      await tester.pumpWidget(
-        MediaQuery(
-          data: const MediaQueryData(
-            size: Size(320, 640),
-            textScaler: TextScaler.linear(2),
-          ),
-          child: MaterialApp(
-            home: Scaffold(
-              bottomNavigationBar: SftpBatchSelectionBar(
-                selectedCount: 2,
-                onDone: () {},
-                onDownload: () {},
-                onMove: () {},
-                onDelete: () {},
-              ),
-            ),
-          ),
-        ),
-      );
+      const size = Size(320, 640);
+      useViewSize(tester, size);
+      await tester.pumpWidget(_selectionBar(size, 2));
 
       final summary = tester.renderObject<RenderParagraph>(
         find.text('Selections stay as you open other folders.'),

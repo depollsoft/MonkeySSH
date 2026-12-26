@@ -1,4 +1,4 @@
-// ignore_for_file: public_member_api_docs, avoid_positional_boolean_parameters
+// ignore_for_file: avoid_positional_boolean_parameters
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -22,15 +22,12 @@ import 'package:monkeyssh/presentation/widgets/agent_usage_rings.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_rings_menu_item.dart';
 import 'package:monkeyssh/presentation/widgets/premium_badge.dart';
 
-MonetizationState access(bool pro) => MonetizationState(
-  billingAvailability: MonetizationBillingAvailability.unavailable,
-  entitlements: pro
-      ? const MonetizationEntitlements.pro()
-      : const MonetizationEntitlements.free(),
-  offers: const [],
-  debugUnlockAvailable: false,
-  debugUnlocked: false,
-);
+import '../helpers/app_lifecycle.dart';
+import '../helpers/test_fixtures.dart';
+import '../helpers/view_size.dart';
+
+MonetizationState access(bool pro) =>
+    pro ? proMonetizationState : freeMonetizationState;
 
 class Session extends Fake implements SshSession {
   @override
@@ -159,32 +156,42 @@ class RecordingRingCanvas extends Fake implements Canvas {
   }
 }
 
-/// Registers tests from agent_usage_rings_test.dart.
 void registerWidgetAgentUsageRingsTests() {
   group('agent_usage_rings', () {
+    Future<RecordingRingCanvas> draw(
+      WidgetTester tester,
+      AgentUsageRings rings, {
+      ThemeData? theme,
+    }) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: theme,
+          home: Center(
+            child: SplitUsageRing(
+              rings: rings,
+              agentLabel: 'Agent',
+              child: const Icon(Icons.code, size: 16),
+            ),
+          ),
+        ),
+      );
+      final painter = tester
+          .widget<CustomPaint>(find.byKey(const ValueKey('split-usage-ring')))
+          .painter!;
+      final canvas = RecordingRingCanvas();
+      painter.paint(canvas, const Size(28, 28));
+      return canvas;
+    }
+
     testWidgets(
       'capacity tracks meet contrast and stay distinct from remaining quota',
       (tester) async {
         for (final theme in [FluttyTheme.light, FluttyTheme.dark]) {
-          await tester.pumpWidget(
-            MaterialApp(
-              theme: theme,
-              home: const Center(
-                child: SplitUsageRing(
-                  rings: AgentUsageRings(shortTerm: 50, weekly: 50),
-                  agentLabel: 'Agent',
-                  child: Icon(Icons.code, size: 16),
-                ),
-              ),
-            ),
+          final canvas = await draw(
+            tester,
+            const AgentUsageRings(shortTerm: 50, weekly: 50),
+            theme: theme,
           );
-          final painter = tester
-              .widget<CustomPaint>(
-                find.byKey(const ValueKey('split-usage-ring')),
-              )
-              .painter!;
-          final canvas = RecordingRingCanvas();
-          painter.paint(canvas, const Size(28, 28));
           for (final index in [0, 2]) {
             final track = canvas.arcs[index];
             final fill = canvas.arcs[index + 1];
@@ -206,28 +213,6 @@ void registerWidgetAgentUsageRingsTests() {
         }
       },
     );
-    Future<RecordingRingCanvas> draw(
-      WidgetTester tester,
-      AgentUsageRings rings,
-    ) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Center(
-            child: SplitUsageRing(
-              rings: rings,
-              agentLabel: 'Agent',
-              child: const Icon(Icons.code, size: 16),
-            ),
-          ),
-        ),
-      );
-      final painter = tester
-          .widget<CustomPaint>(find.byKey(const ValueKey('split-usage-ring')))
-          .painter!;
-      final canvas = RecordingRingCanvas();
-      painter.paint(canvas, const Size(28, 28));
-      return canvas;
-    }
 
     testWidgets(
       'one known quota starts full and drains across the whole circle',
@@ -366,21 +351,24 @@ void registerWidgetAgentUsageRingsTests() {
 
     Future<ProviderContainer> pumpIcon(
       WidgetTester tester,
-      Reader reader,
-      Billing billing,
-      Preference preference, {
+      Reader reader, {
+      Billing? billing,
+      Preference? preference,
       Stream<MonetizationState>? changes,
       Widget? body,
     }) async {
+      final service = billing ?? Billing(true);
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
             agentManagementServiceProvider.overrideWithValue(reader),
-            monetizationServiceProvider.overrideWithValue(billing),
+            monetizationServiceProvider.overrideWithValue(service),
             monetizationStateProvider.overrideWith(
-              (ref) => changes ?? Stream.value(billing.currentState),
+              (ref) => changes ?? Stream.value(service.currentState),
             ),
-            showUsageRingsNotifierProvider.overrideWith(() => preference),
+            showUsageRingsNotifierProvider.overrideWith(
+              () => preference ?? Preference(true),
+            ),
             activeSessionsProvider.overrideWith(Connections.new),
             agentUsageRingsClockProvider.overrideWithValue(() => reader.now),
             chatQuotaProvider.overrideWith((ref, _) => ref.watch(chatQuota)),
@@ -402,12 +390,20 @@ void registerWidgetAgentUsageRingsTests() {
       return ProviderScope.containerOf(tester.element(find.byType(Scaffold)));
     }
 
+    Future<void> advance(
+      WidgetTester tester,
+      Reader reader,
+      Duration time,
+    ) async {
+      reader.now = reader.now.add(time);
+      await tester.pump(time);
+      await tester.pumpAndSettle();
+    }
+
     testWidgets('depleted usage rings alone never prompt for a reset', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(400, 850);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(400, 850));
       final reader = Reader()
         ..resetCredits = 1
         ..reportedWindows = const [
@@ -416,8 +412,6 @@ void registerWidgetAgentUsageRingsTests() {
       await pumpIcon(
         tester,
         reader,
-        Billing(true),
-        Preference(true),
         body: AgentUsageRingIcon(
           session: Session(),
           tool: AgentLaunchTool.codex,
@@ -464,12 +458,7 @@ void registerWidgetAgentUsageRingsTests() {
 
       testWidgets('rings follow it and ask the host less', (tester) async {
         final reader = Reader();
-        final container = await pumpIcon(
-          tester,
-          reader,
-          Billing(true),
-          Preference(true),
-        );
+        final container = await pumpIcon(tester, reader);
         expect(reader.calls, 1);
         expect((shown(tester).shortTerm, shown(tester).weekly), (58, 82));
 
@@ -487,9 +476,7 @@ void registerWidgetAgentUsageRingsTests() {
         expect(reader.calls, 1);
 
         // Once it stops reporting, the host is asked again.
-        reader.now = reader.now.add(const Duration(minutes: 10));
-        await tester.pump(const Duration(minutes: 10));
-        await tester.pumpAndSettle();
+        await advance(tester, reader, const Duration(minutes: 10));
         expect(reader.calls, 2);
         expect(shown(tester).shortTerm, 58);
         await tester.pumpWidget(const SizedBox.shrink());
@@ -500,12 +487,7 @@ void registerWidgetAgentUsageRingsTests() {
       ) async {
         final reader = Reader();
         final slow = reader.pending = Completer<AgentUsage?>();
-        final container = await pumpIcon(
-          tester,
-          reader,
-          Billing(true),
-          Preference(true),
-        );
+        final container = await pumpIcon(tester, reader);
         expect(find.byType(SplitUsageRing), findsNothing);
         container
             .read(chatQuota.notifier)
@@ -527,12 +509,7 @@ void registerWidgetAgentUsageRingsTests() {
       testWidgets('a report that lacks a window or predates a reset is not '
           'used', (tester) async {
         final reader = Reader();
-        final container = await pumpIcon(
-          tester,
-          reader,
-          Billing(true),
-          Preference(true),
-        );
+        final container = await pumpIcon(tester, reader);
         final chat = container.read(chatQuota.notifier)
           ..report(report(reader.now, weekly: 99));
         await tester.pumpAndSettle();
@@ -555,8 +532,7 @@ void registerWidgetAgentUsageRingsTests() {
         final container = await pumpIcon(
           tester,
           reader,
-          Billing(false),
-          Preference(true),
+          billing: Billing(false),
         );
         container
             .read(chatQuota.notifier)
@@ -581,8 +557,6 @@ void registerWidgetAgentUsageRingsTests() {
       await pumpIcon(
         tester,
         reader,
-        Billing(true),
-        Preference(true),
         body: ValueListenableBuilder<String?>(
           valueListenable: selected,
           builder: (context, provider, child) => AgentUsageRingIcon(
@@ -623,8 +597,6 @@ void registerWidgetAgentUsageRingsTests() {
       await pumpIcon(
         tester,
         reader,
-        Billing(true),
-        Preference(true),
         body: AgentUsageRingIcon(
           session: Session(),
           tool: AgentLaunchTool.pi,
@@ -641,7 +613,12 @@ void registerWidgetAgentUsageRingsTests() {
         tester,
       ) async {
         final reader = Reader();
-        await pumpIcon(tester, reader, Billing(pro), Preference(!pro));
+        await pumpIcon(
+          tester,
+          reader,
+          billing: Billing(pro),
+          preference: Preference(!pro),
+        );
         expect(reader.calls, 0);
         expect(find.byType(SplitUsageRing), findsNothing);
         await tester.pump(const Duration(minutes: 10));
@@ -656,33 +633,18 @@ void registerWidgetAgentUsageRingsTests() {
         final container = await pumpIcon(
           tester,
           reader,
-          Billing(true),
-          preference,
+          preference: preference,
         );
         expect(reader.calls, 1);
         expect(find.byType(SplitUsageRing), findsOneWidget);
-        reader.now = reader.now.add(const Duration(minutes: 10));
-        await tester.pump(const Duration(minutes: 10));
-        await tester.pumpAndSettle();
+        await advance(tester, reader, const Duration(minutes: 10));
         expect(reader.calls, 2);
-        for (final state in [
-          AppLifecycleState.inactive,
-          AppLifecycleState.hidden,
-          AppLifecycleState.paused,
-        ]) {
-          tester.binding.handleAppLifecycleStateChanged(state);
-        }
+        sendToBackground(tester);
         await tester.pumpAndSettle();
         // Paused Flutter apps do not render frames; polling must stop without a rebuild.
         await tester.pump(const Duration(minutes: 10));
         expect(reader.calls, 2);
-        for (final state in [
-          AppLifecycleState.hidden,
-          AppLifecycleState.inactive,
-          AppLifecycleState.resumed,
-        ]) {
-          tester.binding.handleAppLifecycleStateChanged(state);
-        }
+        returnToForeground(tester);
         await tester.pumpAndSettle();
         expect(reader.calls, 3);
         await preference.setEnabled(enabled: false);
@@ -708,13 +670,7 @@ void registerWidgetAgentUsageRingsTests() {
       final reader = Reader()..pending = Completer<AgentUsage?>();
       final changes = StreamController<MonetizationState>();
       final billing = Billing(true);
-      await pumpIcon(
-        tester,
-        reader,
-        billing,
-        Preference(true),
-        changes: changes.stream,
-      );
+      await pumpIcon(tester, reader, billing: billing, changes: changes.stream);
       expect(reader.calls, 1);
       billing.pro = false;
       changes.add(access(false));
@@ -753,8 +709,6 @@ void registerWidgetAgentUsageRingsTests() {
           await pumpIcon(
             tester,
             reader,
-            Billing(true),
-            Preference(true),
             body: AgentUsageRingIcon(
               session: Session(),
               tool: tool,
@@ -771,9 +725,7 @@ void registerWidgetAgentUsageRingsTests() {
                 .remaining,
             100,
           );
-          reader.now = reader.now.add(const Duration(seconds: 30));
-          await tester.pump(const Duration(seconds: 30));
-          await tester.pumpAndSettle();
+          await advance(tester, reader, const Duration(seconds: 30));
           expect(reader.calls, 2);
           expect(find.byType(SplitUsageRing), findsNothing);
           await tester.pumpWidget(const SizedBox.shrink());
@@ -784,7 +736,7 @@ void registerWidgetAgentUsageRingsTests() {
       'Claude keeps its last fresh meter during a scheduled read but hides a throttle',
       (tester) async {
         final reader = Reader();
-        await pumpIcon(tester, reader, Billing(true), Preference(true));
+        await pumpIcon(tester, reader);
         reader
           ..pending = Completer<AgentUsage?>()
           ..now = reader.now.add(const Duration(minutes: 10, seconds: 1));
@@ -809,7 +761,7 @@ void registerWidgetAgentUsageRingsTests() {
       'pending refresh expires the displayed snapshot without another read',
       (tester) async {
         final reader = Reader();
-        await pumpIcon(tester, reader, Billing(true), Preference(true));
+        await pumpIcon(tester, reader);
         reader
           ..pending = Completer<AgentUsage?>()
           ..now = reader.now.add(const Duration(minutes: 10, seconds: 1));
@@ -817,9 +769,7 @@ void registerWidgetAgentUsageRingsTests() {
         await tester.pumpAndSettle();
         expect(find.byType(SplitUsageRing), findsOneWidget);
         expect(reader.calls, 2);
-        reader.now = reader.now.add(const Duration(seconds: 59));
-        await tester.pump(const Duration(seconds: 59));
-        await tester.pumpAndSettle();
+        await advance(tester, reader, const Duration(seconds: 59));
         expect(find.byType(SplitUsageRing), findsNothing);
         expect(reader.calls, 2);
         reader.pending!.complete(
@@ -845,14 +795,10 @@ void registerWidgetAgentUsageRingsTests() {
       tester,
     ) async {
       final reader = Reader();
-      await pumpIcon(tester, reader, Billing(true), Preference(true));
-      reader.now = reader.now.add(const Duration(minutes: 10));
-      await tester.pump(const Duration(minutes: 10));
-      await tester.pumpAndSettle();
+      await pumpIcon(tester, reader);
+      await advance(tester, reader, const Duration(minutes: 10));
       expect(reader.calls, 2);
-      reader.now = reader.now.add(const Duration(minutes: 1));
-      await tester.pump(const Duration(minutes: 1));
-      await tester.pumpAndSettle();
+      await advance(tester, reader, const Duration(minutes: 1));
       expect(find.byType(SplitUsageRing), findsOneWidget);
       expect(reader.calls, 2);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -862,13 +808,11 @@ void registerWidgetAgentUsageRingsTests() {
       tester,
     ) async {
       final reader = Reader();
-      await pumpIcon(tester, reader, Billing(true), Preference(true));
+      await pumpIcon(tester, reader);
       reader.now = reader.now.add(const Duration(minutes: 5));
       await tester.pump(const Duration(minutes: 5));
       expect(reader.calls, 1);
-      reader.now = reader.now.add(const Duration(minutes: 5));
-      await tester.pump(const Duration(minutes: 5));
-      await tester.pumpAndSettle();
+      await advance(tester, reader, const Duration(minutes: 5));
       expect(reader.calls, 2);
       await tester.pumpWidget(const SizedBox.shrink());
     });
@@ -878,14 +822,12 @@ void registerWidgetAgentUsageRingsTests() {
       (tester) async {
         final reader = Reader()..status = AgentUsageStatus.rateLimited;
         reader.retryAt = reader.now.add(const Duration(minutes: 15));
-        await pumpIcon(tester, reader, Billing(true), Preference(true));
+        await pumpIcon(tester, reader);
         expect(reader.calls, 1);
         reader.now = reader.now.add(const Duration(minutes: 5));
         await tester.pump(const Duration(minutes: 5));
         expect(reader.calls, 1);
-        reader.now = reader.now.add(const Duration(minutes: 10));
-        await tester.pump(const Duration(minutes: 10));
-        await tester.pumpAndSettle();
+        await advance(tester, reader, const Duration(minutes: 10));
         expect(reader.calls, 2);
         expect(find.byType(SplitUsageRing), findsNothing);
         await tester.pumpWidget(const SizedBox.shrink());
@@ -900,8 +842,6 @@ void registerWidgetAgentUsageRingsTests() {
       await pumpIcon(
         tester,
         reader,
-        Billing(true),
-        Preference(true),
         body: Row(
           children: [
             for (var i = 0; i < 2; i++)
@@ -929,8 +869,6 @@ void registerWidgetAgentUsageRingsTests() {
       await pumpIcon(
         tester,
         reader,
-        Billing(true),
-        Preference(true),
         body: StatefulBuilder(
           builder: (_, setState) {
             update = setState;
@@ -975,11 +913,9 @@ void registerWidgetAgentUsageRingsTests() {
       (tester) async {
         final reader = Reader();
         reader.reset = reader.now.add(const Duration(seconds: 30));
-        await pumpIcon(tester, reader, Billing(true), Preference(true));
+        await pumpIcon(tester, reader);
         expect(reader.calls, 1);
-        reader.now = reader.now.add(const Duration(seconds: 30));
-        await tester.pump(const Duration(seconds: 30));
-        await tester.pumpAndSettle();
+        await advance(tester, reader, const Duration(seconds: 30));
         expect(reader.calls, 2);
         final rings = tester
             .widget<SplitUsageRing>(find.byType(SplitUsageRing))
@@ -996,7 +932,7 @@ void registerWidgetAgentUsageRingsTests() {
       (tester) async {
         final reader = Reader()..status = AgentUsageStatus.rateLimited;
         reader.reset = reader.now.add(const Duration(seconds: 30));
-        await pumpIcon(tester, reader, Billing(true), Preference(true));
+        await pumpIcon(tester, reader);
         reader.now = reader.now.add(const Duration(seconds: 30));
         await tester.pump(const Duration(seconds: 30));
         expect(reader.calls, 1);
@@ -1011,8 +947,6 @@ void registerWidgetAgentUsageRingsTests() {
       await pumpIcon(
         tester,
         reader,
-        Billing(true),
-        Preference(true),
         body: TickerMode(
           enabled: false,
           child: AgentUsageRingIcon(
@@ -1028,7 +962,7 @@ void registerWidgetAgentUsageRingsTests() {
       'covered terminal route stops polling until it becomes current again',
       (tester) async {
         final reader = Reader();
-        await pumpIcon(tester, reader, Billing(true), Preference(true));
+        await pumpIcon(tester, reader);
         final navigator = Navigator.of(
           tester.element(find.byType(AgentUsageRingIcon)),
         );
@@ -1056,8 +990,7 @@ void registerWidgetAgentUsageRingsTests() {
         await pumpIcon(
           tester,
           Reader(),
-          Billing(true),
-          preference,
+          preference: preference,
           body: const AgentUsageRingsMenuItem(),
         );
         expect(
@@ -1089,8 +1022,7 @@ void registerWidgetAgentUsageRingsTests() {
       await pumpIcon(
         tester,
         Reader(),
-        Billing(true),
-        preference,
+        preference: preference,
         body: MenuAnchor(
           menuChildren: const [
             SubmenuButton(
@@ -1120,8 +1052,7 @@ void registerWidgetAgentUsageRingsTests() {
         await pumpIcon(
           tester,
           Reader(),
-          Billing(true),
-          preference,
+          preference: preference,
           body: const AgentUsageRingsMenuItem(),
         );
         expect(find.text('Show usage rings'), findsOneWidget);

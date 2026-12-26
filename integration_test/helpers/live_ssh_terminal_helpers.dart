@@ -1,8 +1,44 @@
-// ignore_for_file: public_member_api_docs
+import 'dart:convert';
+import 'dart:io';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:xterm/xterm.dart';
+
+/// The development machine, as the device under test reaches it.
+String get deviceReachableHost => Platform.isAndroid ? '10.0.2.2' : '127.0.0.1';
+
+Future<SSHClient> connectSshClient({
+  required String host,
+  required int port,
+  required String username,
+  required String privateKeyBase64,
+}) async {
+  final socket = await SSHSocket.connect(host, port);
+  return SSHClient(
+    socket,
+    username: username,
+    onVerifyHostKey: (_, _) => true,
+    identities: SSHKeyPair.fromPem(utf8.decode(base64Decode(privateKeyBase64))),
+  );
+}
+
+/// The stdout of [session], or its stderr when stdout is empty.
+Future<String> drainSshSession(SSHSession session) async {
+  final stdout = StringBuffer();
+  final stderr = StringBuffer();
+  final stdoutFuture = session.stdout
+      .cast<List<int>>()
+      .transform(utf8.decoder)
+      .forEach(stdout.write);
+  final stderrFuture = session.stderr
+      .cast<List<int>>()
+      .transform(utf8.decoder)
+      .forEach(stderr.write);
+  await Future.wait<void>([stdoutFuture, stderrFuture, session.done]);
+  return stdout.toString().isNotEmpty ? stdout.toString() : stderr.toString();
+}
 
 Future<void> pumpUntilConnected(
   WidgetTester tester, {

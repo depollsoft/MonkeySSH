@@ -1,11 +1,7 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 
 import 'package:drift/native.dart';
-import 'package:flutter/services.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -15,9 +11,11 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_registry_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
-import 'package:monkeyssh/presentation/screens/acp_custom_providers_screen.dart';
 
+import '../helpers/tap_visible.dart';
 import '../helpers/tooltip_finder.dart';
+import '../helpers/unmount.dart';
+import '../support/custom_providers_screen.dart';
 
 Map<String, Object?> _widgetRegistryPayload() => <String, Object?>{
   'version': '1.0.0',
@@ -72,72 +70,25 @@ Map<String, Object?> _widgetRegistryPayload() => <String, Object?>{
   ],
 };
 
-Future<AcpCustomProviderService> _pumpScreen(
+Future<void> _pumpScreen(
   WidgetTester tester,
-  AppDatabase db, {
-  required AcpRegistryService registryService,
-}) async {
-  tester.view.physicalSize = const Size(430, 932);
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
-  final settings = SettingsService(db);
-  await tester.pumpWidget(
-    ProviderScope(
-      overrides: [
-        settingsServiceProvider.overrideWithValue(settings),
-        acpRegistryServiceProvider.overrideWithValue(registryService),
-      ],
-      child: MaterialApp(
-        builder: (context, child) => MediaQuery(
-          data: MediaQuery.of(context).copyWith(disableAnimations: true),
-          child: child!,
-        ),
-        home: const AcpCustomProvidersScreen(),
-      ),
-    ),
-  );
-  await tester.pumpAndSettle();
-  return AcpCustomProviderService(settings);
-}
-
-Future<void> _unmount(WidgetTester tester) async {
-  await tester.pumpWidget(const SizedBox.shrink());
-  await tester.pump(Duration.zero);
-}
-
-Future<void> _tapVisible(WidgetTester tester, Finder finder) async {
-  await tester.ensureVisible(finder);
-  await tester.pumpAndSettle();
-  await tester.tap(finder);
-  await tester.pumpAndSettle();
-}
+  AppDatabase db,
+  AcpRegistryService registryService,
+) => pumpCustomProvidersScreen(
+  tester,
+  db,
+  overrides: [acpRegistryServiceProvider.overrideWithValue(registryService)],
+);
 
 void main() {
   late AppDatabase db;
-  String? clipboardText;
+  late FakeClipboard clipboard;
 
   setUp(() {
     db = AppDatabase.forTesting(NativeDatabase.memory());
-    clipboardText = null;
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-          if (call.method == 'Clipboard.setData') {
-            clipboardText =
-                (call.arguments as Map<Object?, Object?>)['text'] as String?;
-          }
-          if (call.method == 'Clipboard.getData') {
-            return <String, Object?>{'text': clipboardText};
-          }
-          return null;
-        });
+    clipboard = FakeClipboard();
   });
-
-  tearDown(() async {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(SystemChannels.platform, null);
-    await db.close();
-  });
+  tearDown(() => db.close());
 
   testWidgets(
     'browses registry, searches, shows distribution pills & already-added badge, and requires SHA-256 approval',
@@ -162,7 +113,7 @@ void main() {
           (_) async => http.Response(jsonEncode(_widgetRegistryPayload()), 200),
         ),
       );
-      await _pumpScreen(tester, db, registryService: registryService);
+      await _pumpScreen(tester, db, registryService);
 
       // Open via AppBar tooltip action when list is non-empty.
       await tester.tap(findTooltip('Browse ACP Registry'));
@@ -192,7 +143,6 @@ void main() {
         findsNothing,
       );
 
-      // Search with no results shows empty state + Clear search.
       await tester.enterText(
         find.byKey(const ValueKey('acp-registry-search')),
         'nonexistent-agent-xyz',
@@ -220,7 +170,7 @@ void main() {
       );
       expect(find.text('FAST_AGENT_MODEL'), findsOneWidget);
 
-      await _tapVisible(
+      await tapVisible(
         tester,
         find.byKey(const ValueKey('acp-registry-configure')),
       );
@@ -228,10 +178,7 @@ void main() {
       // Editor opens prefilled for a NEW agent (Save and Review, never pre-approved).
       expect(find.text('Add Custom Agent'), findsOneWidget);
       expect(find.text('Save and Review'), findsOneWidget);
-      await _tapVisible(
-        tester,
-        find.byKey(const ValueKey('custom-agent-save')),
-      );
+      await tapVisible(tester, find.byKey(const ValueKey('custom-agent-save')));
 
       // SHA-256 approval sheet opens and agent is still unapproved until user taps Approve.
       expect(find.text('approve agent'), findsOneWidget);
@@ -250,7 +197,7 @@ void main() {
       );
       expect(fastStored.isCommandApproved, isFalse);
 
-      await _tapVisible(
+      await tapVisible(
         tester,
         find.byKey(const ValueKey('custom-agent-approve')),
       );
@@ -263,7 +210,7 @@ void main() {
             .isCommandApproved,
         isTrue,
       );
-      await _unmount(tester);
+      await unmount(tester);
     },
   );
 
@@ -275,7 +222,7 @@ void main() {
           (_) async => http.Response(jsonEncode(_widgetRegistryPayload()), 200),
         ),
       );
-      await _pumpScreen(tester, db, registryService: registryService);
+      await _pumpScreen(tester, db, registryService);
 
       // Open from empty state action.
       await tester.tap(find.text('Browse ACP Registry'));
@@ -286,7 +233,6 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Switch from npx to Binary distribution.
       await tester.tap(find.text('Binary'));
       await tester.pumpAndSettle();
 
@@ -312,42 +258,40 @@ void main() {
         '~/.local/share/monkeyssh/acp-registry/claude-acp/0.114.0/claude-agent-acp',
       );
       await tester.pumpAndSettle();
-      await _tapVisible(
+      await tapVisible(
         tester,
         find.byKey(const ValueKey('acp-registry-configure')),
       );
       expect(find.textContaining('instead of a ~/ path'), findsOneWidget);
 
-      // Select windows-x86_64 and verify PowerShell installer is shown.
-      await _tapVisible(
+      await tapVisible(
         tester,
         find.byKey(const ValueKey('acp-registry-platform-windows-x86_64')),
       );
       expect(find.text('Host install command (PowerShell)'), findsOneWidget);
-      await _tapVisible(
+      await tapVisible(
         tester,
         find.byKey(const ValueKey('acp-registry-copy-install')),
       );
-      expect(clipboardText, contains('Expand-Archive'));
-      expect(clipboardText, contains('Get-FileHash'));
+      expect(clipboard.text, contains('Expand-Archive'));
+      expect(clipboard.text, contains('Get-FileHash'));
 
-      // Select linux-x86_64 and copy install command.
-      await _tapVisible(
+      await tapVisible(
         tester,
         find.byKey(const ValueKey('acp-registry-platform-linux-x86_64')),
       );
-      await _tapVisible(
+      await tapVisible(
         tester,
         find.byKey(const ValueKey('acp-registry-copy-install')),
       );
-      expect(clipboardText, isNotNull);
+      expect(clipboard.text, isNotNull);
       expect(
-        clipboardText,
+        clipboard.text,
         contains("curl --proto '=https' --proto-redir '=https'"),
       );
-      expect(clipboardText, contains('tar -xzf'));
+      expect(clipboard.text, contains('tar -xzf'));
       expect(
-        clipboardText,
+        clipboard.text,
         contains(
           '330fdfdccb85218f0d301589cb0743a40685578092b7fc67e21601bc6a017ad1',
         ),
@@ -372,11 +316,11 @@ void main() {
       );
       final buttonBottom = tester.getBottomLeft(configureButton).dy;
       expect(buttonBottom, lessThanOrEqualTo(932 - 320));
-      await _tapVisible(tester, configureButton);
+      await tapVisible(tester, configureButton);
 
       expect(find.text('Add Custom Agent'), findsOneWidget);
       expect(find.text(resolvedPath), findsAtLeastNWidgets(1));
-      await _unmount(tester);
+      await unmount(tester);
     },
   );
 
@@ -395,7 +339,7 @@ void main() {
         return http.Response(jsonEncode(_widgetRegistryPayload()), 200);
       }),
     );
-    await _pumpScreen(tester, db, registryService: registryService);
+    await _pumpScreen(tester, db, registryService);
 
     await tester.tap(find.text('Browse ACP Registry'));
     await tester.pump();
@@ -421,6 +365,6 @@ void main() {
     await tester.tap(findTooltip('Refresh registry'));
     await tester.pumpAndSettle();
     expect(attempts, 3);
-    await _unmount(tester);
+    await unmount(tester);
   });
 }

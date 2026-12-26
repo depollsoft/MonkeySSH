@@ -6,7 +6,6 @@ import 'package:xterm/xterm.dart';
 
 const _prompt = '\x1b]133;A;cl=line\x07\$ \x1b]133;B\x07';
 
-/// Registers tests from monkey_terminal_prompt_tap_test.dart.
 void registerWidgetMonkeyTerminalPromptTapTests() {
   group('monkey_terminal_prompt_tap', () {
     late List<String> output;

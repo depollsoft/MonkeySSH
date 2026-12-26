@@ -7,9 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
-import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
-import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/remote_multiplexer_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -19,10 +17,8 @@ import 'package:monkeyssh/domain/services/tmux_service.dart'
 
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 
-class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
-
-/// Registers tests from terminal_connection_backend_service_test.dart.
 void registerDomainServicesTerminalConnectionBackendServiceTests() {
   group('terminal_connection_backend_service', () {
     for (final useTmux in [false, true]) {
@@ -41,7 +37,7 @@ void registerDomainServicesTerminalConnectionBackendServiceTests() {
         }
         final backend = TerminalConnectionBackendService(
           tmuxMultiplexer: _FakeRemoteMultiplexerService(),
-          monkeyMuxService: _MockMonkeyMuxService(),
+          monkeyMuxService: MockMonkeyMuxService(),
         ).resolve(session);
         final result = backend.runClientCommand(
           'probe',
@@ -76,7 +72,7 @@ void registerDomainServicesTerminalConnectionBackendServiceTests() {
       test('resolves direct backend when no multiplexer is active', () {
         final service = TerminalConnectionBackendService(
           tmuxMultiplexer: _FakeRemoteMultiplexerService(),
-          monkeyMuxService: _MockMonkeyMuxService(),
+          monkeyMuxService: MockMonkeyMuxService(),
         );
 
         final backend = service.resolve(_buildSession(MockSshClient()));
@@ -96,7 +92,7 @@ void registerDomainServicesTerminalConnectionBackendServiceTests() {
             });
         final service = TerminalConnectionBackendService(
           tmuxMultiplexer: _FakeRemoteMultiplexerService(),
-          monkeyMuxService: _MockMonkeyMuxService(),
+          monkeyMuxService: MockMonkeyMuxService(),
         );
         final backend = service.resolve(_buildSession(client));
 
@@ -127,7 +123,7 @@ void registerDomainServicesTerminalConnectionBackendServiceTests() {
         final session = _buildSession(client);
         final backend = TerminalConnectionBackendService(
           tmuxMultiplexer: _FakeRemoteMultiplexerService(),
-          monkeyMuxService: _MockMonkeyMuxService(),
+          monkeyMuxService: MockMonkeyMuxService(),
         ).resolve(session);
 
         // A command that opened fine but never exits used to hold its exec slot
@@ -158,7 +154,7 @@ void registerDomainServicesTerminalConnectionBackendServiceTests() {
           );
           final service = TerminalConnectionBackendService(
             tmuxMultiplexer: tmuxMultiplexer,
-            monkeyMuxService: _MockMonkeyMuxService(),
+            monkeyMuxService: MockMonkeyMuxService(),
           );
           final session = _buildSession(MockSshClient())
             ..remoteMuxBackend = RemoteMuxBackend.tmux
@@ -200,7 +196,7 @@ void registerDomainServicesTerminalConnectionBackendServiceTests() {
       test(
         'runs MonkeyMux client commands through the control channel',
         () async {
-          final monkeyMuxService = _MockMonkeyMuxService();
+          final monkeyMuxService = MockMonkeyMuxService();
           final session = _buildSession(MockSshClient())
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'dev';
@@ -240,22 +236,10 @@ void registerDomainServicesTerminalConnectionBackendServiceTests() {
   });
 }
 
-SshSession _buildSession(SSHClient client) => SshSession(
-  connectionId: 42,
-  hostId: 7,
-  client: client,
-  config: const SshConnectionConfig(
-    hostname: 'example.com',
-    port: 22,
-    username: 'tester',
-  ),
-);
+SshSession _buildSession(SSHClient client) =>
+    testSshSession(client, connectionId: 42, hostId: 7);
 
-SSHSession _buildExecSession({
-  String stdout = '',
-  String stderr = '',
-  int? exitCode,
-}) {
+SSHSession _buildExecSession({String stdout = '', int? exitCode}) {
   final exec = MockSessionWithChannel();
   when(() => exec.exitCode).thenReturn(exitCode);
   when(() => exec.stdout).thenAnswer(
@@ -263,41 +247,17 @@ SSHSession _buildExecSession({
       Uint8List.fromList(utf8.encode(stdout)),
     ]),
   );
-  when(() => exec.stderr).thenAnswer(
-    (_) => Stream<Uint8List>.fromIterable([
-      Uint8List.fromList(utf8.encode(stderr)),
-    ]),
-  );
+  when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
   when(() => exec.done).thenAnswer((_) => Future<void>.value());
   return exec;
 }
 
-class _FakeRemoteMultiplexerService implements RemoteMultiplexerService {
+class _FakeRemoteMultiplexerService extends Fake
+    implements RemoteMultiplexerService {
   _FakeRemoteMultiplexerService({this.context});
 
   final TmuxPaneContext? context;
   final List<String> calls = <String>[];
-
-  @override
-  Future<String?> detectedVersion(
-    SshSession session,
-    String sessionName, {
-    String? extraFlags,
-  }) async => null;
-
-  @override
-  Future<List<TmuxWindow>> listWindows(
-    SshSession session,
-    String sessionName, {
-    String? extraFlags,
-  }) async => const <TmuxWindow>[];
-
-  @override
-  Stream<TmuxWindowChangeEvent> watchWindowChanges(
-    SshSession session,
-    String sessionName, {
-    String? extraFlags,
-  }) => const Stream<TmuxWindowChangeEvent>.empty();
 
   @override
   Future<TmuxPaneContext?> currentPaneContext(
@@ -308,17 +268,6 @@ class _FakeRemoteMultiplexerService implements RemoteMultiplexerService {
   }) async {
     calls.add('context:$sessionName:$extraFlags');
     return context;
-  }
-
-  @override
-  Future<String?> currentPanePath(
-    SshSession session,
-    String sessionName, {
-    SshExecPriority priority = SshExecPriority.normal,
-    String? extraFlags,
-  }) async {
-    calls.add('path:$sessionName:$extraFlags');
-    return context?.currentPath;
   }
 
   @override
@@ -362,9 +311,6 @@ class _FakeRemoteMultiplexerService implements RemoteMultiplexerService {
   }
 
   @override
-  bool isExecChannelCoolingDown(SshSession session) => false;
-
-  @override
   bool get clientCommandsUseControlChannel => false;
 
   @override
@@ -374,28 +320,4 @@ class _FakeRemoteMultiplexerService implements RemoteMultiplexerService {
     String command, {
     SshExecPriority priority = SshExecPriority.normal,
   }) => runSshClientCommand(session, command, priority: priority);
-
-  @override
-  Future<bool> hasForegroundClientOrThrow(
-    SshSession session,
-    String sessionName, {
-    String? extraFlags,
-  }) async => true;
-
-  @override
-  Future<String?> foregroundSessionNameOrThrow(
-    SshSession session, {
-    String? extraFlags,
-  }) async => null;
-
-  @override
-  Future<void> refreshTerminalTheme(
-    SshSession session,
-    String sessionName,
-    TerminalThemeData theme, {
-    String? extraFlags,
-    bool forceForegroundRedraw = false,
-  }) async {
-    calls.add('theme:$sessionName:$extraFlags:$forceForegroundRedraw');
-  }
 }

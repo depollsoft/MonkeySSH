@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -12,51 +10,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/kitty_clipboard_protocol.dart';
 import 'package:monkeyssh/domain/services/kitty_clipboard_service.dart';
 
+import '../../helpers/fake_kitty_clipboard_platform.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
 
 String b64(String value) => base64Encode(utf8.encode(value));
-
-class _FakePlatform implements KittyClipboardPlatform {
-  final stored = <String, Uint8List>{};
-  bool failWrite = false;
-  bool throwOnRead = false;
-  Future<Uint8List?>? pendingRead;
-  void Function()? onRead;
-  final written = <List<KittyClipboardEntry>>[];
-
-  @override
-  Future<List<String>> availableTypes() async => stored.keys.toList();
-
-  @override
-  Future<Uint8List?> read(String mime) async {
-    onRead?.call();
-    if (throwOnRead) {
-      throw PlatformException(code: 'denied');
-    }
-    final pending = pendingRead;
-    if (pending != null) {
-      pendingRead = null;
-      return pending;
-    }
-    return stored[mime];
-  }
-
-  @override
-  Future<List<String>?> write(List<KittyClipboardEntry> entries) async {
-    written.add(entries);
-    if (failWrite) {
-      return null;
-    }
-    stored
-      ..clear()
-      ..addAll({for (final entry in entries) entry.mime: entry.data});
-    return [for (final entry in entries) entry.mime];
-  }
-
-  @override
-  Future<KittyClipboardPasteRead> readPasteSnapshot() async =>
-      KittyClipboardPasteRead.snapshot(KittyClipboardSnapshot(stored));
-}
 
 class _Harness {
   _Harness({int maxWriteBytes = kittyClipboardMaxBytes}) {
@@ -77,7 +34,7 @@ class _Harness {
     );
   }
 
-  final platform = _FakePlatform();
+  final platform = FakeKittyClipboardPlatform();
   final logger = RecordingDiagnosticsLogger();
   final replies = <String>[];
   late final KittyClipboardHandler handler;
@@ -117,7 +74,31 @@ String dataPacket(
 String status(String op, String status, {String id = ''}) =>
     '\x1b]5522;type=$op:status=$status${id.isEmpty ? '' : ':id=$id'}\x1b\\';
 
-/// Registers tests from kitty_clipboard_service_test.dart.
+/// Pastes an image with the text "pasted" and returns the password to read it.
+Future<String> _sendPasteEvent(_Harness harness) async {
+  final snapshot = KittyClipboardSnapshot({
+    'image/png': Uint8List.fromList([0x89, 0x50, 0x4E, 0x47]),
+    'text/plain': utf8.encode('pasted'),
+  });
+  expect(
+    await harness.handler.sendPasteEvent(snapshot),
+    KittyClipboardPasteEventResult.sent,
+  );
+  final packets = await harness.packets();
+  expect(packets, hasLength(3));
+  final password = RegExp(':pw=([A-Za-z0-9+/=]+)')
+      .firstMatch(packets.first)!
+      .group(1)!;
+  final pw = utf8.decode(base64Decode(password));
+  expect(pw, hasLength(22));
+  expect(packets, [
+    '\x1b]5522;type=read:status=OK:pw=$password\x1b\\',
+    dataPacket('.', 'image/png text/plain\n', password: password),
+    '\x1b]5522;type=read:status=DONE:pw=$password\x1b\\',
+  ]);
+  return password;
+}
+
 void registerDomainServicesKittyClipboardServiceTests() {
   group('kitty_clipboard_service', () {
     group('writes', () {
@@ -395,13 +376,7 @@ void registerDomainServicesKittyClipboardServiceTests() {
         'reads past the limit are answered EBUSY and keep their grant',
         () async {
           final harness = _Harness();
-          final paste = harness.handler.sendPasteEvent(
-            KittyClipboardSnapshot({'text/plain': utf8.encode('pasted')}),
-          );
-          expect(await paste, KittyClipboardPasteEventResult.sent);
-          final password = RegExp(':pw=([A-Za-z0-9+/=]+)')
-              .firstMatch((await harness.packets()).first)!
-              .group(1)!;
+          final password = await _sendPasteEvent(harness);
           String pasteRead(String id) =>
               'type=read:id=$id:pw=$password'
               ':name=${b64(kittyClipboardPasteEventName)};${b64('text/plain')}';
@@ -523,36 +498,12 @@ void registerDomainServicesKittyClipboardServiceTests() {
     });
 
     group('paste events', () {
-      Future<String> sendPasteEvent(_Harness harness) async {
-        final snapshot = KittyClipboardSnapshot({
-          'image/png': Uint8List.fromList([0x89, 0x50, 0x4E, 0x47]),
-          'text/plain': utf8.encode('pasted'),
-        });
-        expect(
-          await harness.handler.sendPasteEvent(snapshot),
-          KittyClipboardPasteEventResult.sent,
-        );
-        final packets = await harness.packets();
-        expect(packets, hasLength(3));
-        final password = RegExp(':pw=([A-Za-z0-9+/=]+)')
-            .firstMatch(packets.first)!
-            .group(1)!;
-        final pw = utf8.decode(base64Decode(password));
-        expect(pw, hasLength(22));
-        expect(packets, [
-          '\x1b]5522;type=read:status=OK:pw=$password\x1b\\',
-          dataPacket('.', 'image/png text/plain\n', password: password),
-          '\x1b]5522;type=read:status=DONE:pw=$password\x1b\\',
-        ]);
-        return password;
-      }
-
       test(
         'list the pasted types and serve them once to their password',
         () async {
           // Reading the clipboard is off, but the user pasted.
           final harness = _Harness()..canRead = false;
-          final password = await sendPasteEvent(harness);
+          final password = await _sendPasteEvent(harness);
           final name = b64(kittyClipboardPasteEventName);
 
           // A listing does not use the password up.
@@ -578,7 +529,7 @@ void registerDomainServicesKittyClipboardServiceTests() {
 
       test('ignore a password without a name, or one that expired', () async {
         final harness = _Harness()..canRead = false;
-        final password = await sendPasteEvent(harness);
+        final password = await _sendPasteEvent(harness);
         harness.osc('type=read:pw=$password;${b64('text/plain')}');
         expect(await harness.packets(), [status('read', 'EPERM')]);
 
@@ -711,13 +662,7 @@ void registerDomainServicesKittyClipboardServiceTests() {
       test('ends the open write and the paste grants', () async {
         final harness = _Harness();
         harness.platform.stored['text/plain'] = utf8.encode('secret');
-        final paste = harness.handler.sendPasteEvent(
-          KittyClipboardSnapshot({'text/plain': utf8.encode('pasted')}),
-        );
-        expect(await paste, KittyClipboardPasteEventResult.sent);
-        final password = RegExp(':pw=([A-Za-z0-9+/=]+)')
-            .firstMatch((await harness.packets()).first)!
-            .group(1)!;
+        final password = await _sendPasteEvent(harness);
         harness
           ..canRead = false
           ..osc('type=write:id=w')

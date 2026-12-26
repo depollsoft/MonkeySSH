@@ -1,8 +1,7 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,6 +20,80 @@ import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/powershell_test_helpers.dart';
+import '../../helpers/view_size.dart';
+
+/// A client of a Unix or [windows] host that cannot run anything yet.
+MockSshClient _client({bool windows = false}) {
+  final client = MockSshClient();
+  when(() => client.remoteVersion).thenReturn(
+    windows ? 'SSH-2.0-OpenSSH_for_Windows_9.5' : 'SSH-2.0-OpenSSH_9.6',
+  );
+  return client;
+}
+
+SshSession _session(MockSshClient client, int connectionId, {int hostId = 3}) =>
+    SshSession(
+      connectionId: connectionId,
+      hostId: hostId,
+      client: client,
+      config: const SshConnectionConfig(
+        hostname: 'example.test',
+        port: 22,
+        username: 'dev',
+      ),
+    );
+
+/// The channel of a command that prints [stdout] and [stderr] and exits with
+/// [exitCode] at once, or when [done] completes.
+SSHSession _channel({
+  String stdout = '',
+  String stderr = '',
+  int exitCode = 0,
+  Future<void>? done,
+}) {
+  Stream<Uint8List> output(String text) => text.isEmpty
+      ? const Stream.empty()
+      : Stream.value(Uint8List.fromList(utf8.encode(text)));
+  final channel = MockSessionWithChannel();
+  when(() => channel.stdout).thenAnswer((_) => output(stdout));
+  when(() => channel.stderr).thenAnswer((_) => output(stderr));
+  when(() => channel.done).thenAnswer((_) => done ?? Future.value());
+  when(() => channel.exitCode).thenReturn(exitCode);
+  when(channel.close).thenReturn(null);
+  return channel;
+}
+
+/// Shows a Launch button for [provider]. The returned list gets the result of
+/// each launch.
+Future<List<({AcpLaunchCommand? override, bool terminal})?>> _pumpLaunchButton(
+  WidgetTester tester,
+  SshSession session,
+  AcpBuiltinProvider provider, {
+  Future<bool> Function()? requireAccess,
+}) async {
+  final results = <({AcpLaunchCommand? override, bool terminal})?>[];
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Builder(
+        builder: (context) => Scaffold(
+          body: TextButton(
+            onPressed: () async => results.add(
+              await resolveAcpRemoteProviderLaunch(
+                context: context,
+                session: session,
+                provider: provider,
+                canUseTerminalCli: true,
+                requireAgentManagementAccess: requireAccess ?? () async => true,
+              ),
+            ),
+            child: const Text('Launch'),
+          ),
+        ),
+      ),
+    ),
+  );
+  return results;
+}
 
 void registerAcpConnectionSupportTests() {
   group('acp_connection_support', () {
@@ -30,44 +103,19 @@ void registerAcpConnectionSupportTests() {
         test(
           'OpenCode sign-in uses cached launch probe: windows=$windows executable=$executable',
           () async {
-            final client = MockSshClient();
-            when(() => client.remoteVersion).thenReturn(
-              windows
-                  ? 'SSH-2.0-OpenSSH_for_Windows_9.5'
-                  : 'SSH-2.0-OpenSSH_9.6',
-            );
+            final client = _client(windows: windows);
             final prefix = windows ? 'C:/tools' : '/opt/tools';
             var probes = 0;
             when(
               () => client.execute(any(), pty: any(named: 'pty')),
             ).thenAnswer((_) async {
               probes++;
-              final channel = MockSSHSession();
               final output =
                   '$executable\u001f$prefix/$executable\n'
                   '${executable == 'opencode2' ? 'opencode\u001f$prefix/opencode\n' : ''}';
-              when(() => channel.stdout).thenAnswer(
-                (_) => Stream<Uint8List>.value(
-                  Uint8List.fromList(utf8.encode(output)),
-                ),
-              );
-              when(() => channel.stderr)
-                  .thenAnswer((_) => const Stream<Uint8List>.empty());
-              when(() => channel.done).thenAnswer((_) async {});
-              when(() => channel.exitCode).thenReturn(0);
-              when(channel.close).thenReturn(null);
-              return channel;
+              return _channel(stdout: output);
             });
-            final session = SshSession(
-              connectionId: 92,
-              hostId: 3,
-              client: client,
-              config: const SshConnectionConfig(
-                hostname: 'example.test',
-                port: 22,
-                username: 'dev',
-              ),
-            );
+            final session = _session(client, 92);
             await prewarmAcpRemoteExecutables(session);
             final command = await resolveAcpTerminalAuthCommand(
               providerId: AcpBuiltinProviderIds.openCode,
@@ -90,12 +138,7 @@ void registerAcpConnectionSupportTests() {
           (tester) async {
             var failNextProbe = native;
             final executable = windows ? 'antigravity-cli' : 'agy';
-            final client = MockSshClient();
-            when(() => client.remoteVersion).thenReturn(
-              windows
-                  ? 'SSH-2.0-OpenSSH_for_Windows_9.5'
-                  : 'SSH-2.0-OpenSSH_9.6',
-            );
+            final client = _client(windows: windows);
             final prefix = windows ? 'C:/tools' : '/opt/tools';
             when(
               () => client.execute(any(), pty: any(named: 'pty')),
@@ -108,41 +151,19 @@ void registerAcpConnectionSupportTests() {
                 failNextProbe = false;
                 throw TimeoutException('test probe timed out');
               }
-              final channel = MockSSHSession();
-              Stream<Uint8List> output(String text) =>
-                  Stream.value(Uint8List.fromList(utf8.encode(text)));
-              when(() => channel.stdout).thenAnswer(
-                (_) => output(
-                  help
-                      ? ''
-                      : '${installed ? '$executable\u001f$prefix/$executable\n' : ''}'
-                            'npx\u001f$prefix/npx\nagy-acp\u001f$prefix/agy-acp\n'
-                            '$acpExecutableProbeCompleteMarker\n',
-                ),
+              return _channel(
+                stdout: help
+                    ? ''
+                    : '${installed ? '$executable\u001f$prefix/$executable\n' : ''}'
+                          'npx\u001f$prefix/npx\nagy-acp\u001f$prefix/agy-acp\n'
+                          '$acpExecutableProbeCompleteMarker\n',
+                // agy prints its subcommand list to stderr.
+                stderr: help
+                    ? 'Available subcommands:\n  help   Show help\n${native ? '  acp    Start the ACP server\n' : ''}'
+                    : '',
               );
-              // agy prints its subcommand list to stderr.
-              when(() => channel.stderr).thenAnswer(
-                (_) => output(
-                  help
-                      ? 'Available subcommands:\n  help   Show help\n${native ? '  acp    Start the ACP server\n' : ''}'
-                      : '',
-                ),
-              );
-              when(() => channel.done).thenAnswer((_) async {});
-              when(() => channel.exitCode).thenReturn(0);
-              when(channel.close).thenReturn(null);
-              return channel;
             });
-            final session = SshSession(
-              connectionId: 95,
-              hostId: 3,
-              client: client,
-              config: const SshConnectionConfig(
-                hostname: 'example.test',
-                port: 22,
-                username: 'dev',
-              ),
-            );
+            final session = _session(client, 95);
             await tester.pumpWidget(
               const MaterialApp(home: Scaffold(body: SizedBox())),
             );
@@ -223,35 +244,12 @@ void registerAcpConnectionSupportTests() {
     ]) {
       test('terminal sign-in substitutes the installed probe candidate: '
           '$providerId installed=$installed', () async {
-        final client = MockSshClient();
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              final channel = MockSessionWithChannel();
-              when(() => channel.stdout).thenAnswer(
-                (_) => Stream<Uint8List>.value(
-                  Uint8List.fromList(
-                    utf8.encode('$installed\u001f/opt/tools/$installed\n'),
-                  ),
-                ),
-              );
-              when(() => channel.stderr)
-                  .thenAnswer((_) => const Stream<Uint8List>.empty());
-              when(() => channel.done).thenAnswer((_) async {});
-              when(() => channel.exitCode).thenReturn(0);
-              when(channel.close).thenReturn(null);
-              return channel;
-            });
-        final session = SshSession(
-          connectionId: 93,
-          hostId: 3,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.test',
-            port: 22,
-            username: 'dev',
-          ),
+        final client = _client();
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
+          (_) async =>
+              _channel(stdout: '$installed\u001f/opt/tools/$installed\n'),
         );
+        final session = _session(client, 93);
         final command = await resolveAcpTerminalAuthCommand(
           providerId: providerId,
           session: session,
@@ -267,19 +265,13 @@ void registerAcpConnectionSupportTests() {
             (tester) async {
               var installedAdapter = adapterWasInstalled;
               final installs = <String>[];
-              final client = MockSshClient();
-              when(() => client.remoteVersion).thenReturn(
-                windows
-                    ? 'SSH-2.0-OpenSSH_for_Windows_9.5'
-                    : 'SSH-2.0-OpenSSH_9.6',
-              );
+              final client = _client(windows: windows);
               final prefix = windows ? 'C:/tools' : '/opt/tools';
               when(() => client.execute(any(), pty: any(named: 'pty')))
                   .thenAnswer((invocation) async {
                     final command = decodeEncodedPowerShell(
                       invocation.positionalArguments.single as String,
                     );
-                    final channel = MockSSHSession();
                     if (command.contains('npm install -g')) {
                       installs.add(command);
                       installedAdapter = true;
@@ -291,50 +283,13 @@ void registerAcpConnectionSupportTests() {
                         'muse-code-acp\u001f$prefix/muse-code-acp',
                       if (installedMuse) 'muse\u001f$prefix/muse',
                     ].join('\n');
-                    when(() => channel.stdout).thenAnswer(
-                      (_) => Stream<Uint8List>.value(
-                        Uint8List.fromList(utf8.encode(output)),
-                      ),
-                    );
-                    when(() => channel.stderr)
-                        .thenAnswer((_) => const Stream<Uint8List>.empty());
-                    when(() => channel.done).thenAnswer((_) async {});
-                    when(() => channel.exitCode).thenReturn(0);
-                    when(channel.close).thenReturn(null);
-                    return channel;
+                    return _channel(stdout: output);
                   });
-              final session = SshSession(
-                connectionId: 1,
-                hostId: 1,
-                client: client,
-                config: const SshConnectionConfig(
-                  hostname: 'example.test',
-                  port: 22,
-                  username: 'dev',
-                ),
-              );
-              ({AcpLaunchCommand? override, bool terminal})? result;
-              var completed = false;
-              await tester.pumpWidget(
-                MaterialApp(
-                  home: Builder(
-                    builder: (context) => Scaffold(
-                      body: TextButton(
-                        onPressed: () async {
-                          result = await resolveAcpRemoteProviderLaunch(
-                            context: context,
-                            session: session,
-                            provider: acpMuseCodeProvider,
-                            canUseTerminalCli: true,
-                            requireAgentManagementAccess: () async => true,
-                          );
-                          completed = true;
-                        },
-                        child: const Text('Launch'),
-                      ),
-                    ),
-                  ),
-                ),
+              final session = _session(client, 1, hostId: 1);
+              final results = await _pumpLaunchButton(
+                tester,
+                session,
+                acpMuseCodeProvider,
               );
               await tester.tap(find.text('Launch'));
               await tester.pumpAndSettle();
@@ -345,8 +300,7 @@ void registerAcpConnectionSupportTests() {
                 expect(find.text('Use terminal CLI'), findsNothing);
                 await tester.tap(find.text('OK'));
                 await tester.pumpAndSettle();
-                expect(completed, isTrue);
-                expect(result, isNull);
+                expect(results.single, isNull);
               } else {
                 if (!adapterWasInstalled) {
                   expect(
@@ -373,9 +327,10 @@ void registerAcpConnectionSupportTests() {
                       )!,
                     ),
                 ]);
-                expect(completed, isTrue);
-                expect(result!.terminal, isFalse);
-                expect(result!.override!.argv, ['$prefix/muse-code-acp']);
+                expect(results.single!.terminal, isFalse);
+                expect(results.single!.override!.argv, [
+                  '$prefix/muse-code-acp',
+                ]);
               }
             },
           );
@@ -411,10 +366,7 @@ void registerAcpConnectionSupportTests() {
             windows: windows,
             update: false,
           )!;
-          final client = MockSshClient();
-          when(() => client.remoteVersion).thenReturn(
-            windows ? 'SSH-2.0-OpenSSH_for_Windows_9.5' : 'SSH-2.0-OpenSSH_9.6',
-          );
+          final client = _client(windows: windows);
           final prefix = windows ? 'C:/tools' : '/opt/tools';
           var installs = 0;
           when(() => client.execute(any(), pty: any(named: 'pty')))
@@ -428,50 +380,10 @@ void registerAcpConnectionSupportTests() {
                 } else if (installs > 0) {
                   stdout += '$executable\u001f$prefix/$executable\n';
                 }
-                final channel = MockSSHSession();
-                when(() => channel.stdout).thenAnswer(
-                  (_) => Stream<Uint8List>.value(
-                    Uint8List.fromList(utf8.encode(stdout)),
-                  ),
-                );
-                when(() => channel.stderr)
-                    .thenAnswer((_) => const Stream<Uint8List>.empty());
-                when(() => channel.done).thenAnswer((_) async {});
-                when(() => channel.exitCode).thenReturn(0);
-                when(channel.close).thenReturn(null);
-                return channel;
+                return _channel(stdout: stdout);
               });
-          final session = SshSession(
-            connectionId: 98,
-            hostId: 3,
-            client: client,
-            config: const SshConnectionConfig(
-              hostname: 'example.test',
-              port: 22,
-              username: 'dev',
-            ),
-          );
-          final results = <({AcpLaunchCommand? override, bool terminal})?>[];
-          await tester.pumpWidget(
-            MaterialApp(
-              home: Builder(
-                builder: (context) => Scaffold(
-                  body: TextButton(
-                    onPressed: () async => results.add(
-                      await resolveAcpRemoteProviderLaunch(
-                        context: context,
-                        session: session,
-                        provider: provider,
-                        canUseTerminalCli: true,
-                        requireAgentManagementAccess: () async => true,
-                      ),
-                    ),
-                    child: const Text('Launch'),
-                  ),
-                ),
-              ),
-            ),
-          );
+          final session = _session(client, 98);
+          final results = await _pumpLaunchButton(tester, session, provider);
           await tester.tap(find.text('Launch'));
           await tester.pumpAndSettle();
           expect(find.text(title), findsOne);
@@ -491,35 +403,11 @@ void registerAcpConnectionSupportTests() {
     testWidgets(
       'missing deprecated Cursor Agent shows deprecation notice and offers no install',
       (tester) async {
-        final client = MockSshClient();
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              final channel = MockSSHSession();
-              when(() => channel.stdout).thenAnswer(
-                (_) => Stream<Uint8List>.value(
-                  Uint8List.fromList(
-                    utf8.encode('$acpExecutableProbeCompleteMarker\n'),
-                  ),
-                ),
-              );
-              when(() => channel.stderr)
-                  .thenAnswer((_) => const Stream<Uint8List>.empty());
-              when(() => channel.done).thenAnswer((_) async {});
-              when(() => channel.exitCode).thenReturn(0);
-              when(channel.close).thenReturn(null);
-              return channel;
-            });
-        final session = SshSession(
-          connectionId: 100,
-          hostId: 3,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.test',
-            port: 22,
-            username: 'dev',
-          ),
+        final client = _client();
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
+          (_) async => _channel(stdout: '$acpExecutableProbeCompleteMarker\n'),
         );
+        final session = _session(client, 100);
         await tester.pumpWidget(
           const MaterialApp(home: Scaffold(body: SizedBox())),
         );
@@ -544,28 +432,15 @@ void registerAcpConnectionSupportTests() {
       tester,
     ) async {
       final reply = Completer<void>();
-      final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+      final client = _client();
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async {
             await reply.future;
-            final channel = MockSSHSession();
-            when(() => channel.stdout).thenAnswer(
-              (_) => Stream.value(
-                Uint8List.fromList(
-                  utf8.encode(
-                    '__MONKEYSSH_ACP_PROFILE__\u001fdefault\u001f0\n'
-                    '__MONKEYSSH_ACP_PROFILE__\u001fwork\u001f1\n',
-                  ),
-                ),
-              ),
+            return _channel(
+              stdout:
+                  '__MONKEYSSH_ACP_PROFILE__\u001fdefault\u001f0\n'
+                  '__MONKEYSSH_ACP_PROFILE__\u001fwork\u001f1\n',
             );
-            when(() => channel.stderr)
-                .thenAnswer((_) => const Stream<Uint8List>.empty());
-            when(() => channel.done).thenAnswer((_) async {});
-            when(() => channel.exitCode).thenReturn(0);
-            when(channel.close).thenReturn(null);
-            return channel;
           });
       await tester.pumpWidget(
         const MaterialApp(home: Scaffold(body: SizedBox())),
@@ -573,16 +448,7 @@ void registerAcpConnectionSupportTests() {
       var here = true;
       final profile = selectAcpLaunchProfile(
         context: tester.element(find.byType(Scaffold)),
-        session: SshSession(
-          connectionId: 98,
-          hostId: 3,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.test',
-            port: 22,
-            username: 'dev',
-          ),
-        ),
+        session: _session(client, 98),
         provider: acpHermesProvider,
         stillWanted: () => here,
       );
@@ -598,31 +464,11 @@ void registerAcpConnectionSupportTests() {
     testWidgets('a probe that did not finish offers no install', (
       tester,
     ) async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+      final client = _client();
+      // The shell died before the probe printed anything.
       when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((_) async {
-            // The shell died before the probe printed anything.
-            final channel = MockSSHSession();
-            when(() => channel.stdout)
-                .thenAnswer((_) => const Stream<Uint8List>.empty());
-            when(() => channel.stderr)
-                .thenAnswer((_) => const Stream<Uint8List>.empty());
-            when(() => channel.done).thenAnswer((_) async {});
-            when(() => channel.exitCode).thenReturn(0);
-            when(channel.close).thenReturn(null);
-            return channel;
-          });
-      final session = SshSession(
-        connectionId: 99,
-        hostId: 3,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.test',
-          port: 22,
-          username: 'dev',
-        ),
-      );
+          .thenAnswer((_) async => _channel());
+      final session = _session(client, 99);
       await tester.pumpWidget(
         const MaterialApp(home: Scaffold(body: SizedBox())),
       );
@@ -656,8 +502,7 @@ void registerAcpConnectionSupportTests() {
       testWidgets('Codex adapter dialog: npm=$npm choice=$choice '
           'onPath=$onPath installExit=$installExit pro=$pro', (tester) async {
         var accessChecks = 0;
-        final client = MockSshClient();
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+        final client = _client();
         var installs = 0;
         when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
           invocation,
@@ -678,60 +523,19 @@ void registerAcpConnectionSupportTests() {
           } else if (installs > 0 && onPath) {
             stdout += 'codex-acp\u001f/opt/tools/codex-acp\n';
           }
-          final channel = MockSSHSession();
-          when(() => channel.stdout).thenAnswer(
-            (_) => Stream<Uint8List>.value(
-              Uint8List.fromList(utf8.encode(stdout)),
-            ),
-          );
-          when(() => channel.stderr).thenAnswer(
-            (_) => Stream<Uint8List>.value(
-              Uint8List.fromList(utf8.encode(stderr)),
-            ),
-          );
-          when(() => channel.done).thenAnswer((_) async {});
-          when(() => channel.exitCode).thenReturn(exitCode);
-          when(channel.close).thenReturn(null);
-          return channel;
+          return _channel(stdout: stdout, stderr: stderr, exitCode: exitCode);
         });
-        final session = SshSession(
-          connectionId: 97,
-          hostId: 3,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.test',
-            port: 22,
-            username: 'dev',
-          ),
-        );
-        final results = <({AcpLaunchCommand? override, bool terminal})?>[];
+        final session = _session(client, 97);
         // A narrow phone: the three actions must still fit.
-        tester.view
-          ..physicalSize = const Size(320, 640)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Builder(
-              builder: (context) => Scaffold(
-                body: TextButton(
-                  onPressed: () async => results.add(
-                    await resolveAcpRemoteProviderLaunch(
-                      context: context,
-                      session: session,
-                      provider: acpCodexProvider,
-                      canUseTerminalCli: true,
-                      requireAgentManagementAccess: () async {
-                        accessChecks++;
-                        return pro;
-                      },
-                    ),
-                  ),
-                  child: const Text('Launch'),
-                ),
-              ),
-            ),
-          ),
+        useViewSize(tester, const Size(320, 640));
+        final results = await _pumpLaunchButton(
+          tester,
+          session,
+          acpCodexProvider,
+          requireAccess: () async {
+            accessChecks++;
+            return pro;
+          },
         );
         await tester.tap(find.text('Launch'));
         await tester.pumpAndSettle();
@@ -795,82 +599,41 @@ void registerAcpConnectionSupportTests() {
             'verdict=$verdict choice=$choice installExit=$installExit', (
           tester,
         ) async {
-          final client = MockSshClient();
-          when(() => client.remoteVersion).thenReturn(
-            windows ? 'SSH-2.0-OpenSSH_for_Windows_9.5' : 'SSH-2.0-OpenSSH_9.6',
-          );
+          final client = _client(windows: windows);
           final prefix = windows ? 'C:/tools' : '/opt/tools';
           var checks = 0;
           var installs = 0;
-          when(() => client.execute(any(), pty: any(named: 'pty')))
-              .thenAnswer((invocation) async {
-                final command = decodeEncodedPowerShell(
-                  invocation.positionalArguments.single as String,
-                );
-                var stdout = '';
-                var stderr = '';
-                var exitCode = 0;
-                if (command.contains('__monkeyssh_acp_support__')) {
-                  checks++;
-                  stdout = '__monkeyssh_acp_support__=$verdict\n';
-                } else if (command.contains('pyvenv.cfg')) {
-                  installs++;
-                  exitCode = installExit!;
-                  if (exitCode == 0) {
-                    stdout = 'Hermes ACP check OK\n';
-                  } else {
-                    stderr = 'Neither pip nor uv can install into /x/python\n';
-                  }
-                } else if (command.contains('hermes-agent')) {
-                  stdout = 'hermes\u001f$prefix/hermes\n';
-                }
-                // Anything else is profile discovery: no profiles, no picker.
-                final channel = MockSSHSession();
-                when(() => channel.stdout).thenAnswer(
-                  (_) => Stream<Uint8List>.value(
-                    Uint8List.fromList(utf8.encode(stdout)),
-                  ),
-                );
-                when(() => channel.stderr).thenAnswer(
-                  (_) => Stream<Uint8List>.value(
-                    Uint8List.fromList(utf8.encode(stderr)),
-                  ),
-                );
-                when(() => channel.done).thenAnswer((_) async {});
-                when(() => channel.exitCode).thenReturn(exitCode);
-                when(channel.close).thenReturn(null);
-                return channel;
-              });
-          final session = SshSession(
-            connectionId: 94,
-            hostId: 3,
-            client: client,
-            config: const SshConnectionConfig(
-              hostname: 'example.test',
-              port: 22,
-              username: 'dev',
-            ),
-          );
-          final results = <({AcpLaunchCommand? override, bool terminal})?>[];
-          await tester.pumpWidget(
-            MaterialApp(
-              home: Builder(
-                builder: (context) => Scaffold(
-                  body: TextButton(
-                    onPressed: () async => results.add(
-                      await resolveAcpRemoteProviderLaunch(
-                        context: context,
-                        session: session,
-                        provider: acpHermesProvider,
-                        canUseTerminalCli: true,
-                        requireAgentManagementAccess: () async => true,
-                      ),
-                    ),
-                    child: const Text('Launch'),
-                  ),
-                ),
-              ),
-            ),
+          when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
+            invocation,
+          ) async {
+            final command = decodeEncodedPowerShell(
+              invocation.positionalArguments.single as String,
+            );
+            var stdout = '';
+            var stderr = '';
+            var exitCode = 0;
+            if (command.contains('__monkeyssh_acp_support__')) {
+              checks++;
+              stdout = '__monkeyssh_acp_support__=$verdict\n';
+            } else if (command.contains('pyvenv.cfg')) {
+              installs++;
+              exitCode = installExit!;
+              if (exitCode == 0) {
+                stdout = 'Hermes ACP check OK\n';
+              } else {
+                stderr = 'Neither pip nor uv can install into /x/python\n';
+              }
+            } else if (command.contains('hermes-agent')) {
+              stdout = 'hermes\u001f$prefix/hermes\n';
+            }
+            // Anything else is profile discovery: no profiles, no picker.
+            return _channel(stdout: stdout, stderr: stderr, exitCode: exitCode);
+          });
+          final session = _session(client, 94);
+          final results = await _pumpLaunchButton(
+            tester,
+            session,
+            acpHermesProvider,
           );
           await tester.tap(find.text('Launch'));
           await tester.pumpAndSettle();
@@ -920,45 +683,24 @@ void registerAcpConnectionSupportTests() {
     testWidgets('an app lock during the install leaves other routes alone', (
       tester,
     ) async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+      final client = _client();
       final install = Completer<void>();
-      when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-        invocation,
-      ) async {
-        final command = invocation.positionalArguments.single as String;
-        final channel = MockSessionWithChannel();
-        var stdout = '';
-        var done = Future<void>.value();
-        if (command.contains('__monkeyssh_acp_support__')) {
-          stdout = '__monkeyssh_acp_support__=missing\n';
-        } else if (command.contains('pyvenv.cfg')) {
-          stdout = 'Hermes ACP check OK\n';
-          done = install.future;
-        } else if (command.contains('hermes-agent')) {
-          stdout = 'hermes\u001f/opt/tools/hermes\n';
-        }
-        when(() => channel.stdout).thenAnswer(
-          (_) =>
-              Stream<Uint8List>.value(Uint8List.fromList(utf8.encode(stdout))),
-        );
-        when(() => channel.stderr)
-            .thenAnswer((_) => const Stream<Uint8List>.empty());
-        when(() => channel.done).thenAnswer((_) => done);
-        when(() => channel.exitCode).thenReturn(0);
-        when(channel.close).thenReturn(null);
-        return channel;
-      });
-      final session = SshSession(
-        connectionId: 96,
-        hostId: 3,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.test',
-          port: 22,
-          username: 'dev',
-        ),
-      );
+      when(() => client.execute(any(), pty: any(named: 'pty')))
+          .thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.single as String;
+            var stdout = '';
+            var done = Future<void>.value();
+            if (command.contains('__monkeyssh_acp_support__')) {
+              stdout = '__monkeyssh_acp_support__=missing\n';
+            } else if (command.contains('pyvenv.cfg')) {
+              stdout = 'Hermes ACP check OK\n';
+              done = install.future;
+            } else if (command.contains('hermes-agent')) {
+              stdout = 'hermes\u001f/opt/tools/hermes\n';
+            }
+            return _channel(stdout: stdout, done: done);
+          });
+      final session = _session(client, 96);
       final results = <({AcpLaunchCommand? override, bool terminal})?>[];
       final navigatorKey = GlobalKey<NavigatorState>();
       await tester.pumpWidget(
@@ -1007,8 +749,7 @@ void registerAcpConnectionSupportTests() {
     testWidgets('a hung Hermes ACP check frees its channel and launches', (
       tester,
     ) async {
-      final client = MockSshClient();
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+      final client = _client();
       final hungStdout = StreamController<Uint8List>();
       addTearDown(hungStdout.close);
       final hungDone = Completer<void>();
@@ -1038,36 +779,11 @@ void registerAcpConnectionSupportTests() {
             when(channel.close).thenReturn(null);
             return channel;
           });
-      final session = SshSession(
-        connectionId: 95,
-        hostId: 3,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.test',
-          port: 22,
-          username: 'dev',
-        ),
-      );
-      final results = <({AcpLaunchCommand? override, bool terminal})?>[];
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (context) => Scaffold(
-              body: TextButton(
-                onPressed: () async => results.add(
-                  await resolveAcpRemoteProviderLaunch(
-                    context: context,
-                    session: session,
-                    provider: acpHermesProvider,
-                    canUseTerminalCli: true,
-                    requireAgentManagementAccess: () async => true,
-                  ),
-                ),
-                child: const Text('Launch'),
-              ),
-            ),
-          ),
-        ),
+      final session = _session(client, 95);
+      final results = await _pumpLaunchButton(
+        tester,
+        session,
+        acpHermesProvider,
       );
       await tester.tap(find.text('Launch'));
       await tester.pump();
@@ -1090,39 +806,19 @@ void registerAcpConnectionSupportTests() {
     });
 
     test('ACP executable prewarm is reused during the launch window', () async {
-      final client = MockSshClient();
       final executedCommands = <String>[];
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+      final client = _client();
       when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
         invocation,
       ) async {
         executedCommands.add(invocation.positionalArguments.single as String);
-        final channel = MockSSHSession();
         final output = [
           'cursor-agent\u001f/Users/demo/.local/bin/cursor-agent',
           'npx\u001f/opt/homebrew/bin/npx',
         ].join('\n');
-        when(() => channel.stdout).thenAnswer(
-          (_) =>
-              Stream<Uint8List>.value(Uint8List.fromList(utf8.encode(output))),
-        );
-        when(() => channel.stderr)
-            .thenAnswer((_) => const Stream<Uint8List>.empty());
-        when(() => channel.done).thenAnswer((_) async {});
-        when(() => channel.exitCode).thenReturn(0);
-        when(channel.close).thenReturn(null);
-        return channel;
+        return _channel(stdout: output);
       });
-      final session = SshSession(
-        connectionId: 91,
-        hostId: 3,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.test',
-          port: 22,
-          username: 'dev',
-        ),
-      );
+      final session = _session(client, 91);
 
       await prewarmAcpRemoteExecutables(session);
       await prewarmAcpRemoteExecutables(session);
@@ -1168,34 +864,11 @@ void registerAcpConnectionSupportTests() {
           isNull,
         );
 
-        final client = MockSshClient();
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer((
-          _,
-        ) async {
-          final channel = MockSSHSession();
-          when(() => channel.stdout).thenAnswer(
-            (_) => Stream<Uint8List>.value(
-              Uint8List.fromList(utf8.encode('agent\u001f/opt/tools/agent\n')),
-            ),
-          );
-          when(() => channel.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => channel.done).thenAnswer((_) async {});
-          when(() => channel.exitCode).thenReturn(0);
-          when(channel.close).thenReturn(null);
-          return channel;
-        });
-        final session = SshSession(
-          connectionId: 93,
-          hostId: 3,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.test',
-            port: 22,
-            username: 'dev',
-          ),
+        final client = _client();
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
+          (_) async => _channel(stdout: 'agent\u001f/opt/tools/agent\n'),
         );
+        final session = _session(client, 93);
 
         final signIn = await resolveAcpTerminalAuthCommand(
           providerId: AcpBuiltinProviderIds.cursorAgent,
@@ -1220,38 +893,14 @@ void registerAcpConnectionSupportTests() {
 
         // When Grok shadows cursor-agent on PATH, the probe marks the later
         // genuine binary as an override so sign-in preserves its absolute path.
-        final shadowedClient = MockSshClient();
-        when(() => shadowedClient.remoteVersion)
-            .thenReturn('SSH-2.0-OpenSSH_9.6');
+        final shadowedClient = _client();
         when(() => shadowedClient.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              final channel = MockSSHSession();
-              when(() => channel.stdout).thenAnswer(
-                (_) => Stream<Uint8List>.value(
-                  Uint8List.fromList(
-                    utf8.encode(
-                      'cursor-agent\u001f/Users/dev/.local/bin/cursor-agent\u001foverride\n',
-                    ),
-                  ),
-                ),
-              );
-              when(() => channel.stderr)
-                  .thenAnswer((_) => const Stream<Uint8List>.empty());
-              when(() => channel.done).thenAnswer((_) async {});
-              when(() => channel.exitCode).thenReturn(0);
-              when(channel.close).thenReturn(null);
-              return channel;
-            });
-        final shadowedSession = SshSession(
-          connectionId: 94,
-          hostId: 3,
-          client: shadowedClient,
-          config: const SshConnectionConfig(
-            hostname: 'example.test',
-            port: 22,
-            username: 'dev',
-          ),
-        );
+            .thenAnswer(
+              (_) async => _channel(
+                stdout: 'cursor-agent\u001f/Users/dev/.local/bin/cursor-agent\u001foverride\n',
+              ),
+            );
+        final shadowedSession = _session(shadowedClient, 94);
         final shadowedSignIn = await resolveAcpTerminalAuthCommand(
           providerId: AcpBuiltinProviderIds.cursorAgent,
           session: shadowedSession,
@@ -1267,39 +916,16 @@ void registerAcpConnectionSupportTests() {
     testWidgets(
       'Muse sign-in recovery preserves MUSE_CODE_EXECUTABLE path with spaces and quotes it when copying',
       (tester) async {
-        final client = MockSshClient();
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              final channel = MockSSHSession();
-              when(() => channel.stdout).thenAnswer(
-                (_) => Stream<Uint8List>.value(
-                  Uint8List.fromList(
-                    utf8.encode(
-                      'muse-code-acp\u001f/opt/tools/muse-code-acp\n'
-                      'muse\u001f/opt/My Tools/muse\u001foverride\n'
-                      '$acpExecutableProbeCompleteMarker\n',
-                    ),
-                  ),
-                ),
-              );
-              when(() => channel.stderr)
-                  .thenAnswer((_) => const Stream<Uint8List>.empty());
-              when(() => channel.done).thenAnswer((_) async {});
-              when(() => channel.exitCode).thenReturn(0);
-              when(channel.close).thenReturn(null);
-              return channel;
-            });
-        final session = SshSession(
-          connectionId: 94,
-          hostId: 7,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.test',
-            port: 22,
-            username: 'dev',
+        final client = _client();
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
+          (_) async => _channel(
+            stdout:
+                'muse-code-acp\u001f/opt/tools/muse-code-acp\n'
+                'muse\u001f/opt/My Tools/muse\u001foverride\n'
+                '$acpExecutableProbeCompleteMarker\n',
           ),
         );
+        final session = _session(client, 94, hostId: 7);
 
         final resolved = await resolveAcpTerminalAuthCommand(
           providerId: AcpBuiltinProviderIds.museCode,
@@ -1449,38 +1075,13 @@ void registerAcpConnectionSupportTests() {
 
     test('Windows terminal sign-in keeps bare names on PATH and preserves safe absolute invocations for overrides and shadowed Cursor shims', () async {
       SshSession buildWindowsSession(int connectionId, String probeOutput) {
-        final client = MockSshClient();
-        when(() => client.remoteVersion)
-            .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-        when(() => client.execute(any(), pty: any(named: 'pty')))
-            .thenAnswer((_) async {
-              final channel = MockSSHSession();
-              when(() => channel.stdout).thenAnswer(
-                (_) => Stream<Uint8List>.value(
-                  Uint8List.fromList(
-                    utf8.encode(
-                      '$probeOutput\n$acpExecutableProbeCompleteMarker\n',
-                    ),
-                  ),
-                ),
-              );
-              when(() => channel.stderr)
-                  .thenAnswer((_) => const Stream<Uint8List>.empty());
-              when(() => channel.done).thenAnswer((_) async {});
-              when(() => channel.exitCode).thenReturn(0);
-              when(channel.close).thenReturn(null);
-              return channel;
-            });
-        return SshSession(
-          connectionId: connectionId,
-          hostId: 7,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'win.example.test',
-            port: 22,
-            username: 'dev',
+        final client = _client(windows: true);
+        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
+          (_) async => _channel(
+            stdout: '$probeOutput\n$acpExecutableProbeCompleteMarker\n',
           ),
         );
+        return _session(client, connectionId, hostId: 7);
       }
 
       // Standard PATH npm `.ps1` shims emit bare commands.

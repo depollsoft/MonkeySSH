@@ -12,26 +12,26 @@ import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 
+import '../../helpers/acp_test_fakes.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
 
-/// Registers tests from acp_client_capability_service_test.dart.
 void registerDomainServicesAcpClientCapabilityServiceTests() {
   group('acp_client_capability_service', () {
     group('AcpClientCapabilityService', () {
       late _ServerTransport transport;
       late AcpClient client;
-      late _FakeFileSystem files;
-      late _FakeTerminalExecutor terminals;
+      late MemoryAcpFileSystem files;
+      late FakeAcpTerminals terminals;
       late AcpPendingRequestRegistry registry;
       late AcpClientCapabilityService service;
 
       setUp(() {
         transport = _ServerTransport();
         client = AcpClient(AcpJsonRpcConnection(transport: transport));
-        files = _FakeFileSystem();
-        terminals = _FakeTerminalExecutor();
+        files = MemoryAcpFileSystem();
+        terminals = FakeAcpTerminals();
         registry = AcpPendingRequestRegistry();
         service = AcpClientCapabilityService(
           fileSystem: files,
@@ -51,6 +51,17 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         await service.close();
         await client.close();
       });
+
+      /// Attaches the service to a new connection and returns its transport.
+      _ServerTransport attachReplay() {
+        final replayTransport = _ServerTransport();
+        final replayClient = AcpClient(
+          AcpJsonRpcConnection(transport: replayTransport),
+        );
+        addTearDown(replayClient.close);
+        service.attach(replayClient);
+        return replayTransport;
+      }
 
       group('SSH terminal opening', () {
         const limits = AcpClientCapabilityLimits(
@@ -257,13 +268,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       });
 
       test('retains permissions and answers with exact option IDs', () async {
-        transport.sendRequest('permission-1', 'session/request_permission', {
-          'sessionId': 'session-1',
-          'toolCall': {'toolCallId': 'call-1'},
-          'options': [
-            {'optionId': 'agent-option', 'name': 'Allow', 'kind': 'allow_once'},
-          ],
-        });
+        transport.requestPermission('permission-1', option: 'agent-option');
         await _settle();
 
         expect(registry.requests, hasLength(1));
@@ -278,13 +283,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       test(
         'invalid permission selections leave the request retryable',
         () async {
-          transport.sendRequest('permission-1', 'session/request_permission', {
-            'sessionId': 'session-1',
-            'toolCall': {'toolCallId': 'call-1'},
-            'options': [
-              {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-            ],
-          });
+          transport.requestPermission('permission-1');
           await _settle();
           final pending = registry.requests.single;
 
@@ -322,12 +321,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
             final original = registry.requests.single;
             final originalResponder = original.request;
             await service.detach();
-            final replayTransport = _ServerTransport();
-            final replayClient = AcpClient(
-              AcpJsonRpcConnection(transport: replayTransport),
-            );
-            addTearDown(replayClient.close);
-            service.attach(replayClient);
+            final replayTransport = attachReplay();
             final changed = <String, Object?>{
               ...params,
               if (change == 'session') 'sessionId': 'session-2',
@@ -383,16 +377,11 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
           final original = registry.requests.single;
           final originalResponder = original.request;
           await service.detach();
-          final replayTransport = _ServerTransport();
-          final replayClient = AcpClient(
-            AcpJsonRpcConnection(transport: replayTransport),
-          );
-          addTearDown(replayClient.close);
-          service.attach(replayClient);
-          replayTransport.sendRequest('write-1', 'fs/write_text_file', {
-            ...params,
-            change: change == 'path' ? '/workspace/b.txt' : 'different',
-          });
+          final replayTransport = attachReplay()
+            ..sendRequest('write-1', 'fs/write_text_file', {
+              ...params,
+              change: change == 'path' ? '/workspace/b.txt' : 'different',
+            });
           await _settle();
 
           expect(replayTransport.responseFor('write-1')['error'], isNotNull);
@@ -429,13 +418,8 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
           await _settle();
           final original = registry.requests.single;
           await service.detach();
-          final replayTransport = _ServerTransport();
-          final replayClient = AcpClient(
-            AcpJsonRpcConnection(transport: replayTransport),
-          );
-          addTearDown(replayClient.close);
-          service.attach(replayClient);
-          replayTransport.sendRequest('write-1', 'fs/write_text_file', params);
+          final replayTransport = attachReplay()
+            ..sendRequest('write-1', 'fs/write_text_file', params);
           await _settle();
           expect(registry.requests.single, same(original));
           expect(replayTransport.responseForOrNull('write-1'), isNull);
@@ -452,21 +436,9 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       );
 
       test('keeps numeric and string JSON-RPC request IDs distinct', () async {
-        Map<String, Object?> permission(String toolCallId) => {
-          'sessionId': 'session-1',
-          'toolCall': {'toolCallId': toolCallId},
-          'options': [
-            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-          ],
-        };
-
         transport
-          ..sendRequest(1, 'session/request_permission', permission('numeric'))
-          ..sendRequest(
-            '1',
-            'session/request_permission',
-            permission('string'),
-          );
+          ..requestPermission(1, call: 'numeric')
+          ..requestPermission('1', call: 'string');
         await _settle();
 
         expect(registry.requests.map((request) => request.id).toSet(), {
@@ -512,11 +484,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
                 },
               ],
             })
-            ..sendRequest('write-yolo', 'fs/write_text_file', {
-              'sessionId': 'session-1',
-              'path': '/workspace/a.txt',
-              'content': 'edited',
-            });
+            ..requestWrite('write-yolo', content: 'edited');
           await _settle();
 
           expect(transport.responseFor('permission-yolo')['result'], {
@@ -533,28 +501,13 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         () async {
           service.setSessionAutoApprovePermissions('session-1', enabled: true);
           transport
-            ..sendRequest('permission-yolo-1', 'session/request_permission', {
-              'sessionId': 'session-1',
-              'toolCall': {'toolCallId': 'call-1'},
-              'options': [
-                {
-                  'optionId': 'once-1',
-                  'name': 'Allow once',
-                  'kind': 'allow_once',
-                },
-              ],
-            })
-            ..sendRequest('permission-ask-2', 'session/request_permission', {
-              'sessionId': 'session-2',
-              'toolCall': {'toolCallId': 'call-2'},
-              'options': [
-                {
-                  'optionId': 'once-2',
-                  'name': 'Allow once',
-                  'kind': 'allow_once',
-                },
-              ],
-            });
+            ..requestPermission('permission-yolo-1', option: 'once-1')
+            ..requestPermission(
+              'permission-ask-2',
+              session: 'session-2',
+              call: 'call-2',
+              option: 'once-2',
+            );
           await _settle();
 
           expect(transport.responseFor('permission-yolo-1')['result'], {
@@ -565,20 +518,10 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
           ]);
 
           service.setSessionAutoApprovePermissions('session-1', enabled: false);
-          transport.sendRequest(
+          transport.requestPermission(
             'permission-ask-1',
-            'session/request_permission',
-            {
-              'sessionId': 'session-1',
-              'toolCall': {'toolCallId': 'call-3'},
-              'options': [
-                {
-                  'optionId': 'once-3',
-                  'name': 'Allow once',
-                  'kind': 'allow_once',
-                },
-              ],
-            },
+            call: 'call-3',
+            option: 'once-3',
           );
           await _settle();
           expect(
@@ -591,13 +534,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       test(
         'preserves a pending permission over detach and reconnect replay',
         () async {
-          transport.sendRequest('permission-1', 'session/request_permission', {
-            'sessionId': 'session-1',
-            'toolCall': {'toolCallId': 'call-1'},
-            'options': [
-              {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-            ],
-          });
+          transport.requestPermission('permission-1');
           await _settle();
           final pending = registry.requests.single;
           final requestedAt = pending.requestedAt;
@@ -639,20 +576,12 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         'leaving another session sharing the same registry untouched',
         () async {
           transport
-            ..sendRequest('permission-1', 'session/request_permission', {
-              'sessionId': 'session-1',
-              'toolCall': {'toolCallId': 'call-1'},
-              'options': [
-                {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-              ],
-            })
-            ..sendRequest('permission-2', 'session/request_permission', {
-              'sessionId': 'session-2',
-              'toolCall': {'toolCallId': 'call-2'},
-              'options': [
-                {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-              ],
-            });
+            ..requestPermission('permission-1')
+            ..requestPermission(
+              'permission-2',
+              session: 'session-2',
+              call: 'call-2',
+            );
           await _settle();
           expect(registry.requests, hasLength(2));
 
@@ -734,11 +663,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         // write. The request arrives before the chat has set itself up.
         final gate = Completer<void>();
         files.canonicalizeGate = gate.future;
-        transport.sendRequest('write-1', 'fs/write_text_file', {
-          'sessionId': 'session-1',
-          'path': '/workspace/a.txt',
-          'content': 'ok',
-        });
+        transport.requestWrite('write-1', content: 'ok');
         await _settle();
         service.setSessionAllowedRoots('session-1', const ['/workspace']);
         gate.complete();
@@ -755,11 +680,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
           'refused', () async {
         final gate = Completer<void>();
         files.canonicalizeGate = gate.future;
-        transport.sendRequest('write-1', 'fs/write_text_file', {
-          'sessionId': 'session-1',
-          'path': '/workspace/a.txt',
-          'content': 'ok',
-        });
+        transport.requestWrite('write-1', content: 'ok');
         await _settle();
         service.setSessionAllowedRoots('session-1', const ['/elsewhere']);
         gate.complete();
@@ -924,11 +845,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
             ..setSessionAllowedRoots('child', [
               '/workspace',
             ], rootSessionId: 'root');
-          transport.sendRequest('pending', 'fs/write_text_file', {
-            'sessionId': 'child',
-            'path': '/workspace/a.txt',
-            'content': 'ok',
-          });
+          transport.requestWrite('pending', session: 'child', content: 'ok');
           await _settle();
           service.setSessionAllowedRoots('child', [
             '/workspace/work',
@@ -944,11 +861,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       test(
         'queues writes until explicit approval and enforces byte limits',
         () async {
-          transport.sendRequest('write-1', 'fs/write_text_file', {
-            'sessionId': 'session-1',
-            'path': '/workspace/a.txt',
-            'content': 'edited',
-          });
+          transport.requestWrite('write-1', content: 'edited');
           await _settle();
           expect(transport.responseForOrNull('write-1'), isNull);
           expect(files.files['/workspace/a.txt'], isNull);
@@ -957,11 +870,11 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
           expect(utf8.decode(files.files['/workspace/a.txt']!), 'edited');
           expect(transport.responseFor('write-1')['result'], isNull);
 
-          transport.sendRequest('write-too-big', 'fs/write_text_file', {
-            'sessionId': 'session-1',
-            'path': '/workspace/b.txt',
-            'content': '01234567890123456',
-          });
+          transport.requestWrite(
+            'write-too-big',
+            path: '/workspace/b.txt',
+            content: '01234567890123456',
+          );
           await _settle();
           expect(
             (transport.responseFor('write-too-big')['error']! as Map)['code'],
@@ -981,11 +894,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
             files.files['/workspace/existing.txt'] = Uint8List.fromList([1]);
             for (final name in ['new', 'existing']) {
               final path = '/workspace/$name.txt';
-              transport.sendRequest(name, 'fs/write_text_file', {
-                'sessionId': 'session-1',
-                'path': path,
-                'content': '',
-              });
+              transport.requestWrite(name, path: path, content: '');
               await _settle();
               if (!autoApprove) {
                 expect(transport.responseForOrNull(name), isNull);
@@ -1005,11 +914,11 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         () async {
           files.canonicalWritePaths['/workspace/link/new.txt'] =
               '/private/new.txt';
-          transport.sendRequest('write-link', 'fs/write_text_file', {
-            'sessionId': 'session-1',
-            'path': '/workspace/link/new.txt',
-            'content': 'edited',
-          });
+          transport.requestWrite(
+            'write-link',
+            path: '/workspace/link/new.txt',
+            content: 'edited',
+          );
           await _settle();
 
           expect(
@@ -1023,11 +932,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       test(
         'write approval reports failures before removing the request',
         () async {
-          transport.sendRequest('write-failure', 'fs/write_text_file', {
-            'sessionId': 'session-1',
-            'path': '/workspace/a.txt',
-            'content': 'edited',
-          });
+          transport.requestWrite('write-failure', content: 'edited');
           await _settle();
           files.writeFailure = const FileSystemException('SFTP failed');
 
@@ -1046,11 +951,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       test(
         'write approval reports timeout before removing the request',
         () async {
-          transport.sendRequest('write-timeout', 'fs/write_text_file', {
-            'sessionId': 'session-1',
-            'path': '/workspace/a.txt',
-            'content': 'edited',
-          });
+          transport.requestWrite('write-timeout', content: 'edited');
           await _settle();
           files.writeFailure = TimeoutException('timed out');
 
@@ -1089,19 +990,20 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
             limits: const AcpClientCapabilityLimits(maxWriteBytes: 16),
           )..attach(client);
 
-          transport.sendRequest('write-budget-1', 'fs/write_text_file', {
-            'sessionId': 'session-1',
-            'path': '/workspace/one.txt',
-            'content': '123456789012',
-          });
+          transport.requestWrite(
+            'write-budget-1',
+            path: '/workspace/one.txt',
+            content: '123456789012',
+          );
           await _settle();
           expect(registry.requests, hasLength(1));
 
-          transport.sendRequest('write-budget-2', 'fs/write_text_file', {
-            'sessionId': 'session-2',
-            'path': '/workspace/two.txt',
-            'content': 'abcdefghijkl',
-          });
+          transport.requestWrite(
+            'write-budget-2',
+            session: 'session-2',
+            path: '/workspace/two.txt',
+            content: 'abcdefghijkl',
+          );
           await _settle();
           expect(
             (transport.responseFor('write-budget-2')['error']! as Map)['code'],
@@ -1110,11 +1012,12 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
           expect(registry.requests, hasLength(1));
 
           await service.closeSession('session-1');
-          transport.sendRequest('write-budget-3', 'fs/write_text_file', {
-            'sessionId': 'session-2',
-            'path': '/workspace/three.txt',
-            'content': 'abcdefghijkl',
-          });
+          transport.requestWrite(
+            'write-budget-3',
+            session: 'session-2',
+            path: '/workspace/three.txt',
+            content: 'abcdefghijkl',
+          );
           await _settle();
           expect(registry.requests, hasLength(1));
           expect(registry.requests.single.id, 's:write-budget-3');
@@ -1210,15 +1113,10 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       test(
         'scopes terminals to their owner and releases them on session close',
         () async {
-          transport.sendRequest('create-owned', 'terminal/create', {
-            'sessionId': 'session-1',
-            'command': 'long-task',
-          });
-          await _settle();
-          final terminalId =
-              (transport.responseFor('create-owned')['result']!
-                      as Map)['terminalId']
-                  as String;
+          final terminalId = await transport.createTerminal(
+            'create-owned',
+            command: 'long-task',
+          );
 
           transport.sendRequest('cross-session-output', 'terminal/output', {
             'sessionId': 'session-2',
@@ -1239,16 +1137,11 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       test(
         'publishes terminal output for display and keeps it after release',
         () async {
-          transport.sendRequest('create-display', 'terminal/create', {
-            'sessionId': 'session-1',
-            'command': 'npm',
-            'args': ['run', 'test suite'],
-          });
-          await _settle();
-          final terminalId =
-              (transport.responseFor('create-display')['result']!
-                      as Map)['terminalId']
-                  as String;
+          final terminalId = await transport.createTerminal(
+            'create-display',
+            command: 'npm',
+            arguments: ['run', 'test suite'],
+          );
           final display = service.terminalDisplay('session-1', terminalId);
           expect(service.runningTerminals.single.terminalId, terminalId);
           expect(service.runningTerminals.single.sessionId, 'session-1');
@@ -1257,8 +1150,8 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
 
           final process = terminals.processes.single
             ..addOutput(utf8.encode('ok 1\n'), utf8.encode('warn\n'));
-          // Output is batched briefly rather than published per chunk.
-          await Future<void>.delayed(const Duration(milliseconds: 250));
+          // The first chunk is published without waiting out the throttle.
+          await _settle();
           expect(display.value?.output, 'ok 1\nwarn\n');
           expect(display.value?.exited, isFalse);
 
@@ -1297,16 +1190,10 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
 
       test('publishes the first terminal chunk immediately and throttles rapid '
           'follow-up chunks', () async {
-        transport.sendRequest('create-fast', 'terminal/create', {
-          'sessionId': 'session-1',
-          'command': 'echo',
-          'args': ['stream'],
-        });
-        await _settle();
-        final terminalId =
-            (transport.responseFor('create-fast')['result']!
-                    as Map)['terminalId']
-                as String;
+        final terminalId = await transport.createTerminal(
+          'create-fast',
+          arguments: ['stream'],
+        );
         final display = service.terminalDisplay('session-1', terminalId);
         final snapshots = <String>[];
         display.addListener(() {
@@ -1345,18 +1232,17 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
               'sessionId': sessionId,
               'command': 'long-task',
             })
-            ..sendRequest('$prefix-write', 'fs/write_text_file', {
-              'sessionId': sessionId,
-              'path': '/workspace/$prefix.txt',
-              'content': 'updated',
-            })
-            ..sendRequest('$prefix-permission', 'session/request_permission', {
-              'sessionId': sessionId,
-              'toolCall': {'toolCallId': '$prefix-call'},
-              'options': [
-                {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-              ],
-            })
+            ..requestWrite(
+              '$prefix-write',
+              session: sessionId,
+              path: '/workspace/$prefix.txt',
+              content: 'updated',
+            )
+            ..requestPermission(
+              '$prefix-permission',
+              session: sessionId,
+              call: '$prefix-call',
+            )
             ..sendRequest('$prefix-read', 'fs/read_text_file', {
               'sessionId': sessionId,
               'path': '/workspace/read.txt',
@@ -1410,13 +1296,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         // Pending decisions retain their original response channel after reattach.
         // Gate that channel so cancellation cannot block the live bridge's replies.
         Future<void> gateCancellation(Completer<void> gate) async {
-          transport.sendRequest('cancel-gated', 'session/request_permission', {
-            'sessionId': 'session-1',
-            'toolCall': {'toolCallId': 'cancel-call'},
-            'options': [
-              {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-            ],
-          });
+          transport.requestPermission('cancel-gated', call: 'cancel-call');
           await _settle();
           expect(registry.requests.single.id, 's:cancel-gated');
           transport
@@ -1648,11 +1528,11 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
               )..attach(client);
               final gate = Completer<void>();
               files.canonicalizeGate = gate.future;
-              transport.sendRequest('late-write', 'fs/write_text_file', {
-                'sessionId': 'session-1',
-                'path': '/workspace/late.txt',
-                'content': 'late',
-              });
+              transport.requestWrite(
+                'late-write',
+                path: '/workspace/late.txt',
+                content: 'late',
+              );
               await _settle();
 
               if (closeAll) {
@@ -1676,11 +1556,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
           final gate = Completer<void>();
           files.writeGate = gate.future;
           service.setSessionAutoApprovePermissions('session-1', enabled: true);
-          transport.sendRequest('gated-write', 'fs/write_text_file', {
-            'sessionId': 'session-1',
-            'path': '/workspace/a.txt',
-            'content': 'written',
-          });
+          transport.requestWrite('gated-write', content: 'written');
           await _settle();
           expect(files.writePaths, ['/workspace/a.txt']);
           expect(files.files, isEmpty);
@@ -1817,20 +1693,6 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       test(
         'a new service never reuses an earlier service terminal id',
         () async {
-          Future<String> firstTerminalId(
-            AcpClientCapabilityService target,
-            _ServerTransport targetTransport,
-          ) async {
-            targetTransport.sendRequest('create', 'terminal/create', {
-              'sessionId': 'session-1',
-              'command': 'echo',
-            });
-            await _settle();
-            return (targetTransport.responseFor('create')['result']!
-                    as Map)['terminalId']
-                as String;
-          }
-
           final nextTransport = _ServerTransport();
           final nextClient = AcpClient(
             AcpJsonRpcConnection(transport: nextTransport),
@@ -1848,8 +1710,8 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
 
           // A tool card restored from the first connection must not show the
           // output of the reconnected service's first terminal.
-          final first = await firstTerminalId(service, transport);
-          expect(first, isNot(await firstTerminalId(next, nextTransport)));
+          final first = await transport.createTerminal('create');
+          expect(first, isNot(await nextTransport.createTerminal('create')));
           // The per-service token carries 128 random bits.
           expect(first, matches(RegExp(r'^acp-terminal-[0-9a-f]{32}-1$')));
         },
@@ -1911,16 +1773,10 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       test(
         'retains a valid UTF-8 suffix across truncation and split chunks',
         () async {
-          transport.sendRequest('create-utf8', 'terminal/create', {
-            'sessionId': 'session-1',
-            'command': 'echo',
-            'outputByteLimit': 4,
-          });
-          await _settle();
-          final terminalId =
-              (transport.responseFor('create-utf8')['result']!
-                      as Map)['terminalId']
-                  as String;
+          final terminalId = await transport.createTerminal(
+            'create-utf8',
+            outputByteLimit: 4,
+          );
           terminals.processes.single
             ..addStdout(utf8.encode('x€'))
             ..addStdout(utf8.encode('yz'));
@@ -1936,16 +1792,10 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
             'yz',
           );
 
-          transport.sendRequest('create-split', 'terminal/create', {
-            'sessionId': 'session-1',
-            'command': 'echo',
-            'outputByteLimit': 4,
-          });
-          await _settle();
-          final splitTerminalId =
-              (transport.responseFor('create-split')['result']!
-                      as Map)['terminalId']
-                  as String;
+          final splitTerminalId = await transport.createTerminal(
+            'create-split',
+            outputByteLimit: 4,
+          );
           terminals.processes.last
             ..addStdout(<int>[0x61, 0x62, 0x63, 0xe2])
             ..addStdout(<int>[0x82])
@@ -1969,16 +1819,10 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         () async {
           const outputByteLimit = 1024;
           const chunkCount = 50000;
-          transport.sendRequest('create-stress', 'terminal/create', {
-            'sessionId': 'session-1',
-            'command': 'echo',
-            'outputByteLimit': outputByteLimit,
-          });
-          await _settle();
-          final terminalId =
-              (transport.responseFor('create-stress')['result']!
-                      as Map)['terminalId']
-                  as String;
+          final terminalId = await transport.createTerminal(
+            'create-stress',
+            outputByteLimit: outputByteLimit,
+          );
           final expected = StringBuffer();
           final process = terminals.processes.single;
           for (var index = 0; index < chunkCount; index += 1) {
@@ -2004,14 +1848,10 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       );
 
       test('kills a live terminal and explicit cleanup cancels unresolved requests', () async {
-        transport.sendRequest('create-1', 'terminal/create', {
-          'sessionId': 'session-1',
-          'command': 'long-task',
-        });
-        await _settle();
-        final terminalId =
-            (transport.responseFor('create-1')['result']! as Map)['terminalId']
-                as String;
+        final terminalId = await transport.createTerminal(
+          'create-1',
+          command: 'long-task',
+        );
         transport.sendRequest('kill-1', 'terminal/kill', {
           'sessionId': 'session-1',
           'terminalId': terminalId,
@@ -2019,13 +1859,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
         await _settle();
         expect(terminals.processes.single.killed, isTrue);
 
-        transport.sendRequest('permission-1', 'session/request_permission', {
-          'sessionId': 'session-1',
-          'toolCall': {'toolCallId': 'call-1'},
-          'options': [
-            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-          ],
-        });
+        transport.requestPermission('permission-1');
         await _settle();
         await service.close();
         expect(transport.responseFor('permission-1')['result'], {
@@ -2051,7 +1885,7 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       final client = AcpClient(AcpJsonRpcConnection(transport: transport));
       final logger = RecordingDiagnosticsLogger();
       final service = AcpClientCapabilityService(
-        fileSystem: const _ThrowingFileSystem(),
+        fileSystem: _ThrowingFileSystem(),
         terminalExecutor: null,
         allowedRoots: const ['/workspace'],
         registry: AcpPendingRequestRegistry(),
@@ -2122,6 +1956,47 @@ final class _ServerTransport implements AcpTransport {
     );
   }
 
+  void requestPermission(
+    Object id, {
+    String session = 'session-1',
+    String call = 'call-1',
+    String option = 'allow',
+  }) => sendRequest(id, 'session/request_permission', {
+    'sessionId': session,
+    'toolCall': {'toolCallId': call},
+    'options': [
+      {'optionId': option, 'name': 'Allow', 'kind': 'allow_once'},
+    ],
+  });
+
+  void requestWrite(
+    String id, {
+    required String content,
+    String session = 'session-1',
+    String path = '/workspace/a.txt',
+  }) => sendRequest(id, 'fs/write_text_file', {
+    'sessionId': session,
+    'path': path,
+    'content': content,
+  });
+
+  /// Creates a terminal in session-1 and returns its ID.
+  Future<String> createTerminal(
+    String id, {
+    String command = 'echo',
+    List<String>? arguments,
+    int? outputByteLimit,
+  }) async {
+    sendRequest(id, 'terminal/create', {
+      'sessionId': 'session-1',
+      'command': command,
+      'args': ?arguments,
+      'outputByteLimit': ?outputByteLimit,
+    });
+    await _settle();
+    return (responseFor(id)['result']! as Map)['terminalId'] as String;
+  }
+
   @override
   Future<void> write(List<int> bytes) async {
     final message = (jsonDecode(utf8.decode(bytes).trim()) as Map)
@@ -2144,144 +2019,9 @@ final class _ServerTransport implements AcpTransport {
   }
 }
 
-final class _FakeFileSystem implements AcpRemoteFileSystem {
-  final files = <String, Uint8List>{};
-  final canonicalPaths = <String, String>{};
-  final canonicalWritePaths = <String, String>{};
-  final canonicalizedPaths = <String>[];
-  final pathGates = <String, Future<void>>{};
-  final readPaths = <String>[];
-  Exception? writeFailure;
-  Future<void>? canonicalizeGate;
-  Future<void>? readGate;
-  Future<void>? writeGate;
-  final writePaths = <String>[];
-
-  @override
-  Future<String> canonicalizeExistingPath(String path) async {
-    canonicalizedPaths.add(path);
-    if (pathGates[path] case final gate?) await gate;
-    if (canonicalizeGate case final gate?) await gate;
-    return canonicalPaths[path] ?? path;
-  }
-
-  @override
-  Future<String> canonicalizeWritePath(String path) async {
-    if (canonicalizeGate case final gate?) await gate;
-    return canonicalWritePaths[path] ?? canonicalPaths[path] ?? path;
-  }
-
-  @override
-  Future<Uint8List> read(String path, {required int maxBytes}) async {
-    readPaths.add(path);
-    if (readGate case final gate?) await gate;
-    final bytes =
-        files[path] ??
-        (throw const AcpClientCapabilityException('Missing file'));
-    if (bytes.length > maxBytes) {
-      throw const AcpLimitExceededException(
-        'File exceeds the configured limit',
-      );
-    }
-
-    return bytes;
-  }
-
-  @override
-  Future<void> write(String path, Uint8List bytes) async {
-    writePaths.add(path);
-    if (writeGate case final gate?) await gate;
-    final failure = writeFailure;
-    if (failure != null) throw failure;
-    files[path] = bytes;
-  }
-}
-
-final class _FakeTerminalExecutor implements AcpTerminalExecutor {
-  final processes = <_FakeTerminalProcess>[];
-  final commands = <String>[];
-  Future<void>? startGate;
-  Future<void>? stdoutCancelGate;
-
-  @override
-  Future<AcpTerminalProcess> start(String command) async {
-    commands.add(command);
-    if (startGate case final gate?) await gate;
-    final process = _FakeTerminalProcess(stdoutCancelGate: stdoutCancelGate);
-    processes.add(process);
-    return process;
-  }
-}
-
-final class _FakeTerminalProcess implements AcpTerminalProcess {
-  _FakeTerminalProcess({this.stdoutCancelGate});
-
-  final Future<void>? stdoutCancelGate;
-  final stdoutCancellationStarted = Completer<void>();
-  late final StreamController<List<int>> _stdout = stdoutCancelGate == null
-      ? StreamController<List<int>>.broadcast(sync: true)
-      : StreamController<List<int>>(
-          sync: true,
-          onCancel: () {
-            stdoutCancellationStarted.complete();
-            return stdoutCancelGate!.whenComplete(() {
-              unawaited(_stdout.close());
-            });
-          },
-        );
-  final _stderr = StreamController<List<int>>.broadcast(sync: true);
-  final _exit = Completer<AcpTerminalExitStatus>();
-  bool killed = false;
-
-  @override
-  Stream<List<int>> get stdout => _stdout.stream;
-
-  @override
-  Stream<List<int>> get stderr => _stderr.stream;
-
-  @override
-  Future<void> kill() async {
-    killed = true;
-    exit(const AcpTerminalExitStatus(signal: 'KILL'));
-  }
-
-  void exit(AcpTerminalExitStatus status) {
-    if (_exit.isCompleted) return;
-    _exit.complete(status);
-    // Keep gated stdout open so release() explicitly cancels the subscription,
-    // rather than stream completion triggering an automatic cancellation.
-    if (stdoutCancelGate == null) unawaited(_stdout.close());
-    unawaited(_stderr.close());
-  }
-
-  void addStdout(List<int> bytes) => _stdout.add(bytes);
-
-  void addStderr(List<int> bytes) => _stderr.add(bytes);
-
-  void addOutput(List<int> stdout, List<int> stderr) {
-    addStdout(stdout);
-    addStderr(stderr);
-  }
-
-  @override
-  Future<AcpTerminalExitStatus> waitForExit() => _exit.future;
-}
-
-final class _ThrowingFileSystem implements AcpRemoteFileSystem {
-  const _ThrowingFileSystem();
-
-  @override
-  Future<String> canonicalizeExistingPath(String path) async => path;
-
-  @override
-  Future<String> canonicalizeWritePath(String path) async => path;
-
+final class _ThrowingFileSystem extends MemoryAcpFileSystem {
   @override
   Future<Uint8List> read(String path, {required int maxBytes}) =>
-      throw StateError('unexpected remote failure');
-
-  @override
-  Future<void> write(String path, Uint8List bytes) =>
       throw StateError('unexpected remote failure');
 }
 

@@ -1,35 +1,22 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
-import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
-import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
-import 'package:monkeyssh/domain/services/settings_service.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/acp_resumable_sessions.dart';
-import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
-import 'package:monkeyssh/presentation/widgets/acp_new_session_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_session_workspace_section.dart';
 import 'package:monkeyssh/presentation/widgets/ai_session_picker.dart';
 
-import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
-import '../support/memory_settings_service.dart';
+import '../support/new_session_sheet.dart';
 
 void main() {
   group('loadResumableAcpSessions archive filter', () {
@@ -82,10 +69,7 @@ void main() {
         final manager = FakeAcpSessionManager()..storedSessions = const [];
         addTearDown(manager.dispose);
 
-        for (final filter in const [
-          AcpSessionArchiveFilter.only,
-          AcpSessionArchiveFilter.include,
-        ]) {
+        for (final filter in AcpSessionArchiveFilter.values) {
           var fellBack = false;
           final result = await loadResumableAcpSessions(
             manager: manager,
@@ -109,36 +93,14 @@ void main() {
             },
           ).single;
 
-          expect(fellBack, isFalse, reason: 'filter=$filter');
-          expect(result.sessions, isEmpty);
+          final expectsFallback = filter == AcpSessionArchiveFilter.exclude;
+          expect(fellBack, expectsFallback, reason: 'filter=$filter');
+          expect(
+            result.sessions.map((session) => session.sessionId),
+            expectsFallback ? ['disk-only'] : isEmpty,
+            reason: 'filter=$filter',
+          );
         }
-
-        // Active (exclude) filter still falls back when session/list is empty.
-        var excludeFellBack = false;
-        final excludeResult = await loadResumableAcpSessions(
-          manager: manager,
-          key: key,
-          toolName: 'Claude Code',
-          max: 10,
-          archived: AcpSessionArchiveFilter.exclude,
-          fallback: () {
-            excludeFellBack = true;
-            return Stream.value(
-              DiscoveredSessionsResult(
-                sessions: const [
-                  ToolSessionInfo(
-                    toolName: 'Claude Code',
-                    sessionId: 'disk-only',
-                  ),
-                ],
-                attemptedTools: const ['Claude Code'],
-              ),
-            );
-          },
-        ).single;
-
-        expect(excludeFellBack, isTrue);
-        expect(excludeResult.sessions.single.sessionId, 'disk-only');
       },
     );
   });
@@ -312,7 +274,6 @@ void main() {
         expect(archiveCalls, ['s-active', 's-active']);
         expect(find.text('Active session'), findsNothing);
 
-        // Switch to All -> shows Archived badge for archived sessions.
         await tester.tap(find.text('All'));
         await tester.pumpAndSettle();
         expect(filtersRequested.last, AcpSessionArchiveFilter.include);
@@ -329,7 +290,6 @@ void main() {
           findsOneWidget,
         );
 
-        // Switch to Archived and unarchive s-archived.
         await tester.tap(
           find.descendant(
             of: find.byKey(
@@ -785,7 +745,6 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Select Replace before loading.
         await tester.tap(find.text('Replace'));
         await tester.pumpAndSettle();
         expect(controller.systemPromptMode, AcpSystemPromptMode.override);
@@ -821,82 +780,15 @@ void main() {
       'forwards systemPromptMode on start',
       (tester) async {
         final key = fakeAcpKey();
-        const overrideCapabilities = AcpAgentCapabilities(
-          session: AcpSessionCapabilities(
-            systemPrompt: true,
-            systemPromptOverride: true,
-          ),
-        );
         final manager = _WorkspaceInstructionsFakeManager(
           sessions: [
-            fakeAcpSession(key: key, capabilities: overrideCapabilities),
+            fakeAcpSession(key: key, capabilities: _overrideCapabilities),
           ],
           savedEntry: const AcpWorkspaceInstructions(text: 'Saved prompt'),
         )..startNewSessionResult = AcpSessionLaunchStarted(key);
         addTearDown(manager.dispose);
 
-        final ssh = MockSshService();
-        when(() => ssh.allSessions).thenReturn(const <SshSession>[]);
-        when(() => ssh.getSessionsForHost(1)).thenReturn(const <SshSession>[]);
-        when(() => ssh.getSession(1)).thenReturn(null);
-
-        final launchPrefs = MockHostCliLaunchPreferencesService();
-        when(() => launchPrefs.getPreferencesForHost(any()))
-            .thenAnswer((_) async => const HostCliLaunchPreferences());
-
-        final presetService = MockAgentLaunchPresetService();
-        when(presetService.getAllPresets).thenAnswer((_) async => const {});
-
-        final host = testHost(
-          label: 'devbox',
-          hostname: 'devbox.local',
-          username: 'dev',
-          remoteMuxBackend: 'monkeymux',
-        );
-
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              allHostsProvider.overrideWith((_) => Stream.value([host])),
-              acpProvidersProvider.overrideWith(
-                (_) => Stream.value(<AcpProvider>[
-                  acpBuiltinProviders.firstWhere(
-                    (p) => p.id == AcpBuiltinProviderIds.copilotCli,
-                  ),
-                ]),
-              ),
-              acpSessionManagerProvider.overrideWithValue(manager),
-              settingsServiceProvider.overrideWithValue(
-                MemorySettingsService(),
-              ),
-              sshServiceProvider.overrideWithValue(ssh),
-              activeSessionsProvider.overrideWith(_FakeActiveSessions.new),
-              hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-                launchPrefs,
-              ),
-              agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-            ],
-            child: MaterialApp(
-              home: Scaffold(
-                body: Builder(
-                  builder: (context) => TextButton(
-                    onPressed: () => showAcpNewSessionSheet(
-                      context,
-                      initialHostId: 1,
-                      initialProviderId: AcpBuiltinProviderIds.copilotCli,
-                      initialWorkingDirectory: '/repo',
-                    ),
-                    child: const Text('Open sheet'),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.text('Open sheet'));
-        await tester.pumpAndSettle();
+        await _openNewSessionSheet(tester, manager);
 
         // Override mode selector is visible because the live session advertises
         // systemPromptOverride: true.
@@ -907,7 +799,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(modeSelector, findsOneWidget);
 
-        // Load saved instructions entry and switch from Append to Replace.
         await tester.tap(findTooltip('Load saved instructions'));
         await tester.pumpAndSettle();
         expect(manager.loadedInstructionPaths, [(1, '/repo')]);
@@ -982,15 +873,9 @@ void main() {
       'mode and lets untouched text switch explicitly to Append',
       (tester) async {
         final key = fakeAcpKey();
-        const overrideCapabilities = AcpAgentCapabilities(
-          session: AcpSessionCapabilities(
-            systemPrompt: true,
-            systemPromptOverride: true,
-          ),
-        );
         final manager = _WorkspaceInstructionsFakeManager(
           sessions: [
-            fakeAcpSession(key: key, capabilities: overrideCapabilities),
+            fakeAcpSession(key: key, capabilities: _overrideCapabilities),
           ],
           savedEntry: const AcpWorkspaceInstructions(
             text: 'Saved override prompt',
@@ -999,68 +884,7 @@ void main() {
         )..startNewSessionResult = AcpSessionLaunchStarted(key);
         addTearDown(manager.dispose);
 
-        final ssh = MockSshService();
-        when(() => ssh.allSessions).thenReturn(const <SshSession>[]);
-        when(() => ssh.getSessionsForHost(1)).thenReturn(const <SshSession>[]);
-        when(() => ssh.getSession(1)).thenReturn(null);
-
-        final launchPrefs = MockHostCliLaunchPreferencesService();
-        when(() => launchPrefs.getPreferencesForHost(any()))
-            .thenAnswer((_) async => const HostCliLaunchPreferences());
-
-        final presetService = MockAgentLaunchPresetService();
-        when(presetService.getAllPresets).thenAnswer((_) async => const {});
-
-        final host = testHost(
-          label: 'devbox',
-          hostname: 'devbox.local',
-          username: 'dev',
-          remoteMuxBackend: 'monkeymux',
-        );
-
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              allHostsProvider.overrideWith((_) => Stream.value([host])),
-              acpProvidersProvider.overrideWith(
-                (_) => Stream.value(<AcpProvider>[
-                  acpBuiltinProviders.firstWhere(
-                    (p) => p.id == AcpBuiltinProviderIds.copilotCli,
-                  ),
-                ]),
-              ),
-              acpSessionManagerProvider.overrideWithValue(manager),
-              settingsServiceProvider.overrideWithValue(
-                MemorySettingsService(),
-              ),
-              sshServiceProvider.overrideWithValue(ssh),
-              activeSessionsProvider.overrideWith(_FakeActiveSessions.new),
-              hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-                launchPrefs,
-              ),
-              agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-            ],
-            child: MaterialApp(
-              home: Scaffold(
-                body: Builder(
-                  builder: (context) => TextButton(
-                    onPressed: () => showAcpNewSessionSheet(
-                      context,
-                      initialHostId: 1,
-                      initialProviderId: AcpBuiltinProviderIds.copilotCli,
-                      initialWorkingDirectory: '/repo',
-                    ),
-                    child: const Text('Open sheet'),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        await tester.tap(find.text('Open sheet'));
-        await tester.pumpAndSettle();
+        await _openNewSessionSheet(tester, manager);
 
         // Selector automatically reflects the saved Replace mode without
         // tapping Load saved instructions.
@@ -1090,86 +914,11 @@ void main() {
       'state when ~ cannot be resolved',
       (tester) async {
         final key = fakeAcpKey();
-        const overrideCapabilities = AcpAgentCapabilities(
-          session: AcpSessionCapabilities(
-            systemPrompt: true,
-            systemPromptOverride: true,
-          ),
-        );
-
-        Future<void> pumpSheetWithManager(
-          _WorkspaceInstructionsFakeManager manager,
-        ) async {
-          final ssh = MockSshService();
-          when(() => ssh.allSessions).thenReturn(const <SshSession>[]);
-          when(() => ssh.getSessionsForHost(1))
-              .thenReturn(const <SshSession>[]);
-          when(() => ssh.getSession(1)).thenReturn(null);
-
-          final launchPrefs = MockHostCliLaunchPreferencesService();
-          when(() => launchPrefs.getPreferencesForHost(any()))
-              .thenAnswer((_) async => const HostCliLaunchPreferences());
-
-          final presetService = MockAgentLaunchPresetService();
-          when(presetService.getAllPresets).thenAnswer((_) async => const {});
-
-          final host = testHost(
-            label: 'devbox',
-            hostname: 'devbox.local',
-            username: 'dev',
-            remoteMuxBackend: 'monkeymux',
-          );
-
-          await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                allHostsProvider.overrideWith((_) => Stream.value([host])),
-                acpProvidersProvider.overrideWith(
-                  (_) => Stream.value(<AcpProvider>[
-                    acpBuiltinProviders.firstWhere(
-                      (p) => p.id == AcpBuiltinProviderIds.copilotCli,
-                    ),
-                  ]),
-                ),
-                acpSessionManagerProvider.overrideWithValue(manager),
-                settingsServiceProvider.overrideWithValue(
-                  MemorySettingsService(),
-                ),
-                sshServiceProvider.overrideWithValue(ssh),
-                activeSessionsProvider.overrideWith(_FakeActiveSessions.new),
-                hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-                  launchPrefs,
-                ),
-                agentLaunchPresetServiceProvider.overrideWithValue(
-                  presetService,
-                ),
-              ],
-              child: MaterialApp(
-                home: Scaffold(
-                  body: Builder(
-                    builder: (context) => TextButton(
-                      onPressed: () => showAcpNewSessionSheet(
-                        context,
-                        initialHostId: 1,
-                        initialProviderId: AcpBuiltinProviderIds.copilotCli,
-                        initialWorkingDirectory: '~',
-                      ),
-                      child: const Text('Open sheet'),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          );
-          await tester.pumpAndSettle();
-          await tester.tap(find.text('Open sheet'));
-          await tester.pumpAndSettle();
-        }
 
         // Case 1: ~ resolves to saved Replace instructions -> shows Replace.
         final resolvedManager = _WorkspaceInstructionsFakeManager(
           sessions: [
-            fakeAcpSession(key: key, capabilities: overrideCapabilities),
+            fakeAcpSession(key: key, capabilities: _overrideCapabilities),
           ],
           savedEntry: const AcpWorkspaceInstructions(
             text: 'Home override prompt',
@@ -1177,7 +926,11 @@ void main() {
           ),
         );
         addTearDown(resolvedManager.dispose);
-        await pumpSheetWithManager(resolvedManager);
+        await _openNewSessionSheet(
+          tester,
+          resolvedManager,
+          workingDirectory: '~',
+        );
 
         expect(resolvedManager.loadedInstructionPaths, [(1, '~')]);
         final overrideNote = find.byKey(
@@ -1194,12 +947,16 @@ void main() {
         // state rather than falsely claiming Append.
         final failedManager = _WorkspaceInstructionsFakeManager(
           sessions: [
-            fakeAcpSession(key: key, capabilities: overrideCapabilities),
+            fakeAcpSession(key: key, capabilities: _overrideCapabilities),
           ],
           failLoad: true,
         );
         addTearDown(failedManager.dispose);
-        await pumpSheetWithManager(failedManager);
+        await _openNewSessionSheet(
+          tester,
+          failedManager,
+          workingDirectory: '~',
+        );
 
         final inheritedNote = find.byKey(
           const ValueKey('acp-workspace-system-prompt-inherited-note'),
@@ -1231,18 +988,35 @@ void main() {
   });
 }
 
-class _FakeActiveSessions extends ActiveSessionsNotifier {
-  @override
-  Map<int, SshConnectionState> build() => <int, SshConnectionState>{};
+const _overrideCapabilities = AcpAgentCapabilities(
+  session: AcpSessionCapabilities(
+    systemPrompt: true,
+    systemPromptOverride: true,
+  ),
+);
 
-  @override
-  Future<SshConnectionResult> connect(
-    int hostId, {
-    SshConnectionCancellationToken? cancellationToken,
-    bool forceNew = false,
-    bool useHostThemeOverrides = true,
-  }) async => const SshConnectionResult(success: true, connectionId: 1);
-}
+/// Opens the new session sheet for one host in [workingDirectory].
+Future<void> _openNewSessionSheet(
+  WidgetTester tester,
+  FakeAcpSessionManager manager, {
+  String workingDirectory = '/repo',
+}) => openNewSessionSheet(
+  tester,
+  manager,
+  initialProviderId: AcpBuiltinProviderIds.copilotCli,
+  initialWorkingDirectory: workingDirectory,
+  host: testHost(
+    label: 'devbox',
+    hostname: 'devbox.local',
+    username: 'dev',
+    remoteMuxBackend: 'monkeymux',
+  ),
+  providers: [
+    acpBuiltinProviders.firstWhere(
+      (p) => p.id == AcpBuiltinProviderIds.copilotCli,
+    ),
+  ],
+);
 
 class _WorkspaceInstructionsFakeManager extends FakeAcpSessionManager {
   _WorkspaceInstructionsFakeManager({

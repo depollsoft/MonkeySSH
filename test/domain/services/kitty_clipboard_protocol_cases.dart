@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -8,7 +6,6 @@ import 'package:monkeyssh/domain/services/kitty_clipboard_protocol.dart';
 
 String b64(String value) => base64Encode(utf8.encode(value));
 
-/// Registers tests from kitty_clipboard_protocol_test.dart.
 void registerDomainServicesKittyClipboardProtocolTests() {
   group('kitty_clipboard_protocol', () {
     group('parseKittyClipboardMetadata', () {

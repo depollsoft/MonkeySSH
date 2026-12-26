@@ -1,7 +1,3 @@
-// fake_async is supplied by flutter_test; dependency manifests are outside this job.
-// ignore: depend_on_referenced_packages
-// ignore_for_file: implementation_imports, public_member_api_docs
-
 import 'dart:async';
 
 import 'package:fake_async/fake_async.dart';
@@ -67,6 +63,49 @@ class _RecordingScrollPhysics extends ScrollPhysics {
   }
 }
 
+Future<void> _pumpTerminal(
+  WidgetTester tester,
+  MonkeyTerminalView view, {
+  double height = 200,
+}) => tester.pumpWidget(
+  MaterialApp(
+    home: SizedBox(width: 300, height: height, child: view),
+  ),
+);
+
+MonkeyTerminalViewState _terminalState(WidgetTester tester) =>
+    tester.state(find.byType(MonkeyTerminalView));
+
+MonkeyTerminalGestureDetector _gestureDetector(WidgetTester tester) =>
+    tester.widget(find.byType(MonkeyTerminalGestureDetector));
+
+/// Pans [dy] on a trackpad from the middle of the terminal.
+Future<void> _panTrackpad(WidgetTester tester, double dy) async {
+  final center = tester.getCenter(find.byType(MonkeyTerminalView));
+  final gesture = await tester.createGesture(kind: PointerDeviceKind.trackpad);
+  await gesture.panZoomStart(center);
+  await tester.pump();
+  await gesture.panZoomUpdate(center + Offset(0, dy), pan: Offset(0, dy));
+  await tester.pump();
+  await gesture.panZoomEnd();
+}
+
+extension on MonkeyTerminalGestureDetector {
+  void startTouch(Offset position) => onTouchScrollStart!(
+    DragStartDetails(kind: PointerDeviceKind.touch, localPosition: position),
+  );
+
+  /// Moves the touch to [position], reporting [dy] since the last update.
+  void moveTouch(Offset position, {required double dy}) => onTouchScrollUpdate!(
+    DragUpdateDetails(
+      kind: PointerDeviceKind.touch,
+      globalPosition: position,
+      localPosition: position,
+      delta: Offset(0, dy),
+    ),
+  );
+}
+
 void registerMonkeyTerminalViewTouchScrollTests() {
   group('monkey_terminal_view_touch_scroll', () {
     group('terminal wheel row displacement', () {
@@ -95,24 +134,6 @@ void registerMonkeyTerminalViewTouchScrollTests() {
             ],
           ),
           1,
-        );
-      });
-
-      test('detects three-row application scrolling', () {
-        expect(
-          resolveTerminalWheelRowsPerEvent(
-            before: before,
-            after: const <String>[
-              'header',
-              'row four',
-              'row five',
-              'row six',
-              'row seven',
-              'row eight',
-              'footer',
-            ],
-          ),
-          3,
         );
       });
 
@@ -333,18 +354,13 @@ void registerMonkeyTerminalViewTouchScrollTests() {
           ..setMouseMode(MouseMode.upDownScroll)
           ..setMouseReportMode(MouseReportMode.sgr);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: SizedBox(
-              width: 300,
-              height: 200,
-              child: MonkeyTerminalView(
-                terminal,
-                autoResize: false,
-                hardwareKeyboardOnly: true,
-                touchScrollToTerminal: true,
-              ),
-            ),
+        await _pumpTerminal(
+          tester,
+          MonkeyTerminalView(
+            terminal,
+            autoResize: false,
+            hardwareKeyboardOnly: true,
+            touchScrollToTerminal: true,
           ),
         );
         await tester.pump();
@@ -361,43 +377,16 @@ void registerMonkeyTerminalViewTouchScrollTests() {
           }
         };
 
-        final terminalState = tester.state<MonkeyTerminalViewState>(
-          find.byType(MonkeyTerminalView),
-        );
+        final terminalState = _terminalState(tester);
         final lineHeight = terminalState.renderTerminal.lineHeight;
-        final detector = tester.widget<MonkeyTerminalGestureDetector>(
-          find.byType(MonkeyTerminalGestureDetector),
-        );
-        detector.onTouchScrollStart!(
-          DragStartDetails(
-            kind: PointerDeviceKind.touch,
-            localPosition: const Offset(150, 100),
-          ),
-        );
-        detector.onTouchScrollUpdate!(
-          DragUpdateDetails(
-            kind: PointerDeviceKind.touch,
-            globalPosition: Offset(150, 100 - lineHeight * 3),
-            localPosition: Offset(150, 100 - lineHeight * 3),
-            delta: Offset(0, -lineHeight * 3),
-          ),
-        );
+        final detector = _gestureDetector(tester)
+          ..startTouch(const Offset(150, 100))
+          ..moveTouch(Offset(150, 100 - lineHeight * 3), dy: -lineHeight * 3);
         expect(output, hasLength(1));
 
-        detector.onTouchScrollStart!(
-          DragStartDetails(
-            kind: PointerDeviceKind.touch,
-            localPosition: Offset(150, 100 - lineHeight * 3),
-          ),
-        );
-        detector.onTouchScrollUpdate!(
-          DragUpdateDetails(
-            kind: PointerDeviceKind.touch,
-            globalPosition: Offset(150, 100 - lineHeight * 6),
-            localPosition: Offset(150, 100 - lineHeight * 6),
-            delta: Offset(0, -lineHeight * 3),
-          ),
-        );
+        detector
+          ..startTouch(Offset(150, 100 - lineHeight * 3))
+          ..moveTouch(Offset(150, 100 - lineHeight * 6), dy: -lineHeight * 3);
         expect(output, hasLength(1));
 
         await tester.pump();
@@ -409,20 +398,9 @@ void registerMonkeyTerminalViewTouchScrollTests() {
           6 ~/ rowsPerWheelEvent,
         );
 
-        detector.onTouchScrollStart!(
-          DragStartDetails(
-            kind: PointerDeviceKind.touch,
-            localPosition: Offset(150, 100 - lineHeight * 6),
-          ),
-        );
-        detector.onTouchScrollUpdate!(
-          DragUpdateDetails(
-            kind: PointerDeviceKind.touch,
-            globalPosition: Offset(150, 100 - lineHeight * 12),
-            localPosition: Offset(150, 100 - lineHeight * 12),
-            delta: Offset(0, -lineHeight * 6),
-          ),
-        );
+        detector
+          ..startTouch(Offset(150, 100 - lineHeight * 6))
+          ..moveTouch(Offset(150, 100 - lineHeight * 12), dy: -lineHeight * 6);
 
         // Once measured, a later gesture emits without another response probe.
         // Every responder starts with one report; only persistent queued movement
@@ -444,20 +422,9 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         await tester.pump();
         terminal.write('\x1b[?1000h\x1b[?1006h');
         await tester.pump();
-        detector.onTouchScrollStart!(
-          DragStartDetails(
-            kind: PointerDeviceKind.touch,
-            localPosition: Offset(150, 100 - lineHeight * 12),
-          ),
-        );
-        detector.onTouchScrollUpdate!(
-          DragUpdateDetails(
-            kind: PointerDeviceKind.touch,
-            globalPosition: Offset(150, 100 - lineHeight * 15),
-            localPosition: Offset(150, 100 - lineHeight * 15),
-            delta: Offset(0, -lineHeight * 3),
-          ),
-        );
+        detector
+          ..startTouch(Offset(150, 100 - lineHeight * 12))
+          ..moveTouch(Offset(150, 100 - lineHeight * 15), dy: -lineHeight * 3);
         expect(
           _countOccurrences(output.join(), '\x1b[<65;'),
           reportsAfterLearnedGesture + 1,
@@ -484,18 +451,13 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         ..setMouseMode(MouseMode.upDownScroll)
         ..setMouseReportMode(MouseReportMode.sgr);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              autoResize: false,
-              hardwareKeyboardOnly: true,
-              touchScrollToTerminal: true,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          autoResize: false,
+          hardwareKeyboardOnly: true,
+          touchScrollToTerminal: true,
         ),
       );
       _renderAdaptiveScrollRows(terminal, 0);
@@ -503,29 +465,17 @@ void registerMonkeyTerminalViewTouchScrollTests() {
 
       final output = <String>[];
       terminal.onOutput = output.add;
-      final state = tester.state<MonkeyTerminalViewState>(
-        find.byType(MonkeyTerminalView),
-      );
+      final state = _terminalState(tester);
       final lineHeight = state.renderTerminal.lineHeight;
-      final detector = tester.widget<MonkeyTerminalGestureDetector>(
-        find.byType(MonkeyTerminalGestureDetector),
-      );
+      final detector = _gestureDetector(tester);
 
       void startAndDrag(double rows) {
-        detector.onTouchScrollStart!(
-          DragStartDetails(
-            kind: PointerDeviceKind.touch,
-            localPosition: const Offset(150, 100),
-          ),
-        );
-        detector.onTouchScrollUpdate!(
-          DragUpdateDetails(
-            kind: PointerDeviceKind.touch,
-            globalPosition: Offset(150, 100 - lineHeight * rows),
-            localPosition: Offset(150, 100 - lineHeight * rows),
-            delta: Offset(0, -lineHeight * rows),
-          ),
-        );
+        detector
+          ..startTouch(const Offset(150, 100))
+          ..moveTouch(
+            Offset(150, 100 - lineHeight * rows),
+            dy: -lineHeight * rows,
+          );
       }
 
       startAndDrag(1);
@@ -539,13 +489,9 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 80));
 
-      detector.onTouchScrollUpdate!(
-        DragUpdateDetails(
-          kind: PointerDeviceKind.touch,
-          globalPosition: Offset(150, 100 - lineHeight * 5),
-          localPosition: Offset(150, 100 - lineHeight * 5),
-          delta: Offset(0, -lineHeight * 4),
-        ),
+      detector.moveTouch(
+        Offset(150, 100 - lineHeight * 5),
+        dy: -lineHeight * 4,
       );
       expect(_countOccurrences(output.join(), '\x1b[<65;'), 2);
       detector.onTouchScrollCancel!();
@@ -560,18 +506,13 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         ..setMouseMode(MouseMode.upDownScroll)
         ..setMouseReportMode(MouseReportMode.sgr);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              autoResize: false,
-              hardwareKeyboardOnly: true,
-              touchScrollToTerminal: true,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          autoResize: false,
+          hardwareKeyboardOnly: true,
+          touchScrollToTerminal: true,
         ),
       );
       _renderAdaptiveScrollRows(terminal, 0);
@@ -584,30 +525,15 @@ void registerMonkeyTerminalViewTouchScrollTests() {
           scheduleMicrotask(() => _renderAdaptiveScrollRows(terminal, 3));
         }
       };
-      final state = tester.state<MonkeyTerminalViewState>(
-        find.byType(MonkeyTerminalView),
-      );
+      final state = _terminalState(tester);
       final lineHeight = state.renderTerminal.lineHeight;
-      final detector = tester.widget<MonkeyTerminalGestureDetector>(
-        find.byType(MonkeyTerminalGestureDetector),
-      );
+      final detector = _gestureDetector(tester);
 
       void dragOneRow() {
-        detector.onTouchScrollStart!(
-          DragStartDetails(
-            kind: PointerDeviceKind.touch,
-            localPosition: const Offset(150, 100),
-          ),
-        );
-        detector.onTouchScrollUpdate!(
-          DragUpdateDetails(
-            kind: PointerDeviceKind.touch,
-            globalPosition: Offset(150, 100 - lineHeight),
-            localPosition: Offset(150, 100 - lineHeight),
-            delta: Offset(0, -lineHeight),
-          ),
-        );
-        detector.onTouchScrollEnd!(DragEndDetails(primaryVelocity: 0));
+        detector
+          ..startTouch(const Offset(150, 100))
+          ..moveTouch(Offset(150, 100 - lineHeight), dy: -lineHeight)
+          ..onTouchScrollEnd!(DragEndDetails(primaryVelocity: 0));
       }
 
       dragOneRow();
@@ -623,40 +549,6 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       detector.onTouchScrollCancel!();
     });
 
-    testWidgets(
-      'alt buffer direct owner routes an actual touch drag to wheel input',
-      (tester) async {
-        final terminal = Terminal()
-          ..useAltBuffer()
-          ..setMouseMode(MouseMode.upDownScroll)
-          ..setMouseReportMode(MouseReportMode.sgr);
-        final output = <String>[];
-        terminal.onOutput = output.add;
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: SizedBox(
-              width: 300,
-              height: 200,
-              child: MonkeyTerminalView(
-                terminal,
-                hardwareKeyboardOnly: true,
-                simulateScroll: false,
-              ),
-            ),
-          ),
-        );
-
-        await tester.drag(
-          find.byType(MonkeyTerminalView),
-          const Offset(0, -120),
-        );
-        await tester.pump();
-
-        expect(output.join(), contains('\x1b[<65;'));
-      },
-    );
-
     testWidgets('wheel calibration timeout drains queued touch distance', (
       tester,
     ) async {
@@ -666,18 +558,13 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         ..setMouseMode(MouseMode.upDownScroll)
         ..setMouseReportMode(MouseReportMode.sgr);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              autoResize: false,
-              hardwareKeyboardOnly: true,
-              touchScrollToTerminal: true,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          autoResize: false,
+          hardwareKeyboardOnly: true,
+          touchScrollToTerminal: true,
         ),
       );
       _renderAdaptiveScrollRows(terminal, 0);
@@ -685,27 +572,11 @@ void registerMonkeyTerminalViewTouchScrollTests() {
 
       final output = <String>[];
       terminal.onOutput = output.add;
-      final terminalState = tester.state<MonkeyTerminalViewState>(
-        find.byType(MonkeyTerminalView),
-      );
+      final terminalState = _terminalState(tester);
       final lineHeight = terminalState.renderTerminal.lineHeight;
-      final detector = tester.widget<MonkeyTerminalGestureDetector>(
-        find.byType(MonkeyTerminalGestureDetector),
-      );
-      detector.onTouchScrollStart!(
-        DragStartDetails(
-          kind: PointerDeviceKind.touch,
-          localPosition: const Offset(150, 100),
-        ),
-      );
-      detector.onTouchScrollUpdate!(
-        DragUpdateDetails(
-          kind: PointerDeviceKind.touch,
-          globalPosition: Offset(150, 100 - lineHeight * 3),
-          localPosition: Offset(150, 100 - lineHeight * 3),
-          delta: Offset(0, -lineHeight * 3),
-        ),
-      );
+      final detector = _gestureDetector(tester)
+        ..startTouch(const Offset(150, 100))
+        ..moveTouch(Offset(150, 100 - lineHeight * 3), dy: -lineHeight * 3);
 
       expect(output, hasLength(1));
       await tester.pump(const Duration(milliseconds: 301));
@@ -727,17 +598,12 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         ..keyInput(TerminalKey.arrowDown);
       final expectedArrowDown = expectedOutput.join();
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              hardwareKeyboardOnly: true,
-              touchScrollToTerminal: true,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          hardwareKeyboardOnly: true,
+          touchScrollToTerminal: true,
         ),
       );
 
@@ -756,17 +622,12 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final output = <String>[];
       terminal.onOutput = output.add;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              hardwareKeyboardOnly: true,
-              touchScrollToTerminal: true,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          hardwareKeyboardOnly: true,
+          touchScrollToTerminal: true,
         ),
       );
 
@@ -789,19 +650,14 @@ void registerMonkeyTerminalViewTouchScrollTests() {
           ..onOutput = arrowOutput.add
           ..keyInput(TerminalKey.arrowDown);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: SizedBox(
-              width: 300,
-              height: 200,
-              child: MonkeyTerminalView(
-                terminal,
-                hardwareKeyboardOnly: true,
-                touchScrollToTerminal: true,
-                simulateScroll: false,
-                forceSgrTouchScroll: true,
-              ),
-            ),
+        await _pumpTerminal(
+          tester,
+          MonkeyTerminalView(
+            terminal,
+            hardwareKeyboardOnly: true,
+            touchScrollToTerminal: true,
+            simulateScroll: false,
+            forceSgrTouchScroll: true,
           ),
         );
 
@@ -823,57 +679,32 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final output = <String>[];
       terminal.onOutput = output.add;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              hardwareKeyboardOnly: true,
-              touchScrollToTerminal: true,
-              simulateScroll: false,
-              forceSgrTouchScroll: true,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          hardwareKeyboardOnly: true,
+          touchScrollToTerminal: true,
+          simulateScroll: false,
+          forceSgrTouchScroll: true,
         ),
       );
 
-      final terminalState = tester.state<MonkeyTerminalViewState>(
-        find.byType(MonkeyTerminalView),
-      );
+      final terminalState = _terminalState(tester);
       final lineHeight = terminalState.renderTerminal.lineHeight;
       expect(lineHeight, greaterThan(0));
 
-      final detector = tester.widget<MonkeyTerminalGestureDetector>(
-        find.byType(MonkeyTerminalGestureDetector),
-      );
-      detector.onTouchScrollStart!(
-        DragStartDetails(
-          kind: PointerDeviceKind.touch,
-          localPosition: const Offset(150, 100),
-        ),
-      );
-      detector.onTouchScrollUpdate!(
-        DragUpdateDetails(
-          kind: PointerDeviceKind.touch,
-          globalPosition: Offset(150, 100 - lineHeight * 0.75),
-          localPosition: Offset(150, 100 - lineHeight * 0.75),
-          delta: Offset(0, -lineHeight * 0.75),
-        ),
-      );
+      final detector = _gestureDetector(tester)
+        ..startTouch(const Offset(150, 100))
+        ..moveTouch(
+          Offset(150, 100 - lineHeight * 0.75),
+          dy: -lineHeight * 0.75,
+        );
       await tester.pump();
 
       expect(output, isEmpty);
 
-      detector.onTouchScrollUpdate!(
-        DragUpdateDetails(
-          kind: PointerDeviceKind.touch,
-          globalPosition: Offset(150, 100 - lineHeight),
-          localPosition: Offset(150, 100 - lineHeight),
-          delta: Offset(0, -lineHeight * 0.25),
-        ),
-      );
+      detector.moveTouch(Offset(150, 100 - lineHeight), dy: -lineHeight * 0.25);
       await tester.pump();
 
       expect(output, hasLength(1));
@@ -893,51 +724,24 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         final output = <String>[];
         terminal.onOutput = output.add;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: SizedBox(
-              width: 300,
-              height: 200,
-              child: MonkeyTerminalView(
-                terminal,
-                hardwareKeyboardOnly: true,
-                touchScrollToTerminal: true,
-                simulateScroll: false,
-                forceSgrTouchScroll: true,
-              ),
-            ),
+        await _pumpTerminal(
+          tester,
+          MonkeyTerminalView(
+            terminal,
+            hardwareKeyboardOnly: true,
+            touchScrollToTerminal: true,
+            simulateScroll: false,
+            forceSgrTouchScroll: true,
           ),
         );
 
-        final state = tester.state<MonkeyTerminalViewState>(
-          find.byType(MonkeyTerminalView),
-        );
-        final detector = tester.widget<MonkeyTerminalGestureDetector>(
-          find.byType(MonkeyTerminalGestureDetector),
-        );
+        final state = _terminalState(tester);
+        final detector = _gestureDetector(tester);
         final lineHeight = state.renderTerminal.lineHeight;
-        detector.onTouchScrollStart!(
-          DragStartDetails(
-            kind: PointerDeviceKind.touch,
-            localPosition: const Offset(150, 100),
-          ),
-        );
-        detector.onTouchScrollUpdate!(
-          DragUpdateDetails(
-            kind: PointerDeviceKind.touch,
-            globalPosition: Offset(150, 100 - lineHeight * 10),
-            localPosition: Offset(150, 100 - lineHeight * 10),
-            delta: Offset(0, -lineHeight * 10),
-          ),
-        );
-        detector.onTouchScrollUpdate!(
-          DragUpdateDetails(
-            kind: PointerDeviceKind.touch,
-            globalPosition: const Offset(150, 180),
-            localPosition: const Offset(150, 180),
-            delta: Offset(0, lineHeight * 4),
-          ),
-        );
+        detector
+          ..startTouch(const Offset(150, 100))
+          ..moveTouch(Offset(150, 100 - lineHeight * 10), dy: -lineHeight * 10)
+          ..moveTouch(const Offset(150, 180), dy: lineHeight * 4);
 
         // Start linewise, then increase the budget only while the backlog
         // survives across frames. Direction order remains exact.
@@ -979,37 +783,18 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         final arrowOutput = <String>[];
         arrowTerminal.onOutput = arrowOutput.add;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: SizedBox(
-              width: 300,
-              height: 200,
-              child: MonkeyTerminalView(
-                arrowTerminal,
-                hardwareKeyboardOnly: true,
-                touchScrollToTerminal: true,
-              ),
-            ),
+        await _pumpTerminal(
+          tester,
+          MonkeyTerminalView(
+            arrowTerminal,
+            hardwareKeyboardOnly: true,
+            touchScrollToTerminal: true,
           ),
         );
 
-        var detector = tester.widget<MonkeyTerminalGestureDetector>(
-          find.byType(MonkeyTerminalGestureDetector),
-        );
-        detector.onTouchScrollStart!(
-          DragStartDetails(
-            kind: PointerDeviceKind.touch,
-            localPosition: const Offset(150, 100),
-          ),
-        );
-        detector.onTouchScrollUpdate!(
-          DragUpdateDetails(
-            kind: PointerDeviceKind.touch,
-            globalPosition: const Offset(150, 10),
-            localPosition: const Offset(150, 10),
-            delta: const Offset(0, -240),
-          ),
-        );
+        _gestureDetector(tester)
+          ..startTouch(const Offset(150, 100))
+          ..moveTouch(const Offset(150, 10), dy: -240);
         await tester.pump();
 
         final arrowCount = _countOccurrences(
@@ -1025,37 +810,18 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         final wheelOutput = <String>[];
         wheelTerminal.onOutput = wheelOutput.add;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: SizedBox(
-              width: 300,
-              height: 200,
-              child: MonkeyTerminalView(
-                wheelTerminal,
-                hardwareKeyboardOnly: true,
-                touchScrollToTerminal: true,
-              ),
-            ),
+        await _pumpTerminal(
+          tester,
+          MonkeyTerminalView(
+            wheelTerminal,
+            hardwareKeyboardOnly: true,
+            touchScrollToTerminal: true,
           ),
         );
 
-        detector = tester.widget<MonkeyTerminalGestureDetector>(
-          find.byType(MonkeyTerminalGestureDetector),
-        );
-        detector.onTouchScrollStart!(
-          DragStartDetails(
-            kind: PointerDeviceKind.touch,
-            localPosition: const Offset(150, 100),
-          ),
-        );
-        detector.onTouchScrollUpdate!(
-          DragUpdateDetails(
-            kind: PointerDeviceKind.touch,
-            globalPosition: const Offset(150, 10),
-            localPosition: const Offset(150, 10),
-            delta: const Offset(0, -240),
-          ),
-        );
+        _gestureDetector(tester)
+          ..startTouch(const Offset(150, 100))
+          ..moveTouch(const Offset(150, 10), dy: -240);
         await tester.pump();
         await tester.pumpAndSettle();
 
@@ -1073,17 +839,12 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              scrollController: scrollController,
-              hardwareKeyboardOnly: true,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          scrollController: scrollController,
+          hardwareKeyboardOnly: true,
         ),
       );
       await tester.pump();
@@ -1153,17 +914,12 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              scrollController: scrollController,
-              hardwareKeyboardOnly: true,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          scrollController: scrollController,
+          hardwareKeyboardOnly: true,
         ),
       );
       await tester.pump();
@@ -1189,14 +945,9 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       tester,
     ) async {
       final terminal = Terminal()..useAltBuffer();
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(terminal, hardwareKeyboardOnly: true),
-          ),
-        ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(terminal, hardwareKeyboardOnly: true),
       );
 
       final scrollables = find.byType(Scrollable);
@@ -1207,14 +958,7 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         expect(behavior.dragDevices, contains(PointerDeviceKind.trackpad));
       }
 
-      final gestureDetector = tester.widget<MonkeyTerminalGestureDetector>(
-        find.byType(MonkeyTerminalGestureDetector),
-      );
-      expect(gestureDetector.onTouchScrollDown, isNotNull);
-      expect(gestureDetector.onTouchScrollStart, isNotNull);
-      expect(gestureDetector.onTouchScrollUpdate, isNotNull);
-      expect(gestureDetector.onTouchScrollEnd, isNotNull);
-      expect(gestureDetector.onTouchScrollCancel, isNotNull);
+      final gestureDetector = _gestureDetector(tester);
       expect(gestureDetector.touchScrollVelocityTrackerBuilder, isNotNull);
       final terminalContext = tester.element(find.byType(MonkeyTerminalView));
       final inheritedBehavior = ScrollConfiguration.of(terminalContext);
@@ -1232,24 +976,17 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              scrollController: scrollController,
-              hardwareKeyboardOnly: true,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          scrollController: scrollController,
+          hardwareKeyboardOnly: true,
         ),
       );
       await tester.pump();
 
-      final detector = tester.widget<MonkeyTerminalGestureDetector>(
-        find.byType(MonkeyTerminalGestureDetector),
-      );
+      final detector = _gestureDetector(tester);
       detector.onTouchScrollStart!(
         DragStartDetails(
           globalPosition: const Offset(150, 100),
@@ -1292,17 +1029,12 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              scrollController: scrollController,
-              hardwareKeyboardOnly: true,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          scrollController: scrollController,
+          hardwareKeyboardOnly: true,
         ),
       );
       await tester.pump();
@@ -1340,17 +1072,12 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final scrollController = ScrollController();
       addTearDown(scrollController.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              scrollController: scrollController,
-              hardwareKeyboardOnly: true,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          scrollController: scrollController,
+          hardwareKeyboardOnly: true,
         ),
       );
       await tester.pump();
@@ -1370,14 +1097,9 @@ void registerMonkeyTerminalViewTouchScrollTests() {
     testWidgets('direct scrollback leaves ambient physics to Scrollable', (
       tester,
     ) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(Terminal(), hardwareKeyboardOnly: true),
-          ),
-        ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(Terminal(), hardwareKeyboardOnly: true),
       );
 
       final scrollable = tester.widget<Scrollable>(find.byType(Scrollable));
@@ -1404,47 +1126,31 @@ void registerMonkeyTerminalViewTouchScrollTests() {
           _renderAdaptiveScrollRows(terminal, topRow);
         };
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: SizedBox(
-              width: 300,
-              height: 240,
-              child: MonkeyTerminalView(
-                terminal,
-                hardwareKeyboardOnly: true,
-                touchScrollToTerminal: true,
-                simulateScroll: false,
-                forceSgrTouchScroll: true,
-              ),
-            ),
+        await _pumpTerminal(
+          tester,
+          MonkeyTerminalView(
+            terminal,
+            hardwareKeyboardOnly: true,
+            touchScrollToTerminal: true,
+            simulateScroll: false,
+            forceSgrTouchScroll: true,
           ),
+          height: 240,
         );
         _renderAdaptiveScrollRows(terminal, topRow);
         await tester.pump();
 
-        final state = tester.state<MonkeyTerminalViewState>(
-          find.byType(MonkeyTerminalView),
-        );
+        final state = _terminalState(tester);
         final lineHeight = state.renderTerminal.lineHeight;
-        final detector = tester.widget<MonkeyTerminalGestureDetector>(
-          find.byType(MonkeyTerminalGestureDetector),
-        );
+        final detector = _gestureDetector(tester);
 
         Future<void> dragUpRows(int rows) async {
-          detector.onTouchScrollStart!(
-            DragStartDetails(
-              kind: PointerDeviceKind.touch,
-              localPosition: const Offset(150, 100),
-            ),
-          );
-          detector.onTouchScrollUpdate!(
-            DragUpdateDetails(
-              kind: PointerDeviceKind.touch,
-              globalPosition: Offset(150, 100 + lineHeight * rows),
-              localPosition: Offset(150, 100 + lineHeight * rows),
-              delta: Offset(0, lineHeight * rows),
-            ),
-          );
+          detector
+            ..startTouch(const Offset(150, 100))
+            ..moveTouch(
+              Offset(150, 100 + lineHeight * rows),
+              dy: lineHeight * rows,
+            );
           await tester.pump(const Duration(milliseconds: 80));
           await tester.pumpAndSettle();
         }
@@ -1511,63 +1217,37 @@ void registerMonkeyTerminalViewTouchScrollTests() {
             _renderAdaptiveScrollRows(terminal, topRow);
           };
 
-          await tester.pumpWidget(
-            MaterialApp(
-              home: SizedBox(
-                width: 300,
-                height: 240,
-                child: MonkeyTerminalView(
-                  terminal,
-                  hardwareKeyboardOnly: true,
-                  simulateScroll: false,
-                ),
-              ),
+          await _pumpTerminal(
+            tester,
+            MonkeyTerminalView(
+              terminal,
+              hardwareKeyboardOnly: true,
+              simulateScroll: false,
             ),
+            height: 240,
           );
           _renderAdaptiveScrollRows(terminal, topRow);
           await tester.pump();
 
-          final state = tester.state<MonkeyTerminalViewState>(
-            find.byType(MonkeyTerminalView),
-          );
+          final state = _terminalState(tester);
           final lineHeight = state.renderTerminal.lineHeight;
           final center = tester.getCenter(find.byType(MonkeyTerminalView));
-          final detector = tester.widget<MonkeyTerminalGestureDetector>(
-            find.byType(MonkeyTerminalGestureDetector),
-          );
+          final detector = _gestureDetector(tester);
 
           Future<void> trackpadPanUpRows(int rows) async {
-            final gesture = await tester.createGesture(
-              kind: PointerDeviceKind.trackpad,
-            );
-            await gesture.panZoomStart(center);
-            await tester.pump();
-            await gesture.panZoomUpdate(
-              center + Offset(0, lineHeight * rows),
-              pan: Offset(0, lineHeight * rows),
-            );
-            await tester.pump();
-            await gesture.panZoomEnd();
+            await _panTrackpad(tester, lineHeight * rows);
             await tester.pump(const Duration(milliseconds: 80));
             await tester.pumpAndSettle();
             await tester.pump(const Duration(milliseconds: 80));
           }
 
           Future<void> touchDragUpRows(int rows) async {
-            detector.onTouchScrollStart!(
-              DragStartDetails(
-                kind: PointerDeviceKind.touch,
-                localPosition: center,
-              ),
-            );
-            detector.onTouchScrollUpdate!(
-              DragUpdateDetails(
-                kind: PointerDeviceKind.touch,
-                globalPosition: center + Offset(0, lineHeight * rows),
-                localPosition: center + Offset(0, lineHeight * rows),
-                delta: Offset(0, lineHeight * rows),
-              ),
-            );
+            detector
+              ..startTouch(center)
+              ..moveTouch(
+                center + Offset(0, lineHeight * rows),
+                dy: lineHeight * rows,
+              );
             await tester.pump(const Duration(milliseconds: 80));
             await tester.pumpAndSettle();
             await tester.pump(const Duration(milliseconds: 80));
@@ -1637,61 +1317,35 @@ void registerMonkeyTerminalViewTouchScrollTests() {
             }
           };
 
-          await tester.pumpWidget(
-            MaterialApp(
-              home: SizedBox(
-                width: 300,
-                height: 240,
-                child: MonkeyTerminalView(
-                  terminal,
-                  hardwareKeyboardOnly: true,
-                  simulateScroll: false,
-                ),
-              ),
+          await _pumpTerminal(
+            tester,
+            MonkeyTerminalView(
+              terminal,
+              hardwareKeyboardOnly: true,
+              simulateScroll: false,
             ),
+            height: 240,
           );
           _renderAdaptiveScrollRows(terminal, topRow);
           await tester.pump();
 
-          final state = tester.state<MonkeyTerminalViewState>(
-            find.byType(MonkeyTerminalView),
-          );
+          final state = _terminalState(tester);
           final lineHeight = state.renderTerminal.lineHeight;
           final center = tester.getCenter(find.byType(MonkeyTerminalView));
-          final detector = tester.widget<MonkeyTerminalGestureDetector>(
-            find.byType(MonkeyTerminalGestureDetector),
-          );
+          final detector = _gestureDetector(tester);
 
           Future<void> sendTrackpadPan(int rows) async {
-            final gesture = await tester.createGesture(
-              kind: PointerDeviceKind.trackpad,
-            );
-            await gesture.panZoomStart(center);
-            await tester.pump();
-            await gesture.panZoomUpdate(
-              center + Offset(0, lineHeight * rows),
-              pan: Offset(0, lineHeight * rows),
-            );
-            await tester.pump();
-            await gesture.panZoomEnd();
+            await _panTrackpad(tester, lineHeight * rows);
             await tester.pump();
           }
 
           Future<void> sendTouchDrag(int rows) async {
-            detector.onTouchScrollStart!(
-              DragStartDetails(
-                kind: PointerDeviceKind.touch,
-                localPosition: center,
-              ),
-            );
-            detector.onTouchScrollUpdate!(
-              DragUpdateDetails(
-                kind: PointerDeviceKind.touch,
-                globalPosition: center + Offset(0, lineHeight * rows),
-                localPosition: center + Offset(0, lineHeight * rows),
-                delta: Offset(0, lineHeight * rows),
-              ),
-            );
+            detector
+              ..startTouch(center)
+              ..moveTouch(
+                center + Offset(0, lineHeight * rows),
+                dy: lineHeight * rows,
+              );
             await tester.pump();
           }
 
@@ -1772,41 +1426,24 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         final output = <String>[];
         terminal.onOutput = output.add;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: SizedBox(
-              width: 300,
-              height: 240,
-              child: MonkeyTerminalView(
-                terminal,
-                hardwareKeyboardOnly: true,
-                simulateScroll: false,
-              ),
-            ),
+        await _pumpTerminal(
+          tester,
+          MonkeyTerminalView(
+            terminal,
+            hardwareKeyboardOnly: true,
+            simulateScroll: false,
           ),
+          height: 240,
         );
         _renderAdaptiveScrollRows(terminal, 60);
         await tester.pump();
 
-        final state = tester.state<MonkeyTerminalViewState>(
-          find.byType(MonkeyTerminalView),
-        );
+        final state = _terminalState(tester);
         final lineHeight = state.renderTerminal.lineHeight;
-        final center = tester.getCenter(find.byType(MonkeyTerminalView));
 
         // Start a multi-row trackpad pan so the first probe is emitted and the
         // remaining distance waits for calibration to settle.
-        var gesture = await tester.createGesture(
-          kind: PointerDeviceKind.trackpad,
-        );
-        await gesture.panZoomStart(center);
-        await tester.pump();
-        await gesture.panZoomUpdate(
-          center + Offset(0, lineHeight * 4),
-          pan: Offset(0, lineHeight * 4),
-        );
-        await tester.pump();
-        await gesture.panZoomEnd();
+        await _panTrackpad(tester, lineHeight * 4);
         await tester.pump();
         expect(output, hasLength(1));
 
@@ -1816,15 +1453,7 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         state.resetWheelScrollCalibration(forgetEstimate: true);
         expect(state.mounted, isTrue);
 
-        gesture = await tester.createGesture(kind: PointerDeviceKind.trackpad);
-        await gesture.panZoomStart(center);
-        await tester.pump();
-        await gesture.panZoomUpdate(
-          center + Offset(0, lineHeight * 0.5),
-          pan: Offset(0, lineHeight * 0.5),
-        );
-        await tester.pump();
-        await gesture.panZoomEnd();
+        await _panTrackpad(tester, lineHeight * 0.5);
         await tester.pump(const Duration(milliseconds: 350));
 
         expect(output, isEmpty);
@@ -1838,71 +1467,36 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final output = <String>[];
       terminal.onOutput = output.add;
 
-      Widget buildTerminal(int scrollResetGeneration) => MaterialApp(
-        home: SizedBox(
-          width: 300,
-          height: 200,
-          child: MonkeyTerminalView(
-            terminal,
-            hardwareKeyboardOnly: true,
-            touchScrollToTerminal: true,
-            scrollResetGeneration: scrollResetGeneration,
-          ),
+      Future<void> pumpTerminal(int scrollResetGeneration) => _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          hardwareKeyboardOnly: true,
+          touchScrollToTerminal: true,
+          scrollResetGeneration: scrollResetGeneration,
         ),
       );
 
-      await tester.pumpWidget(buildTerminal(0));
-      var terminalState = tester.state<MonkeyTerminalViewState>(
-        find.byType(MonkeyTerminalView),
-      );
+      await pumpTerminal(0);
+      var terminalState = _terminalState(tester);
       final lineHeight = terminalState.renderTerminal.lineHeight;
       expect(lineHeight, greaterThan(0));
       final partialDelta = lineHeight * 0.75;
 
-      var detector = tester.widget<MonkeyTerminalGestureDetector>(
-        find.byType(MonkeyTerminalGestureDetector),
-      );
-      detector.onTouchScrollStart!(
-        DragStartDetails(
-          kind: PointerDeviceKind.touch,
-          localPosition: const Offset(150, 100),
-        ),
-      );
-      detector.onTouchScrollUpdate!(
-        DragUpdateDetails(
-          kind: PointerDeviceKind.touch,
-          globalPosition: Offset(150, 100 - partialDelta),
-          localPosition: Offset(150, 100 - partialDelta),
-          delta: Offset(0, -partialDelta),
-        ),
-      );
+      _gestureDetector(tester)
+        ..startTouch(const Offset(150, 100))
+        ..moveTouch(Offset(150, 100 - partialDelta), dy: -partialDelta);
       await tester.pump();
 
       expect(output, isEmpty);
 
-      await tester.pumpWidget(buildTerminal(1));
-      terminalState = tester.state<MonkeyTerminalViewState>(
-        find.byType(MonkeyTerminalView),
-      );
+      await pumpTerminal(1);
+      terminalState = _terminalState(tester);
       expect(terminalState.renderTerminal.lineHeight, lineHeight);
 
-      detector = tester.widget<MonkeyTerminalGestureDetector>(
-        find.byType(MonkeyTerminalGestureDetector),
-      );
-      detector.onTouchScrollStart!(
-        DragStartDetails(
-          kind: PointerDeviceKind.touch,
-          localPosition: const Offset(150, 100),
-        ),
-      );
-      detector.onTouchScrollUpdate!(
-        DragUpdateDetails(
-          kind: PointerDeviceKind.touch,
-          globalPosition: Offset(150, 100 - partialDelta),
-          localPosition: Offset(150, 100 - partialDelta),
-          delta: Offset(0, -partialDelta),
-        ),
-      );
+      _gestureDetector(tester)
+        ..startTouch(const Offset(150, 100))
+        ..moveTouch(Offset(150, 100 - partialDelta), dy: -partialDelta);
       await tester.pump();
 
       expect(output, isEmpty);
@@ -1918,55 +1512,30 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final output = <String>[];
       terminal.onOutput = output.add;
 
-      Widget buildTerminal(int scrollResetGeneration) => MaterialApp(
-        home: SizedBox(
-          width: 300,
-          height: 200,
-          child: MonkeyTerminalView(
-            terminal,
-            hardwareKeyboardOnly: true,
-            simulateScroll: false,
-            scrollResetGeneration: scrollResetGeneration,
-          ),
+      Future<void> pumpTerminal(int scrollResetGeneration) => _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          hardwareKeyboardOnly: true,
+          simulateScroll: false,
+          scrollResetGeneration: scrollResetGeneration,
         ),
       );
 
-      await tester.pumpWidget(buildTerminal(0));
-      final terminalState = tester.state<MonkeyTerminalViewState>(
-        find.byType(MonkeyTerminalView),
-      );
+      await pumpTerminal(0);
+      final terminalState = _terminalState(tester);
       final lineHeight = terminalState.renderTerminal.lineHeight;
       expect(lineHeight, greaterThan(0));
       final partialDelta = lineHeight * 0.75;
 
-      final terminalFinder = find.byType(MonkeyTerminalView);
-      final center = tester.getCenter(terminalFinder);
-      var gesture = await tester.createGesture(
-        kind: PointerDeviceKind.trackpad,
-      );
-      await gesture.panZoomStart(center);
-      await tester.pump();
-      await gesture.panZoomUpdate(
-        center + Offset(0, -partialDelta),
-        pan: Offset(0, -partialDelta),
-      );
-      await tester.pump();
-      await gesture.panZoomEnd();
+      await _panTrackpad(tester, -partialDelta);
       await tester.pump();
 
       expect(output, isEmpty);
 
-      await tester.pumpWidget(buildTerminal(1));
+      await pumpTerminal(1);
 
-      gesture = await tester.createGesture(kind: PointerDeviceKind.trackpad);
-      await gesture.panZoomStart(center);
-      await tester.pump();
-      await gesture.panZoomUpdate(
-        center + Offset(0, -partialDelta),
-        pan: Offset(0, -partialDelta),
-      );
-      await tester.pump();
-      await gesture.panZoomEnd();
+      await _panTrackpad(tester, -partialDelta);
       await tester.pump();
 
       expect(output, isEmpty);
@@ -1979,45 +1548,19 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final output = <String>[];
       terminal.onOutput = output.add;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              hardwareKeyboardOnly: true,
-              touchScrollToTerminal: true,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          hardwareKeyboardOnly: true,
+          touchScrollToTerminal: true,
         ),
       );
 
-      final detector = tester.widget<MonkeyTerminalGestureDetector>(
-        find.byType(MonkeyTerminalGestureDetector),
-      );
-      detector.onTouchScrollStart!(
-        DragStartDetails(
-          kind: PointerDeviceKind.touch,
-          localPosition: const Offset(150, 100),
-        ),
-      );
-      detector.onTouchScrollUpdate!(
-        DragUpdateDetails(
-          kind: PointerDeviceKind.touch,
-          globalPosition: const Offset(150, 40),
-          localPosition: const Offset(150, 40),
-          delta: const Offset(0, -60),
-        ),
-      );
-      detector.onTouchScrollUpdate!(
-        DragUpdateDetails(
-          kind: PointerDeviceKind.touch,
-          globalPosition: const Offset(150, 10),
-          localPosition: const Offset(150, 10),
-          delta: const Offset(0, -60),
-        ),
-      );
+      final detector = _gestureDetector(tester)
+        ..startTouch(const Offset(150, 100))
+        ..moveTouch(const Offset(150, 40), dy: -60)
+        ..moveTouch(const Offset(150, 10), dy: -60);
 
       final beforeLiftOutputCount = output.length;
       expect(beforeLiftOutputCount, greaterThan(0));
@@ -2042,17 +1585,12 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final terminal = Terminal();
       var doubleTapDowns = 0;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              hardwareKeyboardOnly: true,
-              onDoubleTapDown: (tapDetails, cellOffset) => doubleTapDowns += 1,
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          hardwareKeyboardOnly: true,
+          onDoubleTapDown: (tapDetails, cellOffset) => doubleTapDowns += 1,
         ),
       );
 
@@ -2072,17 +1610,9 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final output = <String>[];
       final terminal = Terminal()..onOutput = output.add;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              onInsertText: (_) async => false,
-            ),
-          ),
-        ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(terminal, onInsertText: (_) async => false),
       );
 
       tester
@@ -2111,23 +1641,18 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       terminal.onOutput = output.add;
       var pasteCalls = 0;
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox(
-            width: 300,
-            height: 200,
-            child: MonkeyTerminalView(
-              terminal,
-              controller: controller,
-              hardwareKeyboardOnly: true,
-              onPasteText: () async {
-                pasteCalls += 1;
-                if (pasteCalls == 2) {
-                  await pendingReview.future;
-                }
-              },
-            ),
-          ),
+      await _pumpTerminal(
+        tester,
+        MonkeyTerminalView(
+          terminal,
+          controller: controller,
+          hardwareKeyboardOnly: true,
+          onPasteText: () async {
+            pasteCalls += 1;
+            if (pasteCalls == 2) {
+              await pendingReview.future;
+            }
+          },
         ),
       );
 

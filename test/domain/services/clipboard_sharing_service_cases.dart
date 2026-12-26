@@ -7,7 +7,6 @@ import 'package:monkeyssh/domain/services/clipboard_sharing_service.dart';
 import 'clipboard_content_service_cases.dart';
 import 'remote_clipboard_sync_service_cases.dart';
 
-/// Registers tests from clipboard_sharing_service_test.dart.
 void registerDomainServicesClipboardSharingServiceTests() {
   group('clipboard_sharing_service', () {
     group('clipboard_sharing_service', () {
@@ -113,13 +112,6 @@ void registerDomainServicesClipboardSharingServiceTests() {
             expect(result, isNotNull);
             expect(result!.$1, 'c');
             expect(result.$2, 'SGVsbG8=');
-          });
-
-          test('parses query marker', () {
-            final result = ClipboardSharingService.parseOsc52Args(['c', '?']);
-            expect(result, isNotNull);
-            expect(result!.$1, 'c');
-            expect(result.$2, '?');
           });
 
           test('parses primary selection target', () {

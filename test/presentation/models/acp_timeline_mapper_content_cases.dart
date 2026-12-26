@@ -1,37 +1,21 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
-import 'package:monkeyssh/domain/models/acp_session_keys.dart';
-import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/mcp_ui.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 
+import '../../support/fake_acp_session_manager.dart';
+
 List<p.AcpTimelineEntry> _map(
   List<AcpTimelineEntry> entries, {
   AcpPendingHandoffContext? pendingHandoff,
-}) {
-  final now = DateTime(2026);
-  return mapAcpSessionTimeline(
-    AcpSessionState(
-      key: AcpSessionKey.of(
-        hostId: 1,
-        providerId: 'copilot',
-        bridgeId: 'bridge',
-        acpSessionId: 'session',
-      ),
-      providerLabel: 'Copilot',
-      cwd: '/home',
-      status: AcpConnectionStatus.ready,
-      createdAt: now,
-      lastActivityAt: now,
-      timeline: AcpTimeline(entries: entries),
-      pendingHandoffContext: pendingHandoff,
-    ),
-  );
-}
+}) => mapAcpSessionTimeline(
+  fakeAcpSession(timeline: AcpTimeline(entries: entries))
+      .copyWith(pendingHandoffContext: pendingHandoff),
+);
 
 p.AcpToolCall _mapTool(Map<String, Object?> update) {
   final entry = AcpToolCallEntry(toolCallId: 't', order: 0).merge(
@@ -49,7 +33,6 @@ AcpMessageEntry _message(
   content: [for (final block in json) AcpContentBlock.fromJson(block)],
 );
 
-/// Registers tests from acp_timeline_mapper_content_test.dart.
 void registerPresentationModelsAcpTimelineMapperContentTests() {
   group('acp_timeline_mapper_content', () {
     test('reuses diffs, formatted payloads and images across tool updates', () {

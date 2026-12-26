@@ -1,11 +1,8 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/presentation/browser/browser_file_picker.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 
-/// Registers tests from browser_file_picker_test.dart.
 void registerPresentationBrowserBrowserFilePickerTests() {
   group('browser_file_picker', () {
     group('resolveBrowserFilePickerFilter', () {

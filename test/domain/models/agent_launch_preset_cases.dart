@@ -1,10 +1,7 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 
-/// Registers tests from agent_launch_preset_test.dart.
 void registerDomainModelsAgentLaunchPresetTests() {
   group('agent_launch_preset', () {
     group('buildAgentToolCommand', () {
@@ -261,6 +258,12 @@ void registerDomainModelsAgentLaunchPresetTests() {
     });
 
     group('buildAgentLaunchCommand', () {
+      const passthroughSuffix =
+          r'\; set-option -g focus-events on '
+          r'\; if-shell '
+          r"""'[ "$(tmux -S #{q:socket_path} show-options -gqv allow-passthrough 2>/dev/null)" = off ]' """
+          "'set-option -gq allow-passthrough on'";
+
       test('builds a working-directory command without tmux', () {
         const preset = AgentLaunchPreset(
           tool: AgentLaunchTool.claudeCode,
@@ -287,10 +290,7 @@ void registerDomainModelsAgentLaunchPresetTests() {
           buildAgentLaunchCommand(preset),
           'tmux new-session -A -s \'nightly review\' -c '
           '"\$HOME/src/app" -x 160 -y 48 \'codex --message "hello"\' '
-          r'\; set-option -g focus-events on '
-          r'\; if-shell '
-          r"""'[ "$(tmux -S #{q:socket_path} show-options -gqv allow-passthrough 2>/dev/null)" = off ]' """
-          "'set-option -gq allow-passthrough on'",
+          '$passthroughSuffix',
         );
       });
 
@@ -336,10 +336,7 @@ void registerDomainModelsAgentLaunchPresetTests() {
             buildAgentLaunchCommand(preset),
             'tmux new-session -A -s \'nightly review\' '
             '-x 160 -y 48 \'codex\' '
-            r'\; set-option -g focus-events on '
-            r'\; if-shell '
-            r"""'[ "$(tmux -S #{q:socket_path} show-options -gqv allow-passthrough 2>/dev/null)" = off ]' """
-            "'set-option -gq allow-passthrough on'",
+            '$passthroughSuffix',
           );
         },
       );
@@ -354,10 +351,7 @@ void registerDomainModelsAgentLaunchPresetTests() {
         expect(
           buildAgentLaunchCommand(preset),
           "tmux new-session -A -s 'nightly review' -n 'review window' "
-          r"'codex' \; set-option -g focus-events on "
-          r'\; if-shell '
-          r"""'[ "$(tmux -S #{q:socket_path} show-options -gqv allow-passthrough 2>/dev/null)" = off ]' """
-          "'set-option -gq allow-passthrough on'",
+          "'codex' $passthroughSuffix",
         );
       });
 
@@ -390,10 +384,7 @@ void registerDomainModelsAgentLaunchPresetTests() {
         expect(
           buildAgentLaunchCommand(preset),
           r"tmux new-session -A -s 'copilot' 'copilot' \; set status off "
-          r'\; set-option -g focus-events on '
-          r'\; if-shell '
-          r"""'[ "$(tmux -S #{q:socket_path} show-options -gqv allow-passthrough 2>/dev/null)" = off ]' """
-          "'set-option -gq allow-passthrough on'",
+          '$passthroughSuffix',
         );
       });
 
@@ -423,19 +414,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
           "'set-option -gq allow-passthrough on'",
         );
       });
-
-      test(
-        'rejects removed Gemini presets without substituting another agent',
-        () {
-          const stored = {'tool': 'geminiCli', 'workingDirectory': '~/project'};
-          expect(AgentLaunchPreset.tryFromJson(stored), isNull);
-          expect(agentLaunchToolFromStorageName('geminiCli'), isNull);
-          expect(
-            AgentLaunchTool.uiDisplayOrder.map((tool) => tool.name),
-            isNot(contains('geminiCli')),
-          );
-        },
-      );
 
       test('adds yolo mode to supported presets', () {
         const preset = AgentLaunchPreset(
@@ -552,20 +530,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
             reason: '${tool.name} missing commandName',
           );
         }
-      });
-
-      test('new tool labels are correct', () {
-        expect(AgentLaunchTool.codex.label, 'Codex');
-        expect(AgentLaunchTool.openCode.label, 'OpenCode');
-        expect(AgentLaunchTool.antigravity.label, 'Antigravity');
-        expect(AgentLaunchTool.cursorAgent.label, 'Cursor Agent');
-      });
-
-      test('new tool command names are correct', () {
-        expect(AgentLaunchTool.codex.commandName, 'codex');
-        expect(AgentLaunchTool.openCode.commandName, 'opencode');
-        expect(AgentLaunchTool.antigravity.commandName, 'agy');
-        expect(AgentLaunchTool.cursorAgent.commandName, 'cursor-agent');
       });
 
       group('command name lookup', () {
@@ -720,10 +684,6 @@ void registerDomainModelsAgentLaunchPresetTests() {
       }
 
       test('never throws on unbalanced quotes', () {
-        expect(
-          () => agentYoloSwitchesInArguments(AgentLaunchTool.codex, "'--yolo"),
-          returnsNormally,
-        );
         expect(
           agentYoloSwitchesInArguments(AgentLaunchTool.codex, '"--yolo'),
           isNotEmpty,

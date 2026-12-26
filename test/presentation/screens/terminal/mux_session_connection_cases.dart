@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/presentation/screens/terminal/terminal_screen_policy.dart';
 
-/// Registers tests from mux_session_connection_test.dart.
 void registerPresentationScreensTerminalMuxSessionConnectionTests() {
   group('mux_session_connection', () {
     const connections = <MuxSessionConnection>[

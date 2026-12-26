@@ -2,6 +2,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/monkeymux_offer_sheet.dart';
 
+import '../helpers/tap_visible.dart';
+import '../helpers/view_size.dart';
 import 'terminal_port_forwards_sheet_cases.dart';
 import 'tmux_alert_tracker_cases.dart';
 import 'tmux_window_loader_cases.dart';
@@ -41,20 +43,14 @@ void main() {
         findsOne,
       );
       final action = find.byKey(ValueKey(buttonKey));
-      await tester.ensureVisible(action);
-      await tester.pumpAndSettle();
-      await tester.tap(action);
-      await tester.pumpAndSettle();
+      await tapVisible(tester, action);
       return result;
     }
 
     testWidgets(
       'large text keeps the upload explanation and decline action reachable',
       (tester) async {
-        tester.view
-          ..devicePixelRatio = 1
-          ..physicalSize = const Size(340, 740);
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(340, 740));
         tester.platformDispatcher.textScaleFactorTestValue = 1.45;
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         expect(await answer(tester, 'monkeymux-offer-decline'), isFalse);
@@ -63,10 +59,6 @@ void main() {
 
     testWidgets('choosing MonkeyMux answers true', (tester) async {
       expect(await answer(tester, 'monkeymux-offer-accept'), isTrue);
-    });
-
-    testWidgets('not now answers false', (tester) async {
-      expect(await answer(tester, 'monkeymux-offer-decline'), isFalse);
     });
   });
 }

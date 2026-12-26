@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:typed_data';
 
@@ -25,7 +23,7 @@ import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 
 import '../test/helpers/mocks.dart';
-import '../test/helpers/terminal_session_fixture.dart';
+import '../test/helpers/test_fixtures.dart' show TestActiveSessionsNotifier;
 
 class _MockTmuxService extends Mock implements TmuxService {}
 
@@ -157,7 +155,7 @@ void main() {
             ),
             sharedClipboardProvider.overrideWith((ref) async => false),
             activeSessionsProvider.overrideWith(
-              () => TestActiveSessionsNotifier(session),
+              () => TestActiveSessionsNotifier(sessions: [session]),
             ),
             tmuxServiceProvider.overrideWithValue(tmuxService),
           ],

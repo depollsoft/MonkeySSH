@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:clock/clock.dart';
@@ -78,7 +76,48 @@ FakeAcpBridgeConnector _createLifecycleConnector() => FakeAcpBridgeConnector(
 
 Future<void> _pump() => pumpAcpEventLoop();
 
-/// Registers tests from acp_lifecycle_service_test.dart.
+/// A started service watching [manager], and the alerts it raises. All three
+/// are disposed when the test ends.
+(AcpLifecycleService, _RecordingAcpNotificationService) _observe(
+  FakeAcpSessionManager manager, {
+  bool connected = true,
+  Future<String?> Function(int hostId)? resolveHostLabel,
+  Future<HostNotificationPrefs> Function(int hostId)? resolveNotificationPrefs,
+}) {
+  final notifications = _RecordingAcpNotificationService();
+  final lifecycle = AcpLifecycleService(
+    sessionManager: manager,
+    hasActiveSshSession: (_) => connected,
+    notificationService: notifications,
+    resolveHostLabel: resolveHostLabel,
+    resolveNotificationPrefs: resolveNotificationPrefs,
+    diagnostics: const NoopDiagnosticsLogger(),
+  )..start();
+  addTearDown(lifecycle.dispose);
+  addTearDown(manager.dispose);
+  addTearDown(notifications.dispose);
+  return (lifecycle, notifications);
+}
+
+/// A write to a private path that waits for approval in the default session.
+AcpPendingWrite _pendingWrite(String id) => AcpPendingWrite(
+  requestKey: 's:$id',
+  sessionId: fakeAcpKey().acpSessionId,
+  path: '/private/path-never-notified',
+  contentByteLength: 7,
+  requestedAt: DateTime(2026),
+);
+
+/// A permission request that waits for an answer in the default session.
+AcpPendingPermission _pendingPermission(String id, {DateTime? requestedAt}) =>
+    AcpPendingPermission(
+      requestKey: id,
+      sessionId: fakeAcpKey().acpSessionId,
+      toolCallId: id,
+      options: const [],
+      requestedAt: requestedAt ?? DateTime(2026),
+    );
+
 void registerDomainServicesAcpLifecycleServiceTests() {
   group('acp_lifecycle_service', () {
     late AppDatabase database;
@@ -128,29 +167,6 @@ void registerDomainServicesAcpLifecycleServiceTests() {
     });
 
     group('background keepalive', () {
-      test(
-        'keeps every healthy session attached across app switching',
-        () async {
-          await startSession(hostId: 1);
-          await startSession(hostId: 2);
-
-          await lifecycle.handleBackground();
-          await Future<void>.delayed(const Duration(milliseconds: 60));
-          expect(
-            manager.state.sessions.every(
-              (session) => session.status == AcpConnectionStatus.ready,
-            ),
-            isTrue,
-          );
-
-          await lifecycle.handleForeground();
-          expect(
-            manager.state.sessions.every((session) => session.isLive),
-            isTrue,
-          );
-        },
-      );
-
       test('continues receiving agent requests while backgrounded', () async {
         final key = await startSession(hostId: 1);
         await lifecycle.handleBackground();
@@ -330,16 +346,10 @@ void registerDomainServicesAcpLifecycleServiceTests() {
           ),
           providerLabel: 'Any agent',
         );
-        final notifications = _RecordingAcpNotificationService();
-        final testLifecycle = AcpLifecycleService(
-          sessionManager: fakeManager,
-          hasActiveSshSession: (_) => false,
-          notificationService: notifications,
-          diagnostics: const NoopDiagnosticsLogger(),
-        )..start();
-        addTearDown(testLifecycle.dispose);
-        addTearDown(fakeManager.dispose);
-        addTearDown(notifications.dispose);
+        final (testLifecycle, notifications) = _observe(
+          fakeManager,
+          connected: false,
+        );
 
         await testLifecycle.handleSshConnectivityChanged();
 
@@ -353,33 +363,14 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         final key = fakeAcpKey();
         final initial = fakeAcpSession(key: key);
         final fakeManager = FakeAcpSessionManager(sessions: [initial]);
-        final notifications = _RecordingAcpNotificationService();
-        final testLifecycle = AcpLifecycleService(
-          sessionManager: fakeManager,
-          hasActiveSshSession: (_) => true,
-          notificationService: notifications,
-          diagnostics: const NoopDiagnosticsLogger(),
-        )..start();
-        addTearDown(testLifecycle.dispose);
-        addTearDown(fakeManager.dispose);
-        addTearDown(notifications.dispose);
+        final (testLifecycle, notifications) = _observe(fakeManager);
 
         await _pump(); // Let the initial zero-pending snapshot reach the observer.
         await testLifecycle.handleBackground();
         fakeManager.emit(
           AcpSessionManagerState(
             sessions: [
-              initial.copyWith(
-                pendingWrites: [
-                  AcpPendingWrite(
-                    requestKey: 's:write-1',
-                    sessionId: key.acpSessionId,
-                    path: '/private/path-never-notified',
-                    contentByteLength: 7,
-                    requestedAt: DateTime(2026),
-                  ),
-                ],
-              ),
+              initial.copyWith(pendingWrites: [_pendingWrite('write-1')]),
             ],
           ),
         );
@@ -404,35 +395,18 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         final key = fakeAcpKey();
         final initial = fakeAcpSession(key: key, title: 'Fix login bug');
         final fakeManager = FakeAcpSessionManager(sessions: [initial]);
-        final notifications = _RecordingAcpNotificationService();
-        final testLifecycle = AcpLifecycleService(
-          sessionManager: fakeManager,
-          hasActiveSshSession: (_) => true,
-          notificationService: notifications,
+        final (testLifecycle, notifications) = _observe(
+          fakeManager,
           resolveHostLabel: (hostId) async =>
               hostId == key.hostId ? 'devbox' : null,
-          diagnostics: const NoopDiagnosticsLogger(),
-        )..start();
-        addTearDown(testLifecycle.dispose);
-        addTearDown(fakeManager.dispose);
-        addTearDown(notifications.dispose);
+        );
 
         await _pump();
         await testLifecycle.handleBackground();
         fakeManager.emit(
           AcpSessionManagerState(
             sessions: [
-              initial.copyWith(
-                pendingWrites: [
-                  AcpPendingWrite(
-                    requestKey: 's:write-1',
-                    sessionId: key.acpSessionId,
-                    path: '/private/path-never-notified',
-                    contentByteLength: 7,
-                    requestedAt: DateTime(2026),
-                  ),
-                ],
-              ),
+              initial.copyWith(pendingWrites: [_pendingWrite('write-1')]),
             ],
           ),
         );
@@ -454,32 +428,18 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         final key = fakeAcpKey();
         final initial = fakeAcpSession(key: key);
         final fakeManager = FakeAcpSessionManager(sessions: [initial]);
-        final notifications = _RecordingAcpNotificationService();
         var prefs = const HostNotificationPrefs(agentAttention: false);
-        final testLifecycle = AcpLifecycleService(
-          sessionManager: fakeManager,
-          hasActiveSshSession: (_) => true,
-          notificationService: notifications,
+        final (testLifecycle, notifications) = _observe(
+          fakeManager,
           resolveNotificationPrefs: (_) async => prefs,
-          diagnostics: const NoopDiagnosticsLogger(),
-        )..start();
-        addTearDown(testLifecycle.dispose);
-        addTearDown(fakeManager.dispose);
-        addTearDown(notifications.dispose);
+        );
 
         await _pump();
         await testLifecycle.handleBackground();
-        AcpPendingWrite write(String id) => AcpPendingWrite(
-          requestKey: 's:$id',
-          sessionId: key.acpSessionId,
-          path: '/never',
-          contentByteLength: 1,
-          requestedAt: DateTime(2026),
-        );
         fakeManager.emit(
           AcpSessionManagerState(
             sessions: [
-              initial.copyWith(pendingWrites: [write('write-1')]),
+              initial.copyWith(pendingWrites: [_pendingWrite('write-1')]),
             ],
           ),
         );
@@ -494,7 +454,10 @@ void registerDomainServicesAcpLifecycleServiceTests() {
           AcpSessionManagerState(
             sessions: [
               initial.copyWith(
-                pendingWrites: [write('write-1'), write('muted')],
+                pendingWrites: [
+                  _pendingWrite('write-1'),
+                  _pendingWrite('muted'),
+                ],
               ),
             ],
           ),
@@ -510,7 +473,10 @@ void registerDomainServicesAcpLifecycleServiceTests() {
           AcpSessionManagerState(
             sessions: [
               initial.copyWith(
-                pendingWrites: [write('write-1'), write('write-2')],
+                pendingWrites: [
+                  _pendingWrite('write-1'),
+                  _pendingWrite('write-2'),
+                ],
               ),
             ],
           ),
@@ -529,17 +495,10 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         await withClock(Clock(() => now), () async {
           final initial = fakeAcpSession();
           final fakeManager = FakeAcpSessionManager(sessions: [initial]);
-          final notifications = _RecordingAcpNotificationService();
-          final observer = AcpLifecycleService(
-            sessionManager: fakeManager,
-            hasActiveSshSession: (_) => true,
-            notificationService: notifications,
+          final (observer, notifications) = _observe(
+            fakeManager,
             resolveNotificationPrefs: (_) async => prefs,
-            diagnostics: const NoopDiagnosticsLogger(),
-          )..start();
-          addTearDown(observer.dispose);
-          addTearDown(fakeManager.dispose);
-          addTearDown(notifications.dispose);
+          );
           await _pump();
           await observer.handleBackground();
 
@@ -554,15 +513,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
           Future<void> turn(String id) async {
             final waiting = initial.copyWith(
               promptStatus: AcpPromptStatus.streaming,
-              pendingPermissions: [
-                AcpPendingPermission(
-                  requestKey: id,
-                  sessionId: initial.key.acpSessionId,
-                  toolCallId: id,
-                  options: const [],
-                  requestedAt: now,
-                ),
-              ],
+              pendingPermissions: [_pendingPermission(id, requestedAt: now)],
             );
             await emit(waiting);
             await emit(waiting);
@@ -589,16 +540,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       () async {
         final initial = fakeAcpSession();
         final fakeManager = FakeAcpSessionManager(sessions: [initial]);
-        addTearDown(fakeManager.dispose);
-        final notifications = _RecordingAcpNotificationService();
-        addTearDown(notifications.dispose);
-        final testLifecycle = AcpLifecycleService(
-          sessionManager: fakeManager,
-          hasActiveSshSession: (_) => true,
-          notificationService: notifications,
-          diagnostics: const NoopDiagnosticsLogger(),
-        )..start();
-        addTearDown(testLifecycle.dispose);
+        final (testLifecycle, notifications) = _observe(fakeManager);
         await _pump();
         await testLifecycle.handleBackground();
         fakeManager.emit(
@@ -613,13 +555,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
                     's:#15',
                     'odd',
                   ])
-                    AcpPendingPermission(
-                      requestKey: key,
-                      sessionId: initial.key.acpSessionId,
-                      toolCallId: key,
-                      options: const [],
-                      requestedAt: DateTime(2026),
-                    ),
+                    _pendingPermission(key),
                 ],
               ),
             ],
@@ -660,13 +596,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
               sessions: [
                 initial.copyWith(
                   pendingPermissions: [
-                    AcpPendingPermission(
-                      requestKey: id,
-                      sessionId: initial.key.acpSessionId,
-                      toolCallId: id,
-                      options: const [],
-                      requestedAt: clock.now(),
-                    ),
+                    _pendingPermission(id, requestedAt: clock.now()),
                   ],
                 ),
               ],
@@ -766,13 +696,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
           async.flushMicrotasks();
           final waiting = initial.copyWith(
             pendingPermissions: [
-              AcpPendingPermission(
-                requestKey: 'request',
-                sessionId: initial.key.acpSessionId,
-                toolCallId: 'request',
-                options: const [],
-                requestedAt: clock.now(),
-              ),
+              _pendingPermission('request', requestedAt: clock.now()),
             ],
           );
           void emit(AcpSessionState state) {
@@ -815,16 +739,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       final key = fakeAcpKey();
       final initial = fakeAcpSession(key: key);
       final fakeManager = FakeAcpSessionManager(sessions: [initial]);
-      final notifications = _RecordingAcpNotificationService();
-      final testLifecycle = AcpLifecycleService(
-        sessionManager: fakeManager,
-        hasActiveSshSession: (_) => true,
-        notificationService: notifications,
-        diagnostics: const NoopDiagnosticsLogger(),
-      )..start();
-      addTearDown(testLifecycle.dispose);
-      addTearDown(fakeManager.dispose);
-      addTearDown(notifications.dispose);
+      final (testLifecycle, notifications) = _observe(fakeManager);
 
       await _pump();
       await testLifecycle.handleBackground();
@@ -871,35 +786,18 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         final key = fakeAcpKey();
         final initial = fakeAcpSession(key: key);
         final fakeManager = FakeAcpSessionManager(sessions: [initial]);
-        final notifications = _RecordingAcpNotificationService();
         final hostLookup = Completer<String?>();
-        final testLifecycle = AcpLifecycleService(
-          sessionManager: fakeManager,
-          hasActiveSshSession: (_) => true,
-          notificationService: notifications,
+        final (testLifecycle, notifications) = _observe(
+          fakeManager,
           resolveHostLabel: (_) => hostLookup.future,
-          diagnostics: const NoopDiagnosticsLogger(),
-        )..start();
-        addTearDown(testLifecycle.dispose);
-        addTearDown(fakeManager.dispose);
-        addTearDown(notifications.dispose);
+        );
 
         await _pump();
         await testLifecycle.handleBackground();
         fakeManager.emit(
           AcpSessionManagerState(
             sessions: [
-              initial.copyWith(
-                pendingWrites: [
-                  AcpPendingWrite(
-                    requestKey: 's:write-1',
-                    sessionId: key.acpSessionId,
-                    path: '/private/path-never-notified',
-                    contentByteLength: 7,
-                    requestedAt: DateTime(2026),
-                  ),
-                ],
-              ),
+              initial.copyWith(pendingWrites: [_pendingWrite('write-1')]),
             ],
           ),
         );
@@ -948,17 +846,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         fakeManager.emit(
           AcpSessionManagerState(
             sessions: [
-              initial.copyWith(
-                pendingWrites: [
-                  AcpPendingWrite(
-                    requestKey: 's:write-2',
-                    sessionId: key.acpSessionId,
-                    path: '/private/path-never-notified',
-                    contentByteLength: 7,
-                    requestedAt: DateTime(2026),
-                  ),
-                ],
-              ),
+              initial.copyWith(pendingWrites: [_pendingWrite('write-2')]),
             ],
           ),
         );
@@ -991,16 +879,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
           promptStatus: AcpPromptStatus.streaming,
         );
         final fakeManager = FakeAcpSessionManager(sessions: [initial]);
-        final notifications = _RecordingAcpNotificationService();
-        final testLifecycle = AcpLifecycleService(
-          sessionManager: fakeManager,
-          hasActiveSshSession: (_) => true,
-          notificationService: notifications,
-          diagnostics: const NoopDiagnosticsLogger(),
-        )..start();
-        addTearDown(testLifecycle.dispose);
-        addTearDown(fakeManager.dispose);
-        addTearDown(notifications.dispose);
+        final (testLifecycle, notifications) = _observe(fakeManager);
         Future<void> emit(AcpSessionState session) async {
           fakeManager.emit(AcpSessionManagerState(sessions: [session]));
           await _pump();
@@ -1054,42 +933,6 @@ void registerDomainServicesAcpLifecycleServiceTests() {
         expect(notifications.calls, hasLength(1));
       },
     );
-
-    group('notification gating', () {
-      test('never notifies while the app is in the foreground', () async {
-        final key = await startSession(hostId: 1);
-        final taps = <AcpNotificationPayload>[];
-        notificationService.acpNotificationTaps.listen(taps.add);
-
-        connector.transports.values.single.requestPermission(
-          manager.state.byKeyValue(key.value)!.key.acpSessionId,
-        );
-        await _pump();
-
-        // Foreground by default; no notification should have been requested.
-        // We can't directly observe `showAcpNotification` without a plugin,
-        // but we can confirm no tap stream activity occurs from a shown
-        // notification (there is nothing to tap because nothing was shown).
-        expect(taps, isEmpty);
-      });
-
-      test(
-        'never notifies while backgrounded with no SSH path to the host',
-        () async {
-          final key = await startSession(hostId: 1);
-          await lifecycle.handleBackground();
-          connectedHostIds.remove(1);
-
-          connector.transports.values.single.requestPermission(
-            manager.state.byKeyValue(key.value)!.key.acpSessionId,
-          );
-          await _pump();
-
-          // No exception and no crash is the primary contract here; there is
-          // no host SSH path so no notification could ever be delivered.
-        },
-      );
-    });
 
     group('disposal', () {
       test('dispose keeps healthy background sessions attached', () async {

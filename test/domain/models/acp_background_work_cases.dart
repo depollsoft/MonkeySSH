@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
@@ -466,15 +464,9 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'sessionUpdate': 'tool_call_update',
           'toolCallId': 'call_async_0',
           'status': 'completed',
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text': '<command started in background with shellId: 0>',
-              },
-            },
-          ],
+          'content': probeTextContent(
+            '<command started in background with shellId: 0>',
+          ),
           'rawOutput': {
             'content': '<command started in background with shellId: 0>',
             'structuredContent': {'shellId': '0'},
@@ -499,15 +491,9 @@ void registerDomainModelsAcpBackgroundWorkTests() {
             'mode': 'async',
             'detach': true,
           },
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text': '<command started in detached background with shellId: det_1>',
-              },
-            },
-          ],
+          'content': probeTextContent(
+            '<command started in detached background with shellId: det_1>',
+          ),
           'rawOutput': {
             'content':
                 '<command started in detached background with shellId: det_1>',
@@ -525,15 +511,9 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'kind': 'execute',
           'status': 'completed',
           'rawInput': {'command': 'npm run dev', 'mode': 'async'},
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text': '<command started in detached background with shellId: det_2>',
-              },
-            },
-          ],
+          'content': probeTextContent(
+            '<command started in detached background with shellId: det_2>',
+          ),
         },
       ]);
       expect(detachedTextOnly.backgroundCommand, isNull);
@@ -547,17 +527,10 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'kind': 'read',
           'status': 'completed',
           'rawInput': {'shellId': '0', 'delay': 1},
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text':
-                    'tick1\n<command with shellId: 0 is still running after 1 '
-                    'seconds. Use read_bash to continue waiting for output.>',
-              },
-            },
-          ],
+          'content': probeTextContent(
+            'tick1\n<command with shellId: 0 is still running after 1 '
+            'seconds. Use read_bash to continue waiting for output.>',
+          ),
           'rawOutput': {
             'content':
                 'tick1\n<command with shellId: 0 is still running after 1 '
@@ -581,12 +554,7 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'kind': 'read',
           'status': 'completed',
           'rawInput': {'shellId': 'big_bg', 'delay': 5},
-          'content': [
-            {
-              'type': 'content',
-              'content': {'type': 'text', 'text': hugeOutput},
-            },
-          ],
+          'content': probeTextContent(hugeOutput),
           'rawOutput': {
             'content': hugeOutput,
             'contents': [
@@ -608,17 +576,10 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'kind': 'read',
           'status': 'completed',
           'rawInput': {'shellId': 'det_1', 'delay': 0},
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text':
-                    '${'y' * 5000}\n<detached command with shellId: det_1 '
-                    'completed with exit code 0>',
-              },
-            },
-          ],
+          'content': probeTextContent(
+            '${'y' * 5000}\n<detached command with shellId: det_1 '
+            'completed with exit code 0>',
+          ),
         },
       ]);
       expect(exitedTailOnly.exitedCommandTaskIds, ['det_1']);
@@ -637,15 +598,7 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'sessionUpdate': 'tool_call_update',
           'toolCallId': 'call_stop_0',
           'status': 'completed',
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text': '<command with id: 0 stopped>',
-              },
-            },
-          ],
+          'content': probeTextContent('<command with id: 0 stopped>'),
           'rawOutput': {
             'content': '<command with id: 0 stopped>',
             'structuredContent': {'shellId': '0'},
@@ -695,22 +648,15 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'kind': 'execute',
           'status': 'completed',
           'rawInput': <String, Object?>{},
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text':
-                    'Active shell sessions:\n'
-                    '  shellId: done_bg, pid: 123, mode: async, '
-                    'status: completed (exit code: 0), elapsed: 4s\n'
-                    '  shellId: job-, pid: 125, mode: async, '
-                    'status: completed (exit code: 0), elapsed: 1s\n'
-                    '  shellId: live_bg, pid: 124, mode: async, '
-                    'status: running, elapsed: 2s',
-              },
-            },
-          ],
+          'content': probeTextContent(
+            'Active shell sessions:\n'
+            '  shellId: done_bg, pid: 123, mode: async, '
+            'status: completed (exit code: 0), elapsed: 4s\n'
+            '  shellId: job-, pid: 125, mode: async, '
+            'status: completed (exit code: 0), elapsed: 1s\n'
+            '  shellId: live_bg, pid: 124, mode: async, '
+            'status: running, elapsed: 2s',
+          ),
         },
       ]);
       expect(listBash.exitedCommandTaskIds, ['done_bg', 'job-']);
@@ -738,12 +684,7 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'sessionUpdate': 'tool_call_update',
           'toolCallId': 'call_list_many',
           'status': 'completed',
-          'content': [
-            {
-              'type': 'content',
-              'content': {'type': 'text', 'text': manyCompletedRows},
-            },
-          ],
+          'content': probeTextContent(manyCompletedRows),
         },
       ];
       final expectedManyIds = [for (var i = 0; i < 50; i++) 'done_$i'];
@@ -768,15 +709,9 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'rawInput': {
             'command': "echo '<command started in background with shellId: 0>'",
           },
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text': '<command started in background with shellId: 0>',
-              },
-            },
-          ],
+          'content': probeTextContent(
+            '<command started in background with shellId: 0>',
+          ),
           'rawOutput': {
             'content': '<command started in background with shellId: 0>',
             'structuredContent': {'shellId': '0'},
@@ -795,15 +730,9 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'kind': 'execute',
           'status': 'completed',
           'rawInput': {'command': 'sleep 30', 'mode': 'async'},
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text': '<command started in background with shellId: 7>',
-              },
-            },
-          ],
+          'content': probeTextContent(
+            '<command started in background with shellId: 7>',
+          ),
         },
       ]).backgroundCommand!;
       expect(asyncTextFallback.taskId, '7');
@@ -817,17 +746,10 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'kind': 'execute',
           'status': 'completed',
           'rawInput': {'command': "echo '<command with id: 0 stopped>'"},
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text':
-                    '<command with id: 0 stopped>\n'
-                    '<shellId: 0 completed with exit code 0>',
-              },
-            },
-          ],
+          'content': probeTextContent(
+            '<command with id: 0 stopped>\n'
+            '<shellId: 0 completed with exit code 0>',
+          ),
         },
       ]);
       expect(spoofedEcho.stoppedTaskId, isNull);
@@ -843,17 +765,10 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'kind': 'read',
           'status': 'completed',
           'rawInput': {'shellId': '0', 'delay': 1},
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text':
-                    '<command with id: 0 stopped>\n'
-                    '<command with shellId: 0 is still running after 1 seconds.>',
-              },
-            },
-          ],
+          'content': probeTextContent(
+            '<command with id: 0 stopped>\n'
+            '<command with shellId: 0 is still running after 1 seconds.>',
+          ),
           'rawOutput': {
             'content':
                 '<command with id: 0 stopped>\n'
@@ -874,15 +789,9 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'kind': 'read',
           'status': 'completed',
           'rawInput': {'path': '/tmp/transcript.log'},
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text': 'done\n<shellId: 0 completed with exit code 0>',
-              },
-            },
-          ],
+          'content': probeTextContent(
+            'done\n<shellId: 0 completed with exit code 0>',
+          ),
         },
       ]);
       expect(transcriptRead.stoppedTaskId, isNull);
@@ -898,15 +807,9 @@ void registerDomainModelsAcpBackgroundWorkTests() {
           'kind': 'read',
           'status': 'completed',
           'rawInput': {'shellId': '1', 'delay': 0},
-          'content': [
-            {
-              'type': 'content',
-              'content': {
-                'type': 'text',
-                'text': '<shellId: 0 completed with exit code 0>',
-              },
-            },
-          ],
+          'content': probeTextContent(
+            '<shellId: 0 completed with exit code 0>',
+          ),
         },
       ]);
       expect(mismatchedReadTail.exitedCommandTaskIds, isEmpty);

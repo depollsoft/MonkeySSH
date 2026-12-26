@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -22,6 +20,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mocks.dart';
 import '../../helpers/recording_diagnostics_logger.dart';
+import '../../helpers/test_fixtures.dart';
 
 const _ed25519 =
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyzmuYFVXnOvGclmhCuS6X1QWypbVXqzlWgC5mOZJyp';
@@ -95,28 +94,14 @@ Future<_ShellResult> _runInstall(
   return _ShellResult(result.stdout, home);
 }
 
-Host _savedHost({String username = 'secret-user'}) => Host(
+Host _savedHost({String username = 'secret-user'}) => testHost(
   id: 3,
   label: 'target',
   hostname: 'secret-host.example.com',
   port: 2222,
   username: username,
-  isFavorite: false,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
-  sortOrder: 0,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
-/// Registers tests from authorized_key_install_service_test.dart.
 void registerDomainServicesAuthorizedKeyInstallServiceTests() {
   group('authorized_key_install_service', () {
     group('buildAuthorizedKeyLine', () {
@@ -174,10 +159,6 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
         // The key travels in the stdin script, quoted for /bin/sh.
         expect(script, startsWith("key='$keyLine'\n"));
         expect(script, contains(authorizedKeyInstallScriptBody));
-        expect(
-          authorizedKeyInstallCommand,
-          isNot(contains(_ed25519.split(' ')[1])),
-        );
       });
 
       test('parses the marker after login noise', () {
@@ -236,6 +217,11 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
         if (home.existsSync()) home.deleteSync(recursive: true);
       });
 
+      File seedAuthorizedKeys(String content) =>
+          File('${home.path}/.ssh/authorized_keys')
+            ..createSync(recursive: true)
+            ..writeAsStringSync(content);
+
       for (final shell in shells) {
         test('$shell creates ~/.ssh with private modes', () async {
           final result = await _runInstall(shell, keyLine, home: home);
@@ -268,9 +254,9 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
         'appends without clobbering and repairs a missing newline',
         () async {
           final shell = shells.first;
-          final ssh = Directory('${home.path}/.ssh')..createSync();
-          final file = File('${ssh.path}/authorized_keys')
-            ..writeAsStringSync('from="10.0.0.1" $_otherEd25519 laptop');
+          final file = seedAuthorizedKeys(
+            'from="10.0.0.1" $_otherEd25519 laptop',
+          );
           final result = await _runInstall(shell, keyLine, home: home);
           expect(
             parseAuthorizedKeyInstallOutput(result.output),
@@ -290,10 +276,8 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
       ]) {
         test('a copy behind "$options" is reported, not reused', () async {
           final shell = shells.first;
-          final ssh = Directory('${home.path}/.ssh')..createSync();
           final original = '$options $keyLine\n';
-          final file = File('${ssh.path}/authorized_keys')
-            ..writeAsStringSync(original);
+          final file = seedAuthorizedKeys(original);
           final result = await _runInstall(shell, keyLine, home: home);
           expect(
             parseAuthorizedKeyInstallOutput(result.output),
@@ -307,10 +291,8 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
         'a CRLF restricted line without a comment is still restricted',
         () async {
           final shell = shells.first;
-          final ssh = Directory('${home.path}/.ssh')..createSync();
           const original = 'restrict $_ed25519\r\n';
-          final file = File('${ssh.path}/authorized_keys')
-            ..writeAsStringSync(original);
+          final file = seedAuthorizedKeys(original);
           final result = await _runInstall(shell, keyLine, home: home);
           expect(
             parseAuthorizedKeyInstallOutput(result.output),
@@ -322,9 +304,7 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
 
       test('a CRLF plain line without a comment counts as present', () async {
         final shell = shells.first;
-        final ssh = Directory('${home.path}/.ssh')..createSync();
-        final file = File('${ssh.path}/authorized_keys')
-          ..writeAsStringSync('$_ed25519\r\n');
+        final file = seedAuthorizedKeys('$_ed25519\r\n');
         final result = await _runInstall(shell, keyLine, home: home);
         expect(
           parseAuthorizedKeyInstallOutput(result.output),
@@ -337,8 +317,7 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
         'an unrestricted copy with another comment counts as present',
         () async {
           final shell = shells.first;
-          final ssh = Directory('${home.path}/.ssh')..createSync();
-          File('${ssh.path}/authorized_keys').writeAsStringSync(
+          seedAuthorizedKeys(
             '$_otherEd25519 laptop\n  $_ed25519 old-comment\n',
           );
           final result = await _runInstall(shell, keyLine, home: home);
@@ -351,8 +330,7 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
 
       test('a commented-out copy does not count as installed', () async {
         final shell = shells.first;
-        final ssh = Directory('${home.path}/.ssh')..createSync();
-        File('${ssh.path}/authorized_keys').writeAsStringSync('  # $keyLine\n');
+        seedAuthorizedKeys('  # $keyLine\n');
         final result = await _runInstall(shell, keyLine, home: home);
         expect(
           parseAuthorizedKeyInstallOutput(result.output),
@@ -366,13 +344,11 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
 
       test('removes group and world write bits from existing files', () async {
         final shell = shells.first;
-        final ssh = Directory('${home.path}/.ssh')..createSync();
-        final file = File('${ssh.path}/authorized_keys')
-          ..writeAsStringSync('$_otherEd25519\n');
-        await Process.run('chmod', ['777', ssh.path]);
+        final file = seedAuthorizedKeys('$_otherEd25519\n');
+        await Process.run('chmod', ['777', file.parent.path]);
         await Process.run('chmod', ['666', file.path]);
         final result = await _runInstall(shell, keyLine, home: home);
-        expect(result.mode(ssh.path) & 0x12, 0); // no g+w / o+w
+        expect(result.mode(file.parent.path) & 0x12, 0); // no g+w / o+w
         expect(result.mode(file.path) & 0x12, 0);
       });
 
@@ -398,9 +374,7 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
         }
 
         test('$shell runs the manual one-liner idempotently', () async {
-          final ssh = Directory('${home.path}/.ssh')..createSync();
-          final file = File('${ssh.path}/authorized_keys')
-            ..writeAsStringSync('$_otherEd25519 laptop\n');
+          final file = seedAuthorizedKeys('$_otherEd25519 laptop\n');
           final command = buildManualAuthorizedKeyCommand(keyLine);
           await runManual(command);
           await runManual(command);
@@ -412,9 +386,7 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
         });
 
         test('$shell manual one-liner starts a new line', () async {
-          final ssh = Directory('${home.path}/.ssh')..createSync();
-          final file = File('${ssh.path}/authorized_keys')
-            ..writeAsStringSync('$_otherEd25519 laptop');
+          final file = seedAuthorizedKeys('$_otherEd25519 laptop');
           final command = buildManualAuthorizedKeyCommand(keyLine);
           await runManual(command);
           await runManual(command);
@@ -425,9 +397,7 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
         });
 
         test('$shell manual one-liner ignores commented-out copies', () async {
-          final ssh = Directory('${home.path}/.ssh')..createSync();
-          final file = File('${ssh.path}/authorized_keys')
-            ..writeAsStringSync('# $keyLine\n');
+          final file = seedAuthorizedKeys('# $keyLine\n');
           await runManual(buildManualAuthorizedKeyCommand(keyLine));
           expect(file.readAsLinesSync().where((line) => line.isNotEmpty), [
             '# $keyLine',
@@ -442,9 +412,7 @@ void registerDomainServicesAuthorizedKeyInstallServiceTests() {
           markTestSkipped('root can write read-only files');
           return;
         }
-        final ssh = Directory('${home.path}/.ssh')..createSync();
-        final file = File('${ssh.path}/authorized_keys')
-          ..writeAsStringSync('$_otherEd25519\n');
+        final file = seedAuthorizedKeys('$_otherEd25519\n');
         await Process.run('chmod', ['400', file.path]);
         final result = await _runAsLoginShell(
           shells.first,

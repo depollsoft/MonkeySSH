@@ -1,7 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xterm/xterm.dart';
 
-/// Registers tests from terminal_csi_cancellation_test.dart.
 void registerUnitTerminalCsiCancellationTests() {
   group('terminal_csi_cancellation', () {
     for (final cancel in ['\x18', '\x1a']) {

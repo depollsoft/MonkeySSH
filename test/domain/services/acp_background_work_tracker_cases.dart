@@ -1,37 +1,10 @@
-// ignore_for_file: public_member_api_docs
-
-import 'dart:async';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/services/acp_background_work_tracker.dart';
 
 import '../../helpers/acp_background_probe.dart';
-
-/// A timer that runs only when the test fires it.
-final class _ManualTimer implements Timer {
-  _ManualTimer(this.delay, this.callback);
-
-  final Duration delay;
-  final void Function() callback;
-  var _active = true;
-
-  void fire() {
-    if (!_active) return;
-    _active = false;
-    callback();
-  }
-
-  @override
-  void cancel() => _active = false;
-
-  @override
-  bool get isActive => _active;
-
-  @override
-  int get tick => 0;
-}
+import '../../helpers/manual_timer.dart';
 
 final class _Harness {
   _Harness() {
@@ -39,7 +12,7 @@ final class _Harness {
       clock: () => now,
       onExpired: () => expirations++,
       timer: (delay, callback) {
-        final timer = _ManualTimer(delay, callback);
+        final timer = ManualTimer(delay, callback);
         timers.add(timer);
         return timer;
       },
@@ -48,10 +21,10 @@ final class _Harness {
 
   late final AcpBackgroundWorkTracker tracker;
   DateTime now = DateTime(2026, 11, 29, 12);
-  final timers = <_ManualTimer>[];
+  final timers = <ManualTimer>[];
   int expirations = 0;
 
-  _ManualTimer? get pending => timers.where((t) => t.isActive).lastOrNull;
+  ManualTimer? get pending => timers.where((t) => t.isActive).lastOrNull;
 
   bool feed(
     List<Map<String, Object?>> updates, {
@@ -69,6 +42,16 @@ final class _Harness {
     }
     return changed;
   }
+
+  /// Feeds one update of the root session while its prompt is open.
+  bool observeRoot(Map<String, Object?> update) =>
+      feed([update], scope: 'root', promptOpen: true);
+
+  /// The background work a chat on [sessionId] shows.
+  AcpBackgroundWork project(String sessionId) => tracker.project(
+    ownsSession: (id) => id == sessionId,
+    scopeFor: (id) => id == sessionId ? null : id,
+  );
 
   /// Moves the clock to the pending deadline and fires it.
   void elapse(Duration duration) {
@@ -637,14 +620,8 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
         promptOpen: true,
         sameScope: (other) => other == 'sess-a',
       );
-      final projA = harness.tracker.project(
-        ownsSession: (id) => id == 'sess-a',
-        scopeFor: (id) => id == 'sess-a' ? null : id,
-      );
-      final projB = harness.tracker.project(
-        ownsSession: (id) => id == 'sess-b',
-        scopeFor: (id) => id == 'sess-b' ? null : id,
-      );
+      final projA = harness.project('sess-a');
+      final projB = harness.project('sess-b');
       expect(projA.commands, isEmpty);
       expect(projA.watches.keys, ['mon_a']);
       expect(projB.commands.keys, ['bg_b']);
@@ -684,53 +661,20 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       harness.tracker.replaceSnapshot(snapshot);
 
       // Sparse status-only update (no name/input) must keep restored watch.
-      harness.tracker.observe(
-        scope: 'root',
-        sessionId: 'root',
-        update: AcpSessionUpdate.fromJson({
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'mon_live',
-          'status': 'completed',
-        }),
-        promptOpen: true,
-      );
-      var projected = harness.tracker.project(
-        ownsSession: (id) => id == 'root',
-        scopeFor: (id) => id == 'root' ? null : id,
-      );
+      harness.observeRoot(probeTool('mon_live', update: true));
+      var projected = harness.project('root');
       expect(projected.watches['mon_live']?.taskId, 'mt_real');
       expect(projected.watches['mon_live']?.description, 'Watch deploy');
       expect(projected.watches['mon_live']?.expiresAt, isNull);
 
       // Sparse name-only update must not overwrite taskId with toolCallId
       // fallback or invent a default timeout for a persistent watch.
-      harness.tracker.observe(
-        scope: 'root',
-        sessionId: 'root',
-        update: AcpSessionUpdate.fromJson({
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'mon_live',
-          'name': 'Monitor',
-          'status': 'completed',
-        }),
-        promptOpen: true,
-      );
-      // Sparse name-only update on one-shot cron must preserve recurring/expiry.
-      harness.tracker.observe(
-        scope: 'root',
-        sessionId: 'root',
-        update: AcpSessionUpdate.fromJson({
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'cron_live',
-          'name': 'CronCreate',
-          'status': 'completed',
-        }),
-        promptOpen: true,
-      );
-      projected = harness.tracker.project(
-        ownsSession: (id) => id == 'root',
-        scopeFor: (id) => id == 'root' ? null : id,
-      );
+      harness
+        ..observeRoot(probeTool('mon_live', name: 'Monitor', update: true))
+        // Sparse name-only update on one-shot cron must preserve
+        // recurring/expiry.
+        ..observeRoot(probeTool('cron_live', name: 'CronCreate', update: true));
+      projected = harness.project('root');
       expect(projected.watches['mon_live']?.taskId, 'mt_real');
       expect(projected.watches['mon_live']?.expiresAt, isNull);
       expect(projected.watches['cron_live']?.taskId, 'cron_real');
@@ -741,70 +685,35 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       );
 
       // Stopping the real task ID still matches the preserved monitor.
-      harness.tracker.observe(
-        scope: 'root',
-        sessionId: 'root',
-        update: AcpSessionUpdate.fromJson({
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'stop_mon',
-          'name': 'TaskStop',
-          'rawInput': {'task_id': 'mt_real'},
-          'status': 'completed',
-        }),
-        promptOpen: true,
+      harness.observeRoot(
+        probeTool('stop_mon', name: 'TaskStop', input: {'task_id': 'mt_real'}),
       );
-      projected = harness.tracker.project(
-        ownsSession: (id) => id == 'root',
-        scopeFor: (id) => id == 'root' ? null : id,
-      );
+      projected = harness.project('root');
       expect(projected.watches.containsKey('mon_live'), isFalse);
       expect(projected.watches.containsKey('cron_live'), isTrue);
 
       // Disqualifying metadata (durable: true) retracts the restored cron.
-      harness.tracker.observe(
-        scope: 'root',
-        sessionId: 'root',
-        update: AcpSessionUpdate.fromJson({
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'cron_live',
-          'rawInput': {'durable': true},
-          'status': 'completed',
-        }),
-        promptOpen: true,
+      harness.observeRoot(
+        probeTool('cron_live', update: true, input: {'durable': true}),
       );
-      projected = harness.tracker.project(
-        ownsSession: (id) => id == 'root',
-        scopeFor: (id) => id == 'root' ? null : id,
-      );
+      projected = harness.project('root');
       expect(projected.watches, isEmpty);
 
       // Explicit failure also retracts a snapshot-backed watch.
       harness.tracker.reset();
       harness.tracker.replaceSnapshot(snapshot);
-      harness.tracker.observe(
-        scope: 'root',
-        sessionId: 'root',
-        update: AcpSessionUpdate.fromJson({
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'mon_live',
-          'status': 'failed',
-        }),
-        promptOpen: true,
+      harness.observeRoot(
+        probeTool('mon_live', update: true, status: 'failed'),
       );
-      projected = harness.tracker.project(
-        ownsSession: (id) => id == 'root',
-        scopeFor: (id) => id == 'root' ? null : id,
-      );
+      projected = harness.project('root');
       expect(projected.watches.containsKey('mon_live'), isFalse);
 
       // Persistent monitor with timeout_ms stays persistent both locally and
       // when a sparse update after a snapshot carries timeoutMs.
       harness.tracker.reset();
       harness.tracker.replaceSnapshot(snapshot);
-      harness.tracker.observe(
-        scope: 'root',
-        sessionId: 'root',
-        update: AcpSessionUpdate.fromJson({
+      harness
+        ..observeRoot({
           'sessionUpdate': 'tool_call_update',
           'toolCallId': 'mon_live',
           'name': 'Monitor',
@@ -814,25 +723,15 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
             },
           },
           'status': 'completed',
-        }),
-        promptOpen: true,
-      );
-      harness.tracker.observe(
-        scope: 'root',
-        sessionId: 'root',
-        update: AcpSessionUpdate.fromJson({
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'mon_persist_local',
-          'name': 'Monitor',
-          'rawInput': {'persistent': true, 'timeout_ms': 120000},
-          'status': 'completed',
-        }),
-        promptOpen: true,
-      );
-      projected = harness.tracker.project(
-        ownsSession: (id) => id == 'root',
-        scopeFor: (id) => id == 'root' ? null : id,
-      );
+        })
+        ..observeRoot(
+          probeTool(
+            'mon_persist_local',
+            name: 'Monitor',
+            input: {'persistent': true, 'timeout_ms': 120000},
+          ),
+        );
+      projected = harness.project('root');
       expect(projected.watches['mon_live']?.expiresAt, isNull);
       expect(projected.watches['mon_persist_local']?.expiresAt, isNull);
     });
@@ -878,10 +777,7 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
           scope: 'root',
           promptOpen: true,
         );
-      var projected = harness.tracker.project(
-        ownsSession: (id) => id == 'root',
-        scopeFor: (id) => id == 'root' ? null : id,
-      );
+      var projected = harness.project('root');
       expect(projected.commands.keys, ['call_async_1']);
       expect(projected.commands['call_async_1']?.taskId, '0');
 
@@ -898,10 +794,7 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
         'watches': const <Object?>[],
       })!;
       harness.tracker.replaceSnapshot(olderSnapshot);
-      projected = harness.tracker.project(
-        ownsSession: (id) => id == 'root',
-        scopeFor: (id) => id == 'root' ? null : id,
-      );
+      projected = harness.project('root');
       expect(projected.commands['call_async_1']?.taskId, '0');
 
       // Detached Copilot services do not enter active background commands.
@@ -931,46 +824,36 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       expect(harness.tracker.state.commands, hasLength(1));
 
       // Polling read_bash while still running keeps the command active.
-      harness.tracker.observe(
-        scope: 'root',
-        sessionId: 'root',
-        update: AcpSessionUpdate.fromJson({
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'call_poll',
-          'title': 'Reading shell output',
-          'kind': 'read',
-          'status': 'completed',
-          'rawInput': {'shellId': '0', 'delay': 1},
-          'rawOutput': {
-            'content': '<command with shellId: 0 is still running after 1s>',
-            'structuredContent': {'shellId': '0'},
-          },
-        }),
-        promptOpen: true,
-      );
+      harness.observeRoot({
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'call_poll',
+        'title': 'Reading shell output',
+        'kind': 'read',
+        'status': 'completed',
+        'rawInput': {'shellId': '0', 'delay': 1},
+        'rawOutput': {
+          'content': '<command with shellId: 0 is still running after 1s>',
+          'structuredContent': {'shellId': '0'},
+        },
+      });
       expect(harness.tracker.state.commands, hasLength(1));
 
       // read_bash reporting shell_exit clears the command.
-      harness.tracker.observe(
-        scope: 'root',
-        sessionId: 'root',
-        update: AcpSessionUpdate.fromJson({
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'call_done',
-          'title': 'Reading shell output',
-          'kind': 'read',
-          'status': 'completed',
-          'rawInput': {'shellId': '0', 'delay': 5},
-          'rawOutput': {
-            'content': 'ok\n<shellId: 0 completed with exit code 0>',
-            'contents': [
-              {'type': 'shell_exit', 'shellId': '0', 'exitCode': 0},
-            ],
-            'structuredContent': {'shellId': '0'},
-          },
-        }),
-        promptOpen: true,
-      );
+      harness.observeRoot({
+        'sessionUpdate': 'tool_call',
+        'toolCallId': 'call_done',
+        'title': 'Reading shell output',
+        'kind': 'read',
+        'status': 'completed',
+        'rawInput': {'shellId': '0', 'delay': 5},
+        'rawOutput': {
+          'content': 'ok\n<shellId: 0 completed with exit code 0>',
+          'contents': [
+            {'type': 'shell_exit', 'shellId': '0', 'exitCode': 0},
+          ],
+          'structuredContent': {'shellId': '0'},
+        },
+      });
       expect(harness.tracker.state.commands, isEmpty);
 
       // Start a second async shell and stop it via nameless stop_bash.
@@ -1096,14 +979,8 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
         ],
       })!;
       harness.tracker.replaceSnapshot(legacySnapshot);
-      var projA = harness.tracker.project(
-        ownsSession: (id) => id == 'sess-a',
-        scopeFor: (id) => id == 'sess-a' ? null : id,
-      );
-      var projB = harness.tracker.project(
-        ownsSession: (id) => id == 'sess-b',
-        scopeFor: (id) => id == 'sess-b' ? null : id,
-      );
+      var projA = harness.project('sess-a');
+      var projB = harness.project('sess-b');
       expect(projA.commands, isEmpty);
       expect(projA.watches, isEmpty);
       expect(projB.commands.keys, ['call_det']);
@@ -1150,14 +1027,8 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
 
       harness.tracker.reset();
       expect(harness.tracker.replaceSnapshot(legacySnapshot), isTrue);
-      projA = harness.tracker.project(
-        ownsSession: (id) => id == 'sess-a',
-        scopeFor: (id) => id == 'sess-a' ? null : id,
-      );
-      projB = harness.tracker.project(
-        ownsSession: (id) => id == 'sess-b',
-        scopeFor: (id) => id == 'sess-b' ? null : id,
-      );
+      projA = harness.project('sess-a');
+      projB = harness.project('sess-b');
       expect(projA.commands.keys, ['call_det']);
       expect(projA.watches.keys, ['cron_dur']);
       expect(projB.commands.keys, ['call_det']);
@@ -1193,63 +1064,52 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       // Failed swarm add (e.g. invalid model) never appears as a live worker.
       final harness = _Harness()
         ..feed([
-          {
-            'sessionUpdate': 'tool_call',
-            'toolCallId': 'add_bad',
-            'name': 'swarm',
-            'status': 'in_progress',
-            'rawInput': {'action': 'add', 'name': 'scout', 'model': 'bad'},
-          },
+          probeTool(
+            'add_bad',
+            name: 'swarm',
+            status: 'in_progress',
+            input: {'action': 'add', 'name': 'scout', 'model': 'bad'},
+          ),
         ], promptOpen: true);
       expect(harness.tracker.state.watches, isEmpty);
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'add_bad',
-          'name': 'swarm',
-          'status': 'failed',
-          'rawInput': {'action': 'add', 'name': 'scout', 'model': 'bad'},
-        },
+        probeTool(
+          'add_bad',
+          name: 'swarm',
+          update: true,
+          status: 'failed',
+          input: {'action': 'add', 'name': 'scout', 'model': 'bad'},
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches, isEmpty);
 
       // Successful swarm adds create persistent swarm watches.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'add_scout',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'scout', 'brief': 'Check'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'add_w1',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'worker-1', 'brief': 'Slice 1'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'add_w2',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'worker-2', 'brief': 'Slice 2'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'add_wdocs',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'worker-docs', 'brief': 'Docs'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'add_mon',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'monitor', 'brief': 'Stall'},
-        },
+        probeTool(
+          'add_scout',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'scout', 'brief': 'Check'},
+        ),
+        probeTool(
+          'add_w1',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'worker-1', 'brief': 'Slice 1'},
+        ),
+        probeTool(
+          'add_w2',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'worker-2', 'brief': 'Slice 2'},
+        ),
+        probeTool(
+          'add_wdocs',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'worker-docs', 'brief': 'Docs'},
+        ),
+        probeTool(
+          'add_mon',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'monitor', 'brief': 'Stall'},
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches, hasLength(5));
       expect(
@@ -1260,51 +1120,41 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       // swarm_wait, run_workflow, and agy schedule show while in_progress and
       // clear immediately on completed (without rawOutput).
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'wait_1',
-          'name': 'swarm_wait',
-          'status': 'in_progress',
-          'rawInput': {'since': 1},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'wf_1',
-          'name': 'run_workflow',
-          'status': 'in_progress',
-          'rawInput': {'Description': 'Review PR', 'WaitMsBeforeAsync': 0},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'sched_1',
-          'name': 'schedule',
-          'status': 'in_progress',
-          'rawInput': {'DurationSeconds': 120, 'Prompt': 'Ping'},
-        },
+        probeTool(
+          'wait_1',
+          name: 'swarm_wait',
+          status: 'in_progress',
+          input: {'since': 1},
+        ),
+        probeTool(
+          'wf_1',
+          name: 'run_workflow',
+          status: 'in_progress',
+          input: {'Description': 'Review PR', 'WaitMsBeforeAsync': 0},
+        ),
+        probeTool(
+          'sched_1',
+          name: 'schedule',
+          status: 'in_progress',
+          input: {'DurationSeconds': 120, 'Prompt': 'Ping'},
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches, hasLength(8));
 
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'wait_1',
-          'name': 'swarm_wait',
-          'status': 'completed',
-        },
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'wf_1',
-          'name': 'run_workflow',
-          'status': 'completed',
-          'rawOutput': 'Task finished cleanly',
-        },
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'sched_1',
-          'name': 'schedule',
-          'status': 'completed',
-          'rawOutput': 'Timer fired',
-        },
+        probeTool('wait_1', name: 'swarm_wait', update: true),
+        probeTool(
+          'wf_1',
+          name: 'run_workflow',
+          update: true,
+          output: 'Task finished cleanly',
+        ),
+        probeTool(
+          'sched_1',
+          name: 'schedule',
+          update: true,
+          output: 'Timer fired',
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches, hasLength(5));
       expect(harness.tracker.state.watches.containsKey('wait_1'), isFalse);
@@ -1313,20 +1163,16 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
 
       // Killing "worker" removes worker-1 and worker-2 while sparing worker-docs.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'kill_group',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'kill', 'name': 'worker'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'kill_scout',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'kill', 'name': 'scout'},
-        },
+        probeTool(
+          'kill_group',
+          name: 'swarm',
+          input: {'action': 'kill', 'name': 'worker'},
+        ),
+        probeTool(
+          'kill_scout',
+          name: 'swarm',
+          input: {'action': 'kill', 'name': 'scout'},
+        ),
       ], promptOpen: true);
       expect(
         harness.tracker.state.watches.keys,
@@ -1335,37 +1181,31 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
 
       // Coordinator's bare `[done]` post clears the stall monitor.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'post_done',
-          'name': 'post_message',
-          'status': 'completed',
-          'rawInput': {'text': '[done] Shipped'},
-        },
+        probeTool(
+          'post_done',
+          name: 'post_message',
+          input: {'text': '[done] Shipped'},
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches.keys, ['add_wdocs']);
 
       // Grouped spawns (`n: 2` and `tasks: [...]`) track each member
       // individually so killing `review-1` then `review-2` clears the group.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'add_review_n',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'review', 'n': 2},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'add_shard',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {
+        probeTool(
+          'add_review_n',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'review', 'n': 2},
+        ),
+        probeTool(
+          'add_shard',
+          name: 'swarm',
+          input: {
             'action': 'add',
             'name': 'audit',
             'tasks': ['a.dart', 'b.dart'],
           },
-        },
+        ),
       ], promptOpen: true);
       final rev1Key = acpBackgroundWatchKey('add_review_n', memberIndex: 1);
       final rev2Key = acpBackgroundWatchKey('add_review_n', memberIndex: 2);
@@ -1378,68 +1218,55 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
 
       // Kill review-1 individually; review-2 stays live.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'kill_r1',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'kill', 'name': 'review-1'},
-        },
+        probeTool(
+          'kill_r1',
+          name: 'swarm',
+          input: {'action': 'kill', 'name': 'review-1'},
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches.containsKey(rev1Key), isFalse);
       expect(harness.tracker.state.watches.containsKey(rev2Key), isTrue);
 
       // A duplicate completed update on add_review_n must not resurrect review-1.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'add_review_n',
-          'name': 'swarm',
-          'status': 'completed',
-        },
+        probeTool('add_review_n', name: 'swarm', update: true),
       ], promptOpen: true);
       expect(harness.tracker.state.watches.containsKey(rev1Key), isFalse);
 
       // Kill review-2 individually and kill the `audit` group by base name.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'kill_r2',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'kill', 'name': 'review-2'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'kill_audit',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'kill', 'name': 'audit'},
-        },
+        probeTool(
+          'kill_r2',
+          name: 'swarm',
+          input: {'action': 'kill', 'name': 'review-2'},
+        ),
+        probeTool(
+          'kill_audit',
+          name: 'swarm',
+          input: {'action': 'kill', 'name': 'audit'},
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches.keys, ['add_wdocs']);
 
       // Duplicate completed updates carrying original rawInput after final
       // member kill and whole-group kill must not recreate stopped workers.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'add_review_n',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'review', 'n': 2},
-        },
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'add_shard',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {
+        probeTool(
+          'add_review_n',
+          name: 'swarm',
+          update: true,
+          input: {'action': 'add', 'name': 'review', 'n': 2},
+        ),
+        probeTool(
+          'add_shard',
+          name: 'swarm',
+          update: true,
+          input: {
             'action': 'add',
             'name': 'audit',
             'tasks': ['a.dart', 'b.dart'],
           },
-        },
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches.keys, ['add_wdocs']);
     });
@@ -1506,16 +1333,8 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
 
       // Sparse status-only completion clears snap_wait, keeps snap_mon and snap_grp.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'snap_wait',
-          'status': 'completed',
-        },
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'snap_mon',
-          'status': 'completed',
-        },
+        probeTool('snap_wait', update: true),
+        probeTool('snap_mon', update: true),
       ], promptOpen: true);
       expect(harness.tracker.state.watches.containsKey('snap_wait'), isFalse);
       expect(harness.tracker.state.watches.containsKey('snap_mon'), isTrue);
@@ -1526,53 +1345,43 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
 
       // Kill one snapshot-primed grouped member, then the rest via group name.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'kill_slice_1',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'kill', 'name': 'slice-1'},
-        },
+        probeTool(
+          'kill_slice_1',
+          name: 'swarm',
+          input: {'action': 'kill', 'name': 'slice-1'},
+        ),
       ], promptOpen: true);
       expect(
         harness.tracker.state.watchForToolCall('snap_grp')?.taskId,
         'swarm:slice-2',
       );
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'kill_slice_all',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'kill', 'name': 'slice'},
-        },
+        probeTool(
+          'kill_slice_all',
+          name: 'swarm',
+          input: {'action': 'kill', 'name': 'slice'},
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watchForToolCall('snap_grp'), isNull);
 
       // 2. Opaque tool call IDs ending in `#1` / `#other` never collide with
       // grouped members spawned by call `x`.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'x#1',
-          'name': 'Monitor',
-          'status': 'completed',
-          'rawInput': {'description': 'Independent hash-1'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'x#other',
-          'name': 'Monitor',
-          'status': 'completed',
-          'rawInput': {'description': 'Independent hash-other'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'x',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'alpha', 'n': 2},
-        },
+        probeTool(
+          'x#1',
+          name: 'Monitor',
+          input: {'description': 'Independent hash-1'},
+        ),
+        probeTool(
+          'x#other',
+          name: 'Monitor',
+          input: {'description': 'Independent hash-other'},
+        ),
+        probeTool(
+          'x',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'alpha', 'n': 2},
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches.containsKey('x#1'), isTrue);
       expect(harness.tracker.state.watches.containsKey('x#other'), isTrue);
@@ -1582,60 +1391,45 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       );
       // Updating `x` to failed removes alpha-1/alpha-2 only, never x#1/x#other.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'x',
-          'status': 'failed',
-        },
+        probeTool('x', update: true, status: 'failed'),
       ], promptOpen: true);
       expect(harness.tracker.state.watches.containsKey('x#1'), isTrue);
       expect(harness.tracker.state.watches.containsKey('x#other'), isTrue);
       expect(harness.tracker.state.watchForToolCall('x'), isNull);
 
       // 3. Late-arriving rawInput after status: completed creates the worker.
-      harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'late_input',
-          'name': 'swarm',
-          'status': 'completed',
-        },
-      ], promptOpen: true);
+      harness.feed([probeTool('late_input', name: 'swarm')], promptOpen: true);
       expect(harness.tracker.state.watchForToolCall('late_input'), isNull);
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'late_input',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'late'},
-        },
+        probeTool(
+          'late_input',
+          name: 'swarm',
+          update: true,
+          input: {'action': 'add', 'name': 'late'},
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches['late_input']?.taskId, 'swarm:late');
 
       // 4. Late group metadata (`n: 2`) on a completed spawn expands to both
       // numbered members and drops the superseded single watch.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'late_group',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'batch'},
-        },
+        probeTool(
+          'late_group',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'batch'},
+        ),
       ], promptOpen: true);
       expect(
         harness.tracker.state.watches['late_group']?.taskId,
         'swarm:batch',
       );
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'late_group',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'batch', 'n': 2},
-        },
+        probeTool(
+          'late_group',
+          name: 'swarm',
+          update: true,
+          input: {'action': 'add', 'name': 'batch', 'n': 2},
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches.containsKey('late_group'), isFalse);
       expect(
@@ -1658,58 +1452,47 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       // 5. Generic schedule with text-only parenthesized ID survives completed
       // and stops via that ID.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'sched_text',
-          'name': 'schedule',
-          'status': 'completed',
-          'rawInput': {'DurationSeconds': 180, 'Prompt': 'Check'},
-          'rawOutput': 'Scheduled job (id: sched_42)',
-        },
+        probeTool(
+          'sched_text',
+          name: 'schedule',
+          input: {'DurationSeconds': 180, 'Prompt': 'Check'},
+          output: 'Scheduled job (id: sched_42)',
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches['sched_text']?.taskId, 'sched_42');
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'stop_sched_text',
-          'name': 'manage_task',
-          'status': 'completed',
-          'rawInput': {'Action': 'kill', 'TaskId': 'sched_42'},
-        },
+        probeTool(
+          'stop_sched_text',
+          name: 'manage_task',
+          input: {'Action': 'kill', 'TaskId': 'sched_42'},
+        ),
       ], promptOpen: true);
       expect(harness.tracker.state.watches.containsKey('sched_text'), isFalse);
 
       // 6. Replaying an earlier kill or `[done]` call never kills a replacement
       // worker spawned later with the same name.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'add_scout_1',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'scout'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'kill_scout_1',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'kill', 'name': 'scout'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'add_scout_2',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'scout'},
-        },
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'kill_scout_1',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'kill', 'name': 'scout'},
-        },
+        probeTool(
+          'add_scout_1',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'scout'},
+        ),
+        probeTool(
+          'kill_scout_1',
+          name: 'swarm',
+          input: {'action': 'kill', 'name': 'scout'},
+        ),
+        probeTool(
+          'add_scout_2',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'scout'},
+        ),
+        probeTool(
+          'kill_scout_1',
+          name: 'swarm',
+          update: true,
+          input: {'action': 'kill', 'name': 'scout'},
+        ),
       ], promptOpen: true);
       expect(
         harness.tracker.state.watches['add_scout_2']?.taskId,
@@ -1717,34 +1500,27 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       );
 
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'add_mon_1',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'monitor'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'done_1',
-          'name': 'post_message',
-          'status': 'completed',
-          'rawInput': {'text': '[done] round 1'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'add_mon_2',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'monitor'},
-        },
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'done_1',
-          'name': 'post_message',
-          'status': 'completed',
-          'rawInput': {'text': '[done] round 1'},
-        },
+        probeTool(
+          'add_mon_1',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'monitor'},
+        ),
+        probeTool(
+          'done_1',
+          name: 'post_message',
+          input: {'text': '[done] round 1'},
+        ),
+        probeTool(
+          'add_mon_2',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'monitor'},
+        ),
+        probeTool(
+          'done_1',
+          name: 'post_message',
+          update: true,
+          input: {'text': '[done] round 1'},
+        ),
       ], promptOpen: true);
       expect(
         harness.tracker.state.watches['add_mon_2']?.taskId,
@@ -1781,28 +1557,23 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       harness.tracker.replaceSnapshot(detachedScheduleSnap);
       harness.feed(
         [
-          {
-            'sessionUpdate': 'tool_call_update',
-            'toolCallId': 'det_sched',
-            'name': 'schedule',
-            'status': 'completed',
-            'rawInput': {'DurationSeconds': 120, 'Prompt': 'Check deploy'},
-          },
-          {
-            'sessionUpdate': 'tool_call_update',
-            'toolCallId': 'det_cron',
-            'name': 'schedule',
-            'status': 'completed',
-            'rawInput': {'CronExpression': '*/5 * * * *', 'Prompt': 'Poll'},
-          },
+          probeTool(
+            'det_sched',
+            name: 'schedule',
+            update: true,
+            input: {'DurationSeconds': 120, 'Prompt': 'Check deploy'},
+          ),
+          probeTool(
+            'det_cron',
+            name: 'schedule',
+            update: true,
+            input: {'CronExpression': '*/5 * * * *', 'Prompt': 'Poll'},
+          ),
         ],
         scope: 'sess-1',
         promptOpen: true,
       );
-      final restoredSchedules = harness.tracker.project(
-        ownsSession: (s) => s == 'sess-1',
-        scopeFor: (s) => s == 'sess-1' ? null : s,
-      );
+      final restoredSchedules = harness.project('sess-1');
       expect(restoredSchedules.watches['det_sched']?.taskId, 'agy_timer_1');
       expect(
         restoredSchedules.watches['det_sched']?.lifecycle,
@@ -1817,27 +1588,22 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
       // 8. A completed single spawn that is explicitly killed cannot be
       // resurrected by a late completed update expanding it to `n: 2`.
       harness.feed([
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'killed_then_expanded',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'ephemeral'},
-        },
-        {
-          'sessionUpdate': 'tool_call',
-          'toolCallId': 'kill_ephemeral',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'kill', 'name': 'ephemeral'},
-        },
-        {
-          'sessionUpdate': 'tool_call_update',
-          'toolCallId': 'killed_then_expanded',
-          'name': 'swarm',
-          'status': 'completed',
-          'rawInput': {'action': 'add', 'name': 'ephemeral', 'n': 2},
-        },
+        probeTool(
+          'killed_then_expanded',
+          name: 'swarm',
+          input: {'action': 'add', 'name': 'ephemeral'},
+        ),
+        probeTool(
+          'kill_ephemeral',
+          name: 'swarm',
+          input: {'action': 'kill', 'name': 'ephemeral'},
+        ),
+        probeTool(
+          'killed_then_expanded',
+          name: 'swarm',
+          update: true,
+          input: {'action': 'add', 'name': 'ephemeral', 'n': 2},
+        ),
       ], promptOpen: true);
       expect(
         harness.tracker.state.watchForToolCall('killed_then_expanded'),
@@ -1870,10 +1636,7 @@ void registerDomainServicesAcpBackgroundWorkTrackerTests() {
         ],
       })!;
       harness.tracker.replaceSnapshot(groupSnap);
-      final projected = harness.tracker.project(
-        ownsSession: (s) => s == 'sess-1',
-        scopeFor: (s) => s == 'sess-1' ? null : s,
-      );
+      final projected = harness.project('sess-1');
       expect(projected.watches, hasLength(2));
       expect(projected.watchForToolCall('grp_call')?.taskId, 'swarm:w-1');
       // Dropping the group via an empty authoritative snapshot clears state.

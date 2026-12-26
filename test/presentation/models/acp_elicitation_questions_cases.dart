@@ -1,54 +1,29 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation_questions.dart';
 import 'package:monkeyssh/presentation/models/acp_elicitation_draft.dart';
 
-AcpFormElicitation _form(
-  Map<String, Object?> properties, {
-  String message = 'Please answer the following questions.',
-  List<String> required = const [],
-}) => AcpElicitationRequest.parse(
-  {
-    'sessionId': 's',
-    'mode': 'form',
-    'message': message,
-    'requestedSchema': {
-      'type': 'object',
-      'properties': properties,
-      'required': required,
-    },
-  },
-  formSupported: true,
-  urlSupported: false,
-) as AcpFormElicitation;
-
-Map<String, Object?> _oneOf(List<String> values) => {
-  'oneOf': [
-    for (final value in values) {'const': value, 'title': value},
-  ],
-};
+import '../../support/acp_elicitation_forms.dart';
 
 const _custom = {'type': 'string', 'title': 'Other'};
 
 /// Claude Code's AskUserQuestion with one question.
-AcpFormElicitation _claudeSingle() => _form(message: 'Which store?', {
+AcpFormElicitation _claudeSingle() => formElicitation(message: 'Which store?', {
   'question_0': {
     'type': 'string',
     'title': 'Sessions',
-    ..._oneOf(['Redis', 'Postgres']),
+    ...oneOf(['Redis', 'Postgres']),
   },
   'question_0_custom': _custom,
 });
 
 /// Claude Code's AskUserQuestion with two questions.
-AcpFormElicitation _claudeMulti() => _form({
+AcpFormElicitation _claudeMulti() => formElicitation({
   'question_0': {
     'type': 'string',
     'title': 'Auth',
     'description': 'How should users sign in?',
-    ..._oneOf(['Passkeys', 'OAuth']),
+    ...oneOf(['Passkeys', 'OAuth']),
   },
   'question_0_custom': _custom,
   'question_1': {
@@ -66,7 +41,7 @@ AcpFormElicitation _claudeMulti() => _form({
 });
 
 /// Codex's request_user_input.
-AcpFormElicitation _codex() => _form(
+AcpFormElicitation _codex() => formElicitation(
   message: 'Codex needs your input to continue.',
   required: ['migration'],
   {
@@ -74,7 +49,7 @@ AcpFormElicitation _codex() => _form(
       'type': 'string',
       'title': 'How should I run the migration?',
       'description': 'Migration',
-      ..._oneOf(['Online', 'None of the above']),
+      ...oneOf(['Online', 'None of the above']),
     },
     'migration_note': {
       'type': 'string',
@@ -86,7 +61,6 @@ AcpFormElicitation _codex() => _form(
   },
 );
 
-/// Registers tests from acp_elicitation_questions_test.dart.
 void registerAcpElicitationQuestionsTests() {
   group('acp elicitation questions', () {
     test(
@@ -124,7 +98,7 @@ void registerAcpElicitationQuestionsTests() {
     );
 
     test('resolves choice IDs and keeps false, zero and free text', () {
-      final form = _form({
+      final form = formElicitation({
         'env': {
           'type': 'string',
           'title': 'Where?',
@@ -202,7 +176,7 @@ void registerAcpElicitationQuestionsTests() {
 
     test('a note linked through _meta stays a note', () {
       final questions = AcpElicitationQuestionnaire.of(
-        _form({
+        formElicitation({
           'scope': {
             'type': 'array',
             'title': 'Which packages should I touch?',
@@ -225,11 +199,11 @@ void registerAcpElicitationQuestionsTests() {
 
     test('other forms keep one field per row', () {
       final questions = AcpElicitationQuestionnaire.of(
-        _form({
+        formElicitation({
           'mode': {
             'type': 'string',
             'title': 'Mode',
-            ..._oneOf(['a', 'b']),
+            ...oneOf(['a', 'b']),
           },
           // Only Claude Code's own question_N naming pairs by suffix.
           'mode_custom': {'type': 'string', 'title': 'Custom mode'},
@@ -288,7 +262,7 @@ void registerAcpElicitationQuestionsTests() {
 
     test('default "other" answers start chosen and are sent', () {
       final draft = AcpElicitationDraft(
-        _form({
+        formElicitation({
           'question_0': {
             'type': 'array',
             'title': 'Platforms',
@@ -305,7 +279,7 @@ void registerAcpElicitationQuestionsTests() {
             'type': 'string',
             'title': 'Store',
             'description': 'Which store?',
-            ..._oneOf(['Redis']),
+            ...oneOf(['Redis']),
             'default': 'Redis',
           },
           'question_1_custom': {..._custom, 'default': 'Use the cluster'},

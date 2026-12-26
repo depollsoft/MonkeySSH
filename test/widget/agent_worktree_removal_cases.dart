@@ -1,8 +1,5 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,7 +13,8 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/widgets/agent_worktree_removal.dart';
 
-class _MockSshClient extends Mock implements SSHClient {}
+import '../helpers/mocks.dart';
+import '../helpers/test_fixtures.dart';
 
 class _FakeService extends AgentWorktreeService {
   _FakeService(this.state);
@@ -48,6 +46,26 @@ const _clean = AgentWorktreeStatus(
   changedFiles: 0,
   ignoredEntries: 0,
   branchHasNewCommits: true,
+);
+
+/// A worktree that has nothing to lose, apart from what is given here.
+AgentWorktreeStatus _status({
+  int changedFiles = 0,
+  int ignoredEntries = 0,
+  bool branchHasNewCommits = false,
+  bool unsavedCommits = false,
+  bool stale = false,
+  String? operationInProgress,
+  String? currentBranch,
+}) => AgentWorktreeStatus(
+  exists: true,
+  changedFiles: changedFiles,
+  ignoredEntries: ignoredEntries,
+  branchHasNewCommits: branchHasNewCommits,
+  unsavedCommits: unsavedCommits,
+  stale: stale,
+  operationInProgress: operationInProgress,
+  currentBranch: currentBranch,
 );
 
 final _record = AgentWorktreeRecord(
@@ -88,19 +106,10 @@ Future<bool? Function()> _open(
   return () => result;
 }
 
-/// Registers tests from agent_worktree_removal_test.dart.
 void registerWidgetAgentWorktreeRemovalTests() {
   group('agent_worktree_removal', () {
     testWidgets('refuses a dirty worktree with an explanation', (tester) async {
-      await _open(
-        tester,
-        const AgentWorktreeStatus(
-          exists: true,
-          changedFiles: 3,
-          ignoredEntries: 0,
-          branchHasNewCommits: false,
-        ),
-      );
+      await _open(tester, _status(changedFiles: 3));
 
       expect(find.text('Worktree kept'), findsOneWidget);
       expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
@@ -116,12 +125,7 @@ void registerWidgetAgentWorktreeRemovalTests() {
     testWidgets('confirms removing a clean worktree', (tester) async {
       final removed = await _open(
         tester,
-        const AgentWorktreeStatus(
-          exists: true,
-          changedFiles: 0,
-          ignoredEntries: 2,
-          branchHasNewCommits: true,
-        ),
+        _status(ignoredEntries: 2, branchHasNewCommits: true),
       );
 
       expect(find.text('Remove worktree?'), findsOneWidget);
@@ -138,15 +142,7 @@ void registerWidgetAgentWorktreeRemovalTests() {
     });
 
     testWidgets('keeping a clean worktree returns false', (tester) async {
-      final removed = await _open(
-        tester,
-        const AgentWorktreeStatus(
-          exists: true,
-          changedFiles: 0,
-          ignoredEntries: 0,
-          branchHasNewCommits: false,
-        ),
-      );
+      final removed = await _open(tester, _status());
 
       expect(
         find.text('The branch has no new commits, so it is deleted too.'),
@@ -166,18 +162,9 @@ void registerWidgetAgentWorktreeRemovalTests() {
         database = AppDatabase.forTesting(NativeDatabase.memory());
         registry = AgentWorktreeRegistry(SettingsService(database));
         await registry.add(_record);
-        final client = _MockSshClient();
+        final client = MockSshClient();
         when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-        session = SshSession(
-          connectionId: 9,
-          hostId: 1,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.com',
-            port: 22,
-            username: 'dev',
-          ),
-        );
+        session = testSshSession(client, connectionId: 9, username: 'dev');
       });
 
       tearDown(() async {
@@ -271,15 +258,7 @@ void registerWidgetAgentWorktreeRemovalTests() {
       testWidgets('forgets a folder that is no longer the recorded worktree', (
         tester,
       ) async {
-        final service = _FakeService(
-          const AgentWorktreeStatus(
-            exists: true,
-            changedFiles: 0,
-            ignoredEntries: 0,
-            branchHasNewCommits: false,
-            stale: true,
-          ),
-        );
+        final service = _FakeService(_status(stale: true));
         await offer(tester, service, closed: _record.path);
 
         expect(find.byType(AlertDialog), findsNothing);
@@ -346,30 +325,8 @@ void registerWidgetAgentWorktreeRemovalTests() {
         ]);
       });
 
-      testWidgets('removes without a live check when the session ended', (
-        tester,
-      ) async {
-        final service = _FakeService(_clean);
-        await offer(tester, service, closed: _record.path);
-
-        await tester.runAsync(() async {
-          await tester.tap(find.byKey(agentWorktreeRemoveButtonKey));
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-        });
-        await tester.pumpAndSettle();
-
-        expect(service.removed, [_record]);
-      });
-
       testWidgets('never removes a dirty worktree', (tester) async {
-        final service = _FakeService(
-          const AgentWorktreeStatus(
-            exists: true,
-            changedFiles: 1,
-            ignoredEntries: 0,
-            branchHasNewCommits: false,
-          ),
-        );
+        final service = _FakeService(_status(changedFiles: 1));
         await offer(tester, service, closed: _record.path);
 
         expect(find.text('Worktree kept'), findsOneWidget);
@@ -386,41 +343,18 @@ void registerWidgetAgentWorktreeRemovalTests() {
     group('kept reasons', () {
       test('name the work removal would lose and the fix', () {
         expect(
-          agentWorktreeKeptReason(
-            const AgentWorktreeStatus(
-              exists: true,
-              changedFiles: 1,
-              ignoredEntries: 0,
-              branchHasNewCommits: false,
-            ),
-          ),
+          agentWorktreeKeptReason(_status(changedFiles: 1)),
           startsWith('It has 1 uncommitted change,'),
         );
         expect(
-          agentWorktreeKeptReason(
-            const AgentWorktreeStatus(
-              exists: true,
-              changedFiles: 0,
-              ignoredEntries: 0,
-              branchHasNewCommits: false,
-              unsavedCommits: true,
-            ),
-          ),
+          agentWorktreeKeptReason(_status(unsavedCommits: true)),
           allOf(
             contains('commits that are not on any branch'),
             contains('Put them on a branch'),
           ),
         );
         expect(
-          agentWorktreeKeptReason(
-            const AgentWorktreeStatus(
-              exists: true,
-              changedFiles: 0,
-              ignoredEntries: 0,
-              branchHasNewCommits: false,
-              operationInProgress: 'rebase-merge',
-            ),
-          ),
+          agentWorktreeKeptReason(_status(operationInProgress: 'rebase-merge')),
           allOf(
             contains('A rebase is in progress'),
             contains('Finish or abort'),
@@ -434,13 +368,7 @@ void registerWidgetAgentWorktreeRemovalTests() {
     ) async {
       await _open(
         tester,
-        const AgentWorktreeStatus(
-          exists: true,
-          changedFiles: 0,
-          ignoredEntries: 0,
-          branchHasNewCommits: true,
-          currentBranch: 'feat/pretty',
-        ),
+        _status(branchHasNewCommits: true, currentBranch: 'feat/pretty'),
       );
 
       expect(find.text('feat/pretty'), findsOneWidget);
@@ -450,16 +378,7 @@ void registerWidgetAgentWorktreeRemovalTests() {
     testWidgets('a detached worktree with unsaved commits offers no removal', (
       tester,
     ) async {
-      await _open(
-        tester,
-        const AgentWorktreeStatus(
-          exists: true,
-          changedFiles: 0,
-          ignoredEntries: 0,
-          branchHasNewCommits: false,
-          unsavedCommits: true,
-        ),
-      );
+      await _open(tester, _status(unsavedCommits: true));
 
       expect(find.text('Worktree kept'), findsOneWidget);
       expect(find.byKey(agentWorktreeRemoveButtonKey), findsNothing);

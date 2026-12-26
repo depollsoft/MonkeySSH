@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -21,14 +19,13 @@ Future<TerminalInputHarness> pumpTerminalInputHarness(
   String? initialTerminalOutput,
   bool readOnly = false,
   bool tapToShowKeyboard = true,
+  bool? showKeyboardOnFocus,
   bool sensitiveInput = false,
   FutureOr<void> Function()? onPasteText,
   TerminalTextInputReviewCallback? onReviewInsertedText,
   String Function()? resolveTextBeforeCursor,
   TerminalKeyModifierResolver? resolveTerminalKeyModifiers,
   VoidCallback? consumeTerminalKeyModifiers,
-  TerminalTextInputModifierApplier? applyTerminalTextInputModifiers,
-  ValueGetter<bool>? hasActiveToolbarModifier,
   TerminalTextInputHandlerController? controller,
 }) async {
   final terminalOutput = <String>[];
@@ -49,14 +46,13 @@ Future<TerminalInputHarness> pumpTerminalInputHarness(
       controller: attachController ? effectiveController : null,
       readOnly: readOnly,
       tapToShowKeyboard: tapToShowKeyboard,
+      showKeyboardOnFocus: showKeyboardOnFocus,
       sensitiveInput: sensitiveInput,
       onPasteText: onPasteText,
       onReviewInsertedText: onReviewInsertedText,
       resolveTextBeforeCursor: resolveTextBeforeCursor,
       resolveTerminalKeyModifiers: resolveTerminalKeyModifiers,
       consumeTerminalKeyModifiers: consumeTerminalKeyModifiers,
-      applyTerminalTextInputModifiers: applyTerminalTextInputModifiers,
-      hasActiveToolbarModifier: hasActiveToolbarModifier,
       child: const SizedBox.expand(),
     ),
   );

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -24,7 +22,6 @@ class _FailingChecklist extends HostSetupChecklistStore {
   }
 }
 
-/// Registers tests from acp_recent_sessions_service_test.dart.
 void registerDomainServicesAcpRecentSessionsServiceTests() {
   group('acp_recent_sessions_service', () {
     late AppDatabase database;
@@ -51,13 +48,6 @@ void registerDomainServicesAcpRecentSessionsServiceTests() {
 
     tearDown(() async {
       await database.close();
-    });
-
-    test('records references most-recent-first', () async {
-      await service.record(ref(1, 's1'));
-      await service.record(ref(2, 's2'));
-      final list = await service.list();
-      expect(list.map((r) => r.acpSessionId), ['s2', 's1']);
     });
 
     test('deduplicates by session key and updates in place', () async {

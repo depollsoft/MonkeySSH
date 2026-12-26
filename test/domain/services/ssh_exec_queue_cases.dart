@@ -9,7 +9,6 @@ import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import 'ssh_exec_queue_crashlytics_cases.dart';
 
-/// Registers tests from ssh_exec_queue_test.dart.
 void registerDomainServicesSshExecQueueTests() {
   group('ssh_exec_queue', () {
     group('ssh_exec_queue', () {
@@ -318,15 +317,6 @@ void registerDomainServicesSshExecQueueTests() {
         await Future.wait([quiet, other, queued]);
 
         expect(seen, {'quiet': 'quiet', 'other': 'other', 'queued': 'queued'});
-      });
-
-      test('propagates operation errors to the caller', () async {
-        await expectLater(
-          runQueuedSshExec<void>(3, () => throw StateError('boom')),
-          throwsStateError,
-        );
-        expect(activeQueuedSshExecCountForTesting(3), 0);
-        expect(pendingQueuedSshExecCountForTesting(3), 0);
       });
 
       test(

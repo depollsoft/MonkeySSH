@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 
@@ -12,14 +10,10 @@ import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
-import 'package:monkeyssh/domain/models/acp_protocol.dart';
-import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart' as domain;
 import 'package:monkeyssh/domain/models/host_agent_features.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
-import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
-import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -37,130 +31,71 @@ import 'package:xterm/xterm.dart';
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
+import '../support/fake_inline_process.dart';
 import '../support/memory_settings_service.dart';
-
-class _FakeConnector extends Fake implements AcpBridgeConnector {}
-
-class _FakeRecent extends Fake implements AcpRecentSessionsService {}
-
-class _RecordingManager extends AcpSessionManager {
-  _RecordingManager()
-    : super(
-        connector: _FakeConnector(),
-        recentSessions: _FakeRecent(),
-        isProUnlocked: () => true,
-      );
-
-  int promptCount = 0;
-
-  @override
-  Future<AcpPromptResult> prompt(
-    AcpSessionKey key,
-    List<AcpContentBlock> content, {
-    void Function(String localMessageId)? onQueued,
-  }) async {
-    promptCount++;
-    return const AcpPromptResult(stopReason: AcpStopReason.endTurn);
-  }
-}
-
-final class _FakeInlineProcess implements AcpInlineTerminalProcess {
-  final outputController = StreamController<List<int>>.broadcast();
-  final exit = Completer<int?>();
-  final written = <List<int>>[];
-  final resizes = <(int, int)>[];
-  bool stopped = false;
-  bool closed = false;
-
-  @override
-  Stream<List<int>> get output => outputController.stream;
-
-  @override
-  Future<int?> get exitStatus => exit.future;
-
-  @override
-  void write(List<int> bytes) => written.add(bytes);
-
-  @override
-  void resize(int columns, int rows) => resizes.add((columns, rows));
-
-  @override
-  void stop() {
-    stopped = true;
-    close();
-  }
-
-  @override
-  void close() {
-    closed = true;
-    if (!exit.isCompleted) exit.complete(null);
-  }
-
-  void emit(String text) => outputController.add(utf8.encode(text));
-
-  String get writtenText =>
-      utf8.decode(written.expand((chunk) => chunk).toList());
-}
 
 const _onePixelPngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
-AcpSessionKey _key() => AcpSessionKey.of(
-  hostId: 1,
-  providerId: 'copilot',
-  bridgeId: 'bridge',
-  acpSessionId: 'session',
-);
-
-AcpSessionState _session({
-  AcpPromptStatus promptStatus = AcpPromptStatus.idle,
-}) {
-  final now = DateTime(2026);
-  return AcpSessionState(
-    key: _key(),
-    providerLabel: 'Copilot',
-    cwd: '/repo',
-    status: AcpConnectionStatus.ready,
-    createdAt: now,
-    lastActivityAt: now,
-    promptStatus: promptStatus,
-  );
-}
-
 void main() {
   group('composer leading ! shell mode', () {
+    Future<
+      ({
+        RecordingAcpSessionManager manager,
+        AcpComposerController controller,
+        List<String> ranCommands,
+      })
+    >
+    pumpShellComposer(
+      WidgetTester tester, {
+      AcpPromptStatus promptStatus = AcpPromptStatus.idle,
+      Widget? controls,
+      AcpComposerFocusController? focusController,
+    }) async {
+      final manager = RecordingAcpSessionManager();
+      final ranCommands = <String>[];
+      final controller = AcpComposerController(
+        manager: manager,
+        sessionKey: fakeAcpKey(),
+        initialSession: fakeAcpSession(promptStatus: promptStatus),
+        onShellCommand: (command, {required sendToAgent}) {
+          ranCommands.add(command);
+          return true;
+        },
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: FluttyTheme.dark,
+          home: Scaffold(
+            body: Column(
+              children: [
+                const Expanded(child: SizedBox.expand()),
+                AcpComposer(
+                  controller: controller,
+                  focusController: focusController,
+                  collapsesWhenUnfocused: false,
+                  controls: controls,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      return (
+        manager: manager,
+        controller: controller,
+        ranCommands: ranCommands,
+      );
+    }
+
     testWidgets(
       'subtly shifts composer UI while leading ! is present and runs directly',
       (tester) async {
-        final manager = _RecordingManager();
-        final ranCommands = <String>[];
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(),
-          onShellCommand: (command, {required sendToAgent}) {
-            ranCommands.add(command);
-            return true;
-          },
-        );
-        addTearDown(controller.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.dark,
-            home: Scaffold(
-              body: Column(
-                children: [
-                  const Expanded(child: SizedBox.expand()),
-                  AcpComposer(
-                    controller: controller,
-                    collapsesWhenUnfocused: false,
-                    controls: const Text('Model picker'),
-                  ),
-                ],
-              ),
-            ),
-          ),
+        final (:manager, :controller, :ranCommands) = await pumpShellComposer(
+          tester,
+          controls: const Text('Model picker'),
         );
 
         final surfaceFinder = find.byKey(
@@ -236,34 +171,9 @@ void main() {
     testWidgets(
       'can run ! command while agent turn is streaming without cancelling turn',
       (tester) async {
-        final manager = _RecordingManager();
-        final ranCommands = <String>[];
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(promptStatus: AcpPromptStatus.streaming),
-          onShellCommand: (command, {required sendToAgent}) {
-            ranCommands.add(command);
-            return true;
-          },
-        );
-        addTearDown(controller.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.dark,
-            home: Scaffold(
-              body: Column(
-                children: [
-                  const Expanded(child: SizedBox.expand()),
-                  AcpComposer(
-                    controller: controller,
-                    collapsesWhenUnfocused: false,
-                  ),
-                ],
-              ),
-            ),
-          ),
+        final (:manager, controller: _, :ranCommands) = await pumpShellComposer(
+          tester,
+          promptStatus: AcpPromptStatus.streaming,
         );
 
         await tester.enterText(find.byType(TextField), '!ls');
@@ -283,37 +193,9 @@ void main() {
     testWidgets(
       'keeps large pasted ! scripts and suffixes inline instead of collapsing to attachments',
       (tester) async {
-        final manager = _RecordingManager();
-        final ranCommands = <String>[];
-        final controller = AcpComposerController(
-          manager: manager,
-          sessionKey: _key(),
-          initialSession: _session(),
-          onShellCommand: (command, {required sendToAgent}) {
-            ranCommands.add(command);
-            return true;
-          },
-        );
         final focusController = AcpComposerFocusController();
-        addTearDown(controller.dispose);
-
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.dark,
-            home: Scaffold(
-              body: Column(
-                children: [
-                  const Expanded(child: SizedBox.expand()),
-                  AcpComposer(
-                    controller: controller,
-                    focusController: focusController,
-                    collapsesWhenUnfocused: false,
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
+        final (manager: _, :controller, ranCommands: _) =
+            await pumpShellComposer(tester, focusController: focusController);
 
         final longScript =
             '!${List<String>.generate(25, (i) => 'echo line $i').join('\n')}';
@@ -353,7 +235,7 @@ void main() {
   group('AcpInlineTerminalCard', () {
     testWidgets('displays live output, focuses on tap, forwards keyboard & toolbar input, '
         'and supports stop/restart/expand', (tester) async {
-      final processes = <_FakeInlineProcess>[];
+      final processes = <FakeInlineProcess>[];
       final session = AcpInlineTerminalSession(
         id: 'inline-term-1',
         command: 'python3',
@@ -361,7 +243,7 @@ void main() {
         fallbackStartDelay: Duration.zero,
         start:
             ({required command, required columns, required rows, cwd}) async {
-              final proc = _FakeInlineProcess();
+              final proc = FakeInlineProcess();
               processes.add(proc);
               return proc;
             },
@@ -393,12 +275,10 @@ void main() {
       expect(find.text('Tap to type'), findsOneWidget);
       expect(focusController.hasInlineTerminalFocus, isFalse);
 
-      // Emit output from remote PTY.
       processes.first.emit('ready> ');
       await tester.pump();
       expect(session.plainTextSnapshot(), 'ready>');
 
-      // Give the miniature terminal focus by tapping inside it.
       await tester.tap(find.byType(MonkeyTerminalView));
       await tester.pump();
 
@@ -433,7 +313,6 @@ void main() {
       // Header action buttons meet the 44x44 minimum touch target.
       expect(tester.getSize(findTooltip('Stop command')), const Size(44, 44));
 
-      // Expand / compact height toggle works.
       final animatedBefore = tester.widget<AnimatedContainer>(
         find.byType(AnimatedContainer),
       );
@@ -451,7 +330,6 @@ void main() {
         kAcpInlineTerminalExpandedHeight,
       );
 
-      // Stop ends the command and shows stopped badge + Run again.
       await tester.tap(findTooltip('Stop command'));
       await tester.pump();
       expect(processes.first.stopped, isTrue);
@@ -459,13 +337,11 @@ void main() {
       expect(findTooltip('Run again'), findsOneWidget);
       expect(focusController.hasInlineTerminalFocus, isFalse);
 
-      // Run again spawns a new interactive process.
       await tester.tap(findTooltip('Run again'));
       await tester.pump();
       expect(processes, hasLength(2));
       expect(session.isInteractive, isTrue);
 
-      // Exiting with status 0 displays exit 0 badge.
       processes[1].exit.complete(0);
       await processes[1].outputController.close();
       await tester.pump();
@@ -473,21 +349,21 @@ void main() {
     });
 
     group('once the command settles', () {
-      late List<_FakeInlineProcess> processes;
+      late List<FakeInlineProcess> processes;
       late AcpInlineTerminalSession session;
 
       Future<void> pumpCard(
         WidgetTester tester, {
         ValueNotifier<double>? width,
       }) async {
-        processes = <_FakeInlineProcess>[];
+        processes = <FakeInlineProcess>[];
         session = AcpInlineTerminalSession(
           id: 'inline-fit',
           command: 'ls',
           fallbackStartDelay: Duration.zero,
           start:
               ({required command, required columns, required rows, cwd}) async {
-                final proc = _FakeInlineProcess();
+                final proc = FakeInlineProcess();
                 processes.add(proc);
                 return proc;
               },
@@ -517,7 +393,7 @@ void main() {
 
       Future<void> finish(
         WidgetTester tester,
-        _FakeInlineProcess process,
+        FakeInlineProcess process,
       ) async {
         process.exit.complete(0);
         await process.outputController.close();
@@ -741,7 +617,7 @@ void main() {
             .thenAnswer((_) async => const HostCliLaunchPreferences());
 
         final launches = <({String command, String? cwd})>[];
-        final processes = <_FakeInlineProcess>[];
+        final processes = <FakeInlineProcess>[];
 
         final settings = MemorySettingsService();
         final secrets = SecretEncryptionService.forTesting();
@@ -775,7 +651,7 @@ void main() {
                     cwd,
                   }) async {
                     launches.add((command: command, cwd: cwd));
-                    final proc = _FakeInlineProcess();
+                    final proc = FakeInlineProcess();
                     processes.add(proc);
                     return proc;
                   },
@@ -786,7 +662,6 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
 
-        // Type `!read name` in the composer.
         final field = find.byKey(const ValueKey('acp-composer-field'));
         await tester.tap(field);
         await tester.pumpAndSettle();
@@ -798,7 +673,6 @@ void main() {
           findsOneWidget,
         );
 
-        // Run the command directly.
         await tester.tap(find.bySemanticsLabel('Run command'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 150));
@@ -809,7 +683,6 @@ void main() {
         expect(find.byType(AcpInlineTerminalCard), findsOneWidget);
         expect(find.byType(MonkeyTerminalView), findsOneWidget);
 
-        // Stream output, tap to focus, and type interactively.
         processes.first.emit('Name? ');
         await tester.pump();
 
@@ -886,7 +759,7 @@ void main() {
     );
 
     test('preserves UTF-16 surrogate pairs across budgeted inline terminal parse slices', () async {
-      final process = _FakeInlineProcess();
+      final process = FakeInlineProcess();
       final session = AcpInlineTerminalSession(
         id: 'inline-surrogate',
         command: 'printf emoji',

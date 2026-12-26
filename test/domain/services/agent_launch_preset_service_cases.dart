@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -7,7 +5,6 @@ import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
-/// Registers tests from agent_launch_preset_service_test.dart.
 void registerDomainServicesAgentLaunchPresetServiceTests() {
   group('agent_launch_preset_service', () {
     late AppDatabase database;

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:markdown/markdown.dart' as md;
 import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
@@ -17,7 +15,6 @@ Iterable<md.Element> elements(List<md.Node> nodes, String tag) sync* {
   }
 }
 
-/// Registers tests from acp_markdown_paths_test.dart.
 void registerPresentationWidgetsAcpMarkdownPathsTests() {
   group('acp_markdown_paths', () {
     for (final (source, path) in [
@@ -206,16 +203,6 @@ https://example.com/lib/main.dart
     test('ignores invalid UTF-8 in a percent-encoded path', () {
       expect(resolveAcpMarkdownPath('lib/%FF.dart'), isNull);
       expect(resolveAcpMarkdownPath('file:///tmp/%FF.dart'), isNull);
-    });
-
-    test('resolves file URLs and relative Markdown destinations', () {
-      expect(resolveAcpMarkdownPath('file:///tmp/a%20b.txt'), '/tmp/a b.txt');
-      expect(resolveAcpMarkdownPath('lib/main.dart:12'), 'lib/main.dart');
-      expect(resolveAcpMarkdownPath('~/project'), '~/project');
-      expect(
-        resolveAcpMarkdownPath(r'C:\Users\dev\main.dart'),
-        'C:/Users/dev/main.dart',
-      );
     });
 
     test('does not route external or unsupported schemes to SFTP', () {

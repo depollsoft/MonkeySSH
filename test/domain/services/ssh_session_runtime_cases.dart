@@ -12,8 +12,8 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 
-/// Registers tests from ssh_session_runtime_test.dart.
 void registerDomainServicesSshSessionRuntimeTests() {
   group('ssh_session_runtime', () {
     testWidgets('Windows detection opening times out and closes a late probe', (
@@ -41,16 +41,7 @@ void registerDomainServicesSshSessionRuntimeTests() {
       when(() => shell.stdout).thenAnswer((_) => const Stream.empty());
       when(() => shell.stderr).thenAnswer((_) => const Stream.empty());
       when(() => shell.done).thenAnswer((_) => Completer<void>().future);
-      final session = SshSession(
-        connectionId: 88003,
-        hostId: 1,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'tester',
-        ),
-      );
+      final session = testSshSession(client, connectionId: 88003);
       final result = session.getShell();
       await tester.pump();
       await tester.pump(const Duration(seconds: 3));
@@ -77,16 +68,7 @@ void registerDomainServicesSshSessionRuntimeTests() {
       setUp(() {
         client = MockSshClient();
         shell = MockSessionWithChannel();
-        session = SshSession(
-          connectionId: 123,
-          hostId: 1,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.com',
-            port: 22,
-            username: 'tester',
-          ),
-        );
+        session = testSshSession(client, connectionId: 123);
         when(() => shell.stdout).thenAnswer((_) => const Stream.empty());
         when(() => shell.stderr).thenAnswer((_) => const Stream.empty());
         when(() => shell.done).thenAnswer((_) => Completer<void>().future);
@@ -276,16 +258,7 @@ void registerDomainServicesSshSessionRuntimeTests() {
         final lateShell = MockSessionWithChannel();
         final replacement = MockSessionWithChannel();
         final opening = Completer<SSHSession>();
-        final session = SshSession(
-          connectionId: 123,
-          hostId: 1,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.com',
-            port: 22,
-            username: 'tester',
-          ),
-        );
+        final session = testSshSession(client, connectionId: 123);
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((_) => opening.future);
         for (final shell in [lateShell, replacement]) {
@@ -326,16 +299,7 @@ void registerDomainServicesSshSessionRuntimeTests() {
         when(() => shell.stderr).thenAnswer((_) => stderrController.stream);
         when(() => shell.done).thenAnswer((_) => shellDone.future);
 
-        final session = SshSession(
-          connectionId: 88010,
-          hostId: 1,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'example.com',
-            port: 22,
-            username: 'tester',
-          ),
-        );
+        final session = testSshSession(client, connectionId: 88010);
         addTearDown(() async {
           if (!stdoutController.isClosed) await stdoutController.close();
           if (!stderrController.isClosed) await stderrController.close();
@@ -403,16 +367,7 @@ void registerDomainServicesSshSessionRuntimeTests() {
       when(() => loginShell.stderr).thenAnswer((_) => const Stream.empty());
       when(() => loginShell.done).thenAnswer((_) => Completer<void>().future);
 
-      final session = SshSession(
-        connectionId: 88011,
-        hostId: 1,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'tester',
-        ),
-      );
+      final session = testSshSession(client, connectionId: 88011);
       addTearDown(() async {
         if (!stdoutController.isClosed) await stdoutController.close();
         if (!stderrController.isClosed) await stderrController.close();

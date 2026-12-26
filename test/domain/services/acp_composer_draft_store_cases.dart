@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -134,7 +132,6 @@ class _FailingSettings extends SettingsService {
   }) => throw StateError('closed');
 }
 
-/// Registers tests from acp_composer_draft_store_test.dart.
 void registerDomainServicesAcpComposerDraftStoreTests() {
   group('acp_composer_draft_store', () {
     late AppDatabase db;
@@ -167,6 +164,23 @@ void registerDomainServicesAcpComposerDraftStoreTests() {
         SettingKeys.acpComposerDraftChipsPrefix,
       )).keys,
     ];
+
+    AcpComposerDraftIdentity session(int index) => AcpComposerDraftIdentity(
+      hostId: 1,
+      providerId: 'p',
+      acpSessionId: 'session-$index',
+    );
+
+    /// Saves drafts for session-0 to session-3, a minute apart, oldest first.
+    Future<void> saveFourDrafts() async {
+      for (var i = 0; i < 4; i++) {
+        now = now.add(const Duration(minutes: 1));
+        await store().save(
+          session(i),
+          AcpComposerDraftSnapshot(text: 'draft $i'),
+        );
+      }
+    }
 
     setUp(() {
       db = AppDatabase.forTesting(NativeDatabase.memory());
@@ -516,25 +530,11 @@ void registerDomainServicesAcpComposerDraftStoreTests() {
     test(
       'pruning keeps the newest drafts and never the one being opened',
       () async {
-        for (var i = 0; i < 4; i++) {
-          now = now.add(const Duration(minutes: 1));
-          await store().save(
-            AcpComposerDraftIdentity(
-              hostId: 1,
-              providerId: 'p',
-              acpSessionId: 'session-$i',
-            ),
-            AcpComposerDraftSnapshot(text: 'draft $i'),
-          );
-        }
+        await saveFourDrafts();
 
         final draftStore = store(maxSavedDrafts: 2);
-        const oldest = AcpComposerDraftIdentity(
-          hostId: 1,
-          providerId: 'p',
-          acpSessionId: 'session-0',
-        );
-        final opening = draftStore.open(oldest);
+        // session-0 is the oldest, so pruning would drop it first.
+        final opening = draftStore.open(session(0));
         await draftStore.pruneExpired();
         expect((await opening).draft.text, 'draft 0');
 
@@ -1099,22 +1099,10 @@ void registerDomainServicesAcpComposerDraftStoreTests() {
     });
 
     group('pre-merge review', () {
-      AcpComposerDraftIdentity session(int index) => AcpComposerDraftIdentity(
-        hostId: 1,
-        providerId: 'p',
-        acpSessionId: 'session-$index',
-      );
-
       test(
         'a session opened while pruning reads its keys keeps its draft',
         () async {
-          for (var i = 0; i < 4; i++) {
-            now = now.add(const Duration(minutes: 1));
-            await store().save(
-              session(i),
-              AcpComposerDraftSnapshot(text: 'draft $i'),
-            );
-          }
+          await saveFourDrafts();
 
           final draftStore = store(maxSavedDrafts: 2);
           final gate = settings.keysGate = Completer<void>();

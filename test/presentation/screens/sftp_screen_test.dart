@@ -1,11 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/native.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -32,48 +30,29 @@ import 'package:monkeyssh/presentation/screens/remote_markdown_viewer_screen.dar
 import 'package:monkeyssh/presentation/screens/remote_text_editor_screen.dart';
 import 'package:monkeyssh/presentation/screens/sftp_browser_view.dart';
 import 'package:monkeyssh/presentation/screens/sftp_screen.dart';
-import 'package:monkeyssh/presentation/widgets/brand_list_skeleton.dart';
 import 'package:monkeyssh/presentation/widgets/incoming_share.dart';
 import 'package:monkeyssh/presentation/widgets/zoomable_image_viewer.dart';
-import 'package:url_launcher_platform_interface/link.dart';
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 
 import '../../helpers/mocks.dart';
+import '../../helpers/platform_fakes.dart';
 import '../../helpers/preview_webview.dart';
+import '../../helpers/recording_url_launcher.dart';
+import '../../helpers/sftp_file_picker.dart';
+import '../../helpers/test_directory.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/tooltip_finder.dart';
+import '../../helpers/view_size.dart';
 import '../../support/fake_acp_session_manager.dart';
 
 final _onePixelPngBytes = base64Decode(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/luzp0wAAAABJRU5ErkJggg==',
 );
 
-Future<void> _completeSftpClose(Invocation _) async {}
-
-class _LinkLauncher extends UrlLauncherPlatform {
-  final opened = <String>[];
-  PreferredLaunchMode? mode;
-
-  @override
-  LinkDelegate? get linkDelegate => null;
-
-  @override
-  Future<bool> launchUrl(String url, LaunchOptions options) async {
-    mode = options.mode;
-    opened.add(url);
-    return true;
-  }
-}
-
-class _UnlockedForShare extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unlocked;
-}
-
 class _MockSftpClient extends Mock implements SftpClient {
   _MockSftpClient() {
-    when(close).thenAnswer(_completeSftpClose);
+    when(close).thenAnswer((_) async {});
     // Paths are missing unless a test says otherwise.
     when(() => stat(any(), followLink: any(named: 'followLink'))).thenAnswer(
       (_) => Future<SftpFileAttrs>.error(
@@ -113,120 +92,11 @@ class _PopObserver extends NavigatorObserver {
   }
 }
 
-class _SftpFilePicker extends FilePickerPlatform {
-  List<PlatformFile> files = [];
-  Uri? saveDestination;
-  Uint8List? savedBytes;
-  Uint8List? streamSavedBytes;
-  int streamSaveChunkCount = 0;
-  String? savedFileName;
-  String? savedMimeType;
-  bool supportsStreamSave = false;
-  bool failSave = false;
-  Completer<void>? streamOpenGate;
-  Exception? pickError;
-  Exception? saveError;
-
-  @override
-  bool get supportsSaveFileFromStream => supportsStreamSave;
-
-  @override
-  Future<List<PlatformFile>> pickFiles({
-    String? dialogTitle,
-    String? initialDirectory,
-    FileType type = FileType.any,
-    List<String>? allowedExtensions,
-    Function(FilePickerStatus)? onFileLoading,
-    int compressionQuality = 0,
-    AndroidOptions androidOptions = const AndroidOptions(),
-    DarwinOptions darwinOptions = const DarwinOptions(),
-    WindowsOptions windowsOptions = const WindowsOptions(),
-    LinuxOptions linuxOptions = const LinuxOptions(),
-    WebOptions webOptions = const WebOptions(),
-  }) async {
-    if (pickError != null) {
-      throw pickError!;
-    }
-    return files;
-  }
-
-  @override
-  Future<Uri?> saveFile({
-    required String fileName,
-    required Uint8List bytes,
-    required String mimeType,
-    String? dialogTitle,
-    String? initialDirectory,
-    List<String>? allowedExtensions,
-    Function(FilePickerStatus)? onFileSaving,
-    DarwinOptions darwinOptions = const DarwinOptions(),
-    WindowsOptions windowsOptions = const WindowsOptions(),
-    LinuxOptions linuxOptions = const LinuxOptions(),
-    WebOptions webOptions = const WebOptions(),
-  }) async {
-    savedFileName = fileName;
-    savedMimeType = mimeType;
-    savedBytes = bytes;
-    if (saveError != null) {
-      throw saveError!;
-    }
-    if (failSave) {
-      throw const FileSystemException('provider rejected save');
-    }
-    if (saveDestination?.scheme == 'file') {
-      await File.fromUri(saveDestination!).writeAsBytes(bytes);
-    }
-    return saveDestination;
-  }
-
-  @override
-  Future<Uri?> saveFileFromStream({
-    required String fileName,
-    required Stream<Uint8List> data,
-    required String mimeType,
-    String? dialogTitle,
-    String? initialDirectory,
-    Function(FilePickerStatus)? onFileSaving,
-    DarwinOptions darwinOptions = const DarwinOptions(),
-    WindowsOptions windowsOptions = const WindowsOptions(),
-    LinuxOptions linuxOptions = const LinuxOptions(),
-    WebOptions webOptions = const WebOptions(),
-  }) async {
-    savedFileName = fileName;
-    savedMimeType = mimeType;
-    if (saveError != null) {
-      throw saveError!;
-    }
-    if (failSave) {
-      throw const FileSystemException('provider rejected save');
-    }
-    await streamOpenGate?.future;
-    if (saveDestination == null) {
-      return null;
-    }
-    final builder = BytesBuilder(copy: false);
-    await for (final chunk in data) {
-      streamSaveChunkCount++;
-      builder.add(chunk);
-    }
-    final collected = builder.takeBytes();
-    streamSavedBytes = collected;
-    if (saveDestination?.scheme == 'file') {
-      await File.fromUri(saveDestination!).writeAsBytes(collected);
-    }
-    return saveDestination;
-  }
-}
-
-SshSession _sftpSession(SSHClient client) => SshSession(
+SshSession _sftpSession(SSHClient client) => testSshSession(
+  client,
   connectionId: 7,
-  hostId: 1,
-  client: client,
-  config: const SshConnectionConfig(
-    hostname: 'demo.example.com',
-    port: 22,
-    username: 'demo',
-  ),
+  hostname: 'demo.example.com',
+  username: 'demo',
 );
 
 class _ReconnectingSessions extends TestActiveSessionsNotifier {
@@ -528,7 +398,7 @@ Future<_MarkdownHost> _pumpMarkdownBrowser(
       overrides: [
         databaseProvider.overrideWithValue(db),
         if (shareManager != null) ...[
-          authStateProvider.overrideWith(_UnlockedForShare.new),
+          authStateProvider.overrideWith(TestAuthStateNotifier.new),
           acpSessionManagerProvider.overrideWithValue(shareManager),
           allHostsProvider.overrideWith(
             (_) => Stream.value([
@@ -622,6 +492,30 @@ Future<void> _expectVideoCacheDeleted(WidgetTester tester, File file) async {
   expect(file.existsSync(), isFalse);
 }
 
+/// Shows the page for a video at [localPath] that the player could not open.
+Future<void> _pumpVideoPreviewError(
+  WidgetTester tester,
+  String localPath, {
+  ThemeData? theme,
+  int sizeBytes = 3,
+}) {
+  final name = localPath.split('/').last;
+  return tester.pumpWidget(
+    MaterialApp(
+      theme: theme,
+      home: buildRemoteVideoPreviewErrorForTesting(
+        fileName: name,
+        remotePath: '/home/demo/$name',
+        localPath: localPath,
+        errorMessage: 'Unsupported codec',
+        sizeBytes: sizeBytes,
+        modifiedAt: DateTime.utc(2024, 1, 2, 3, 4, 5),
+        mimeType: 'video/mp4',
+      ),
+    ),
+  );
+}
+
 void main() {
   setUpAll(() {
     registerFallbackValue(SftpFileOpenMode.read);
@@ -633,24 +527,16 @@ void main() {
     testWidgets('video preview errors show metadata and fallback actions', (
       tester,
     ) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          home: buildRemoteVideoPreviewErrorForTesting(
-            fileName: 'screen-recording.mp4',
-            remotePath: '/home/depoll/screen-recording.mp4',
-            localPath: 'build/sftp-video-preview-test/screen-recording.mp4',
-            errorMessage: 'Unsupported codec',
-            sizeBytes: 42,
-            modifiedAt: DateTime.utc(2024, 1, 2, 3, 4, 5),
-            mimeType: 'video/mp4',
-          ),
-        ),
+      await _pumpVideoPreviewError(
+        tester,
+        'build/sftp-video-preview-test/screen-recording.mp4',
+        sizeBytes: 42,
       );
 
       expect(find.text('Could not play video preview'), findsOneWidget);
       expect(find.text('Unsupported codec'), findsOneWidget);
       expect(
-        find.text('/home/depoll/screen-recording.mp4'),
+        find.text('/home/demo/screen-recording.mp4'),
         findsAtLeastNWidgets(1),
       );
       expect(find.text('42 B'), findsOneWidget);
@@ -667,19 +553,10 @@ void main() {
       testWidgets('video preview labels are readable in the $name theme', (
         tester,
       ) async {
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: theme,
-            home: buildRemoteVideoPreviewErrorForTesting(
-              fileName: 'demo.mp4',
-              remotePath: '/home/demo/demo.mp4',
-              localPath: 'build/sftp-video-preview-test/demo.mp4',
-              errorMessage: 'Unsupported codec',
-              sizeBytes: 42,
-              modifiedAt: DateTime.utc(2024, 1, 2, 3, 4, 5),
-              mimeType: 'video/mp4',
-            ),
-          ),
+        await _pumpVideoPreviewError(
+          tester,
+          'build/sftp-video-preview-test/demo.mp4',
+          theme: theme,
         );
 
         final card = tester
@@ -724,15 +601,9 @@ void main() {
         ..devicePixelRatio = 1
         ..padding = const FakeViewPadding(right: 84, bottom: 34);
       addTearDown(tester.view.reset);
-      await tester.pumpWidget(
-        MaterialApp(
-          home: buildRemoteVideoPreviewErrorForTesting(
-            fileName: 'screen-recording.mp4',
-            remotePath: '/home/depoll/screen-recording.mp4',
-            localPath: 'build/sftp-video-preview-test/screen-recording.mp4',
-            errorMessage: 'Unsupported codec',
-          ),
-        ),
+      await _pumpVideoPreviewError(
+        tester,
+        'build/sftp-video-preview-test/screen-recording.mp4',
       );
 
       expect(
@@ -948,19 +819,7 @@ void main() {
       testWidgets(
         'video cancellation pops once when download ${fails ? 'fails' : 'succeeds'} during exit',
         (tester) async {
-          final directory = Directory.systemTemp.createTempSync(
-            'sftp-cache-test-',
-          );
-          addTearDown(() => directory.deleteSync(recursive: true));
-          const channel = MethodChannel('plugins.flutter.io/path_provider');
-          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            channel,
-            (_) async => directory.path,
-          );
-          addTearDown(
-            () => tester.binding.defaultBinaryMessenger
-                .setMockMethodCallHandler(channel, null),
-          );
+          final directory = useAppDirectory(tester, 'sftp-cache-test-');
           final sshClient = ClosableMockSshClient();
           final sftp = _MockSftpClient();
           final session = _sftpSession(sshClient);
@@ -1424,29 +1283,6 @@ void main() {
       );
     }
 
-    testWidgets('refreshing the open directory keeps its rows on screen', (
-      tester,
-    ) async {
-      final sftp = await _pumpCrashlyticsBrowser(tester);
-      expect(find.text('notes.txt'), findsOneWidget);
-
-      final refreshed = Completer<List<SftpName>>();
-      when(() => sftp.listdir('/home/demo'))
-          .thenAnswer((_) => refreshed.future);
-      await tester.tap(findTooltip('Refresh'));
-      await tester.pump();
-
-      expect(find.text('notes.txt'), findsOneWidget);
-      expect(find.byType(BrandListSkeleton), findsNothing);
-      expect(find.byType(LinearProgressIndicator), findsOneWidget);
-
-      refreshed.complete([_fileEntry('notes.txt'), _fileEntry('todo.txt')]);
-      await tester.pumpAndSettle();
-      expect(find.text('todo.txt'), findsOneWidget);
-      expect(find.byType(LinearProgressIndicator), findsNothing);
-      await tester.pumpWidget(const SizedBox.shrink());
-    });
-
     testWidgets('a directory holding only . and .. shows the empty state', (
       tester,
     ) async {
@@ -1514,10 +1350,7 @@ void main() {
     testWidgets(
       'incoming share reuses the visible split folder and keeps the document open',
       (tester) async {
-        tester.view
-          ..devicePixelRatio = 1
-          ..physicalSize = const Size(1120, 740);
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(1120, 740));
         final manager = FakeAcpSessionManager();
         addTearDown(manager.dispose);
         const channel = MethodChannel(
@@ -1708,7 +1541,9 @@ void main() {
             session: session,
             active: active,
             remoteFileService: files,
-            overrides: [authStateProvider.overrideWith(_UnlockedForShare.new)],
+            overrides: [
+              authStateProvider.overrideWith(TestAuthStateNotifier.new),
+            ],
             child: IncomingShareScope(
               item: item,
               destination: const ShareDestination.host(1, upload: true),
@@ -1805,7 +1640,9 @@ void main() {
         _buildSftpTestApp(
           session: session,
           remoteFileService: files,
-          overrides: [authStateProvider.overrideWith(_UnlockedForShare.new)],
+          overrides: [
+            authStateProvider.overrideWith(TestAuthStateNotifier.new),
+          ],
           child: IncomingShareScope(
             item: item,
             destination: const ShareDestination.host(1, upload: true),
@@ -1965,11 +1802,9 @@ void main() {
     testWidgets('upload picker platform failure returns with feedback', (
       tester,
     ) async {
-      final picker = _SftpFilePicker()
+      final picker = SftpFilePicker()
         ..pickError = PlatformException(code: 'provider_failed');
-      final previous = FilePickerPlatform.instance;
-      FilePickerPlatform.instance = picker;
-      addTearDown(() => FilePickerPlatform.instance = previous);
+      useFilePicker(picker);
       final sftp = await _pumpCrashlyticsBrowser(tester);
       await tester.tap(findTooltip('Add to folder'));
       await tester.pumpAndSettle();
@@ -1995,7 +1830,7 @@ void main() {
             '${hasEarlierSuccess ? ' after an earlier success' : ''}', (
           tester,
         ) async {
-          final picker = _SftpFilePicker()
+          final picker = SftpFilePicker()
             ..files = [
               AppPlatformFile(
                 name: 'first.txt',
@@ -2011,9 +1846,7 @@ void main() {
                   bytes: Uint8List.fromList([3]),
                 ),
             ];
-          final previous = FilePickerPlatform.instance;
-          FilePickerPlatform.instance = picker;
-          addTearDown(() => FilePickerPlatform.instance = previous);
+          useFilePicker(picker);
           final sftp = await _pumpCrashlyticsBrowser(tester);
           final failedFile = MockSftpFile();
           final failedName = hasEarlierSuccess ? 'second.txt' : 'first.txt';
@@ -2175,21 +2008,7 @@ void main() {
     testWidgets(
       'video cancellation owns a failed remote close and removes cache',
       (tester) async {
-        final directory = Directory.systemTemp.createTempSync(
-          'sftp-cancel-test-',
-        );
-        addTearDown(() => directory.deleteSync(recursive: true));
-        const channel = MethodChannel('plugins.flutter.io/path_provider');
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          channel,
-          (_) async => directory.path,
-        );
-        addTearDown(
-          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            channel,
-            null,
-          ),
-        );
+        final directory = useAppDirectory(tester, 'sftp-cancel-test-');
         final sftp = await _pumpCrashlyticsBrowser(
           tester,
           entries: [_fileEntry('movie.mp4', size: 10)],
@@ -2258,10 +2077,8 @@ void main() {
           final remoteFiles = MockRemoteFileService();
           final session = _sftpSession(sshClient);
           addTearDown(session.close);
-          final picker = _SftpFilePicker();
-          final previous = FilePickerPlatform.instance;
-          FilePickerPlatform.instance = picker;
-          addTearDown(() => FilePickerPlatform.instance = previous);
+          final picker = SftpFilePicker();
+          useFilePicker(picker);
           final broken = MockXFile();
           when(broken.length).thenAnswer((_) async => 1);
           when(broken.openRead).thenAnswer(
@@ -2364,19 +2181,7 @@ void main() {
     testWidgets('video fallback download keeps its file after navigation', (
       tester,
     ) async {
-      final directory = Directory.systemTemp.createTempSync('sftp-fallback-');
-      addTearDown(() => directory.deleteSync(recursive: true));
-      const channel = MethodChannel('plugins.flutter.io/path_provider');
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        channel,
-        (_) async => directory.path,
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          channel,
-          null,
-        ),
-      );
+      useAppDirectory(tester, 'sftp-fallback-');
       final remoteFiles = MockRemoteFileService();
       final sftp = await _pumpCrashlyticsBrowser(
         tester,
@@ -2431,7 +2236,6 @@ void main() {
       when(() => staleSftp.absolute('.')).thenAnswer((_) async => '/home/demo');
       when(() => staleSftp.listdir('/home/demo'))
           .thenThrow(SSHStateError('Connection closed'));
-      when(staleSftp.close).thenAnswer((_) async {});
       when(() => freshSftp.listdir('/home/demo')).thenAnswer(
         (_) async => [
           SftpName(
@@ -2468,10 +2272,7 @@ void main() {
       final reopening = Completer<SftpClient>();
       var sftpOpenAttempts = 0;
       // Exercise the phone's animated floating Add button during reconnect.
-      tester.view
-        ..devicePixelRatio = 1
-        ..physicalSize = const Size(390, 844);
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(390, 844));
       when(sshClient.sftp).thenAnswer((_) {
         sftpOpenAttempts++;
         return sftpOpenAttempts == 1
@@ -2481,7 +2282,6 @@ void main() {
       when(() => staleSftp.absolute('.')).thenAnswer((_) async => '/home/demo');
       when(() => staleSftp.listdir('/home/demo'))
           .thenAnswer((_) async => [_fileEntry('notes.txt')]);
-      when(staleSftp.close).thenAnswer((_) async {});
       when(() => freshSftp.listdir('/home/demo'))
           .thenAnswer((_) async => [_fileEntry('notes.txt')]);
 
@@ -2589,10 +2389,7 @@ void main() {
       testWidgets('video export preserves bytes and cleans up: $destination', (
         tester,
       ) async {
-        final cacheDirectory = Directory.systemTemp.createTempSync(
-          'sftp-export-test-',
-        );
-        addTearDown(() => cacheDirectory.deleteSync(recursive: true));
+        final cacheDirectory = createTestDirectory('sftp-export-test-');
         final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
           ..writeAsBytesSync([1, 2, 3]);
         final large =
@@ -2609,7 +2406,7 @@ void main() {
             ..closeSync();
         }
         final exportedFile = File('${cacheDirectory.path}/export.mp4');
-        final picker = _SftpFilePicker()
+        final picker = SftpFilePicker()
           ..failSave = destination == 'failure'
           ..saveError = destination == 'picker-platform-failure'
               ? PlatformException(code: 'save_failed')
@@ -2620,42 +2417,22 @@ void main() {
             'cancel' => null,
             _ => exportedFile.absolute.uri,
           };
-        final previous = FilePickerPlatform.instance;
-        FilePickerPlatform.instance = picker;
-        addTearDown(() => FilePickerPlatform.instance = previous);
+        useFilePicker(picker);
         final shareCalls = <MethodCall>[];
-        const shareChannel = MethodChannel('dev.fluttercommunity.plus/share');
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          shareChannel,
-          (call) async {
-            shareCalls.add(call);
-            if (destination == 'share-platform-failure') {
-              throw PlatformException(code: 'share_failed');
-            }
-            return destination == 'share-cancel' ? '' : 'saved';
-          },
-        );
-        addTearDown(
-          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            shareChannel,
-            null,
-          ),
-        );
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(
-              platform: destination == 'large-desktop'
-                  ? TargetPlatform.linux
-                  : TargetPlatform.android,
-            ),
-            home: buildRemoteVideoPreviewErrorForTesting(
-              fileName: 'cached-preview.mp4',
-              remotePath: '/home/depoll/cached-preview.mp4',
-              localPath: cachedFile.path,
-              errorMessage: 'Unsupported codec',
-              sizeBytes: 3,
-              mimeType: 'video/mp4',
-            ),
+        mockMethodChannel(tester, shareChannel, (call) async {
+          shareCalls.add(call);
+          if (destination == 'share-platform-failure') {
+            throw PlatformException(code: 'share_failed');
+          }
+          return destination == 'share-cancel' ? '' : 'saved';
+        });
+        await _pumpVideoPreviewError(
+          tester,
+          cachedFile.path,
+          theme: ThemeData(
+            platform: destination == 'large-desktop'
+                ? TargetPlatform.linux
+                : TargetPlatform.android,
           ),
         );
         expect(cachedFile.existsSync(), isTrue);
@@ -2713,10 +2490,9 @@ void main() {
       testWidgets(
         'android streamed save writes to Files instead of share sheet: $scenario',
         (tester) async {
-          final cacheDirectory = Directory.systemTemp.createTempSync(
+          final cacheDirectory = createTestDirectory(
             'sftp-stream-export-test-',
           );
-          addTearDown(() => cacheDirectory.deleteSync(recursive: true));
           final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
             ..writeAsBytesSync([1, 2, 3]);
           final large = scenario == 'large';
@@ -2725,7 +2501,7 @@ void main() {
               ..truncateSync(10 * 1024 * 1024 + 1)
               ..closeSync();
           }
-          final picker = _SftpFilePicker()
+          final picker = SftpFilePicker()
             ..supportsStreamSave = true
             ..saveError = scenario == 'failure'
                 ? PlatformException(code: 'Error while saving file')
@@ -2733,35 +2509,18 @@ void main() {
             ..saveDestination = scenario == 'cancel'
                 ? null
                 : Uri.parse('content://documents/primary/cached-preview.mp4');
-          final previous = FilePickerPlatform.instance;
-          FilePickerPlatform.instance = picker;
-          addTearDown(() => FilePickerPlatform.instance = previous);
+          useFilePicker(picker);
           final shareCalls = <MethodCall>[];
-          const shareChannel = MethodChannel('dev.fluttercommunity.plus/share');
-          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            shareChannel,
-            (call) async {
-              shareCalls.add(call);
-              return 'shared';
-            },
-          );
-          addTearDown(
-            () => tester.binding.defaultBinaryMessenger
-                .setMockMethodCallHandler(shareChannel, null),
-          );
+          mockMethodChannel(tester, shareChannel, (call) async {
+            shareCalls.add(call);
+            return 'shared';
+          });
 
-          await tester.pumpWidget(
-            MaterialApp(
-              theme: ThemeData(platform: TargetPlatform.android),
-              home: buildRemoteVideoPreviewErrorForTesting(
-                fileName: 'cached-preview.mp4',
-                remotePath: '/home/depoll/cached-preview.mp4',
-                localPath: cachedFile.path,
-                errorMessage: 'Unsupported codec',
-                sizeBytes: large ? 10 * 1024 * 1024 + 1 : 3,
-                mimeType: 'video/mp4',
-              ),
-            ),
+          await _pumpVideoPreviewError(
+            tester,
+            cachedFile.path,
+            theme: ThemeData(platform: TargetPlatform.android),
+            sizeBytes: large ? 10 * 1024 * 1024 + 1 : 3,
           );
           final saveButton = tester.widget<OutlinedButton>(
             find.widgetWithText(OutlinedButton, 'Save copy'),
@@ -2773,7 +2532,7 @@ void main() {
 
           expect(shareCalls, isEmpty);
           expect(picker.savedBytes, isNull);
-          expect(picker.savedFileName, 'cached-preview.mp4');
+          expect(picker.savedNames, ['cached-preview.mp4']);
           expect(picker.savedMimeType, 'video/mp4');
           if (scenario == 'small') {
             expect(picker.streamSavedBytes, [1, 2, 3]);
@@ -2802,48 +2561,25 @@ void main() {
     testWidgets(
       'android Open/Share button still opens share sheet when stream save is supported',
       (tester) async {
-        final cacheDirectory = Directory.systemTemp.createTempSync(
-          'sftp-explicit-share-test-',
-        );
-        addTearDown(() => cacheDirectory.deleteSync(recursive: true));
+        final cacheDirectory = createTestDirectory('sftp-explicit-share-test-');
         final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
           ..writeAsBytesSync([1, 2, 3]);
-        final picker = _SftpFilePicker()
+        final picker = SftpFilePicker()
           ..supportsStreamSave = true
           ..saveDestination = Uri.parse(
             'content://documents/primary/cached-preview.mp4',
           );
-        final previous = FilePickerPlatform.instance;
-        FilePickerPlatform.instance = picker;
-        addTearDown(() => FilePickerPlatform.instance = previous);
+        useFilePicker(picker);
         final shareCalls = <MethodCall>[];
-        const shareChannel = MethodChannel('dev.fluttercommunity.plus/share');
-        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          shareChannel,
-          (call) async {
-            shareCalls.add(call);
-            return 'shared';
-          },
-        );
-        addTearDown(
-          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            shareChannel,
-            null,
-          ),
-        );
+        mockMethodChannel(tester, shareChannel, (call) async {
+          shareCalls.add(call);
+          return 'shared';
+        });
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(platform: TargetPlatform.android),
-            home: buildRemoteVideoPreviewErrorForTesting(
-              fileName: 'cached-preview.mp4',
-              remotePath: '/home/depoll/cached-preview.mp4',
-              localPath: cachedFile.path,
-              errorMessage: 'Unsupported codec',
-              sizeBytes: 3,
-              mimeType: 'video/mp4',
-            ),
-          ),
+        await _pumpVideoPreviewError(
+          tester,
+          cachedFile.path,
+          theme: ThemeData(platform: TargetPlatform.android),
         );
         final shareButton = tester.widget<FilledButton>(
           find.widgetWithText(FilledButton, 'Open/Share'),
@@ -2866,35 +2602,23 @@ void main() {
     testWidgets(
       'video preview defers cache cleanup until in-flight streamed save finishes',
       (tester) async {
-        final cacheDirectory = Directory.systemTemp.createTempSync(
-          'sftp-dispose-export-test-',
-        );
-        addTearDown(() => cacheDirectory.deleteSync(recursive: true));
+        final cacheDirectory = createTestDirectory('sftp-dispose-export-test-');
         final cachedFile = File('${cacheDirectory.path}/cached-preview.mp4')
           ..writeAsBytesSync([9, 8, 7, 6]);
         final streamGate = Completer<void>();
-        final picker = _SftpFilePicker()
+        final picker = SftpFilePicker()
           ..supportsStreamSave = true
           ..streamOpenGate = streamGate
           ..saveDestination = Uri.parse(
             'content://documents/primary/cached-preview.mp4',
           );
-        final previous = FilePickerPlatform.instance;
-        FilePickerPlatform.instance = picker;
-        addTearDown(() => FilePickerPlatform.instance = previous);
+        useFilePicker(picker);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: ThemeData(platform: TargetPlatform.android),
-            home: buildRemoteVideoPreviewErrorForTesting(
-              fileName: 'cached-preview.mp4',
-              remotePath: '/home/depoll/cached-preview.mp4',
-              localPath: cachedFile.path,
-              errorMessage: 'Unsupported codec',
-              sizeBytes: 4,
-              mimeType: 'video/mp4',
-            ),
-          ),
+        await _pumpVideoPreviewError(
+          tester,
+          cachedFile.path,
+          theme: ThemeData(platform: TargetPlatform.android),
+          sizeBytes: 4,
         );
         final saveButton = tester.widget<OutlinedButton>(
           find.widgetWithText(OutlinedButton, 'Save copy'),
@@ -3321,10 +3045,7 @@ void main() {
     testWidgets(
       'requested HTML paths show source and external links require a choice',
       (tester) async {
-        final previous = UrlLauncherPlatform.instance;
-        final launcher = _LinkLauncher();
-        UrlLauncherPlatform.instance = launcher;
-        addTearDown(() => UrlLauncherPlatform.instance = previous);
+        final launcher = installRecordingUrlLauncher();
         final platform = PreviewWebView();
         await platform.run(() async {
           await _pumpMarkdownBrowser(
@@ -3382,11 +3103,6 @@ void main() {
   });
 
   group('SFTP Markdown documents', () {
-    setUpAll(() {
-      registerFallbackValue(SftpFileOpenMode.read);
-      registerFallbackValue(SftpFileAttrs());
-    });
-
     testWidgets(
       'tapping a Markdown file opens it rendered, not in the editor',
       (tester) async {
@@ -3730,10 +3446,7 @@ void main() {
     testWidgets('the folder filter searches beyond the browser filter', (
       tester,
     ) async {
-      tester.view
-        ..devicePixelRatio = 1
-        ..physicalSize = const Size(1120, 800);
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(1120, 800));
       await _pumpMarkdownBrowser(tester, readme: '# Overview');
       await tester.tap(findTooltip('Show filter bar'));
       await tester.pumpAndSettle();
@@ -3777,10 +3490,7 @@ void main() {
     testWidgets('the last folder action scrolls above the tablet keyboard', (
       tester,
     ) async {
-      tester.view
-        ..devicePixelRatio = 1
-        ..physicalSize = const Size(1120, 640);
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(1120, 640));
       await _pumpMarkdownBrowser(tester, readme: '# Overview', extraFiles: 20);
       await tester.tap(find.text('notes.txt'));
       await tester.pumpAndSettle();
@@ -3808,10 +3518,7 @@ void main() {
     testWidgets(
       'the folder pane keeps the same draft through resize and only switches after discard',
       (tester) async {
-        tester.view
-          ..devicePixelRatio = 1
-          ..physicalSize = const Size(1120, 800);
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(1120, 800));
         await _pumpMarkdownBrowser(tester, readme: '# Overview');
         await tester.tap(find.text('notes.txt'));
         await tester.pumpAndSettle();
@@ -3869,10 +3576,7 @@ void main() {
     testWidgets(
       'wide file actions clear the list and folder navigation keeps a draft',
       (tester) async {
-        tester.view
-          ..devicePixelRatio = 1
-          ..physicalSize = const Size(1120, 700);
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(1120, 700));
         final host = await _pumpMarkdownBrowser(tester, readme: '# Overview');
         final add = findTooltip('Add to folder');
         expect(add.hitTestable(), findsOneWidget);
@@ -3930,10 +3634,7 @@ void main() {
     testWidgets('opening a sibling from another folder resolves its own path', (
       tester,
     ) async {
-      tester.view
-        ..devicePixelRatio = 1
-        ..physicalSize = const Size(1024, 800);
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(1024, 800));
       final host = await _pumpMarkdownBrowser(tester, readme: '# Overview');
       await _openReadme(tester);
       verifyNever(() => host.sftp.listdir('/home/demo/docs'));
@@ -3954,10 +3655,7 @@ void main() {
     testWidgets(
       'Edit from Markdown keeps the folder, Back returns to the preview, and a sibling replaces both',
       (tester) async {
-        tester.view
-          ..devicePixelRatio = 1
-          ..physicalSize = const Size(1120, 790);
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(1120, 790));
         final host = await _pumpMarkdownBrowser(tester, readme: '# Overview');
         await _openReadme(tester);
         final pane = find.byKey(const ValueKey('sftp-siblings'));

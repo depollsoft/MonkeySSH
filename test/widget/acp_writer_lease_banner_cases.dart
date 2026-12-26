@@ -1,27 +1,17 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
-import 'package:monkeyssh/domain/models/host_agent_features.dart';
-import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
-import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/host_agent_features_service.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
 import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_transcript_search_bar.dart';
 import 'package:monkeyssh/presentation/widgets/acp_writer_lease_banner.dart';
 
-import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
+import '../support/agent_chat_app.dart';
 import '../support/fake_acp_session_manager.dart';
 
 final _now = DateTime(2026, 10, 9, 12);
@@ -75,41 +65,9 @@ AcpSessionState _heldSession(MonkeyMuxAcpRemoteWriter writer) {
   );
 }
 
-Widget _chat(FakeAcpSessionManager manager) {
-  final ssh = MockSshService();
-  final sshSession = MockSshSession();
-  when(() => sshSession.connectionId).thenReturn(7);
-  when(() => ssh.getSessionsForHost(any())).thenReturn([sshSession]);
-  final launchPreferences = MockHostCliLaunchPreferencesService();
-  when(() => launchPreferences.getPreferencesForHost(any()))
-      .thenAnswer((_) async => const HostCliLaunchPreferences());
-  final key = fakeAcpKey();
-  return ProviderScope(
-    overrides: [
-      acpSessionManagerProvider.overrideWithValue(manager),
-      sshServiceProvider.overrideWithValue(ssh),
-      hostAgentFeaturesProvider.overrideWith(
-        (_, _) => Stream.value(const HostAgentFeatures()),
-      ),
-      hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-        launchPreferences,
-      ),
-    ],
-    child: MaterialApp(
-      home: AgentChatScreen(
-        hostId: key.hostId,
-        providerId: key.providerId,
-        bridgeId: key.bridgeId,
-        acpSessionId: key.acpSessionId,
-        attachmentActionsBuilder: (_, _) =>
-            const AcpComposerAttachmentActions(),
-        connectOnMount: false,
-      ),
-    ),
-  );
-}
+Widget _chat(FakeAcpSessionManager manager) =>
+    agentChatApp(manager, connected: true, media: null);
 
-/// Registers tests from acp_writer_lease_banner_test.dart.
 void registerWidgetAcpWriterLeaseBannerTests() {
   group('acp_writer_lease_banner', () {
     setUpAll(() => FluttyTheme.debugUseSystemFonts = true);
@@ -366,9 +324,7 @@ void registerWidgetAcpWriterLeaseBannerTests() {
     testWidgets('with large text on a phone the button moves under the text', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(390, 844));
       await tester.pumpWidget(
         MediaQuery.withClampedTextScaling(
           minScaleFactor: 2,

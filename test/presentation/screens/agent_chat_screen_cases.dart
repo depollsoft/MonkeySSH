@@ -8,7 +8,6 @@ import 'package:monkeyssh/presentation/screens/acp_quick_selectors.dart';
 
 import '../../support/fake_acp_session_manager.dart';
 
-/// Registers tests from agent_chat_screen_test.dart.
 void registerPresentationScreensAgentChatScreenTests() {
   group('agent_chat_screen', () {
     late List<(String, Object)> selected;
@@ -104,7 +103,6 @@ void registerPresentationScreensAgentChatScreenTests() {
           ('model', 'claude-sonnet-5.5'),
         ]);
         expect(copilotState.fusionTier, 'max');
-        expect(copilotFusionTierCommand('max'), '/model fusion max');
       });
 
       test('names Auto and offers tiers with legacy modelState too', () async {

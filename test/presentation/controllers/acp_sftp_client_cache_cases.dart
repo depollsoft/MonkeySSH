@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:dartssh2/dartssh2.dart';
@@ -11,7 +9,6 @@ class _FakeSftpClient extends Fake implements SftpClient {
   final int id;
 }
 
-/// Registers tests from acp_sftp_client_cache_test.dart.
 void registerPresentationControllersAcpSftpClientCacheTests() {
   group('acp_sftp_client_cache', () {
     group('AcpSftpClientCache', () {

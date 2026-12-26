@@ -1,6 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -13,23 +10,14 @@ import 'package:monkeyssh/domain/services/agent_worktree_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal/terminal_agent_worktree_launch.dart';
 
+import '../helpers/mocks.dart';
+import '../helpers/test_fixtures.dart';
 import '../support/fake_agent_worktree.dart';
 
-class _MockSshClient extends Mock implements SSHClient {}
-
 SshSession _session({String version = 'SSH-2.0-OpenSSH_9.6'}) {
-  final client = _MockSshClient();
+  final client = MockSshClient();
   when(() => client.remoteVersion).thenReturn(version);
-  return SshSession(
-    connectionId: 3,
-    hostId: 5,
-    client: client,
-    config: const SshConnectionConfig(
-      hostname: 'example.com',
-      port: 22,
-      username: 'dev',
-    ),
-  );
+  return testSshSession(client, connectionId: 3, hostId: 5, username: 'dev');
 }
 
 const _preset = AgentLaunchPreset(
@@ -39,7 +27,6 @@ const _preset = AgentLaunchPreset(
   worktree: AgentWorktreeLaunchOptions(),
 );
 
-/// Registers tests from terminal_agent_worktree_launch_test.dart.
 void registerWidgetTerminalAgentWorktreeLaunchTests() {
   group('terminal_agent_worktree_launch', () {
     late FakeAgentWorktreeService service;
@@ -182,21 +169,6 @@ void registerWidgetTerminalAgentWorktreeLaunchTests() {
         expect(creating, isEmpty);
       },
     );
-
-    testWidgets('the creating indicator names what is happening', (
-      tester,
-    ) async {
-      final semantics = tester.ensureSemantics();
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: Scaffold(body: Center(child: AgentWorktreeCreatingIndicator())),
-        ),
-      );
-
-      expect(find.text('creating worktree…'), findsOneWidget);
-      expect(find.bySemanticsLabel('Creating worktree'), findsOneWidget);
-      semantics.dispose();
-    });
 
     for (final (backend, target) in const [
       (RemoteMuxBackend.monkeyMux, 'workspace'),

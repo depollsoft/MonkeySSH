@@ -17,7 +17,6 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/connection_attention.dart';
-import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
@@ -68,14 +67,6 @@ class _DelayedTheme extends TerminalThemeService {
     restoring = true;
     return result.future;
   }
-}
-
-class _Auth extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unlocked;
-
-  AuthState get current => state;
-  set current(AuthState value) => state = value;
 }
 
 class _Sessions extends TestActiveSessionsNotifier {
@@ -260,7 +251,7 @@ void main() {
   late _Terminal first;
   late _Terminal second;
   late FakeAcpSessionManager manager;
-  late _Auth auth;
+  late TestAuthStateNotifier auth;
   late _Sessions sessions;
   late ProviderContainer container;
   late StreamController<MonkeyMuxSessionWindowState> changes;
@@ -275,7 +266,7 @@ void main() {
     AcpSessionManager? chatManager,
   }) {
     sessions = _Sessions(initialSessions ?? (cold ? [] : [first, second]));
-    auth = _Auth();
+    auth = TestAuthStateNotifier();
     return ProviderContainer.test(
       overrides: [
         databaseProvider.overrideWithValue(db),
@@ -389,6 +380,24 @@ void main() {
     container
         .read(lastSessionProvider.notifier)
         .remember(host, first, serverId: 'daemon');
+  }
+
+  /// Records [chat] as recent and remembers it as where the user left off.
+  Future<void> rememberChat(AcpRecentSessionRef chat) async {
+    await container.read(acpRecentSessionsServiceProvider).record(chat);
+    container
+        .read(lastSessionProvider.notifier)
+        .remember(host, first, chat: chat.key);
+  }
+
+  /// Taps Continue and leaves it waiting to hear whether [first] still lives.
+  Future<void> startProbedContinue(WidgetTester tester) async {
+    container.read(lastSessionProvider.notifier).remember(host, first);
+    sessions.probe = Completer<void>();
+    await pumpHome(tester);
+    await tester.tap(find.text(_title));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
   }
 
   testWidgets(
@@ -599,11 +608,8 @@ void main() {
           ],
         );
         manager.emit(both);
-        await container.read(acpRecentSessionsServiceProvider).record(recent);
         first.activeNativeAcpSessionKey = parent;
-        container
-            .read(lastSessionProvider.notifier)
-            .remember(host, first, chat: parent);
+        await rememberChat(recent);
         await pumpHome(tester);
 
         // A controller can disappear and return during a replacement.
@@ -640,14 +646,11 @@ void main() {
     'closed chat cannot fall through to another session or its terminal',
     (tester) async {
       final recent = _chat();
-      await container.read(acpRecentSessionsServiceProvider).record(recent);
       manager.emit(
         AcpSessionManagerState(sessions: [fakeAcpSession(key: recent.key)]),
       );
       first.activeNativeAcpSessionKey = recent.key;
-      container
-          .read(lastSessionProvider.notifier)
-          .remember(host, first, chat: recent.key);
+      await rememberChat(recent);
       await pumpTile(tester);
       expect(find.text(_title), findsOneWidget);
       manager.emit(
@@ -759,10 +762,7 @@ void main() {
           ),
         );
       first.activeNativeAcpSessionKey = selected.key;
-      await container.read(acpRecentSessionsServiceProvider).record(selected);
-      container
-          .read(lastSessionProvider.notifier)
-          .remember(host, first, chat: selected.key);
+      await rememberChat(selected);
       await pumpHome(tester);
       await tester.tap(find.text(_title));
       await tester.pump();
@@ -831,12 +831,7 @@ void main() {
   testWidgets('locking during a liveness check prevents any shell handoff', (
     tester,
   ) async {
-    container.read(lastSessionProvider.notifier).remember(host, first);
-    sessions.probe = Completer<void>();
-    await pumpHome(tester);
-    await tester.tap(find.text(_title));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
+    await startProbedContinue(tester);
     auth.current = AuthState.locked;
     sessions.probe!.complete();
     await tester.pump();
@@ -953,12 +948,7 @@ void main() {
   testWidgets('Cancel during the probe never cancels another host attempt', (
     tester,
   ) async {
-    container.read(lastSessionProvider.notifier).remember(host, first);
-    sessions.probe = Completer<void>();
-    await pumpHome(tester);
-    await tester.tap(find.text(_title));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
+    await startProbedContinue(tester);
     expect(find.text('resuming…'), findsOneWidget);
     await tester.tap(find.text('Cancel'));
     sessions.probe!.complete();
@@ -971,12 +961,7 @@ void main() {
   testWidgets('a covered continuation leaves when it becomes current again', (
     tester,
   ) async {
-    container.read(lastSessionProvider.notifier).remember(host, first);
-    sessions.probe = Completer<void>();
-    await pumpHome(tester);
-    await tester.tap(find.text(_title));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
+    await startProbedContinue(tester);
     final navigator = Navigator.of(tester.element(find.byType(TerminalScreen)));
     unawaited(
       navigator.push<void>(
@@ -997,19 +982,12 @@ void main() {
     manager
       ..recents = [selected]
       ..remoteBridges = [
-        MonkeyMuxAcpBridgeMetadata(
-          id: selected.bridgeId,
+        fakeAcpBridgeMetadata(
+          selected.bridgeId,
           provider: 'Codex',
           providerId: selected.providerId,
           sessionId: latest ?? selected.acpSessionId,
-          commandHash: 'hash',
-          state: MonkeyMuxAcpProviderState.running,
-          clientCount: 0,
-          pendingRequestCount: 0,
-          inFlightTurnCount: 0,
           lastActivity: DateTime(2026),
-          startedAt: DateTime(2026),
-          nextSequence: 1,
         ),
       ]
       ..reconnectSessionResult = AcpSessionLaunchStarted(selected.key)
@@ -1020,10 +998,7 @@ void main() {
     'a permanent cold chat failure clears the target without launching a sibling',
     (tester) async {
       final selected = _chat();
-      await container.read(acpRecentSessionsServiceProvider).record(selected);
-      container
-          .read(lastSessionProvider.notifier)
-          .remember(host, first, chat: selected.key);
+      await rememberChat(selected);
       await tester.pump();
       prepareRemoteChat(selected, latest: 'fork');
       manager.reconnectSessionResult = AcpSessionLaunchFailed(
@@ -1155,10 +1130,7 @@ void main() {
     testWidgets('Continue chat handoff ($loss)', (tester) async {
       final reachesChat = loss == 'after mount' || loss == 'on first frame';
       final selected = _chat();
-      await container.read(acpRecentSessionsServiceProvider).record(selected);
-      container
-          .read(lastSessionProvider.notifier)
-          .remember(host, first, chat: selected.key);
+      await rememberChat(selected);
       await tester.pump();
       prepareRemoteChat(selected, latest: 'fork');
       final theme = _DelayedTheme(settings);
@@ -1300,10 +1272,7 @@ void main() {
       'cold chat only releases the verified connection (cancel=$cancel)',
       (tester) async {
         final selected = _chat();
-        await container.read(acpRecentSessionsServiceProvider).record(selected);
-        container
-            .read(lastSessionProvider.notifier)
-            .remember(host, first, chat: selected.key);
+        await rememberChat(selected);
         await tester.pump();
         prepareRemoteChat(selected);
         container = makeContainer(cold: true);
@@ -1754,34 +1723,51 @@ void main() {
     },
   );
 
-  testWidgets('a terminal switched during theme restore is not revealed', (
-    tester,
-  ) async {
+  /// Continues from a cold start into the first of [windows] and stops while
+  /// the terminal restores its theme. The connection is new, or [adopted] from
+  /// the ones restored at launch.
+  Future<({MockMonkeyMuxService mux, _Terminal remote, _DelayedTheme theme})>
+  holdThemeRestore(
+    WidgetTester tester,
+    List<TmuxWindow> windows, {
+    bool adopted = false,
+  }) async {
     rememberWindow();
     await tester.pump();
     final mux = MockMonkeyMuxService();
     final installer = _Installer();
     final theme = _DelayedTheme(settings);
+    final remote = _Terminal(host, 19, cold: true, isAutoRestored: adopted)
+      ..terminalThemeLightId = 'delayed'
+      ..terminalThemeDarkId = 'delayed';
+    stubColdAttach(mux, installer, remote);
+    stubMux(mux, remote, windows);
     container = makeContainer(
       cold: true,
       mux: mux,
       installer: installer,
       theme: theme,
+      initialSessions: adopted ? [remote] : null,
     );
-    final remote = _Terminal(host, 19, cold: true)
-      ..terminalThemeLightId = 'delayed'
-      ..terminalThemeDarkId = 'delayed';
-    sessions.nextConnection = remote;
-    stubColdAttach(mux, installer, remote);
-    const target = TmuxWindow(index: 1, id: '@2', name: '', isActive: true);
-    const other = TmuxWindow(index: 2, id: '@3', name: '', isActive: false);
-    stubMux(mux, remote, [target, other]);
+    if (!adopted) sessions.nextConnection = remote;
     await pumpHome(tester);
     await tester.tap(find.text(_title));
     for (var i = 0; i < 12 && !theme.restoring; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
     expect(theme.restoring, isTrue);
+    return (mux: mux, remote: remote, theme: theme);
+  }
+
+  testWidgets('a terminal switched during theme restore is not revealed', (
+    tester,
+  ) async {
+    const target = TmuxWindow(index: 1, id: '@2', name: '', isActive: true);
+    const other = TmuxWindow(index: 2, id: '@3', name: '', isActive: false);
+    final (:mux, :remote, :theme) = await holdThemeRestore(tester, [
+      target,
+      other,
+    ]);
     when(() => mux.refreshWindows(remote, _workspace)).thenAnswer(
       (_) async => [
         target.copyWith(isActive: false),
@@ -1803,31 +1789,9 @@ void main() {
   testWidgets('closing the window during theme restore aborts the handoff', (
     tester,
   ) async {
-    rememberWindow();
-    await tester.pump();
-    final mux = MockMonkeyMuxService();
-    final installer = _Installer();
-    final theme = _DelayedTheme(settings);
-    container = makeContainer(
-      cold: true,
-      mux: mux,
-      installer: installer,
-      theme: theme,
-    );
-    final remote = _Terminal(host, 19, cold: true)
-      ..terminalThemeLightId = 'delayed'
-      ..terminalThemeDarkId = 'delayed';
-    sessions.nextConnection = remote;
-    stubColdAttach(mux, installer, remote);
-    stubMux(mux, remote, const [
+    final (:mux, :remote, :theme) = await holdThemeRestore(tester, const [
       TmuxWindow(index: 1, id: '@2', name: '', isActive: true),
     ]);
-    await pumpHome(tester);
-    await tester.tap(find.text(_title));
-    for (var i = 0; i < 12 && !theme.restoring; i++) {
-      await tester.pump(const Duration(milliseconds: 100));
-    }
-    expect(theme.restoring, isTrue);
     verify(() => mux.refreshWindows(remote, _workspace)).called(2);
     changes.add(
       MonkeyMuxSessionWindowState(
@@ -2140,31 +2104,12 @@ void main() {
   testWidgets(
     'cancelling Continue after terminal allocation disconnects the adopted session',
     (tester) async {
-      rememberWindow();
-      await tester.pump();
-      final mux = MockMonkeyMuxService();
-      final installer = _Installer();
-      final theme = _DelayedTheme(settings);
-      final restored = _Terminal(host, 23, cold: true, isAutoRestored: true)
-        ..terminalThemeLightId = 'delayed'
-        ..terminalThemeDarkId = 'delayed';
-      stubColdAttach(mux, installer, restored);
       const target = TmuxWindow(index: 1, id: '@2', name: '', isActive: true);
       const other = TmuxWindow(index: 2, id: '@3', name: '', isActive: false);
-      stubMux(mux, restored, [target, other]);
-      container = makeContainer(
-        cold: true,
-        mux: mux,
-        installer: installer,
-        theme: theme,
-        initialSessions: [restored],
-      );
-      await pumpHome(tester);
-      await tester.tap(find.text(_title));
-      for (var i = 0; i < 12 && !theme.restoring; i++) {
-        await tester.pump(const Duration(milliseconds: 100));
-      }
-      expect(theme.restoring, isTrue);
+      final (:mux, remote: restored, :theme) = await holdThemeRestore(tester, [
+        target,
+        other,
+      ], adopted: true);
       // Window switches away while theme restore is in flight, causing handoff
       // to abort after _openShell allocated terminal state on the adopted session.
       when(() => mux.refreshWindows(restored, _workspace)).thenAnswer(
@@ -2178,7 +2123,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
         expect(find.byType(MonkeyTerminalView), findsNothing);
       }
-      expect(sessions.disconnected, [23]);
+      expect(sessions.disconnected, [restored.connectionId]);
       expect(find.text(_title), findsOneWidget);
     },
   );

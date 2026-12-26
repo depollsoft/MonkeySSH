@@ -1,34 +1,20 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
-import 'package:monkeyssh/domain/models/acp_session_keys.dart';
-import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart' as p;
 import 'package:monkeyssh/presentation/models/acp_timeline_mapper.dart';
 
-AcpSessionState _stateForTool(AcpToolCallEntry entry) {
-  final now = DateTime.utc(2026, 3, 1, 12);
-  return AcpSessionState(
-    key: AcpSessionKey.of(
-      hostId: 1,
-      providerId: 'claude',
-      bridgeId: 'bridge',
-      acpSessionId: 'session',
-    ),
-    providerLabel: 'Claude',
-    cwd: '/workspace',
-    status: AcpConnectionStatus.ready,
-    createdAt: now,
-    lastActivityAt: now,
-    timeline: AcpTimeline(entries: [entry]),
-  );
-}
+import '../../support/fake_acp_session_manager.dart';
 
 p.AcpToolCall _mapOne(AcpToolCallEntry entry) =>
-    (mapAcpSessionTimeline(_stateForTool(entry)).single as p.AcpToolCallEntry)
+    (mapAcpSessionTimeline(
+              fakeAcpSession(
+                cwd: '/workspace',
+                timeline: AcpTimeline(entries: [entry]),
+              ),
+            ).single
+            as p.AcpToolCallEntry)
         .toolCall;
 
 void registerAcpToolPresentationMapperTests() {

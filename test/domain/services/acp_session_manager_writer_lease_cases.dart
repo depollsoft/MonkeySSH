@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:drift/native.dart';
@@ -150,8 +148,6 @@ class _Connector extends FakeAcpBridgeConnector {
   };
 }
 
-Future<void> _pump() => pumpAcpEventLoop();
-
 List<String> _timelineTexts(AcpSessionState state) => [
   for (final entry in state.timeline.entries)
     if (entry is AcpMessageEntry)
@@ -159,7 +155,6 @@ List<String> _timelineTexts(AcpSessionState state) => [
         if (block is AcpTextContent) block.text,
 ];
 
-/// Registers tests from acp_session_manager_writer_lease_test.dart.
 void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
   group('acp_session_manager_writer_lease', () {
     late AppDatabase database;
@@ -201,6 +196,25 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
     AcpSessionState stateOf(AcpSessionKey key) =>
         manager.state.byKeyValue(key.value)!;
 
+    /// The bridge says that [writer] took the chat from this device.
+    void takenBy(AcpSessionKey key, MonkeyMuxAcpRemoteWriter writer) =>
+        connector.states.single.add(
+          MonkeyMuxAcpTransportState(
+            status: MonkeyMuxAcpTransportStatus.heldElsewhere,
+            bridgeId: key.bridgeId,
+            lastDeliveredSequence: 0,
+            writer: writer,
+          ),
+        );
+
+    final throwsUnsent = throwsA(
+      isA<AcpInputHeldElsewhereException>().having(
+        (error) => error.delivery,
+        'delivery',
+        AcpInputDelivery.notSent,
+      ),
+    );
+
     test('opening a chat another device holds shows it read-only', () async {
       connector.heldBy = ipad;
 
@@ -228,7 +242,7 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
             'content': {'type': 'text', 'text': 'kept'},
           },
         });
-        await _pump();
+        await pumpAcpEventLoop();
         expect(_timelineTexts(stateOf(first)), ['kept']);
         await manager.detachSession(
           first,
@@ -353,29 +367,20 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
     /// Starts a chat, sends one prompt the agent receives, then loses the
     /// input to an iPhone.
     Future<AcpSessionKey> loseLeaseAfterOnePrompt() async {
-      final started = (await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/repo',
-      )) as AcpSessionLaunchStarted;
-      final key = started.key;
+      final key = await startAcpTestSession(manager);
       connector.promptDeliveries[key.acpSessionId] = AcpInputDelivery.delivered;
       final sent = manager.prompt(key, const [AcpTextContent('kept')]);
       unawaited(sent.then<void>((_) {}, onError: (Object _) {}));
-      await _pump();
-      connector.states.single.add(
-        MonkeyMuxAcpTransportState(
-          status: MonkeyMuxAcpTransportStatus.heldElsewhere,
-          bridgeId: key.bridgeId,
-          lastDeliveredSequence: 0,
-          writer: MonkeyMuxAcpRemoteWriter(
-            label: 'iPhone',
-            lastActiveAt: DateTime(2026, 10, 9, 12),
-            leaseLost: true,
-          ),
+      await pumpAcpEventLoop();
+      takenBy(
+        key,
+        MonkeyMuxAcpRemoteWriter(
+          label: 'iPhone',
+          lastActiveAt: DateTime(2026, 10, 9, 12),
+          leaseLost: true,
         ),
       );
-      await _pump();
+      await pumpAcpEventLoop();
       return key;
     }
 
@@ -398,13 +403,7 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
         // still hands over the prompt.
         await expectLater(
           manager.prompt(key, const [AcpTextContent('late')]),
-          throwsA(
-            isA<AcpInputHeldElsewhereException>().having(
-              (error) => error.delivery,
-              'delivery',
-              AcpInputDelivery.notSent,
-            ),
-          ),
+          throwsUnsent,
         );
         expect(_timelineTexts(stateOf(key)), ['kept']);
       },
@@ -473,31 +472,7 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
     test(
       'a device that lost the chat keeps its transcript on return',
       () async {
-        final started = (await manager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        )) as AcpSessionLaunchStarted;
-        final key = started.key;
-        connector.promptDeliveries[key.acpSessionId] =
-            AcpInputDelivery.delivered;
-        final sent = manager.prompt(key, const [AcpTextContent('kept')]);
-        unawaited(sent.then<void>((_) {}, onError: (Object _) {}));
-        await _pump();
-        final iphone = MonkeyMuxAcpRemoteWriter(
-          label: 'iPhone',
-          lastActiveAt: DateTime(2026, 10, 9, 12),
-          leaseLost: true,
-        );
-        connector.states.single.add(
-          MonkeyMuxAcpTransportState(
-            status: MonkeyMuxAcpTransportStatus.heldElsewhere,
-            bridgeId: key.bridgeId,
-            lastDeliveredSequence: 0,
-            writer: iphone,
-          ),
-        );
-        await _pump();
+        final key = await loseLeaseAfterOnePrompt();
         connector.heldBy = MonkeyMuxAcpRemoteWriter(
           label: 'iPhone',
           lastActiveAt: DateTime(2026, 10, 9, 12, 30),
@@ -536,12 +511,7 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
     test(
       'reopening a detached chat another device took stays read-only',
       () async {
-        final started = (await manager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        )) as AcpSessionLaunchStarted;
-        final key = started.key;
+        final key = await startAcpTestSession(manager);
         await manager.detachSession(key);
         connector.heldBy = ipad;
 
@@ -559,14 +529,7 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
         expect(held.status, AcpConnectionStatus.detached);
         expect(held.error, isNull);
 
-        final back = await manager.reconnectSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          bridgeId: key.bridgeId,
-          acpSessionId: key.acpSessionId,
-          cwd: '/repo',
-          takeOver: true,
-        );
+        final back = await takeBack(key);
         expect(back, isA<AcpSessionLaunchStarted>());
         expect(stateOf(key).status, AcpConnectionStatus.ready);
         expect(connector.takeOvers, [false, false, true]);
@@ -576,38 +539,17 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
     test(
       'a prompt the bridge dropped leaves the transcript and returns',
       () async {
-        final started = (await manager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        )) as AcpSessionLaunchStarted;
-        final key = started.key;
+        final key = await startAcpTestSession(manager);
         // Sent during the takeover round trip: the bridge already dropped it.
         connector.promptDeliveries[key.acpSessionId] = AcpInputDelivery.notSent;
         final sent = manager.prompt(key, const [AcpTextContent('late')]);
-        final sentError = expectLater(
-          sent,
-          throwsA(
-            isA<AcpInputHeldElsewhereException>().having(
-              (error) => error.delivery,
-              'delivery',
-              AcpInputDelivery.notSent,
-            ),
-          ),
-        );
-        await _pump();
+        final sentError = expectLater(sent, throwsUnsent);
+        await pumpAcpEventLoop();
         expect(_timelineTexts(stateOf(key)), ['late']);
 
-        connector.states.single.add(
-          MonkeyMuxAcpTransportState(
-            status: MonkeyMuxAcpTransportStatus.heldElsewhere,
-            bridgeId: key.bridgeId,
-            lastDeliveredSequence: 0,
-            writer: ipad,
-          ),
-        );
+        takenBy(key, ipad);
         await sentError;
-        await _pump();
+        await pumpAcpEventLoop();
 
         expect(_timelineTexts(stateOf(key)), isEmpty);
       },
@@ -616,38 +558,17 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
     test(
       'a prompt whose write never started when the lease moved returns unsent',
       () async {
-        final started = (await manager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        )) as AcpSessionLaunchStarted;
-        final key = started.key;
+        final key = await startAcpTestSession(manager);
         connector.agents.single.stallPromptWrites = true;
         // The transport cannot vouch for a prompt it was never handed.
         connector.promptDeliveries[key.acpSessionId] = AcpInputDelivery.unknown;
         final sent = manager.prompt(key, const [AcpTextContent('stalled')]);
-        final sentError = expectLater(
-          sent,
-          throwsA(
-            isA<AcpInputHeldElsewhereException>().having(
-              (error) => error.delivery,
-              'delivery',
-              AcpInputDelivery.notSent,
-            ),
-          ),
-        );
-        await _pump();
+        final sentError = expectLater(sent, throwsUnsent);
+        await pumpAcpEventLoop();
 
-        connector.states.single.add(
-          MonkeyMuxAcpTransportState(
-            status: MonkeyMuxAcpTransportStatus.heldElsewhere,
-            bridgeId: key.bridgeId,
-            lastDeliveredSequence: 0,
-            writer: ipad,
-          ),
-        );
+        takenBy(key, ipad);
         await sentError;
-        await _pump();
+        await pumpAcpEventLoop();
 
         final state = stateOf(key);
         expect(state.remoteWriter, ipad);
@@ -660,12 +581,7 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
     test(
       'losing the lease makes the chat read-only and returns unsent prompts',
       () async {
-        final started = (await manager.startNewSession(
-          hostId: 1,
-          providerId: AcpBuiltinProviderIds.copilotCli,
-          cwd: '/repo',
-        )) as AcpSessionLaunchStarted;
-        final key = started.key;
+        final key = await startAcpTestSession(manager);
         final agent = connector.agents.single;
         connector.promptDeliveries[key.acpSessionId] =
             AcpInputDelivery.delivered;
@@ -691,14 +607,14 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
             ),
           ),
         );
-        await _pump();
+        await pumpAcpEventLoop();
         expect(agent.heldPromptIds, hasLength(1));
         agent.requestPermission(
           key.acpSessionId,
           id: 'permission-1',
           toolCallId: 'tool-1',
         );
-        await _pump();
+        await pumpAcpEventLoop();
         expect(stateOf(key).pendingPermissions, hasLength(1));
         final methodsBefore = List<String>.of(agent.methods);
 
@@ -707,17 +623,10 @@ void registerDomainServicesAcpSessionManagerWriterLeaseTests() {
           lastActiveAt: DateTime(2026, 10, 9, 12),
           leaseLost: true,
         );
-        connector.states.single.add(
-          MonkeyMuxAcpTransportState(
-            status: MonkeyMuxAcpTransportStatus.heldElsewhere,
-            bridgeId: key.bridgeId,
-            lastDeliveredSequence: 3,
-            writer: iphone,
-          ),
-        );
+        takenBy(key, iphone);
         await deliveredError;
         await queuedError;
-        await _pump();
+        await pumpAcpEventLoop();
 
         final state = stateOf(key);
         expect(state.remoteWriter, iphone);

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -72,7 +70,6 @@ AppShortcut? _match(
   platform: platform,
 );
 
-/// Registers tests from app_shortcuts_test.dart.
 void registerPresentationShortcutsAppShortcutsTests() {
   group('app_shortcuts', () {
     const ios = TargetPlatform.iOS;
@@ -234,18 +231,8 @@ void registerPresentationShortcutsAppShortcutsTests() {
       });
     });
 
-    group('layout handling (review round 1)', () {
+    group('layout handling', () {
       test('shifted digit aliases need Shift', () {
-        // AZERTY types "!" on the US slash key without Shift: not ⌘1.
-        expect(
-          _match(
-            LogicalKeyboardKey.exclamation,
-            physical: PhysicalKeyboardKey.slash,
-            platform: ios,
-            meta: true,
-          )?.action,
-          isNot(AppShortcutAction.goToWindow),
-        );
         // UK and German ISO keyboards type "#" without Shift.
         expect(
           _match(

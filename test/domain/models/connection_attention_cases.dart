@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -46,7 +44,6 @@ AcpPendingPermission permission(DateTime requestedAt) => AcpPendingPermission(
   requestedAt: requestedAt,
 );
 
-/// Registers tests from connection_attention_test.dart.
 void registerDomainModelsConnectionAttentionTests() {
   group('connection_attention', () {
     group('acpSessionWaitingReason', () {

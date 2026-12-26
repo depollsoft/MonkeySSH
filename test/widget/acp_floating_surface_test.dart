@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:math' as math;
 
 import 'package:flutter/rendering.dart';
@@ -175,23 +173,38 @@ void main() {
     // The dock's cards hold text buttons in the theme's accent, such as
     // Reopen on a form the user closed.
     testWidgets("keeps a text button's accent legible", (tester) async {
-      for (final (name, theme) in _themes()) {
-        await tester.pumpWidget(
-          _harness(
-            AcpFloatingSurface(
-              surfaceKey: _surfaceKey,
-              child: TextButton(onPressed: () {}, child: const Text('Reopen')),
+      final themes = _themes();
+      // Every theme in one tree, each mounted fresh, so nothing animates.
+      await tester.pumpWidget(
+        _harness(
+          SingleChildScrollView(
+            child: Column(
+              children: [
+                for (final (index, (_, theme)) in themes.indexed)
+                  Theme(
+                    data: theme,
+                    child: AcpFloatingSurface(
+                      surfaceKey: ValueKey(index),
+                      child: TextButton(
+                        onPressed: () {},
+                        child: const Text('Reopen'),
+                      ),
+                    ),
+                  ),
+              ],
             ),
-            theme: theme,
           ),
-        );
-        await tester.pumpAndSettle();
+        ),
+      );
 
+      for (final (index, (name, theme)) in themes.indexed) {
+        final surface = find.byKey(ValueKey(index));
         final fill =
-            (tester.widget<DecoratedBox>(find.byKey(_surfaceKey)).decoration
-                    as BoxDecoration)
+            (tester.widget<DecoratedBox>(surface).decoration as BoxDecoration)
                 .color!;
-        final label = tester.renderObject<RenderParagraph>(find.text('Reopen'));
+        final label = tester.renderObject<RenderParagraph>(
+          find.descendant(of: surface, matching: find.text('Reopen')),
+        );
         final ink = label.text.style!.color!;
         expect(
           _contrastOn(ink, fill),

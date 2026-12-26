@@ -7,6 +7,8 @@ import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/domain/services/shell_completion_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
+import '../../helpers/test_directory.dart';
+
 /// Decodes a UTF-16LE `-EncodedCommand` payload back to its script text.
 String _decodeUtf16le(String base64Text) {
   final bytes = base64.decode(base64Text);
@@ -17,7 +19,6 @@ String _decodeUtf16le(String base64Text) {
   return buffer.toString();
 }
 
-/// Registers tests from windows_remote_powershell_test.dart.
 void registerDomainServicesWindowsRemotePowershellTests() {
   group('windows_remote_powershell', () {
     group('encodePowerShellCommand', () {
@@ -123,10 +124,7 @@ void registerDomainServicesWindowsRemotePowershellTests() {
       test(
         'Windows output is plain text and retains errors, large=$large',
         () async {
-          final root = await Directory.systemTemp.createTemp(
-            'powershell-output-',
-          );
-          addTearDown(() => root.delete(recursive: true));
+          final root = createTestDirectory('powershell-output-');
           // No user profiles or real installers: exercise small and large scripts
           // with the same progress, success, PowerShell error and native error streams.
           final script =
@@ -386,10 +384,7 @@ exit 7;
       test(
         'Codex Windows CODEX_HOME rollout and session_index scripts execute in PowerShell',
         () async {
-          final temp = await Directory.systemTemp.createTemp(
-            'codex windows home ',
-          );
-          addTearDown(() => temp.delete(recursive: true));
+          final temp = createTestDirectory('codex windows home ');
           // Resolve symlinks and Windows 8.3 short paths (e.g. RUNNER~1) so
           // PowerShell's expanded FullName matches the Dart File paths.
           final tempPath = await temp.resolveSymbolicLinks();
@@ -559,12 +554,12 @@ exit 7;
       });
 
       test('reads head and tail lines within the byte ceiling', () async {
-        final root = await Directory.systemTemp.createTemp('windows-snapshot-');
-        addTearDown(() => root.delete(recursive: true));
+        final root = createTestDirectory('windows-snapshot-');
         final ceiling = snapshotSegmentMaxBytes(1, withTail: true);
         final file = File('${root.path}/s.jsonl')
           ..writeAsStringSync('a\nb\nc\n${'x' * (ceiling * 2)}\nd\ne\n');
-        Future<List<String>?> read(int maxLines, int tailLines) async {
+        // One PowerShell process runs every read, one output line for each.
+        Future<List<List<String>>?> read(List<(int, int)> limits) async {
           final ProcessResult result;
           try {
             result = await Process.run(
@@ -573,34 +568,38 @@ exit 7;
                 '-NoProfile',
                 '-NonInteractive',
                 '-Command',
-                windowsFileSnapshotScript(
-                  [file.path],
-                  maxLines: maxLines,
-                  tailLines: tailLines,
-                ),
+                [
+                  for (final (maxLines, tailLines) in limits)
+                    windowsFileSnapshotScript(
+                      [file.path],
+                      maxLines: maxLines,
+                      tailLines: tailLines,
+                    ),
+                ].join(),
               ],
             );
           } on ProcessException {
             return null;
           }
-          final line = (result.stdout as String)
-              .split('\n')
-              .firstWhere((line) => line.contains('\x1f'));
           return [
-            for (final field in line.trim().split('\x1f').skip(1))
-              utf8.decode(base64Decode(field)),
+            for (final line in (result.stdout as String).split('\n'))
+              if (line.contains('\x1f'))
+                [
+                  for (final field in line.trim().split('\x1f').skip(1))
+                    utf8.decode(base64Decode(field)),
+                ],
           ];
         }
 
-        final small = await read(2, 2);
-        if (small == null) {
+        final reads = await read([(2, 2), (10, 3)]);
+        if (reads == null) {
           markTestSkipped('PowerShell is required to run the snapshot script');
           return;
         }
+        final [small, capped] = reads;
         expect(small, ['a\nb\n', 'd\ne\n']);
         // Both reads stop at the ceiling inside the long record, which the
         // parser then drops as a partial boundary record.
-        final capped = (await read(10, 3))!;
         expect(capped.map((field) => field.length), [ceiling, ceiling]);
         expect(capped.first, startsWith('a\nb\nc\nxxx'));
         expect(capped.last, endsWith('xxx\nd\ne\n'));

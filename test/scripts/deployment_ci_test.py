@@ -620,43 +620,33 @@ const github = {
 });
 """
         for wf_name, script, output_key in cases:
-            # All jobs skipped (e.g. unrelated label): skip cleanly.
-            with self.subTest(workflow=wf_name, case='all_skipped'):
-                skipped_jobs = [
+            for case, jobs, skips_cleanly in [
+                # An unrelated label skips every job.
+                ('all_skipped', [
                     {'name': 'Compute Version', 'conclusion': 'skipped'},
                     {'name': 'Build Android Preview', 'conclusion': 'skipped'},
-                ]
-                proc = subprocess.run(
-                    ['node', '-e', harness, json.dumps(script), json.dumps(skipped_jobs)],
-                    capture_output=True, text=True, check=True,
-                )
-                result = json.loads(proc.stdout)
-                self.assertEqual(result['failed'], [])
-                self.assertEqual(result['outputs'].get(output_key), 'false')
-                self.assertTrue(result['notices'])
-
-            # Build ran without producing an AAB: must still fail.
-            with self.subTest(workflow=wf_name, case='ran_missing_artifact'):
-                ran_jobs = [
+                ], True),
+                # A build that ran without producing an AAB must still fail.
+                ('ran_missing_artifact', [
                     {'name': 'Compute Version', 'conclusion': 'success'},
                     {'name': 'Build Android Preview / Build & Deploy Android (private)', 'conclusion': 'success'},
-                ]
-                proc = subprocess.run(
-                    ['node', '-e', harness, json.dumps(script), json.dumps(ran_jobs)],
-                    capture_output=True, text=True, check=True,
-                )
-                result = json.loads(proc.stdout)
-                self.assertEqual(len(result['failed']), 1)
-                self.assertNotEqual(result['outputs'].get(output_key), 'true')
-
-            # Empty job list: fail closed rather than silently skipping.
-            with self.subTest(workflow=wf_name, case='empty_jobs'):
-                proc = subprocess.run(
-                    ['node', '-e', harness, json.dumps(script), json.dumps([])],
-                    capture_output=True, text=True, check=True,
-                )
-                result = json.loads(proc.stdout)
-                self.assertEqual(len(result['failed']), 1)
+                ], False),
+                # Without a job list, fail closed rather than silently skipping.
+                ('empty_jobs', [], False),
+            ]:
+                with self.subTest(workflow=wf_name, case=case):
+                    proc = subprocess.run(
+                        ['node', '-e', harness, json.dumps(script), json.dumps(jobs)],
+                        capture_output=True, text=True, check=True,
+                    )
+                    result = json.loads(proc.stdout)
+                    if skips_cleanly:
+                        self.assertEqual(result['failed'], [])
+                        self.assertEqual(result['outputs'].get(output_key), 'false')
+                        self.assertTrue(result['notices'])
+                    else:
+                        self.assertEqual(len(result['failed']), 1)
+                        self.assertNotEqual(result['outputs'].get(output_key), 'true')
 
     def test_distribution_uses_workflow_identity_instead_of_custom_run_title(self):
         jobs = self.workflows['firebase-distribution.yml']['jobs']

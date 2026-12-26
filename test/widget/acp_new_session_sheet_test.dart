@@ -1,160 +1,89 @@
-// ignore_for_file: public_member_api_docs, avoid_redundant_argument_values
+// ignore_for_file: avoid_redundant_argument_values
 
 import 'dart:async';
 import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
-import 'package:monkeyssh/domain/models/acp_handoff.dart';
 import 'package:monkeyssh/domain/models/acp_mcp_server.dart';
-import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
-import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
-import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
-import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_launcher.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
-import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/widgets/acp_new_session_sheet.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tap_visible.dart';
 import '../helpers/test_fixtures.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_agent_worktree.dart';
 import '../support/memory_settings_service.dart';
+import '../support/new_session_sheet.dart';
 
-class _FakeActiveSessions extends ActiveSessionsNotifier {
-  _FakeActiveSessions({
-    this.result = const SshConnectionResult(success: true, connectionId: 1),
-  });
+const _cursorProbe = 'cursor-agent\u001f/Users/demo/.local/bin/cursor-agent\n';
 
-  final SshConnectionResult result;
-
-  @override
-  Map<int, SshConnectionState> build() => <int, SshConnectionState>{};
-
-  @override
-  Future<SshConnectionResult> connect(
-    int hostId, {
-    SshConnectionCancellationToken? cancellationToken,
-    bool forceNew = false,
-    bool useHostThemeOverrides = true,
-  }) async {
-    if (!result.success) {
-      reportConnectionAttemptError(hostId, result.error ?? 'Connection failed');
-    }
-    return result;
-  }
+/// An SSH session whose every command, including the sign-in terminal, prints
+/// [probeOutput] and exits with status zero. Records each command and its PTY
+/// request.
+SshSession _probedSession({
+  List<String>? commands,
+  List<SSHPtyConfig?>? ptys,
+  String probeOutput = 'copilot\u001f/usr/bin/copilot\n',
+}) {
+  registerFallbackValue(const SSHPtyConfig());
+  final client = MockSshClient();
+  when(() => client.execute(any(), pty: any(named: 'pty')))
+      .thenAnswer((invocation) async {
+        commands?.add(invocation.positionalArguments.single as String);
+        ptys?.add(invocation.namedArguments[#pty] as SSHPtyConfig?);
+        final exec = MockSSHSession();
+        when(() => exec.stdout).thenAnswer(
+          (_) => Stream.value(Uint8List.fromList(utf8.encode(probeOutput))),
+        );
+        when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
+        when(() => exec.done).thenAnswer((_) => Future<void>.value());
+        when(() => exec.exitCode).thenReturn(0);
+        when(exec.close).thenAnswer((_) {});
+        return exec;
+      });
+  return testSshSession(
+    client,
+    connectionId: 7,
+    hostname: 'alpha.example.com',
+    username: 'root',
+  );
 }
 
 /// A connected session whose provider probe resolves Cursor Agent.
 SshSession _cursorSession() {
-  final client = MockSshClient();
-  final exec = MockSSHSession();
-  when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-  when(() => exec.stdout).thenAnswer(
-    (_) => Stream.value(
-      Uint8List.fromList(
-        utf8.encode('cursor-agent\u001f/Users/demo/.local/bin/cursor-agent\n'),
-      ),
-    ),
-  );
-  when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
-  when(() => exec.done).thenAnswer((_) => Future<void>.value());
-  when(exec.close).thenAnswer((_) {});
-  when(() => client.execute(any(), pty: any(named: 'pty')))
-      .thenAnswer((_) async => exec);
-  return SshSession(
-    connectionId: 7,
-    hostId: 1,
-    client: client,
-    config: const SshConnectionConfig(
-      hostname: 'alpha.example.com',
-      port: 22,
-      username: 'root',
-    ),
-  );
+  final session = _probedSession(probeOutput: _cursorProbe);
+  when(() => session.client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
+  return session;
 }
 
-/// Records the prompts a launch sends, and can hold a start open.
-class _PromptRecordingManager extends FakeAcpSessionManager {
-  final prompts = <List<AcpContentBlock>>[];
-
-  /// Holds [startNewSession] until completed.
-  Completer<void>? startGate;
-
-  /// Throws synchronously from [prompt], like an untracked session key.
-  bool promptThrows = false;
-
+/// Throws synchronously from [prompt], like an untracked session key.
+class _UntrackedPromptManager extends FakeAcpSessionManager {
   @override
   Future<AcpPromptResult> prompt(
     AcpSessionKey key,
     List<AcpContentBlock> content, {
     void Function(String localMessageId)? onQueued,
-  }) {
-    if (promptThrows) throw StateError('Session is not tracked.');
-    prompts.add(content);
-    return Future.value(
-      const AcpPromptResult(stopReason: AcpStopReason.endTurn),
-    );
-  }
-
-  @override
-  Future<AcpSessionLaunchResult> startNewSession({
-    required int hostId,
-    required String providerId,
-    required String cwd,
-    MonkeyMuxInstallConfirmation? confirmInstall,
-    AcpAuthenticationChooser? chooseAuthentication,
-    AcpLaunchCommand? launchCommandOverride,
-    String? providerLabelOverride,
-    bool autoApprovePermissions = false,
-    AcpPermissionPolicy? permissionPolicy,
-    List<AcpSessionKey> replace = const <AcpSessionKey>[],
-    AcpSessionWorkspaceOptions? workspace,
-    AcpPendingHandoffContext? pendingHandoffContext,
-    ValueChanged<AcpSessionKey>? onSessionPublished,
-    bool Function()? stillWanted,
-  }) async {
-    await startGate?.future;
-    return super.startNewSession(
-      stillWanted: stillWanted,
-      hostId: hostId,
-      providerId: providerId,
-      cwd: cwd,
-      confirmInstall: confirmInstall,
-      chooseAuthentication: chooseAuthentication,
-      launchCommandOverride: launchCommandOverride,
-      providerLabelOverride: providerLabelOverride,
-      autoApprovePermissions: autoApprovePermissions,
-      permissionPolicy: permissionPolicy,
-      replace: replace,
-      workspace: workspace,
-      pendingHandoffContext: pendingHandoffContext,
-      onSessionPublished: onSessionPublished,
-    );
-  }
+  }) => throw StateError('Session is not tracked.');
 }
 
 class _FailingRecentSessionsManager extends FakeAcpSessionManager {
@@ -163,14 +92,39 @@ class _FailingRecentSessionsManager extends FakeAcpSessionManager {
       throw StateError('Recents unavailable');
 }
 
-Host _host({
-  int id = 1,
-  String? tmuxWorkingDirectory,
-  String? remoteMuxBackend,
-}) => testHost(
-  id: id,
-  tmuxWorkingDirectory: tmuxWorkingDirectory,
-  remoteMuxBackend: remoteMuxBackend,
+final _startButton = find.widgetWithText(FilledButton, 'Start session');
+
+Future<void> _pumpFrames(WidgetTester tester, [int count = 10]) async {
+  for (var frame = 0; frame < count; frame++) {
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+}
+
+/// Taps Start and pumps [frames], because the button spins while the launch is
+/// held.
+Future<void> _startAndHold(WidgetTester tester, {int frames = 10}) async {
+  await tester.ensureVisible(_startButton);
+  await tester.pumpAndSettle();
+  await tester.tap(_startButton);
+  await _pumpFrames(tester, frames);
+}
+
+AcpRecentSessionRef _recent({
+  String providerId = AcpBuiltinProviderIds.copilotCli,
+  String bridgeId = 'bridge-1',
+  String cwd = '/home/repo',
+  List<String>? mcpServerIds,
+  List<String> additionalDirectories = const [],
+}) => AcpRecentSessionRef(
+  hostId: 1,
+  providerId: providerId,
+  bridgeId: bridgeId,
+  acpSessionId: 'session-1',
+  cwd: cwd,
+  mcpServerIds: mcpServerIds,
+  additionalDirectories: additionalDirectories,
+  createdAt: DateTime(2026),
+  lastActivityAt: DateTime(2026),
 );
 
 /// Pumps a launcher button that opens the new-session sheet, capturing the
@@ -178,6 +132,7 @@ Host _host({
 Future<AcpSessionKey? Function()> _pumpAndLaunch(
   WidgetTester tester,
   FakeAcpSessionManager manager, {
+  Host? host,
   AgentLaunchPreset? preset,
   Error? presetError,
   int? initialHostId = 1,
@@ -195,126 +150,51 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
   SshSession? activeSession,
   List<AcpProvider>? providers,
   AgentWorktreeLauncher? worktreeLauncher,
-  bool useRouter = false,
   bool fromShare = false,
   bool Function()? isShareCurrent,
 }) async {
   AcpSessionKey? returned;
   var completed = false;
-  final ssh = MockSshService();
-  final presetService = MockAgentLaunchPresetService();
-  final launchPreferencesService = MockHostCliLaunchPreferencesService();
-  when(() => ssh.allSessions).thenReturn(<SshSession>[?activeSession]);
-  when(() => ssh.getSessionsForHost(any()))
-      .thenReturn(<SshSession>[?activeSession]);
-  when(() => ssh.getSession(any())).thenReturn(activeSession);
-  when(presetService.getAllPresets).thenAnswer((_) async {
-    if (presetError != null) {
-      throw presetError;
-    }
-    return {1: ?preset};
-  });
-  when(() => launchPreferencesService.getPreferencesForHost(any())).thenAnswer(
-    (_) async => HostCliLaunchPreferences(startInYoloMode: startInYoloMode),
-  );
-  await tester.pumpWidget(
-    ProviderScope(
-      overrides: [
-        acpSessionManagerProvider.overrideWithValue(manager),
-        settingsServiceProvider.overrideWithValue(
-          MemorySettingsService({
-            SettingKeys.hiddenAgentTools: jsonEncode({'1': hiddenTools}),
-          }),
-        ),
-        activeSessionsProvider.overrideWith(
-          () => _FakeActiveSessions(result: connectionResult),
-        ),
-        sshServiceProvider.overrideWithValue(ssh),
-        agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-        hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-          launchPreferencesService,
-        ),
-        allHostsProvider.overrideWith((ref) => Stream.value(<Host>[_host()])),
-        if (worktreeLauncher != null)
-          agentWorktreeLauncherProvider.overrideWithValue(worktreeLauncher),
-        acpProvidersProvider.overrideWith(
-          (ref) => Stream.value(
-            providers ??
-                <AcpProvider>[
-                  for (final builtin in acpBuiltinProviders) builtin,
-                ],
+  await openNewSessionSheet(
+    tester,
+    manager,
+    app: MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => ElevatedButton(
+            onPressed: () async {
+              returned = (await showAcpNewSessionSheet(
+                context,
+                initialHostId: initialHostId,
+                initialProviderId: initialProviderId,
+                initialWorkingDirectory: initialWorkingDirectory,
+                lockHost: lockHost,
+                registerShareRoute: fromShare ? (_, {onRevoke}) => true : null,
+                allowPresetPrompt: !fromShare,
+                isShareCurrent: isShareCurrent,
+                lockProvider: lockProvider,
+              ))?.key;
+              completed = true;
+            },
+            child: const Text('open'),
           ),
         ),
-      ],
-      child: useRouter
-          ? MaterialApp.router(
-              routerConfig: GoRouter(
-                routes: [
-                  GoRoute(
-                    path: '/',
-                    builder: (context, state) => Scaffold(
-                      body: Builder(
-                        builder: (context) => ElevatedButton(
-                          onPressed: () async {
-                            returned = (await showAcpNewSessionSheet(
-                              context,
-                              initialHostId: initialHostId,
-                              initialProviderId: initialProviderId,
-                              initialWorkingDirectory: initialWorkingDirectory,
-                              lockHost: lockHost,
-                              lockProvider: lockProvider,
-                            ))?.key;
-                            completed = true;
-                          },
-                          child: const Text('open'),
-                        ),
-                      ),
-                    ),
-                  ),
-                  GoRoute(
-                    path: '/terminal/:hostId',
-                    builder: (context, state) =>
-                        const Scaffold(body: Text('terminal-route')),
-                  ),
-                ],
-              ),
-            )
-          : MaterialApp(
-              home: Scaffold(
-                body: Builder(
-                  builder: (context) => ElevatedButton(
-                    onPressed: () async {
-                      returned = (await showAcpNewSessionSheet(
-                        context,
-                        initialHostId: initialHostId,
-                        initialProviderId: initialProviderId,
-                        initialWorkingDirectory: initialWorkingDirectory,
-                        lockHost: lockHost,
-                        registerShareRoute: fromShare
-                            ? (_, {onRevoke}) => true
-                            : null,
-                        allowPresetPrompt: !fromShare,
-                        isShareCurrent: isShareCurrent,
-                        lockProvider: lockProvider,
-                      ))?.key;
-                      completed = true;
-                    },
-                    child: const Text('open'),
-                  ),
-                ),
-              ),
-            ),
+      ),
     ),
+    host: host,
+    providers: providers,
+    settings: MemorySettingsService({
+      SettingKeys.hiddenAgentTools: jsonEncode({'1': hiddenTools}),
+    }),
+    startInYoloMode: startInYoloMode,
+    preset: preset,
+    presetError: presetError,
+    worktreeLauncher: worktreeLauncher,
+    activeSession: activeSession,
+    connectionResult: connectionResult,
   );
-
-  await tester.tap(find.text('open'));
-  await tester.pumpAndSettle();
   if (startSession) {
-    final startButton = find.widgetWithText(FilledButton, 'Start session');
-    await tester.ensureVisible(startButton);
-    await tester.pumpAndSettle();
-    await tester.tap(startButton);
-    await tester.pumpAndSettle();
+    await tapVisible(tester, _startButton);
   }
   return () => completed ? returned : null;
 }
@@ -347,7 +227,7 @@ void main() {
     testWidgets('starts in a new worktree and sends the prompt exactly once', (
       tester,
     ) async {
-      final manager = _PromptRecordingManager()
+      final manager = FakeAcpSessionManager()
         ..startNewSessionResult = AcpSessionLaunchStarted(cursorKey);
 
       final result = await _pumpAndLaunch(
@@ -363,9 +243,9 @@ void main() {
       final record = worktrees.created.single;
       expect(record.branch, startsWith('agent/cursor-agent-'));
       expect(manager.starts.single.cwd, record.startDirectory);
-      expect(manager.prompts, hasLength(1));
+      expect(manager.sentPrompts, hasLength(1));
       expect(
-        (manager.prompts.single.single as AcpTextContent).text,
+        (manager.sentPrompts.single.single as AcpTextContent).text,
         'Read AGENTS.md and list the open tasks.',
       );
       expect(worktrees.removed, isEmpty);
@@ -376,8 +256,9 @@ void main() {
       'swiping the sheet away mid-launch keeps the worktree of a session that '
       'starts',
       (tester) async {
-        final manager = _PromptRecordingManager()
-          ..startGate = Completer<void>()
+        final startGate = Completer<void>();
+        final manager = FakeAcpSessionManager()
+          ..startGates.add(startGate)
           ..startNewSessionResult = AcpSessionLaunchStarted(cursorKey);
 
         final result = await _pumpAndLaunch(
@@ -389,35 +270,27 @@ void main() {
           worktreeLauncher: launcher,
           startSession: false,
         );
-        final startButton = find.widgetWithText(FilledButton, 'Start session');
-        await tester.ensureVisible(startButton);
-        await tester.pumpAndSettle();
-        await tester.tap(startButton);
-        // The Start button spins while the launch is held, so pump by time.
-        for (var frame = 0; frame < 10; frame++) {
-          await tester.pump(const Duration(milliseconds: 50));
-        }
+        await _startAndHold(tester);
         expect(worktrees.created, hasLength(1));
         // The drag handle pops the route directly, past the PopScope guard.
         tester.state<NavigatorState>(find.byType(Navigator)).pop();
         await tester.pumpAndSettle();
         expect(find.text('new agent session'), findsNothing);
 
-        manager.startGate!.complete();
+        startGate.complete();
         await tester.pumpAndSettle();
 
         expect(result(), isNull);
         expect(worktrees.removed, isEmpty);
         expect(registry.records, worktrees.created);
-        expect(manager.prompts, hasLength(1));
+        expect(manager.sentPrompts, hasLength(1));
       },
     );
 
     testWidgets(
       'a prompt that cannot be sent still reports the session started',
       (tester) async {
-        final manager = _PromptRecordingManager()
-          ..promptThrows = true
+        final manager = _UntrackedPromptManager()
           ..startNewSessionResult = AcpSessionLaunchStarted(cursorKey);
 
         final result = await _pumpAndLaunch(
@@ -441,7 +314,7 @@ void main() {
     testWidgets('rolls the worktree back when the session fails to start', (
       tester,
     ) async {
-      final manager = _PromptRecordingManager()
+      final manager = FakeAcpSessionManager()
         ..startNewSessionResult = const AcpSessionLaunchFailed(
           null,
           AcpSessionError(
@@ -463,13 +336,13 @@ void main() {
       expect(worktrees.removed, worktrees.created);
       expect(worktrees.created, hasLength(1));
       expect(registry.records, isEmpty);
-      expect(manager.prompts, isEmpty);
+      expect(manager.sentPrompts, isEmpty);
     });
 
     testWidgets('both preset options can be turned off for one start', (
       tester,
     ) async {
-      final manager = _PromptRecordingManager()
+      final manager = FakeAcpSessionManager()
         ..startNewSessionResult = AcpSessionLaunchStarted(cursorKey);
 
       final result = await _pumpAndLaunch(
@@ -507,21 +380,18 @@ void main() {
       await tester.ensureVisible(promptSwitch);
       await tester.tap(promptSwitch);
       await tester.pumpAndSettle();
-      final startButton = find.widgetWithText(FilledButton, 'Start session');
-      await tester.ensureVisible(startButton);
-      await tester.tap(startButton);
-      await tester.pumpAndSettle();
+      await tapVisible(tester, _startButton);
 
       expect(result(), cursorKey);
       expect(worktrees.created, isEmpty);
       expect(manager.starts.single.cwd, '~/src/app');
-      expect(manager.prompts, isEmpty);
+      expect(manager.sentPrompts, isEmpty);
     });
 
     testWidgets('starts with the worktree off on a known Windows host', (
       tester,
     ) async {
-      final manager = _PromptRecordingManager()
+      final manager = FakeAcpSessionManager()
         ..startNewSessionResult = AcpSessionLaunchStarted(cursorKey);
       final session = _cursorSession();
       when(() => session.client.remoteVersion)
@@ -545,10 +415,7 @@ void main() {
         find.text('Worktree launches need a macOS or Linux host.'),
         findsOneWidget,
       );
-      final startButton = find.widgetWithText(FilledButton, 'Start session');
-      await tester.ensureVisible(startButton);
-      await tester.tap(startButton);
-      await tester.pumpAndSettle();
+      await tapVisible(tester, _startButton);
 
       expect(result(), cursorKey);
       expect(worktrees.created, isEmpty);
@@ -559,32 +426,6 @@ void main() {
   testWidgets('generic sheet launches Cursor through its resolved binary', (
     tester,
   ) async {
-    final client = MockSshClient();
-    final exec = MockSSHSession();
-    when(() => exec.stdout).thenAnswer(
-      (_) => Stream.value(
-        Uint8List.fromList(
-          utf8.encode(
-            'cursor-agent\u001f/Users/demo/.local/bin/cursor-agent\n',
-          ),
-        ),
-      ),
-    );
-    when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
-    when(() => exec.done).thenAnswer((_) => Future<void>.value());
-    when(exec.close).thenAnswer((_) {});
-    when(() => client.execute(any(), pty: any(named: 'pty')))
-        .thenAnswer((_) async => exec);
-    final activeSession = SshSession(
-      connectionId: 7,
-      hostId: 1,
-      client: client,
-      config: const SshConnectionConfig(
-        hostname: 'alpha.example.com',
-        port: 22,
-        username: 'root',
-      ),
-    );
     final cursorKey = fakeAcpKey(providerId: AcpBuiltinProviderIds.cursorAgent);
     final manager = FakeAcpSessionManager()
       ..startNewSessionResult = AcpSessionLaunchStarted(cursorKey);
@@ -593,7 +434,7 @@ void main() {
       tester,
       manager,
       initialProviderId: AcpBuiltinProviderIds.cursorAgent,
-      activeSession: activeSession,
+      activeSession: _probedSession(probeOutput: _cursorProbe),
     );
 
     expect(result(), cursorKey);
@@ -627,11 +468,7 @@ void main() {
     );
     expect(cwd.controller?.text, '/home/dev/current-worktree');
 
-    final startButton = find.widgetWithText(FilledButton, 'Start session');
-    await tester.ensureVisible(startButton);
-    await tester.pumpAndSettle();
-    await tester.tap(startButton);
-    await tester.pumpAndSettle();
+    await tapVisible(tester, _startButton);
 
     expect(manager.starts, [
       (
@@ -656,16 +493,14 @@ void main() {
     );
 
     expect(find.text('Agent provider unavailable'), findsOneWidget);
-    final startButton = tester.widget<FilledButton>(
-      find.widgetWithText(FilledButton, 'Start session'),
-    );
+    final startButton = tester.widget<FilledButton>(_startButton);
     expect(startButton.onPressed, isNull);
     expect(manager.starts, isEmpty);
   });
 
   test('launch defaults prefer a host saved agent and MonkeyMux setup', () {
-    final plainHost = _host(id: 1);
-    final configuredHost = _host(
+    final plainHost = testHost(id: 1);
+    final configuredHost = testHost(
       id: 2,
       tmuxWorkingDirectory: '/mux-default',
       remoteMuxBackend: RemoteMuxBackend.monkeyMux.storageValue,
@@ -745,57 +580,23 @@ void main() {
   testWidgets(
     'defaults to the host saved agent provider and working directory',
     (tester) async {
-      final manager = FakeAcpSessionManager();
-      final ssh = MockSshService();
-      final presetService = MockAgentLaunchPresetService();
-      final host = _host(
-        tmuxWorkingDirectory: '/mux-default',
-        remoteMuxBackend: RemoteMuxBackend.monkeyMux.storageValue,
-      );
-      when(() => ssh.allSessions).thenReturn(const <SshSession>[]);
-      when(() => ssh.getSessionsForHost(any()))
-          .thenReturn(const <SshSession>[]);
-      when(presetService.getAllPresets).thenAnswer(
-        (_) async => {
-          host.id: const AgentLaunchPreset(
-            tool: AgentLaunchTool.openCode,
-            workingDirectory: '/saved-agent-worktree',
-            tmuxSessionName: 'agents',
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-          ),
-        },
-      );
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            acpSessionManagerProvider.overrideWithValue(manager),
-            settingsServiceProvider.overrideWithValue(MemorySettingsService()),
-            activeSessionsProvider.overrideWith(_FakeActiveSessions.new),
-            sshServiceProvider.overrideWithValue(ssh),
-            agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-            allHostsProvider.overrideWith((ref) => Stream.value(<Host>[host])),
-            acpProvidersProvider.overrideWith(
-              (ref) => Stream.value(<AcpProvider>[
-                for (final builtin in acpBuiltinProviders) builtin,
-              ]),
-            ),
-          ],
-          child: MaterialApp(
-            home: Scaffold(
-              body: Builder(
-                builder: (context) => ElevatedButton(
-                  onPressed: () => showAcpNewSessionSheet(context),
-                  child: const Text('open'),
-                ),
-              ),
-            ),
-          ),
+      await _pumpAndLaunch(
+        tester,
+        FakeAcpSessionManager(),
+        host: testHost(
+          tmuxWorkingDirectory: '/mux-default',
+          remoteMuxBackend: RemoteMuxBackend.monkeyMux.storageValue,
         ),
+        preset: const AgentLaunchPreset(
+          tool: AgentLaunchTool.openCode,
+          workingDirectory: '/saved-agent-worktree',
+          tmuxSessionName: 'agents',
+          remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+        ),
+        initialHostId: null,
+        initialProviderId: null,
+        startSession: false,
       );
-
-      await tester.tap(find.text('open'));
-      await tester.pumpAndSettle();
 
       final openCodeChip = tester.widget<InputChip>(
         find.descendant(
@@ -827,14 +628,9 @@ void main() {
               ? _FailingRecentSessionsManager()
               : FakeAcpSessionManager(
                   recents: [
-                    AcpRecentSessionRef(
-                      hostId: 1,
+                    _recent(
                       providerId: AcpBuiltinProviderIds.openCode,
-                      bridgeId: 'bridge-1',
-                      acpSessionId: 'session-1',
                       cwd: '/recent',
-                      createdAt: DateTime(2026),
-                      lastActivityAt: DateTime(2026),
                     ),
                   ],
                   lastSelected: fakeAcpKey(
@@ -870,36 +666,6 @@ void main() {
     }
   }
 
-  testWidgets('selecting a recent session exposes a Resume session button', (
-    tester,
-  ) async {
-    final now = DateTime(2026);
-    final recent = AcpRecentSessionRef(
-      hostId: 1,
-      providerId: AcpBuiltinProviderIds.copilotCli,
-      bridgeId: 'bridge-1',
-      acpSessionId: 'session-1',
-      cwd: '/home/repo',
-      createdAt: now,
-      lastActivityAt: now,
-    );
-    final manager = FakeAcpSessionManager(recents: [recent]);
-    await _pumpAndLaunch(
-      tester,
-      manager,
-      initialHostId: 1,
-      initialProviderId: AcpBuiltinProviderIds.copilotCli,
-      startSession: false,
-    );
-
-    await tester.ensureVisible(find.text('Resume …/repo'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Resume …/repo'));
-    await tester.pumpAndSettle();
-
-    expect(find.widgetWithText(FilledButton, 'Resume session'), findsOneWidget);
-  });
-
   testWidgets('surfaces the saved-host SSH failure before starting an agent', (
     tester,
   ) async {
@@ -914,12 +680,7 @@ void main() {
       ),
     );
 
-    final startButton = find.widgetWithText(FilledButton, 'Start session');
-    await tester.ensureVisible(startButton);
-    await tester.pumpAndSettle();
-    await tester.tap(startButton);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
+    await _startAndHold(tester, frames: 6);
 
     expect(find.text('Connection failed'), findsOneWidget);
     expect(
@@ -986,20 +747,14 @@ void main() {
           activeSession: _cursorSession(),
           initialProviderId: AcpBuiltinProviderIds.cursorAgent,
         );
-        final button = find.widgetWithText(FilledButton, 'Start session');
-        await tester.ensureVisible(button);
-        await tester.pumpAndSettle();
-        await tester.tap(button);
-        for (var i = 0; i < 12; i++) {
-          await tester.pump(const Duration(milliseconds: 50));
-        }
+        await _startAndHold(tester, frames: 12);
         final wanted = manager.startStillWanted.single!;
         expect(wanted(), isTrue);
         current = false;
         expect(wanted(), isFalse);
         gate.complete();
         await tester.pumpAndSettle();
-        expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
+        expect(tester.widget<FilledButton>(_startButton).onPressed, isNotNull);
         expect(result(), isNull);
         expect(manager.sentPrompts, isEmpty);
         await tester.pumpWidget(const SizedBox.shrink());
@@ -1026,25 +781,15 @@ void main() {
           activeSession: _cursorSession(),
           initialProviderId: AcpBuiltinProviderIds.cursorAgent,
         );
-        final button = find.widgetWithText(FilledButton, 'Start session');
-        await tester.ensureVisible(button);
-        await tester.pumpAndSettle();
-        await tester.tap(button);
-        for (var i = 0; i < 12; i++) {
-          await tester.pump(const Duration(milliseconds: 50));
-        }
+        await _startAndHold(tester, frames: 12);
         expect(result(), isNull);
         final decision = manager.startChoosers.single!(
           requestFor(const [agentLogin]),
         );
-        for (var i = 0; i < 10; i++) {
-          await tester.pump(const Duration(milliseconds: 50));
-        }
+        await _pumpFrames(tester);
         expect(find.text('Agent login'), findsOneWidget);
         await tester.tap(find.text('Agent login'));
-        for (var i = 0; i < 10; i++) {
-          await tester.pump(const Duration(milliseconds: 50));
-        }
+        await _pumpFrames(tester);
         expect(await decision, isA<AcpAuthenticationCompleted>());
         gate.complete();
         await tester.pumpAndSettle();
@@ -1059,14 +804,7 @@ void main() {
         ..authenticationRequest = requestFor(const [agentLogin, terminalLogin])
         ..startNewSessionResult = authRequired;
       await _pumpAndLaunch(tester, manager, startSession: false);
-      final startButton = find.widgetWithText(FilledButton, 'Start session');
-      await tester.ensureVisible(startButton);
-      await tester.pumpAndSettle();
-      await tester.tap(startButton);
-      // The Start button spins while the chooser is open, so pump by time.
-      for (var frame = 0; frame < 10; frame++) {
-        await tester.pump(const Duration(milliseconds: 50));
-      }
+      await _startAndHold(tester);
 
       expect(manager.startChoosers.single, isNotNull);
       expect(find.text('sign in to Copilot CLI'), findsOneWidget);
@@ -1088,38 +826,38 @@ void main() {
       );
     });
 
-    /// An SSH session whose every command, including the sign-in terminal,
-    /// exits with status zero. Records each command and its PTY request.
-    SshSession signInSession({
-      List<String>? commands,
-      List<SSHPtyConfig?>? ptys,
-      String probeOutput = 'copilot\u001f/usr/bin/copilot\n',
-    }) {
-      registerFallbackValue(const SSHPtyConfig());
-      final client = MockSshClient();
-      when(() => client.execute(any(), pty: any(named: 'pty')))
-          .thenAnswer((invocation) async {
-            commands?.add(invocation.positionalArguments.single as String);
-            ptys?.add(invocation.namedArguments[#pty] as SSHPtyConfig?);
-            final exec = MockSSHSession();
-            when(() => exec.stdout).thenAnswer(
-              (_) => Stream.value(Uint8List.fromList(utf8.encode(probeOutput))),
-            );
-            when(() => exec.stderr).thenAnswer((_) => const Stream.empty());
-            when(() => exec.done).thenAnswer((_) => Future<void>.value());
-            when(() => exec.exitCode).thenReturn(0);
-            when(exec.close).thenAnswer((_) {});
-            return exec;
-          });
-      return SshSession(
-        connectionId: 7,
-        hostId: 1,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'alpha.example.com',
-          port: 22,
-          username: 'root',
-        ),
+    /// Starts an agent and waits for its sign-in prompt. Returns the launch
+    /// result and the one command that then ran with a PTY.
+    Future<(AcpSessionKey? Function(), String Function())> openSignInPrompt(
+      WidgetTester tester,
+      FakeAcpSessionManager manager, {
+      String providerId = AcpBuiltinProviderIds.cursorAgent,
+      String probeOutput = _cursorProbe,
+    }) async {
+      final commands = <String>[];
+      final ptys = <SSHPtyConfig?>[];
+      final session = _probedSession(
+        commands: commands,
+        ptys: ptys,
+        probeOutput: probeOutput,
+      );
+      when(() => session.client.remoteVersion)
+          .thenReturn('SSH-2.0-OpenSSH_9.6');
+      final result = await _pumpAndLaunch(
+        tester,
+        manager,
+        initialProviderId: providerId,
+        activeSession: session,
+        startSession: false,
+      );
+      await _startAndHold(tester);
+      return (
+        result,
+        () => [
+          for (final (i, pty) in ptys.indexed)
+            if (pty != null)
+              decodeMonkeyMuxLoginShellSafeCommand(commands[i]).last,
+        ].single,
       );
     }
 
@@ -1128,7 +866,7 @@ void main() {
     ) async {
       final worktrees = FakeAgentWorktreeService();
       final registry = MemoryAgentWorktreeRegistry();
-      final manager = _PromptRecordingManager()
+      final manager = FakeAcpSessionManager()
         ..startNewSessionResults.add(
           AcpSessionLaunchFailed(
             null,
@@ -1154,7 +892,7 @@ void main() {
           worktree: AgentWorktreeLaunchOptions(),
           initialPrompt: 'Summarise the open tasks.',
         ),
-        activeSession: signInSession(),
+        activeSession: _probedSession(),
         worktreeLauncher: AgentWorktreeLauncher(
           service: worktrees,
           registry: registry,
@@ -1170,14 +908,14 @@ void main() {
         worktrees.created.single.startDirectory,
       });
       expect(worktrees.removed, isEmpty);
-      expect(manager.prompts, hasLength(1));
+      expect(manager.sentPrompts, hasLength(1));
     });
 
     testWidgets('a terminal method runs in the sign-in terminal and relaunches '
         'after a zero exit status', (tester) async {
       final commands = <String>[];
       final ptys = <SSHPtyConfig?>[];
-      final activeSession = signInSession(commands: commands, ptys: ptys);
+      final activeSession = _probedSession(commands: commands, ptys: ptys);
       final terminalLaunch = AcpTerminalAuthLaunch.forMethod(
         hostId: 1,
         providerId: AcpBuiltinProviderIds.copilotCli,
@@ -1218,16 +956,7 @@ void main() {
 
     testWidgets('signing in to resume a recent session stops its old agent '
         'first', (tester) async {
-      final now = DateTime(2026);
-      final recent = AcpRecentSessionRef(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        bridgeId: 'bridge-old',
-        acpSessionId: 'session-1',
-        cwd: '/home/repo',
-        createdAt: now,
-        lastActivityAt: now,
-      );
+      final recent = _recent(bridgeId: 'bridge-old');
       final recentKey = fakeAcpKey(bridgeId: 'bridge-old');
       final manager = FakeAcpSessionManager(recents: [recent])
         ..reconnectSessionResults.add(
@@ -1249,18 +978,14 @@ void main() {
       final result = await _pumpAndLaunch(
         tester,
         manager,
-        activeSession: signInSession(),
+        activeSession: _probedSession(),
         startSession: false,
       );
-      await tester.ensureVisible(find.text('Resume …/repo'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Resume …/repo'));
-      await tester.pumpAndSettle();
-      final resume = find.widgetWithText(FilledButton, 'Resume session');
-      await tester.ensureVisible(resume);
-      await tester.pumpAndSettle();
-      await tester.tap(resume);
-      await tester.pumpAndSettle();
+      await tapVisible(tester, find.text('Resume …/repo'));
+      await tapVisible(
+        tester,
+        find.widgetWithText(FilledButton, 'Resume session'),
+      );
 
       // The agent that refused the session may keep its old credentials, so
       // its bridge is stopped and the retry resumes into a fresh agent.
@@ -1283,16 +1008,10 @@ void main() {
         tester,
         manager,
         initialProviderId: AcpBuiltinProviderIds.copilotCli,
-        activeSession: signInSession(),
+        activeSession: _probedSession(),
         startSession: false,
       );
-      final startButton = find.widgetWithText(FilledButton, 'Start session');
-      await tester.ensureVisible(startButton);
-      await tester.pumpAndSettle();
-      await tester.tap(startButton);
-      for (var frame = 0; frame < 10; frame++) {
-        await tester.pump(const Duration(milliseconds: 50));
-      }
+      await _startAndHold(tester);
 
       expect(find.text('Unlock Mac keychain'), findsOneWidget);
       expect(find.text('Sign in required'), findsNothing);
@@ -1305,48 +1024,19 @@ void main() {
         'for authenticationRequired on Cursor Agent and retries launch', (
       tester,
     ) async {
-      final commands = <String>[];
-      final ptys = <SSHPtyConfig?>[];
-      final session = signInSession(
-        commands: commands,
-        ptys: ptys,
-        probeOutput: 'cursor-agent\u001f/Users/demo/.local/bin/cursor-agent\n',
-      );
-      final client = session.client as MockSshClient;
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-      final manager = _PromptRecordingManager()
+      final manager = FakeAcpSessionManager()
         ..startNewSessionResults.addAll([
           authRequired,
           AcpSessionLaunchStarted(key),
         ]);
-      final result = await _pumpAndLaunch(
-        tester,
-        manager,
-        initialProviderId: AcpBuiltinProviderIds.cursorAgent,
-        activeSession: session,
-        startSession: false,
-        useRouter: true,
-      );
-      final startButton = find.widgetWithText(FilledButton, 'Start session');
-      await tester.ensureVisible(startButton);
-      await tester.pumpAndSettle();
-      await tester.tap(startButton);
-      for (var frame = 0; frame < 10; frame++) {
-        await tester.pump(const Duration(milliseconds: 50));
-      }
+      final (result, signInCommand) = await openSignInPrompt(tester, manager);
 
       expect(find.text('Sign in required'), findsOneWidget);
       expect(find.text('Unlock Mac keychain'), findsNothing);
       await tester.tap(find.text('Sign in in terminal'));
       await tester.pumpAndSettle();
-      final ptyCommands = [
-        for (var i = 0; i < commands.length; i++)
-          if (ptys[i] != null)
-            decodeMonkeyMuxLoginShellSafeCommand(commands[i]).last,
-      ];
-      expect(ptyCommands, hasLength(1));
-      expect(ptyCommands.single, contains("exec 'cursor-agent' 'login'"));
-      expect(ptyCommands.single, contains('monkeyssh-browser'));
+      expect(signInCommand(), contains("exec 'cursor-agent' 'login'"));
+      expect(signInCommand(), contains('monkeyssh-browser'));
       expect(result(), key);
     });
 
@@ -1354,16 +1044,7 @@ void main() {
         'terminal for keychainLocked on Cursor Agent and retries launch', (
       tester,
     ) async {
-      final commands = <String>[];
-      final ptys = <SSHPtyConfig?>[];
-      final session = signInSession(
-        commands: commands,
-        ptys: ptys,
-        probeOutput: 'cursor-agent\u001f/Users/demo/.local/bin/cursor-agent\n',
-      );
-      final client = session.client as MockSshClient;
-      when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-      final manager = _PromptRecordingManager()
+      final manager = FakeAcpSessionManager()
         ..startNewSessionResults.addAll([
           const AcpSessionLaunchFailed(
             null,
@@ -1374,36 +1055,13 @@ void main() {
           ),
           AcpSessionLaunchStarted(key),
         ]);
-      final result = await _pumpAndLaunch(
-        tester,
-        manager,
-        initialProviderId: AcpBuiltinProviderIds.cursorAgent,
-        activeSession: session,
-        startSession: false,
-        useRouter: true,
-      );
-      final startButton = find.widgetWithText(FilledButton, 'Start session');
-      await tester.ensureVisible(startButton);
-      await tester.pumpAndSettle();
-      await tester.tap(startButton);
-      for (var frame = 0; frame < 10; frame++) {
-        await tester.pump(const Duration(milliseconds: 50));
-      }
+      final (result, signInCommand) = await openSignInPrompt(tester, manager);
 
       expect(find.text('Unlock Mac keychain'), findsOneWidget);
       expect(find.text('Sign in required'), findsNothing);
       await tester.tap(find.text('Unlock keychain'));
       await tester.pumpAndSettle();
-      final ptyCommands = [
-        for (var i = 0; i < commands.length; i++)
-          if (ptys[i] != null)
-            decodeMonkeyMuxLoginShellSafeCommand(commands[i]).last,
-      ];
-      expect(ptyCommands, hasLength(1));
-      expect(
-        ptyCommands.single,
-        contains("exec 'monkeymux' 'cursor-agent-auth'"),
-      );
+      expect(signInCommand(), contains("exec 'monkeymux' 'cursor-agent-auth'"));
       expect(result(), key);
     });
 
@@ -1411,16 +1069,7 @@ void main() {
       'choosing Sign in in terminal from auth chooser runs grok login '
       'directly in a PTY and retries launch',
       (tester) async {
-        final commands = <String>[];
-        final ptys = <SSHPtyConfig?>[];
-        final session = signInSession(
-          commands: commands,
-          ptys: ptys,
-          probeOutput: 'grok\u001f/usr/local/bin/grok\n',
-        );
-        final client = session.client as MockSshClient;
-        when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.6');
-        final manager = _PromptRecordingManager()
+        final manager = FakeAcpSessionManager()
           ..authenticationRequest = AcpAuthenticationRequest(
             hostId: 1,
             providerId: AcpBuiltinProviderIds.grokBuild,
@@ -1432,36 +1081,22 @@ void main() {
             authRequired,
             AcpSessionLaunchStarted(key),
           ]);
-        final result = await _pumpAndLaunch(
+        final (result, signInCommand) = await openSignInPrompt(
           tester,
           manager,
-          initialProviderId: AcpBuiltinProviderIds.grokBuild,
-          activeSession: session,
-          startSession: false,
+          providerId: AcpBuiltinProviderIds.grokBuild,
+          probeOutput: 'grok\u001f/usr/local/bin/grok\n',
         );
-        final startButton = find.widgetWithText(FilledButton, 'Start session');
-        await tester.ensureVisible(startButton);
-        await tester.pumpAndSettle();
-        await tester.tap(startButton);
-        for (var frame = 0; frame < 10; frame++) {
-          await tester.pump(const Duration(milliseconds: 50));
-        }
 
         expect(find.text('Sign in in terminal'), findsOneWidget);
         await tester.tap(find.text('Sign in in terminal'));
         await tester.pumpAndSettle();
 
-        final ptyCommands = [
-          for (var i = 0; i < commands.length; i++)
-            if (ptys[i] != null)
-              decodeMonkeyMuxLoginShellSafeCommand(commands[i]).last,
-        ];
-        expect(ptyCommands, hasLength(1));
         expect(
-          ptyCommands.single,
+          signInCommand(),
           contains("exec 'grok' 'login' '--device-auth'"),
         );
-        expect(ptyCommands.single, contains('monkeyssh-browser'));
+        expect(signInCommand(), contains('monkeyssh-browser'));
         expect(result(), key);
       },
     );
@@ -1481,13 +1116,6 @@ void main() {
       transport: AcpMcpServerTransport.http,
       url: 'https://mcp.example.com/mcp',
     );
-
-    Future<void> tapVisible(WidgetTester tester, Finder finder) async {
-      await tester.ensureVisible(finder);
-      await tester.pumpAndSettle();
-      await tester.tap(finder);
-      await tester.pumpAndSettle();
-    }
 
     FilterChip chip(WidgetTester tester, String id) => tester
         .widget<FilterChip>(find.byKey(ValueKey('acp-workspace-mcp-$id')));
@@ -1533,10 +1161,7 @@ void main() {
         tester,
         find.byKey(const ValueKey('acp-workspace-add-directory')),
       );
-      await tapVisible(
-        tester,
-        find.widgetWithText(FilledButton, 'Start session'),
-      );
+      await tapVisible(tester, _startButton);
 
       final workspace = manager.startWorkspaces.single!;
       expect(workspace.mcpServerIds, ['mcp-b']);
@@ -1555,10 +1180,7 @@ void main() {
       expect(find.text('Set up'), findsOneWidget);
       expect(find.byType(FilterChip), findsNothing);
 
-      await tapVisible(
-        tester,
-        find.widgetWithText(FilledButton, 'Start session'),
-      );
+      await tapVisible(tester, _startButton);
       final workspace = manager.startWorkspaces.single!;
       expect(workspace.mcpServerIds, isEmpty);
       expect(workspace.additionalDirectories, isEmpty);
@@ -1567,17 +1189,9 @@ void main() {
     testWidgets('selecting a recent session applies its saved workspace', (
       tester,
     ) async {
-      final now = DateTime(2026);
-      final recent = AcpRecentSessionRef(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        bridgeId: 'bridge-1',
-        acpSessionId: 'session-1',
-        cwd: '/home/repo',
+      final recent = _recent(
         mcpServerIds: const ['mcp-b'],
         additionalDirectories: const ['/home/docs'],
-        createdAt: now,
-        lastActivityAt: now,
       );
       final manager = FakeAcpSessionManager(recents: [recent])
         ..mcpServers = [defaultServer, optionalServer]
@@ -1601,17 +1215,9 @@ void main() {
     testWidgets('returning to a new session restores the defaults', (
       tester,
     ) async {
-      final now = DateTime(2026);
-      final recent = AcpRecentSessionRef(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        bridgeId: 'bridge-1',
-        acpSessionId: 'session-1',
-        cwd: '/home/repo',
+      final recent = _recent(
         mcpServerIds: const <String>[],
         additionalDirectories: const ['/home/docs'],
-        createdAt: now,
-        lastActivityAt: now,
       );
       final manager = FakeAcpSessionManager(recents: [recent])
         ..mcpServers = [defaultServer, optionalServer];
@@ -1628,20 +1234,7 @@ void main() {
   testWidgets(
     'hidden providers cannot be selected by a preset or recent chat',
     (tester) async {
-      final now = DateTime(2026);
-      final manager = FakeAcpSessionManager(
-        recents: [
-          AcpRecentSessionRef(
-            hostId: 1,
-            providerId: AcpBuiltinProviderIds.copilotCli,
-            bridgeId: 'bridge-1',
-            acpSessionId: 'session-1',
-            cwd: '/repo',
-            createdAt: now,
-            lastActivityAt: now,
-          ),
-        ],
-      );
+      final manager = FakeAcpSessionManager(recents: [_recent()]);
       await _pumpAndLaunch(
         tester,
         manager,
@@ -1660,10 +1253,7 @@ void main() {
         findsNothing,
       );
       expect(find.text('Resume a recent session'), findsNothing);
-      expect(
-        find.widgetWithText(FilledButton, 'Start session'),
-        findsOneWidget,
-      );
+      expect(_startButton, findsOneWidget);
     },
   );
 

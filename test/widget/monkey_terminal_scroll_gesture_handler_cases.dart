@@ -1,6 +1,4 @@
 import 'package:fake_async/fake_async.dart';
-// ignore_for_file: implementation_imports, public_member_api_docs
-
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -20,6 +18,44 @@ void _renderTrackpadCalibrationRows(Terminal terminal, int firstRow) {
   terminal.write(output.toString());
 }
 
+/// An accumulator that sends wheel reports to [terminal] and hears its output,
+/// as the gesture handler wires it.
+TerminalScrollAccumulator _accumulatorFor(
+  Terminal terminal, {
+  required double lineHeight,
+}) {
+  final accumulator = TerminalScrollAccumulator(
+    terminal: () => terminal,
+    getLineHeight: () => lineHeight,
+    sendScrollEvent: ({required up}) => sendTerminalScrollMouseInput(
+      terminal: terminal,
+      button: up ? TerminalMouseButton.wheelUp : TerminalMouseButton.wheelDown,
+      position: const CellOffset(1, 1),
+    ),
+  );
+  var mouseMode = terminal.mouseMode;
+  var reportMode = terminal.mouseReportMode;
+  void terminalChanged() {
+    if (mouseMode != terminal.mouseMode ||
+        reportMode != terminal.mouseReportMode) {
+      mouseMode = terminal.mouseMode;
+      reportMode = terminal.mouseReportMode;
+      accumulator.resetRemainder();
+    } else if (accumulator.calibrator.observingTerminalOutput) {
+      accumulator.calibrator.terminalChanged(
+        captureTerminalViewportLines(terminal),
+      );
+    }
+  }
+
+  terminal.addListener(terminalChanged);
+  addTearDown(() {
+    terminal.removeListener(terminalChanged);
+    accumulator.dispose();
+  });
+  return accumulator;
+}
+
 void registerMonkeyTerminalScrollGestureHandlerTests() {
   group('monkey_terminal_scroll_gesture_handler', () {
     test('trackpad cadence adapts to multi-row wheel responders', () {
@@ -33,35 +69,7 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
         final output = <String>[];
         terminal.onOutput = output.add;
 
-        final accumulator = TerminalScrollAccumulator(
-          terminal: () => terminal,
-          getLineHeight: () => 10,
-          sendScrollEvent: ({required up}) => sendTerminalScrollMouseInput(
-            terminal: terminal,
-            button: up
-                ? TerminalMouseButton.wheelUp
-                : TerminalMouseButton.wheelDown,
-            position: const CellOffset(1, 1),
-          ),
-        );
-        var mouseMode = terminal.mouseMode;
-        var reportMode = terminal.mouseReportMode;
-        void terminalChanged() {
-          if (mouseMode != terminal.mouseMode ||
-              reportMode != terminal.mouseReportMode) {
-            mouseMode = terminal.mouseMode;
-            reportMode = terminal.mouseReportMode;
-            accumulator.resetRemainder();
-          } else if (accumulator.calibrator.observingTerminalOutput) {
-            accumulator.calibrator.terminalChanged(
-              captureTerminalViewportLines(terminal),
-            );
-          }
-        }
-
-        terminal.addListener(terminalChanged);
-
-        accumulator
+        final accumulator = _accumulatorFor(terminal, lineHeight: 10)
           ..calibrator.beginGesture()
           ..onScroll(30);
         expect(output, hasLength(1));
@@ -83,9 +91,6 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
           ..onScroll(120);
 
         expect(output, hasLength(4));
-
-        terminal.removeListener(terminalChanged);
-        accumulator.dispose();
       });
     });
 
@@ -100,35 +105,7 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
         final output = <String>[];
         terminal.onOutput = output.add;
 
-        final accumulator = TerminalScrollAccumulator(
-          terminal: () => terminal,
-          getLineHeight: () => 10,
-          sendScrollEvent: ({required up}) => sendTerminalScrollMouseInput(
-            terminal: terminal,
-            button: up
-                ? TerminalMouseButton.wheelUp
-                : TerminalMouseButton.wheelDown,
-            position: const CellOffset(1, 1),
-          ),
-        );
-        var mouseMode = terminal.mouseMode;
-        var reportMode = terminal.mouseReportMode;
-        void terminalChanged() {
-          if (mouseMode != terminal.mouseMode ||
-              reportMode != terminal.mouseReportMode) {
-            mouseMode = terminal.mouseMode;
-            reportMode = terminal.mouseReportMode;
-            accumulator.resetRemainder();
-          } else if (accumulator.calibrator.observingTerminalOutput) {
-            accumulator.calibrator.terminalChanged(
-              captureTerminalViewportLines(terminal),
-            );
-          }
-        }
-
-        terminal.addListener(terminalChanged);
-
-        accumulator
+        final accumulator = _accumulatorFor(terminal, lineHeight: 10)
           ..calibrator.beginGesture()
           ..onScroll(-30);
         async.flushMicrotasks();
@@ -145,9 +122,6 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
         async.flushMicrotasks();
 
         expect(output, hasLength(1));
-
-        terminal.removeListener(terminalChanged);
-        accumulator.dispose();
       });
     });
 
@@ -231,33 +205,7 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
           final output = <String>[];
           terminal.onOutput = output.add;
 
-          final accumulator = TerminalScrollAccumulator(
-            terminal: () => terminal,
-            getLineHeight: () => 10,
-            sendScrollEvent: ({required up}) => sendTerminalScrollMouseInput(
-              terminal: terminal,
-              button: up
-                  ? TerminalMouseButton.wheelUp
-                  : TerminalMouseButton.wheelDown,
-              position: const CellOffset(1, 1),
-            ),
-          );
-          var mouseMode = terminal.mouseMode;
-          var reportMode = terminal.mouseReportMode;
-          void terminalChanged() {
-            if (mouseMode != terminal.mouseMode ||
-                reportMode != terminal.mouseReportMode) {
-              mouseMode = terminal.mouseMode;
-              reportMode = terminal.mouseReportMode;
-              accumulator.resetRemainder();
-            } else if (accumulator.calibrator.observingTerminalOutput) {
-              accumulator.calibrator.terminalChanged(
-                captureTerminalViewportLines(terminal),
-              );
-            }
-          }
-
-          terminal.addListener(terminalChanged);
+          final accumulator = _accumulatorFor(terminal, lineHeight: 10);
 
           accumulator.calibrator.beginGesture();
           async.flushMicrotasks();
@@ -270,11 +218,6 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
           async.flushMicrotasks();
 
           expect(output, hasLength(1));
-
-          async.flushMicrotasks();
-
-          terminal.removeListener(terminalChanged);
-          accumulator.dispose();
         });
       },
     );
@@ -351,33 +294,7 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
           final output = <String>[];
           terminal.onOutput = output.add;
 
-          final accumulator = TerminalScrollAccumulator(
-            terminal: () => terminal,
-            getLineHeight: () => 20,
-            sendScrollEvent: ({required up}) => sendTerminalScrollMouseInput(
-              terminal: terminal,
-              button: up
-                  ? TerminalMouseButton.wheelUp
-                  : TerminalMouseButton.wheelDown,
-              position: const CellOffset(1, 1),
-            ),
-          );
-          var mouseMode = terminal.mouseMode;
-          var reportMode = terminal.mouseReportMode;
-          void terminalChanged() {
-            if (mouseMode != terminal.mouseMode ||
-                reportMode != terminal.mouseReportMode) {
-              mouseMode = terminal.mouseMode;
-              reportMode = terminal.mouseReportMode;
-              accumulator.resetRemainder();
-            } else if (accumulator.calibrator.observingTerminalOutput) {
-              accumulator.calibrator.terminalChanged(
-                captureTerminalViewportLines(terminal),
-              );
-            }
-          }
-
-          terminal.addListener(terminalChanged);
+          final accumulator = _accumulatorFor(terminal, lineHeight: 20);
 
           accumulator.calibrator.beginGesture();
           async.flushMicrotasks();
@@ -387,11 +304,6 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
 
           // No full line reached yet; remainder is held.
           expect(output, isEmpty);
-
-          async.flushMicrotasks();
-
-          terminal.removeListener(terminalChanged);
-          accumulator.dispose();
         });
       },
     );
@@ -405,33 +317,7 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
         final output = <String>[];
         terminal.onOutput = output.add;
 
-        final accumulator = TerminalScrollAccumulator(
-          terminal: () => terminal,
-          getLineHeight: () => 20,
-          sendScrollEvent: ({required up}) => sendTerminalScrollMouseInput(
-            terminal: terminal,
-            button: up
-                ? TerminalMouseButton.wheelUp
-                : TerminalMouseButton.wheelDown,
-            position: const CellOffset(1, 1),
-          ),
-        );
-        var mouseMode = terminal.mouseMode;
-        var reportMode = terminal.mouseReportMode;
-        void terminalChanged() {
-          if (mouseMode != terminal.mouseMode ||
-              reportMode != terminal.mouseReportMode) {
-            mouseMode = terminal.mouseMode;
-            reportMode = terminal.mouseReportMode;
-            accumulator.resetRemainder();
-          } else if (accumulator.calibrator.observingTerminalOutput) {
-            accumulator.calibrator.terminalChanged(
-              captureTerminalViewportLines(terminal),
-            );
-          }
-        }
-
-        terminal.addListener(terminalChanged);
+        final accumulator = _accumulatorFor(terminal, lineHeight: 20);
 
         accumulator.calibrator.beginGesture();
         async.flushMicrotasks();
@@ -445,11 +331,6 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
         accumulator.onScroll(22);
         async.flushMicrotasks();
         expect(output, hasLength(1));
-
-        async.flushMicrotasks();
-
-        terminal.removeListener(terminalChanged);
-        accumulator.dispose();
       });
     });
 
@@ -459,35 +340,7 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
         final output = <String>[];
         terminal.onOutput = output.add;
 
-        final accumulator = TerminalScrollAccumulator(
-          terminal: () => terminal,
-          getLineHeight: () => 10,
-          sendScrollEvent: ({required up}) => sendTerminalScrollMouseInput(
-            terminal: terminal,
-            button: up
-                ? TerminalMouseButton.wheelUp
-                : TerminalMouseButton.wheelDown,
-            position: const CellOffset(1, 1),
-          ),
-        );
-        var mouseMode = terminal.mouseMode;
-        var reportMode = terminal.mouseReportMode;
-        void terminalChanged() {
-          if (mouseMode != terminal.mouseMode ||
-              reportMode != terminal.mouseReportMode) {
-            mouseMode = terminal.mouseMode;
-            reportMode = terminal.mouseReportMode;
-            accumulator.resetRemainder();
-          } else if (accumulator.calibrator.observingTerminalOutput) {
-            accumulator.calibrator.terminalChanged(
-              captureTerminalViewportLines(terminal),
-            );
-          }
-        }
-
-        terminal.addListener(terminalChanged);
-
-        accumulator
+        final accumulator = _accumulatorFor(terminal, lineHeight: 10)
           ..calibrator.beginGesture()
           ..onScroll(7);
         async.flushMicrotasks();
@@ -504,9 +357,6 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
         async.flushMicrotasks();
         expect(output, hasLength(1));
         expect(output.single, startsWith('\x1b[<65;'));
-
-        terminal.removeListener(terminalChanged);
-        accumulator.dispose();
       });
     });
 
@@ -519,33 +369,7 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
         final output = <String>[];
         terminal.onOutput = output.add;
 
-        final accumulator = TerminalScrollAccumulator(
-          terminal: () => terminal,
-          getLineHeight: () => 10,
-          sendScrollEvent: ({required up}) => sendTerminalScrollMouseInput(
-            terminal: terminal,
-            button: up
-                ? TerminalMouseButton.wheelUp
-                : TerminalMouseButton.wheelDown,
-            position: const CellOffset(1, 1),
-          ),
-        );
-        var mouseMode = terminal.mouseMode;
-        var reportMode = terminal.mouseReportMode;
-        void terminalChanged() {
-          if (mouseMode != terminal.mouseMode ||
-              reportMode != terminal.mouseReportMode) {
-            mouseMode = terminal.mouseMode;
-            reportMode = terminal.mouseReportMode;
-            accumulator.resetRemainder();
-          } else if (accumulator.calibrator.observingTerminalOutput) {
-            accumulator.calibrator.terminalChanged(
-              captureTerminalViewportLines(terminal),
-            );
-          }
-        }
-
-        terminal.addListener(terminalChanged);
+        final accumulator = _accumulatorFor(terminal, lineHeight: 10);
 
         accumulator.calibrator.beginGesture();
         async.flushMicrotasks();
@@ -555,16 +379,12 @@ void registerMonkeyTerminalScrollGestureHandlerTests() {
         async.flushMicrotasks();
 
         expect(output, hasLength(3));
-        // All events should be wheel-up (button 65 in SGR).
         expect(output, everyElement(startsWith('\x1b[<65;')));
 
         async.flushMicrotasks();
 
         // No extra event emitted at gesture end (remainder < line height).
         expect(output, hasLength(3));
-
-        terminal.removeListener(terminalChanged);
-        accumulator.dispose();
       });
     });
 

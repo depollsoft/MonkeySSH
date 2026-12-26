@@ -20,49 +20,28 @@ import 'package:monkeyssh/domain/services/terminal_wake_lock_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 
-class _MockHostRepository extends Mock implements HostRepository {}
+import '../../helpers/mock_ssh_exec_session.dart';
+import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 
-class _MockTmuxService extends Mock implements TmuxService {}
-
-class _MockPortForwardRepository extends Mock
-    implements PortForwardRepository {}
-
-class _MockMonetizationService extends Mock implements MonetizationService {}
-
-class _MockSshClient extends Mock implements SSHClient {}
-
-class _MockSshSession extends Mock implements SSHSession {}
-
-class _AlwaysEnabledWakeLockNotifier extends BooleanSettingsNotifier {
-  _AlwaysEnabledWakeLockNotifier()
-    : super(SettingKeys.terminalWakeLock, defaultValue: true);
-
-  @override
-  bool build() => true;
-}
-
-class _AlwaysEnabledSharedClipboardNotifier extends BooleanSettingsNotifier {
-  _AlwaysEnabledSharedClipboardNotifier()
-    : super(SettingKeys.sharedClipboard, defaultValue: true);
+class _AlwaysOnNotifier extends BooleanSettingsNotifier {
+  _AlwaysOnNotifier(super.key) : super(defaultValue: true);
 
   @override
   bool build() => true;
 }
 
 class _FakeWakeLockService extends TerminalWakeLockService {
-  final List<bool> states = <bool>[];
   bool isHeld = false;
 
   @override
   Future<void> setOwnerActive(int ownerId, {required bool active}) async {
     isHeld = active;
-    states.add(active);
   }
 
   @override
   Future<void> releaseOwner(int ownerId) async {
     isHeld = false;
-    states.add(false);
   }
 }
 
@@ -147,49 +126,22 @@ class _ControllableActiveSessionsNotifier extends ActiveSessionsNotifier {
   }
 }
 
-Host _buildHost({
-  required int id,
-  required String label,
-  String? autoConnectCommand,
-}) => Host(
-  id: id,
-  label: label,
-  hostname: '$label.example.com',
-  port: 22,
-  username: 'dev',
-  isFavorite: false,
-  sortOrder: 0,
-  autoForwardPorts: false,
-  autoConnectCommand: autoConnectCommand,
-  autoConnectRequiresConfirmation: false,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: false,
-  agentHandoff: false,
-  agentOrchestrator: false,
-  createdAt: DateTime.utc(2026),
-  updatedAt: DateTime.utc(2026),
-);
-
 ({
   SshSession session,
-  _MockSshClient client,
-  _MockSshSession shell,
+  MockSshClient client,
+  MockSSHSession shell,
   StreamController<Uint8List> stdout,
   StreamController<Uint8List> stdin,
-  Completer<void> done,
   List<String> writtenCommands,
 })
 _makeSession({
   required int connectionId,
   required int hostId,
-  Future<SSHSession> Function()? shellBuilder,
+  Future<SSHSession> Function(SSHSession shell)? shellBuilder,
   Future<SSHSession> Function(String command)? execBuilder,
 }) {
-  final client = _MockSshClient();
-  final shell = _MockSshSession();
+  final client = MockSshClient();
+  final shell = MockSSHSession();
   // Closed by each test's teardown via the returned bundle.
   // ignore: close_sinks
   final stdout = StreamController<Uint8List>.broadcast();
@@ -217,14 +169,14 @@ _makeSession({
   when(() => shell.done).thenAnswer((_) => done.future);
   when(() => shell.resizeTerminal(any(), any(), any(), any())).thenReturn(null);
   when(shell.close).thenReturn(null);
+  Future<SSHSession> openShell() =>
+      shellBuilder != null ? shellBuilder(shell) : Future.value(shell);
   when(
     () => client.shell(
       pty: any(named: 'pty'),
       environment: any(named: 'environment'),
     ),
-  ).thenAnswer(
-    (_) => shellBuilder != null ? shellBuilder() : Future.value(shell),
-  );
+  ).thenAnswer((_) => openShell());
   when(
     () => client.execute(
       any(),
@@ -235,19 +187,11 @@ _makeSession({
   ).thenAnswer((invocation) {
     final cmd = invocation.positionalArguments.first as String;
     final pty = invocation.namedArguments[#pty];
-    if (pty != null) {
-      return shellBuilder != null ? shellBuilder() : Future.value(shell);
-    }
+    if (pty != null) return openShell();
     if (execBuilder != null) {
       return execBuilder(cmd);
     }
-    final execSession = _MockSshSession();
-    when(() => execSession.stdout).thenAnswer((_) => const Stream.empty());
-    when(() => execSession.stderr).thenAnswer((_) => const Stream.empty());
-    when(() => execSession.done).thenAnswer((_) => Future<void>.value());
-    when(() => execSession.exitCode).thenReturn(0);
-    when(execSession.close).thenReturn(null);
-    return Future<SSHSession>.value(execSession);
+    return Future.value(execOutput(''));
   });
 
   final session = SshSession(
@@ -266,7 +210,6 @@ _makeSession({
     shell: shell,
     stdout: stdout,
     stdin: stdin,
-    done: done,
     writtenCommands: writtenCommands,
   );
 }
@@ -280,9 +223,9 @@ void main() {
   final freeState = MonetizationState.initial(debugUnlockAvailable: false);
 
   late AppDatabase db;
-  late _MockHostRepository hostRepo;
-  late _MockPortForwardRepository portForwardRepo;
-  late _MockMonetizationService monetizationService;
+  late MockHostRepository hostRepo;
+  late MockPortForwardRepository portForwardRepo;
+  late MockMonetizationService monetizationService;
 
   setUpAll(() {
     registerFallbackValue(const SSHPtyConfig());
@@ -292,9 +235,9 @@ void main() {
   setUp(() {
     resetQueuedSshExecsForTesting();
     db = AppDatabase.forTesting(NativeDatabase.memory());
-    hostRepo = _MockHostRepository();
-    portForwardRepo = _MockPortForwardRepository();
-    monetizationService = _MockMonetizationService();
+    hostRepo = MockHostRepository();
+    portForwardRepo = MockPortForwardRepository();
+    monetizationService = MockMonetizationService();
     when(() => monetizationService.currentState).thenReturn(freeState);
     when(() => monetizationService.canUseFeature(any()))
         .thenAnswer((_) async => false);
@@ -310,10 +253,31 @@ void main() {
     await db.close();
   });
 
+  Future<void> pumpTerminal(
+    WidgetTester tester,
+    ActiveSessionsNotifier notifier,
+    TerminalScreen screen,
+  ) => tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        databaseProvider.overrideWithValue(db),
+        hostRepositoryProvider.overrideWithValue(hostRepo),
+        portForwardRepositoryProvider.overrideWithValue(portForwardRepo),
+        monetizationServiceProvider.overrideWithValue(monetizationService),
+        monetizationStateProvider.overrideWith(
+          (ref) => Stream.value(freeState),
+        ),
+        sharedClipboardProvider.overrideWith((ref) => Future.value(false)),
+        activeSessionsProvider.overrideWith(() => notifier),
+      ],
+      child: MaterialApp(home: screen),
+    ),
+  );
+
   testWidgets(
-    'Bug #2: stale notification connectionId belonging to host B never attaches to host B and connects to host A instead',
+    'stale notification connectionId belonging to host B never attaches to host B and connects to host A instead',
     (tester) async {
-      final hostA = _buildHost(id: 10, label: 'host-a');
+      final hostA = testHost(id: 10, label: 'host-a');
       when(() => hostRepo.getById(10)).thenAnswer((_) async => hostA);
       when(() => hostRepo.updateLastConnected(10))
           .thenAnswer((_) async => true);
@@ -323,58 +287,32 @@ void main() {
       final hostBSession = _makeSession(
         connectionId: 1,
         hostId: 20,
-        shellBuilder: () async {
+        shellBuilder: (_) async {
           hostBShellCalls++;
-          return _MockSshSession();
+          return MockSSHSession();
         },
       );
-      final hostASession = _makeSession(connectionId: 2, hostId: 10);
-      when(
-        () => hostASession.client.execute(
-          any(),
-          cancelled: any(named: 'cancelled'),
-          pty: any(named: 'pty'),
-          environment: any(named: 'environment'),
-        ),
-      ).thenAnswer((invocation) async {
-        if (invocation.namedArguments[#pty] != null) {
+      final hostASession = _makeSession(
+        connectionId: 2,
+        hostId: 10,
+        shellBuilder: (shell) async {
           hostAShellCalls++;
-          return hostASession.shell;
-        }
-        final execSession = _MockSshSession();
-        when(() => execSession.stdout).thenAnswer((_) => const Stream.empty());
-        when(() => execSession.stderr).thenAnswer((_) => const Stream.empty());
-        when(() => execSession.done).thenAnswer((_) => Future<void>.value());
-        when(() => execSession.exitCode).thenReturn(0);
-        when(execSession.close).thenReturn(null);
-        return execSession;
-      });
+          return shell;
+        },
+      );
 
       final notifier = _ControllableActiveSessionsNotifier(
         initialSessions: {1: hostBSession.session},
         onConnect: (hostId, forceNew) async => hostASession.session,
       );
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            hostRepositoryProvider.overrideWithValue(hostRepo),
-            portForwardRepositoryProvider.overrideWithValue(portForwardRepo),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(freeState),
-            ),
-            sharedClipboardProvider.overrideWith((ref) => Future.value(false)),
-            activeSessionsProvider.overrideWith(() => notifier),
-          ],
-          child: const MaterialApp(
-            home: TerminalScreen(
-              hostId: 10,
-              connectionId: 1,
-              openedFromNotification: true,
-            ),
-          ),
+      await pumpTerminal(
+        tester,
+        notifier,
+        const TerminalScreen(
+          hostId: 10,
+          connectionId: 1,
+          openedFromNotification: true,
         ),
       );
       await tester.pumpAndSettle();
@@ -392,9 +330,9 @@ void main() {
   );
 
   testWidgets(
-    'Bug #6: background disconnect during fresh shell startup clears _isConnecting and reconnects on resume',
+    'background disconnect during fresh shell startup clears _isConnecting and reconnects on resume',
     (tester) async {
-      final host = _buildHost(id: 11, label: 'startup-bg');
+      final host = testHost(id: 11, label: 'startup-bg');
       when(() => hostRepo.getById(11)).thenAnswer((_) async => host);
       when(() => hostRepo.updateLastConnected(11))
           .thenAnswer((_) async => true);
@@ -403,7 +341,7 @@ void main() {
       final first = _makeSession(
         connectionId: 101,
         hostId: 11,
-        shellBuilder: () => firstShellGate.future,
+        shellBuilder: (_) => firstShellGate.future,
       );
       final second = _makeSession(connectionId: 102, hostId: 11);
       var connectAttempts = 0;
@@ -415,22 +353,7 @@ void main() {
         },
       );
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            hostRepositoryProvider.overrideWithValue(hostRepo),
-            portForwardRepositoryProvider.overrideWithValue(portForwardRepo),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(freeState),
-            ),
-            sharedClipboardProvider.overrideWith((ref) => Future.value(false)),
-            activeSessionsProvider.overrideWith(() => notifier),
-          ],
-          child: const MaterialApp(home: TerminalScreen(hostId: 11)),
-        ),
-      );
+      await pumpTerminal(tester, notifier, const TerminalScreen(hostId: 11));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
 
@@ -465,9 +388,9 @@ void main() {
   );
 
   testWidgets(
-    'Bug #7: cancelling during _openShell disconnects the new session and skips auto-forwards and auto-connect',
+    'cancelling during _openShell disconnects the new session and skips auto-forwards and auto-connect',
     (tester) async {
-      final host = _buildHost(
+      final host = testHost(
         id: 12,
         label: 'cancel-shell',
         autoConnectCommand: 'echo SHOULD_NOT_RUN',
@@ -485,29 +408,14 @@ void main() {
       final sessionBundle = _makeSession(
         connectionId: 201,
         hostId: 12,
-        shellBuilder: () => shellGate.future,
+        shellBuilder: (_) => shellGate.future,
       );
 
       final notifier = _ControllableActiveSessionsNotifier(
         onConnect: (hostId, forceNew) async => sessionBundle.session,
       );
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            hostRepositoryProvider.overrideWithValue(hostRepo),
-            portForwardRepositoryProvider.overrideWithValue(portForwardRepo),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(freeState),
-            ),
-            sharedClipboardProvider.overrideWith((ref) => Future.value(false)),
-            activeSessionsProvider.overrideWith(() => notifier),
-          ],
-          child: const MaterialApp(home: TerminalScreen(hostId: 12)),
-        ),
-      );
+      await pumpTerminal(tester, notifier, const TerminalScreen(hostId: 12));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
 
@@ -536,9 +444,9 @@ void main() {
   );
 
   testWidgets(
-    'Perf #2: covering TerminalScreen with an opaque route deactivates wake lock and pauses remote clipboard polling',
+    'covering TerminalScreen with an opaque route deactivates wake lock and pauses remote clipboard polling',
     (tester) async {
-      final host = _buildHost(id: 13, label: 'covered-screen');
+      final host = testHost(id: 13, label: 'covered-screen');
       when(() => hostRepo.getById(13)).thenAnswer((_) async => host);
       when(() => hostRepo.updateLastConnected(13))
           .thenAnswer((_) async => true);
@@ -551,27 +459,16 @@ void main() {
           if (command.contains('flutty_clipboard_data')) {
             clipboardReadExecs++;
           }
-          final execSession = _MockSshSession();
-          final isClipboardRead = command.contains('pbpaste');
-          final output = isClipboardRead
-              ? base64Encode(utf8.encode('remote-clip'))
-              : '';
-          when(() => execSession.stdout).thenAnswer(
-            (_) => Stream<Uint8List>.value(
-              Uint8List.fromList(utf8.encode(output)),
-            ),
+          return execOutput(
+            command.contains('pbpaste')
+                ? base64Encode(utf8.encode('remote-clip'))
+                : '',
           );
-          when(() => execSession.stderr)
-              .thenAnswer((_) => const Stream<Uint8List>.empty());
-          when(() => execSession.done).thenAnswer((_) => Future<void>.value());
-          when(() => execSession.exitCode).thenReturn(0);
-          when(execSession.close).thenReturn(null);
-          return execSession;
         },
       );
       sessionBundle.session.getOrCreateTerminal();
 
-      final mockTmuxService = _MockTmuxService();
+      final mockTmuxService = MockTmuxService();
       when(
         () => mockTmuxService.foregroundSessionNameOrThrow(
           sessionBundle.session,
@@ -602,11 +499,11 @@ void main() {
               tmuxServiceProvider.overrideWithValue(mockTmuxService),
               terminalWakeLockServiceProvider.overrideWithValue(wakeLock),
               terminalWakeLockNotifierProvider.overrideWith(
-                _AlwaysEnabledWakeLockNotifier.new,
+                () => _AlwaysOnNotifier(SettingKeys.terminalWakeLock),
               ),
               sharedClipboardProvider.overrideWith((ref) => Future.value(true)),
               sharedClipboardNotifierProvider.overrideWith(
-                _AlwaysEnabledSharedClipboardNotifier.new,
+                () => _AlwaysOnNotifier(SettingKeys.sharedClipboard),
               ),
               sharedClipboardLocalReadProvider.overrideWith(
                 (ref) => Future.value(false),

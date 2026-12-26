@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -13,7 +11,6 @@ class _ResultHolder {
   bool resolved = false;
 }
 
-/// Registers tests from interactive_auth_dialog_test.dart.
 void registerWidgetInteractiveAuthDialogTests() {
   group('interactive_auth_dialog', () {
     group('interactive_auth_dialog', () {

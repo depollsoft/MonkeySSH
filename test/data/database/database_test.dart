@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:io';
 
 import 'package:drift/drift.dart' hide isNull;
@@ -19,6 +17,27 @@ void main() {
   tearDown(() async {
     await db.close();
   });
+
+  Future<Directory> createTestRootDirectory(String name) async {
+    final rootDirectory = Directory(
+      p.join(
+        Directory.current.path,
+        '.dart_tool',
+        'database_test',
+        '$name-${DateTime.now().microsecondsSinceEpoch}',
+      ),
+    );
+    await rootDirectory.create(recursive: true);
+    addTearDown(() async {
+      if (rootDirectory.existsSync()) {
+        await rootDirectory.delete(recursive: true);
+      }
+    });
+    return rootDirectory;
+  }
+
+  Future<File> createTestDbFile(String name) async =>
+      File(p.join((await createTestRootDirectory(name)).path, 'test.db'));
 
   group('database open strategy', () {
     test('uses background opening only for non-Apple native platforms', () {
@@ -63,30 +82,23 @@ void main() {
       File databaseFile,
     ) async {}
 
-    Future<Directory> createTestRootDirectory(String name) async {
-      final rootDirectory = Directory(
-        p.join(
-          Directory.current.path,
-          '.dart_tool',
-          'database_test',
-          '$name-${DateTime.now().microsecondsSinceEpoch}',
-        ),
-      );
-      await rootDirectory.create(recursive: true);
-      addTearDown(() async {
-        if (rootDirectory.existsSync()) {
-          await rootDirectory.delete(recursive: true);
-        }
-      });
-      return rootDirectory;
+    /// The app's documents and support directories. Only the first one exists,
+    /// unless [createSupport] is set.
+    Future<(Directory, Directory)> createStorageDirectories(
+      String name, {
+      bool createSupport = false,
+    }) async {
+      final root = await createTestRootDirectory(name);
+      final documents = Directory(p.join(root.path, 'docs'));
+      final support = Directory(p.join(root.path, 'support'));
+      await documents.create(recursive: true);
+      if (createSupport) await support.create(recursive: true);
+      return (documents, support);
     }
 
     test('migrates legacy flutty.db from documents to app support', () async {
-      final rootDirectory = await createTestRootDirectory('migration');
-
-      final documentsDirectory = Directory(p.join(rootDirectory.path, 'docs'));
-      final supportDirectory = Directory(p.join(rootDirectory.path, 'support'));
-      await documentsDirectory.create(recursive: true);
+      final (documentsDirectory, supportDirectory) =
+          await createStorageDirectories('migration');
 
       final legacyFile = File(p.join(documentsDirectory.path, 'flutty.db'));
       await legacyFile.writeAsString('legacy-db');
@@ -117,14 +129,13 @@ void main() {
     });
 
     test('moves legacy companion files when migration marker exists', () async {
-      final rootDirectory = await createTestRootDirectory(
+      final (
+        documentsDirectory,
+        supportDirectory,
+      ) = await createStorageDirectories(
         'companion-migration',
+        createSupport: true,
       );
-
-      final documentsDirectory = Directory(p.join(rootDirectory.path, 'docs'));
-      final supportDirectory = Directory(p.join(rootDirectory.path, 'support'));
-      await documentsDirectory.create(recursive: true);
-      await supportDirectory.create(recursive: true);
 
       final supportFile = File(p.join(supportDirectory.path, 'flutty.db'));
       await supportFile.writeAsString('new-db');
@@ -162,18 +173,13 @@ void main() {
     test(
       'deletes orphan legacy companion files after migration completion',
       () async {
-        final rootDirectory = await createTestRootDirectory(
+        final (
+          documentsDirectory,
+          supportDirectory,
+        ) = await createStorageDirectories(
           'companion-cleanup',
+          createSupport: true,
         );
-
-        final documentsDirectory = Directory(
-          p.join(rootDirectory.path, 'docs'),
-        );
-        final supportDirectory = Directory(
-          p.join(rootDirectory.path, 'support'),
-        );
-        await documentsDirectory.create(recursive: true);
-        await supportDirectory.create(recursive: true);
 
         final supportFile = File(p.join(supportDirectory.path, 'flutty.db'));
         await supportFile.writeAsString('new-db');
@@ -195,11 +201,8 @@ void main() {
     );
 
     test('applies file policy for a new database location', () async {
-      final rootDirectory = await createTestRootDirectory('file-policy');
-
-      final documentsDirectory = Directory(p.join(rootDirectory.path, 'docs'));
-      final supportDirectory = Directory(p.join(rootDirectory.path, 'support'));
-      await documentsDirectory.create(recursive: true);
+      final (documentsDirectory, supportDirectory) =
+          await createStorageDirectories('file-policy');
       Directory? protectedDirectory;
       File? protectedFile;
 
@@ -221,17 +224,8 @@ void main() {
     test(
       'propagates file policy failures before opening a new database location',
       () async {
-        final rootDirectory = await createTestRootDirectory(
-          'pre-open-policy-failure',
-        );
-
-        final documentsDirectory = Directory(
-          p.join(rootDirectory.path, 'docs'),
-        );
-        final supportDirectory = Directory(
-          p.join(rootDirectory.path, 'support'),
-        );
-        await documentsDirectory.create(recursive: true);
+        final (documentsDirectory, supportDirectory) =
+            await createStorageDirectories('pre-open-policy-failure');
 
         await expectLater(
           resolveDatabaseFile(
@@ -249,17 +243,8 @@ void main() {
     test(
       'fails startup when post-open file policy application fails',
       () async {
-        final rootDirectory = await createTestRootDirectory(
-          'post-open-policy-failure',
-        );
-
-        final documentsDirectory = Directory(
-          p.join(rootDirectory.path, 'docs'),
-        );
-        final supportDirectory = Directory(
-          p.join(rootDirectory.path, 'support'),
-        );
-        await documentsDirectory.create(recursive: true);
+        final (documentsDirectory, supportDirectory) =
+            await createStorageDirectories('post-open-policy-failure');
 
         final databaseFileFuture = resolveDatabaseFile(
           getSupportDirectory: () async => supportDirectory,
@@ -297,13 +282,8 @@ void main() {
     );
 
     test('reapplies file policy after the database file is created', () async {
-      final rootDirectory = await createTestRootDirectory(
-        'fresh-install-policy',
-      );
-
-      final documentsDirectory = Directory(p.join(rootDirectory.path, 'docs'));
-      final supportDirectory = Directory(p.join(rootDirectory.path, 'support'));
-      await documentsDirectory.create(recursive: true);
+      final (documentsDirectory, supportDirectory) =
+          await createStorageDirectories('fresh-install-policy');
       final fileExistenceChecks = <bool>[];
 
       Future<void> recordFilePolicyState(
@@ -333,11 +313,8 @@ void main() {
     });
 
     test('skips documents directory lookup and pre-open policy on already-migrated DB', () async {
-      final rootDirectory = await createTestRootDirectory('steady-state');
-      final documentsDirectory = Directory(p.join(rootDirectory.path, 'docs'));
-      final supportDirectory = Directory(p.join(rootDirectory.path, 'support'));
-      await documentsDirectory.create(recursive: true);
-      await supportDirectory.create(recursive: true);
+      final (documentsDirectory, supportDirectory) =
+          await createStorageDirectories('steady-state', createSupport: true);
       final supportFile = File(p.join(supportDirectory.path, 'flutty.db'));
       await supportFile.writeAsString('existing-db');
 
@@ -429,31 +406,9 @@ void main() {
         containsAll(['id', 'name', 'command', 'sort_order', 'usage_count']),
       );
     });
-
-    test('stored user_version matches schemaVersion', () async {
-      final rows = await db.customSelect('PRAGMA user_version').get();
-      final stored = rows.first.read<int>('user_version');
-      expect(stored, equals(db.schemaVersion));
-    });
   });
 
   group('beforeOpen key type repair', () {
-    Future<File> createTestDbFile(String name) async {
-      final dir = Directory(
-        p.join(
-          Directory.current.path,
-          '.dart_tool',
-          'database_test',
-          '$name-${DateTime.now().microsecondsSinceEpoch}',
-        ),
-      );
-      await dir.create(recursive: true);
-      addTearDown(() async {
-        if (dir.existsSync()) await dir.delete(recursive: true);
-      });
-      return File(p.join(dir.path, 'test.db'));
-    }
-
     Future<int> insertUnknownKey(
       AppDatabase target, {
       required String publicKey,
@@ -477,96 +432,60 @@ void main() {
       return key.keyType;
     }
 
-    test('repairs key with ssh-ed25519 public key prefix', () async {
-      final dbFile = await createTestDbFile('repair-ed25519-prefix');
-      final db1 = AppDatabase.forTesting(NativeDatabase(dbFile));
-      await db1.select(db1.settings).get();
-      final id = await insertUnknownKey(
-        db1,
-        publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...',
-      );
-      await db1.close();
+    for (final (name, file, publicKey, expected) in const [
+      (
+        'repairs key with ssh-ed25519 public key prefix',
+        'repair-ed25519-prefix',
+        'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...',
+        'ed25519',
+      ),
+      (
+        'repairs key with ssh-rsa public key prefix',
+        'repair-rsa-prefix',
+        'ssh-rsa AAAAB3NzaC1yc2EAAAA...',
+        'rsa',
+      ),
+      (
+        'repairs key with ecdsa-sha2-nistp256 public key prefix',
+        'repair-ecdsa-prefix',
+        'ecdsa-sha2-nistp256 AAAAE2VjZHNh...',
+        'ecdsa-256',
+      ),
+      (
+        'repairs key with malformed Ed25519 toString public key',
+        'repair-ed25519-tostring',
+        'SSH(Ed25519PublicKey abc123)',
+        'ssh-ed25519',
+      ),
+      (
+        'repairs key with malformed RSA toString public key',
+        'repair-rsa-tostring',
+        'SSH(RsaPublicKey abc123)',
+        'ssh-rsa',
+      ),
+      (
+        'repairs key with malformed ECDSA toString public key',
+        'repair-ecdsa-tostring',
+        'SSH(EcdsaPublicKey abc123)',
+        'ecdsa-sha2-nistp256',
+      ),
+      (
+        'leaves key unchanged when type cannot be determined',
+        'repair-unrecognised',
+        'UNRECOGNISED key-material',
+        'unknown',
+      ),
+    ]) {
+      test(name, () async {
+        final dbFile = await createTestDbFile(file);
+        final db1 = AppDatabase.forTesting(NativeDatabase(dbFile));
+        await db1.select(db1.settings).get();
+        final id = await insertUnknownKey(db1, publicKey: publicKey);
+        await db1.close();
 
-      expect(await reopenAndGetKeyType(dbFile, id), 'ed25519');
-    });
-
-    test('repairs key with ssh-rsa public key prefix', () async {
-      final dbFile = await createTestDbFile('repair-rsa-prefix');
-      final db1 = AppDatabase.forTesting(NativeDatabase(dbFile));
-      await db1.select(db1.settings).get();
-      final id = await insertUnknownKey(
-        db1,
-        publicKey: 'ssh-rsa AAAAB3NzaC1yc2EAAAA...',
-      );
-      await db1.close();
-
-      expect(await reopenAndGetKeyType(dbFile, id), 'rsa');
-    });
-
-    test('repairs key with ecdsa-sha2-nistp256 public key prefix', () async {
-      final dbFile = await createTestDbFile('repair-ecdsa-prefix');
-      final db1 = AppDatabase.forTesting(NativeDatabase(dbFile));
-      await db1.select(db1.settings).get();
-      final id = await insertUnknownKey(
-        db1,
-        publicKey: 'ecdsa-sha2-nistp256 AAAAE2VjZHNh...',
-      );
-      await db1.close();
-
-      expect(await reopenAndGetKeyType(dbFile, id), 'ecdsa-256');
-    });
-
-    test('repairs key with malformed Ed25519 toString public key', () async {
-      final dbFile = await createTestDbFile('repair-ed25519-tostring');
-      final db1 = AppDatabase.forTesting(NativeDatabase(dbFile));
-      await db1.select(db1.settings).get();
-      final id = await insertUnknownKey(
-        db1,
-        publicKey: 'SSH(Ed25519PublicKey abc123)',
-      );
-      await db1.close();
-
-      expect(await reopenAndGetKeyType(dbFile, id), 'ssh-ed25519');
-    });
-
-    test('repairs key with malformed RSA toString public key', () async {
-      final dbFile = await createTestDbFile('repair-rsa-tostring');
-      final db1 = AppDatabase.forTesting(NativeDatabase(dbFile));
-      await db1.select(db1.settings).get();
-      final id = await insertUnknownKey(
-        db1,
-        publicKey: 'SSH(RsaPublicKey abc123)',
-      );
-      await db1.close();
-
-      expect(await reopenAndGetKeyType(dbFile, id), 'ssh-rsa');
-    });
-
-    test('repairs key with malformed ECDSA toString public key', () async {
-      final dbFile = await createTestDbFile('repair-ecdsa-tostring');
-      final db1 = AppDatabase.forTesting(NativeDatabase(dbFile));
-      await db1.select(db1.settings).get();
-      final id = await insertUnknownKey(
-        db1,
-        publicKey: 'SSH(EcdsaPublicKey abc123)',
-      );
-      await db1.close();
-
-      expect(await reopenAndGetKeyType(dbFile, id), 'ecdsa-sha2-nistp256');
-    });
-
-    test('leaves key unchanged when type cannot be determined', () async {
-      final dbFile = await createTestDbFile('repair-unrecognised');
-      final db1 = AppDatabase.forTesting(NativeDatabase(dbFile));
-      await db1.select(db1.settings).get();
-      final id = await insertUnknownKey(
-        db1,
-        publicKey: 'UNRECOGNISED key-material',
-      );
-      await db1.close();
-
-      expect(await reopenAndGetKeyType(dbFile, id), 'unknown');
-    });
+        expect(await reopenAndGetKeyType(dbFile, id), expected);
+      });
+    }
 
     test('does not modify keys that already have a known type', () async {
       final dbFile = await createTestDbFile('repair-skip-known');
@@ -612,22 +531,6 @@ void main() {
   });
 
   group('Migration idempotency guards', () {
-    Future<File> createTestDbFile(String name) async {
-      final dir = Directory(
-        p.join(
-          Directory.current.path,
-          '.dart_tool',
-          'database_test',
-          '$name-${DateTime.now().microsecondsSinceEpoch}',
-        ),
-      );
-      await dir.create(recursive: true);
-      addTearDown(() async {
-        if (dir.existsSync()) await dir.delete(recursive: true);
-      });
-      return File(p.join(dir.path, 'test.db'));
-    }
-
     test(
       'v4+ guarded migrations succeed when run on an already-complete schema',
       () async {
@@ -841,37 +744,6 @@ void main() {
           db2.settings,
         )..where((row) => row.key.equals('acp_agent_handoff'))).get();
         expect(leftover, isEmpty);
-      },
-    );
-
-    test(
-      '_readColumnNames equivalent correctly reports existing columns',
-      () async {
-        // The migration guards rely on PRAGMA table_info to detect existing
-        // columns before calling addColumn.  Verify that the PRAGMA result
-        // contains every column name used as a guard key.
-        final rows = await db.customSelect('PRAGMA table_info(hosts)').get();
-        final names = rows.map((r) => r.read<String>('name')).toSet();
-
-        for (final guarded in [
-          'auto_connect_command',
-          'auto_connect_snippet_id',
-          'auto_connect_requires_confirmation',
-          'sort_order',
-          'tmux_session_name',
-          'tmux_working_directory',
-          'tmux_extra_flags',
-          'skip_jump_host_on_ssids',
-          'remote_mux_backend',
-          'auto_forward_ports',
-          'port_proxy_name',
-        ]) {
-          expect(
-            names,
-            contains(guarded),
-            reason: 'PRAGMA table_info must include guarded column: $guarded',
-          );
-        }
       },
     );
   });

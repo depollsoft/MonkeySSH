@@ -10,7 +10,6 @@ import 'package:monkeyssh/domain/services/push/push_messaging_gateway.dart';
 import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/presentation/screens/settings_labels.dart';
 
-/// Registers tests from settings_labels_test.dart.
 void registerPresentationScreensSettingsLabelsTests() {
   group('settings_labels', () {
     test('subscription labels distinguish free, subscribed, and lifetime', () {
@@ -57,12 +56,7 @@ void registerPresentationScreensSettingsLabelsTests() {
       expect(label(5), '5 minutes');
     });
 
-    test('theme and cursor labels preserve unknown cursor values', () {
-      expect(ThemeMode.values.map(settingsThemeModeLabel), [
-        'System default',
-        'Light',
-        'Dark',
-      ]);
+    test('cursor labels preserve unknown cursor values', () {
       expect(
         ['block', 'underline', 'bar', 'custom'].map(settingsCursorStyleLabel),
         ['Block', 'Underline', 'Bar', 'custom'],

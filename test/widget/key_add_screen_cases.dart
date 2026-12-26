@@ -10,13 +10,45 @@ import 'package:monkeyssh/domain/services/key_service.dart';
 import 'package:monkeyssh/presentation/screens/key_add_screen.dart';
 import 'package:monkeyssh/presentation/screens/ssh_key_validation.dart';
 
+import '../helpers/view_size.dart';
+
 class _MockKeyService extends Mock implements KeyService {}
 
 // KeyService is mocked; only the form's PEM envelope check needs to pass.
 const _privateKeyFixture =
     '-----BEGIN TEST FIXTURE-----\n-----END TEST FIXTURE-----';
 
-/// Registers tests from key_add_screen_test.dart.
+/// Shows the form and fills in [name], plus the private key when [importing].
+Future<void> _pumpFilledForm(
+  WidgetTester tester,
+  KeyService service, {
+  required bool importing,
+  required String name,
+}) async {
+  await useSurfaceSize(tester, const Size(800, 1200));
+  final db = AppDatabase.forTesting(NativeDatabase.memory());
+  addTearDown(db.close);
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        databaseProvider.overrideWithValue(db),
+        keyServiceProvider.overrideWithValue(service),
+      ],
+      child: MaterialApp(
+        home: KeyAddScreen(initialTabIndex: importing ? 1 : 0),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  await tester.enterText(find.widgetWithText(TextFormField, 'Key Name'), name);
+  if (importing) {
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Private Key (PEM format)'),
+      _privateKeyFixture,
+    );
+  }
+}
+
 void registerWidgetKeyAddScreenTests() {
   group('key_add_screen', () {
     for (final importing in [false, true]) {
@@ -24,33 +56,13 @@ void registerWidgetKeyAddScreenTests() {
         testWidgets(
           '${importing ? 'import' : 'generation'} rejects invalid key name length ${name.length}',
           (tester) async {
-            await tester.binding.setSurfaceSize(const Size(800, 1200));
-            addTearDown(() => tester.binding.setSurfaceSize(null));
-            final db = AppDatabase.forTesting(NativeDatabase.memory());
-            addTearDown(db.close);
             final service = _MockKeyService();
-            await tester.pumpWidget(
-              ProviderScope(
-                overrides: [
-                  databaseProvider.overrideWithValue(db),
-                  keyServiceProvider.overrideWithValue(service),
-                ],
-                child: MaterialApp(
-                  home: KeyAddScreen(initialTabIndex: importing ? 1 : 0),
-                ),
-              ),
+            await _pumpFilledForm(
+              tester,
+              service,
+              importing: importing,
+              name: name,
             );
-            await tester.pumpAndSettle();
-            await tester.enterText(
-              find.widgetWithText(TextFormField, 'Key Name'),
-              name,
-            );
-            if (importing) {
-              await tester.enterText(
-                find.widgetWithText(TextFormField, 'Private Key (PEM format)'),
-                _privateKeyFixture,
-              );
-            }
             final submit = find.text(importing ? 'Import Key' : 'Generate Key');
             expect(submit.hitTestable(), findsOneWidget);
             await tester.tap(submit);
@@ -76,38 +88,18 @@ void registerWidgetKeyAddScreenTests() {
       testWidgets(
         '${importing ? 'import' : 'generation'} accepts a trimmed 255-character name',
         (tester) async {
-          await tester.binding.setSurfaceSize(const Size(800, 1200));
-          addTearDown(() => tester.binding.setSurfaceSize(null));
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
           final service = _MockKeyService();
           final name = 'x' * 255;
           Future<SshKey?> submitKey() => importing
               ? service.importKey(name: name, privateKeyPem: _privateKeyFixture)
               : service.generateKey(name: name, keyType: SshKeyType.ed25519);
           when(submitKey).thenAnswer((_) async => null);
-          await tester.pumpWidget(
-            ProviderScope(
-              overrides: [
-                databaseProvider.overrideWithValue(db),
-                keyServiceProvider.overrideWithValue(service),
-              ],
-              child: MaterialApp(
-                home: KeyAddScreen(initialTabIndex: importing ? 1 : 0),
-              ),
-            ),
+          await _pumpFilledForm(
+            tester,
+            service,
+            importing: importing,
+            name: ' $name ',
           );
-          await tester.pumpAndSettle();
-          await tester.enterText(
-            find.widgetWithText(TextFormField, 'Key Name'),
-            ' $name ',
-          );
-          if (importing) {
-            await tester.enterText(
-              find.widgetWithText(TextFormField, 'Private Key (PEM format)'),
-              _privateKeyFixture,
-            );
-          }
           final submit = find.text(importing ? 'Import Key' : 'Generate Key');
           await tester.ensureVisible(submit);
           await tester.tap(submit);

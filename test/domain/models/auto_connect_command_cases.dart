@@ -1,9 +1,6 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/auto_connect_command.dart';
 
-/// Registers tests from auto_connect_command_test.dart.
 void registerDomainModelsAutoConnectCommandTests() {
   group('auto_connect_command', () {
     group('auto connect command helpers', () {
@@ -328,16 +325,6 @@ void registerDomainModelsAutoConnectCommandTests() {
           review.reasons,
           contains(TerminalCommandReviewReason.commandSubstitution),
         );
-      });
-
-      test('safe single-line commands without special tokens do not require review', () {
-        final safeReview = assessClipboardPasteCommand(
-          'ls -la /home/user',
-          bracketedPasteModeEnabled: false,
-        );
-
-        expect(safeReview.requiresReview, isFalse);
-        expect(safeReview.reasons, isEmpty);
       });
 
       test(

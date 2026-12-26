@@ -6,11 +6,11 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
-import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/services/socks5_protocol.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 
 const _timeout = Duration(seconds: 5);
 
@@ -232,20 +232,6 @@ class _ClosableChannel implements SSHForwardChannel {
   Future<void> flush() async {}
 }
 
-PortForward _socksForward({String localHost = '127.0.0.1'}) => PortForward(
-  id: 7,
-  name: 'Office',
-  hostId: 42,
-  forwardType: 'dynamic',
-  localHost: localHost,
-  localPort: 0,
-  remoteHost: '',
-  remotePort: 0,
-  autoStart: false,
-  createdAt: DateTime(2026),
-);
-
-/// Registers tests from ssh_dynamic_forward_test.dart.
 void registerDomainServicesSshDynamicForwardTests() {
   group('ssh_dynamic_forward', () {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -261,7 +247,7 @@ void registerDomainServicesSshDynamicForwardTests() {
 
     Future<int> startSocks({String localHost = '127.0.0.1'}) async {
       expect(
-        await session.startPortForward(_socksForward(localHost: localHost)),
+        await session.startPortForward(testSocksForward(localHost: localHost)),
         isTrue,
       );
       return session.activeTunnels.single.localPort;

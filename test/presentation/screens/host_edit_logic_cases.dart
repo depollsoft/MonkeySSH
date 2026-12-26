@@ -5,7 +5,6 @@ import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/presentation/screens/host_edit_logic.dart';
 import 'package:monkeyssh/presentation/view_models/host_edit_view_model.dart';
 
-/// Registers tests from host_edit_logic_test.dart.
 void registerPresentationScreensHostEditLogicTests() {
   group('host_edit_logic', () {
     test('screen field length validation counts the untrimmed value', () {

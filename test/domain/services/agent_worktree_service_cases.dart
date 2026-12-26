@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -77,8 +75,6 @@ class _LocalShell implements AgentWorktreeShell {
     return AgentWorktreeExecResult(stdout: await stdout, exitCode: exitCode);
   }
 }
-
-class _MockExecSession extends Mock implements SSHSession {}
 
 class _FixedShell implements AgentWorktreeShell {
   _FixedShell(this.stdout);
@@ -159,8 +155,19 @@ Matcher _throwsKind(AgentWorktreeErrorKind kind) => throwsA(
   isA<AgentWorktreeException>().having((error) => error.kind, 'kind', kind),
 );
 
+SshSession _session(MockSshClient client, int connectionId) => SshSession(
+  connectionId: connectionId,
+  hostId: 7,
+  client: client,
+  config: const SshConnectionConfig(
+    hostname: 'example.com',
+    port: 22,
+    username: 'dev',
+  ),
+);
+
 SSHSession _exec(String stdout, StreamController<Uint8List> input) {
-  final exec = _MockExecSession();
+  final exec = MockSSHSession();
   when(() => exec.channel).thenReturn(MockUnderlyingSshChannel());
   when(() => exec.stdin).thenReturn(input.sink);
   when(() => exec.stdout)
@@ -220,16 +227,7 @@ void registerAgentWorktreeCoreTests() {
       );
       await registry.add(pending);
       final client = MockSshClient();
-      final session = SshSession(
-        connectionId: 45,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'dev',
-        ),
-      );
+      final session = _session(client, 45);
       final launcher = AgentWorktreeLauncher(
         service: const AgentWorktreeService(),
         registry: registry,
@@ -266,16 +264,7 @@ void registerAgentWorktreeCoreTests() {
         cancelled: any(named: 'cancelled'),
       ),
     ).thenAnswer((_) => opening.future);
-    final session = SshSession(
-      connectionId: 44,
-      hostId: 7,
-      client: client,
-      config: const SshConnectionConfig(
-        hostname: 'example.com',
-        port: 22,
-        username: 'dev',
-      ),
-    );
+    final session = _session(client, 44);
     var current = true;
     final shell = SshAgentWorktreeShell(session, stillWanted: () => current);
     final pending = shell.run(
@@ -322,16 +311,7 @@ void registerAgentWorktreeCoreTests() {
             input.stream.listen(received.addAll);
             return _exec(replies.removeAt(0), input);
           });
-      final session = SshSession(
-        connectionId: 41,
-        hostId: 7,
-        client: client,
-        config: const SshConnectionConfig(
-          hostname: 'example.com',
-          port: 22,
-          username: 'dev',
-        ),
-      );
+      final session = _session(client, 41);
       const hostile = r"x'; rm -rf ~; echo \' $(id) `id`";
 
       await const AgentWorktreeService().create(

@@ -7,8 +7,9 @@ const _viewport = Size(400, 400);
 const _content = Size(400, 200);
 
 Future<GlobalKey<ZoomableImageViewerState>> _pumpViewer(
-  WidgetTester tester,
-) async {
+  WidgetTester tester, {
+  String? semanticLabel,
+}) async {
   final key = GlobalKey<ZoomableImageViewerState>();
   await tester.pumpWidget(
     Directionality(
@@ -19,6 +20,7 @@ Future<GlobalKey<ZoomableImageViewerState>> _pumpViewer(
           size: _viewport,
           child: ZoomableImageViewer(
             key: key,
+            semanticLabel: semanticLabel,
             child: SizedBox.fromSize(size: _content),
           ),
         ),
@@ -59,24 +61,7 @@ void main() {
 
   testWidgets('a screen reader activation toggles the zoom', (tester) async {
     final semantics = tester.ensureSemantics();
-    final key = GlobalKey<ZoomableImageViewerState>();
-    await tester.pumpWidget(
-      Directionality(
-        textDirection: TextDirection.ltr,
-        child: Align(
-          alignment: Alignment.topLeft,
-          child: SizedBox.fromSize(
-            size: _viewport,
-            child: ZoomableImageViewer(
-              key: key,
-              semanticLabel: 'photo.png',
-              child: SizedBox.fromSize(size: _content),
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.pump();
+    final key = await _pumpViewer(tester, semanticLabel: 'photo.png');
     final state = key.currentState!;
     final node = find.semantics.byLabel('photo.png');
 

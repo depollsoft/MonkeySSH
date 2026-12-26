@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:drift/native.dart';
@@ -93,8 +91,6 @@ class _Connector extends FakeAcpBridgeConnector {
       );
 }
 
-Future<void> _pump() => pumpAcpEventLoop();
-
 const _form = <String, Object?>{
   'mode': 'form',
   'message': 'Pick a strategy',
@@ -110,7 +106,6 @@ const _form = <String, Object?>{
   },
 };
 
-/// Registers tests from acp_session_manager_elicitation_test.dart.
 void registerDomainServicesAcpSessionManagerElicitationTests() {
   group('acp_session_manager_elicitation', () {
     late AppDatabase database;
@@ -134,14 +129,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
       await database.close();
     });
 
-    Future<AcpSessionKey> start() async {
-      final result = await manager.startNewSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.copilotCli,
-        cwd: '/repo',
-      );
-      return (result as AcpSessionLaunchStarted).key;
-    }
+    Future<AcpSessionKey> start() => startAcpTestSession(manager);
 
     AcpSessionState stateOf(AcpSessionKey key) =>
         manager.state.byKeyValue(key.value)!;
@@ -161,7 +149,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
           ..._form,
           'sessionId': key.acpSessionId,
         });
-      await _pump();
+      await pumpAcpEventLoop();
 
       final pending = stateOf(key).pendingElicitations.single;
       expect(pending.requestKey, startsWith('s:elicit-1#'));
@@ -172,7 +160,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         pending.requestKey,
         content: {'strategy': 'safe'},
       );
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).pendingElicitations, isEmpty);
       expect(agent.responses['elicit-1']!['result'], {
         'action': 'accept',
@@ -198,10 +186,10 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
             {'optionId': 'b', 'name': 'Production', 'kind': 'allow_once'},
           ],
         });
-        await _pump();
+        await pumpAcpEventLoop();
         final pending = stateOf(key).pendingPermissions.single;
         await manager.respondToPermission(key, pending.requestKey, 'a');
-        await _pump();
+        await pumpAcpEventLoop();
       }
       final entries = stateOf(key).timeline.entries;
       expect(entries.whereType<AcpQuestionResponseEntry>().single.answers, [
@@ -217,13 +205,13 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         key,
         acpSessionId: 'stored',
       );
-      await _pump();
+      await pumpAcpEventLoop();
       expect(agent.heldSetupId, isNotNull);
       agent.request('borrowed', 'elicitation/create', {
         ..._form,
         'sessionId': 'stored',
       });
-      await _pump();
+      await pumpAcpEventLoop();
       await manager.acceptElicitation(
         key,
         stateOf(key).pendingElicitations.single.requestKey,
@@ -262,7 +250,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
               {'optionId': 'a', 'name': 'Staging', 'kind': 'allow_once'},
             ],
           });
-        await _pump();
+        await pumpAcpEventLoop();
         final pending = stateOf(key).pendingPermissions.single;
         await manager.respondToPermission(key, pending.requestKey, 'a');
         final entries = stateOf(key).timeline.entries;
@@ -283,7 +271,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         ..._form,
         'sessionId': key.acpSessionId,
       });
-      await _pump();
+      await pumpAcpEventLoop();
       final pending = stateOf(key).pendingElicitations.single;
       await expectLater(
         manager.acceptElicitation(
@@ -321,14 +309,14 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
             ..._form,
             'sessionId': key.acpSessionId,
           });
-        await _pump();
+        await pumpAcpEventLoop();
         expect(stateOf(key).pendingPermissions, hasLength(1));
         expect(stateOf(key).pendingElicitations, hasLength(1));
 
         agent
           ..notify(acpCancelRequestMethod, {'requestId': 'perm-1'})
           ..notify(acpCancelRequestMethod, {'requestId': 2});
-        await _pump();
+        await pumpAcpEventLoop();
         expect(stateOf(key).pendingPermissions, isEmpty);
         expect(stateOf(key).pendingElicitations, isEmpty);
         expect(
@@ -349,11 +337,11 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
           ..._form,
           'sessionId': key.acpSessionId,
         });
-      await _pump();
+      await pumpAcpEventLoop();
       final shown = stateOf(key).pendingElicitations.single;
 
       agent.notify(kAcpPeerRequestResolvedMethod, {'requestId': 'elicit-1'});
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).pendingElicitations, isEmpty);
       // The bridge already has the other device's answer.
       expect(agent.responses.containsKey('elicit-1'), isFalse);
@@ -381,7 +369,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         acpSessionId: 'session-9',
         cwd: '/repo',
       );
-      await _pump();
+      await pumpAcpEventLoop();
       final agent = connector.agents.values.single;
       expect(agent.heldSetupId, isNotNull);
 
@@ -391,7 +379,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         ..._form,
         'sessionId': 'session-9',
       });
-      await _pump();
+      await pumpAcpEventLoop();
       final session = manager.state.sessions.single;
       expect(session.status, isNot(AcpConnectionStatus.ready));
       final pending = session.pendingElicitations.single;
@@ -402,7 +390,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
         pending.requestKey,
         content: {'strategy': 'safe'},
       );
-      await _pump();
+      await pumpAcpEventLoop();
       expect(agent.responses['elicit-load']!['result'], {
         'action': 'accept',
         'content': {'strategy': 'safe'},
@@ -436,7 +424,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
             acpSessionId: 'stored',
             cwd: '/repo',
           );
-          await _pump();
+          await pumpAcpEventLoop();
           final agent = connector.agents['live']!;
           expect(agent.methods, contains('session/load'));
           if (replay) {
@@ -459,7 +447,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
                 {'optionId': 'a', 'name': 'fast', 'kind': 'allow_once'},
               ],
             });
-            await _pump();
+            await pumpAcpEventLoop();
             final chat = manager.state.sessions.single;
             await manager.respondToPermission(
               chat.key,
@@ -472,7 +460,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
               'sessionId': 'stored',
               if (!replay) 'toolCallId': 'interaction_1',
             });
-            await _pump();
+            await pumpAcpEventLoop();
             final chat = manager.state.sessions.single;
             await manager.acceptElicitation(
               chat.key,
@@ -509,18 +497,18 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
           'url': 'https://auth.example.com/connect',
           'message': 'Connect your account',
         });
-      await _pump();
+      await pumpAcpEventLoop();
       await manager.acceptElicitation(
         key,
         stateOf(key).pendingElicitations.single.requestKey,
       );
-      await _pump();
+      await pumpAcpEventLoop();
       expect(agent.responses['url-1']!['result'], {'action': 'accept'});
       expect(stateOf(key).timeline.entries, isEmpty);
       expect(stateOf(key).awaitingElicitations.single.host, 'auth.example.com');
 
       agent.notify('elicitation/complete', {'elicitationId': 'oauth-1'});
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).awaitingElicitations, isEmpty);
     });
 
@@ -535,7 +523,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
             ..._form,
             'requestId': 99,
           });
-        await _pump();
+        await pumpAcpEventLoop();
         expect(stateOf(key).pendingElicitations.single.isRequestScoped, isTrue);
         expect(stateOf(fork).pendingElicitations, hasLength(1));
 
@@ -543,7 +531,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
           fork,
           stateOf(fork).pendingElicitations.single.requestKey,
         );
-        await _pump();
+        await pumpAcpEventLoop();
         expect(stateOf(key).pendingElicitations, isEmpty);
         expect(stateOf(fork).pendingElicitations, isEmpty);
         expect(agent.responses['scoped']!['result'], {'action': 'decline'});
@@ -558,7 +546,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
           ..._form,
           'sessionId': key.acpSessionId,
         });
-      await _pump();
+      await pumpAcpEventLoop();
       await manager.stopSession(key);
       expect(agent.responses['elicit']!['result'], {'action': 'cancel'});
     });
@@ -567,7 +555,7 @@ void registerDomainServicesAcpSessionManagerElicitationTests() {
       final key = await start();
       final agent = connector.agents[key.bridgeId]!;
       final prompt = manager.prompt(key, const [AcpTextContent('hello')]);
-      await _pump();
+      await pumpAcpEventLoop();
       expect(stateOf(key).promptStatus, AcpPromptStatus.streaming);
       agent.failPrompt(acpRequestCancelledErrorCode);
       final result = await prompt;

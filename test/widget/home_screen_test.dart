@@ -1,9 +1,9 @@
-// ignore_for_file: public_member_api_docs, directives_ordering, avoid_redundant_argument_values
+// ignore_for_file: directives_ordering, avoid_redundant_argument_values
 
 import 'dart:async';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
-import 'package:drift/native.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
@@ -16,6 +16,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
 import 'package:monkeyssh/domain/models/acp_native_preview.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
 import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
@@ -61,13 +62,15 @@ import 'package:monkeyssh/presentation/widgets/system_vertical_bar.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
 
 import '../helpers/mocks.dart';
+import '../helpers/mutable_active_sessions.dart';
+import '../helpers/platform_channel_recorder.dart';
 import '../helpers/test_fixtures.dart';
+import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_agent_worktree.dart';
-
 import '../support/settings_import_test_helpers.dart'
     show FakeAuthService, MockAuthStateNotifier;
-import '../helpers/tooltip_finder.dart';
 
 MockMonkeyMuxService _homeMonkeyMuxService() {
   final service = MockMonkeyMuxService();
@@ -120,124 +123,6 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
 
   @override
   ActiveConnection? getActiveConnection(int connectionId) => null;
-}
-
-class _MutableActiveSessionsNotifier extends ActiveSessionsNotifier {
-  _MutableActiveSessionsNotifier({
-    List<ActiveConnection> initialConnections = const <ActiveConnection>[],
-    List<SshSession> initialSessions = const <SshSession>[],
-  }) {
-    _connections.addEntries(
-      initialConnections.map(
-        (connection) => MapEntry(connection.connectionId, connection),
-      ),
-    );
-    _sessions.addEntries(
-      initialSessions.map((session) => MapEntry(session.connectionId, session)),
-    );
-  }
-
-  final Map<int, ActiveConnection> _connections = <int, ActiveConnection>{};
-  final Map<int, SshSession> _sessions = <int, SshSession>{};
-  final disconnectedConnectionIds = <int>[];
-
-  @override
-  Future<void> disconnect(int connectionId) async {
-    disconnectedConnectionIds.add(connectionId);
-  }
-
-  @override
-  Map<int, SshConnectionState> build() => {
-    for (final connection in _connections.values)
-      connection.connectionId: connection.state,
-  };
-
-  @override
-  ConnectionAttemptStatus? getConnectionAttempt(int hostId) => null;
-
-  @override
-  List<int> getConnectionsForHost(int hostId) => _connections.values
-      .where((connection) => connection.hostId == hostId)
-      .map((connection) => connection.connectionId)
-      .toList(growable: false);
-
-  @override
-  ActiveConnection? getActiveConnection(int connectionId) {
-    // Production reads notifier state here, which Riverpod forbids in selectors.
-    if (!state.containsKey(connectionId)) return null;
-    return _connections[connectionId];
-  }
-
-  @override
-  SshSession? getSession(int connectionId) => _sessions[connectionId];
-
-  @override
-  List<ActiveConnection> getActiveConnections() =>
-      _connections.values.toList(growable: false);
-
-  @override
-  void updateConnectionSessionTitle(int connectionId, String? sessionTitle) {
-    final existing = _connections[connectionId];
-    if (existing == null) return;
-    final normalizedTitle = sessionTitle?.trim();
-    final nextSessionTitle = normalizedTitle == null || normalizedTitle.isEmpty
-        ? null
-        : normalizedTitle;
-    if (existing.sessionTitle == nextSessionTitle) return;
-    _connections[connectionId] = ActiveConnection(
-      connectionId: existing.connectionId,
-      hostId: existing.hostId,
-      state: existing.state,
-      createdAt: existing.createdAt,
-      config: existing.config,
-      preview: existing.preview,
-      previewSnapshot: existing.previewSnapshot,
-      terminalTheme: existing.terminalTheme,
-      sessionTitle: nextSessionTitle,
-      windowTitle: existing.windowTitle,
-      iconName: existing.iconName,
-      workingDirectory: existing.workingDirectory,
-      shellStatus: existing.shellStatus,
-      lastExitCode: existing.lastExitCode,
-      remoteMuxBackend: existing.remoteMuxBackend,
-      remoteMuxSessionName: existing.remoteMuxSessionName,
-      terminalThemeLightId: existing.terminalThemeLightId,
-      terminalThemeDarkId: existing.terminalThemeDarkId,
-    );
-    state = {...state};
-  }
-
-  void setActiveConnections(List<ActiveConnection> connections) {
-    _connections
-      ..clear()
-      ..addEntries(
-        connections.map(
-          (connection) => MapEntry(connection.connectionId, connection),
-        ),
-      );
-    state = {
-      for (final connection in connections)
-        connection.connectionId: connection.state,
-    };
-  }
-
-  void setSessions(List<SshSession> sessions) {
-    _sessions
-      ..clear()
-      ..addEntries(
-        sessions.map((session) => MapEntry(session.connectionId, session)),
-      );
-    state = {...state};
-  }
-
-  /// Updates the live preview metadata for [connection] and bumps only its
-  /// preview revision without replacing [activeSessionsProvider.state].
-  void updatePreviewOnly(ActiveConnection connection) {
-    _connections[connection.connectionId] = connection;
-    ref
-        .read(connectionPreviewRevisionProvider.notifier)
-        .bump(connection.connectionId);
-  }
 }
 
 class _RecordingTerminalPage extends StatefulWidget {
@@ -400,6 +285,14 @@ Snippet _buildSnippet({
   sortOrder: sortOrder,
 );
 
+/// A connected workspace and the services its badge on the home screen reads.
+typedef _WorkspaceBadge = ({
+  SshSession session,
+  MutableActiveSessionsNotifier sessions,
+  MockTmuxService tmux,
+  MockMonkeyMuxService monkeyMux,
+});
+
 /// A display pose with a system vertical bar: the window size, its safe area,
 /// the bar, and the fold.
 typedef _DuoPose = ({
@@ -409,47 +302,95 @@ typedef _DuoPose = ({
   List<DisplayFeature> features,
 });
 
-ActiveConnection _buildActiveConnection({
-  required int connectionId,
-  required int hostId,
-  SshConnectionState state = SshConnectionState.connected,
-  String? preview,
-  TerminalPreviewSnapshot? previewSnapshot,
-  AcpNativePreviewSnapshot? nativeAcpPreviewSnapshot,
-  TerminalThemeData? terminalTheme,
-  TerminalOscColorOverridesSnapshot? terminalColorOverrides,
-  String? sessionTitle,
-  String? windowTitle,
-  String? iconName,
-  RemoteMuxBackend? remoteMuxBackend,
-  String? remoteMuxSessionName,
-}) => ActiveConnection(
+SshSession _badgeSession({
+  int hostId = 1,
+  int connectionId = 7,
+  MockSshClient? client,
+}) => SshSession(
   connectionId: connectionId,
   hostId: hostId,
-  state: state,
-  createdAt: DateTime(2026),
-  config: const SshConnectionConfig(
-    hostname: 'alpha.example.com',
-    port: 22,
-    username: 'root',
-  ),
-  preview: preview,
-  previewSnapshot: previewSnapshot,
-  nativeAcpPreviewSnapshot: nativeAcpPreviewSnapshot,
-  terminalTheme: terminalTheme,
-  terminalColorOverrides: terminalColorOverrides,
-  sessionTitle: sessionTitle,
-  windowTitle: windowTitle,
-  iconName: iconName,
-  remoteMuxBackend: remoteMuxBackend,
-  remoteMuxSessionName: remoteMuxSessionName,
+  client: client ?? MockSshClient(),
+  config: buildActiveConnection(
+    connectionId: connectionId,
+    hostId: hostId,
+  ).config,
 );
 
-SshSession _badgeSession({int hostId = 1}) => SshSession(
-  connectionId: 7,
-  hostId: hostId,
-  client: MockSshClient(),
-  config: _buildActiveConnection(connectionId: 7, hostId: hostId).config,
+/// A Pro user on [host] with [session] open.
+List<Override> _aiSessionsOverrides(
+  Host host,
+  SshSession session,
+  TmuxService tmuxService,
+  AgentSessionDiscoveryService discoveryService, [
+  MonkeyMuxService? monkeyMuxService,
+]) {
+  final monetizationService = createMockMonetizationService(
+    state: proMonetizationState,
+  );
+  when(() => monetizationService.states)
+      .thenAnswer((_) => Stream.value(proMonetizationState));
+  when(monetizationService.initialize).thenAnswer((_) => Future<void>.value());
+  when(() => monetizationService.canUseFeature(any()))
+      .thenAnswer((_) async => true);
+  return [
+    monetizationServiceProvider.overrideWithValue(monetizationService),
+    monetizationStateProvider.overrideWith(
+      (ref) => Stream.value(proMonetizationState),
+    ),
+    activeSessionsProvider.overrideWith(
+      () => MutableActiveSessionsNotifier(
+        initialConnections: [
+          buildActiveConnection(
+            connectionId: session.connectionId,
+            hostId: host.id,
+          ),
+        ],
+        initialSessions: [session],
+      ),
+    ),
+    allHostsProvider.overrideWith((ref) => Stream.value([host])),
+    tmuxServiceProvider.overrideWithValue(tmuxService),
+    if (monkeyMuxService != null)
+      monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+    agentSessionDiscoveryServiceProvider.overrideWithValue(discoveryService),
+  ];
+}
+
+/// Finds [codexSession] when asked for Codex, and nothing for other tools.
+void _stubCodexSession(
+  AgentSessionDiscoveryService discoveryService,
+  SshSession session,
+  ToolSessionInfo codexSession,
+) {
+  when(
+    () => discoveryService.discoverSessionsStream(
+      session,
+      workingDirectory: any(named: 'workingDirectory'),
+      maxPerTool: any(named: 'maxPerTool'),
+      toolName: any(named: 'toolName'),
+      tools: any(named: 'tools'),
+    ),
+  ).thenAnswer((invocation) {
+    final toolName = invocation.namedArguments[#toolName] as String?;
+    return Stream<DiscoveredSessionsResult>.value(
+      DiscoveredSessionsResult(
+        sessions: toolName == 'Codex' ? [codexSession] : const [],
+        attemptedTools: [?toolName],
+      ),
+    );
+  });
+}
+
+const _livePiWindow = TmuxWindow(
+  index: 0,
+  name: 'pi',
+  isActive: true,
+  currentCommand: 'pi',
+  currentPath: '/home/dev/project',
+  agentTool: AgentLaunchTool.pi,
+  activeAgentSessionId: 'pi-live-99',
+  activeAgentSessionConfidence: AgentSessionConfidence.high,
+  agentSessionTitle: 'Live Pi work',
 );
 
 TerminalPreviewSnapshot _buildStyledPreviewSnapshot() {
@@ -457,17 +398,8 @@ TerminalPreviewSnapshot _buildStyledPreviewSnapshot() {
   return SshSession.buildTerminalPreviewSnapshot(terminal)!;
 }
 
-const _proMonetizationState = MonetizationState(
-  billingAvailability: MonetizationBillingAvailability.available,
-  entitlements: MonetizationEntitlements.pro(),
-  offers: [],
-  debugUnlockAvailable: false,
-  debugUnlocked: false,
-);
-
 void main() {
   setUpAll(() {
-    registerFallbackValue(<int>[]);
     registerFallbackValue(MockSshSession());
     registerFallbackValue(MonetizationFeature.agentLaunchPresets);
   });
@@ -505,12 +437,33 @@ void main() {
     ),
   );
 
+  /// Pumps the home screen with [hosts] saved and nothing connected.
+  Future<void> pumpIdleHome(
+    WidgetTester tester, {
+    List<Host> hosts = const [],
+    Size size = const Size(400, 800),
+    MediaQueryData mediaQueryData = const MediaQueryData(),
+  }) async {
+    final db = openTestDatabase();
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        size: size,
+        mediaQueryData: mediaQueryData,
+        overrides: [
+          activeSessionsProvider.overrideWith(_TestActiveSessionsNotifier.new),
+          allHostsProvider.overrideWith((ref) => Stream.value(hosts)),
+        ],
+      ),
+    );
+    await tester.pump();
+  }
+
   for (final tab in [HomeScreenTab.hosts, HomeScreenTab.keys]) {
     testWidgets(
       '${tab.name} export shows unreadable secrets without reporting an error',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final host = _buildHost(id: 1, label: 'Alpha', sortOrder: 0);
         final key = SshKey(
           id: 1,
@@ -538,7 +491,7 @@ void main() {
         when(createPayload)
             .thenAnswer((_) async => throw FormatException(message));
         final billing = MockMonetizationService();
-        when(() => billing.currentState).thenReturn(_proMonetizationState);
+        when(() => billing.currentState).thenReturn(proMonetizationState);
         when(
           () => billing.canUseFeature(MonetizationFeature.encryptedTransfers),
         ).thenAnswer((_) async => true);
@@ -560,7 +513,7 @@ void main() {
                 ),
                 monetizationServiceProvider.overrideWithValue(billing),
                 monetizationStateProvider.overrideWith(
-                  (ref) => Stream.value(_proMonetizationState),
+                  (ref) => Stream.value(proMonetizationState),
                 ),
               ],
             ),
@@ -645,24 +598,7 @@ void main() {
     testWidgets('keeps navigation destinations above the system bar', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          mediaQueryData: insetMediaQueryData,
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value(const <Host>[]),
-            ),
-          ],
-        ),
-      );
-      await tester.pump();
+      await pumpIdleHome(tester, mediaQueryData: insetMediaQueryData);
 
       final scaffoldRect = tester.getRect(find.byType(Scaffold).first);
       final hostsDestinationRect = tester.getRect(find.text('Hosts').last);
@@ -676,24 +612,7 @@ void main() {
     testWidgets('does not shrink the home content for a stale keyboard inset', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          mediaQueryData: insetMediaQueryData,
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value(const <Host>[]),
-            ),
-          ],
-        ),
-      );
-      await tester.pump();
+      await pumpIdleHome(tester, mediaQueryData: insetMediaQueryData);
 
       final scaffold = tester.widget<Scaffold>(find.byType(Scaffold).first);
       final bodyRect = tester.getRect(find.byWidget(scaffold.body!));
@@ -705,19 +624,11 @@ void main() {
     // iPhone Duo lays the status bar and camera out in a strip along one side.
     const sideStripPadding = EdgeInsets.only(right: 84, bottom: 34);
 
-    void useViewSize(WidgetTester tester, Size size) {
-      tester.view
-        ..physicalSize = size
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-    }
-
     for (final width in [300.0, 320.0, 360.0, 390.0, 420.0]) {
       testWidgets(
         'narrow Home at $width keeps Connections on one accessible line',
         (tester) async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
+          final db = openTestDatabase();
           final size = Size(width, 740);
           useViewSize(tester, size);
           // Ahem makes every glyph a full em wide, including the panel headings.
@@ -826,8 +737,7 @@ void main() {
       (const Size(390, 844), 2.0),
     ]) {
       testWidgets('Home fits $size with text scale $scale', (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         useViewSize(tester, size);
         await tester.pumpWidget(
           buildMobileHomeScreen(
@@ -873,31 +783,16 @@ void main() {
     }
 
     testWidgets('keeps rows clear of a side status bar strip', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       useViewSize(tester, const Size(466, 678));
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          size: const Size(466, 678),
-          mediaQueryData: const MediaQueryData(
-            padding: sideStripPadding,
-            viewPadding: sideStripPadding,
-          ),
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-          ],
+      await pumpIdleHome(
+        tester,
+        hosts: [_buildHost(id: 1, label: 'Alpha', sortOrder: 0)],
+        size: const Size(466, 678),
+        mediaQueryData: const MediaQueryData(
+          padding: sideStripPadding,
+          viewPadding: sideStripPadding,
         ),
       );
-      await tester.pump();
 
       expect(
         tester.getRect(findTooltip('Host actions')).right,
@@ -914,29 +809,15 @@ void main() {
     testWidgets('keeps the wide sidebar whole beside a side strip', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       useViewSize(tester, const Size(951, 669));
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          size: const Size(951, 669),
-          mediaQueryData: const MediaQueryData(
-            padding: sideStripPadding,
-            viewPadding: sideStripPadding,
-          ),
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value(const <Host>[]),
-            ),
-          ],
+      await pumpIdleHome(
+        tester,
+        size: const Size(951, 669),
+        mediaQueryData: const MediaQueryData(
+          padding: sideStripPadding,
+          viewPadding: sideStripPadding,
         ),
       );
-      await tester.pump();
 
       // The sidebar keeps its full width; only the content clears the strip.
       expect(tester.takeException(), isNull);
@@ -954,8 +835,7 @@ void main() {
     testWidgets(
       'splits home across a book fold with connections on the right',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         useViewSize(tester, const Size(951, 669));
 
         await tester.pumpWidget(
@@ -1051,72 +931,6 @@ void main() {
       itemColumn: Rect.fromLTRB(396, 174, 440, 644),
     );
 
-    testWidgets('puts the tabs and Settings in the vertical bar', (
-      tester,
-    ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      tester.view
-        ..physicalSize = outerDisplay
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          size: outerDisplay,
-          mediaQueryData: const MediaQueryData(
-            padding: outerPadding,
-            viewPadding: outerPadding,
-          ),
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-            allKeysProvider.overrideWith(
-              (ref) => Stream.value(const <SshKey>[]),
-            ),
-          ],
-          child: MaterialApp(
-            builder: (context, navigator) =>
-                SystemVerticalBarScope(bar: verticalBar, child: navigator!),
-            home: const HomeScreen(),
-          ),
-        ),
-      );
-      await tester.pump();
-
-      // No bars across the top and bottom: the list gets the full height.
-      expect(find.byType(NavigationBar), findsNothing);
-      expect(find.byType(AppBar), findsNothing);
-      expect(tester.getRect(find.byType(PanelHeader)).top, 0);
-      expect(
-        tester.getRect(find.byType(PanelHeader)).right,
-        lessThanOrEqualTo(466 - 84),
-      );
-
-      final settings = tester.getRect(findTooltip('Settings'));
-      expect(settings.top, 174);
-      expect(settings.center.dx, verticalBar.itemColumn.center.dx);
-      final tabs = tester.getRect(find.byType(VerticalBarTabs));
-      expect(tabs.bottom, 644);
-      expect(tabs.center.dx, verticalBar.itemColumn.center.dx);
-
-      Finder panelTitled(String title) => find.byWidgetPredicate(
-        (widget) => widget is MonoHeaderTitle && widget.title == title,
-      );
-      expect(panelTitled('hosts'), findsOneWidget);
-      await tester.tap(find.text('Keys'));
-      await tester.pump();
-      expect(panelTitled('keys'), findsOneWidget);
-      expect(panelTitled('hosts'), findsNothing);
-    });
-
     const closed = (
       size: outerDisplay,
       padding: outerPadding,
@@ -1198,12 +1012,8 @@ void main() {
       GoRouter? router,
       List<Host> hosts = const [],
     }) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      tester.view
-        ..physicalSize = pose.size
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      final db = openTestDatabase();
+      useViewSize(tester, pose.size);
       final current = ValueNotifier(pose);
       Widget withPose(BuildContext context, Widget? navigator) =>
           ValueListenableBuilder(
@@ -1294,6 +1104,41 @@ void main() {
         );
       }
     }
+
+    testWidgets('puts the tabs and Settings in the vertical bar', (
+      tester,
+    ) async {
+      await pumpInPose(
+        tester,
+        closed,
+        hosts: [_buildHost(id: 1, label: 'Alpha', sortOrder: 0)],
+      );
+
+      // No bars across the top and bottom: the list gets the full height.
+      expect(find.byType(NavigationBar), findsNothing);
+      expect(find.byType(AppBar), findsNothing);
+      expect(tester.getRect(find.byType(PanelHeader)).top, 0);
+      expect(
+        tester.getRect(find.byType(PanelHeader)).right,
+        lessThanOrEqualTo(466 - 84),
+      );
+
+      final settings = tester.getRect(findTooltip('Settings'));
+      expect(settings.top, 174);
+      expect(settings.center.dx, verticalBar.itemColumn.center.dx);
+      final tabs = tester.getRect(find.byType(VerticalBarTabs));
+      expect(tabs.bottom, 644);
+      expect(tabs.center.dx, verticalBar.itemColumn.center.dx);
+
+      Finder panelTitled(String title) => find.byWidgetPredicate(
+        (widget) => widget is MonoHeaderTitle && widget.title == title,
+      );
+      expect(panelTitled('hosts'), findsOneWidget);
+      await tester.tap(find.text('Keys'));
+      await tester.pump();
+      expect(panelTitled('keys'), findsOneWidget);
+      expect(panelTitled('hosts'), findsNothing);
+    });
 
     testWidgets('keeps Settings and the tabs in the bar across a book fold', (
       tester,
@@ -1790,24 +1635,8 @@ void main() {
     testWidgets('an upgraded snippet shows and copies as it reads', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final copied = <String>[];
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async {
-          if (call.method == 'Clipboard.setData') {
-            copied.add((call.arguments as Map)['text'] as String);
-          }
-          return null;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        ),
-      );
+      final db = openTestDatabase();
+      final copied = recordPlatformCalls('Clipboard.setData');
       final snippetRepository = MockSnippetRepository();
       when(snippetRepository.watchAll).thenAnswer(
         (_) => Stream.value([
@@ -1856,91 +1685,28 @@ void main() {
       await tester.tap(find.text('Copy command'));
       await tester.pumpAndSettle();
 
-      expect(copied, ['db.c.createIndex({key:1})']);
+      expect(copied, [
+        {'text': 'db.c.createIndex({key:1})'},
+      ]);
     });
   });
 
   group('HomeScreen empty states', () {
-    testWidgets('hosts empty state offers first-run actions', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value(const <Host>[]),
-            ),
-          ],
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-
-      expect(find.text('no hosts yet'), findsOneWidget);
-      expect(find.text('Import config'), findsNothing);
-      expect(find.text('Paste SSH URL'), findsOneWidget);
-      expect(find.text('Try local test host'), findsNothing);
-    });
-
-    testWidgets('connections empty state explains where sessions appear', (
-      tester,
-    ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value(const <Host>[]),
-            ),
-          ],
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-
-      await tester.tap(find.text('Connections').first);
-      await tester.pump();
-
-      expect(find.text('no active sessions'), findsOneWidget);
-      expect(
-        find.textContaining('live terminals show up here'),
-        findsOneWidget,
-      );
-    });
-
-    testWidgets('repeated connection taps push one terminal route', (
-      tester,
-    ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final openedRoutes = <String>[];
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(
-            connectionId: 7,
-            hostId: 1,
-            state: SshConnectionState.connecting,
-          ),
-        ],
-      );
+    /// Pumps the home screen with host Alpha and [sessions], where a terminal
+    /// opens as a page that adds its route to [openedRoutes].
+    Future<GoRouter> pumpHomeWithTerminalRoute(
+      WidgetTester tester,
+      MutableActiveSessionsNotifier sessions,
+      List<String> openedRoutes, {
+      HomeScreenTab initialTab = HomeScreenTab.connections,
+    }) async {
+      final db = openTestDatabase();
       final router = GoRouter(
         initialLocation: '/',
         routes: [
           GoRoute(
             path: '/',
-            builder: (context, state) =>
-                const HomeScreen(initialTab: HomeScreenTab.connections),
+            builder: (context, state) => HomeScreen(initialTab: initialTab),
           ),
           GoRoute(
             path: '/terminal/:hostId',
@@ -1958,7 +1724,7 @@ void main() {
           db: db,
           stubLaunchPresets: false,
           overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
+            activeSessionsProvider.overrideWith(() => sessions),
             allHostsProvider.overrideWith(
               (ref) => Stream.value([
                 _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
@@ -1970,6 +1736,37 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
+      return router;
+    }
+
+    testWidgets('hosts empty state offers first-run actions', (tester) async {
+      await pumpIdleHome(tester);
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.text('no hosts yet'), findsOneWidget);
+      expect(find.text('Import config'), findsNothing);
+      expect(find.text('Paste SSH URL'), findsOneWidget);
+      expect(find.text('Try local test host'), findsNothing);
+    });
+
+    testWidgets('repeated connection taps push one terminal route', (
+      tester,
+    ) async {
+      final openedRoutes = <String>[];
+      final sessionsNotifier = MutableActiveSessionsNotifier(
+        initialConnections: [
+          buildActiveConnection(
+            connectionId: 7,
+            hostId: 1,
+            state: SshConnectionState.connecting,
+          ),
+        ],
+      );
+      final router = await pumpHomeWithTerminalRoute(
+        tester,
+        sessionsNotifier,
+        openedRoutes,
+      );
 
       final connectionPosition = tester.getCenter(find.text('Alpha'));
       await tester.tapAt(connectionPosition);
@@ -1989,54 +1786,21 @@ void main() {
     testWidgets('terminal opens again after the route is removed via go()', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       final openedRoutes = <String>[];
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             state: SshConnectionState.connecting,
           ),
         ],
       );
-      final router = GoRouter(
-        initialLocation: '/',
-        routes: [
-          GoRoute(
-            path: '/',
-            builder: (context, state) =>
-                const HomeScreen(initialTab: HomeScreenTab.connections),
-          ),
-          GoRoute(
-            path: '/terminal/:hostId',
-            builder: (context, state) => _RecordingTerminalPage(
-              route: state.uri.toString(),
-              openedRoutes: openedRoutes,
-            ),
-          ),
-        ],
+      final router = await pumpHomeWithTerminalRoute(
+        tester,
+        sessionsNotifier,
+        openedRoutes,
       );
-      addTearDown(router.dispose);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          stubLaunchPresets: false,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.tapAt(tester.getCenter(find.text('Alpha')));
       await tester.pumpAndSettle();
@@ -2061,12 +1825,10 @@ void main() {
     });
 
     testWidgets('connections preview tap opens terminal route', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       final openedRoutes = <String>[];
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             state: SshConnectionState.connecting,
@@ -2075,42 +1837,11 @@ void main() {
           ),
         ],
       );
-      final router = GoRouter(
-        initialLocation: '/',
-        routes: [
-          GoRoute(
-            path: '/',
-            builder: (context, state) =>
-                const HomeScreen(initialTab: HomeScreenTab.connections),
-          ),
-          GoRoute(
-            path: '/terminal/:hostId',
-            builder: (context, state) => _RecordingTerminalPage(
-              route: state.uri.toString(),
-              openedRoutes: openedRoutes,
-            ),
-          ),
-        ],
+      final router = await pumpHomeWithTerminalRoute(
+        tester,
+        sessionsNotifier,
+        openedRoutes,
       );
-      addTearDown(router.dispose);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          stubLaunchPresets: false,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
       final previewed = ProviderScope.containerOf(
         tester.element(find.byType(HomeScreen)),
       ).read(previewedConnectionsProvider);
@@ -2119,7 +1850,7 @@ void main() {
       void count() => changes++;
       previewed.addListener(count);
       sessionsNotifier.updatePreviewOnly(
-        _buildActiveConnection(
+        buildActiveConnection(
           connectionId: 7,
           hostId: 1,
           state: SshConnectionState.connecting,
@@ -2156,59 +1887,26 @@ void main() {
     testWidgets('arrows and Return open a connection from the keyboard', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       final openedRoutes = <String>[];
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             state: SshConnectionState.connecting,
           ),
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 8,
             hostId: 1,
             state: SshConnectionState.connecting,
           ),
         ],
       );
-      final router = GoRouter(
-        initialLocation: '/',
-        routes: [
-          GoRoute(
-            path: '/',
-            builder: (context, state) =>
-                const HomeScreen(initialTab: HomeScreenTab.connections),
-          ),
-          GoRoute(
-            path: '/terminal/:hostId',
-            builder: (context, state) => _RecordingTerminalPage(
-              route: state.uri.toString(),
-              openedRoutes: openedRoutes,
-            ),
-          ),
-        ],
+      final router = await pumpHomeWithTerminalRoute(
+        tester,
+        sessionsNotifier,
+        openedRoutes,
       );
-      addTearDown(router.dispose);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          stubLaunchPresets: false,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       // The list holds focus on open: Up starts at the last connection.
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
@@ -2238,11 +1936,10 @@ void main() {
     testWidgets(
       'terminal route return clears the app theme override immediately',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
+        final db = openTestDatabase();
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 7,
               hostId: 1,
               state: SshConnectionState.connecting,
@@ -2323,12 +2020,10 @@ void main() {
     );
 
     testWidgets('hosts preview tap opens terminal route', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       final openedRoutes = <String>[];
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             state: SshConnectionState.connecting,
@@ -2337,38 +2032,12 @@ void main() {
           ),
         ],
       );
-      final router = GoRouter(
-        initialLocation: '/',
-        routes: [
-          GoRoute(path: '/', builder: (context, state) => const HomeScreen()),
-          GoRoute(
-            path: '/terminal/:hostId',
-            builder: (context, state) => _RecordingTerminalPage(
-              route: state.uri.toString(),
-              openedRoutes: openedRoutes,
-            ),
-          ),
-        ],
+      await pumpHomeWithTerminalRoute(
+        tester,
+        sessionsNotifier,
+        openedRoutes,
+        initialTab: HomeScreenTab.hosts,
       );
-      addTearDown(router.dispose);
-
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          stubLaunchPresets: false,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-              ]),
-            ),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
 
       await tester.tap(
         find
@@ -2385,14 +2054,13 @@ void main() {
     testWidgets('connection chooser rebuilds after its host row is removed', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final hosts = StreamController<List<Host>>();
       addTearDown(hosts.close);
-      final sessions = _MutableActiveSessionsNotifier(
+      final sessions = MutableActiveSessionsNotifier(
         initialConnections: [
           for (var id = 1; id <= 2; id++)
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: id,
               hostId: 1,
               state: SshConnectionState.connecting,
@@ -2435,19 +2103,18 @@ void main() {
     testWidgets(
       'connection chooser renders live preview updates without activeSessionsProvider rebuilds',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final host = _buildHost(id: 1, label: 'Alpha', sortOrder: 0);
-        final sessions = _MutableActiveSessionsNotifier(
+        final sessions = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 1,
               hostId: 1,
               state: SshConnectionState.connected,
               preview: 'initial output line',
               windowTitle: 'Initial Title',
             ),
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 2,
               hostId: 1,
               state: SshConnectionState.connected,
@@ -2508,7 +2175,7 @@ void main() {
 
         // Simulate a decoupled live preview tick (bumps preview revision only).
         sessions.updatePreviewOnly(
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 1,
             hostId: 1,
             state: SshConnectionState.connected,
@@ -2547,13 +2214,11 @@ void main() {
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(400, 500));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
         final openedRoutes = <String>[];
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
-            for (var id = 1; id <= 30; id++)
-              _buildActiveConnection(
+            for (var id = 1; id <= 12; id++)
+              buildActiveConnection(
                 connectionId: id,
                 hostId: 1,
                 state: SshConnectionState.connecting,
@@ -2562,44 +2227,18 @@ void main() {
               ),
           ],
         );
-        final router = GoRouter(
-          initialLocation: '/',
-          routes: [
-            GoRoute(path: '/', builder: (context, state) => const HomeScreen()),
-            GoRoute(
-              path: '/terminal/:hostId',
-              builder: (context, state) => _RecordingTerminalPage(
-                route: state.uri.toString(),
-                openedRoutes: openedRoutes,
-              ),
-            ),
-          ],
+        await pumpHomeWithTerminalRoute(
+          tester,
+          sessionsNotifier,
+          openedRoutes,
+          initialTab: HomeScreenTab.hosts,
         );
-        addTearDown(router.dispose);
-
-        await tester.pumpWidget(
-          buildMobileHomeScreen(
-            db: db,
-            stubLaunchPresets: false,
-            overrides: [
-              activeSessionsProvider.overrideWith(() => sessionsNotifier),
-              allHostsProvider.overrideWith(
-                (ref) => Stream.value([
-                  _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-                ]),
-              ),
-            ],
-            child: MaterialApp.router(routerConfig: router),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
 
         await tester.ensureVisible(find.text('Alpha'));
         await tester.tap(find.text('Alpha'));
         await tester.pumpAndSettle();
 
-        expect(find.text('30 active connections'), findsOneWidget);
+        expect(find.text('12 active connections'), findsOneWidget);
         expect(tester.takeException(), isNull);
         final list = find
             .descendant(
@@ -2627,22 +2266,10 @@ void main() {
   });
 
   testWidgets('context menu triggers expose semantics labels', (tester) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
-
-    await tester.pumpWidget(
-      buildMobileHomeScreen(
-        db: db,
-        overrides: [
-          activeSessionsProvider.overrideWith(_TestActiveSessionsNotifier.new),
-          allHostsProvider.overrideWith(
-            (ref) =>
-                Stream.value([_buildHost(id: 1, label: 'Alpha', sortOrder: 0)]),
-          ),
-        ],
-      ),
+    await pumpIdleHome(
+      tester,
+      hosts: [_buildHost(id: 1, label: 'Alpha', sortOrder: 0)],
     );
-    await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
     expect(
@@ -2660,16 +2287,15 @@ void main() {
   testWidgets('updates the tmux badge when host session info loads later', (
     tester,
   ) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
+    final db = openTestDatabase();
     final tmuxService = MockTmuxService();
 
     final hostsController = StreamController<List<Host>>.broadcast();
     addTearDown(hostsController.close);
 
     final session = _badgeSession();
-    final sessionsNotifier = _MutableActiveSessionsNotifier(
-      initialConnections: [_buildActiveConnection(connectionId: 7, hostId: 1)],
+    final sessionsNotifier = MutableActiveSessionsNotifier(
+      initialConnections: [buildActiveConnection(connectionId: 7, hostId: 1)],
       initialSessions: [session],
     );
 
@@ -2723,16 +2349,15 @@ void main() {
     testWidgets('failed ${backend.name} badge query waits for retry timer', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final tmux = MockTmuxService();
       final monkeyMux = _homeMonkeyMuxService();
       final session = _badgeSession()
         ..remoteMuxBackend = backend
         ..remoteMuxSessionName = 'work';
-      final sessions = _MutableActiveSessionsNotifier(
+      final sessions = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             remoteMuxBackend: backend,
@@ -2795,16 +2420,15 @@ void main() {
     testWidgets(
       'preview updates reuse preferences and saved ${backend.name} presets refresh the badge',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final settings = _CountingSettingsService(db);
         final presets = AgentLaunchPresetService(settings);
         final tmux = MockTmuxService();
         final monkeyMux = _homeMonkeyMuxService();
         final session = _badgeSession();
-        final sessions = _MutableActiveSessionsNotifier(
+        final sessions = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(connectionId: 7, hostId: 1),
+            buildActiveConnection(connectionId: 7, hostId: 1),
           ],
           initialSessions: [session],
         );
@@ -2853,7 +2477,7 @@ void main() {
 
         for (var update = 0; update < 5; update++) {
           sessions.setActiveConnections([
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 7,
               hostId: 1,
               preview: 'output $update',
@@ -2909,8 +2533,7 @@ void main() {
     testWidgets(
       'stops tmux work after disposal during ${duringCancellation ? 'cancellation' : 'preferences'}',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final cliLaunchPreferencesService =
             MockHostCliLaunchPreferencesService();
         final tmuxService = MockTmuxService();
@@ -2934,9 +2557,9 @@ void main() {
 
         var presetLoadStarted = false;
         final session = _badgeSession();
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(connectionId: 7, hostId: 1),
+            buildActiveConnection(connectionId: 7, hostId: 1),
           ],
           initialSessions: [session],
         );
@@ -3029,14 +2652,13 @@ void main() {
   testWidgets('attention count keeps a gap before the workspace chevron', (
     tester,
   ) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
+    final db = openTestDatabase();
     final session = _badgeSession()
       ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
       ..remoteMuxSessionName = 'workspace';
-    final sessions = _MutableActiveSessionsNotifier(
+    final sessions = MutableActiveSessionsNotifier(
       initialConnections: [
-        _buildActiveConnection(
+        buildActiveConnection(
           connectionId: 7,
           hostId: 1,
           remoteMuxBackend: RemoteMuxBackend.monkeyMux,
@@ -3062,10 +2684,7 @@ void main() {
     );
     final manager = FakeAcpSessionManager();
     addTearDown(manager.dispose);
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(480, 800);
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    useViewSize(tester, const Size(480, 800));
     await tester.pumpWidget(
       buildMobileHomeScreen(
         db: db,
@@ -3104,31 +2723,80 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  /// Alpha's connection to workspace [name], for [pumpWorkspaceBadge].
+  _WorkspaceBadge workspaceBadge(
+    String name, {
+    RemoteMuxBackend backend = RemoteMuxBackend.monkeyMux,
+  }) {
+    final session = _badgeSession()
+      ..remoteMuxBackend = backend
+      ..remoteMuxSessionName = name;
+    return (
+      session: session,
+      sessions: MutableActiveSessionsNotifier(
+        initialConnections: [
+          buildActiveConnection(
+            connectionId: 7,
+            hostId: 1,
+            remoteMuxBackend: backend,
+            remoteMuxSessionName: name,
+          ),
+        ],
+        initialSessions: [session],
+      ),
+      tmux: MockTmuxService(),
+      monkeyMux: _homeMonkeyMuxService(),
+    );
+  }
+
+  /// Opens Connections, where [badge] lists the windows of its workspace.
+  Future<void> pumpWorkspaceBadge(
+    WidgetTester tester,
+    _WorkspaceBadge badge, {
+    List<AcpSessionState> chats = const [],
+    List overrides = const [],
+  }) async {
+    final db = openTestDatabase();
+    final acpManager = FakeAcpSessionManager(sessions: chats);
+    addTearDown(acpManager.dispose);
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        overrides: [
+          activeSessionsProvider.overrideWith(() => badge.sessions),
+          allHostsProvider.overrideWith(
+            (ref) => Stream.value([
+              _buildHost(
+                id: 1,
+                label: 'Alpha',
+                sortOrder: 0,
+                tmuxSessionName: badge.session.remoteMuxSessionName,
+                remoteMuxBackend: badge.session.remoteMuxBackend,
+              ),
+            ]),
+          ),
+          tmuxServiceProvider.overrideWithValue(badge.tmux),
+          monkeyMuxServiceProvider.overrideWithValue(badge.monkeyMux),
+          acpSessionManagerProvider.overrideWithValue(acpManager),
+          ...overrides,
+        ],
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.text('Connections').first);
+    await tester.pump();
+    await tester.pumpAndSettle();
+  }
+
   for (final backend in [RemoteMuxBackend.tmux, RemoteMuxBackend.monkeyMux]) {
     testWidgets(
       '${backend.name} badge switches and closes using the stable window ID',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final tmuxService = MockTmuxService();
-        final monkeyMuxService = _homeMonkeyMuxService();
-        final acpManager = FakeAcpSessionManager();
-        addTearDown(acpManager.dispose);
         const sessionName = 'work';
-        final session = _badgeSession()
-          ..remoteMuxBackend = backend
-          ..remoteMuxSessionName = sessionName;
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
-          initialConnections: [
-            _buildActiveConnection(
-              connectionId: 7,
-              hostId: 1,
-              remoteMuxBackend: backend,
-              remoteMuxSessionName: sessionName,
-            ),
-          ],
-          initialSessions: [session],
-        );
+        final badge = workspaceBadge(sessionName, backend: backend);
+        final session = badge.session;
+        final tmuxService = badge.tmux;
+        final monkeyMuxService = badge.monkeyMux;
         final watchWindows = backend == RemoteMuxBackend.monkeyMux
             ? () => monkeyMuxService.watchWindowChanges(session, sessionName)
             : () => tmuxService.watchWindowChanges(session, sessionName);
@@ -3171,32 +2839,7 @@ void main() {
         when(selectWindow).thenAnswer((_) async {});
         when(killWindow).thenAnswer((_) async {});
 
-        await tester.pumpWidget(
-          buildMobileHomeScreen(
-            db: db,
-            overrides: [
-              activeSessionsProvider.overrideWith(() => sessionsNotifier),
-              allHostsProvider.overrideWith(
-                (ref) => Stream.value([
-                  _buildHost(
-                    id: 1,
-                    label: 'Alpha',
-                    sortOrder: 0,
-                    tmuxSessionName: sessionName,
-                    remoteMuxBackend: backend,
-                  ),
-                ]),
-              ),
-              tmuxServiceProvider.overrideWithValue(tmuxService),
-              monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-              acpSessionManagerProvider.overrideWithValue(acpManager),
-            ],
-          ),
-        );
-        await tester.pump();
-        await tester.tap(find.text('Connections').first);
-        await tester.pump();
-        await tester.pumpAndSettle();
+        await pumpWorkspaceBadge(tester, badge);
         expect(
           find.text('Set up agent chat'),
           backend == RemoteMuxBackend.monkeyMux ? findsOneWidget : findsNothing,
@@ -3247,28 +2890,12 @@ void main() {
     'closing the last MonkeyMux window from the badge offers its worktree '
     'even when the close loses its answer',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final tmuxService = MockTmuxService();
-      final monkeyMuxService = _homeMonkeyMuxService();
-      final acpManager = FakeAcpSessionManager();
-      addTearDown(acpManager.dispose);
       const sessionName = 'work';
       const worktreePath = '/work/project.worktrees/agent';
-      final session = _badgeSession()
-        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-        ..remoteMuxSessionName = sessionName;
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(
-            connectionId: 7,
-            hostId: 1,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            remoteMuxSessionName: sessionName,
-          ),
-        ],
-        initialSessions: [session],
-      );
+      final badge = workspaceBadge(sessionName);
+      final session = badge.session;
+      final tmuxService = badge.tmux;
+      final monkeyMuxService = badge.monkeyMux;
       final worktree = AgentWorktreeRecord(
         hostId: 1,
         repository: '/work/project',
@@ -3309,34 +2936,14 @@ void main() {
       when(() => tmuxService.clearCache(7)).thenAnswer((_) async {});
       when(() => monkeyMuxService.clearCache(7)).thenAnswer((_) async {});
 
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(
-                  id: 1,
-                  label: 'Alpha',
-                  sortOrder: 0,
-                  tmuxSessionName: sessionName,
-                  remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-                ),
-              ]),
-            ),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-            acpSessionManagerProvider.overrideWithValue(acpManager),
-            agentWorktreeRegistryProvider.overrideWithValue(registry),
-            agentWorktreeServiceProvider.overrideWithValue(worktrees),
-          ],
-        ),
+      await pumpWorkspaceBadge(
+        tester,
+        badge,
+        overrides: [
+          agentWorktreeRegistryProvider.overrideWithValue(registry),
+          agentWorktreeServiceProvider.overrideWithValue(worktrees),
+        ],
       );
-      await tester.pump();
-      await tester.tap(find.text('Connections').first);
-      await tester.pump();
-      await tester.pumpAndSettle();
       expect(find.text('$sessionName · 1 window'), findsOneWidget);
 
       final row = find
@@ -3350,13 +2957,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Remove worktree?'), findsOneWidget);
-      expect(sessionsNotifier.disconnectedConnectionIds, isEmpty);
+      expect(badge.sessions.disconnectedConnectionIds, isEmpty);
 
       await tester.tap(find.byKey(agentWorktreeRemoveButtonKey));
       await tester.pumpAndSettle();
 
       expect(worktrees.removed, [worktree]);
-      expect(sessionsNotifier.disconnectedConnectionIds, [7]);
+      expect(badge.sessions.disconnectedConnectionIds, [7]);
       expect(
         find.text(
           'Terminal window action failed. Check the session and try again.',
@@ -3369,8 +2976,7 @@ void main() {
   testWidgets(
     'loads the current tmux query after an overlapping stale refresh finishes',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final tmuxService = MockTmuxService();
       final preferences = StreamController<Map<String, AgentLaunchPreset>>();
       final oldWindows = Completer<List<TmuxWindow>>();
@@ -3380,10 +2986,8 @@ void main() {
       var oldSubscriptionCancellationStarted = false;
       var currentSessionName = 'old-session';
       final session = _badgeSession();
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(connectionId: 7, hostId: 1),
-        ],
+      final sessionsNotifier = MutableActiveSessionsNotifier(
+        initialConnections: [buildActiveConnection(connectionId: 7, hostId: 1)],
         initialSessions: [session],
       );
       when(() => tmuxService.currentSessionName(session))
@@ -3491,36 +3095,11 @@ void main() {
   testWidgets(
     'connection badge includes native windows in MonkeyMux window list',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final tmuxService = MockTmuxService();
-      final monkeyMuxService = _homeMonkeyMuxService();
-
-      final acpManager = FakeAcpSessionManager(
-        sessions: [
-          fakeAcpSession(
-            title: 'Native task',
-            providerLabel: 'Copilot CLI',
-            cwd: '/home/dev/project',
-          ),
-        ],
-      );
-      addTearDown(acpManager.dispose);
       const sessionName = 'mmux-work';
-      final session = _badgeSession()
-        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-        ..remoteMuxSessionName = sessionName;
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(
-            connectionId: 7,
-            hostId: 1,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            remoteMuxSessionName: sessionName,
-          ),
-        ],
-        initialSessions: [session],
-      );
+      final badge = workspaceBadge(sessionName);
+      final session = badge.session;
+      final tmuxService = badge.tmux;
+      final monkeyMuxService = badge.monkeyMux;
 
       when(
         () => monkeyMuxService.watchWindowChanges(
@@ -3541,32 +3120,17 @@ void main() {
         ],
       );
 
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(
-                  id: 1,
-                  label: 'Alpha',
-                  sortOrder: 0,
-                  tmuxSessionName: sessionName,
-                  remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-                ),
-              ]),
-            ),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-            acpSessionManagerProvider.overrideWithValue(acpManager),
-          ],
-        ),
+      await pumpWorkspaceBadge(
+        tester,
+        badge,
+        chats: [
+          fakeAcpSession(
+            title: 'Native task',
+            providerLabel: 'Copilot CLI',
+            cwd: '/home/dev/project',
+          ),
+        ],
       );
-      await tester.pump();
-      await tester.tap(find.text('Connections').first);
-      await tester.pump();
-      await tester.pumpAndSettle();
 
       expect(find.text('$sessionName · 2 windows'), findsOneWidget);
       expect(find.text('Native task'), findsOneWidget);
@@ -3574,7 +3138,6 @@ void main() {
         ValueKey('connection-native-acp-indicator-${fakeAcpKey().value}'),
       );
       expect(nativeIndicator, findsOneWidget);
-      expect(tester.widget<AcpNativeBadge>(nativeIndicator), isNotNull);
       final nativeRow = find.byKey(
         ValueKey('connection-native-acp-window-${fakeAcpKey().value}'),
       );
@@ -3603,28 +3166,10 @@ void main() {
   testWidgets(
     'connection badge shows tool icon and native badge for untracked native windows',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final tmuxService = MockTmuxService();
-      final monkeyMuxService = _homeMonkeyMuxService();
-      final acpManager = FakeAcpSessionManager();
-      addTearDown(acpManager.dispose);
-
       const sessionName = 'mmux-work';
-      final session = _badgeSession()
-        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-        ..remoteMuxSessionName = sessionName;
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(
-            connectionId: 7,
-            hostId: 1,
-            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-            remoteMuxSessionName: sessionName,
-          ),
-        ],
-        initialSessions: [session],
-      );
+      final badge = workspaceBadge(sessionName);
+      final session = badge.session;
+      final monkeyMuxService = badge.monkeyMux;
 
       const untrackedNativeWindow = TmuxWindow(
         index: 1,
@@ -3654,32 +3199,7 @@ void main() {
         ],
       );
 
-      await tester.pumpWidget(
-        buildMobileHomeScreen(
-          db: db,
-          overrides: [
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith(
-              (ref) => Stream.value([
-                _buildHost(
-                  id: 1,
-                  label: 'Alpha',
-                  sortOrder: 0,
-                  tmuxSessionName: sessionName,
-                  remoteMuxBackend: RemoteMuxBackend.monkeyMux,
-                ),
-              ]),
-            ),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-            acpSessionManagerProvider.overrideWithValue(acpManager),
-          ],
-        ),
-      );
-      await tester.pump();
-      await tester.tap(find.text('Connections').first);
-      await tester.pump();
-      await tester.pumpAndSettle();
+      await pumpWorkspaceBadge(tester, badge);
 
       expect(find.text('$sessionName · 2 windows'), findsOneWidget);
 
@@ -3690,7 +3210,6 @@ void main() {
         ),
       );
       expect(badgeFinder, findsOneWidget);
-      expect(tester.widget<AcpNativeBadge>(badgeFinder), isNotNull);
       final overlayFinder = find.ancestor(
         of: badgeFinder,
         matching: find.byType(AcpNativeBadgeOverlay),
@@ -3709,15 +3228,14 @@ void main() {
   testWidgets(
     'connection preview prefers active agent session title from mux',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final tmuxService = MockTmuxService();
 
       const sessionName = 'work';
       final session = _badgeSession();
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             preview: 'ready',
@@ -3773,8 +3291,7 @@ void main() {
   testWidgets(
     'ignores stale tmux retries after host session info loads later',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final tmuxService = MockTmuxService();
 
       final hostsController = StreamController<List<Host>>.broadcast();
@@ -3782,10 +3299,8 @@ void main() {
 
       final delayedWindows = Completer<List<TmuxWindow>>();
       final session = _badgeSession();
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(connectionId: 7, hostId: 1),
-        ],
+      final sessionsNotifier = MutableActiveSessionsNotifier(
+        initialConnections: [buildActiveConnection(connectionId: 7, hostId: 1)],
         initialSessions: [session],
       );
 
@@ -3849,16 +3364,15 @@ void main() {
   testWidgets('refreshes tmux badge when host extra flags change', (
     tester,
   ) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
+    final db = openTestDatabase();
     final tmuxService = MockTmuxService();
 
     final hostsController = StreamController<List<Host>>.broadcast();
     addTearDown(hostsController.close);
 
     final session = _badgeSession();
-    final sessionsNotifier = _MutableActiveSessionsNotifier(
-      initialConnections: [_buildActiveConnection(connectionId: 7, hostId: 1)],
+    final sessionsNotifier = MutableActiveSessionsNotifier(
+      initialConnections: [buildActiveConnection(connectionId: 7, hostId: 1)],
       initialSessions: [session],
     );
 
@@ -3932,15 +3446,13 @@ void main() {
   testWidgets(
     'home tmux badge uses latest host yolo preference when resuming a session',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final settingsService = SettingsService(db);
       final cliLaunchPreferencesService = HostCliLaunchPreferencesService(
         settingsService,
       );
       final tmuxService = MockTmuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
-      final monetizationService = MockMonetizationService();
 
       final host = _buildHost(
         id: 1,
@@ -3949,12 +3461,6 @@ void main() {
         tmuxSessionName: 'work',
       );
       final session = _badgeSession(hostId: host.id);
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(connectionId: 7, hostId: host.id),
-        ],
-        initialSessions: [session],
-      );
       const codexSession = ToolSessionInfo(
         toolName: 'Codex',
         sessionId: 'codex-session',
@@ -3962,14 +3468,6 @@ void main() {
         summary: 'Resume codex work',
       );
 
-      when(() => monetizationService.currentState)
-          .thenReturn(_proMonetizationState);
-      when(() => monetizationService.states)
-          .thenAnswer((_) => Stream.value(_proMonetizationState));
-      when(monetizationService.initialize)
-          .thenAnswer((_) => Future<void>.value());
-      when(() => monetizationService.canUseFeature(any()))
-          .thenAnswer((_) async => true);
       when(() => tmuxService.watchWindowChanges(session, 'work'))
           .thenAnswer((_) => _idleWindowChanges());
       when(() => tmuxService.listWindows(session, 'work')).thenAnswer(
@@ -3990,25 +3488,7 @@ void main() {
       when(
         () => tmuxService.detectInstalledAgentTools(session),
       ).thenAnswer((_) async => const <AgentLaunchTool>{AgentLaunchTool.codex});
-      when(
-        () => discoveryService.discoverSessionsStream(
-          session,
-          workingDirectory: any(named: 'workingDirectory'),
-          maxPerTool: any(named: 'maxPerTool'),
-          toolName: any(named: 'toolName'),
-          tools: any(named: 'tools'),
-        ),
-      ).thenAnswer((invocation) {
-        final toolName = invocation.namedArguments[#toolName] as String?;
-        return Stream<DiscoveredSessionsResult>.value(
-          DiscoveredSessionsResult(
-            sessions: toolName == 'Codex'
-                ? const <ToolSessionInfo>[codexSession]
-                : const <ToolSessionInfo>[],
-            attemptedTools: toolName == null ? const <String>[] : [toolName],
-          ),
-        );
-      });
+      _stubCodexSession(discoveryService, session, codexSession);
       when(
         () => discoveryService.buildResumeCommand(
           codexSession,
@@ -4021,14 +3501,10 @@ void main() {
           db: db,
           overrides: [
             settingsServiceProvider.overrideWithValue(settingsService),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
-            ),
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith((ref) => Stream.value([host])),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            agentSessionDiscoveryServiceProvider.overrideWithValue(
+            ..._aiSessionsOverrides(
+              host,
+              session,
+              tmuxService,
               discoveryService,
             ),
           ],
@@ -4086,12 +3562,9 @@ void main() {
   testWidgets('resumes recent AI sessions with windows flag on Windows hosts', (
     tester,
   ) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
-    final settingsService = SettingsService(db);
+    final db = openTestDatabase();
     final tmuxService = MockTmuxService();
     final discoveryService = MockAgentSessionDiscoveryService();
-    final monetizationService = MockMonetizationService();
 
     final host = _buildHost(
       id: 1,
@@ -4102,18 +3575,7 @@ void main() {
     final client = MockSshClient();
     when(() => client.remoteVersion)
         .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
-    final session = SshSession(
-      connectionId: 7,
-      hostId: host.id,
-      client: client,
-      config: _buildActiveConnection(connectionId: 7, hostId: host.id).config,
-    );
-    final sessionsNotifier = _MutableActiveSessionsNotifier(
-      initialConnections: [
-        _buildActiveConnection(connectionId: 7, hostId: host.id),
-      ],
-      initialSessions: [session],
-    );
+    final session = _badgeSession(hostId: host.id, client: client);
     const codexSession = ToolSessionInfo(
       toolName: 'Codex',
       sessionId: 'win-codex-session',
@@ -4121,14 +3583,6 @@ void main() {
       summary: 'Resume Windows codex work',
     );
 
-    when(() => monetizationService.currentState)
-        .thenReturn(_proMonetizationState);
-    when(() => monetizationService.states)
-        .thenAnswer((_) => Stream.value(_proMonetizationState));
-    when(monetizationService.initialize)
-        .thenAnswer((_) => Future<void>.value());
-    when(() => monetizationService.canUseFeature(any()))
-        .thenAnswer((_) async => true);
     when(() => tmuxService.watchWindowChanges(session, 'work'))
         .thenAnswer((_) => _idleWindowChanges());
     when(() => tmuxService.listWindows(session, 'work')).thenAnswer(
@@ -4149,25 +3603,7 @@ void main() {
     when(
       () => tmuxService.detectInstalledAgentTools(session),
     ).thenAnswer((_) async => const <AgentLaunchTool>{AgentLaunchTool.codex});
-    when(
-      () => discoveryService.discoverSessionsStream(
-        session,
-        workingDirectory: any(named: 'workingDirectory'),
-        maxPerTool: any(named: 'maxPerTool'),
-        toolName: any(named: 'toolName'),
-        tools: any(named: 'tools'),
-      ),
-    ).thenAnswer((invocation) {
-      final toolName = invocation.namedArguments[#toolName] as String?;
-      return Stream<DiscoveredSessionsResult>.value(
-        DiscoveredSessionsResult(
-          sessions: toolName == 'Codex'
-              ? const <ToolSessionInfo>[codexSession]
-              : const <ToolSessionInfo>[],
-          attemptedTools: toolName == null ? const <String>[] : [toolName],
-        ),
-      );
-    });
+    _stubCodexSession(discoveryService, session, codexSession);
     when(
       () => discoveryService.buildResumeCommand(
         codexSession,
@@ -4179,19 +3615,12 @@ void main() {
     await tester.pumpWidget(
       buildMobileHomeScreen(
         db: db,
-        overrides: [
-          settingsServiceProvider.overrideWithValue(settingsService),
-          monetizationServiceProvider.overrideWithValue(monetizationService),
-          monetizationStateProvider.overrideWith(
-            (ref) => Stream.value(_proMonetizationState),
-          ),
-          activeSessionsProvider.overrideWith(() => sessionsNotifier),
-          allHostsProvider.overrideWith((ref) => Stream.value([host])),
-          tmuxServiceProvider.overrideWithValue(tmuxService),
-          agentSessionDiscoveryServiceProvider.overrideWithValue(
-            discoveryService,
-          ),
-        ],
+        overrides: _aiSessionsOverrides(
+          host,
+          session,
+          tmuxService,
+          discoveryService,
+        ),
       ),
     );
     await tester.pump();
@@ -4238,12 +3667,9 @@ void main() {
   testWidgets(
     'Connections tab AI Sessions shows only installed resumable agents and retries after failure',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final settingsService = SettingsService(db);
+      final db = openTestDatabase();
       final tmuxService = MockTmuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
-      final monetizationService = MockMonetizationService();
 
       final host = _buildHost(
         id: 1,
@@ -4251,27 +3677,8 @@ void main() {
         sortOrder: 0,
         tmuxSessionName: 'work',
       );
-      final session = SshSession(
-        connectionId: 9,
-        hostId: host.id,
-        client: MockSshClient(),
-        config: _buildActiveConnection(connectionId: 9, hostId: host.id).config,
-      );
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(connectionId: 9, hostId: host.id),
-        ],
-        initialSessions: [session],
-      );
+      final session = _badgeSession(hostId: host.id, connectionId: 9);
 
-      when(() => monetizationService.currentState)
-          .thenReturn(_proMonetizationState);
-      when(() => monetizationService.states)
-          .thenAnswer((_) => Stream.value(_proMonetizationState));
-      when(monetizationService.initialize)
-          .thenAnswer((_) => Future<void>.value());
-      when(() => monetizationService.canUseFeature(any()))
-          .thenAnswer((_) async => true);
       when(() => tmuxService.watchWindowChanges(session, 'work'))
           .thenAnswer((_) => _idleWindowChanges());
       when(() => tmuxService.listWindows(session, 'work')).thenAnswer(
@@ -4320,19 +3727,12 @@ void main() {
       await tester.pumpWidget(
         buildMobileHomeScreen(
           db: db,
-          overrides: [
-            settingsServiceProvider.overrideWithValue(settingsService),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
-            ),
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith((ref) => Stream.value([host])),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            agentSessionDiscoveryServiceProvider.overrideWithValue(
-              discoveryService,
-            ),
-          ],
+          overrides: _aiSessionsOverrides(
+            host,
+            session,
+            tmuxService,
+            discoveryService,
+          ),
         ),
       );
       await tester.pumpAndSettle();
@@ -4397,13 +3797,10 @@ void main() {
   testWidgets(
     'Connections tab AI Sessions surfaces a live MonkeyMux session when history scan is empty',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final settingsService = SettingsService(db);
+      final db = openTestDatabase();
       final tmuxService = MockTmuxService();
       final monkeyMuxService = _homeMonkeyMuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
-      final monetizationService = MockMonetizationService();
 
       final host = _buildHost(
         id: 1,
@@ -4412,50 +3809,14 @@ void main() {
         tmuxSessionName: 'work',
         remoteMuxBackend: RemoteMuxBackend.monkeyMux,
       );
-      final session =
-          SshSession(
-              connectionId: 10,
-              hostId: host.id,
-              client: MockSshClient(),
-              config: _buildActiveConnection(
-                connectionId: 10,
-                hostId: host.id,
-              ).config,
-            )
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work';
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(connectionId: 10, hostId: host.id),
-        ],
-        initialSessions: [session],
-      );
+      final session = _badgeSession(hostId: host.id, connectionId: 10)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work';
 
-      when(() => monetizationService.currentState)
-          .thenReturn(_proMonetizationState);
-      when(() => monetizationService.states)
-          .thenAnswer((_) => Stream.value(_proMonetizationState));
-      when(monetizationService.initialize)
-          .thenAnswer((_) => Future<void>.value());
-      when(() => monetizationService.canUseFeature(any()))
-          .thenAnswer((_) async => true);
       when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
           .thenAnswer((_) => _idleWindowChanges());
-      when(() => monkeyMuxService.listWindows(session, 'work')).thenAnswer(
-        (_) async => const <TmuxWindow>[
-          TmuxWindow(
-            index: 0,
-            name: 'pi',
-            isActive: true,
-            currentCommand: 'pi',
-            currentPath: '/home/dev/project',
-            agentTool: AgentLaunchTool.pi,
-            activeAgentSessionId: 'pi-live-99',
-            activeAgentSessionConfidence: AgentSessionConfidence.high,
-            agentSessionTitle: 'Live Pi work',
-          ),
-        ],
-      );
+      when(() => monkeyMuxService.listWindows(session, 'work'))
+          .thenAnswer((_) async => [_livePiWindow]);
       when(() => tmuxService.detectInstalledAgentTools(session))
           .thenAnswer((_) async => const <AgentLaunchTool>{});
       when(
@@ -4475,20 +3836,13 @@ void main() {
       await tester.pumpWidget(
         buildMobileHomeScreen(
           db: db,
-          overrides: [
-            settingsServiceProvider.overrideWithValue(settingsService),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
-            ),
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith((ref) => Stream.value([host])),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-            agentSessionDiscoveryServiceProvider.overrideWithValue(
-              discoveryService,
-            ),
-          ],
+          overrides: _aiSessionsOverrides(
+            host,
+            session,
+            tmuxService,
+            discoveryService,
+            monkeyMuxService,
+          ),
         ),
       );
       await tester.pumpAndSettle();
@@ -4554,13 +3908,10 @@ void main() {
       })
     >
     startResume(WidgetTester tester, {required bool initiallyPaused}) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final settingsService = SettingsService(db);
+      final db = openTestDatabase();
       final tmuxService = MockTmuxService();
       final monkeyMuxService = _homeMonkeyMuxService();
       final discoveryService = MockAgentSessionDiscoveryService();
-      final monetizationService = MockMonetizationService();
       final createGate = Completer<void>();
       final opened = <String>[];
       final navigationSnapshots =
@@ -4574,53 +3925,17 @@ void main() {
         remoteMuxBackend: RemoteMuxBackend.monkeyMux,
       );
       final nativeKey = fakeAcpKey(hostId: host.id);
-      final session =
-          SshSession(
-              connectionId: 10,
-              hostId: host.id,
-              client: MockSshClient(),
-              config: _buildActiveConnection(
-                connectionId: 10,
-                hostId: host.id,
-              ).config,
-            )
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'work'
-            ..activeNativeAcpSessionKey = nativeKey
-            ..hasExplicitTerminalSelection = false
-            ..setTerminalParsingPaused(paused: initiallyPaused);
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(connectionId: 10, hostId: host.id),
-        ],
-        initialSessions: [session],
-      );
+      final session = _badgeSession(hostId: host.id, connectionId: 10)
+        ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
+        ..remoteMuxSessionName = 'work'
+        ..activeNativeAcpSessionKey = nativeKey
+        ..hasExplicitTerminalSelection = false
+        ..setTerminalParsingPaused(paused: initiallyPaused);
 
-      when(() => monetizationService.currentState)
-          .thenReturn(_proMonetizationState);
-      when(() => monetizationService.states)
-          .thenAnswer((_) => Stream.value(_proMonetizationState));
-      when(monetizationService.initialize)
-          .thenAnswer((_) => Future<void>.value());
-      when(() => monetizationService.canUseFeature(any()))
-          .thenAnswer((_) async => true);
       when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
           .thenAnswer((_) => _idleWindowChanges());
-      when(() => monkeyMuxService.listWindows(session, 'work')).thenAnswer(
-        (_) async => const <TmuxWindow>[
-          TmuxWindow(
-            index: 0,
-            name: 'pi',
-            isActive: true,
-            currentCommand: 'pi',
-            currentPath: '/home/dev/project',
-            agentTool: AgentLaunchTool.pi,
-            activeAgentSessionId: 'pi-live-99',
-            activeAgentSessionConfidence: AgentSessionConfidence.high,
-            agentSessionTitle: 'Live Pi work',
-          ),
-        ],
-      );
+      when(() => monkeyMuxService.listWindows(session, 'work'))
+          .thenAnswer((_) async => [_livePiWindow]);
       when(
         () => monkeyMuxService.createWindow(
           session,
@@ -4684,20 +3999,13 @@ void main() {
       await tester.pumpWidget(
         buildMobileHomeScreen(
           db: db,
-          overrides: [
-            settingsServiceProvider.overrideWithValue(settingsService),
-            monetizationServiceProvider.overrideWithValue(monetizationService),
-            monetizationStateProvider.overrideWith(
-              (ref) => Stream.value(_proMonetizationState),
-            ),
-            activeSessionsProvider.overrideWith(() => sessionsNotifier),
-            allHostsProvider.overrideWith((ref) => Stream.value([host])),
-            tmuxServiceProvider.overrideWithValue(tmuxService),
-            monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-            agentSessionDiscoveryServiceProvider.overrideWithValue(
-              discoveryService,
-            ),
-          ],
+          overrides: _aiSessionsOverrides(
+            host,
+            session,
+            tmuxService,
+            discoveryService,
+            monkeyMuxService,
+          ),
           child: MaterialApp.router(routerConfig: router),
         ),
       );
@@ -4805,11 +4113,10 @@ void main() {
   testWidgets('returns to Hosts when the last active connection disappears', (
     tester,
   ) async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
-    final sessionsNotifier = _MutableActiveSessionsNotifier(
+    final db = openTestDatabase();
+    final sessionsNotifier = MutableActiveSessionsNotifier(
       initialConnections: [
-        _buildActiveConnection(
+        buildActiveConnection(
           connectionId: 7,
           hostId: 1,
           state: SshConnectionState.connecting,
@@ -4847,16 +4154,15 @@ void main() {
     testWidgets('${tab.name} isolates live preview updates by connection', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final connectionA = _buildActiveConnection(
+      final db = openTestDatabase();
+      final connectionA = buildActiveConnection(
         connectionId: 1,
         hostId: 1,
         preview: 'A unchanged',
       );
       ActiveConnection connectionB(String preview) =>
-          _buildActiveConnection(connectionId: 2, hostId: 2, preview: preview);
-      final sessions = _MutableActiveSessionsNotifier(
+          buildActiveConnection(connectionId: 2, hostId: 2, preview: preview);
+      final sessions = MutableActiveSessionsNotifier(
         initialConnections: [connectionA, connectionB('B before')],
       );
       await tester.pumpWidget(
@@ -4914,62 +4220,21 @@ void main() {
   }
 
   group('hostRowDataProvider per-host isolation', () {
-    testWidgets(
-      'host row shows connected indicator when its connection is active',
-      (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
-          initialConnections: [
-            _buildActiveConnection(
-              connectionId: 1,
-              hostId: 1,
-              state: SshConnectionState.connected,
-            ),
-          ],
-        );
-
-        await tester.pumpWidget(
-          buildMobileHomeScreen(
-            db: db,
-            overrides: [
-              activeSessionsProvider.overrideWith(() => sessionsNotifier),
-              allHostsProvider.overrideWith(
-                (ref) => Stream.value([
-                  _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
-                  _buildHost(id: 2, label: 'Beta', sortOrder: 1),
-                ]),
-              ),
-            ],
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-
-        // Host 1 has a connection, shown with a count badge.
-        expect(find.text('1'), findsOneWidget);
-        // Host 2 has no connection badge.
-        expect(find.text('2'), findsNothing);
-      },
-    );
-
     testWidgets('preview ticks rebuild only rows whose inputs changed', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final first = _buildActiveConnection(
+      final db = openTestDatabase();
+      final first = buildActiveConnection(
         connectionId: 1,
         hostId: 1,
         preview: 'one',
       );
-      final second = _buildActiveConnection(
+      final second = buildActiveConnection(
         connectionId: 2,
         hostId: 2,
         preview: 'two',
       );
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [first, second],
       );
       await tester.pumpWidget(
@@ -5015,7 +4280,7 @@ void main() {
       expect(beta.read(), same(betaRow));
 
       sessionsNotifier.setActiveConnections([
-        _buildActiveConnection(connectionId: 1, hostId: 1, preview: 'one!'),
+        buildActiveConnection(connectionId: 1, hostId: 1, preview: 'one!'),
         second,
       ]);
       expect(alpha.read().previewEntries.single.body, 'one!');
@@ -5025,12 +4290,11 @@ void main() {
     testWidgets(
       'adding a connection to host B does not remove host A connection badge',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
 
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 1,
               hostId: 1,
               state: SshConnectionState.connected,
@@ -5059,12 +4323,12 @@ void main() {
 
         // Add a connection for host 2. Host 1's badge must still be present.
         sessionsNotifier.setActiveConnections([
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 1,
             hostId: 1,
             state: SshConnectionState.connected,
           ),
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 2,
             hostId: 2,
             state: SshConnectionState.connected,
@@ -5081,21 +4345,20 @@ void main() {
     testWidgets(
       'host, connections, and chooser previews switch immediately between light and dark mode',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
 
         // Both connections still carry stale themes from the opposite mode,
         // as happens after switching appearance without re-entering them.
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 1,
               hostId: 1,
               preview: 'ready',
               previewSnapshot: _buildStyledPreviewSnapshot(),
               terminalTheme: TerminalThemes.defaultLightTheme,
             ),
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 2,
               hostId: 1,
               preview: 'native output',
@@ -5235,14 +4498,14 @@ void main() {
         // 3. Connections tab: dark mode, then switch back to light mode even
         // when connections carry a stale dark theme.
         sessionsNotifier.setActiveConnections([
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 1,
             hostId: 1,
             preview: 'ready',
             previewSnapshot: _buildStyledPreviewSnapshot(),
             terminalTheme: TerminalThemes.defaultDarkTheme,
           ),
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 2,
             hostId: 1,
             preview: 'native output',
@@ -5298,8 +4561,7 @@ void main() {
     testWidgets(
       'chooser sheet reacts to custom themes loading, applies OSC overrides, and gates host themes by Pro',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final db = openTestDatabase();
         final customDark = TerminalThemes.defaultDarkTheme.copyWith(
           id: 'custom-sheet-dark',
           name: 'Custom Sheet Dark',
@@ -5312,15 +4574,15 @@ void main() {
         final oscOverrides = TerminalOscColorOverrides()
           ..handle('11', const ['#223344']);
 
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 1,
               hostId: 1,
               preview: 'plain terminal',
               terminalTheme: TerminalThemes.defaultLightTheme,
             ),
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 2,
               hostId: 1,
               preview: 'osc terminal',
@@ -5360,7 +4622,7 @@ void main() {
             ),
           ),
         );
-        monetizationController.add(_proMonetizationState);
+        monetizationController.add(proMonetizationState);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
 

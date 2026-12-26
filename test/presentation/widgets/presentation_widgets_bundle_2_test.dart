@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'acp_switcher_entries_cases.dart';
 import 'acp_thread_projection_cases.dart';
 import 'bottom_sheet_safe_area_cases.dart';

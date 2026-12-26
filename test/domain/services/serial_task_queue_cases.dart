@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/serial_task_queue.dart';
 
-/// Registers tests from serial_task_queue_test.dart.
 void registerDomainServicesSerialTaskQueueTests() {
   group('serial_task_queue', () {
     group('SerialTaskQueue', () {

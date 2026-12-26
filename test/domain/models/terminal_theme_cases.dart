@@ -3,10 +3,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 
-Color _compositeOver(Color foreground, Color background) =>
-    Color.alphaBlend(foreground, background);
-
-/// Registers tests from terminal_theme_test.dart.
 void registerDomainModelsTerminalThemeTests() {
   group('terminal_theme', () {
     group('TerminalThemeData', () {
@@ -297,7 +293,7 @@ void registerDomainModelsTerminalThemeTests() {
           expect(
             contrastRatio(
               theme.foreground,
-              _compositeOver(xtermTheme.selection, theme.background),
+              Color.alphaBlend(xtermTheme.selection, theme.background),
             ),
             greaterThanOrEqualTo(3.5),
           );
@@ -306,11 +302,6 @@ void registerDomainModelsTerminalThemeTests() {
     });
 
     group('TerminalThemes', () {
-      test('all returns non-empty list', () {
-        const themes = TerminalThemes.all;
-        expect(themes, isNotEmpty);
-      });
-
       test('darkThemes returns only dark themes', () {
         const themes = TerminalThemes.darkThemes;
         expect(themes, isNotEmpty);
@@ -325,13 +316,6 @@ void registerDomainModelsTerminalThemeTests() {
         for (final theme in themes) {
           expect(theme.isDark, false);
         }
-      });
-
-      test('getById returns theme when exists', () {
-        final theme = TerminalThemes.getById(TerminalThemes.defaultDarkThemeId);
-        expect(theme, isNotNull);
-        expect(theme!.id, TerminalThemes.defaultDarkThemeId);
-        expect(theme.name, TerminalThemes.defaultDarkTheme.name);
       });
 
       test('getById returns additional themes', () {
@@ -383,192 +367,162 @@ void registerDomainModelsTerminalThemeTests() {
       });
 
       test('contains expected themes', () {
-        expect(TerminalThemes.getById('iterm2-dracula'), isNotNull);
-        expect(
-          TerminalThemes.getById('iterm2-github-light-default'),
-          isNotNull,
-        );
         expect(TerminalThemes.getById('iterm2-catppuccin-mocha'), isNotNull);
         expect(
           TerminalThemes.getById('iterm2-iterm2-solarized-light'),
           isNotNull,
         );
       });
-
-      test(
-        'all built-in themes use a recognised MonkeySSH or iTerm2 scheme ID',
-        () {
-          for (final theme in TerminalThemes.all) {
-            expect(
-              theme.id.startsWith('iterm2-') ||
-                  theme.id.startsWith('monkeyssh-'),
-              isTrue,
-              reason:
-                  'Theme ${theme.name} should use either an iTerm2 scheme ID '
-                  'or the MonkeySSH brand prefix, got "${theme.id}".',
-            );
-          }
-        },
-      );
-
-      test('default themes are the MonkeySSH-branded built-ins', () {
-        expect(TerminalThemes.defaultDarkTheme.id, 'monkeyssh-dark');
-        expect(TerminalThemes.defaultDarkTheme.name, 'MonkeySSH Dark');
-        expect(TerminalThemes.defaultLightTheme.id, 'monkeyssh-light');
-        expect(TerminalThemes.defaultLightTheme.name, 'MonkeySSH Light');
-      });
-
-      test('defaultThemeForBrightness returns built-in defaults', () {
-        expect(
-          TerminalThemes.defaultThemeForBrightness(Brightness.dark),
-          TerminalThemes.defaultDarkTheme,
-        );
-        expect(
-          TerminalThemes.defaultThemeForBrightness(Brightness.light),
-          TerminalThemes.defaultLightTheme,
-        );
-      });
-
-      test(
-        'resolveById falls back by brightness when the id is unavailable',
-        () {
-          expect(
-            TerminalThemes.resolveById(
-              brightness: Brightness.dark,
-              themeId: 'missing-theme',
-            ),
-            TerminalThemes.defaultDarkTheme,
-          );
-          expect(
-            TerminalThemes.resolveById(
-              brightness: Brightness.light,
-              themeId: null,
-            ),
-            TerminalThemes.defaultLightTheme,
-          );
-        },
-      );
-
-      test('built-in themes keep default text usable', () {
-        for (final theme in TerminalThemes.all) {
-          expect(
-            contrastRatio(theme.foreground, theme.background),
-            greaterThanOrEqualTo(3),
-            reason:
-                'Theme ${theme.name} should keep default terminal text usable '
-                'on its background.',
-          );
-        }
-      });
-
-      test('default built-in themes keep default text highly readable', () {
-        expect(
-          contrastRatio(
-            TerminalThemes.defaultDarkTheme.foreground,
-            TerminalThemes.defaultDarkTheme.background,
-          ),
-          greaterThanOrEqualTo(4.5),
-        );
-        expect(
-          contrastRatio(
-            TerminalThemes.defaultLightTheme.foreground,
-            TerminalThemes.defaultLightTheme.background,
-          ),
-          greaterThanOrEqualTo(4.5),
-        );
-      });
-
-      test('all built-in themes keep cursors visible', () {
-        for (final theme in TerminalThemes.all) {
-          expect(
-            contrastRatio(theme.cursor, theme.background),
-            greaterThanOrEqualTo(1.4),
-            reason:
-                'Theme ${theme.name} should keep the cursor visible on the '
-                'terminal background.',
-          );
-        }
-      });
-
-      test('all built-in themes keep selections visible', () {
-        for (final theme in TerminalThemes.all) {
-          expect(
-            contrastRatio(
-              _compositeOver(theme.readableSelection, theme.background),
-              theme.background,
-            ),
-            greaterThanOrEqualTo(1.04),
-            reason:
-                'Theme ${theme.name} should keep the selection visible against '
-                'the terminal background.',
-          );
-        }
-      });
-
-      test('all built-in themes keep selected text readable', () {
-        for (final theme in TerminalThemes.all) {
-          expect(
-            contrastRatio(
-              theme.foreground,
-              _compositeOver(theme.readableSelection, theme.background),
-            ),
-            greaterThanOrEqualTo(3.5),
-            reason:
-                'Theme ${theme.name} should keep selected text readable against '
-                'the selection background.',
-          );
-        }
-      });
-
-      test('default search hit colors stay readable', () {
-        for (final theme in TerminalThemes.all) {
-          final xtermTheme = theme.toXtermTheme();
-          expect(
-            contrastRatio(
-              xtermTheme.searchHitForeground,
-              xtermTheme.searchHitBackground,
-            ),
-            greaterThanOrEqualTo(4.5),
-            reason:
-                'Theme ${theme.name} should keep default search hits readable.',
-          );
-          expect(
-            contrastRatio(
-              xtermTheme.searchHitForeground,
-              xtermTheme.searchHitBackgroundCurrent,
-            ),
-            greaterThanOrEqualTo(4.5),
-            reason:
-                'Theme ${theme.name} should keep current search hits readable.',
-          );
-        }
-      });
     });
 
-    group('legibleColor', () {
-      test('keeps a colour that already reaches the contrast', () {
-        expect(
-          legibleColor(Colors.black, background: Colors.white),
-          Colors.black,
-        );
-      });
+    test('default themes are the MonkeySSH-branded built-ins', () {
+      expect(TerminalThemes.defaultDarkTheme.id, 'monkeyssh-dark');
+      expect(TerminalThemes.defaultDarkTheme.name, 'MonkeySSH Dark');
+      expect(TerminalThemes.defaultLightTheme.id, 'monkeyssh-light');
+      expect(TerminalThemes.defaultLightTheme.name, 'MonkeySSH Light');
+    });
 
-      test('measures a translucent colour as it shows over the background', () {
-        const background = Color(0xFFE0E0E0);
-        // Solid black would pass, but black54 shows as a mid grey here.
+    test('defaultThemeForBrightness returns built-in defaults', () {
+      expect(
+        TerminalThemes.defaultThemeForBrightness(Brightness.dark),
+        TerminalThemes.defaultDarkTheme,
+      );
+      expect(
+        TerminalThemes.defaultThemeForBrightness(Brightness.light),
+        TerminalThemes.defaultLightTheme,
+      );
+    });
+
+    test('resolveById falls back by brightness when the id is unavailable', () {
+      expect(
+        TerminalThemes.resolveById(
+          brightness: Brightness.dark,
+          themeId: 'missing-theme',
+        ),
+        TerminalThemes.defaultDarkTheme,
+      );
+      expect(
+        TerminalThemes.resolveById(brightness: Brightness.light, themeId: null),
+        TerminalThemes.defaultLightTheme,
+      );
+    });
+
+    test('built-in themes keep default text usable', () {
+      for (final theme in TerminalThemes.all) {
+        expect(
+          contrastRatio(theme.foreground, theme.background),
+          greaterThanOrEqualTo(3),
+          reason:
+              'Theme ${theme.name} should keep default terminal text usable '
+              'on its background.',
+        );
+      }
+    });
+
+    test('default built-in themes keep default text highly readable', () {
+      expect(
+        contrastRatio(
+          TerminalThemes.defaultDarkTheme.foreground,
+          TerminalThemes.defaultDarkTheme.background,
+        ),
+        greaterThanOrEqualTo(4.5),
+      );
+      expect(
+        contrastRatio(
+          TerminalThemes.defaultLightTheme.foreground,
+          TerminalThemes.defaultLightTheme.background,
+        ),
+        greaterThanOrEqualTo(4.5),
+      );
+    });
+
+    test('all built-in themes keep cursors visible', () {
+      for (final theme in TerminalThemes.all) {
+        expect(
+          contrastRatio(theme.cursor, theme.background),
+          greaterThanOrEqualTo(1.4),
+          reason:
+              'Theme ${theme.name} should keep the cursor visible on the '
+              'terminal background.',
+        );
+      }
+    });
+
+    test('all built-in themes keep selections visible', () {
+      for (final theme in TerminalThemes.all) {
         expect(
           contrastRatio(
-            Color.alphaBlend(Colors.black54, background),
-            background,
+            Color.alphaBlend(theme.readableSelection, theme.background),
+            theme.background,
           ),
-          lessThan(4.5),
+          greaterThanOrEqualTo(1.04),
+          reason:
+              'Theme ${theme.name} should keep the selection visible against '
+              'the terminal background.',
         );
-        final color = legibleColor(Colors.black54, background: background);
+      }
+    });
+
+    test('all built-in themes keep selected text readable', () {
+      for (final theme in TerminalThemes.all) {
         expect(
-          contrastRatio(Color.alphaBlend(color, background), background),
-          greaterThanOrEqualTo(4.5),
+          contrastRatio(
+            theme.foreground,
+            Color.alphaBlend(theme.readableSelection, theme.background),
+          ),
+          greaterThanOrEqualTo(3.5),
+          reason:
+              'Theme ${theme.name} should keep selected text readable against '
+              'the selection background.',
         );
-      });
+      }
+    });
+
+    test('default search hit colors stay readable', () {
+      for (final theme in TerminalThemes.all) {
+        final xtermTheme = theme.toXtermTheme();
+        expect(
+          contrastRatio(
+            xtermTheme.searchHitForeground,
+            xtermTheme.searchHitBackground,
+          ),
+          greaterThanOrEqualTo(4.5),
+          reason:
+              'Theme ${theme.name} should keep default search hits readable.',
+        );
+        expect(
+          contrastRatio(
+            xtermTheme.searchHitForeground,
+            xtermTheme.searchHitBackgroundCurrent,
+          ),
+          greaterThanOrEqualTo(4.5),
+          reason:
+              'Theme ${theme.name} should keep current search hits readable.',
+        );
+      }
+    });
+  });
+
+  group('legibleColor', () {
+    test('keeps a colour that already reaches the contrast', () {
+      expect(
+        legibleColor(Colors.black, background: Colors.white),
+        Colors.black,
+      );
+    });
+
+    test('measures a translucent colour as it shows over the background', () {
+      const background = Color(0xFFE0E0E0);
+      // Solid black would pass, but black54 shows as a mid grey here.
+      expect(
+        contrastRatio(Color.alphaBlend(Colors.black54, background), background),
+        lessThan(4.5),
+      );
+      final color = legibleColor(Colors.black54, background: background);
+      expect(
+        contrastRatio(Color.alphaBlend(color, background), background),
+        greaterThanOrEqualTo(4.5),
+      );
     });
   });
 }

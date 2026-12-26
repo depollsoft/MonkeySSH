@@ -8,7 +8,9 @@ import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/widgets/push_notification_settings_section.dart';
 
+import '../helpers/tap_visible.dart';
 import '../helpers/test_fixtures.dart';
+import '../helpers/view_size.dart';
 
 class _PanePush extends PushNotificationController {
   _PanePush({required this.enabled});
@@ -39,10 +41,7 @@ void main() {
         'compact pane aligns controls and failure text ($direction, enabled=$enabled)',
         (tester) async {
           final controller = _PanePush(enabled: enabled);
-          tester.view.devicePixelRatio = 1;
-          tester.view.physicalSize = const Size(951, 669);
-          addTearDown(tester.view.resetDevicePixelRatio);
-          addTearDown(tester.view.resetPhysicalSize);
+          useViewSize(tester, const Size(951, 669));
           await tester.pumpWidget(
             ProviderScope(
               overrides: [
@@ -129,10 +128,7 @@ void main() {
             );
             expect(result(PushTestOutcome.sent), findsOneWidget);
             controller.failNext = true;
-            await tester.ensureVisible(test);
-            await tester.pumpAndSettle();
-            await tester.tap(test);
-            await tester.pumpAndSettle();
+            await tapVisible(tester, test);
             expect(result(PushTestOutcome.failed), findsOneWidget);
             expect(result(PushTestOutcome.sent), findsNothing);
             expect(tester.widget<ListTile>(test).enabled, isTrue);

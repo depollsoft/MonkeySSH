@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/app/theme.dart';
@@ -9,14 +7,7 @@ import 'package:monkeyssh/presentation/widgets/acp_plan.dart';
 import 'package:monkeyssh/presentation/widgets/acp_usage.dart';
 
 import '../helpers/tooltip_finder.dart';
-
-Widget _wrap(Widget child, {ThemeData? theme}) => MaterialApp(
-  theme: theme ?? FluttyTheme.dark,
-  home: MediaQuery(
-    data: const MediaQueryData(disableAnimations: true),
-    child: Scaffold(body: SingleChildScrollView(child: child)),
-  ),
-);
+import '../helpers/wrap_scrollable.dart';
 
 void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
@@ -28,7 +19,7 @@ void main() {
     ) async {
       final semantics = tester.ensureSemantics();
       await tester.pumpWidget(
-        _wrap(
+        wrap(
           const AcpUsageView(
             usage: AcpUsage(
               contextWindow: 200000,
@@ -68,7 +59,7 @@ void main() {
 
     testWidgets('omits zero cached and thought token segments', (tester) async {
       await tester.pumpWidget(
-        _wrap(
+        wrap(
           const AcpUsageView(
             usage: AcpUsage(
               turnTotalTokens: 47000,
@@ -93,7 +84,7 @@ void main() {
       'renders turn-only usage safely without context window and keeps trailing widget',
       (tester) async {
         await tester.pumpWidget(
-          _wrap(
+          wrap(
             const AcpUsageView(
               usage: AcpUsage(
                 turnTotalTokens: 1500,
@@ -117,7 +108,7 @@ void main() {
       'falls back to total tokens when input and output are omitted',
       (tester) async {
         await tester.pumpWidget(
-          _wrap(const AcpUsageView(usage: AcpUsage(turnTotalTokens: 53000))),
+          wrap(const AcpUsageView(usage: AcpUsage(turnTotalTokens: 53000))),
         );
         await tester.pump();
 
@@ -140,7 +131,7 @@ void main() {
             'Last turn: 35k in · 12k out · 5k cached · 1k cache write · 5k thought';
         for (final trailing in [null, const Text('LIVE')]) {
           await tester.pumpWidget(
-            _wrap(
+            wrap(
               SizedBox(
                 width: 220,
                 child: AcpUsageView(usage: usage, trailing: trailing),
@@ -174,7 +165,7 @@ void main() {
       (tester) async {
         final semantics = tester.ensureSemantics();
         await tester.pumpWidget(
-          _wrap(
+          wrap(
             const AcpUsageView(
               usage: AcpUsage(
                 contextWindow: 872000,
@@ -211,7 +202,7 @@ void main() {
       'renders model on primary row for turn-only usage and stays safe when narrow',
       (tester) async {
         await tester.pumpWidget(
-          _wrap(
+          wrap(
             const SizedBox(
               width: 220,
               child: AcpUsageView(
@@ -255,7 +246,7 @@ void main() {
       tester,
     ) async {
       await tester.pumpWidget(
-        _wrap(const AcpUsageView(usage: AcpUsage(modelLabel: 'GPT-5.4'))),
+        wrap(const AcpUsageView(usage: AcpUsage(modelLabel: 'GPT-5.4'))),
       );
       await tester.pump();
 
@@ -270,7 +261,7 @@ void main() {
       (tester) async {
         final semantics = tester.ensureSemantics();
         await tester.pumpWidget(
-          _wrap(
+          wrap(
             const SizedBox(
               width: 220,
               child: AcpModelChangeView(
@@ -311,7 +302,7 @@ void main() {
         final semantics = tester.ensureSemantics();
         for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
           await tester.pumpWidget(
-            _wrap(
+            wrap(
               AcpPlanView(
                 key: ValueKey(theme.brightness),
                 plan: AcpPlan(

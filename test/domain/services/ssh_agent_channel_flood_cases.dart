@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -7,11 +5,8 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 // The agent channel, its controller and channel messages are not exported;
 // these tests drive the vendored copy in third_party/dartssh2 directly.
-// ignore: implementation_imports
 import 'package:dartssh2/src/message/msg_channel.dart';
-// ignore: implementation_imports
 import 'package:dartssh2/src/ssh_channel.dart';
-// ignore: implementation_imports
 import 'package:dartssh2/src/ssh_message.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/services/ssh_agent_forwarding.dart';
@@ -137,7 +132,6 @@ Future<void> _until(bool Function() condition, Duration timeout) async {
   }
 }
 
-/// Registers tests from ssh_agent_channel_flood_test.dart.
 void registerDomainServicesSshAgentChannelFloodTests() {
   group('ssh_agent_channel_flood', () {
     late List<SshAgentKey> keys;

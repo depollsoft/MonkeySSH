@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
@@ -40,7 +38,6 @@ Future<AgentPresetWorkspaceFormState> _pump(
   return state;
 }
 
-/// Registers tests from agent_preset_workspace_fields_test.dart.
 void registerWidgetAgentPresetWorkspaceFieldsTests() {
   group('agent_preset_workspace_fields', () {
     testWidgets('turning on worktrees shows the settings and a preview', (

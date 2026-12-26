@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs, depend_on_referenced_packages
-
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,64 +8,12 @@ import 'package:monkeyssh/domain/services/app_permission_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/socks_browser_proxy_service.dart';
 import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart';
-import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 
+import '../helpers/preview_webview.dart';
 import '../helpers/tooltip_finder.dart';
 
 class _Settings extends Mock implements SettingsService {}
-
-class _WebViewPlatform extends WebViewPlatform {
-  final controllers = <_Controller>[];
-
-  @override
-  PlatformWebViewController createPlatformWebViewController(
-    PlatformWebViewControllerCreationParams params,
-  ) {
-    final controller = _Controller();
-    controllers.add(controller);
-    return controller;
-  }
-
-  @override
-  PlatformNavigationDelegate createPlatformNavigationDelegate(
-    PlatformNavigationDelegateCreationParams params,
-  ) => _NavigationDelegate();
-
-  @override
-  PlatformWebViewWidget createPlatformWebViewWidget(
-    PlatformWebViewWidgetCreationParams params,
-  ) => _WebViewWidget(params);
-}
-
-class _Controller extends Fake
-    with MockPlatformInterfaceMixin
-    implements PlatformWebViewController {
-  final requests = <Uri>[];
-  void Function(PlatformWebViewPermissionRequest request)? onPermissionRequest;
-
-  @override
-  Future<void> loadRequest(LoadRequestParams params) async {
-    requests.add(params.uri);
-  }
-
-  @override
-  Future<void> setOnPlatformPermissionRequest(
-    void Function(PlatformWebViewPermissionRequest request) onPermissionRequest,
-  ) async {
-    this.onPermissionRequest = onPermissionRequest;
-  }
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => Future<void>.value();
-}
-
-class _NavigationDelegate extends Fake
-    with MockPlatformInterfaceMixin
-    implements PlatformNavigationDelegate {
-  @override
-  dynamic noSuchMethod(Invocation invocation) => Future<void>.value();
-}
 
 /// A page asking for camera and/or microphone access.
 class _PagePermissionRequest extends PlatformWebViewPermissionRequest {
@@ -100,14 +46,7 @@ class _FakeAppPermissionService extends AppPermissionService {
   }
 }
 
-class _WebViewWidget extends PlatformWebViewWidget {
-  _WebViewWidget(super.params) : super.implementation();
-
-  @override
-  Widget build(BuildContext context) => const SizedBox.expand();
-}
-
-Future<_WebViewPlatform> _pumpBrowser(
+Future<PreviewWebView> _pumpBrowser(
   WidgetTester tester,
   List<PortForwardBrowserInitialTab> tabs, {
   AppPermissionService? permissions,
@@ -116,7 +55,7 @@ Future<_WebViewPlatform> _pumpBrowser(
   FluttyTheme.debugUseSystemFonts = true;
   addTearDown(() => FluttyTheme.debugUseSystemFonts = false);
   final previousPlatform = WebViewPlatform.instance;
-  final platform = _WebViewPlatform();
+  final platform = PreviewWebView();
   WebViewPlatform.instance = platform;
   addTearDown(() {
     if (previousPlatform != null) {
@@ -159,7 +98,6 @@ Future<_WebViewPlatform> _pumpBrowser(
   return platform;
 }
 
-/// Registers tests from port_forward_browser_screen_test.dart.
 void registerWidgetPortForwardBrowserScreenTests() {
   group('port_forward_browser_screen', () {
     testWidgets('closing the selected tab loads its unvisited replacement', (
@@ -226,7 +164,7 @@ void registerWidgetPortForwardBrowserScreenTests() {
 
       Future<_PagePermissionRequest> askFromPage(
         WidgetTester tester,
-        _WebViewPlatform platform, {
+        PreviewWebView platform, {
         required String answer,
       }) async {
         final request = _PagePermissionRequest(both);

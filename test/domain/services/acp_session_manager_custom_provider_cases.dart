@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -13,7 +11,6 @@ import 'package:monkeyssh/domain/services/acp_lifecycle_service.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/acp_telemetry.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -56,7 +53,6 @@ class _Connector extends FakeAcpBridgeConnector {
       );
 
   Map<String, FakeAcpTransport> get agents => transports;
-  List<String> get stopped => stoppedBridges;
 
   @override
   Future<List<MonkeyMuxAcpBridgeMetadata>> listBridges(
@@ -76,36 +72,6 @@ class _Lookup implements AcpCustomProviderLookup {
       definitions[id];
 }
 
-class _RecordingTelemetry implements AcpTelemetrySink {
-  final List<String> openedCategories = [];
-
-  @override
-  void sessionOpened({
-    required String providerCategory,
-    required bool isReconnect,
-  }) {
-    openedCategories.add(providerCategory);
-  }
-
-  @override
-  void featureOpened() {}
-
-  @override
-  void sessionEnded({required String reason}) {}
-
-  @override
-  void reconnectOutcome({required bool succeeded, String? failureCategory}) {}
-
-  @override
-  void attachmentSent({required String category, required int count}) {}
-
-  @override
-  void permissionOutcome({required String outcome}) {}
-
-  @override
-  void failure({required String category}) {}
-}
-
 AcpCustomProviderDefinition _goose({
   AcpCustomProviderCwdPolicy cwdPolicy =
       AcpCustomProviderCwdPolicy.chosenDirectory,
@@ -119,13 +85,12 @@ AcpCustomProviderDefinition _goose({
   cwdPolicy: cwdPolicy,
 );
 
-/// Registers tests from acp_session_manager_custom_provider_test.dart.
 void registerDomainServicesAcpSessionManagerCustomProviderTests() {
   group('acp_session_manager_custom_provider', () {
     late AppDatabase database;
     late _Connector connector;
     late _Lookup lookup;
-    late _RecordingTelemetry telemetry;
+    late RecordingAcpTelemetrySink telemetry;
     late AcpSessionManager manager;
 
     setUp(() {
@@ -134,7 +99,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
       database = AppDatabase.forTesting(NativeDatabase.memory());
       connector = _Connector();
       lookup = _Lookup();
-      telemetry = _RecordingTelemetry();
+      telemetry = RecordingAcpTelemetrySink();
       manager = AcpSessionManager(
         connector: connector,
         recentSessions: AcpRecentSessionsService(SettingsService(database)),
@@ -177,9 +142,9 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
 
       final session = manager.state.sessions.single;
       expect(session.providerLabel, 'Goose');
-      // Notifications and telemetry never see the user-chosen label or id.
+      // Notifications never show the user-chosen label.
       expect(acpSafeAgentDisplayLabel(session), acpGenericAgentLabel);
-      expect(telemetry.openedCategories, ['goose']);
+      expect(telemetry.events, ['featureOpened', 'sessionOpened:goose:false']);
     });
 
     test(
@@ -399,7 +364,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
           (result as AcpSessionLaunchFailed).error.kind,
           AcpSessionErrorKind.commandNotApproved,
         );
-        expect(connector.stopped, isEmpty);
+        expect(connector.stoppedBridges, isEmpty);
         expect(connector.runningLabels, contains(otherKey.bridgeId));
       });
     });
@@ -452,7 +417,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
 
           expect(result, isA<AcpSessionLaunchStarted>());
           expect(connector.started, hasLength(1));
-          expect(connector.stopped, isEmpty);
+          expect(connector.stoppedBridges, isEmpty);
         },
       );
 
@@ -495,7 +460,7 @@ void registerDomainServicesAcpSessionManagerCustomProviderTests() {
           ),
         );
         expect(connector.started, hasLength(1));
-        expect(connector.stopped, isEmpty);
+        expect(connector.stoppedBridges, isEmpty);
         expect(
           manager.state.byKeyValue(key.value)!.status,
           AcpConnectionStatus.authenticationRequired,

@@ -11,8 +11,8 @@ import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/windows_remote_powershell.dart';
 
 import '../../helpers/powershell_test_helpers.dart';
+import '../../helpers/test_directory.dart';
 
-/// Registers tests from muse_code_test.dart.
 void registerDomainServicesMuseCodeTests() {
   group('muse_code', () {
     const id = '01a0ac67-804e-7f22-8d0d-9a4e2ea626c9';
@@ -285,8 +285,7 @@ void registerDomainServicesMuseCodeTests() {
         : Platform.environment['MONKEYSSH_TEST_POWERSHELL'];
 
     test('Muse prerequisite probe honors an executable override on POSIX', () async {
-      final temp = await Directory.systemTemp.createTemp('muse probe ');
-      addTearDown(() => temp.delete(recursive: true));
+      final temp = createTestDirectory('muse probe ');
       final binary = File('${temp.path}/custom muse');
       await binary.writeAsString('#!/bin/sh\nexit 99\n');
       await Process.run('chmod', ['+x', binary.path]);
@@ -354,10 +353,7 @@ void registerDomainServicesMuseCodeTests() {
               .executableProbe
               .executableOverrideEnvironmentVariables,
         ).replaceFirst(powerShellProfilePathPreamble, '');
-        final temp = await Directory.systemTemp.createTemp(
-          'muse windows probe ',
-        );
-        addTearDown(() => temp.delete(recursive: true));
+        final temp = createTestDirectory('muse windows probe ');
         final binary = File('${temp.path}/custom muse.exe');
         await binary.writeAsString('fixture');
         for (final override in [
@@ -396,8 +392,7 @@ void registerDomainServicesMuseCodeTests() {
       test(
         'Windows Muse chat resolves $scenario executable',
         () async {
-          final temp = await Directory.systemTemp.createTemp('muse chat ');
-          addTearDown(() => temp.delete(recursive: true));
+          final temp = createTestDirectory('muse chat ');
           final nativePath = '${temp.path}/muse-bin-1.3.0-R3233.1.exe';
           await File(nativePath).writeAsString('fixture');
           await File('${temp.path}/.muse-version').writeAsString(
@@ -451,8 +446,7 @@ void registerDomainServicesMuseCodeTests() {
     test(
       'PowerShell bounds Muse traversal before filtering and limiting',
       () async {
-        final temp = await Directory.systemTemp.createTemp('muse sessions ');
-        addTearDown(() => temp.delete(recursive: true));
+        final temp = createTestDirectory('muse sessions ');
         // Resolve symlinks and Windows 8.3 short paths (e.g. RUNNER~1) so
         // PowerShell's expanded FullName matches rootLog.path.
         final tempPath = await temp.resolveSymbolicLinks();

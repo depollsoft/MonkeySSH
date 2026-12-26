@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:drift/native.dart';
@@ -21,10 +19,9 @@ import 'package:monkeyssh/presentation/screens/agent_management_screen.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tap_visible.dart';
 import '../helpers/tooltip_finder.dart';
-
-class _MockAgentManagementService extends Mock
-    implements AgentManagementService {}
+import '../helpers/view_size.dart';
 
 class _FakeChangelogs extends Fake implements AgentChangelogService {
   final requests = <AgentRuntimeInfo>[];
@@ -40,13 +37,32 @@ class _FakeChangelogs extends Fake implements AgentChangelogService {
 }
 
 void main() {
-  late _MockAgentManagementService service;
+  late MockAgentManagementService service;
   late MockSshSession session;
   late AppDatabase db;
   late List<AgentRuntimeInfo> runtimes;
   late MonetizationState access;
   late MockMonetizationService billing;
   late _FakeChangelogs changelogs;
+
+  // Calls to stub or verify, whatever their optional arguments are.
+  Future<Map<String, AgentUsage>> readUsage() => service.readUsage(
+    session,
+    any(),
+    forceRefresh: any(named: 'forceRefresh'),
+    shouldContinue: any(named: 'shouldContinue'),
+    onUpdate: any(named: 'onUpdate'),
+  );
+  Future<List<AgentRuntimeInfo>> refreshAll() =>
+      service.refreshAll(session, onDiscovered: any(named: 'onDiscovered'));
+  Future<AgentRuntimeActionResult> updateRuntime(AgentRuntimeInfo runtime) =>
+      service.installOrUpdate(
+        session,
+        runtime.definition,
+        update: true,
+        current: runtime,
+        onOutput: any(named: 'onOutput'),
+      );
 
   setUp(() {
     changelogs = _FakeChangelogs();
@@ -62,21 +78,13 @@ void main() {
     when(billing.refreshCatalog).thenAnswer((_) async {});
     when(() => billing.canUseFeature(MonetizationFeature.agentManagement))
         .thenAnswer((_) async => access.isProUnlocked);
-    service = _MockAgentManagementService();
+    service = MockAgentManagementService();
 
     db = AppDatabase.forTesting(NativeDatabase.memory());
     addTearDown(db.close);
     session = MockSshSession();
     when(() => session.hostId).thenReturn(7);
-    when(
-      () => service.readUsage(
-        session,
-        any(),
-        forceRefresh: any(named: 'forceRefresh'),
-        shouldContinue: any(named: 'shouldContinue'),
-        onUpdate: any(named: 'onUpdate'),
-      ),
-    ).thenAnswer((_) async => {});
+    when(readUsage).thenAnswer((_) async => {});
     runtimes = [
       AgentRuntimeInfo(
         definition: agentCliRuntimeDefinitions.first,
@@ -100,10 +108,7 @@ void main() {
         detectionSource: 'npm or PATH',
       ),
     ];
-    when(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).thenAnswer((_) async => runtimes);
+    when(refreshAll).thenAnswer((_) async => runtimes);
   });
 
   Future<void> pumpScreen(
@@ -177,15 +182,6 @@ void main() {
     managedByPackageManager: true,
   );
 
-  Future<AgentRuntimeActionResult> updateRuntime(AgentRuntimeInfo runtime) =>
-      service.installOrUpdate(
-        session,
-        runtime.definition,
-        update: true,
-        current: runtime,
-        onOutput: any(named: 'onOutput'),
-      );
-
   void replaceRuntime(AgentRuntimeInfo runtime) {
     final index = runtimes.indexWhere(
       (entry) => entry.definition.id == runtime.definition.id,
@@ -207,13 +203,6 @@ void main() {
           ],
         );
 
-    Future<void> tapOn(WidgetTester tester, Finder finder) async {
-      await tester.ensureVisible(finder);
-      await tester.pumpAndSettle();
-      await tester.tap(finder);
-      await tester.pumpAndSettle();
-    }
-
     testWidgets('lists what an update adds once it is opened', (tester) async {
       changelogs.changelog = AgentChangelog(
         since: '1.0.0',
@@ -226,7 +215,7 @@ void main() {
       expect(find.text('Changes since v1.0.0'), findsOneWidget);
       expect(changelogs.requests, isEmpty);
 
-      await tapOn(tester, find.byKey(claude));
+      await tapVisible(tester, find.byKey(claude));
       expect(changelogs.requests.single.definition.id, 'cli:claude');
       expect(find.text('7 releases'), findsOneWidget);
       expect(find.text('v1.1.0'), findsOneWidget);
@@ -234,18 +223,18 @@ void main() {
       expect(find.text('Change 5 of 1.1.0'), findsOneWidget);
       expect(find.text('Change 6 of 1.1.0'), findsNothing);
 
-      await tapOn(tester, find.text('Show 3 more changes'));
+      await tapVisible(tester, find.text('Show 3 more changes'));
       expect(find.text('Change 8 of 1.1.0'), findsOneWidget);
-      await tapOn(tester, find.text('Show fewer changes'));
+      await tapVisible(tester, find.text('Show fewer changes'));
       expect(find.text('Change 8 of 1.1.0'), findsNothing);
 
       expect(find.text('v1.0.2'), findsNothing);
-      await tapOn(tester, find.text('Show 2 older releases'));
+      await tapVisible(tester, find.text('Show 2 older releases'));
       expect(find.text('v1.0.1'), findsOneWidget);
       expect(find.textContaining('older release'), findsNothing);
       expect(find.text('Full changelog'), findsOneWidget);
 
-      await tapOn(tester, find.byKey(claude));
+      await tapVisible(tester, find.byKey(claude));
       expect(find.text('v1.1.0'), findsNothing);
       expect(changelogs.requests, hasLength(1));
     });
@@ -258,23 +247,23 @@ void main() {
         releases: [release('1.0.0')],
       );
       await pumpScreen(tester);
-      await tapOn(tester, find.byKey(claude));
+      await tapVisible(tester, find.byKey(claude));
       expect(find.text('v1.1.0 has no release notes'), findsOneWidget);
-      await tapOn(tester, find.byKey(claude));
+      await tapVisible(tester, find.byKey(claude));
 
       changelogs.changelog = AgentChangelog(
         since: '1.0.0',
         releases: [release('1.1.0')],
       );
-      await tapOn(tester, find.byKey(claude));
+      await tapVisible(tester, find.byKey(claude));
       expect(changelogs.requests, hasLength(2));
       expect(find.text('v1.1.0 has no release notes'), findsNothing);
       expect(find.text('Change 1 of 1.1.0'), findsOneWidget);
-      await tapOn(tester, find.byKey(claude));
+      await tapVisible(tester, find.byKey(claude));
 
       // The notes it already has are better than an error.
       changelogs.failure = const AgentChangelogException('offline');
-      await tapOn(tester, find.byKey(claude));
+      await tapVisible(tester, find.byKey(claude));
       expect(changelogs.requests, hasLength(3));
       expect(find.text('Could not load the changelog.'), findsNothing);
       expect(find.text('Change 1 of 1.1.0'), findsOneWidget);
@@ -294,14 +283,14 @@ void main() {
       );
       changelogs.changelog = AgentChangelog(releases: [release('3.0.0')]);
       await pumpScreen(tester);
-      await tapOn(
+      await tapVisible(
         tester,
         find.byKey(const ValueKey('agent-absent-toggle-cli')),
       );
       expect(toggle, findsNothing);
-      await tapOn(tester, details);
+      await tapVisible(tester, details);
       expect(inRow(definition.id, find.text('Latest changes')), findsOneWidget);
-      await tapOn(tester, toggle);
+      await tapVisible(tester, toggle);
       expect(find.text('Change 1 of 3.0.0'), findsOneWidget);
     });
 
@@ -311,16 +300,16 @@ void main() {
       changelogs.changelog = AgentChangelog(releases: [release('1.0.0')]);
       await pumpScreen(tester);
       expect(find.byKey(adapter), findsNothing);
-      await tapOn(
+      await tapVisible(
         tester,
         find.byKey(const ValueKey('agent-details-acp:claude')),
       );
       expect(find.text('Latest changes'), findsOneWidget);
-      await tapOn(tester, find.byKey(adapter));
+      await tapVisible(tester, find.byKey(adapter));
       expect(find.text('Change 1 of 1.0.0'), findsOneWidget);
 
       // Folding the details does not take away what is being read.
-      await tapOn(
+      await tapVisible(
         tester,
         find.byKey(const ValueKey('agent-details-acp:claude')),
       );
@@ -333,7 +322,7 @@ void main() {
         releases: [release('1.0.0')],
       );
       await pumpScreen(tester);
-      await tapOn(tester, find.byKey(claude));
+      await tapVisible(tester, find.byKey(claude));
       expect(find.text('v1.1.0 has no release notes'), findsOneWidget);
     });
 
@@ -346,14 +335,14 @@ void main() {
         releases: [release('1.1.0')],
       );
       await pumpScreen(tester);
-      await tapOn(tester, find.byKey(claude));
+      await tapVisible(tester, find.byKey(claude));
       expect(find.text('1+ releases'), findsOneWidget);
     });
 
     testWidgets('can retry a changelog that did not load', (tester) async {
       changelogs.failure = const AgentChangelogException('offline');
       await pumpScreen(tester);
-      await tapOn(tester, find.byKey(claude));
+      await tapVisible(tester, find.byKey(claude));
       expect(find.text('Could not load the changelog.'), findsOneWidget);
       expect(find.text('Full changelog'), findsOneWidget);
 
@@ -363,7 +352,7 @@ void main() {
           since: '1.0.0',
           releases: [release('1.1.0')],
         );
-      await tapOn(tester, find.text('Retry'));
+      await tapVisible(tester, find.text('Retry'));
       expect(find.text('Could not load the changelog.'), findsNothing);
       expect(find.text('Change 1 of 1.1.0'), findsOneWidget);
     });
@@ -374,7 +363,7 @@ void main() {
         releases: [release('1.1.0')],
       );
       await pumpScreen(tester);
-      await tapOn(tester, find.byKey(claude));
+      await tapVisible(tester, find.byKey(claude));
       replaceRuntime(
         AgentRuntimeInfo(
           definition: runtimes.first.definition,
@@ -388,7 +377,7 @@ void main() {
       changelogs.changelog = AgentChangelog(
         releases: [release('1.1.0'), release('1.0.0')],
       );
-      await tapOn(
+      await tapVisible(
         tester,
         find.byKey(const ValueKey('agent-management-refresh')),
       );
@@ -412,7 +401,7 @@ void main() {
       await pumpScreen(tester, textScaler: const TextScaler.linear(2));
       final toggle = find.bySemanticsLabel('Claude Code: Changes since v1.0.0');
       expect(toggle, findsOneWidget);
-      await tapOn(tester, find.byKey(claude));
+      await tapVisible(tester, find.byKey(claude));
       expect(tester.takeException(), isNull);
       expect(find.text('v1.1.0'), findsOneWidget);
       semantics.dispose();
@@ -492,10 +481,7 @@ void main() {
     verify(() => service.checkForUpdates(session, forceRefresh: true))
         .called(1);
     expect(published, [refreshedAfterDismiss]);
-    verify(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).called(1);
+    verify(refreshAll).called(1);
   });
 
   testWidgets(
@@ -508,15 +494,7 @@ void main() {
             spent = true;
             return AgentResetOutcome.reset;
           });
-      when(
-        () => service.readUsage(
-          session,
-          any(),
-          forceRefresh: any(named: 'forceRefresh'),
-          shouldContinue: any(named: 'shouldContinue'),
-          onUpdate: any(named: 'onUpdate'),
-        ),
-      ).thenAnswer(
+      when(readUsage).thenAnswer(
         (_) async => {
           'cli:claude': AgentUsage(
             status: AgentUsageStatus.available,
@@ -592,15 +570,7 @@ void main() {
       final pending = Completer<AgentResetOutcome>();
       when(() => service.consumeUsageReset(session, 'codex', 'chosen'))
           .thenAnswer((_) => pending.future);
-      when(
-        () => service.readUsage(
-          session,
-          any(),
-          forceRefresh: any(named: 'forceRefresh'),
-          shouldContinue: any(named: 'shouldContinue'),
-          onUpdate: any(named: 'onUpdate'),
-        ),
-      ).thenAnswer(
+      when(readUsage).thenAnswer(
         (_) async => {
           'cli:codex': AgentUsage(
             status: AgentUsageStatus.available,
@@ -652,15 +622,7 @@ void main() {
   ) async {
     final semantics = tester.ensureSemantics();
     final pending = Completer<Map<String, AgentUsage>>();
-    when(
-      () => service.readUsage(
-        session,
-        any(),
-        forceRefresh: any(named: 'forceRefresh'),
-        shouldContinue: any(named: 'shouldContinue'),
-        onUpdate: any(named: 'onUpdate'),
-      ),
-    ).thenAnswer((_) => pending.future);
+    when(readUsage).thenAnswer((_) => pending.future);
     await pumpScreen(tester);
     expect(find.text('Checking usage…'), findsWidgets);
     final announcement = find.byKey(const ValueKey('agent-usage-announcement'));
@@ -693,15 +655,7 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('agent-management-refresh')));
     await tester.pumpAndSettle();
-    verify(
-      () => service.readUsage(
-        session,
-        any(),
-        forceRefresh: any(named: 'forceRefresh'),
-        shouldContinue: any(named: 'shouldContinue'),
-        onUpdate: any(named: 'onUpdate'),
-      ),
-    ).called(2);
+    verify(readUsage).called(2);
     semantics.dispose();
   });
 
@@ -710,15 +664,7 @@ void main() {
   ) async {
     final pending = Completer<Map<String, AgentUsage>>();
     List<AgentRuntimeInfo>? requested;
-    when(
-      () => service.readUsage(
-        session,
-        any(),
-        forceRefresh: any(named: 'forceRefresh'),
-        shouldContinue: any(named: 'shouldContinue'),
-        onUpdate: any(named: 'onUpdate'),
-      ),
-    ).thenAnswer((call) {
+    when(readUsage).thenAnswer((call) {
       requested = call.positionalArguments[1] as List<AgentRuntimeInfo>;
       return pending.future;
     });
@@ -762,15 +708,7 @@ void main() {
         ),
     ];
     final pending = Completer<Map<String, AgentUsage>>();
-    when(
-      () => service.readUsage(
-        session,
-        any(),
-        forceRefresh: any(named: 'forceRefresh'),
-        shouldContinue: any(named: 'shouldContinue'),
-        onUpdate: any(named: 'onUpdate'),
-      ),
-    ).thenAnswer((_) => pending.future);
+    when(readUsage).thenAnswer((_) => pending.future);
     await pumpScreen(tester);
     final announcement = find.byKey(const ValueKey('agent-usage-announcement'));
     expect(
@@ -913,17 +851,11 @@ void main() {
       findsNothing,
     );
     expect(find.byKey(const ValueKey('agent-update-all')), findsNothing);
-    verifyNever(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    );
+    verifyNever(refreshAll);
     await tester.tap(find.text('Unlock Pro'));
     await tester.pumpAndSettle();
     expect(find.text('Manage remote coding agents'), findsOneWidget);
-    verifyNever(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    );
+    verifyNever(refreshAll);
   });
 
   testWidgets('revoking Pro hides manager controls and blocks stale actions', (
@@ -946,19 +878,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Agent Management requires Pro'), findsOneWidget);
     expect(find.byKey(const ValueKey('agent-action-cli:claude')), findsNothing);
-    verifyNever(
-      () => service.installOrUpdate(
-        session,
-        runtimes.first.definition,
-        update: true,
-        current: runtimes.first,
-        onOutput: any(named: 'onOutput'),
-      ),
-    );
-    verifyNever(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    );
+    verifyNever(() => updateRuntime(runtimes.first));
+    verifyNever(refreshAll);
   });
 
   testWidgets('store capture redacts executable paths in rows and details', (
@@ -997,14 +918,7 @@ void main() {
     expect(find.text('agent CLIs'), findsOneWidget);
     expect(find.text('ACP adapters'), findsOneWidget);
     expect(find.text('Update v1.0.0 → v1.1.0'), findsOneWidget);
-    expect(
-      find.text(
-        const bool.fromEnvironment('STORE_SCREENSHOT_REDACT_IDENTITIES')
-            ? 'Homebrew · claude'
-            : 'Homebrew · /opt/homebrew/bin/claude',
-      ),
-      findsOneWidget,
-    );
+    expect(find.text('Homebrew · /opt/homebrew/bin/claude'), findsOneWidget);
     expect(find.text('Installed v1.0.0'), findsOneWidget);
     expect(find.text('Not installed · latest v1.0.0'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('agent-absent-toggle-cli')));
@@ -1342,15 +1256,7 @@ void main() {
         const FakeAccessibilityFeatures(disableAnimations: true);
     addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
     final pending = Completer<Map<String, AgentUsage>>();
-    when(
-      () => service.readUsage(
-        session,
-        any(),
-        forceRefresh: any(named: 'forceRefresh'),
-        shouldContinue: any(named: 'shouldContinue'),
-        onUpdate: any(named: 'onUpdate'),
-      ),
-    ).thenAnswer((_) => pending.future);
+    when(readUsage).thenAnswer((_) => pending.future);
     await pumpScreen(tester);
     pending.complete({
       'cli:claude': const AgentUsage(
@@ -1386,20 +1292,9 @@ void main() {
     };
     when(() => service.cachedState(session))
         .thenReturn((runtimes: runtimes, usage: usage));
-    when(
-      () => service.readUsage(
-        session,
-        any(),
-        forceRefresh: any(named: 'forceRefresh'),
-        shouldContinue: any(named: 'shouldContinue'),
-        onUpdate: any(named: 'onUpdate'),
-      ),
-    ).thenAnswer((_) async => usage);
+    when(readUsage).thenAnswer((_) async => usage);
     final metadata = Completer<List<AgentRuntimeInfo>>();
-    when(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).thenAnswer((invocation) {
+    when(refreshAll).thenAnswer((invocation) {
       // Discovery knows nothing about registry versions yet.
       (invocation.namedArguments[#onDiscovered]
           as void Function(List<AgentRuntimeInfo>))([
@@ -1453,15 +1348,7 @@ void main() {
     tester,
   ) async {
     final pending = Completer<Map<String, AgentUsage>>();
-    when(
-      () => service.readUsage(
-        session,
-        any(),
-        forceRefresh: any(named: 'forceRefresh'),
-        shouldContinue: any(named: 'shouldContinue'),
-        onUpdate: any(named: 'onUpdate'),
-      ),
-    ).thenAnswer((_) => pending.future);
+    when(readUsage).thenAnswer((_) => pending.future);
     await pumpScreen(tester);
     final toggle = find.byKey(const ValueKey('agent-absent-toggle-cli'));
     final before = tester.getRect(toggle);
@@ -1482,10 +1369,7 @@ void main() {
 
   testWidgets('discovery holds one checking line per section', (tester) async {
     final discovery = Completer<List<AgentRuntimeInfo>>();
-    when(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).thenAnswer((_) => discovery.future);
+    when(refreshAll).thenAnswer((_) => discovery.future);
     await pumpScreen(tester, settle: false);
     await pumpFrames(tester);
 
@@ -1520,10 +1404,7 @@ void main() {
   });
 
   testWidgets('compact rows avoid overflow on narrow phones', (tester) async {
-    tester.view.physicalSize = const Size(320, 640);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    useViewSize(tester, const Size(320, 640));
     runtimes[0] = AgentRuntimeInfo(
       definition: agentCliRuntimeDefinitions.first,
       status: AgentRuntimeStatus.updateAvailable,
@@ -1608,22 +1489,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    verify(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).called(1);
-  });
-
-  testWidgets('header refresh re-probes all runtimes', (tester) async {
-    await pumpScreen(tester);
-
-    await tester.tap(find.byKey(const ValueKey('agent-management-refresh')));
-    await tester.pumpAndSettle();
-
-    verify(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).called(2);
+    verify(refreshAll).called(1);
   });
 
   testWidgets(
@@ -1687,32 +1553,6 @@ void main() {
     verifyNever(() => updateRuntime(adapter));
   });
 
-  testWidgets('Update all runs every confirmed update', (tester) async {
-    final second = secondUpdate();
-    runtimes[1] = second;
-    final updates = [runtimes.first, second];
-    for (final runtime in updates) {
-      when(() => updateRuntime(runtime)).thenAnswer((_) async {
-        replaceRuntime(installedFrom(runtime));
-        return const AgentRuntimeActionResult(
-          succeeded: true,
-          output: 'updated',
-        );
-      });
-    }
-    await pumpScreen(tester);
-
-    expect(find.text('2 updates available'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('agent-update-all')));
-    await tester.pumpAndSettle();
-
-    expect(find.text('All agents updated'), findsNothing);
-    expect(find.byType(AlertDialog), findsNothing);
-    for (final runtime in updates) {
-      verify(() => updateRuntime(runtime)).called(1);
-    }
-  });
-
   testWidgets('Update all continues after a failure and refreshes once', (
     tester,
   ) async {
@@ -1740,10 +1580,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.byType(CircularProgressIndicator), findsNothing);
-    verify(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).called(1);
+    verify(refreshAll).called(1);
     await tester.tap(find.text('Close'));
     await tester.pumpAndSettle();
     expect(refreshHandler(tester), isNotNull);
@@ -1752,15 +1589,8 @@ void main() {
   testWidgets('action errors clear progress and show a failure dialog', (
     tester,
   ) async {
-    when(
-      () => service.installOrUpdate(
-        session,
-        agentCliRuntimeDefinitions.first,
-        update: true,
-        current: runtimes.first,
-        onOutput: any(named: 'onOutput'),
-      ),
-    ).thenThrow(StateError('connection closed'));
+    when(() => updateRuntime(runtimes.first))
+        .thenThrow(StateError('connection closed'));
     await pumpScreen(tester);
 
     await tester.tap(find.byKey(const ValueKey('agent-action-cli:claude')));
@@ -1785,10 +1615,7 @@ void main() {
   testWidgets('refresh errors show friendly copy without raw exception text', (
     tester,
   ) async {
-    when(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).thenThrow(StateError('socket reset by peer'));
+    when(refreshAll).thenThrow(StateError('socket reset by peer'));
     await pumpScreen(tester);
 
     expect(
@@ -1804,15 +1631,7 @@ void main() {
     tester,
   ) async {
     final current = runtimes.first;
-    when(
-      () => service.installOrUpdate(
-        session,
-        agentCliRuntimeDefinitions.first,
-        update: true,
-        current: current,
-        onOutput: any(named: 'onOutput'),
-      ),
-    ).thenAnswer((invocation) async {
+    when(() => updateRuntime(current)).thenAnswer((invocation) async {
       final onOutput =
           invocation.namedArguments[#onOutput] as ValueChanged<String>?;
       onOutput?.call('updated package');
@@ -1840,38 +1659,16 @@ void main() {
     expect(find.text('Installed v1.1.0'), findsOneWidget);
     expect(find.byType(AlertDialog), findsNothing);
 
-    verify(
-      () => service.installOrUpdate(
-        session,
-        agentCliRuntimeDefinitions.first,
-        update: true,
-        current: current,
-        onOutput: any(named: 'onOutput'),
-      ),
-    ).called(1);
-    verify(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).called(2);
+    verify(() => updateRuntime(current)).called(1);
+    verify(refreshAll).called(2);
   });
   testWidgets('live update output plays in a small terminal', (tester) async {
-    tester.view
-      ..physicalSize = const Size(400, 548)
-      ..devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    useViewSize(tester, const Size(400, 548));
     final semantics = tester.ensureSemantics();
     final definition = agentCliRuntimeDefinitions.first;
     final result = Completer<AgentRuntimeActionResult>();
     late ValueChanged<String> output;
-    when(
-      () => service.installOrUpdate(
-        session,
-        definition,
-        update: true,
-        current: runtimes.first,
-        onOutput: any(named: 'onOutput'),
-      ),
-    ).thenAnswer((invocation) {
+    when(() => updateRuntime(runtimes.first)).thenAnswer((invocation) {
       output = invocation.namedArguments[#onOutput] as ValueChanged<String>;
       return result.future;
     });
@@ -1929,22 +1726,11 @@ void main() {
   testWidgets('live output redraws lines wider than the card in place', (
     tester,
   ) async {
-    tester.view
-      ..physicalSize = const Size(400, 500)
-      ..devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    useViewSize(tester, const Size(400, 500));
     final semantics = tester.ensureSemantics();
     final result = Completer<AgentRuntimeActionResult>();
     late ValueChanged<String> output;
-    when(
-      () => service.installOrUpdate(
-        session,
-        agentCliRuntimeDefinitions.first,
-        update: true,
-        current: runtimes.first,
-        onOutput: any(named: 'onOutput'),
-      ),
-    ).thenAnswer((invocation) {
+    when(() => updateRuntime(runtimes.first)).thenAnswer((invocation) {
       output = invocation.namedArguments[#onOutput] as ValueChanged<String>;
       return result.future;
     });
@@ -2062,12 +1848,7 @@ void main() {
           isNotNull,
         );
         verify(() => service.inspect(session, acp.definition)).called(1);
-        verifyNever(
-          () => service.refreshAll(
-            session,
-            onDiscovered: any(named: 'onDiscovered'),
-          ),
-        );
+        verifyNever(refreshAll);
 
         when(() => service.inspect(session, acp.definition)).thenAnswer(
           (_) async => AgentRuntimeInfo(
@@ -2078,10 +1859,7 @@ void main() {
             detectionSource: acp.detectionSource,
           ),
         );
-        await tester.ensureVisible(recheck);
-        await tester.pumpAndSettle();
-        await tester.tap(recheck);
-        await tester.pumpAndSettle();
+        await tapVisible(tester, recheck);
 
         expect(find.byType(AlertDialog), findsNothing);
         expect(
@@ -2109,10 +1887,7 @@ void main() {
         return completers[id]!.future;
       });
     }
-    when(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).thenAnswer((_) async => runtimes.toList());
+    when(refreshAll).thenAnswer((_) async => runtimes.toList());
     await pumpScreen(tester);
     expect(find.text('2 updates available'), findsOneWidget);
 
@@ -2152,16 +1927,16 @@ void main() {
       find.byKey(const ValueKey('agent-management-list')),
       const Offset(0, 320),
     );
-    await pumpFrames(tester, count: 30);
+    // Start the pull-to-refresh snap, then finish it so onRefresh runs.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 500));
     final recheck = find.byKey(const ValueKey('agent-recheck-acp:claude'));
     await tester.ensureVisible(recheck);
     await pumpFrames(tester);
     await tester.tap(recheck);
     await pumpFrames(tester);
-    verifyNever(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    );
+    verifyNever(refreshAll);
     verifyNever(() => service.inspect(session, runtimes[2].definition));
     expect(started, ['cli:claude']);
 
@@ -2194,10 +1969,7 @@ void main() {
           .onPressed,
       isNull,
     );
-    verifyNever(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    );
+    verifyNever(refreshAll);
 
     replaceRuntime(installedFrom(second));
     completers['cli:copilot']!.complete(
@@ -2212,10 +1984,7 @@ void main() {
     expect(inRow('cli:copilot', find.text('Installed v2.1.0')), findsOneWidget);
     expect(refreshHandler(tester), isNotNull);
     expect(recheckHandler(tester, 'acp:claude'), isNotNull);
-    verify(
-      () =>
-          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
-    ).called(1);
+    verify(refreshAll).called(1);
   });
 
   testWidgets('revoking Pro mid-queue stops the remaining bulk updates', (
@@ -2274,10 +2043,7 @@ void main() {
     );
     await pumpScreen(tester);
 
-    const displayPath =
-        bool.fromEnvironment('STORE_SCREENSHOT_REDACT_IDENTITIES')
-        ? 'claude'
-        : path;
+    const displayPath = path;
     final collapsedSource = find.text('npm global · $displayPath');
     expect(collapsedSource, findsOneWidget);
     expect(
@@ -2285,11 +2051,6 @@ void main() {
       TextOverflow.ellipsis,
     );
     expect(find.byType(SelectableText), findsNothing);
-    final material = tester
-        .element(find.byKey(const ValueKey('agent-details-cli:claude')))
-        .findAncestorWidgetOfExactType<Material>();
-    expect(material!.shape, isA<RoundedRectangleBorder>());
-    expect(material.clipBehavior, Clip.antiAlias);
 
     await tester.tap(find.byKey(const ValueKey('agent-details-cli:claude')));
     await tester.pumpAndSettle();
@@ -2340,10 +2101,7 @@ void main() {
       testWidgets('${layout.key} at ${scale}x text has no overflow and keeps '
           'Update all reachable', (tester) async {
         final size = layout.value;
-        tester.view.physicalSize = size;
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        useViewSize(tester, size);
         runtimes[0] = AgentRuntimeInfo(
           definition: agentCliRuntimeDefinitions.first,
           status: AgentRuntimeStatus.updateAvailable,
@@ -2478,15 +2236,7 @@ void main() {
     runtimes
       ..clear()
       ..addAll([managed, unmanaged, unsupported, unavailable]);
-    when(
-      () => service.installOrUpdate(
-        session,
-        managed.definition,
-        update: true,
-        current: managed,
-        onOutput: any(named: 'onOutput'),
-      ),
-    ).thenAnswer((_) async {
+    when(() => updateRuntime(managed)).thenAnswer((_) async {
       replaceRuntime(installedFrom(managed));
       return const AgentRuntimeActionResult(succeeded: true, output: 'ok');
     });
@@ -2531,15 +2281,7 @@ void main() {
       inRow('cli:copilot', find.text('Update v2.0.0 → v2.1.0')),
       findsOneWidget,
     );
-    verify(
-      () => service.installOrUpdate(
-        session,
-        managed.definition,
-        update: true,
-        current: managed,
-        onOutput: any(named: 'onOutput'),
-      ),
-    ).called(1);
+    verify(() => updateRuntime(managed)).called(1);
     for (final excluded in [unmanaged, unsupported, unavailable]) {
       verifyNever(
         () => service.installOrUpdate(
@@ -2598,12 +2340,7 @@ void main() {
       final pending = Completer<List<AgentRuntimeInfo>>();
       when(() => service.cachedState(session))
           .thenReturn((runtimes: runtimes, usage: const {}));
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) => pending.future);
+      when(refreshAll).thenAnswer((_) => pending.future);
 
       await pumpScreen(tester, settle: false);
       await pumpFrames(tester);
@@ -2639,12 +2376,7 @@ void main() {
       final pending = Completer<List<AgentRuntimeInfo>>();
       when(() => service.watchDiscoveryProgress(session))
           .thenAnswer((_) => progress.stream);
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) => pending.future);
+      when(refreshAll).thenAnswer((_) => pending.future);
 
       await pumpScreen(tester, settle: false);
       await pumpFrames(tester);

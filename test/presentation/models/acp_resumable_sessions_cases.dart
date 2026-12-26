@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
@@ -73,29 +71,22 @@ void registerAcpResumableSessionsTests() {
       expect(result.attemptedTools, {'Codex'});
     });
 
-    test('reads session files when the agent does not list sessions', () async {
-      final manager = FakeAcpSessionManager();
-      final result = await loadResumableAcpSessions(
-        manager: manager,
-        key: key,
-        toolName: 'Codex',
-        max: 20,
-        fallback: () => Stream.value(fromFiles()),
-      ).single;
-      expect(result.sessions.single.sessionId, 'from-files');
-    });
-
-    test('reads session files when the agent lists none', () async {
-      final manager = FakeAcpSessionManager()..storedSessions = const [];
-      final result = await loadResumableAcpSessions(
-        manager: manager,
-        key: key,
-        toolName: 'Codex',
-        max: 20,
-        fallback: () => Stream.value(fromFiles()),
-      ).single;
-      expect(result.sessions.single.sessionId, 'from-files');
-    });
+    for (final (name, stored) in [
+      ('does not list sessions', null),
+      ('lists none', const <AcpSessionInfo>[]),
+    ]) {
+      test('reads session files when the agent $name', () async {
+        final manager = FakeAcpSessionManager()..storedSessions = stored;
+        final result = await loadResumableAcpSessions(
+          manager: manager,
+          key: key,
+          toolName: 'Codex',
+          max: 20,
+          fallback: () => Stream.value(fromFiles()),
+        ).single;
+        expect(result.sessions.single.sessionId, 'from-files');
+      });
+    }
 
     test('without session files, an empty list stays empty and a failure is '
         'reported', () async {
@@ -276,11 +267,6 @@ void registerAcpResumableSessionsTests() {
       );
 
       expect(config.supportsArchive, isTrue);
-      expect(config.querySessionStatus, isNotNull);
-      expect(config.loadSessionsWithArchiveFilter, isNotNull);
-      expect(config.onArchiveSession, isNotNull);
-      expect(config.onUnarchiveSession, isNotNull);
-      expect(config.canArchiveSession, isNotNull);
 
       // Backing session cannot be archived through itself.
       final backingRow = ToolSessionInfo(

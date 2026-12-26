@@ -33,7 +33,24 @@ Future<void> _settle(TerminalScrollbackSearchController search) async {
   await _until(() => !search.isBusy);
 }
 
-/// Registers tests from terminal_scrollback_search_test.dart.
+/// Searches for a pattern that takes longer than the search may take.
+(Terminal, TerminalScrollbackSearchController) _slowRegexSearch() {
+  final terminal = Terminal()
+    ..resize(80, 10)
+    ..write('${'a' * 40}b\r\n');
+  final search = TerminalScrollbackSearchController(
+    terminal: terminal,
+    typingDebounce: Duration.zero,
+    refreshDelay: const Duration(milliseconds: 20),
+    regexBudget: const Duration(milliseconds: 150),
+  );
+  addTearDown(search.dispose);
+  search
+    ..setRegex(value: true)
+    ..setQuery(r'(a+)+$');
+  return (terminal, search);
+}
+
 void registerPresentationWidgetsTerminalScrollbackSearchTests() {
   group('terminal_scrollback_search', () {
     group('TerminalScrollbackSearchController', () {
@@ -281,19 +298,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
       );
 
       test('a timed-out regex is not retried while output streams', () async {
-        final terminal = Terminal()
-          ..resize(80, 10)
-          ..write('${'a' * 40}b\r\n');
-        final search = TerminalScrollbackSearchController(
-          terminal: terminal,
-          typingDebounce: Duration.zero,
-          refreshDelay: const Duration(milliseconds: 20),
-          regexBudget: const Duration(milliseconds: 150),
-        );
-        addTearDown(search.dispose);
-        search
-          ..setRegex(value: true)
-          ..setQuery(r'(a+)+$');
+        final (terminal, search) = _slowRegexSearch();
         final writer = Timer.periodic(
           const Duration(milliseconds: 10),
           (_) => terminal.write('x'),
@@ -304,7 +309,9 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
         // Each retried search would report again.
         var updates = 0;
         search.addListener(() => updates++);
-        await Future<void>.delayed(const Duration(milliseconds: 700));
+        // The writer keeps going, so a retry is scheduled or running by now.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(search.isBusy, isFalse);
         writer.cancel();
 
         expect(search.status, TerminalSearchStatus.tooSlow);
@@ -314,19 +321,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
       test(
         'an error stays when the screen switches or the terminal is swapped',
         () async {
-          final terminal = Terminal()
-            ..resize(80, 10)
-            ..write('${'a' * 40}b\r\n');
-          final search = TerminalScrollbackSearchController(
-            terminal: terminal,
-            typingDebounce: Duration.zero,
-            refreshDelay: const Duration(milliseconds: 20),
-            regexBudget: const Duration(milliseconds: 150),
-          );
-          addTearDown(search.dispose);
-          search
-            ..setRegex(value: true)
-            ..setQuery(r'(a+)+$');
+          final (terminal, search) = _slowRegexSearch();
           await _until(() => search.status == TerminalSearchStatus.tooSlow);
           var updates = 0;
           search.addListener(() => updates++);
@@ -334,7 +329,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
           // Both screens' text would match at once, so only a rerun of the
           // pattern could find anything.
           terminal.write('\x1b[?1049h\x1b[Haaa');
-          await Future<void>.delayed(const Duration(milliseconds: 400));
+          await _settle(search);
           expect(search.status, TerminalSearchStatus.tooSlow);
           expect(search.matchCount, 0);
           expect(search.searchesAlternateScreen, isTrue);
@@ -343,7 +338,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
           search.terminal = Terminal()
             ..resize(80, 10)
             ..write('aaa');
-          await Future<void>.delayed(const Duration(milliseconds: 400));
+          await _settle(search);
           expect(search.status, TerminalSearchStatus.tooSlow);
           expect(search.matchCount, 0);
           expect(search.searchesAlternateScreen, isFalse);

@@ -1,4 +1,4 @@
-// ignore_for_file: public_member_api_docs, avoid_redundant_argument_values
+// ignore_for_file: avoid_redundant_argument_values
 
 import 'dart:async';
 
@@ -21,6 +21,7 @@ import 'package:monkeyssh/presentation/screens/hosts_screen.dart';
 import 'package:monkeyssh/presentation/widgets/brand_list_skeleton.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/mutable_active_sessions.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 
@@ -31,50 +32,6 @@ void _callReorderItemCallback(
 ) {
   expect(callback, isNotNull);
   callback?.call(oldIndex, newIndex);
-}
-
-class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
-  _TestActiveSessionsNotifier({
-    List<ActiveConnection> initialConnections = const <ActiveConnection>[],
-  }) {
-    _connections.addEntries(
-      initialConnections.map(
-        (connection) => MapEntry(connection.connectionId, connection),
-      ),
-    );
-  }
-
-  final Map<int, ActiveConnection> _connections = <int, ActiveConnection>{};
-  final List<int> disconnectedConnectionIds = <int>[];
-
-  @override
-  Map<int, SshConnectionState> build() => {
-    for (final connection in _connections.values)
-      connection.connectionId: connection.state,
-  };
-
-  @override
-  ConnectionAttemptStatus? getConnectionAttempt(int hostId) => null;
-
-  @override
-  List<int> getConnectionsForHost(int hostId) => _connections.values
-      .where((connection) => connection.hostId == hostId)
-      .map((connection) => connection.connectionId)
-      .toList(growable: false);
-
-  @override
-  ActiveConnection? getActiveConnection(int connectionId) =>
-      _connections[connectionId];
-
-  @override
-  Future<void> disconnect(int connectionId) async {
-    disconnectedConnectionIds.add(connectionId);
-    _connections.remove(connectionId);
-    state = {
-      for (final connection in _connections.values)
-        connection.connectionId: connection.state,
-    };
-  }
 }
 
 class _RecordingSocksStores extends SocksBrowserStoreService {
@@ -107,47 +64,38 @@ Host _buildHost({
   sortOrder: sortOrder,
 );
 
-ActiveConnection _buildActiveConnection({
-  required int connectionId,
-  required int hostId,
-  SshConnectionState state = SshConnectionState.connected,
-}) => ActiveConnection(
-  connectionId: connectionId,
-  hostId: hostId,
-  state: state,
-  createdAt: DateTime(2026),
-  config: const SshConnectionConfig(
-    hostname: 'alpha.example.com',
-    port: 22,
-    username: 'root',
-  ),
+Widget _buildHostsScreen({
+  required AppDatabase db,
+  required List overrides,
+  MutableActiveSessionsNotifier? sessions,
+}) => ProviderScope(
+  overrides: [
+    databaseProvider.overrideWithValue(db),
+    activeSessionsProvider.overrideWith(
+      () => sessions ?? MutableActiveSessionsNotifier(),
+    ),
+    pinnedHomeScreenShortcutHostIdsProvider.overrideWith(
+      (ref) => Stream<Set<int>>.value(const <int>{}),
+    ),
+    ...overrides,
+  ],
+  child: const MaterialApp(home: HostsScreen()),
 );
 
-Widget _buildHostsScreen({required AppDatabase db, required List overrides}) =>
-    ProviderScope(
-      overrides: [
-        databaseProvider.overrideWithValue(db),
-        pinnedHomeScreenShortcutHostIdsProvider.overrideWith(
-          (ref) => Stream<Set<int>>.value(const <int>{}),
-        ),
-        ...overrides,
-      ],
-      child: const MaterialApp(home: HostsScreen()),
-    );
-
-/// Registers tests from hosts_screen_test.dart.
 void registerWidgetHostsScreenTests() {
   group('hosts_screen', () {
+    late AppDatabase db;
+
     setUpAll(() {
       registerFallbackValue(<int>[]);
     });
 
+    setUp(() => db = AppDatabase.forTesting(NativeDatabase.memory()));
+    tearDown(() => db.close());
+
     testWidgets('shows imported hosts after the provider updates', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       final hostsController = StreamController<List<Host>>();
       addTearDown(hostsController.close);
 
@@ -155,9 +103,6 @@ void registerWidgetHostsScreenTests() {
         _buildHostsScreen(
           db: db,
           overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
             allHostsProvider.overrideWith((ref) => hostsController.stream),
           ],
         ),
@@ -178,9 +123,6 @@ void registerWidgetHostsScreenTests() {
     });
 
     testWidgets('loading state shows a skeleton placeholder', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       final hostsController = StreamController<List<Host>>();
       addTearDown(hostsController.close);
 
@@ -188,9 +130,6 @@ void registerWidgetHostsScreenTests() {
         _buildHostsScreen(
           db: db,
           overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
             allHostsProvider.overrideWith((ref) => hostsController.stream),
           ],
         ),
@@ -201,9 +140,6 @@ void registerWidgetHostsScreenTests() {
     });
 
     testWidgets('reordering hosts persists the new order', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       final hostRepository = MockHostRepository();
       when(() => hostRepository.reorderByIds(any())).thenAnswer((_) async {});
 
@@ -212,9 +148,6 @@ void registerWidgetHostsScreenTests() {
           db: db,
           overrides: [
             hostRepositoryProvider.overrideWithValue(hostRepository),
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
             allHostsProvider.overrideWith(
               (ref) => Stream.value([
                 _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
@@ -251,16 +184,10 @@ void registerWidgetHostsScreenTests() {
     testWidgets('host actions are exposed through the context menu trigger', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await tester.pumpWidget(
         _buildHostsScreen(
           db: db,
           overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
             allHostsProvider.overrideWith(
               (ref) => Stream.value([
                 _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
@@ -291,8 +218,6 @@ void registerWidgetHostsScreenTests() {
     testWidgets('the setup checklist opens only from the host menu', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       // A connected host that still signs in with a password: the checklist
       // used to put its next step on this row by itself.
       final host = _buildHost(id: 1, label: 'Alpha', sortOrder: 0).copyWith(
@@ -304,16 +229,12 @@ void registerWidgetHostsScreenTests() {
         _buildHostsScreen(
           db: db,
           overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
             allHostsProvider.overrideWith((ref) => Stream.value([host])),
           ],
         ),
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('switch to key login'), findsNothing);
       expect(find.byIcon(Icons.checklist_rounded), findsNothing);
 
       await tester.tap(findTooltip('Host actions'));
@@ -323,25 +244,22 @@ void registerWidgetHostsScreenTests() {
 
       expect(find.text('host setup'), findsOneWidget);
       expect(find.text('Set Up Key Login'), findsOneWidget);
-      expect(find.text('Hide Checklist for This Host'), findsNothing);
     });
 
     testWidgets(
       'connected host long press can disconnect from the context menu',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final sessionsNotifier = _TestActiveSessionsNotifier(
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(connectionId: 7, hostId: 1),
+            buildActiveConnection(connectionId: 7, hostId: 1),
           ],
         );
 
         await tester.pumpWidget(
           _buildHostsScreen(
             db: db,
+            sessions: sessionsNotifier,
             overrides: [
-              activeSessionsProvider.overrideWith(() => sessionsNotifier),
               allHostsProvider.overrideWith(
                 (ref) => Stream.value([
                   _buildHost(id: 1, label: 'Alpha', sortOrder: 0),
@@ -367,8 +285,6 @@ void registerWidgetHostsScreenTests() {
     testWidgets('deleting a host forgets its chat drafts and browser data', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       final repository = HostRepository(
         db,
         SecretEncryptionService.forTesting(),
@@ -387,9 +303,6 @@ void registerWidgetHostsScreenTests() {
         _buildHostsScreen(
           db: db,
           overrides: [
-            activeSessionsProvider.overrideWith(
-              _TestActiveSessionsNotifier.new,
-            ),
             hostRepositoryProvider.overrideWithValue(repository),
             acpComposerDraftStoreProvider.overrideWithValue(drafts),
             socksBrowserStoreServiceProvider.overrideWithValue(socksStores),

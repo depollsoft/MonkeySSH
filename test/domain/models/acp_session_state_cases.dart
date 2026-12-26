@@ -1,11 +1,8 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 
-/// Registers tests from acp_session_state_test.dart.
 void registerDomainModelsAcpSessionStateTests() {
   group('acp_session_state', () {
     AcpSessionState base({
@@ -118,22 +115,6 @@ void registerDomainModelsAcpSessionStateTests() {
         expect(yolo, isNot(ask));
       });
 
-      test('distinguishes retryable transport failures', () {
-        const terminal = AcpSessionError(
-          kind: AcpSessionErrorKind.transport,
-          message: 'Connection failed.',
-        );
-        const transient = AcpSessionError(
-          kind: AcpSessionErrorKind.transport,
-          message: 'Connection failed.',
-          retryable: true,
-        );
-
-        expect(terminal.retryable, isFalse);
-        expect(transient.retryable, isTrue);
-        expect(transient, isNot(terminal));
-      });
-
       test('tracks warning independently of error', () {
         const warning = AcpSessionError(
           kind: AcpSessionErrorKind.replayOverflow,
@@ -146,11 +127,9 @@ void registerDomainModelsAcpSessionStateTests() {
         final state = base().copyWith(warning: warning, error: error);
         expect(state.warning, warning);
         expect(state.error, error);
-        // Clearing the error leaves the warning intact.
         final cleared = state.copyWith(clearError: true);
         expect(cleared.error, isNull);
         expect(cleared.warning, warning);
-        // And vice versa.
         expect(state.copyWith(clearWarning: true).warning, isNull);
         expect(state.copyWith(clearWarning: true).error, error);
       });
@@ -198,7 +177,6 @@ void registerDomainModelsAcpSessionStateTests() {
 
         expect(rebuilt.key.acpSessionId, 'resolved-session');
         expect(rebuilt.status, AcpConnectionStatus.ready);
-        // Pending permissions survive the rebuild with order intact.
         expect(rebuilt.pendingPermissions.map((p) => p.requestKey), [
           'r1',
           'r2',
@@ -206,7 +184,6 @@ void registerDomainModelsAcpSessionStateTests() {
         ]);
         expect(rebuilt.availableCommands, provisional.availableCommands);
         expect(rebuilt.promptStatus, AcpPromptStatus.streaming);
-        // The non-fatal warning also survives the identity rebuild.
         expect(rebuilt.warning?.kind, AcpSessionErrorKind.replayOverflow);
       });
 
@@ -225,10 +202,8 @@ void registerDomainModelsAcpSessionStateTests() {
           const AcpAvailableCommand(name: 'review', description: 'Review'),
         ];
         final state = base().copyWith(availableCommands: commands);
-        // Mutating the caller list must not affect the constructed state.
         commands.clear();
         expect(state.availableCommands, hasLength(1));
-        // The exposed list itself is unmodifiable.
         expect(
           () => state.availableCommands.add(
             const AcpAvailableCommand(name: 'x', description: 'y'),

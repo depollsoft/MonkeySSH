@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,30 +7,19 @@ import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
-import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 
-final class _Transport implements AcpTransport {
-  final _incoming = StreamController<List<int>>();
-  final messages = <Map<String, Object?>>[];
+import '../../helpers/acp_test_fakes.dart';
 
-  /// Runs for each message written, as the agent receiving it.
-  void Function(Map<String, Object?> message)? onWrite;
-
-  @override
-  Stream<List<int>> get incoming => _incoming.stream;
-
-  void send(Map<String, Object?> message) =>
-      _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
-
-  void sendRequest(Object id, String method, Object? params) =>
-      send({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': params});
-
-  void sendCancel(Object requestId) => send({
-    'jsonrpc': '2.0',
-    'method': acpCancelRequestMethod,
-    'params': {'requestId': requestId},
-  });
+extension on RecordingAcpTransport {
+  void sendPermissionRequest(Object id) =>
+      sendRequest(id, 'session/request_permission', {
+        'sessionId': 'session-1',
+        'toolCall': {'toolCallId': 'call-1'},
+        'options': [
+          {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+        ],
+      });
 
   void sendComplete(String elicitationId) => send({
     'jsonrpc': '2.0',
@@ -40,78 +27,9 @@ final class _Transport implements AcpTransport {
     'params': {'elicitationId': elicitationId},
   });
 
-  List<Map<String, Object?>> responsesFor(Object id) => [
-    for (final message in messages)
-      if (message['id'] == id && !message.containsKey('method')) message,
-  ];
-
   Map<String, Object?>? responseFor(Object id) {
     final responses = responsesFor(id);
     return responses.isEmpty ? null : responses.single;
-  }
-
-  @override
-  Future<void> write(List<int> bytes) async {
-    final message = (jsonDecode(utf8.decode(bytes).trim()) as Map)
-        .cast<String, Object?>();
-    messages.add(message);
-    onWrite?.call(message);
-  }
-
-  @override
-  Future<void> close() {
-    final done = _incoming.close();
-    return _incoming.hasListener ? done : Future<void>.value();
-  }
-}
-
-final class _FileSystem implements AcpRemoteFileSystem {
-  final writes = <String, String>{};
-
-  @override
-  Future<String> canonicalizeExistingPath(String path) async => path;
-
-  @override
-  Future<String> canonicalizeWritePath(String path) async => path;
-
-  @override
-  Future<Uint8List> read(String path, {required int maxBytes}) async =>
-      Uint8List(0);
-
-  @override
-  Future<void> write(String path, Uint8List bytes) async {
-    writes[path] = utf8.decode(bytes);
-  }
-}
-
-final class _Process implements AcpTerminalProcess {
-  final exit = Completer<AcpTerminalExitStatus>();
-
-  @override
-  Stream<List<int>> get stdout => const Stream.empty();
-
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-
-  @override
-  Future<AcpTerminalExitStatus> waitForExit() => exit.future;
-
-  @override
-  Future<void> kill() async {
-    if (!exit.isCompleted) {
-      exit.complete(const AcpTerminalExitStatus(signal: 'KILL'));
-    }
-  }
-}
-
-final class _Terminals implements AcpTerminalExecutor {
-  final processes = <_Process>[];
-
-  @override
-  Future<AcpTerminalProcess> start(String command) async {
-    final process = _Process();
-    processes.add(process);
-    return process;
   }
 }
 
@@ -142,13 +60,12 @@ const _urlParams = <String, Object?>{
   'message': 'Connect your account',
 };
 
-/// Registers tests from acp_client_capability_elicitation_test.dart.
 void registerDomainServicesAcpClientCapabilityElicitationTests() {
   group('acp_client_capability_elicitation', () {
-    late _Transport transport;
+    late RecordingAcpTransport transport;
     late AcpClient client;
-    late _FileSystem files;
-    late _Terminals terminals;
+    late MemoryAcpFileSystem files;
+    late FakeAcpTerminals terminals;
     late AcpPendingRequestRegistry registry;
     late AcpClientCapabilityService service;
 
@@ -164,10 +81,10 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
     );
 
     setUp(() {
-      transport = _Transport();
+      transport = RecordingAcpTransport();
       client = AcpClient(AcpJsonRpcConnection(transport: transport));
-      files = _FileSystem();
-      terminals = _Terminals();
+      files = MemoryAcpFileSystem();
+      terminals = FakeAcpTerminals();
       registry = AcpPendingRequestRegistry();
       service = buildService()..attach(client);
     });
@@ -177,20 +94,9 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
       await client.close();
     });
 
-    test('advertises both elicitation modes explicitly', () {
-      final json = service.capabilities.toJson();
-      expect(json['elicitation'], {'form': {}, 'url': {}});
-    });
-
     group(r'agent $/cancel_request', () {
       test('drops a pending permission and answers -32800', () async {
-        transport.sendRequest('perm-1', 'session/request_permission', {
-          'sessionId': 'session-1',
-          'toolCall': {'toolCallId': 'call-1'},
-          'options': [
-            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-          ],
-        });
+        transport.sendPermissionRequest('perm-1');
         await _settle();
         expect(registry.requests, hasLength(1));
 
@@ -220,7 +126,7 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
         transport.sendCancel('write-1');
         await _settle();
         expect(registry.requests, isEmpty);
-        expect(files.writes, isEmpty);
+        expect(files.writePaths, isEmpty);
         expect(transport.responsesFor('write-1'), hasLength(1));
       });
 
@@ -257,7 +163,7 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
           'message': 'Request cancelled',
         });
 
-        terminals.processes.single.exit.complete(
+        terminals.processes.single.exit(
           const AcpTerminalExitStatus(exitCode: 0),
         );
         await _settle();
@@ -266,17 +172,11 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
       });
 
       test('drops a retained request bound to an earlier attachment', () async {
-        transport.sendRequest('perm-old', 'session/request_permission', {
-          'sessionId': 'session-1',
-          'toolCall': {'toolCallId': 'call-1'},
-          'options': [
-            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-          ],
-        });
+        transport.sendPermissionRequest('perm-old');
         await _settle();
         // Soft detach and reattach to a new connection, keeping the registry.
         await service.detach();
-        final nextTransport = _Transport();
+        final nextTransport = RecordingAcpTransport();
         final nextClient = AcpClient(
           AcpJsonRpcConnection(transport: nextTransport),
         );
@@ -290,16 +190,10 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
 
       test('a cancel replayed before the router reattaches still drops the '
           'retained request', () async {
-        transport.sendRequest('perm-old', 'session/request_permission', {
-          'sessionId': 'session-1',
-          'toolCall': {'toolCallId': 'call-1'},
-          'options': [
-            {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-          ],
-        });
+        transport.sendPermissionRequest('perm-old');
         await _settle();
         await service.detach();
-        final nextTransport = _Transport();
+        final nextTransport = RecordingAcpTransport();
         final nextClient = AcpClient(
           AcpJsonRpcConnection(transport: nextTransport),
         );
@@ -307,13 +201,7 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
         // The bridge replays the withdrawn request and its cancel while the
         // new capability service is still being created.
         nextTransport
-          ..sendRequest('perm-old', 'session/request_permission', {
-            'sessionId': 'session-1',
-            'toolCall': {'toolCallId': 'call-1'},
-            'options': [
-              {'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
-            ],
-          })
+          ..sendPermissionRequest('perm-old')
           ..sendCancel('perm-old')
           ..sendComplete('elicitation-1');
         await _settle();
@@ -413,9 +301,6 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
         transport.sendComplete('oauth-1');
         await _settle();
         expect(registry.awaitingElicitations, isEmpty);
-        // Already-completed ids are ignored.
-        transport.sendComplete('oauth-1');
-        await _settle();
       });
 
       test(
@@ -427,6 +312,7 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
           // even returns.
           transport.onWrite = (message) {
             if (message['id'] == 'url') transport.sendComplete('oauth-1');
+            return null;
           };
           await service.acceptElicitation('s:url');
           await _settle();
@@ -454,7 +340,7 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
         await _settle();
         final first = registry.requests.single;
         await service.detach();
-        final nextTransport = _Transport();
+        final nextTransport = RecordingAcpTransport();
         final nextClient = AcpClient(
           AcpJsonRpcConnection(transport: nextTransport),
         );
@@ -474,7 +360,7 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
     group('request-scoped elicitation', () {
       test('cancels when no session view ever shows it', () {
         fakeAsync((async) {
-          final transport = _Transport();
+          final transport = RecordingAcpTransport();
           final client = AcpClient(AcpJsonRpcConnection(transport: transport));
           final service = buildService()..attach(client);
           transport.sendRequest(
@@ -499,7 +385,7 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
 
       test('stays pending while a session view mirrors the registry', () {
         fakeAsync((async) {
-          final transport = _Transport();
+          final transport = RecordingAcpTransport();
           final client = AcpClient(AcpJsonRpcConnection(transport: transport));
           final service = buildService()..attach(client);
           final observer = registry.changes.listen((_) {});

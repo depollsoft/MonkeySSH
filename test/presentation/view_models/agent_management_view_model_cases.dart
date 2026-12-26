@@ -6,19 +6,15 @@ import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/agent_runtime_info.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/services/agent_management_service.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/agent_management_presentation.dart';
 import 'package:monkeyssh/presentation/view_models/agent_management_view_model.dart';
 
-class _Service extends Mock implements AgentManagementService {}
+import '../../helpers/mocks.dart';
 
-class _Session extends Mock implements SshSession {}
-
-/// Registers tests from agent_management_view_model_test.dart.
 void registerPresentationViewModelsAgentManagementViewModelTests() {
   group('agent_management_view_model', () {
-    late _Service service;
-    late _Session session;
+    late MockAgentManagementService service;
+    late MockSshSession session;
     late AgentManagementViewModel model;
     late List<AgentRuntimeInfo> runtimes;
     late bool permitted;
@@ -26,9 +22,52 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
     late List<List<AgentRuntimeInfo>> publishedRuntimes;
     late List<String> failures;
     late List<String> bulkFailures;
+
+    When<Future<List<AgentRuntimeInfo>>> whenRefresh() => when(
+      () =>
+          service.refreshAll(session, onDiscovered: any(named: 'onDiscovered')),
+    );
+
+    When<Future<AgentRuntimeActionResult>> whenAction(
+      AgentRuntimeInfo runtime,
+    ) => when(
+      () => service.installOrUpdate(
+        session,
+        runtime.definition,
+        update: true,
+        current: runtime,
+        onOutput: any(named: 'onOutput'),
+      ),
+    );
+
+    AgentRuntimeInfo updatedTo2(AgentRuntimeInfo runtime) => AgentRuntimeInfo(
+      definition: runtime.definition,
+      status: AgentRuntimeStatus.installed,
+      installedVersion: '2.0',
+      latestVersion: '2.0',
+      managedByPackageManager: true,
+    );
+
+    // Opens Agent Management again, as after leaving its first screen.
+    AgentManagementViewModel reopenModel() {
+      final reopened = AgentManagementViewModel(
+        session: () => session,
+        service: () => service,
+        canManageAgents: () async => permitted,
+        onRuntimesRefreshed: publishedRuntimes.add,
+        onProvidersRefreshed: () => providerRefreshes++,
+        showActionResult: (_, result) async => failures.add(result.output),
+        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
+      );
+      addTearDown(() {
+        if (reopened.mounted) reopened.dispose();
+      });
+      return reopened;
+    }
+
     setUp(() {
-      service = _Service();
-      session = _Session();
+      service = MockAgentManagementService();
+      session = MockSshSession();
       permitted = true;
       providerRefreshes = 0;
       publishedRuntimes = [];
@@ -44,12 +83,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
             managedByPackageManager: true,
           ),
       ];
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) async => runtimes);
+      whenRefresh().thenAnswer((_) async => runtimes);
       when(
         () => service.readUsage(
           session,
@@ -114,12 +148,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
 
     test('a refresh that fails outright keeps the rows on screen', () async {
       await model.refresh();
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer(
+      whenRefresh().thenAnswer(
         (_) async => [
           for (final runtime in runtimes)
             AgentRuntimeInfo(
@@ -140,12 +169,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       () async {
         final metadata = Completer<List<AgentRuntimeInfo>>();
         final usageStarted = Completer<void>();
-        when(
-          () => service.refreshAll(
-            session,
-            onDiscovered: any(named: 'onDiscovered'),
-          ),
-        ).thenAnswer((invocation) {
+        whenRefresh().thenAnswer((invocation) {
           (invocation.namedArguments[#onDiscovered]
               as void Function(List<AgentRuntimeInfo>))(runtimes);
           return metadata.future;
@@ -200,12 +224,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         final pending = Completer<List<AgentRuntimeInfo>>();
         when(() => service.cachedState(session))
             .thenReturn((runtimes: runtimes, usage: usage));
-        when(
-          () => service.refreshAll(
-            session,
-            onDiscovered: any(named: 'onDiscovered'),
-          ),
-        ).thenAnswer((_) => pending.future);
+        whenRefresh().thenAnswer((_) => pending.future);
 
         model.initialize();
 
@@ -229,12 +248,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         usage: const {},
       ));
       final pending = Completer<List<AgentRuntimeInfo>>();
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) => pending.future);
+      whenRefresh().thenAnswer((_) => pending.future);
 
       model.initialize();
 
@@ -251,12 +265,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       final unchanged = runtimes.first;
       final changed = runtimes[1];
       final metadata = Completer<List<AgentRuntimeInfo>>();
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((invocation) {
+      whenRefresh().thenAnswer((invocation) {
         (invocation.namedArguments[#onDiscovered]
             as void Function(List<AgentRuntimeInfo>))([
           // Registry metadata is not known yet, so discovery says "installed".
@@ -349,12 +358,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
     test('disposing during discovery suppresses state publication', () async {
       final metadata = Completer<List<AgentRuntimeInfo>>();
       final started = Completer<void>();
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) {
+      whenRefresh().thenAnswer((_) {
         started.complete();
         return metadata.future;
       });
@@ -384,15 +388,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         await model.refresh();
         final calls = <String>[];
         for (final runtime in runtimes) {
-          when(
-            () => service.installOrUpdate(
-              session,
-              runtime.definition,
-              update: true,
-              current: runtime,
-              onOutput: any(named: 'onOutput'),
-            ),
-          ).thenAnswer((_) async {
+          whenAction(runtime).thenAnswer((_) async {
             calls.add(runtime.definition.id);
             if (runtime == runtimes.first) throw StateError('failed command');
             return const AgentRuntimeActionResult(
@@ -433,15 +429,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           final calls = <String>[];
           late void Function(String) output;
           for (final runtime in runtimes) {
-            when(
-              () => service.installOrUpdate(
-                session,
-                runtime.definition,
-                update: true,
-                current: runtime,
-                onOutput: any(named: 'onOutput'),
-              ),
-            ).thenAnswer((invocation) {
+            whenAction(runtime).thenAnswer((invocation) {
               calls.add(runtime.definition.id);
               output =
                   invocation.namedArguments[#onOutput] as void Function(String);
@@ -508,41 +496,13 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       final providerRefreshesBefore = providerRefreshes;
       final firstStarted = Completer<void>();
       final firstResult = Completer<AgentRuntimeActionResult>();
-      final verifiedFirst = AgentRuntimeInfo(
-        definition: runtimes.first.definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
-      final verifiedSecond = AgentRuntimeInfo(
-        definition: runtimes[1].definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
-      when(
-        () => service.installOrUpdate(
-          session,
-          runtimes.first.definition,
-          update: true,
-          current: runtimes.first,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer((_) {
+      final verifiedFirst = updatedTo2(runtimes.first);
+      final verifiedSecond = updatedTo2(runtimes[1]);
+      whenAction(runtimes.first).thenAnswer((_) {
         firstStarted.complete();
         return firstResult.future;
       });
-      when(
-        () => service.installOrUpdate(
-          session,
-          runtimes[1].definition,
-          update: true,
-          current: runtimes[1],
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer(
+      whenAction(runtimes[1]).thenAnswer(
         (_) async => AgentRuntimeActionResult(
           succeeded: true,
           output: 'done',
@@ -586,22 +546,8 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       final runtime = runtimes.first;
       final started = Completer<void>();
       final result = Completer<AgentRuntimeActionResult>();
-      final verified = AgentRuntimeInfo(
-        definition: runtime.definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
-      when(
-        () => service.installOrUpdate(
-          session,
-          runtime.definition,
-          update: true,
-          current: runtime,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer((_) {
+      final verified = updatedTo2(runtime);
+      whenAction(runtime).thenAnswer((_) {
         started.complete();
         return result.future;
       });
@@ -645,15 +591,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         ),
         runtimes[1],
       ];
-      when(
-        () => service.installOrUpdate(
-          session,
-          runtime.definition,
-          update: true,
-          current: runtime,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer((_) {
+      whenAction(runtime).thenAnswer((_) {
         started.complete();
         return result.future;
       });
@@ -696,24 +634,11 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           ),
           runtimes[1],
         ];
-        when(
-          () => service.installOrUpdate(
-            session,
-            runtime.definition,
-            update: true,
-            current: runtime,
-            onOutput: any(named: 'onOutput'),
-          ),
-        ).thenAnswer(
+        whenAction(runtime).thenAnswer(
           (_) async =>
               const AgentRuntimeActionResult(succeeded: true, output: 'done'),
         );
-        when(
-          () => service.refreshAll(
-            session,
-            onDiscovered: any(named: 'onDiscovered'),
-          ),
-        ).thenAnswer((_) {
+        whenRefresh().thenAnswer((_) {
           postRefreshStarted.complete();
           return postRefresh.future;
         });
@@ -774,41 +699,13 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       final second = runtimes[1];
       final firstStarted = Completer<void>();
       final firstResult = Completer<AgentRuntimeActionResult>();
-      final verifiedFirst = AgentRuntimeInfo(
-        definition: first.definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
-      final verifiedSecond = AgentRuntimeInfo(
-        definition: second.definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
-      when(
-        () => service.installOrUpdate(
-          session,
-          first.definition,
-          update: true,
-          current: first,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer((_) {
+      final verifiedFirst = updatedTo2(first);
+      final verifiedSecond = updatedTo2(second);
+      whenAction(first).thenAnswer((_) {
         firstStarted.complete();
         return firstResult.future;
       });
-      when(
-        () => service.installOrUpdate(
-          session,
-          second.definition,
-          update: true,
-          current: second,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer(
+      whenAction(second).thenAnswer(
         (_) async => AgentRuntimeActionResult(
           succeeded: true,
           output: 'done',
@@ -821,18 +718,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       model.dispose();
 
       // Reopen Agent Management and finish updating B before A finishes.
-      final reopened = AgentManagementViewModel(
-        session: () => session,
-        service: () => service,
-        canManageAgents: () async => permitted,
-        onRuntimesRefreshed: publishedRuntimes.add,
-        onProvidersRefreshed: () => providerRefreshes++,
-        showActionResult: (_, result) async => failures.add(result.output),
-        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
-      );
-      addTearDown(() {
-        if (reopened.mounted) reopened.dispose();
-      });
+      final reopened = reopenModel();
       await reopened.refresh();
       publishedRuntimes.clear();
       await reopened.runAction(second);
@@ -864,41 +750,13 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       final firstResult = Completer<AgentRuntimeActionResult>();
       final probeStarted = Completer<void>();
       final staleProbe = Completer<List<AgentRuntimeInfo>>();
-      final verifiedFirst = AgentRuntimeInfo(
-        definition: first.definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
-      final verifiedSecond = AgentRuntimeInfo(
-        definition: second.definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
-      when(
-        () => service.installOrUpdate(
-          session,
-          first.definition,
-          update: true,
-          current: first,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer((_) {
+      final verifiedFirst = updatedTo2(first);
+      final verifiedSecond = updatedTo2(second);
+      whenAction(first).thenAnswer((_) {
         firstStarted.complete();
         return firstResult.future;
       });
-      when(
-        () => service.installOrUpdate(
-          session,
-          second.definition,
-          update: true,
-          current: second,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer(
+      whenAction(second).thenAnswer(
         (_) async => AgentRuntimeActionResult(
           succeeded: true,
           output: 'done',
@@ -920,24 +778,8 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       await probeStarted.future;
 
       // Reopened manager finishes updating B while the dismissed probe is in flight.
-      final reopened = AgentManagementViewModel(
-        session: () => session,
-        service: () => service,
-        canManageAgents: () async => permitted,
-        onRuntimesRefreshed: publishedRuntimes.add,
-        onProvidersRefreshed: () => providerRefreshes++,
-        showActionResult: (_, result) async => failures.add(result.output),
-        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
-      );
-      addTearDown(() {
-        if (reopened.mounted) reopened.dispose();
-      });
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) async => [verifiedFirst, second]);
+      final reopened = reopenModel();
+      whenRefresh().thenAnswer((_) async => [verifiedFirst, second]);
       await reopened.refresh();
       await reopened.runAction(second);
       expect(publishedRuntimes.last, [verifiedFirst, verifiedSecond]);
@@ -958,41 +800,13 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       final second = runtimes[1];
       final postRefreshStarted = Completer<void>();
       final staleRefresh = Completer<List<AgentRuntimeInfo>>();
-      final verifiedFirst = AgentRuntimeInfo(
-        definition: first.definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
-      final verifiedSecond = AgentRuntimeInfo(
-        definition: second.definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
-      when(
-        () => service.installOrUpdate(
-          session,
-          first.definition,
-          update: true,
-          current: first,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer(
+      final verifiedFirst = updatedTo2(first);
+      final verifiedSecond = updatedTo2(second);
+      whenAction(first).thenAnswer(
         (_) async =>
             const AgentRuntimeActionResult(succeeded: true, output: 'done'),
       );
-      when(
-        () => service.installOrUpdate(
-          session,
-          second.definition,
-          update: true,
-          current: second,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer(
+      whenAction(second).thenAnswer(
         (_) async => AgentRuntimeActionResult(
           succeeded: true,
           output: 'done',
@@ -1000,12 +814,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         ),
       );
       var refreshCalls = 0;
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) {
+      whenRefresh().thenAnswer((_) {
         refreshCalls++;
         if (refreshCalls == 1) {
           postRefreshStarted.complete();
@@ -1019,18 +828,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       model.dispose();
 
       // Reopened manager finishes updating B before the dismissed post-action refresh ends.
-      final reopened = AgentManagementViewModel(
-        session: () => session,
-        service: () => service,
-        canManageAgents: () async => permitted,
-        onRuntimesRefreshed: publishedRuntimes.add,
-        onProvidersRefreshed: () => providerRefreshes++,
-        showActionResult: (_, result) async => failures.add(result.output),
-        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
-      );
-      addTearDown(() {
-        if (reopened.mounted) reopened.dispose();
-      });
+      final reopened = reopenModel();
       await reopened.refresh();
       await reopened.runAction(second);
       expect(publishedRuntimes.last, [verifiedFirst, verifiedSecond]);
@@ -1057,13 +855,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         executablePath: second.executablePath,
         managedByPackageManager: true,
       );
-      final verifiedFirst = AgentRuntimeInfo(
-        definition: first.definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
+      final verifiedFirst = updatedTo2(first);
       final progressController = StreamController<List<AgentRuntimeInfo>>();
       addTearDown(progressController.close);
       final pendingRefresh = Completer<List<AgentRuntimeInfo>>();
@@ -1071,21 +863,8 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           .thenReturn((runtimes: runtimes, usage: const {}));
       when(() => service.watchDiscoveryProgress(session))
           .thenAnswer((_) => progressController.stream);
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) => pendingRefresh.future);
-      when(
-        () => service.installOrUpdate(
-          session,
-          first.definition,
-          update: true,
-          current: first,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer(
+      whenRefresh().thenAnswer((_) => pendingRefresh.future);
+      whenAction(first).thenAnswer(
         (_) async => AgentRuntimeActionResult(
           succeeded: true,
           output: 'done',
@@ -1094,19 +873,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       );
 
       publishedRuntimes.clear();
-      final reopened = AgentManagementViewModel(
-        session: () => session,
-        service: () => service,
-        canManageAgents: () async => permitted,
-        onRuntimesRefreshed: publishedRuntimes.add,
-        onProvidersRefreshed: () => providerRefreshes++,
-        showActionResult: (_, result) async => failures.add(result.output),
-        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
-      );
-      addTearDown(() {
-        if (reopened.mounted) reopened.dispose();
-      });
-      reopened.initialize();
+      final reopened = reopenModel()..initialize();
       await pumpEventQueue();
 
       // Progressive discovery reports B is already updated before the full
@@ -1138,38 +905,13 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
 
       final first = runtimes.first;
       final second = runtimes[1];
-      final cachedSecond = AgentRuntimeInfo(
-        definition: second.definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
-      final verifiedFirst = AgentRuntimeInfo(
-        definition: first.definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
+      final cachedSecond = updatedTo2(second);
+      final verifiedFirst = updatedTo2(first);
       final pendingRefresh = Completer<List<AgentRuntimeInfo>>();
       when(() => service.cachedState(session))
           .thenReturn((runtimes: [first, cachedSecond], usage: const {}));
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) => pendingRefresh.future);
-      when(
-        () => service.installOrUpdate(
-          session,
-          first.definition,
-          update: true,
-          current: first,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer(
+      whenRefresh().thenAnswer((_) => pendingRefresh.future);
+      whenAction(first).thenAnswer(
         (_) async => AgentRuntimeActionResult(
           succeeded: true,
           output: 'done',
@@ -1178,19 +920,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       );
 
       publishedRuntimes.clear();
-      final reopened = AgentManagementViewModel(
-        session: () => session,
-        service: () => service,
-        canManageAgents: () async => permitted,
-        onRuntimesRefreshed: publishedRuntimes.add,
-        onProvidersRefreshed: () => providerRefreshes++,
-        showActionResult: (_, result) async => failures.add(result.output),
-        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
-      );
-      addTearDown(() {
-        if (reopened.mounted) reopened.dispose();
-      });
-      reopened.initialize();
+      final reopened = reopenModel()..initialize();
       await pumpEventQueue();
 
       await reopened.runAction(first);
@@ -1216,26 +946,12 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         latestVersion: '2.0',
         managedByPackageManager: true,
       );
-      final updatedV2 = AgentRuntimeInfo(
-        definition: first.definition,
-        status: AgentRuntimeStatus.installed,
-        installedVersion: '2.0',
-        latestVersion: '2.0',
-        managedByPackageManager: true,
-      );
+      final updatedV2 = updatedTo2(first);
       when(() => service.inspect(session, first.definition)).thenAnswer((_) {
         inspectStarted.complete();
         return staleInspect.future;
       });
-      when(
-        () => service.installOrUpdate(
-          session,
-          first.definition,
-          update: true,
-          current: first,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer(
+      whenAction(first).thenAnswer(
         (_) async => AgentRuntimeActionResult(
           succeeded: true,
           output: 'done',
@@ -1249,18 +965,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
 
       // Reopen Agent Management and update A to v2 while the old re-check is
       // still waiting on metadata.
-      final reopened = AgentManagementViewModel(
-        session: () => session,
-        service: () => service,
-        canManageAgents: () async => permitted,
-        onRuntimesRefreshed: publishedRuntimes.add,
-        onProvidersRefreshed: () => providerRefreshes++,
-        showActionResult: (_, result) async => failures.add(result.output),
-        showBulkFailures: (labels) async => bulkFailures.addAll(labels),
-      );
-      addTearDown(() {
-        if (reopened.mounted) reopened.dispose();
-      });
+      final reopened = reopenModel();
       await reopened.refresh();
       await reopened.runAction(first);
       expect(publishedRuntimes.last, [updatedV2, second]);
@@ -1282,15 +987,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         final started = Completer<void>();
         final result = Completer<AgentRuntimeActionResult>();
         late void Function(String) output;
-        when(
-          () => service.installOrUpdate(
-            session,
-            runtime.definition,
-            update: true,
-            current: runtime,
-            onOutput: any(named: 'onOutput'),
-          ),
-        ).thenAnswer((invocation) {
+        whenAction(runtime).thenAnswer((invocation) {
           output =
               invocation.namedArguments[#onOutput] as void Function(String);
           started.complete();
@@ -1325,15 +1022,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       final started = Completer<void>();
       final result = Completer<AgentRuntimeActionResult>();
       late void Function(String) output;
-      when(
-        () => service.installOrUpdate(
-          session,
-          runtime.definition,
-          update: true,
-          current: runtime,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer((invocation) {
+      whenAction(runtime).thenAnswer((invocation) {
         output = invocation.namedArguments[#onOutput] as void Function(String);
         started.complete();
         return result.future;
@@ -1468,15 +1157,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           detectionSource: 'npm global',
           managedByPackageManager: true,
         );
-        when(
-          () => service.installOrUpdate(
-            session,
-            target.definition,
-            update: true,
-            current: target,
-            onOutput: any(named: 'onOutput'),
-          ),
-        ).thenAnswer(
+        whenAction(target).thenAnswer(
           (_) async => AgentRuntimeActionResult(
             succeeded: true,
             output: 'updated',
@@ -1506,12 +1187,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
             message: 'The host did not run the check. Try again.',
           ),
       ];
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) async => failedRows);
+      whenRefresh().thenAnswer((_) async => failedRows);
       await model.refresh();
       final providerRefreshesBefore = providerRefreshes;
       final beforeIds = model.runtimes.map((r) => r.definition.id).toList();
@@ -1535,12 +1211,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       final backgroundRefresh = Completer<List<AgentRuntimeInfo>>();
       when(() => service.cachedState(session))
           .thenReturn((runtimes: runtimes, usage: cachedUsage));
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) => backgroundRefresh.future);
+      whenRefresh().thenAnswer((_) => backgroundRefresh.future);
 
       model.initialize();
       await pumpEventQueue();
@@ -1557,15 +1228,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         executablePath: target.executablePath,
         managedByPackageManager: true,
       );
-      when(
-        () => service.installOrUpdate(
-          session,
-          target.definition,
-          update: true,
-          current: target,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer(
+      whenAction(target).thenAnswer(
         (_) async => AgentRuntimeActionResult(
           succeeded: true,
           output: 'updated',
@@ -1600,12 +1263,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         });
         when(() => service.watchDiscoveryProgress(session))
             .thenAnswer((_) => progressController.stream);
-        when(
-          () => service.refreshAll(
-            session,
-            onDiscovered: any(named: 'onDiscovered'),
-          ),
-        ).thenAnswer((_) => pendingRefresh.future);
+        whenRefresh().thenAnswer((_) => pendingRefresh.future);
 
         model.initialize();
         expect(
@@ -1668,12 +1326,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       });
       when(() => service.watchDiscoveryProgress(session))
           .thenAnswer((_) => progressController.stream);
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) => pendingRefresh.future);
+      whenRefresh().thenAnswer((_) => pendingRefresh.future);
 
       model.initialize();
       await pumpEventQueue();
@@ -1759,12 +1412,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
           opencodeDef.id: const AgentUsage(status: AgentUsageStatus.available),
         };
       });
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((invocation) async {
+      whenRefresh().thenAnswer((invocation) async {
         (invocation.namedArguments[#onDiscovered]
             as void Function(List<AgentRuntimeInfo>))(discoveredV2);
         return metadata.future;
@@ -1791,12 +1439,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       var refreshCalls = 0;
       when(() => service.cachedState(session))
           .thenReturn((runtimes: partialCached, usage: const {}));
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) {
+      whenRefresh().thenAnswer((_) {
         refreshCalls++;
         return refreshCalls == 1 ? firstRefresh.future : resumedRefresh.future;
       });
@@ -1813,15 +1456,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         executablePath: runtimes.first.executablePath,
         managedByPackageManager: true,
       );
-      when(
-        () => service.installOrUpdate(
-          session,
-          runtimes.first.definition,
-          update: true,
-          current: runtimes.first,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer(
+      whenAction(runtimes.first).thenAnswer(
         (_) async => AgentRuntimeActionResult(
           succeeded: true,
           output: 'updated',
@@ -1873,12 +1508,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       var refreshCalls = 0;
       when(() => service.cachedState(session))
           .thenReturn((runtimes: partialCached, usage: const {}));
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer((_) {
+      whenRefresh().thenAnswer((_) {
         refreshCalls++;
         return switch (refreshCalls) {
           1 => firstRefresh.future,
@@ -1898,15 +1528,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
         executablePath: runtimes.first.executablePath,
         managedByPackageManager: true,
       );
-      when(
-        () => service.installOrUpdate(
-          session,
-          runtimes.first.definition,
-          update: true,
-          current: runtimes.first,
-          onOutput: any(named: 'onOutput'),
-        ),
-      ).thenAnswer(
+      whenAction(runtimes.first).thenAnswer(
         (_) async => AgentRuntimeActionResult(
           succeeded: true,
           output: 'updated',
@@ -1960,12 +1582,7 @@ void registerPresentationViewModelsAgentManagementViewModelTests() {
       ];
       when(() => service.cachedState(session))
           .thenReturn((runtimes: partialCached, usage: const {}));
-      when(
-        () => service.refreshAll(
-          session,
-          onDiscovered: any(named: 'onDiscovered'),
-        ),
-      ).thenAnswer(
+      whenRefresh().thenAnswer(
         (_) async => [
           for (final runtime in partialCached)
             AgentRuntimeInfo(

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:drift/drift.dart' hide isNull;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,10 +13,8 @@ import 'package:monkeyssh/presentation/widgets/brand_error_state.dart';
 import 'package:monkeyssh/presentation/widgets/host_port_forward_editor_sheet.dart';
 
 import '../helpers/mocks.dart';
-import '../helpers/terminal_session_fixture.dart';
-
-class _MockPortForwardRepository extends Mock
-    implements PortForwardRepository {}
+import '../helpers/test_fixtures.dart'
+    show TestActiveSessionsNotifier, testPortForward;
 
 class _RecordingSshSession extends SshSession {
   _RecordingSshSession({
@@ -81,7 +77,7 @@ void main() {
       '${hostFails ? 'host ' : ''}edit load ${fails ? 'failure' : 'missing record'} leaves loading',
       (tester) async {
         final hosts = MockHostRepository();
-        final forwards = _MockPortForwardRepository();
+        final forwards = MockPortForwardRepository();
         when(hosts.getAll).thenAnswer((_) async {
           if (hostFails) throw Exception('read failed');
           return [_host()];
@@ -123,24 +119,18 @@ void main() {
     tester,
   ) async {
     final hosts = MockHostRepository();
-    final forwards = _MockPortForwardRepository();
+    final forwards = MockPortForwardRepository();
     var attempts = 0;
     when(hosts.getAll).thenAnswer((_) async => [_host()]);
     when(() => forwards.getById(999)).thenAnswer((_) async {
       if (attempts++ == 0) {
         throw Exception('read failed');
       }
-      return PortForward(
+      return testPortForward(
         id: 999,
         name: 'Recovered forward',
-        hostId: 10,
-        forwardType: 'local',
-        localHost: '127.0.0.1',
-        localPort: 8080,
-        remoteHost: 'localhost',
         remotePort: 3000,
         autoStart: false,
-        createdAt: DateTime(2026),
       );
     });
     await tester.pumpWidget(
@@ -184,7 +174,7 @@ void main() {
       'persists a new rule when live activation succeeds: $startSucceeds',
       (tester) async {
         final hostRepository = MockHostRepository();
-        final portForwardRepository = _MockPortForwardRepository();
+        final portForwardRepository = MockPortForwardRepository();
         final session = _RecordingSshSession(
           connectionId: 7,
           startSucceeds: startSucceeds,
@@ -193,18 +183,8 @@ void main() {
         );
         when(hostRepository.getAll).thenAnswer((_) async => [_host()]);
         when(() => portForwardRepository.getById(11)).thenAnswer(
-          (_) async => PortForward(
-            id: 11,
-            name: 'Web preview',
-            hostId: 10,
-            forwardType: 'local',
-            localHost: '127.0.0.1',
-            localPort: 8080,
-            remoteHost: 'localhost',
-            remotePort: 3000,
-            autoStart: true,
-            createdAt: DateTime(2026),
-          ),
+          (_) async =>
+              testPortForward(id: 11, name: 'Web preview', remotePort: 3000),
         );
         when(() => portForwardRepository.insert(any()))
             .thenAnswer((_) async => 11);
@@ -235,7 +215,7 @@ void main() {
                 portForwardRepository,
               ),
               activeSessionsProvider.overrideWith(
-                () => TestActiveSessionsNotifier(session),
+                () => TestActiveSessionsNotifier(sessions: [session]),
               ),
             ],
             child: MaterialApp.router(routerConfig: router),
@@ -296,7 +276,7 @@ void main() {
     tester,
   ) async {
     final hostRepository = MockHostRepository();
-    final portForwardRepository = _MockPortForwardRepository();
+    final portForwardRepository = MockPortForwardRepository();
     String? savedMessage;
     when(() => portForwardRepository.insert(any())).thenAnswer((_) async => 12);
     await tester.pumpWidget(
@@ -308,11 +288,13 @@ void main() {
           ),
           activeSessionsProvider.overrideWith(
             () => TestActiveSessionsNotifier(
-              _RecordingSshSession(
-                connectionId: 7,
-                hostId: 10,
-                client: MockSshClient(),
-              ),
+              sessions: [
+                _RecordingSshSession(
+                  connectionId: 7,
+                  hostId: 10,
+                  client: MockSshClient(),
+                ),
+              ],
             ),
           ),
         ],
@@ -394,20 +376,14 @@ void main() {
   testWidgets(
     'an existing auto-start rule turned into SOCKS keeps auto-start',
     (tester) async {
-      final existing = PortForward(
+      final existing = testPortForward(
         id: 4,
         name: 'Grafana',
-        hostId: 10,
-        forwardType: 'local',
-        localHost: '127.0.0.1',
         localPort: 3000,
-        remoteHost: 'localhost',
         remotePort: 3000,
-        autoStart: true,
-        createdAt: DateTime(2026),
       );
       registerFallbackValue(existing);
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       when(() => portForwardRepository.getById(4)).thenAnswer(
         (_) async => existing.copyWith(
           forwardType: 'dynamic',
@@ -427,11 +403,13 @@ void main() {
             // Connected to another host only, so nothing applies live.
             activeSessionsProvider.overrideWith(
               () => TestActiveSessionsNotifier(
-                _RecordingSshSession(
-                  connectionId: 7,
-                  hostId: 99,
-                  client: MockSshClient(),
-                ),
+                sessions: [
+                  _RecordingSshSession(
+                    connectionId: 7,
+                    hostId: 99,
+                    client: MockSshClient(),
+                  ),
+                ],
               ),
             ),
           ],

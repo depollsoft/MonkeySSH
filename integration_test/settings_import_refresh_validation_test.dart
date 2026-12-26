@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -12,9 +10,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
-import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
-import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/settings_screen.dart';
@@ -71,20 +67,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          databaseProvider.overrideWithValue(db),
-          authServiceProvider.overrideWithValue(FakeAuthService()),
-          authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          secureTransferServiceProvider.overrideWithValue(transferService),
-          themeModeNotifierProvider.overrideWith(StaticThemeModeNotifier.new),
-          fontSizeNotifierProvider.overrideWith(StaticFontSizeNotifier.new),
-          fontFamilyNotifierProvider.overrideWith(StaticFontFamilyNotifier.new),
-          cursorStyleNotifierProvider.overrideWith(
-            StaticCursorStyleNotifier.new,
-          ),
-          bellSoundNotifierProvider.overrideWith(StaticBellSoundNotifier.new),
-          terminalThemeSettingsProvider.overrideWith(
-            StaticTerminalThemeSettingsNotifier.new,
-          ),
+          ...settingsImportOverrides(db, transferService),
           allHostsProvider.overrideWith((ref) {
             hostBuilds += 1;
             return Stream.value(<Host>[]);
@@ -110,20 +93,7 @@ void main() {
     final initialKeyBuilds = keyBuilds;
     final initialGroupBuilds = groupBuilds;
 
-    await tester.scrollUntilVisible(
-      find.text('Import migration package'),
-      300,
-      scrollable: find.byType(Scrollable).first,
-    );
-    await tester.tap(find.text('Import migration package'));
-    await tester.pumpAndSettle();
-
-    await tester.enterText(find.byType(TextField).last, '1234');
-    await tester.tap(find.text('Continue'));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.text('Replace'));
-    await tester.pumpAndSettle();
+    await replaceByMigrationImport(tester);
 
     expect(transferService.importCallCount, 1);
     expect(hostBuilds, greaterThan(initialHostBuilds));

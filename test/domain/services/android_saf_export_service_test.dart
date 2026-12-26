@@ -75,25 +75,22 @@ void main() {
     expect(outcomes, isEmpty);
   });
 
+  Future<void> expectExportFails(String code) => expectLater(
+    const AndroidSafExportService().copyFilesToTree(
+      treeUri: Uri.parse(
+        'content://com.android.externalstorage.documents/tree/primary%3ADocuments',
+      ),
+      files: [File('/cache/sftp-export-1/a.txt')],
+    ),
+    throwsA(
+      isA<PlatformException>().having((error) => error.code, 'code', code),
+    ),
+  );
+
   test('copyFilesToTree rejects malformed native responses', () async {
     messenger.setMockMethodCallHandler(channel, (_) async => null);
 
-    const service = AndroidSafExportService();
-    await expectLater(
-      service.copyFilesToTree(
-        treeUri: Uri.parse(
-          'content://com.android.externalstorage.documents/tree/primary%3ADocuments',
-        ),
-        files: [File('/cache/sftp-export-1/a.txt')],
-      ),
-      throwsA(
-        isA<PlatformException>().having(
-          (error) => error.code,
-          'code',
-          'invalid_saf_export_result',
-        ),
-      ),
-    );
+    await expectExportFails('invalid_saf_export_result');
   });
 
   test('copyFilesToTree propagates platform errors', () async {
@@ -101,21 +98,6 @@ void main() {
       throw PlatformException(code: 'permission_denied');
     });
 
-    const service = AndroidSafExportService();
-    await expectLater(
-      service.copyFilesToTree(
-        treeUri: Uri.parse(
-          'content://com.android.externalstorage.documents/tree/primary%3ADocuments',
-        ),
-        files: [File('/cache/sftp-export-1/a.txt')],
-      ),
-      throwsA(
-        isA<PlatformException>().having(
-          (error) => error.code,
-          'code',
-          'permission_denied',
-        ),
-      ),
-    );
+    await expectExportFails('permission_denied');
   });
 }

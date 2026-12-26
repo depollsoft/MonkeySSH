@@ -7,7 +7,6 @@ import 'package:path/path.dart' as path;
 
 import '../../helpers/recording_diagnostics_logger.dart';
 
-/// Registers tests from acp_audio_clip_cache_test.dart.
 void registerDomainServicesAcpAudioClipCacheTests() {
   group('acp_audio_clip_cache', () {
     late Directory base;

@@ -3,7 +3,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/main.dart' as app;
 
-/// Registers tests from main_bundled_licenses_test.dart.
 void registerMainBundledLicensesTests() {
   group('main_bundled_licenses', () {
     TestWidgetsFlutterBinding.ensureInitialized();

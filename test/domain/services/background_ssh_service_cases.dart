@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:flutter/services.dart';
@@ -10,7 +8,6 @@ const _backgroundSshChannel = MethodChannel(
   'xyz.depollsoft.monkeyssh/ssh_service',
 );
 
-/// Registers tests from background_ssh_service_test.dart.
 void registerDomainServicesBackgroundSshServiceTests() {
   group('background_ssh_service', () {
     TestWidgetsFlutterBinding.ensureInitialized();

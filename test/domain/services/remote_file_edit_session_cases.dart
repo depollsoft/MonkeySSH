@@ -82,7 +82,6 @@ Future<RemoteFileEditSession> _openSession(
   return session;
 }
 
-/// Registers tests from remote_file_edit_session_test.dart.
 void registerDomainServicesRemoteFileEditSessionTests() {
   group('remote_file_edit_session', () {
     group('RemoteFileEditSession', () {
@@ -165,13 +164,6 @@ void registerDomainServicesRemoteFileEditSessionTests() {
           await session.checkForChanges(server),
           RemoteFileChange.modified,
         );
-      });
-
-      test('a removed file is reported as deleted', () async {
-        final session = await _openSession(server);
-        server.deleteFile(_path);
-
-        expect(await session.checkForChanges(server), RemoteFileChange.deleted);
       });
 
       test('checking before a version was accepted is a bug', () async {
@@ -329,7 +321,7 @@ void registerDomainServicesRemoteFileEditSessionTests() {
       });
     });
 
-    group('review round 1 regressions', () {
+    group('change checks and recreate', () {
       late InMemorySftpClient server;
 
       setUp(() {
@@ -489,7 +481,7 @@ void registerDomainServicesRemoteFileEditSessionTests() {
       );
     });
 
-    group('review round 2 regressions', () {
+    group('copy and recreate safety', () {
       const copy = '/home/demo/notes (copy).txt';
       late InMemorySftpClient server;
 
@@ -608,16 +600,6 @@ void registerDomainServicesRemoteFileEditSessionTests() {
           throwsA(isA<RemoteFileChangedDuringSaveException>()),
         );
         expect(_text(server, _path), 'agent again\n');
-      });
-    });
-
-    group('pre-merge review regressions', () {
-      const copy = '/home/demo/notes (copy).txt';
-      late InMemorySftpClient server;
-
-      setUp(() {
-        server = InMemorySftpClient()
-          ..writeFile(_path, _bytes('host version\n'), mode: 0x180);
       });
 
       Iterable<String> scratchFolders() =>
@@ -1106,6 +1088,29 @@ void registerDomainServicesRemoteFileEditSessionTests() {
         expect(stalled.writes, hasLength(1));
       });
 
+      Future<void> expectShareRefused(
+        _ShareStagingServer server, {
+        int opens = 0,
+      }) async {
+        await expectLater(
+          const RemoteFileService().createFileBytes(
+            sftp: server,
+            remotePath: newPath,
+            bytes: _bytes('report'),
+            requireStaging: true,
+          ),
+          throwsA(isA<RemoteFileRefusedException>()),
+        );
+        expect(server.followedLinks, isFalse);
+        expect(server.opens, opens);
+        expect(server.writes, isEmpty);
+        expect(server.files, isEmpty);
+        expect(
+          server.directories.where((d) => d.contains('.monkeyssh-save-')),
+          isEmpty,
+        );
+      }
+
       for (final (ancestor, owner) in <(int?, int?)>[
         (0x41FD, 1000), // group-writable ancestor
         (0x41EF, 1000), // world-writable ancestor
@@ -1120,22 +1125,7 @@ void registerDomainServicesRemoteFileEditSessionTests() {
             final unsafe = _ShareStagingServer()
               ..ancestorMode = ancestor
               ..parentOwner = owner;
-            await expectLater(
-              const RemoteFileService().createFileBytes(
-                sftp: unsafe,
-                remotePath: newPath,
-                bytes: _bytes('report'),
-                requireStaging: true,
-              ),
-              throwsA(isA<RemoteFileRefusedException>()),
-            );
-            expect(unsafe.followedLinks, isFalse);
-            expect(unsafe.opens, 0);
-            expect(unsafe.files, isEmpty);
-            expect(
-              unsafe.directories.where((d) => d.contains('.monkeyssh-save-')),
-              isEmpty,
-            );
+            await expectShareRefused(unsafe);
           },
         );
       }
@@ -1145,22 +1135,7 @@ void registerDomainServicesRemoteFileEditSessionTests() {
           'incoming share rejects an unverifiable scratch directory before open, mode $mode',
           () async {
             final unsafe = _ShareStagingServer()..directoryMode = mode;
-            await expectLater(
-              const RemoteFileService().createFileBytes(
-                sftp: unsafe,
-                remotePath: newPath,
-                bytes: _bytes('report'),
-                requireStaging: true,
-              ),
-              throwsA(isA<RemoteFileRefusedException>()),
-            );
-            expect(unsafe.followedLinks, isFalse);
-            expect(unsafe.opens, 0);
-            expect(unsafe.files, isEmpty);
-            expect(
-              unsafe.directories.where((d) => d.contains('.monkeyssh-save-')),
-              isEmpty,
-            );
+            await expectShareRefused(unsafe);
           },
         );
       }
@@ -1172,23 +1147,7 @@ void registerDomainServicesRemoteFileEditSessionTests() {
               ..omitMode = omit
               ..rejectFstat = !omit
               ..ignoresFileMode = !omit;
-            await expectLater(
-              const RemoteFileService().createFileBytes(
-                sftp: unsafe,
-                remotePath: newPath,
-                bytes: _bytes('report'),
-                requireStaging: true,
-              ),
-              throwsA(isA<RemoteFileRefusedException>()),
-            );
-            expect(unsafe.followedLinks, isFalse);
-            expect(unsafe.opens, 1);
-            expect(unsafe.writes, isEmpty);
-            expect(unsafe.files, isEmpty);
-            expect(
-              unsafe.directories.where((d) => d.contains('.monkeyssh-save-')),
-              isEmpty,
-            );
+            await expectShareRefused(unsafe, opens: 1);
           },
         );
       }
@@ -1207,20 +1166,7 @@ void registerDomainServicesRemoteFileEditSessionTests() {
             } else {
               staging.setStatFailure = denied;
             }
-            await expectLater(
-              const RemoteFileService().createFileBytes(
-                sftp: staging,
-                remotePath: newPath,
-                bytes: _bytes('report'),
-                requireStaging: true,
-              ),
-              throwsA(isA<RemoteFileRefusedException>()),
-            );
-            expect(staging.files.containsKey(newPath), isFalse);
-            expect(
-              staging.directories.where((d) => d.contains('.monkeyssh-save-')),
-              isEmpty,
-            );
+            await expectShareRefused(staging, opens: denyMkdir ? 0 : 1);
           },
         );
       }

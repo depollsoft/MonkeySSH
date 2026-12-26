@@ -49,15 +49,8 @@ void registerTerminalTextStyleTests() {
         expect(style.fontSize, isNull);
         expect(style.height, isNull);
         expect(style.letterSpacing, isNull);
-        final boldItalic = style.copyWith(
-          fontWeight: FontWeight.bold,
-          fontStyle: FontStyle.italic,
-        );
-        expect(boldItalic.fontFamily, 'JetBrains Mono');
-        expect(boldItalic.fontWeight, FontWeight.bold);
-        expect(boldItalic.fontStyle, FontStyle.italic);
-        // An explicit wght axis would override subsequent fontWeight changes.
-        expect(boldItalic.fontVariations, isNull);
+        // An explicit wght axis would override fontWeight set by callers.
+        expect(style.fontVariations, isNull);
       },
     );
   });

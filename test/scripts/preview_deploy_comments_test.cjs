@@ -91,13 +91,12 @@ test('rendered status comments round-trip every trailer value through readMeta',
   const request = {requestKey: 'comment-7', requestedBy: 'octo', requestedAt: 'at',
     requestCommentId: '7', requestCommentUrl: 'request-url', deploySha: 'sha',
     previewCommentUrl: 'preview-url'};
-  const version = {'build-name': '1.2.3', 'build-codename': 'Name', 'build-number': '42',
-    'requested-build-number': '41', 'rebuild-required': 'true'};
+  const version = {'build-name': '1.2.3', 'build-codename': 'Name', 'build-number': '42'};
   const meta = deployRunMeta({request, state: 'in_progress', runUrl: 'run-url', version});
   const body = renderStatusComment({status: 'Deploying', workflow: '[View](run-url)', meta,
     buildDisplay: '1.2.3 "Name"', buildNumber: '42', rows: ['| **Extra** | row |'],
     notes: ['', '> note']});
-  assert.equal(Object.keys(meta).length, 14);
+  assert.equal(Object.keys(meta).length, 12);
   for (const [key, value] of Object.entries(meta)) {
     assert.equal(readMeta(body, `preview-deploy-${key}`), value, key);
   }

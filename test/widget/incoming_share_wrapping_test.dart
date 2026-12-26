@@ -14,11 +14,6 @@ import 'package:monkeyssh/presentation/widgets/incoming_share_picker.dart';
 import '../helpers/test_fixtures.dart';
 import '../support/fake_acp_session_manager.dart';
 
-class _Unlocked extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unlocked;
-}
-
 Future<void> _pumpPicker(
   WidgetTester tester, {
   required Host host,
@@ -41,7 +36,7 @@ Future<void> _pumpPicker(
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
-        authStateProvider.overrideWith(_Unlocked.new),
+        authStateProvider.overrideWith(TestAuthStateNotifier.new),
         allHostsProvider.overrideWith((_) => Stream.value([host])),
         acpSessionManagerProvider.overrideWithValue(manager),
       ],

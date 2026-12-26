@@ -1,7 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
 
-/// Registers tests from terminal_progress_test.dart.
 void registerDomainModelsTerminalProgressTests() {
   group('terminal_progress', () {
     group('OSC 9;4 terminal progress', () {

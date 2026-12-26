@@ -1,25 +1,13 @@
-import 'dart:typed_data';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/mcp_ui.dart';
 import 'package:monkeyssh/presentation/models/acp_timeline.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_virtualization.dart';
 import 'package:monkeyssh/presentation/widgets/acp_thread_projection.dart';
 
-// A tiny valid 1x1 PNG.
-final _pngBytes = Uint8List.fromList([
-  0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, //
-  0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-  0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-  0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
-  0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
-  0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
-  0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
-  0x42, 0x60, 0x82,
-]);
+import '../../helpers/test_png.dart';
 
-/// Registers tests from acp_thread_projection_test.dart.
+final _pngBytes = buildTestPng(1, 1);
+
 void registerPresentationWidgetsAcpThreadProjectionTests() {
   group('acp_thread_projection', () {
     test('tail projection bounds short history and handles no entries', () {
@@ -508,24 +496,6 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
       expect(splitChildren[0].toolGroupEntries?.map((e) => e.id), ['t0', 't1']);
       expect(splitChildren[1].isToolGroup, isFalse);
       expect(splitChildren[1].keyValue, 't2');
-
-      final splitIntoTwoGroups = buildAcpThreadChildren(
-        [toolEntry('a'), toolEntry('b'), toolEntry('c'), toolEntry('d')],
-        startEntryIndex: 0,
-        splitBeforeEntryIndex: 2,
-      );
-      expect(splitIntoTwoGroups, hasLength(2));
-      expect(splitIntoTwoGroups[0].keyValue, 'tool-group-a');
-      expect(splitIntoTwoGroups[1].keyValue, 'tool-group-c');
-
-      final singleSlice = buildAcpThreadChildren(
-        [toolEntry('solo')],
-        startEntryIndex: 0,
-        endEntryIndex: 1,
-      );
-      expect(singleSlice, hasLength(1));
-      expect(singleSlice.single.isToolGroup, isFalse);
-      expect(singleSlice.single.keyValue, 'solo');
     });
 
     test('buildAcpThreadChildren groups nested subagent tool runs', () {

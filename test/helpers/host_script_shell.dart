@@ -9,6 +9,26 @@ import 'dart:io';
 /// curl, npm or sqlite3, or even a real installer.
 const hostScriptShell = {'SHELL': '/bin/sh'};
 
+/// Runs [script] in [shell] with [home] as its HOME and only [bins] and the
+/// system directories on its PATH.
+Future<ProcessResult> runHostScript(
+  File script, {
+  required Directory home,
+  required List<Directory> bins,
+  String shell = 'bash',
+  Map<String, String> environment = const {},
+}) => Process.run(
+  shell,
+  [script.path],
+  environment: {
+    'HOME': home.path,
+    'PATH': [for (final bin in bins) bin.path, '/usr/bin:/bin'].join(':'),
+    ...hostScriptShell,
+    ...environment,
+  },
+  includeParentEnvironment: false,
+);
+
 /// Writes a `zsh` into [directory] that skips the startup files in /etc, for a
 /// test that has the script read a zsh login PATH, and returns its path.
 Future<String> createIsolatedZsh(Directory directory) async {

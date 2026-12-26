@@ -4,7 +4,6 @@ import 'package:flutter_test/flutter_test.dart';
 
 /// Push must not contact FCM or App Check before the user opts in, and the
 /// native code that guarantees it lives outside Dart. These checks pin it.
-/// Registers tests from push_native_config_test.dart.
 void registerAppPushNativeConfigTests() {
   group('push_native_config', () {
     String read(String path) => File(path).readAsStringSync();

@@ -28,6 +28,10 @@ void main() {
             .trim()
             .split(RegExp(r'[\r\n]+'))
             .first;
+        if (realNode.isEmpty && Platform.environment['CI'] == null) {
+          markTestSkipped('Needs Node on PATH');
+          return;
+        }
         expect(realNode, isNotEmpty);
         if (Platform.isWindows) {
           await File(realNode).copy(node.path);

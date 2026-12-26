@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -109,7 +107,37 @@ Future<void> _chord(
 String _withoutModifierReports(List<String> output) =>
     output.where((chunk) => !RegExp(r'^\x1b\[57\d{3}').hasMatch(chunk)).join();
 
-/// Registers tests from terminal_shortcut_precedence_test.dart.
+/// Puts [harness]'s terminal below another focusable field, which it returns.
+Future<FocusNode> _pumpBesideOtherField(
+  WidgetTester tester,
+  _Harness harness,
+) async {
+  final elsewhere = FocusNode();
+  addTearDown(elsewhere.dispose);
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: Column(
+          children: [
+            Focus(focusNode: elsewhere, child: const SizedBox(height: 10)),
+            Expanded(
+              child: Focus(
+                focusNode: harness.focusNode,
+                child: TerminalTextInputHandler(
+                  terminal: harness.terminal,
+                  focusNode: harness.focusNode,
+                  child: const SizedBox.expand(),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+  return elsewhere;
+}
+
 void registerPresentationShortcutsTerminalShortcutPrecedenceTests() {
   group('terminal_shortcut_precedence', () {
     final ios = TargetPlatformVariant.only(TargetPlatform.iOS);
@@ -173,7 +201,6 @@ void registerPresentationShortcutsTerminalShortcutPrecedenceTests() {
         await _chord(tester, [
           LogicalKeyboardKey.controlLeft,
         ], LogicalKeyboardKey.keyC);
-        // Ctrl+Shift+T is an app chord on Android only.
         await _chord(tester, [
           LogicalKeyboardKey.controlLeft,
           LogicalKeyboardKey.shiftLeft,
@@ -193,37 +220,12 @@ void registerPresentationShortcutsTerminalShortcutPrecedenceTests() {
       }, variant: ios);
     });
 
-    group('keys pressed outside the terminal (review round 1)', () {
+    group('keys pressed outside the terminal', () {
       testWidgets('never send repeats or releases into the program', (
         tester,
       ) async {
         final harness = await _pump(tester, kitty: true);
-        final elsewhere = FocusNode();
-        addTearDown(elsewhere.dispose);
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: Column(
-                children: [
-                  Focus(
-                    focusNode: elsewhere,
-                    child: const SizedBox(height: 10),
-                  ),
-                  Expanded(
-                    child: Focus(
-                      focusNode: harness.focusNode,
-                      child: TerminalTextInputHandler(
-                        terminal: harness.terminal,
-                        focusNode: harness.focusNode,
-                        child: const SizedBox.expand(),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
+        final elsewhere = await _pumpBesideOtherField(tester, harness);
         elsewhere.requestFocus();
         await tester.pump();
         harness.output.clear();
@@ -248,32 +250,7 @@ void registerPresentationShortcutsTerminalShortcutPrecedenceTests() {
         tester,
       ) async {
         final harness = await _pump(tester, kitty: true);
-        final elsewhere = FocusNode();
-        addTearDown(elsewhere.dispose);
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: Column(
-                children: [
-                  Focus(
-                    focusNode: elsewhere,
-                    child: const SizedBox(height: 10),
-                  ),
-                  Expanded(
-                    child: Focus(
-                      focusNode: harness.focusNode,
-                      child: TerminalTextInputHandler(
-                        terminal: harness.terminal,
-                        focusNode: harness.focusNode,
-                        child: const SizedBox.expand(),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
+        final elsewhere = await _pumpBesideOtherField(tester, harness);
         harness.focusNode.requestFocus();
         await tester.pump();
         harness.output.clear();

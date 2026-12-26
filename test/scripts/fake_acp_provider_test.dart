@@ -28,14 +28,18 @@ final class _ProcessTransport implements AcpTransport {
   @override
   Stream<List<int>> get incoming => _incoming.stream;
 
+  Future<void> _written = Future.value();
+
   @override
-  Future<void> write(List<int> bytes) async {
+  Future<void> write(List<int> bytes) => _written = _written.then((_) {
     process.stdin.add(bytes);
-    await process.stdin.flush();
-  }
+    return process.stdin.flush();
+  });
 
   @override
   Future<void> close() async {
+    // Closing stdin during a flush throws, and the provider would never exit.
+    await _written;
     await process.stdin.close();
     if (await process.exitCode != 0) {
       throw StateError('Fake ACP provider exited unsuccessfully');
@@ -45,17 +49,26 @@ final class _ProcessTransport implements AcpTransport {
   }
 }
 
+/// Starts the fake provider. The last value completes with its stderr output.
+Future<(AcpJsonRpcConnection, AcpClient, Future<String>)> _startProvider({
+  List<String> args = const [],
+  Map<String, String>? environment,
+}) async {
+  final process = await Process.start('python3', [
+    'scripts/fake_acp_provider.py',
+    ...args,
+  ], environment: environment);
+  final stderr = process.stderr.transform(utf8.decoder).join();
+  final connection = AcpJsonRpcConnection(
+    transport: _ProcessTransport(process),
+    defaultRequestTimeout: const Duration(seconds: 5),
+  );
+  return (connection, AcpClient(connection), stderr);
+}
+
 void main() {
   test('fake provider exercises deterministic ACP v1 fixtures', () async {
-    final process = await Process.start('python3', const [
-      'scripts/fake_acp_provider.py',
-    ]);
-    final stderr = process.stderr.transform(utf8.decoder).join();
-    final connection = AcpJsonRpcConnection(
-      transport: _ProcessTransport(process),
-      defaultRequestTimeout: const Duration(seconds: 5),
-    );
-    final client = AcpClient(connection);
+    final (_, client, stderr) = await _startProvider();
     final updates = client.updates.asBroadcastStream();
     final requests = client.serverRequests.asBroadcastStream();
     final seenKinds = <String>[];
@@ -196,15 +209,7 @@ void main() {
   test(
     'fake provider exercises elicitation and cancellation fixtures',
     () async {
-      final process = await Process.start('python3', const [
-        'scripts/fake_acp_provider.py',
-      ]);
-      final stderr = process.stderr.transform(utf8.decoder).join();
-      final connection = AcpJsonRpcConnection(
-        transport: _ProcessTransport(process),
-        defaultRequestTimeout: const Duration(seconds: 5),
-      );
-      final client = AcpClient(connection);
+      final (connection, client, stderr) = await _startProvider();
       final requests = client.serverRequests.asBroadcastStream();
       final texts = <String>[];
       final subscription = client.updates.listen((notification) {
@@ -293,16 +298,7 @@ void main() {
   );
 
   test('fake provider embeds a client terminal in a tool call', () async {
-    final process = await Process.start('python3', const [
-      'scripts/fake_acp_provider.py',
-    ]);
-    final stderr = process.stderr.transform(utf8.decoder).join();
-    final client = AcpClient(
-      AcpJsonRpcConnection(
-        transport: _ProcessTransport(process),
-        defaultRequestTimeout: const Duration(seconds: 5),
-      ),
-    );
+    final (_, client, stderr) = await _startProvider();
     final requests = <String>[];
     client.serverRequests.listen((request) {
       requests.add(request.method);
@@ -371,17 +367,9 @@ void main() {
     tearDown(() => stateDir.delete(recursive: true));
 
     Future<(AcpClient, Future<String>)> startProvider() async {
-      final process = await Process.start(
-        'python3',
-        const ['scripts/fake_acp_provider.py', '--require-auth'],
+      final (_, client, stderr) = await _startProvider(
+        args: ['--require-auth'],
         environment: {'FAKE_ACP_AUTH_FILE': authFile},
-      );
-      final stderr = process.stderr.transform(utf8.decoder).join();
-      final client = AcpClient(
-        AcpJsonRpcConnection(
-          transport: _ProcessTransport(process),
-          defaultRequestTimeout: const Duration(seconds: 5),
-        ),
       );
       return (client, stderr);
     }

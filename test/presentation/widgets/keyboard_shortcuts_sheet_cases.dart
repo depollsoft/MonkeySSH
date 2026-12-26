@@ -1,14 +1,17 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/presentation/widgets/keyboard_shortcuts_sheet.dart';
 
+import '../../helpers/view_size.dart';
+
 /// The numbered windows row; a word joiner keeps the range on one line.
 const _numberedLabel = 'Go to window numbered 0–\u20609';
 
-/// Registers tests from keyboard_shortcuts_sheet_test.dart.
+const _settingsTileApp = MaterialApp(
+  home: Scaffold(body: Column(children: [KeyboardShortcutsSettingsTile()])),
+);
+
 void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
   group('keyboard_shortcuts_sheet', () {
     test('lists iPadOS chords, grouping the numbered windows', () {
@@ -51,13 +54,7 @@ void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
     });
 
     testWidgets('settings row opens the shortcuts sheet', (tester) async {
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: Scaffold(
-            body: Column(children: [KeyboardShortcutsSettingsTile()]),
-          ),
-        ),
-      );
+      await tester.pumpWidget(_settingsTileApp);
 
       expect(find.text('Keyboard shortcuts'), findsOneWidget);
       await tester.tap(find.text('Keyboard shortcuts'));
@@ -75,21 +72,13 @@ void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
     testWidgets('settings row is hidden where there are no shortcuts', (
       tester,
     ) async {
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: Scaffold(
-            body: Column(children: [KeyboardShortcutsSettingsTile()]),
-          ),
-        ),
-      );
+      await tester.pumpWidget(_settingsTileApp);
 
       expect(find.text('Keyboard shortcuts'), findsNothing);
     }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
 
     testWidgets('peek panel fits a phone-width screen', (tester) async {
-      tester.view.physicalSize = const Size(375, 667);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(375, 667));
       await tester.pumpWidget(
         const MaterialApp(home: Scaffold(body: KeyboardShortcutsPeek())),
       );
@@ -125,9 +114,7 @@ void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
       testWidgets('peek panel fits ${size.width.toInt()} wide at 3.1x text', (
         tester,
       ) async {
-        tester.view.physicalSize = size;
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, size);
         await tester.pumpWidget(
           MaterialApp(
             builder: (context, child) => MediaQuery(
@@ -147,13 +134,7 @@ void registerPresentationWidgetsKeyboardShortcutsSheetTests() {
     testWidgets(
       'settings row icon matches the platform modifier',
       (tester) async {
-        await tester.pumpWidget(
-          const MaterialApp(
-            home: Scaffold(
-              body: Column(children: [KeyboardShortcutsSettingsTile()]),
-            ),
-          ),
-        );
+        await tester.pumpWidget(_settingsTileApp);
 
         final isAndroid = defaultTargetPlatform == TargetPlatform.android;
         expect(

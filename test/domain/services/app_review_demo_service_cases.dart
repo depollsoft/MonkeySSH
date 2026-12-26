@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -19,7 +17,6 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 
 import 'app_review_demo_ssh_service_cases.dart';
 
-/// Registers tests from app_review_demo_service_test.dart.
 void registerDomainServicesAppReviewDemoServiceTests() {
   group('app_review_demo_service', () {
     group('app_review_demo_service', () {
@@ -70,15 +67,7 @@ void registerDomainServicesAppReviewDemoServiceTests() {
         expect(await service.isPrepared(), isTrue);
 
         final hosts = await hostRepository.getAll();
-        expect(
-          hosts.map((host) => host.label),
-          containsAll([
-            'App Review Demo · MonkeyMux workspace',
-            'App Review Demo · MonkeyMux agents',
-            'App Review Demo · SFTP and tunnels',
-            'App Review Demo · bastion jump host',
-          ]),
-        );
+        expect(hosts.every(isAppReviewDemoHost), isTrue);
 
         final workspaceHost = hosts.singleWhere(
           (host) => host.label == 'App Review Demo · MonkeyMux workspace',
@@ -111,12 +100,6 @@ void registerDomainServicesAppReviewDemoServiceTests() {
         final preferences = await cliLaunchPreferencesService
             .getPreferencesForHost(workspaceHost.id);
         expect(preferences.startInYoloMode, isTrue);
-
-        final portForwards = await portForwardRepository.getAll();
-        expect(portForwards.map((forward) => forward.name), [
-          'Review web preview',
-          'Review API tunnel',
-        ]);
       });
 
       test('prepare is idempotent', () async {

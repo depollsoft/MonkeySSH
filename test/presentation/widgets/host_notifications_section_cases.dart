@@ -8,6 +8,8 @@ import 'package:monkeyssh/domain/services/push/push_notification_service.dart';
 import 'package:monkeyssh/presentation/widgets/host_notifications_section.dart';
 
 import '../../helpers/permission_channel_test_helper.dart';
+import '../../helpers/tap_visible.dart';
+import '../../helpers/view_size.dart';
 
 class _FakeController extends PushNotificationController {
   _FakeController(this.initial);
@@ -60,7 +62,6 @@ Future<_FakeController> _pump(
   return controller;
 }
 
-/// Registers tests from host_notifications_section_test.dart.
 void registerPresentationWidgetsHostNotificationsSectionTests() {
   group('host_notifications_section', () {
     testWidgets('mute expires on screen without changing the switches', (
@@ -109,10 +110,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
         findsNothing,
       );
       final customize = find.text('Customize');
-      await tester.ensureVisible(customize);
-      await tester.pumpAndSettle();
-      await tester.tap(customize);
-      await tester.pumpAndSettle();
+      await tapVisible(tester, customize);
       expect(
         tester
             .widget<SwitchListTile>(
@@ -138,10 +136,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
     testWidgets(
       'large type keeps one deadline and only warns the offline registered host',
       (tester) async {
-        tester.view.physicalSize = const Size(320, 640);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
+        useViewSize(tester, const Size(320, 640));
         final now = DateTime(2026, 12, 13, 14);
         const label = 'Dev box · Pacific staging workspace';
         final controller = _FakeController(
@@ -265,10 +260,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
       testWidgets(
         'preset and duration labels align at large text in $direction',
         (tester) async {
-          tester.view
-            ..devicePixelRatio = 1
-            ..physicalSize = const Size(320, 740);
-          addTearDown(tester.view.reset);
+          useViewSize(tester, const Size(320, 740));
           tester.platformDispatcher.textScaleFactorTestValue = 1.6;
           addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
           await tester.pumpWidget(
@@ -355,10 +347,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
     testWidgets('iOS can open Settings and retry from the host editor', (
       tester,
     ) async {
-      tester.view
-        ..devicePixelRatio = 1
-        ..physicalSize = const Size(320, 760);
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(320, 760));
       tester.platformDispatcher.textScaleFactorTestValue = 1.6;
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       final calls = answerPermissionChannel((_) async => true);
@@ -377,10 +366,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
       expect(calls.single.method, 'openAppSettings');
       expect(controller.enableCalls, 0);
       expect(tester.takeException(), isNull);
-      await tester.ensureVisible(find.text('Check again'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Check again'));
-      await tester.pumpAndSettle();
+      await tapVisible(tester, find.text('Check again'));
       expect(controller.enableCalls, 0);
       await tester.ensureVisible(find.text('Turn on'));
       await tester.pumpAndSettle();
@@ -414,10 +400,7 @@ void registerPresentationWidgetsHostNotificationsSectionTests() {
       expect(find.byType(FilledButton), findsNothing);
       // Recovery stays visible even with the individual switches collapsed.
       final customize = find.byKey(const ValueKey('host-notify-customize'));
-      await tester.ensureVisible(customize);
-      await tester.pumpAndSettle();
-      await tester.tap(customize);
-      await tester.pumpAndSettle();
+      await tapVisible(tester, customize);
       expect(
         tester.getTopLeft(find.text('Open Settings')).dy,
         lessThan(

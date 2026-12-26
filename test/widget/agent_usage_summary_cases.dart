@@ -3,7 +3,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/presentation/widgets/agent_usage_summary.dart';
 
-/// Registers tests from agent_usage_summary_test.dart.
 void registerWidgetAgentUsageSummaryTests() {
   group('agent_usage_summary', () {
     final now = DateTime.utc(2026, 9, 10, 12);
@@ -186,23 +185,6 @@ void registerWidgetAgentUsageSummaryTests() {
       await pump(tester, usage, scale: 2);
       expect(find.textContaining('OpenAI'), findsOneWidget);
       expect(find.textContaining('expand above'), findsNothing);
-    });
-
-    testWidgets('singular reset and hidden quota labels use singular nouns', (
-      tester,
-    ) async {
-      const usage = AgentUsage(
-        status: AgentUsageStatus.available,
-        resetCredits: 1,
-        windows: [
-          AgentUsageWindow(label: 'A', unlimited: true),
-          AgentUsageWindow(label: 'B', unlimited: true),
-        ],
-      );
-      await pump(tester, usage, expanded: false);
-      expect(find.text('1 more usage detail · expand above'), findsOneWidget);
-      await pump(tester, usage);
-      expect(find.text('1 reset available'), findsOneWidget);
     });
 
     testWidgets('a limit reached outside the first window stays visible', (

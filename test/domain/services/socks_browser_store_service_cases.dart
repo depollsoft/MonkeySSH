@@ -12,7 +12,6 @@ const _channel = MethodChannel(SocksBrowserProxyService.channelName);
 
 String _id(int n) => '00000000-0000-4000-8000-${n.toString().padLeft(12, '0')}';
 
-/// Registers tests from socks_browser_store_service_test.dart.
 void registerDomainServicesSocksBrowserStoreServiceTests() {
   group('socks_browser_store_service', () {
     TestWidgetsFlutterBinding.ensureInitialized();

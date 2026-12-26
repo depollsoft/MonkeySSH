@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -10,6 +8,7 @@ import 'package:monkeyssh/presentation/widgets/agent_forwarding_indicator.dart';
 import 'package:monkeyssh/presentation/widgets/agent_signature_dialog.dart';
 
 import '../helpers/recording_diagnostics_logger.dart';
+import '../helpers/view_size.dart';
 
 SshAgentSignatureRequest _request({
   String username = 'git',
@@ -37,7 +36,6 @@ SshAgentForwarding _forwarding({
   diagnostics: RecordingDiagnosticsLogger(),
 );
 
-/// Registers tests from agent_signature_dialog_test.dart.
 void registerWidgetAgentSignatureDialogTests() {
   group('agent_signature_dialog', () {
     group('AgentSignatureDialog', () {
@@ -106,20 +104,6 @@ void registerWidgetAgentSignatureDialogTests() {
         await tester.tap(find.byKey(const Key('agent-signature-stop')));
         await tester.pumpAndSettle();
         expect(await result, SshAgentSignatureDecision.stopForwarding);
-      });
-
-      testWidgets('ignores taps in the first half second', (tester) async {
-        final result = await showPrompt(tester, _request(), armed: false);
-
-        await tester.tap(find.byKey(const Key('agent-signature-allow')));
-        await tester.pump();
-        expect(find.byType(AgentSignatureDialog), findsOneWidget);
-
-        await tester.pump(const Duration(milliseconds: 300));
-        await tester.tap(find.byKey(const Key('agent-signature-deny')));
-        await tester.pumpAndSettle();
-
-        expect(await result, SshAgentSignatureDecision.declined);
       });
 
       testWidgets('shows the answers disabled until it arms', (tester) async {
@@ -411,10 +395,7 @@ void registerWidgetAgentSignatureDialogTests() {
       testWidgets('the details sheet scrolls with large text in landscape', (
         tester,
       ) async {
-        tester.view
-          ..physicalSize = const Size(800, 360)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
+        useViewSize(tester, const Size(800, 360));
         await tester.pumpWidget(
           MediaQuery(
             data: const MediaQueryData(

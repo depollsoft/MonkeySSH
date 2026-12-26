@@ -10,6 +10,8 @@ import 'package:monkeyssh/domain/models/mcp_ui.dart';
 import 'package:monkeyssh/presentation/widgets/acp_mcp_app_actions.dart';
 import 'package:monkeyssh/presentation/widgets/acp_mcp_app_card.dart';
 
+import '../../helpers/view_size.dart';
+
 const _layout = [
   {
     'version': '1.0',
@@ -296,9 +298,7 @@ void main() {
   testWidgets('narrow layouts wrap choices and expose the disclosure state', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(320, 700);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.reset);
+    useViewSize(tester, const Size(320, 700));
     tester.platformDispatcher.textScaleFactorTestValue = 1.5;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     await tester.pumpWidget(_app(_view(), const AcpMcpAppActionsData()));
@@ -387,9 +387,7 @@ void main() {
   testWidgets(
     'an MCP A2UI event binds edits and applies the approved action reply',
     (tester) async {
-      tester.view.physicalSize = const Size(390, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(390, 900));
       final calls = <Map<String, Object?>>[];
       final actions = AcpMcpAppActionsData(
         isWebViewSupported: false,

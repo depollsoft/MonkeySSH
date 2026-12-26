@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 // Public test-only keys generated with ssh-keygen. Never use for authentication
 // outside tests. The encrypted copy uses one bcrypt round and the passphrase
 // `correct`.

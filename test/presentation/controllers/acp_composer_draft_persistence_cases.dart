@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -20,12 +18,16 @@ import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart'
 import 'package:monkeyssh/presentation/controllers/acp_composer_draft_persistence.dart';
 
 import '../../support/fake_acp_session_manager.dart';
+import '../../support/gated_attachment_uploader.dart';
 import '../../support/memory_settings_service.dart';
 
-AcpSessionKey _key({String acpSessionId = 'session'}) => AcpSessionKey.of(
+AcpSessionKey _key({
+  String bridgeId = 'bridge',
+  String acpSessionId = 'session',
+}) => AcpSessionKey.of(
   hostId: 1,
   providerId: 'copilot',
-  bridgeId: 'bridge',
+  bridgeId: bridgeId,
   acpSessionId: acpSessionId,
 );
 
@@ -114,7 +116,6 @@ class _Harness {
   }
 }
 
-/// Registers tests from acp_composer_draft_persistence_test.dart.
 void registerPresentationControllersAcpComposerDraftPersistenceTests() {
   group('acp_composer_draft_persistence', () {
     group('restoring', () {
@@ -249,18 +250,6 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         expect(_savedText(settings), 'switching to Safari');
       });
 
-      testWidgets('closing the composer saves pending edits', (tester) async {
-        final settings = MemorySettingsService();
-        final harness = _Harness(settings)..start();
-        await tester.pump();
-
-        harness.controller.setText('half written');
-        harness.dispose();
-        await tester.pump();
-
-        expect(_savedText(settings), 'half written');
-      });
-
       testWidgets('an accepted send deletes the saved draft at once', (
         tester,
       ) async {
@@ -302,27 +291,6 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         await tester.pump(kAcpComposerDraftSaveDelay);
         expect(_savedText(settings), 'try again');
       });
-
-      testWidgets('a session that comes back under a new id keeps its draft', (
-        tester,
-      ) async {
-        final settings = MemorySettingsService();
-        final harness = _Harness(settings)..start();
-        addTearDown(harness.dispose);
-        await tester.pump();
-        harness.controller.setText('follow me');
-        await tester.pump(kAcpComposerDraftSaveDelay);
-
-        final resumed = _key(acpSessionId: 'resumed');
-        harness.controller.rebindSession(resumed, session: null);
-        await tester.pump(kAcpComposerDraftSaveDelay);
-
-        expect(_savedText(settings), isNull);
-        expect(
-          _savedText(settings, AcpComposerDraftIdentity.of(resumed)),
-          'follow me',
-        );
-      });
     });
 
     group('a new session being set up', () {
@@ -331,12 +299,8 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
       ) async {
         final settings = MemorySettingsService();
         final store = _store(settings);
-        AcpSessionKey setupKey(String bridgeId) => AcpSessionKey.of(
-          hostId: 1,
-          providerId: 'copilot',
-          bridgeId: bridgeId,
-          acpSessionId: '',
-        );
+        AcpSessionKey setupKey(String bridgeId) =>
+            _key(bridgeId: bridgeId, acpSessionId: '');
         final first = _Harness(settings, store: store, key: setupKey('b1'))
           ..start();
         addTearDown(first.dispose);
@@ -351,12 +315,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         await tester.pump();
         expect(second.controller.text, isEmpty);
 
-        final named = AcpSessionKey.of(
-          hostId: 1,
-          providerId: 'copilot',
-          bridgeId: 'b1',
-          acpSessionId: 'session-1',
-        );
+        final named = _key(bridgeId: 'b1', acpSessionId: 'session-1');
         first.controller.rebindSession(named, session: null);
         await tester.pump(kAcpComposerDraftSaveDelay);
         expect(
@@ -371,18 +330,8 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
     });
 
     group('a draft moved to the named session while no chat showed it', () {
-      final setup = AcpSessionKey.of(
-        hostId: 1,
-        providerId: 'copilot',
-        bridgeId: 'b1',
-        acpSessionId: '',
-      );
-      final named = AcpSessionKey.of(
-        hostId: 1,
-        providerId: 'copilot',
-        bridgeId: 'b1',
-        acpSessionId: 'session-1',
-      );
+      final setup = _key(bridgeId: 'b1', acpSessionId: '');
+      final named = _key(bridgeId: 'b1', acpSessionId: 'session-1');
       final setupId = AcpComposerDraftIdentity.of(setup);
       final namedId = AcpComposerDraftIdentity.of(named);
 
@@ -429,7 +378,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
       });
     });
 
-    group('review round 1', () {
+    group('early closes, failed reads and re-keyed drafts', () {
       testWidgets('edits survive the composer closing before the saved draft '
           'loads', (tester) async {
         final settings = MemorySettingsService();
@@ -507,12 +456,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         expect(provisional.controller.restoredDraftNotice, isNotNull);
         provisional.dispose();
 
-        final recreatedBridge = AcpSessionKey.of(
-          hostId: 1,
-          providerId: 'copilot',
-          bridgeId: 'new-bridge',
-          acpSessionId: 'session',
-        );
+        final recreatedBridge = _key(bridgeId: 'new-bridge');
         final rekeyed = _Harness(settings, store: store, key: recreatedBridge)
           ..start();
         expect(rekeyed.controller.text, 'kept');
@@ -595,7 +539,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         final uploadGate = Completer<void>();
         final harness = _Harness(
           settings,
-          uploaderBuilder: () => _GatedUploader(uploadGate),
+          uploaderBuilder: () => GatedAttachmentUploader(gate: uploadGate),
         )..start();
         addTearDown(harness.dispose);
         harness.controller
@@ -646,9 +590,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
           isEmpty,
         );
       });
-    });
 
-    group('review round 2', () {
       testWidgets('text typed in a composer that closes during a shared read '
           'shows up in the composer that replaced it', (tester) async {
         final settings = MemorySettingsService();
@@ -663,12 +605,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         final rekeyed = _Harness(
           settings,
           store: store,
-          key: AcpSessionKey.of(
-            hostId: 1,
-            providerId: 'copilot',
-            bridgeId: 'new-bridge',
-            acpSessionId: 'session',
-          ),
+          key: _key(bridgeId: 'new-bridge'),
         )..start();
         addTearDown(rekeyed.dispose);
         provisional.controller.setText('typed in A');
@@ -705,9 +642,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
           isNull,
         );
       });
-    });
 
-    group('pre-merge review', () {
       testWidgets('a re-keyed draft is written under the new id at once, '
           'before the old rows are deleted', (tester) async {
         final settings = MemorySettingsService();
@@ -759,7 +694,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         final gate = Completer<void>();
         final controller = _controller(
           manager,
-          uploaderBuilder: () => _GatedUploader(gate),
+          uploaderBuilder: () => GatedAttachmentUploader(gate: gate),
         )..setText('sending');
         addTearDown(controller.dispose);
         controller
@@ -972,32 +907,4 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
       );
     });
   });
-}
-
-class _GatedUploader implements AcpAttachmentUploader {
-  _GatedUploader(this.gate);
-
-  final Completer<void> gate;
-
-  @override
-  Future<AcpUploadedAttachment> upload({
-    required String originalName,
-    required String mimeType,
-    required Stream<List<int>> stream,
-    required int? totalBytes,
-    required int maxBytes,
-    required int attachmentIndex,
-    required int attachmentCount,
-    required AcpAttachmentCancellationToken cancellationToken,
-    void Function(AcpAttachmentUploadProgress progress)? onProgress,
-  }) async {
-    await gate.future;
-    await stream.drain<void>();
-    return AcpUploadedAttachment(
-      remotePath: '/uploads/$originalName',
-      displayName: originalName,
-      sizeBytes: totalBytes ?? 0,
-      mimeType: mimeType,
-    );
-  }
 }

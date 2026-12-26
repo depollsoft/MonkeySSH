@@ -4,6 +4,8 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/acp_launch_profile_service.dart';
 import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 
+import '../../helpers/view_size.dart';
+
 void registerAcpLaunchProfilePickerTests() {
   group('acp_launch_profile_picker', () {
     test('recognises a Windows executable path with backslashes', () {
@@ -36,91 +38,53 @@ void registerAcpLaunchProfilePickerTests() {
     });
 
     test('native ACP uses the shared profile and YOLO argument plan', () {
-      final hermes = applyAcpAgentLaunchSettings(
-        provider: acpHermesProvider,
-        command: AcpLaunchCommand(
-          executable: '/Users/demo/bin/hermes',
-          arguments: const ['--profile', 'work', 'acp'],
+      for (final (provider, arguments, expected) in [
+        (
+          acpHermesProvider,
+          ['--profile', 'work', 'acp'],
+          ['--profile', 'work', '--yolo', 'acp'],
         ),
-        startInYoloMode: true,
-      );
-      expect(hermes.arguments, ['--profile', 'work', '--yolo', 'acp']);
-      expect(
-        isApprovedAcpBuiltinLaunchOverride(acpHermesProvider, hermes),
-        isTrue,
-      );
-
-      final antigravity = applyAcpAgentLaunchSettings(
-        provider: acpAntigravityProvider,
-        command: AcpLaunchCommand(
-          executable: '/bin/agy',
-          arguments: const ['acp'],
+        (
+          acpAntigravityProvider,
+          ['acp'],
+          ['--dangerously-skip-permissions', 'acp'],
         ),
-        startInYoloMode: true,
-      );
-      expect(antigravity.argv, [
-        '/bin/agy',
-        '--dangerously-skip-permissions',
-        'acp',
-      ]);
-      expect(
-        isApprovedAcpBuiltinLaunchOverride(acpAntigravityProvider, antigravity),
-        isTrue,
-      );
-
-      final cursor = applyAcpAgentLaunchSettings(
-        provider: acpCursorAgentProvider,
-        command: AcpLaunchCommand(
-          executable: '/Users/demo/bin/cursor-agent',
-          arguments: const ['acp'],
+        (acpCursorAgentProvider, ['acp'], ['--force', 'acp']),
+        (
+          acpCopilotCliProvider,
+          acpCopilotCliProvider.launchCommand.arguments,
+          ['--yolo', ...acpCopilotCliProvider.launchCommand.arguments],
         ),
-        startInYoloMode: true,
-      );
-      expect(cursor.arguments, ['--force', 'acp']);
-      expect(
-        isApprovedAcpBuiltinLaunchOverride(acpCursorAgentProvider, cursor),
-        isTrue,
-      );
-
-      final copilot = applyAcpAgentLaunchSettings(
-        provider: acpCopilotCliProvider,
-        command: AcpLaunchCommand(
-          executable: '/Users/demo/bin/copilot',
-          arguments: acpCopilotCliProvider.launchCommand.arguments,
+        (
+          acpGrokBuildProvider,
+          acpGrokBuildProvider.launchCommand.arguments,
+          ['--yolo', 'agent', 'stdio'],
         ),
-        startInYoloMode: true,
-      );
-      expect(copilot.arguments.first, '--yolo');
-      expect(
-        isApprovedAcpBuiltinLaunchOverride(acpCopilotCliProvider, copilot),
-        isTrue,
-      );
-
-      final grok = applyAcpAgentLaunchSettings(
-        provider: acpGrokBuildProvider,
-        command: AcpLaunchCommand(
-          executable: '/Users/demo/bin/grok',
-          arguments: acpGrokBuildProvider.launchCommand.arguments,
+        // OpenCode 2 rejects `--auto` ahead of `acp`; native YOLO comes from
+        // the client auto-approving permission requests instead.
+        (
+          acpOpenCodeProvider,
+          acpOpenCodeProvider.launchCommand.arguments,
+          ['acp'],
         ),
-        startInYoloMode: true,
-      );
-      expect(grok.arguments, ['--yolo', 'agent', 'stdio']);
-
-      // OpenCode 2 rejects `--auto` ahead of `acp`; native YOLO comes from
-      // the client auto-approving permission requests instead.
-      final openCode = applyAcpAgentLaunchSettings(
-        provider: acpOpenCodeProvider,
-        command: AcpLaunchCommand(
-          executable: '/Users/demo/.nvm/bin/opencode',
-          arguments: acpOpenCodeProvider.launchCommand.arguments,
-        ),
-        startInYoloMode: true,
-      );
-      expect(openCode.arguments, ['acp']);
-      expect(
-        isApprovedAcpBuiltinLaunchOverride(acpOpenCodeProvider, openCode),
-        isTrue,
-      );
+      ]) {
+        final executable =
+            '/Users/demo/bin/${provider.launchCommand.executable}';
+        final launch = applyAcpAgentLaunchSettings(
+          provider: provider,
+          command: AcpLaunchCommand(
+            executable: executable,
+            arguments: arguments,
+          ),
+          startInYoloMode: true,
+        );
+        expect(launch.argv, [executable, ...expected], reason: provider.id);
+        expect(
+          isApprovedAcpBuiltinLaunchOverride(provider, launch),
+          isTrue,
+          reason: provider.id,
+        );
+      }
       expect(
         isApprovedAcpBuiltinLaunchOverride(
           acpOpenCodeProvider,
@@ -130,10 +94,6 @@ void registerAcpLaunchProfilePickerTests() {
           ),
         ),
         isFalse,
-      );
-      expect(
-        isApprovedAcpBuiltinLaunchOverride(acpGrokBuildProvider, grok),
-        isTrue,
       );
 
       for (final provider in [
@@ -225,10 +185,7 @@ void registerAcpLaunchProfilePickerTests() {
     testWidgets('profile picker scrolls long names on a compact phone', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(320, 480);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      useViewSize(tester, const Size(320, 480));
       final profiles = List.generate(
         30,
         (index) => AcpLaunchProfile(

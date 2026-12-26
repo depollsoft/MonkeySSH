@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 
 import 'package:drift/native.dart';
@@ -13,7 +11,6 @@ import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
-/// Registers tests from secure_transfer_custom_agents_test.dart.
 void registerDomainServicesSecureTransferCustomAgentsTests() {
   group('secure_transfer_custom_agents', () {
     late AppDatabase db;

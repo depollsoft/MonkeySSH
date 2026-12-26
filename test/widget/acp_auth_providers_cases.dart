@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:typed_data';
 
@@ -33,12 +31,11 @@ import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_model_providers_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_sign_in_terminal.dart';
 
+import '../helpers/app_lifecycle.dart';
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
-
-class _MockSshService extends Mock implements SshService {}
 
 class _MockLaunchPreferences extends Mock
     implements HostCliLaunchPreferencesService {}
@@ -82,7 +79,7 @@ List<Override> _overrides(
   SshService? sshService,
   List<Override> extraOverrides = const <Override>[],
 }) {
-  final ssh = sshService ?? _MockSshService();
+  final ssh = sshService ?? MockSshService();
   if (sshService == null) {
     when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
   }
@@ -403,18 +400,8 @@ void registerWidgetAcpAuthProvidersTests() {
         };
         await _pumpChat(tester, manager);
 
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.inactive,
-        );
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.inactive,
-        );
-        tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        );
+        sendToBackground(tester);
+        returnToForeground(tester);
         await tester.pumpAndSettle();
 
         expect(manager.refreshedAuthKeys, [key.value]);
@@ -704,7 +691,7 @@ void registerWidgetAcpAuthProvidersTests() {
         registerFallbackValue(const SSHPtyConfig());
         registerFallbackValue(Uint8List(0));
         final key = fakeAcpKey();
-        final ssh = _MockSshService();
+        final ssh = MockSshService();
         final sshSession = MockSshSession();
         final channel = MockSSHSession();
         final stdout = StreamController<Uint8List>.broadcast();

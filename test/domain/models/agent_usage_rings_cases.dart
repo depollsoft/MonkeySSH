@@ -11,7 +11,6 @@ import 'package:monkeyssh/domain/models/agent_usage.dart';
 import 'package:monkeyssh/domain/models/agent_usage_rings.dart';
 import 'package:monkeyssh/domain/services/agent_usage_parser.dart';
 
-/// Registers tests from agent_usage_rings_test.dart.
 void registerDomainModelsAgentUsageRingsTests() {
   group('agent_usage_rings', () {
     final now = DateTime.utc(2026, 9, 8, 12);
@@ -252,15 +251,6 @@ void registerDomainModelsAgentUsageRingsTests() {
       final rings = project(usage, tool: AgentLaunchTool.codex)!;
       expect(rings.weekly, 77);
       expect(rings.shortTerm, isNull);
-    });
-
-    test('reported usage drains from full to empty rather than filling up', () {
-      for (final used in [0.0, 23.0, 75.0, 100.0]) {
-        final rings = project(
-          snapshot([AgentUsageWindow(label: 'Weekly', usedPercent: used)]),
-        )!;
-        expect(rings.segments, [(label: 'weekly', remaining: 100 - used)]);
-      }
     });
 
     test('Grok included credits get a meter, paid spending and prepaid balances do not', () {

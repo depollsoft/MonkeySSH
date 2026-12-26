@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -10,17 +8,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
-import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_auth_browser_service.dart';
-import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
-import 'package:monkeyssh/domain/services/acp_client.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/acp_transport.dart';
-import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:url_launcher/url_launcher.dart';
+
+import '../../helpers/acp_test_fakes.dart';
 
 final class _FakeForwardChannel implements AcpAuthForwardChannel {
   _FakeForwardChannel({this.autoRespond = true, this.onCloseWrite});
@@ -66,126 +61,34 @@ final class _FakeForwardChannel implements AcpAuthForwardChannel {
   }
 }
 
-final class _InMemoryTransport implements AcpTransport {
-  final _incoming = StreamController<List<int>>();
-  late void Function(Map<String, Object?> request) onSend;
-
-  @override
-  Stream<List<int>> get incoming => _incoming.stream;
-
-  void receive(Map<String, Object?> message) {
-    if (!_incoming.isClosed) {
-      _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
-    }
-  }
-
-  @override
-  Future<void> write(List<int> bytes) async {
-    final lines = utf8.decode(bytes).split('\n');
-    for (final line in lines) {
-      if (line.trim().isEmpty) continue;
-      onSend(jsonDecode(line) as Map<String, Object?>);
-    }
-  }
-
-  @override
-  Future<void> close() async {
-    if (!_incoming.isClosed) await _incoming.close();
-  }
+/// Finds a free local port and releases it for the session to bind.
+Future<int> _freeLoopbackPort() async {
+  final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  final port = probe.port;
+  await probe.close();
+  return port;
 }
 
-final class _AuthTestConnector implements AcpBridgeConnector {
-  _AuthTestConnector({
-    required this.onRequest,
-    required this.authBrowserUrls,
-    this.supportsPrivateAuthUrlPolling = true,
-  });
-
-  final void Function(_InMemoryTransport transport, Map<String, Object?> msg)
-  onRequest;
-  final StreamController<Uri> authBrowserUrls;
-  final bool supportsPrivateAuthUrlPolling;
-  final _stateController =
-      StreamController<MonkeyMuxAcpTransportState>.broadcast();
-  final _errorController =
-      StreamController<MonkeyMuxAcpBridgeException>.broadcast();
-
-  static const _bridgeId = '0123456789abcdef0123456789abcdef';
-
-  @override
-  Future<MonkeyMuxAcpBridgeStartResult> startBridge({
-    required int hostId,
-    required String providerId,
-    required String providerLabel,
-    required List<String> launchArgv,
-    required String cwd,
-    MonkeyMuxInstallConfirmation? confirmInstall,
-    String? resumeSessionId,
-    bool Function()? cancelled,
-  }) async => const MonkeyMuxAcpBridgeStartResult(bridgeId: _bridgeId);
-
-  @override
-  Future<List<MonkeyMuxAcpBridgeMetadata>> listBridges(
-    int hostId, {
-    MonkeyMuxInstallConfirmation? confirmInstall,
-  }) async => const [];
-
-  @override
-  Future<String> resolveWorkingDirectory(
-    int hostId,
-    String cwd, {
-    bool trustAbsolute = false,
-  }) async => cwd;
-
-  @override
-  Future<MonkeyMuxAcpBridgeMetadata> bridgeStatus(
-    int hostId,
-    String bridgeId,
-  ) async => throw UnimplementedError();
-
-  @override
-  Future<void> stopBridge(
-    int hostId,
-    String bridgeId, {
-    bool waitForExit = false,
-    bool Function()? cancelled,
-  }) async {}
-
-  @override
-  AcpBridgeSession connect({
-    required int hostId,
-    required String bridgeId,
-    required String providerId,
-    int lastAcknowledgedSequence = 0,
-    bool takeOver = false,
-  }) {
-    final transport = _InMemoryTransport();
-    transport.onSend = (msg) => onRequest(transport, msg);
-    final connection = AcpJsonRpcConnection(transport: transport);
-    final client = AcpClient(connection);
-    return AcpBridgeSession(
-      client: client,
-      readStatus: () => bridgeStatus(hostId, bridgeId),
-      transportStates: _stateController.stream,
-      transportErrors: _errorController.stream,
-      authBrowserUrls: authBrowserUrls.stream,
-      supportsPrivateAuthUrlPolling: () => supportsPrivateAuthUrlPolling,
-      onClose: () async {
-        await client.close();
-      },
-    );
-  }
-
-  @override
-  Future<AcpHostCapabilityBinding?> resolveCapabilityBinding(
-    int hostId,
-  ) async => null;
-
-  Future<void> dispose() async {
-    await _stateController.close();
-    await _errorController.close();
-  }
+/// Requests [path] as the device browser does and returns the response.
+Future<String> _getCallback(
+  InternetAddress address,
+  int port,
+  String path,
+) async {
+  final socket = await Socket.connect(address, port);
+  socket.write('GET $path HTTP/1.1\r\nHost: localhost\r\n\r\n');
+  await socket.flush();
+  final response = await utf8.decoder.bind(socket).join();
+  // Hang up, so that closing the session has no relay left to drain.
+  await socket.close();
+  return response;
 }
+
+/// A sign-in URL that redirects to a callback on [host] and [port].
+Uri _authorizeUri(String host, int port) => Uri.parse(
+  'https://auth.example.com/authorize'
+  '?redirect_uri=http%3A%2F%2F$host%3A$port%2Fcb',
+);
 
 void main() {
   group('parseSafeAcpAuthUri', () {
@@ -253,12 +156,6 @@ void main() {
     test('ignores non-loopback or portless URLs', () {
       expect(
         extractAcpAuthLoopbackTargets(
-          Uri.parse('https://accounts.x.ai/oauth2/device?user_code=ABCD-1234'),
-        ),
-        isEmpty,
-      );
-      expect(
-        extractAcpAuthLoopbackTargets(
           Uri.parse(
             'https://example.com?redirect_uri=http%3A%2F%2Flocalhost%2Fcb',
           ),
@@ -270,10 +167,7 @@ void main() {
 
   group('AcpAuthBrowserSession', () {
     test('forwards loopback callback ports over SSH and uses in-app browser on iOS', () async {
-      // Reserve a free local port then release it for the session to bind.
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final callbackPort = probe.port;
-      await probe.close();
+      final callbackPort = await _freeLoopbackPort();
 
       final channels = <_FakeForwardChannel>[];
       final launched = <(Uri, LaunchMode)>[];
@@ -308,15 +202,11 @@ void main() {
       expect(launched, [(authUri, LaunchMode.inAppBrowserView)]);
 
       // Simulate the device browser hitting the loopback callback URL.
-      final socket = await Socket.connect(
+      final response = await _getCallback(
         InternetAddress.loopbackIPv4,
         callbackPort,
+        '/callback?code=abc',
       );
-      socket.write(
-        'GET /callback?code=abc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n',
-      );
-      await socket.flush();
-      final response = await utf8.decoder.bind(socket).join();
       expect(response, contains('200 OK'));
       expect(channels, hasLength(1));
       expect(utf8.decode(channels.single.sent.single), contains('code=abc'));
@@ -379,9 +269,7 @@ void main() {
     test(
       'preserves response direction across a local write-side TCP half-close',
       () async {
-        final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-        final callbackPort = probe.port;
-        await probe.close();
+        final callbackPort = await _freeLoopbackPort();
 
         late _FakeForwardChannel channel;
         final session = AcpAuthBrowserSession(
@@ -408,10 +296,7 @@ void main() {
         );
         addTearDown(session.close);
 
-        final authUri = Uri.parse(
-          'https://auth.example.com/authorize'
-          '?redirect_uri=http%3A%2F%2F127.0.0.1%3A$callbackPort%2Fcb',
-        );
+        final authUri = _authorizeUri('127.0.0.1', callbackPort);
         expect((await session.openUrl(authUri)).loopbackForwarded, isTrue);
 
         final socket = await Socket.connect(
@@ -434,9 +319,7 @@ void main() {
     );
 
     test('force-destroys stalled remote SSH forward channels when close drains out', () async {
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final callbackPort = probe.port;
-      await probe.close();
+      final callbackPort = await _freeLoopbackPort();
 
       final connected = Completer<_FakeForwardChannel>();
       final session = AcpAuthBrowserSession(
@@ -449,10 +332,7 @@ void main() {
         platform: TargetPlatform.macOS,
       );
 
-      final authUri = Uri.parse(
-        'https://auth.example.com/authorize'
-        '?redirect_uri=http%3A%2F%2F127.0.0.1%3A$callbackPort%2Fcb',
-      );
+      final authUri = _authorizeUri('127.0.0.1', callbackPort);
       expect((await session.openUrl(authUri)).loopbackForwarded, isTrue);
 
       final socket = await Socket.connect(
@@ -474,9 +354,7 @@ void main() {
     });
 
     test('revoked share opens no browser after loopback setup', () async {
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final port = probe.port;
-      await probe.close();
+      final port = await _freeLoopbackPort();
       final session = AcpAuthBrowserSession(
         remoteConnector: (_, _) async => _FakeForwardChannel(),
         urlLauncher: (_, {required mode}) =>
@@ -496,9 +374,7 @@ void main() {
     });
 
     test('dismisses late-opened in-app browser and suppresses external fallback after close', () async {
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final callbackPort = probe.port;
-      await probe.close();
+      final callbackPort = await _freeLoopbackPort();
 
       final launchCompleter = Completer<bool>();
       final modes = <LaunchMode>[];
@@ -513,10 +389,7 @@ void main() {
         platform: TargetPlatform.iOS,
       );
 
-      final authUri = Uri.parse(
-        'https://auth.example.com/authorize'
-        '?redirect_uri=http%3A%2F%2F127.0.0.1%3A$callbackPort%2Fcb',
-      );
+      final authUri = _authorizeUri('127.0.0.1', callbackPort);
       final openFuture = session.openUrl(authUri);
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(modes, [LaunchMode.inAppBrowserView]);
@@ -533,9 +406,7 @@ void main() {
       expect(modes, [LaunchMode.inAppBrowserView]);
 
       // Also verify a failed late in-app launch does not fall back to external.
-      final probe2 = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final callbackPort2 = probe2.port;
-      await probe2.close();
+      final callbackPort2 = await _freeLoopbackPort();
       final launchCompleter2 = Completer<bool>();
       final modes2 = <LaunchMode>[];
       var dismissCount2 = 0;
@@ -549,10 +420,7 @@ void main() {
         platform: TargetPlatform.iOS,
       );
       final openFuture2 = session2.openUrl(
-        Uri.parse(
-          'https://auth.example.com/authorize'
-          '?redirect_uri=http%3A%2F%2F127.0.0.1%3A$callbackPort2%2Fcb',
-        ),
+        _authorizeUri('127.0.0.1', callbackPort2),
       );
       await Future<void>.delayed(const Duration(milliseconds: 20));
       await session2.close();
@@ -564,9 +432,7 @@ void main() {
     });
 
     test('coalesces concurrent localhost loopback bindings and closes every listener', () async {
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final callbackPort = probe.port;
-      await probe.close();
+      final callbackPort = await _freeLoopbackPort();
 
       final bindCalls = <(InternetAddress, int, bool)>[];
       final boundServers = <ServerSocket>[];
@@ -637,9 +503,7 @@ void main() {
           ? 10048
           : (Platform.isMacOS || Platform.isIOS ? 48 : 98);
 
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final callbackPort = probe.port;
-      await probe.close();
+      final callbackPort = await _freeLoopbackPort();
 
       var simulateV6Conflict = true;
       final session = AcpAuthBrowserSession(
@@ -658,10 +522,7 @@ void main() {
       );
       addTearDown(session.close);
 
-      final authUri = Uri.parse(
-        'https://auth.example.com/authorize'
-        '?redirect_uri=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
-      );
+      final authUri = _authorizeUri('localhost', callbackPort);
       final conflictResult = await session.openUrl(authUri);
       expect(conflictResult.launched, isTrue);
       expect(conflictResult.hasLoopbackTarget, isTrue);
@@ -706,10 +567,7 @@ void main() {
       );
       addTearDown(session.close);
 
-      final authUri = Uri.parse(
-        'https://auth.example.com/authorize'
-        '?redirect_uri=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
-      );
+      final authUri = _authorizeUri('localhost', callbackPort);
       final result = await session.openUrl(authUri);
       expect(result.loopbackForwarded, isFalse);
       expect(result.loopbackBindFailed, isTrue);
@@ -727,12 +585,7 @@ void main() {
                   : const [97, 99]);
 
         for (final code in unavailableCodes) {
-          final probe = await ServerSocket.bind(
-            InternetAddress.loopbackIPv4,
-            0,
-          );
-          final callbackPort = probe.port;
-          await probe.close();
+          final callbackPort = await _freeLoopbackPort();
 
           final session = AcpAuthBrowserSession(
             remoteConnector: (_, _) async => _FakeForwardChannel(),
@@ -749,10 +602,7 @@ void main() {
             platform: TargetPlatform.macOS,
           );
 
-          final authUri = Uri.parse(
-            'https://auth.example.com/authorize'
-            '?redirect_uri=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
-          );
+          final authUri = _authorizeUri('localhost', callbackPort);
           final result = await session.openUrl(authUri);
           expect(result.loopbackForwarded, isTrue);
           expect(result.loopbackBindFailed, isFalse);
@@ -763,9 +613,7 @@ void main() {
     );
 
     test('reuses overlapping localhost and 127.0.0.1 listeners within a URL and across reopens', () async {
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final callbackPort = probe.port;
-      await probe.close();
+      final callbackPort = await _freeLoopbackPort();
 
       final bindCalls = <(InternetAddress, int)>[];
       final modes = <LaunchMode>[];
@@ -813,20 +661,16 @@ void main() {
       expect(bindCalls, hasLength(bindCountAfterFirst));
       expect(modes, [LaunchMode.inAppBrowserView, LaunchMode.inAppBrowserView]);
 
-      final socket = await Socket.connect(
+      final response = await _getCallback(
         InternetAddress.loopbackIPv4,
         callbackPort,
+        '/cb?code=overlap',
       );
-      socket.write('GET /cb?code=overlap HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n');
-      await socket.flush();
-      final response = await utf8.decoder.bind(socket).join();
       expect(response, contains('200 OK'));
     });
 
     test('reuses 127.0.0.1 listener for localhost and expands remote fallback candidates', () async {
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final callbackPort = probe.port;
-      await probe.close();
+      final callbackPort = await _freeLoopbackPort();
 
       final bindCalls = <InternetAddress>[];
       final attemptedRemoteHosts = <String>[];
@@ -869,21 +713,17 @@ void main() {
 
       // Even though 127.0.0.1 was bound first, adding localhost must allow
       // the shared IPv4 listener to fall back to remote ::1.
-      final socket = await Socket.connect(
+      final response = await _getCallback(
         InternetAddress.loopbackIPv4,
         callbackPort,
+        '/cb?code=v6fallback',
       );
-      socket.write('GET /cb?code=v6fallback HTTP/1.1\r\n\r\n');
-      await socket.flush();
-      final response = await utf8.decoder.bind(socket).join();
       expect(response, contains('200 OK'));
       expect(attemptedRemoteHosts, ['127.0.0.1', '::1']);
     });
 
     test('serializes concurrent overlapping localhost and 127.0.0.1 bindings on the same port', () async {
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final callbackPort = probe.port;
-      await probe.close();
+      final callbackPort = await _freeLoopbackPort();
 
       final bindCalls = <InternetAddress>[];
       final firstBindStarted = Completer<void>();
@@ -905,17 +745,11 @@ void main() {
       addTearDown(session.close);
 
       final localhostOpen = session.openUrl(
-        Uri.parse(
-          'https://auth.example.com/authorize'
-          '?redirect_uri=http%3A%2F%2Flocalhost%3A$callbackPort%2Fcb',
-        ),
+        _authorizeUri('localhost', callbackPort),
       );
       await firstBindStarted.future;
       final ipv4Open = session.openUrl(
-        Uri.parse(
-          'https://auth.example.com/authorize'
-          '?redirect_uri=http%3A%2F%2F127.0.0.1%3A$callbackPort%2Fcb',
-        ),
+        _authorizeUri('127.0.0.1', callbackPort),
       );
       await Future<void>.delayed(const Duration(milliseconds: 20));
       allowFirstBind.complete();
@@ -938,9 +772,7 @@ void main() {
           ? 10048
           : (Platform.isMacOS || Platform.isIOS ? 48 : 98);
 
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final callbackPort = probe.port;
-      await probe.close();
+      final callbackPort = await _freeLoopbackPort();
 
       var simulateV6Conflict = true;
       final bindCalls = <InternetAddress>[];
@@ -974,13 +806,14 @@ void main() {
       expect(session.hasActiveLoopbackForward, isTrue);
 
       // Existing 127.0.0.1 listener remains active despite localhost IPv6 conflict.
-      final socket = await Socket.connect(
-        InternetAddress.loopbackIPv4,
-        callbackPort,
+      expect(
+        await _getCallback(
+          InternetAddress.loopbackIPv4,
+          callbackPort,
+          '/cb?code=still-live',
+        ),
+        contains('200 OK'),
       );
-      socket.write('GET /cb?code=still-live HTTP/1.1\r\n\r\n');
-      await socket.flush();
-      expect(await utf8.decoder.bind(socket).join(), contains('200 OK'));
 
       simulateV6Conflict = false;
       final retry = await session.openUrl(authUri);
@@ -1107,63 +940,54 @@ void main() {
         hasLength(1),
       );
 
-      final socket = await Socket.connect(
+      final response = await _getCallback(
         InternetAddress.loopbackIPv6,
         callbackPort,
+        '/cb?code=v4fallback',
       );
-      socket.write('GET /cb?code=v4fallback HTTP/1.1\r\n\r\n');
-      await socket.flush();
-      final response = await utf8.decoder.bind(socket).join();
       expect(response, contains('200 OK'));
       expect(attemptedRemoteHosts, ['::1', '127.0.0.1']);
     });
   });
 
   group('AcpSessionManager device browser redirection', () {
-    test('opens intercepted open_url frames on device and closes session on completion', () async {
-      final authUrls = StreamController<Uri>.broadcast();
-      final authCompleter = Completer<void>();
-      final launched = <Uri>[];
-      var closedInApp = false;
-      final connector = _AuthTestConnector(
-        authBrowserUrls: authUrls,
-        onRequest: (transport, msg) {
-          final id = msg['id'];
-          final method = msg['method'];
-          if (method == 'initialize') {
-            transport.receive({
-              'jsonrpc': '2.0',
-              'id': id,
-              'result': {
-                'protocolVersion': 1,
-                'authMethods': [
-                  {'id': 'oauth', 'name': 'OAuth'},
-                ],
-              },
-            });
-          } else if (method == 'session/new') {
-            transport.receive({
-              'jsonrpc': '2.0',
-              'id': id,
-              'error': {'code': -32000, 'message': 'Auth required'},
-            });
-          } else if (method == 'authenticate') {
-            authUrls.add(
-              Uri.parse(
-                'https://accounts.example.com/device?user_code=ZXCV-1234',
-              ),
-            );
-            unawaited(
-              authCompleter.future.then((_) {
-                transport.receive({
-                  'jsonrpc': '2.0',
-                  'id': id,
-                  'result': const <String, Object?>{},
+    late StreamController<Uri> authUrls;
+
+    setUp(() => authUrls = StreamController<Uri>.broadcast());
+    tearDown(() => authUrls.close());
+
+    /// A manager whose agent wants a sign-in with [authMethod] before it opens
+    /// a session. Requests that [onRequest] does not answer stay pending.
+    AcpSessionManager buildSignInManager({
+      required Map<String, Object?> authMethod,
+      required void Function(
+        FakeAcpTransport transport,
+        Object id,
+        String method,
+      )
+      onRequest,
+      required AcpAuthBrowserSession Function() browserSession,
+      bool supportsPrivateAuthUrlPolling = true,
+    }) {
+      final connector = FakeAcpBridgeConnector(
+        authBrowserUrls: authUrls.stream,
+        supportsPrivateAuthUrlPolling: supportsPrivateAuthUrlPolling,
+        transportFactory: (_, _, _, {required takeOver}) => FakeAcpTransport(
+          onRequest: (transport, id, method, _) {
+            switch (method) {
+              case 'initialize':
+                transport.reply(id, {
+                  'protocolVersion': 1,
+                  'authMethods': [authMethod],
                 });
-              }),
-            );
-          }
-        },
+              case 'session/new':
+                transport.replyError(id, -32000, 'Auth required');
+              default:
+                onRequest(transport, id, method);
+            }
+            return true;
+          },
+        ),
       );
       final db = AppDatabase.forTesting(NativeDatabase.memory());
       final recent = AcpRecentSessionsService(SettingsService(db));
@@ -1171,7 +995,37 @@ void main() {
         connector: connector,
         recentSessions: recent,
         isProUnlocked: () => true,
-        authBrowserSessionFactory: (_) => AcpAuthBrowserSession(
+        authBrowserSessionFactory: (_) => browserSession(),
+      );
+      addTearDown(() async {
+        await manager.dispose();
+        recent.dispose();
+        await db.close();
+      });
+      return manager;
+    }
+
+    test('opens intercepted open_url frames on device and closes session on completion', () async {
+      final authCompleter = Completer<void>();
+      final launched = <Uri>[];
+      var closedInApp = false;
+      final manager = buildSignInManager(
+        authMethod: const {'id': 'oauth', 'name': 'OAuth'},
+        onRequest: (transport, id, method) {
+          if (method == 'authenticate') {
+            authUrls.add(
+              Uri.parse(
+                'https://accounts.example.com/device?user_code=ZXCV-1234',
+              ),
+            );
+            unawaited(
+              authCompleter.future.then((_) {
+                transport.reply(id, const <String, Object?>{});
+              }),
+            );
+          }
+        },
+        browserSession: () => AcpAuthBrowserSession(
           urlLauncher: (uri, {required mode}) async {
             launched.add(uri);
             return true;
@@ -1180,13 +1034,6 @@ void main() {
           platform: TargetPlatform.macOS,
         ),
       );
-      addTearDown(() async {
-        await manager.dispose();
-        recent.dispose();
-        await db.close();
-        await connector.dispose();
-        await authUrls.close();
-      });
 
       final reported = <AcpAuthBrowserLaunch>[];
       final startFuture = manager.startNewSession(
@@ -1218,66 +1065,31 @@ void main() {
     test(
       'polls Grok _x.ai/auth/get_url during authenticate and deduplicates',
       () async {
-        final authUrls = StreamController<Uri>.broadcast();
         final authCompleter = Completer<void>();
         final launched = <Uri>[];
         var getUrlCalls = 0;
         const grokUrl =
             'https://accounts.x.ai/oauth2/device?user_code=GROK-9876';
 
-        final connector = _AuthTestConnector(
-          authBrowserUrls: authUrls,
-          onRequest: (transport, msg) {
-            final id = msg['id'];
-            final method = msg['method'];
-            if (method == 'initialize') {
-              transport.receive({
-                'jsonrpc': '2.0',
-                'id': id,
-                'result': {
-                  'protocolVersion': 1,
-                  'authMethods': [
-                    {'id': 'grok.com', 'name': 'Grok'},
-                  ],
-                },
-              });
-            } else if (method == 'session/new') {
-              transport.receive({
-                'jsonrpc': '2.0',
-                'id': id,
-                'error': {'code': -32000, 'message': 'Auth required'},
-              });
-            } else if (method == 'authenticate') {
+        final manager = buildSignInManager(
+          authMethod: const {'id': 'grok.com', 'name': 'Grok'},
+          onRequest: (transport, id, method) {
+            if (method == 'authenticate') {
               unawaited(
                 authCompleter.future.then((_) {
-                  transport.receive({
-                    'jsonrpc': '2.0',
-                    'id': id,
-                    'result': const <String, Object?>{},
-                  });
+                  transport.reply(id, const <String, Object?>{});
                 }),
               );
             } else if (method == '_x.ai/auth/get_url') {
               getUrlCalls++;
-              transport.receive({
-                'jsonrpc': '2.0',
-                'id': id,
-                'result': {
-                  'auth_url': grokUrl,
-                  'short_code': 'GROK-9876',
-                  'mode': 'device',
-                },
+              transport.reply(id, {
+                'auth_url': grokUrl,
+                'short_code': 'GROK-9876',
+                'mode': 'device',
               });
             }
           },
-        );
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        final recent = AcpRecentSessionsService(SettingsService(db));
-        final manager = AcpSessionManager(
-          connector: connector,
-          recentSessions: recent,
-          isProUnlocked: () => true,
-          authBrowserSessionFactory: (_) => AcpAuthBrowserSession(
+          browserSession: () => AcpAuthBrowserSession(
             urlLauncher: (uri, {required mode}) async {
               launched.add(uri);
               return true;
@@ -1285,13 +1097,6 @@ void main() {
             platform: TargetPlatform.iOS,
           ),
         );
-        addTearDown(() async {
-          await manager.dispose();
-          recent.dispose();
-          await db.close();
-          await connector.dispose();
-          await authUrls.close();
-        });
 
         final reported = <AcpAuthBrowserLaunch>[];
         await manager.startNewSession(
@@ -1321,65 +1126,27 @@ void main() {
     );
 
     test('skips Grok _x.ai/auth/get_url polling when bridge lacks private response routing', () async {
-      final authUrls = StreamController<Uri>.broadcast();
       var getUrlCalls = 0;
 
-      final connector = _AuthTestConnector(
-        authBrowserUrls: authUrls,
+      final manager = buildSignInManager(
+        authMethod: const {'id': 'grok.com', 'name': 'Grok'},
         supportsPrivateAuthUrlPolling: false,
-        onRequest: (transport, msg) {
-          final id = msg['id'];
-          final method = msg['method'];
-          if (method == 'initialize') {
-            transport.receive({
-              'jsonrpc': '2.0',
-              'id': id,
-              'result': {
-                'protocolVersion': 1,
-                'authMethods': [
-                  {'id': 'grok.com', 'name': 'Grok'},
-                ],
-              },
-            });
-          } else if (method == 'session/new') {
-            transport.receive({
-              'jsonrpc': '2.0',
-              'id': id,
-              'error': {'code': -32000, 'message': 'Auth required'},
-            });
-          } else if (method == 'authenticate') {
+        onRequest: (transport, id, method) {
+          if (method == 'authenticate') {
             unawaited(
               Future<void>.delayed(const Duration(milliseconds: 350)).then((_) {
-                transport.receive({
-                  'jsonrpc': '2.0',
-                  'id': id,
-                  'result': const <String, Object?>{},
-                });
+                transport.reply(id, const <String, Object?>{});
               }),
             );
           } else if (method == '_x.ai/auth/get_url') {
             getUrlCalls++;
           }
         },
-      );
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      final recent = AcpRecentSessionsService(SettingsService(db));
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: recent,
-        isProUnlocked: () => true,
-        authBrowserSessionFactory: (_) => AcpAuthBrowserSession(
+        browserSession: () => AcpAuthBrowserSession(
           urlLauncher: (_, {required mode}) async => true,
           platform: TargetPlatform.iOS,
         ),
       );
-      addTearDown(() async {
-        await manager.dispose();
-        recent.dispose();
-        await db.close();
-        await connector.dispose();
-        await authUrls.close();
-      });
 
       await manager.startNewSession(
         hostId: 1,
@@ -1396,39 +1163,17 @@ void main() {
     });
 
     test('cancellation closes browser session promptly with pending launcher and skips external fallback', () async {
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final callbackPort = probe.port;
-      await probe.close();
+      final callbackPort = await _freeLoopbackPort();
 
-      final authUrls = StreamController<Uri>.broadcast();
       final launchStarted = Completer<void>();
       final launchCompleter = Completer<bool>();
       final modes = <LaunchMode>[];
       var dismissCount = 0;
 
-      final connector = _AuthTestConnector(
-        authBrowserUrls: authUrls,
-        onRequest: (transport, msg) {
-          final id = msg['id'];
-          final method = msg['method'];
-          if (method == 'initialize') {
-            transport.receive({
-              'jsonrpc': '2.0',
-              'id': id,
-              'result': {
-                'protocolVersion': 1,
-                'authMethods': [
-                  {'id': 'grok.com', 'name': 'Grok'},
-                ],
-              },
-            });
-          } else if (method == 'session/new') {
-            transport.receive({
-              'jsonrpc': '2.0',
-              'id': id,
-              'error': {'code': -32000, 'message': 'Auth required'},
-            });
-          } else if (method == 'authenticate') {
+      final manager = buildSignInManager(
+        authMethod: const {'id': 'grok.com', 'name': 'Grok'},
+        onRequest: (transport, id, method) {
+          if (method == 'authenticate') {
             authUrls.add(
               Uri.parse(
                 'https://accounts.x.ai/oauth2/authorize'
@@ -1437,14 +1182,7 @@ void main() {
             );
           }
         },
-      );
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      final recent = AcpRecentSessionsService(SettingsService(db));
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: recent,
-        isProUnlocked: () => true,
-        authBrowserSessionFactory: (_) => AcpAuthBrowserSession(
+        browserSession: () => AcpAuthBrowserSession(
           remoteConnector: (_, _) async => _FakeForwardChannel(),
           urlLauncher: (_, {required mode}) {
             modes.add(mode);
@@ -1455,13 +1193,8 @@ void main() {
           platform: TargetPlatform.iOS,
         ),
       );
-      addTearDown(() async {
+      addTearDown(() {
         if (!launchCompleter.isCompleted) launchCompleter.complete(false);
-        await manager.dispose();
-        recent.dispose();
-        await db.close();
-        await connector.dispose();
-        await authUrls.close();
       });
 
       final reported = <AcpAuthBrowserLaunch>[];

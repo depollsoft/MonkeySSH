@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:typed_data';
 
@@ -15,55 +13,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 
 import 'mocks.dart';
-
-class TestActiveSessionsNotifier extends ActiveSessionsNotifier {
-  TestActiveSessionsNotifier(this.session);
-
-  final SshSession session;
-
-  @override
-  Map<int, SshConnectionState> build() => <int, SshConnectionState>{
-    session.connectionId: SshConnectionState.connected,
-  };
-
-  @override
-  ConnectionAttemptStatus? getConnectionAttempt(int hostId) => null;
-
-  @override
-  List<int> getConnectionsForHost(int hostId) =>
-      hostId == session.hostId ? <int>[session.connectionId] : const <int>[];
-
-  @override
-  ActiveConnection? getActiveConnection(int connectionId) => null;
-
-  @override
-  SshSession? getSession(int connectionId) =>
-      connectionId == session.connectionId ? session : null;
-
-  @override
-  Future<void> syncBackgroundStatus() async {}
-}
-
-Host buildSelectionTestHost({required int id}) => Host(
-  id: id,
-  label: 'Terminal selection test host',
-  hostname: 'terminal.example.com',
-  port: 22,
-  username: 'root',
-  isFavorite: false,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
-  sortOrder: 0,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
-);
+import 'test_fixtures.dart' show TestActiveSessionsNotifier, testHost;
 
 class TerminalSessionFixture {
   TerminalSessionFixture({
@@ -76,7 +26,11 @@ class TerminalSessionFixture {
     final hostRepository = MockHostRepository();
     final sshClient = MockSshClient();
     final shellChannel = MockSSHSession();
-    final host = buildSelectionTestHost(id: hostId);
+    final host = testHost(
+      id: hostId,
+      label: 'Terminal selection test host',
+      hostname: 'terminal.example.com',
+    );
     final shellDoneCompleter = Completer<void>();
     final shellStdoutController = stdout == null
         ? StreamController<Uint8List>.broadcast()
@@ -112,7 +66,7 @@ class TerminalSessionFixture {
         hostRepositoryProvider.overrideWithValue(hostRepository),
         sharedClipboardProvider.overrideWith((ref) async => false),
         activeSessionsProvider.overrideWith(
-          () => TestActiveSessionsNotifier(session),
+          () => TestActiveSessionsNotifier(sessions: [session]),
         ),
       ],
     );

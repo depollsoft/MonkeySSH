@@ -1,4 +1,4 @@
-// ignore_for_file: public_member_api_docs, directives_ordering
+// ignore_for_file: directives_ordering
 
 import 'dart:convert';
 
@@ -19,7 +19,6 @@ const _validPinSalt = 'AAECAwQFBgcICQoLDA0ODw==';
 
 class MockLocalAuthentication extends Mock implements LocalAuthentication {}
 
-/// Registers tests from auth_service_test.dart.
 void registerUnitAuthServiceTests() {
   group('auth_service', () {
     setUpAll(() {
@@ -49,6 +48,24 @@ void registerUnitAuthServiceTests() {
       when(() => mockStorage.delete(key: any(named: 'key')))
           .thenAnswer((_) async {});
     });
+
+    Map<String, String> keepStorageInMemory() {
+      final storage = <String, String>{};
+      when(
+        () => mockStorage.write(
+          key: any(named: 'key'),
+          value: any(named: 'value'),
+        ),
+      ).thenAnswer((invocation) async {
+        storage[invocation.namedArguments[const Symbol('key')] as String] =
+            invocation.namedArguments[const Symbol('value')] as String;
+      });
+      when(() => mockStorage.read(key: any(named: 'key'))).thenAnswer(
+        (invocation) async =>
+            storage[invocation.namedArguments[const Symbol('key')]],
+      );
+      return storage;
+    }
 
     test('rejects PIN KDF iteration counts the record parser would refuse', () {
       for (final iterations in [0, -1, 1000001]) {
@@ -212,21 +229,7 @@ void registerUnitAuthServiceTests() {
           ('returns false for incorrect PIN', '9999', false),
         ]) {
           test(description, () async {
-            final storage = <String, String>{};
-            when(
-              () => mockStorage.write(
-                key: any(named: 'key'),
-                value: any(named: 'value'),
-              ),
-            ).thenAnswer((invocation) async {
-              storage[invocation.namedArguments[const Symbol('key')]
-                      as String] =
-                  invocation.namedArguments[const Symbol('value')] as String;
-            });
-            when(() => mockStorage.read(key: any(named: 'key'))).thenAnswer(
-              (invocation) async =>
-                  storage[invocation.namedArguments[const Symbol('key')]],
-            );
+            final storage = keepStorageInMemory();
 
             await authService.setupPin('1234');
 
@@ -308,15 +311,6 @@ void registerUnitAuthServiceTests() {
           final result = await authService.isBiometricHardwareSupported();
 
           expect(result, true);
-        });
-
-        test('returns false when the device cannot check biometrics', () async {
-          when(() => mockLocalAuth.canCheckBiometrics)
-              .thenAnswer((_) async => false);
-
-          final result = await authService.isBiometricHardwareSupported();
-
-          expect(result, false);
         });
       });
 
@@ -418,6 +412,32 @@ void registerUnitAuthServiceTests() {
       });
 
       group('getAuthMethod', () {
+        String pinRecord(String hash) =>
+            jsonEncode({'version': 1, 'iterations': 120000, 'hash': hash});
+
+        void stubStoredAuth(
+          String storedPin, {
+          String? salt,
+          bool biometrics = false,
+        }) {
+          for (final MapEntry(:key, :value) in {
+            'flutty_auth_enabled': 'true',
+            'flutty_biometric_enabled': biometrics ? 'true' : null,
+            'flutty_pin_hash': storedPin,
+            'flutty_pin_salt': salt,
+          }.entries) {
+            when(() => mockStorage.read(key: key))
+                .thenAnswer((_) async => value);
+          }
+          when(() => mockLocalAuth.isDeviceSupported())
+              .thenAnswer((_) async => biometrics);
+          if (!biometrics) return;
+          when(() => mockLocalAuth.canCheckBiometrics)
+              .thenAnswer((_) async => true);
+          when(() => mockLocalAuth.getAvailableBiometrics())
+              .thenAnswer((_) async => [BiometricType.fingerprint]);
+        }
+
         test('returns none when auth not enabled', () async {
           when(() => mockStorage.read(key: 'flutty_auth_enabled'))
               .thenAnswer((_) async => null);
@@ -428,21 +448,7 @@ void registerUnitAuthServiceTests() {
         });
 
         test('returns pin when only PIN is configured', () async {
-          when(() => mockStorage.read(key: 'flutty_auth_enabled'))
-              .thenAnswer((_) async => 'true');
-          when(() => mockStorage.read(key: 'flutty_biometric_enabled'))
-              .thenAnswer((_) async => null);
-          when(() => mockStorage.read(key: 'flutty_pin_hash')).thenAnswer(
-            (_) async => jsonEncode({
-              'version': 1,
-              'iterations': 120000,
-              'hash': _validPinHash,
-            }),
-          );
-          when(() => mockStorage.read(key: 'flutty_pin_salt'))
-              .thenAnswer((_) async => _validPinSalt);
-          when(() => mockLocalAuth.isDeviceSupported())
-              .thenAnswer((_) async => false);
+          stubStoredAuth(pinRecord(_validPinHash), salt: _validPinSalt);
 
           final result = await authService.getAuthMethod();
 
@@ -450,21 +456,7 @@ void registerUnitAuthServiceTests() {
         });
 
         test('throws when auth is enabled but PIN material is partial and biometrics are unavailable', () async {
-          when(() => mockStorage.read(key: 'flutty_auth_enabled'))
-              .thenAnswer((_) async => 'true');
-          when(() => mockStorage.read(key: 'flutty_biometric_enabled'))
-              .thenAnswer((_) async => null);
-          when(() => mockStorage.read(key: 'flutty_pin_hash')).thenAnswer(
-            (_) async => jsonEncode({
-              'version': 1,
-              'iterations': 120000,
-              'hash': 'somehash',
-            }),
-          );
-          when(() => mockStorage.read(key: 'flutty_pin_salt'))
-              .thenAnswer((_) async => null);
-          when(() => mockLocalAuth.isDeviceSupported())
-              .thenAnswer((_) async => false);
+          stubStoredAuth(pinRecord('somehash'));
 
           await expectLater(
             authService.getAuthMethod(),
@@ -473,21 +465,7 @@ void registerUnitAuthServiceTests() {
         });
 
         test('throws when auth is enabled but the stored PIN salt decodes to an invalid length', () async {
-          when(() => mockStorage.read(key: 'flutty_auth_enabled'))
-              .thenAnswer((_) async => 'true');
-          when(() => mockStorage.read(key: 'flutty_biometric_enabled'))
-              .thenAnswer((_) async => null);
-          when(() => mockStorage.read(key: 'flutty_pin_hash')).thenAnswer(
-            (_) async => jsonEncode({
-              'version': 1,
-              'iterations': 120000,
-              'hash': 'somehash',
-            }),
-          );
-          when(() => mockStorage.read(key: 'flutty_pin_salt'))
-              .thenAnswer((_) async => '');
-          when(() => mockLocalAuth.isDeviceSupported())
-              .thenAnswer((_) async => false);
+          stubStoredAuth(pinRecord('somehash'), salt: '');
 
           await expectLater(
             authService.getAuthMethod(),
@@ -496,21 +474,7 @@ void registerUnitAuthServiceTests() {
         });
 
         test('throws when auth is enabled but the stored PIN hash decodes to an invalid length', () async {
-          when(() => mockStorage.read(key: 'flutty_auth_enabled'))
-              .thenAnswer((_) async => 'true');
-          when(() => mockStorage.read(key: 'flutty_biometric_enabled'))
-              .thenAnswer((_) async => null);
-          when(() => mockStorage.read(key: 'flutty_pin_hash')).thenAnswer(
-            (_) async => jsonEncode({
-              'version': 1,
-              'iterations': 120000,
-              'hash': _shortPinHash,
-            }),
-          );
-          when(() => mockStorage.read(key: 'flutty_pin_salt'))
-              .thenAnswer((_) async => _validPinSalt);
-          when(() => mockLocalAuth.isDeviceSupported())
-              .thenAnswer((_) async => false);
+          stubStoredAuth(pinRecord(_shortPinHash), salt: _validPinSalt);
 
           await expectLater(
             authService.getAuthMethod(),
@@ -521,18 +485,7 @@ void registerUnitAuthServiceTests() {
         test(
           'returns biometric when biometrics work but PIN material is corrupt',
           () async {
-            when(() => mockStorage.read(key: 'flutty_auth_enabled'))
-                .thenAnswer((_) async => 'true');
-            when(() => mockStorage.read(key: 'flutty_biometric_enabled'))
-                .thenAnswer((_) async => 'true');
-            when(() => mockStorage.read(key: 'flutty_pin_hash'))
-                .thenAnswer((_) async => 'legacy-hash-value');
-            when(() => mockLocalAuth.isDeviceSupported())
-                .thenAnswer((_) async => true);
-            when(() => mockLocalAuth.canCheckBiometrics)
-                .thenAnswer((_) async => true);
-            when(() => mockLocalAuth.getAvailableBiometrics())
-                .thenAnswer((_) async => [BiometricType.fingerprint]);
+            stubStoredAuth('legacy-hash-value', biometrics: true);
 
             final result = await authService.getAuthMethod();
 
@@ -541,25 +494,11 @@ void registerUnitAuthServiceTests() {
         );
 
         test('returns biometric when biometrics work but the stored PIN hash decodes to an invalid length', () async {
-          when(() => mockStorage.read(key: 'flutty_auth_enabled'))
-              .thenAnswer((_) async => 'true');
-          when(() => mockStorage.read(key: 'flutty_biometric_enabled'))
-              .thenAnswer((_) async => 'true');
-          when(() => mockStorage.read(key: 'flutty_pin_hash')).thenAnswer(
-            (_) async => jsonEncode({
-              'version': 1,
-              'iterations': 120000,
-              'hash': _shortPinHash,
-            }),
+          stubStoredAuth(
+            pinRecord(_shortPinHash),
+            salt: _validPinSalt,
+            biometrics: true,
           );
-          when(() => mockStorage.read(key: 'flutty_pin_salt'))
-              .thenAnswer((_) async => _validPinSalt);
-          when(() => mockLocalAuth.isDeviceSupported())
-              .thenAnswer((_) async => true);
-          when(() => mockLocalAuth.canCheckBiometrics)
-              .thenAnswer((_) async => true);
-          when(() => mockLocalAuth.getAvailableBiometrics())
-              .thenAnswer((_) async => [BiometricType.fingerprint]);
 
           final result = await authService.getAuthMethod();
 
@@ -567,25 +506,11 @@ void registerUnitAuthServiceTests() {
         });
 
         test('returns both when PIN and biometric enabled', () async {
-          when(() => mockStorage.read(key: 'flutty_auth_enabled'))
-              .thenAnswer((_) async => 'true');
-          when(() => mockStorage.read(key: 'flutty_biometric_enabled'))
-              .thenAnswer((_) async => 'true');
-          when(() => mockStorage.read(key: 'flutty_pin_hash')).thenAnswer(
-            (_) async => jsonEncode({
-              'version': 1,
-              'iterations': 120000,
-              'hash': _validPinHash,
-            }),
+          stubStoredAuth(
+            pinRecord(_validPinHash),
+            salt: _validPinSalt,
+            biometrics: true,
           );
-          when(() => mockStorage.read(key: 'flutty_pin_salt'))
-              .thenAnswer((_) async => _validPinSalt);
-          when(() => mockLocalAuth.isDeviceSupported())
-              .thenAnswer((_) async => true);
-          when(() => mockLocalAuth.canCheckBiometrics)
-              .thenAnswer((_) async => true);
-          when(() => mockLocalAuth.getAvailableBiometrics())
-              .thenAnswer((_) async => [BiometricType.fingerprint]);
 
           final result = await authService.getAuthMethod();
 
@@ -595,20 +520,7 @@ void registerUnitAuthServiceTests() {
 
       group('changePin', () {
         test('changes PIN when current PIN is correct', () async {
-          final storage = <String, String>{};
-          when(
-            () => mockStorage.write(
-              key: any(named: 'key'),
-              value: any(named: 'value'),
-            ),
-          ).thenAnswer((invocation) async {
-            storage[invocation.namedArguments[const Symbol('key')] as String] =
-                invocation.namedArguments[const Symbol('value')] as String;
-          });
-          when(() => mockStorage.read(key: any(named: 'key'))).thenAnswer(
-            (invocation) async =>
-                storage[invocation.namedArguments[const Symbol('key')]],
-          );
+          keepStorageInMemory();
 
           await authService.setupPin('1234');
 

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:math';
 
@@ -44,7 +42,6 @@ class _NoShell implements AgentWorktreeShell {
   }) => throw UnimplementedError();
 }
 
-/// Registers tests from agent_worktree_launcher_test.dart.
 void registerDomainServicesAgentWorktreeLauncherTests() {
   group('agent_worktree_launcher', () {
     late MemoryAgentWorktreeRegistry registry;

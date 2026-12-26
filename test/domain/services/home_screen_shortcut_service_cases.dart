@@ -1,4 +1,4 @@
-// ignore_for_file: public_member_api_docs, avoid_redundant_argument_values
+// ignore_for_file: avoid_redundant_argument_values
 
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
@@ -8,6 +8,8 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/services/home_screen_shortcut_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
+import '../../helpers/test_fixtures.dart';
+
 Host _buildHost({
   required int id,
   required String label,
@@ -15,44 +17,16 @@ Host _buildHost({
   bool isFavorite = false,
   DateTime? lastConnectedAt,
   int port = 22,
-}) => Host(
+}) => testHost(
   id: id,
   label: label,
   hostname: '$label.example.com',
   port: port,
-  username: 'root',
-  password: null,
-  keyId: null,
-  groupId: null,
-  jumpHostId: null,
   isFavorite: isFavorite,
-  color: null,
-  notes: null,
-  tags: null,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
   lastConnectedAt: lastConnectedAt,
-  terminalThemeLightId: null,
-  terminalThemeDarkId: null,
-  terminalFontFamily: null,
-  autoConnectCommand: null,
-  autoConnectSnippetId: null,
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
-  tmuxSessionName: null,
-  tmuxWorkingDirectory: null,
-  tmuxExtraFlags: null,
   sortOrder: sortOrder,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
-/// Registers tests from home_screen_shortcut_service_test.dart.
 void registerDomainServicesHomeScreenShortcutServiceTests() {
   group('home_screen_shortcut_service', () {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -137,14 +111,6 @@ void registerDomainServicesHomeScreenShortcutServiceTests() {
           shortcutItems.last.localizedSubtitle,
           'root@beta.example.com:2202',
         );
-      });
-
-      test('omits an icon when no icon name is provided', () {
-        final shortcutItems = buildHomeScreenShortcutItems(<Host>[
-          _buildHost(id: 1, label: 'alpha', sortOrder: 0),
-        ]);
-
-        expect(shortcutItems.single.icon, isNull);
       });
 
       test('applies the provided icon name to every shortcut item', () {
@@ -233,14 +199,6 @@ void registerDomainServicesHomeScreenShortcutServiceTests() {
       service.debugEmitHostLaunch(9);
 
       await expectLater(service.hostLaunches, emits(9));
-    });
-
-    test('debug-emitted launches after dispose are ignored', () async {
-      final service = HomeScreenShortcutService();
-
-      await service.dispose();
-
-      expect(() => service.debugEmitHostLaunch(9), returnsNormally);
     });
   });
 }

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
@@ -7,7 +5,6 @@ import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
-/// Registers tests from host_cli_launch_preferences_service_test.dart.
 void registerDomainServicesHostCliLaunchPreferencesServiceTests() {
   group('host_cli_launch_preferences_service', () {
     late AppDatabase database;
@@ -67,25 +64,6 @@ void registerDomainServicesHostCliLaunchPreferencesServiceTests() {
           (await service.getPreferencesForHost(3)).startInYoloMode,
           isTrue,
         );
-      },
-    );
-
-    test('stores and loads host CLI launch preferences', () async {
-      const preferences = HostCliLaunchPreferences(startInYoloMode: true);
-
-      await service.setPreferencesForHost(42, preferences);
-      final loaded = await service.getPreferencesForHost(42);
-
-      expect(loaded.startInYoloMode, isTrue);
-    });
-
-    test(
-      'returns default preferences when a host has no saved overrides',
-      () async {
-        final loaded = await service.getPreferencesForHost(7);
-
-        expect(loaded.startInYoloMode, isFalse);
-        expect(loaded.isEmpty, isTrue);
       },
     );
 

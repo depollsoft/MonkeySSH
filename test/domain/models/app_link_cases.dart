@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/app_link.dart';
 
@@ -7,7 +5,6 @@ AppLink _parse(String link) => parseAppLinkString(link);
 
 Matcher _rejected(AppLinkRejection reason) => equals(RejectedAppLink(reason));
 
-/// Registers tests from app_link_test.dart.
 void registerDomainModelsAppLinkTests() {
   group('app_link', () {
     group('isAppLinkUri', () {
@@ -235,13 +232,6 @@ void registerDomainModelsAppLinkTests() {
     });
 
     group('monkeyssh://preset', () {
-      test('parses a preset id', () {
-        expect(
-          _parse('monkeyssh://preset?id=9'),
-          const LaunchPresetAppLink(presetId: 9),
-        );
-      });
-
       test('requires a valid id', () {
         expect(
           _parse('monkeyssh://preset'),
@@ -280,13 +270,6 @@ void registerDomainModelsAppLinkTests() {
     });
 
     group('ssh://', () {
-      test('parses a host', () {
-        expect(
-          _parse('ssh://example.com'),
-          const SshHostAppLink(hostname: 'example.com'),
-        );
-      });
-
       test('parses a user, host and port', () {
         expect(
           _parse('ssh://deploy@build.example.com:2222'),

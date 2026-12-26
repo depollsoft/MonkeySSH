@@ -1,6 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,6 +7,10 @@ import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/screens/keys_screen.dart';
 import 'package:monkeyssh/presentation/widgets/key_details_sheet.dart';
+
+import '../helpers/platform_channel_recorder.dart';
+import '../helpers/test_fixtures.dart' show TestAuthStateNotifier;
+import '../helpers/view_size.dart';
 
 final _testKey = SshKey(
   id: 1,
@@ -40,36 +41,37 @@ class _FakeKeyRevealAuthService extends AuthService {
   Future<bool> verifyPin(String pin) async => pin == '123456';
 }
 
-class _FixedAuthStateNotifier extends AuthStateNotifier {
-  _FixedAuthStateNotifier(this._state);
-
-  final AuthState _state;
-
-  @override
-  AuthState build() => _state;
-}
-
-ProviderScope _buildKeyScreen({
+/// Opens the key's details in a viewport tall enough to show the whole sheet.
+Future<void> _openKeyDetails(
+  WidgetTester tester, {
   AuthService? authService,
   AuthState authState = AuthState.notConfigured,
   ThemeMode themeMode = ThemeMode.light,
-}) => ProviderScope(
-  overrides: [
-    allKeysProvider.overrideWith((ref) => Stream.value([_testKey])),
-    authServiceProvider.overrideWithValue(
-      authService ?? _FakeKeyRevealAuthService(),
+}) async {
+  useViewSize(tester, const Size(800, 1200));
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        allKeysProvider.overrideWith((ref) => Stream.value([_testKey])),
+        authServiceProvider.overrideWithValue(
+          authService ?? _FakeKeyRevealAuthService(),
+        ),
+        authStateProvider.overrideWith(() => TestAuthStateNotifier(authState)),
+      ],
+      child: MaterialApp(
+        theme: FluttyTheme.light,
+        darkTheme: FluttyTheme.dark,
+        themeMode: themeMode,
+        home: const KeysScreen(),
+      ),
     ),
-    authStateProvider.overrideWith(() => _FixedAuthStateNotifier(authState)),
-  ],
-  child: MaterialApp(
-    theme: FluttyTheme.light,
-    darkTheme: FluttyTheme.dark,
-    themeMode: themeMode,
-    home: const KeysScreen(),
-  ),
-);
+  );
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 100));
+  await tester.tap(find.text('My Ed25519 Key'));
+  await tester.pumpAndSettle();
+}
 
-/// Registers tests from keys_screen_test.dart.
 void registerWidgetKeysScreenTests() {
   group('keys_screen', () {
     group('KeysScreen', () {
@@ -98,12 +100,7 @@ void registerWidgetKeysScreenTests() {
       testWidgets(
         'private key is hidden by default when the details sheet opens',
         (tester) async {
-          await tester.pumpWidget(_buildKeyScreen());
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
-
-          await tester.tap(find.text('My Ed25519 Key'));
-          await tester.pumpAndSettle();
+          await _openKeyDetails(tester);
 
           expect(
             find.text('Private key hidden. Tap "Reveal Private Key" to view.'),
@@ -117,20 +114,7 @@ void registerWidgetKeysScreenTests() {
         'Copy Private Key button only appears after the user explicitly '
         'reveals the private key',
         (tester) async {
-          // Use a taller viewport so the bottom sheet content is fully visible.
-          addTearDown(() {
-            tester.view.resetPhysicalSize();
-            tester.view.resetDevicePixelRatio();
-          });
-          tester.view.physicalSize = const Size(800, 1200);
-          tester.view.devicePixelRatio = 1.0;
-
-          await tester.pumpWidget(_buildKeyScreen());
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
-
-          await tester.tap(find.text('My Ed25519 Key'));
-          await tester.pumpAndSettle();
+          await _openKeyDetails(tester);
 
           expect(find.text('Copy Private Key'), findsNothing);
 
@@ -143,19 +127,7 @@ void registerWidgetKeysScreenTests() {
 
       testWidgets('canceling the confirmation dialog does not copy the private key '
           'to the clipboard', (tester) async {
-        addTearDown(() {
-          tester.view.resetPhysicalSize();
-          tester.view.resetDevicePixelRatio();
-        });
-        tester.view.physicalSize = const Size(800, 1200);
-        tester.view.devicePixelRatio = 1.0;
-
-        await tester.pumpWidget(_buildKeyScreen());
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-
-        await tester.tap(find.text('My Ed25519 Key'));
-        await tester.pumpAndSettle();
+        await _openKeyDetails(tester);
 
         await tester.tap(find.text('Reveal Private Key'));
         await tester.pumpAndSettle();
@@ -175,19 +147,7 @@ void registerWidgetKeysScreenTests() {
       testWidgets(
         'confirming the dialog copies the private key to the clipboard',
         (tester) async {
-          addTearDown(() {
-            tester.view.resetPhysicalSize();
-            tester.view.resetDevicePixelRatio();
-          });
-          tester.view.physicalSize = const Size(800, 1200);
-          tester.view.devicePixelRatio = 1.0;
-
-          await tester.pumpWidget(_buildKeyScreen());
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
-
-          await tester.tap(find.text('My Ed25519 Key'));
-          await tester.pumpAndSettle();
+          await _openKeyDetails(tester);
 
           await tester.tap(find.text('Reveal Private Key'));
           await tester.pumpAndSettle();
@@ -212,43 +172,16 @@ void registerWidgetKeysScreenTests() {
       testWidgets(
         'auth on and refused keeps private key hidden, omits Copy button, and leaves clipboard untouched',
         (tester) async {
-          addTearDown(() {
-            tester.view.resetPhysicalSize();
-            tester.view.resetDevicePixelRatio();
-          });
-          tester.view.physicalSize = const Size(800, 1200);
-          tester.view.devicePixelRatio = 1.0;
+          final clipboardWrites = recordPlatformCalls('Clipboard.setData');
 
-          final clipboardWrites = <String>[];
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-              .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-                if (call.method == 'Clipboard.setData') {
-                  final args = call.arguments as Map<Object?, Object?>;
-                  clipboardWrites.add(args['text']! as String);
-                }
-                return null;
-              });
-          addTearDown(
-            () => TestDefaultBinaryMessengerBinding
-                .instance
-                .defaultBinaryMessenger
-                .setMockMethodCallHandler(SystemChannels.platform, null),
-          );
-
-          await tester.pumpWidget(
-            _buildKeyScreen(
-              authService: _FakeKeyRevealAuthService(
-                authEnabled: true,
-                method: AuthMethod.pin,
-              ),
-              authState: AuthState.unlocked,
+          await _openKeyDetails(
+            tester,
+            authService: _FakeKeyRevealAuthService(
+              authEnabled: true,
+              method: AuthMethod.pin,
             ),
+            authState: AuthState.unlocked,
           );
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
-
-          await tester.tap(find.text('My Ed25519 Key'));
-          await tester.pumpAndSettle();
 
           await tester.tap(find.text('Reveal Private Key'));
           await tester.pumpAndSettle();
@@ -270,27 +203,14 @@ void registerWidgetKeysScreenTests() {
       testWidgets(
         'auth on and accepted reveals the private key and shows Copy button',
         (tester) async {
-          addTearDown(() {
-            tester.view.resetPhysicalSize();
-            tester.view.resetDevicePixelRatio();
-          });
-          tester.view.physicalSize = const Size(800, 1200);
-          tester.view.devicePixelRatio = 1.0;
-
-          await tester.pumpWidget(
-            _buildKeyScreen(
-              authService: _FakeKeyRevealAuthService(
-                authEnabled: true,
-                method: AuthMethod.pin,
-              ),
-              authState: AuthState.unlocked,
+          await _openKeyDetails(
+            tester,
+            authService: _FakeKeyRevealAuthService(
+              authEnabled: true,
+              method: AuthMethod.pin,
             ),
+            authState: AuthState.unlocked,
           );
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
-
-          await tester.tap(find.text('My Ed25519 Key'));
-          await tester.pumpAndSettle();
 
           await tester.tap(find.text('Reveal Private Key'));
           await tester.pumpAndSettle();
@@ -308,12 +228,7 @@ void registerWidgetKeysScreenTests() {
       testWidgets(
         'details sheet uses legible dark-mode key type color and SafeArea',
         (tester) async {
-          await tester.pumpWidget(_buildKeyScreen(themeMode: ThemeMode.dark));
-          await tester.pump();
-          await tester.pump(const Duration(milliseconds: 100));
-
-          await tester.tap(find.text('My Ed25519 Key'));
-          await tester.pumpAndSettle();
+          await _openKeyDetails(tester, themeMode: ThemeMode.dark);
 
           final keyTypeText = tester.widget<Text>(
             find.descendant(

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -92,6 +90,7 @@ void registerAcpSlashCommandPickerTests() {
         await tester.pumpWidget(
           MaterialApp(
             theme: theme,
+            themeAnimationStyle: AnimationStyle.noAnimation,
             home: Scaffold(
               body: AcpSlashCommandPicker(
                 commands: _commands,
@@ -101,7 +100,7 @@ void registerAcpSlashCommandPickerTests() {
             ),
           ),
         );
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(seconds: 1));
 
         // The highlight is painted over the picker's fill.
         final surface = tester.widget<DecoratedBox>(

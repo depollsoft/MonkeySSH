@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:convert';
 
 import 'package:drift/native.dart';
@@ -12,7 +10,6 @@ import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 
-/// Registers tests from acp_custom_provider_service_test.dart.
 void registerDomainServicesAcpCustomProviderServiceTests() {
   group('acp_custom_provider_service', () {
     late AppDatabase database;
@@ -40,6 +37,19 @@ void registerDomainServicesAcpCustomProviderServiceTests() {
       ),
       environmentVariableNames: environment,
     );
+
+    /// Adds the agent and approves it. Returns the definition from before the
+    /// approval.
+    Future<AcpCustomProviderDefinition> addApprovedGoose({
+      List<String> environment = const ['GOOSE_PROVIDER'],
+    }) async {
+      final created = await addGoose(environment: environment);
+      await service.approve(
+        created.id,
+        reviewedFingerprint: created.fingerprint,
+      );
+      return created;
+    }
 
     test('creates unapproved definitions with unique slug IDs', () async {
       final first = await addGoose();
@@ -75,11 +85,7 @@ void registerDomainServicesAcpCustomProviderServiceTests() {
 
     test('changing the command or the name of an approved definition requires '
         're-approval', () async {
-      final created = await addGoose();
-      await service.approve(
-        created.id,
-        reviewedFingerprint: created.fingerprint,
-      );
+      final created = await addApprovedGoose();
 
       final renamed = await service.update(
         created.id,
@@ -152,11 +158,7 @@ void registerDomainServicesAcpCustomProviderServiceTests() {
     });
 
     test('a relabelled import of an approved agent needs approval', () async {
-      final created = await addGoose();
-      await service.approve(
-        created.id,
-        reviewedFingerprint: created.fingerprint,
-      );
+      final created = await addApprovedGoose();
       final document =
           jsonDecode(await service.export()) as Map<String, Object?>;
       ((document['agents']! as List).single as Map)['label'] =
@@ -179,11 +181,7 @@ void registerDomainServicesAcpCustomProviderServiceTests() {
     });
 
     test('exports never contain approvals or environment values', () async {
-      final created = await addGoose(environment: ['OPENAI_API_KEY']);
-      await service.approve(
-        created.id,
-        reviewedFingerprint: created.fingerprint,
-      );
+      final created = await addApprovedGoose(environment: ['OPENAI_API_KEY']);
 
       final text = await service.export();
       expect(text, contains('OPENAI_API_KEY'));
@@ -195,11 +193,7 @@ void registerDomainServicesAcpCustomProviderServiceTests() {
 
     test('imports require approval, except for an unchanged approved '
         'definition', () async {
-      final created = await addGoose();
-      await service.approve(
-        created.id,
-        reviewedFingerprint: created.fingerprint,
-      );
+      await addApprovedGoose();
       final exported = await service.export();
 
       final unchanged = await service.import(exported);
@@ -298,17 +292,7 @@ void registerDomainServicesAcpCustomProviderServiceTests() {
           );
 
       test('runs the command approved now', () async {
-        final created = await service.create(
-          label: 'Goose',
-          launchCommand: AcpLaunchCommand(
-            executable: 'goose',
-            arguments: const ['acp'],
-          ),
-        );
-        await service.approve(
-          created.id,
-          reviewedFingerprint: created.fingerprint,
-        );
+        final created = await addApprovedGoose();
 
         final launch = await currentAcpTerminalSignInLaunch(
           service,
@@ -407,11 +391,7 @@ void registerDomainServicesAcpCustomProviderServiceTests() {
         overrides: [settingsServiceProvider.overrideWithValue(settings)],
       );
       addTearDown(container.dispose);
-      final approved = await addGoose();
-      await service.approve(
-        approved.id,
-        reviewedFingerprint: approved.fingerprint,
-      );
+      await addApprovedGoose();
       await service.create(
         label: 'Pending',
         launchCommand: AcpLaunchCommand(executable: 'pending'),

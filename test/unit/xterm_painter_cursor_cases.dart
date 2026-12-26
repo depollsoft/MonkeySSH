@@ -10,7 +10,6 @@ class _LineCanvas extends Fake implements Canvas {
   void drawLine(Offset p1, Offset p2, Paint paint) => lines.add((p1, p2));
 }
 
-/// Registers tests from xterm_painter_cursor_test.dart.
 void registerUnitXtermPainterCursorTests() {
   group('xterm_painter_cursor', () {
     for (final cursorType in [

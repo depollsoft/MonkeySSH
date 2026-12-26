@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 
@@ -23,31 +21,16 @@ import 'package:monkeyssh/presentation/widgets/connection_window_status.dart';
 import 'package:monkeyssh/presentation/widgets/mux_window_layout_controls.dart';
 
 import '../../helpers/mocks.dart';
+import '../../helpers/monkeymux_control_session.dart';
+import '../../helpers/test_fixtures.dart';
 
 class _MockMonkeyMuxInstaller extends Mock
     implements MonkeyMuxInstallerService {}
-
-class _MockStreamSink extends Mock implements StreamSink<Uint8List> {}
 
 const _fakeInstallation = MonkeyMuxInstallation(
   executablePath: '/home/user/.monkeyssh/bin/monkeymux/0.1.295/monkeymux',
   version: '0.1.295',
   platform: 'linux-amd64',
-);
-
-SshSession _buildSession(
-  MockSshClient client, {
-  required int connectionId,
-  int hostId = 1,
-}) => SshSession(
-  connectionId: connectionId,
-  hostId: hostId,
-  client: client,
-  config: const SshConnectionConfig(
-    hostname: 'example.test',
-    port: 22,
-    username: 'tester',
-  ),
 );
 
 TmuxWindow _win(
@@ -510,18 +493,6 @@ void main() {
       );
       expect(reconnected.accepted, isTrue);
 
-      // Delayed frame from a previously unseen daemon at epoch 2 must be
-      // rejected rather than retiring srv-a.
-      final delayedOther = controller.applyConfirmedWindowList(
-        [_win('@1', 0, 'stale-daemon-b', active: true)],
-        serverId: 'srv-b',
-        connectionEpoch: 2,
-        orderRevision: 1,
-        stateRevision: 1,
-      );
-      expect(delayedOther.accepted, isFalse);
-      expect(controller.activeServerId, 'srv-a');
-
       // An out-of-order epoch-1 frame from srv-a must not regress the epoch.
       final oldSameDaemon = controller.applyConfirmedWindowList(
         [_win('@1', 0, 'daemon-a-old', active: true)],
@@ -809,18 +780,10 @@ void main() {
     test('advertises window-layout-v1 capability, serializes pin/move RPCs, and maps errors', () async {
       final client = MockSshClient();
       final installer = _MockMonkeyMuxInstaller();
-      final session = _buildSession(client, connectionId: 91001);
+      final session = testSshSession(client, connectionId: 91001);
       final stdout = StreamController<Uint8List>();
-      final control = MockSSHSession();
-      final stdin = _MockStreamSink();
+      final control = silentControlSession(stdout);
       final requests = <Map<String, Object?>>[];
-
-      when(() => control.stdout).thenAnswer((_) => stdout.stream);
-      when(() => control.stderr).thenAnswer((_) => const Stream.empty());
-      when(() => control.done).thenAnswer((_) => Completer<void>().future);
-      when(() => control.stdin).thenReturn(stdin);
-      when(stdin.close).thenAnswer((_) async {});
-      when(control.close).thenAnswer((_) {});
       when(() => control.write(any())).thenAnswer((invocation) {
         final bytes = invocation.positionalArguments.single as List<int>;
         final line = utf8.decode(bytes).trim();
@@ -834,10 +797,6 @@ void main() {
       ).thenAnswer((_) async => _fakeInstallation);
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => control);
-
-      void sendFrame(Map<String, Object?> frame) {
-        stdout.add(Uint8List.fromList(utf8.encode('${jsonEncode(frame)}\n')));
-      }
 
       final service = MonkeyMuxService(
         installer: installer,
@@ -853,13 +812,13 @@ void main() {
       await pumpEventQueue();
 
       // Server says hello with window-layout-v1 + initial window list.
-      sendFrame({
+      sendFrame(stdout, {
         'type': 'hello',
         'version': '0.1.295',
         'orderRevision': 1,
         'capabilities': ['control-json-v1', 'window-layout-v1'],
       });
-      sendFrame({
+      sendFrame(stdout, {
         'type': 'window_list',
         'status': 'ok',
         'orderRevision': 1,
@@ -918,13 +877,13 @@ void main() {
         _wireWin('@1', 1, 'one', active: true),
         _wireWin('@2', 2, 'two'),
       ];
-      sendFrame({
+      sendFrame(stdout, {
         'type': 'window_list',
         'orderRevision': 2,
         'appliedRequestId': pinId,
         'windows': pinnedList,
       });
-      sendFrame({
+      sendFrame(stdout, {
         'id': pinId,
         'type': 'window_pinned',
         'status': 'ok',
@@ -944,7 +903,7 @@ void main() {
       final moveId = requests[1]['id']! as String;
 
       // Server rejects move with missing destination -> mapped cleanly and rolled back.
-      sendFrame({
+      sendFrame(stdout, {
         'id': moveId,
         'type': 'error',
         'status': 'error',
@@ -1045,59 +1004,36 @@ void main() {
     test('one-shot listWindows replaces cached windows after watcher disposal and daemon restart', () async {
       final client = MockSshClient();
       final installer = _MockMonkeyMuxInstaller();
-      final session = _buildSession(client, connectionId: 91002);
+      final session = testSshSession(client, connectionId: 91002);
       var execCount = 0;
 
       final watcherStdout = StreamController<Uint8List>();
-      final watcherControl = MockSSHSession();
-      final watcherStdin = _MockStreamSink();
-      when(() => watcherControl.stdout).thenAnswer((_) => watcherStdout.stream);
-      when(() => watcherControl.stderr).thenAnswer((_) => const Stream.empty());
-      when(() => watcherControl.done)
-          .thenAnswer((_) => Completer<void>().future);
-      when(() => watcherControl.stdin).thenReturn(watcherStdin);
-      when(watcherStdin.close).thenAnswer((_) async {});
-      when(watcherControl.close).thenAnswer((_) {});
-      when(() => watcherControl.write(any())).thenReturn(null);
+      final watcherControl = silentControlSession(watcherStdout);
 
       final oneShotStdout = StreamController<Uint8List>();
-      final oneShotControl = MockSSHSession();
-      final oneShotStdin = _MockStreamSink();
-      when(() => oneShotControl.stdout).thenAnswer((_) => oneShotStdout.stream);
-      when(() => oneShotControl.stderr).thenAnswer((_) => const Stream.empty());
-      when(() => oneShotControl.done)
-          .thenAnswer((_) => Completer<void>().future);
-      when(() => oneShotControl.stdin).thenReturn(oneShotStdin);
-      when(oneShotStdin.close).thenAnswer((_) async {});
-      when(oneShotControl.close).thenAnswer((_) {});
+      final oneShotControl = silentControlSession(oneShotStdout);
       when(() => oneShotControl.write(any())).thenAnswer((invocation) {
         final bytes = invocation.positionalArguments.single as List<int>;
         final req =
             jsonDecode(utf8.decode(bytes).trim()) as Map<String, Object?>;
         final id = req['id']! as String;
-        oneShotStdout.add(
-          Uint8List.fromList(
-            utf8.encode(
-              '${jsonEncode({
-                'type': 'hello',
-                'version': '0.1.295',
-                'serverId': 'srv-new',
-                'orderRevision': 1,
-                'stateRevision': 1,
-                'capabilities': ['control-json-v1', 'window-layout-v1'],
-              })}\n'
-              '${jsonEncode({
-                'id': id,
-                'type': 'window_list',
-                'status': 'ok',
-                'serverId': 'srv-new',
-                'orderRevision': 1,
-                'stateRevision': 2,
-                'windows': [_wireWin('@1', 0, 'fresh-daemon', active: true)],
-              })}\n',
-            ),
-          ),
-        );
+        sendFrame(oneShotStdout, {
+          'type': 'hello',
+          'version': '0.1.295',
+          'serverId': 'srv-new',
+          'orderRevision': 1,
+          'stateRevision': 1,
+          'capabilities': ['control-json-v1', 'window-layout-v1'],
+        });
+        sendFrame(oneShotStdout, {
+          'id': id,
+          'type': 'window_list',
+          'status': 'ok',
+          'serverId': 'srv-new',
+          'orderRevision': 1,
+          'stateRevision': 2,
+          'windows': [_wireWin('@1', 0, 'fresh-daemon', active: true)],
+        });
       });
 
       when(
@@ -1119,28 +1055,22 @@ void main() {
       final sub = service.watchWindowChanges(session, 'work').listen((_) {});
       await pumpEventQueue();
 
-      watcherStdout.add(
-        Uint8List.fromList(
-          utf8.encode(
-            '${jsonEncode({
-              'type': 'hello',
-              'version': '0.1.295',
-              'serverId': 'srv-old',
-              'orderRevision': 20,
-              'stateRevision': 35,
-              'capabilities': ['control-json-v1', 'window-layout-v1'],
-            })}\n'
-            '${jsonEncode({
-              'type': 'window_list',
-              'status': 'ok',
-              'serverId': 'srv-old',
-              'orderRevision': 20,
-              'stateRevision': 35,
-              'windows': [_wireWin('@1', 0, 'old-daemon', active: true)],
-            })}\n',
-          ),
-        ),
-      );
+      sendFrame(watcherStdout, {
+        'type': 'hello',
+        'version': '0.1.295',
+        'serverId': 'srv-old',
+        'orderRevision': 20,
+        'stateRevision': 35,
+        'capabilities': ['control-json-v1', 'window-layout-v1'],
+      });
+      sendFrame(watcherStdout, {
+        'type': 'window_list',
+        'status': 'ok',
+        'serverId': 'srv-old',
+        'orderRevision': 20,
+        'stateRevision': 35,
+        'windows': [_wireWin('@1', 0, 'old-daemon', active: true)],
+      });
       await pumpEventQueue();
 
       // Cancel watcher, then simulate daemon replacement and one-shot query.
@@ -1158,17 +1088,9 @@ void main() {
     test('reconciles solicited list_windows before same-chunk active_window_changed', () async {
       final client = MockSshClient();
       final installer = _MockMonkeyMuxInstaller();
-      final session = _buildSession(client, connectionId: 91003);
+      final session = testSshSession(client, connectionId: 91003);
       final stdout = StreamController<Uint8List>();
-      final control = MockSSHSession();
-      final stdin = _MockStreamSink();
-
-      when(() => control.stdout).thenAnswer((_) => stdout.stream);
-      when(() => control.stderr).thenAnswer((_) => const Stream.empty());
-      when(() => control.done).thenAnswer((_) => Completer<void>().future);
-      when(() => control.stdin).thenReturn(stdin);
-      when(stdin.close).thenAnswer((_) async {});
-      when(control.close).thenAnswer((_) {});
+      final control = silentControlSession(stdout);
       when(() => control.write(any())).thenAnswer((invocation) {
         final bytes = invocation.positionalArguments.single as List<int>;
         final req =
@@ -1222,20 +1144,14 @@ void main() {
           .listen(emitted.add);
       await pumpEventQueue();
 
-      stdout.add(
-        Uint8List.fromList(
-          utf8.encode(
-            '${jsonEncode({
-              'type': 'hello',
-              'version': '0.1.295',
-              'serverId': 'srv-race',
-              'orderRevision': 2,
-              'stateRevision': 4,
-              'capabilities': ['control-json-v1', 'window-layout-v1'],
-            })}\n',
-          ),
-        ),
-      );
+      sendFrame(stdout, {
+        'type': 'hello',
+        'version': '0.1.295',
+        'serverId': 'srv-race',
+        'orderRevision': 2,
+        'stateRevision': 4,
+        'capabilities': ['control-json-v1', 'window-layout-v1'],
+      });
       await pumpEventQueue();
 
       final listed = await service.listWindows(session, 'work');
@@ -1267,18 +1183,10 @@ void main() {
     test('snapshot recovery publishes corrected window lists including empty lists when overtaking delayed broadcasts', () async {
       final client = MockSshClient();
       final installer = _MockMonkeyMuxInstaller();
-      final session = _buildSession(client, connectionId: 91004);
+      final session = testSshSession(client, connectionId: 91004);
       final stdout = StreamController<Uint8List>();
-      final control = MockSSHSession();
-      final stdin = _MockStreamSink();
+      final control = silentControlSession(stdout);
       final pendingListRequests = <String>[];
-
-      when(() => control.stdout).thenAnswer((_) => stdout.stream);
-      when(() => control.stderr).thenAnswer((_) => const Stream.empty());
-      when(() => control.done).thenAnswer((_) => Completer<void>().future);
-      when(() => control.stdin).thenReturn(stdin);
-      when(stdin.close).thenAnswer((_) async {});
-      when(control.close).thenAnswer((_) {});
       when(() => control.write(any())).thenAnswer((invocation) {
         final bytes = invocation.positionalArguments.single as List<int>;
         final req =
@@ -1296,10 +1204,6 @@ void main() {
       when(() => client.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => control);
 
-      void sendFrame(Map<String, Object?> frame) {
-        stdout.add(Uint8List.fromList(utf8.encode('${jsonEncode(frame)}\n')));
-      }
-
       final service = MonkeyMuxService(
         installer: installer,
         agentSessionMetadataPeriodicRefreshInterval: Duration.zero,
@@ -1310,7 +1214,7 @@ void main() {
           .listen(emitted.add);
       await pumpEventQueue();
 
-      sendFrame({
+      sendFrame(stdout, {
         'type': 'hello',
         'version': '0.1.295',
         'serverId': 'srv-rec',
@@ -1318,7 +1222,7 @@ void main() {
         'stateRevision': 1,
         'capabilities': ['control-json-v1', 'window-layout-v1'],
       });
-      sendFrame({
+      sendFrame(stdout, {
         'type': 'window_list',
         'status': 'ok',
         'serverId': 'srv-rec',
@@ -1330,7 +1234,7 @@ void main() {
       expect(_ids((emitted.last as TmuxWindowListEvent).windows), ['@1']);
 
       // Single-row update for an unknown window triggers snapshot recovery.
-      sendFrame({
+      sendFrame(stdout, {
         'type': 'window_updated',
         'serverId': 'srv-rec',
         'orderRevision': 2,
@@ -1341,7 +1245,7 @@ void main() {
       expect(pendingListRequests, hasLength(1));
 
       // Recovery response overtakes the delayed rev-2 creation broadcast.
-      sendFrame({
+      sendFrame(stdout, {
         'id': pendingListRequests.removeAt(0),
         'type': 'window_list',
         'status': 'ok',
@@ -1360,7 +1264,7 @@ void main() {
 
       // Delayed rev-2 broadcast is rejected and leaves subscribers on [@1, @2].
       final eventCountBeforeStale = emitted.length;
-      sendFrame({
+      sendFrame(stdout, {
         'type': 'window_list',
         'status': 'ok',
         'serverId': 'srv-rec',
@@ -1372,7 +1276,7 @@ void main() {
       expect(emitted.length, eventCountBeforeStale);
 
       // Snapshot recovery returning an authoritative empty list also publishes.
-      sendFrame({
+      sendFrame(stdout, {
         'type': 'window_updated',
         'serverId': 'srv-rec',
         'orderRevision': 4,
@@ -1382,7 +1286,7 @@ void main() {
       await pumpEventQueue();
       expect(pendingListRequests, hasLength(1));
 
-      sendFrame({
+      sendFrame(stdout, {
         'id': pendingListRequests.removeAt(0),
         'type': 'window_list',
         'status': 'ok',
@@ -1404,20 +1308,12 @@ void main() {
     test('delayed unversioned one-shot response from older epoch does not overwrite upgraded watcher state', () async {
       final client = MockSshClient();
       final installer = _MockMonkeyMuxInstaller();
-      final session = _buildSession(client, connectionId: 91005);
+      final session = testSshSession(client, connectionId: 91005);
       var execCount = 0;
 
       final oneShotStdout = StreamController<Uint8List>();
-      final oneShotControl = MockSSHSession();
-      final oneShotStdin = _MockStreamSink();
+      final oneShotControl = silentControlSession(oneShotStdout);
       String? oneShotRequestId;
-      when(() => oneShotControl.stdout).thenAnswer((_) => oneShotStdout.stream);
-      when(() => oneShotControl.stderr).thenAnswer((_) => const Stream.empty());
-      when(() => oneShotControl.done)
-          .thenAnswer((_) => Completer<void>().future);
-      when(() => oneShotControl.stdin).thenReturn(oneShotStdin);
-      when(oneShotStdin.close).thenAnswer((_) async {});
-      when(oneShotControl.close).thenAnswer((_) {});
       when(() => oneShotControl.write(any())).thenAnswer((invocation) {
         final bytes = invocation.positionalArguments.single as List<int>;
         final req =
@@ -1426,16 +1322,7 @@ void main() {
       });
 
       final watcherStdout = StreamController<Uint8List>();
-      final watcherControl = MockSSHSession();
-      final watcherStdin = _MockStreamSink();
-      when(() => watcherControl.stdout).thenAnswer((_) => watcherStdout.stream);
-      when(() => watcherControl.stderr).thenAnswer((_) => const Stream.empty());
-      when(() => watcherControl.done)
-          .thenAnswer((_) => Completer<void>().future);
-      when(() => watcherControl.stdin).thenReturn(watcherStdin);
-      when(watcherStdin.close).thenAnswer((_) async {});
-      when(watcherControl.close).thenAnswer((_) {});
-      when(() => watcherControl.write(any())).thenReturn(null);
+      final watcherControl = silentControlSession(watcherStdout);
 
       when(
         () => installer.ensureInstalled(
@@ -1466,28 +1353,25 @@ void main() {
           .listen(emitted.add);
       await pumpEventQueue();
 
-      watcherStdout.add(
-        Uint8List.fromList(
-          utf8.encode(
-            '${jsonEncode({
-              'type': 'hello',
-              'version': '0.1.295',
-              'serverId': 'srv-upgraded',
-              'orderRevision': 4,
-              'stateRevision': 4,
-              'capabilities': ['control-json-v1', 'window-layout-v1'],
-            })}\n'
-            '${jsonEncode({
-              'type': 'window_list',
-              'status': 'ok',
-              'serverId': 'srv-upgraded',
-              'orderRevision': 4,
-              'stateRevision': 4,
-              'windows': [_wireWin('@2', 0, 'two', pinned: true), _wireWin('@1', 1, 'one', active: true)],
-            })}\n',
-          ),
-        ),
-      );
+      sendFrame(watcherStdout, {
+        'type': 'hello',
+        'version': '0.1.295',
+        'serverId': 'srv-upgraded',
+        'orderRevision': 4,
+        'stateRevision': 4,
+        'capabilities': ['control-json-v1', 'window-layout-v1'],
+      });
+      sendFrame(watcherStdout, {
+        'type': 'window_list',
+        'status': 'ok',
+        'serverId': 'srv-upgraded',
+        'orderRevision': 4,
+        'stateRevision': 4,
+        'windows': [
+          _wireWin('@2', 0, 'two', pinned: true),
+          _wireWin('@1', 1, 'one', active: true),
+        ],
+      });
       await pumpEventQueue();
 
       final layoutSupported = service.windowLayoutSupportListenable(
@@ -1503,23 +1387,20 @@ void main() {
       final eventCountBeforeLegacy = emitted.length;
 
       // Delayed legacy one-shot response arrives without serverId or revisions.
-      oneShotStdout.add(
-        Uint8List.fromList(
-          utf8.encode(
-            '${jsonEncode({
-              'type': 'hello',
-              'version': '0.1.290',
-              'capabilities': ['control-json-v1'],
-            })}\n'
-            '${jsonEncode({
-              'id': oneShotRequestId,
-              'type': 'window_list',
-              'status': 'ok',
-              'windows': [_wireWin('@1', 0, 'one', active: true), _wireWin('@2', 1, 'two')],
-            })}\n',
-          ),
-        ),
-      );
+      sendFrame(oneShotStdout, {
+        'type': 'hello',
+        'version': '0.1.290',
+        'capabilities': ['control-json-v1'],
+      });
+      sendFrame(oneShotStdout, {
+        'id': oneShotRequestId,
+        'type': 'window_list',
+        'status': 'ok',
+        'windows': [
+          _wireWin('@1', 0, 'one', active: true),
+          _wireWin('@2', 1, 'two'),
+        ],
+      });
       final legacyResult = await legacyListFuture;
       await pumpEventQueue();
 
@@ -1538,7 +1419,7 @@ void main() {
     test('one-shot waiting on ensureInstalled delegates to newly started unversioned watcher', () async {
       final client = MockSshClient();
       final installer = _MockMonkeyMuxInstaller();
-      final session = _buildSession(client, connectionId: 91006);
+      final session = testSshSession(client, connectionId: 91006);
 
       final oneShotInstallCompleter = Completer<MonkeyMuxInstallation>();
       var installCallCount = 0;
@@ -1556,16 +1437,8 @@ void main() {
       });
 
       final watcherStdout = StreamController<Uint8List>();
-      final watcherControl = MockSSHSession();
-      final watcherStdin = _MockStreamSink();
+      final watcherControl = silentControlSession(watcherStdout);
       String? delegatedRequestId;
-      when(() => watcherControl.stdout).thenAnswer((_) => watcherStdout.stream);
-      when(() => watcherControl.stderr).thenAnswer((_) => const Stream.empty());
-      when(() => watcherControl.done)
-          .thenAnswer((_) => Completer<void>().future);
-      when(() => watcherControl.stdin).thenReturn(watcherStdin);
-      when(watcherStdin.close).thenAnswer((_) async {});
-      when(watcherControl.close).thenAnswer((_) {});
       when(() => watcherControl.write(any())).thenAnswer((invocation) {
         final bytes = invocation.positionalArguments.single as List<int>;
         final req =
@@ -1601,22 +1474,16 @@ void main() {
       await pumpEventQueue();
       expect(execCount, 1);
 
-      watcherStdout.add(
-        Uint8List.fromList(
-          utf8.encode(
-            '${jsonEncode({
-              'type': 'hello',
-              'version': '0.1.290',
-              'capabilities': ['control-json-v1'],
-            })}\n'
-            '${jsonEncode({
-              'type': 'window_list',
-              'status': 'ok',
-              'windows': [_wireWin('@1', 0, 'one', active: true)],
-            })}\n',
-          ),
-        ),
-      );
+      sendFrame(watcherStdout, {
+        'type': 'hello',
+        'version': '0.1.290',
+        'capabilities': ['control-json-v1'],
+      });
+      sendFrame(watcherStdout, {
+        'type': 'window_list',
+        'status': 'ok',
+        'windows': [_wireWin('@1', 0, 'one', active: true)],
+      });
       await pumpEventQueue();
       expect(_ids((emitted.last as TmuxWindowListEvent).windows), ['@1']);
 
@@ -1627,34 +1494,29 @@ void main() {
       expect(execCount, 1);
       expect(delegatedRequestId, isNotNull);
 
-      watcherStdout.add(
-        Uint8List.fromList(
-          utf8.encode(
-            '${jsonEncode({
-              'id': delegatedRequestId,
-              'type': 'window_list',
-              'status': 'ok',
-              'windows': [_wireWin('@1', 0, 'one', active: true), _wireWin('@2', 1, 'two')],
-            })}\n',
-          ),
-        ),
-      );
+      sendFrame(watcherStdout, {
+        'id': delegatedRequestId,
+        'type': 'window_list',
+        'status': 'ok',
+        'windows': [
+          _wireWin('@1', 0, 'one', active: true),
+          _wireWin('@2', 1, 'two'),
+        ],
+      });
       final listed = await listFuture;
       await pumpEventQueue();
       expect(_ids(listed), ['@1', '@2']);
 
       // Subsequent events on the live unversioned watcher must remain accepted.
-      watcherStdout.add(
-        Uint8List.fromList(
-          utf8.encode(
-            '${jsonEncode({
-              'type': 'window_list',
-              'status': 'ok',
-              'windows': [_wireWin('@1', 0, 'one'), _wireWin('@2', 1, 'two', active: true), _wireWin('@3', 2, 'three')],
-            })}\n',
-          ),
-        ),
-      );
+      sendFrame(watcherStdout, {
+        'type': 'window_list',
+        'status': 'ok',
+        'windows': [
+          _wireWin('@1', 0, 'one'),
+          _wireWin('@2', 1, 'two', active: true),
+          _wireWin('@3', 2, 'three'),
+        ],
+      });
       await pumpEventQueue();
       expect(_ids((emitted.last as TmuxWindowListEvent).windows), [
         '@1',

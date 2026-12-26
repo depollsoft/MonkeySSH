@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -12,6 +10,7 @@ import 'package:monkeyssh/presentation/widgets/acp_composer.dart';
 import 'package:monkeyssh/presentation/widgets/acp_turn_recovery_banner.dart';
 
 import '../helpers/tooltip_finder.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 
 Widget _app(
@@ -75,10 +74,7 @@ void registerAcpTurnRecoveryTests() {
     }
 
     testWidgets('both banners fit an accessibility text size', (tester) async {
-      tester.view
-        ..physicalSize = const Size(375, 1400)
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(375, 1400));
       final manager = RecordingAcpSessionManager()
         ..throwOnPrompt = const AcpConnectionClosedException();
       final controller = await pumpComposer(
@@ -160,10 +156,7 @@ void registerAcpTurnRecoveryTests() {
     ) async {
       // The test font is wider than Inter, so a phone width would leave the
       // message less room than it really gets.
-      tester.view
-        ..physicalSize = const Size(600, 800)
-        ..devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+      useViewSize(tester, const Size(600, 800));
       await tester.pumpWidget(
         _app(
           AcpTurnRecoveryBanner(

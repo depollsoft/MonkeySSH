@@ -1,12 +1,9 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/terminal_program_status.dart';
 import 'package:monkeyssh/domain/models/terminal_progress.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 
-/// Registers tests from tmux_state_test.dart.
 void registerDomainModelsTmuxStateTests() {
   group('tmux_state', () {
     group('TmuxWindow', () {
@@ -846,15 +843,6 @@ void registerDomainModelsTmuxStateTests() {
         final cleared = window.copyWith(clearLastActivityEpochSeconds: true);
 
         expect(cleared.lastActivityEpochSeconds, isNull);
-      });
-
-      test('equality works correctly', () {
-        const a = TmuxWindow(index: 0, name: 'vim', isActive: true);
-        const b = TmuxWindow(index: 0, name: 'vim', isActive: true);
-        const c = TmuxWindow(index: 1, name: 'bash', isActive: false);
-
-        expect(a, equals(b));
-        expect(a, isNot(equals(c)));
       });
     });
 

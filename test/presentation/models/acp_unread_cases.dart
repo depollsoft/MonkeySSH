@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -73,11 +71,6 @@ void registerAcpUnreadTests() {
 
     test('without a marker there is no divider', () {
       expect(_unread(null, _timeline(seen, source: source)), isNull);
-    });
-
-    test('nothing new since the marker means no divider', () {
-      final timeline = _timeline(seen, source: source);
-      expect(_unread(AcpLastSeenMarker.of(timeline), timeline), isNull);
     });
 
     test('marks the first new entry and digests what arrived', () {

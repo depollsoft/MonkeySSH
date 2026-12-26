@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 
@@ -14,39 +12,17 @@ import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
-import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
-import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 
+import '../../helpers/fake_monkeymux_installer.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
+import '../../helpers/wait_until.dart';
 
 const _bridgeId = '0123456789abcdef0123456789abcdef';
 const _clientId = 'fedcba9876543210fedcba9876543210';
 const _token = 'test-process-token-0001';
 final _now = DateTime(2026, 10, 9, 12);
-
-final class _FakeInstaller extends MonkeyMuxInstallerService {
-  _FakeInstaller()
-    : super(
-        manifestFuture: Future.value(
-          const MonkeyMuxManifest(version: 'test', entries: []),
-        ),
-        remoteFileService: const RemoteFileService(),
-      );
-
-  @override
-  Future<MonkeyMuxInstallation> ensureInstalled(
-    SshSession session, {
-    SshExecPriority priority = SshExecPriority.low,
-    MonkeyMuxInstallConfirmation? confirmInstall,
-    MonkeyMuxInstallation? Function()? reuseInstallation,
-  }) async => const MonkeyMuxInstallation(
-    executablePath: '/helper',
-    platform: 'linux-amd64',
-    version: 'test',
-  );
-}
 
 /// One SSH exec channel running `monkeymux acp connect`.
 final class _Channel extends Fake implements SSHSession {
@@ -87,6 +63,14 @@ final class _Channel extends Fake implements SSHSession {
     ),
   );
 
+  /// Moves the lease to the iPhone, which leaves this device refused.
+  void sendLease({int? acceptedInputs}) => send({
+    'type': 'lease',
+    'bridgeId': _bridgeId,
+    'writer': {'label': 'iPhone', 'idleSeconds': 0},
+    'acceptedInputs': ?acceptedInputs,
+  });
+
   Future<void> remoteClose() {
     if (!_done.isCompleted) _done.complete();
     return _stdout.close();
@@ -123,6 +107,18 @@ Map<String, Object?> _hello({
   'writer': ?writer,
 };
 
+/// The answer to a device that asks for a chat the iPhone holds.
+Map<String, Object?> _heldHello({int idleSeconds = 0}) => _hello(
+  canSend: false,
+  writer: {'label': 'iPhone', 'idleSeconds': idleSeconds},
+);
+
+/// The next state in which [transport] reports another device's lease.
+Future<MonkeyMuxAcpTransportState> _held(MonkeyMuxAcpTransport transport) =>
+    transport.states.firstWhere(
+      (state) => state.status == MonkeyMuxAcpTransportStatus.heldElsewhere,
+    );
+
 /// Opens a transport whose channels answer each hello with [answer].
 ({MonkeyMuxAcpTransport transport, List<_Channel> channels}) _open({
   required void Function(_Channel channel, Map<String, Object?> hello) answer,
@@ -142,19 +138,10 @@ Map<String, Object?> _hello({
         channels.add(channel);
         return channel;
       });
-  final session = SshSession(
-    connectionId: 1,
-    hostId: 7,
-    client: client,
-    config: const SshConnectionConfig(
-      hostname: 'example.com',
-      port: 22,
-      username: 'demo',
-    ),
-  );
+  final session = testSshSession(client, hostId: 7, username: 'demo');
   final transport =
       MonkeyMuxAcpBridgeService(
-        installer: _FakeInstaller(),
+        installer: FakeMonkeyMuxInstaller(),
         diagnostics: const NoopDiagnosticsLogger(),
         deviceLabel: 'iPad',
         clientToken: _token,
@@ -172,17 +159,6 @@ Map<String, Object?> _hello({
   return (transport: transport, channels: channels);
 }
 
-Future<void> _waitUntil(bool Function() condition) async {
-  final deadline = DateTime.now().add(const Duration(seconds: 2));
-  while (!condition()) {
-    if (DateTime.now().isAfter(deadline)) {
-      throw TimeoutException('Condition was not met');
-    }
-    await Future<void>.delayed(const Duration(milliseconds: 5));
-  }
-}
-
-/// Registers tests from monkeymux_acp_writer_lease_test.dart.
 void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
   group('monkeymux_acp_writer_lease', () {
     tearDown(resetQueuedSshExecsForTesting);
@@ -192,7 +168,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         takeOver: true,
         answer: (channel, _) => channel.send(_hello(canSend: true)),
       );
-      await _waitUntil(() => transport.isConnected);
+      await waitUntil(() => transport.isConnected);
 
       final hello = channels.single.frames.first;
       expect(hello['capabilities'], [
@@ -211,7 +187,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
 
       // A later reconnect must not take back a lease another device took.
       await channels.single.remoteClose();
-      await _waitUntil(() => channels.length == 2 && transport.isConnected);
+      await waitUntil(() => channels.length == 2 && transport.isConnected);
       expect(channels.last.frames.first.containsKey('takeover'), isFalse);
       expect(channels.last.frames.first['clientToken'], _token);
     });
@@ -226,22 +202,10 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
             unawaited(channel.remoteClose());
             return;
           }
-          channel.send(
-            _hello(
-              canSend: false,
-              writer: {'label': 'iPhone', 'idleSeconds': 0},
-            ),
-          );
+          channel.send(_heldHello());
         },
       );
-      final states = <MonkeyMuxAcpTransportState>[];
-      transport.states.listen(states.add);
-
-      await _waitUntil(
-        () => states.any(
-          (state) => state.status == MonkeyMuxAcpTransportStatus.heldElsewhere,
-        ),
-      );
+      await _held(transport);
       expect(channels.first.frames.first['takeover'], isTrue);
       // Another device may have taken the chat back since; only a new tap
       // takes it again.
@@ -276,7 +240,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       transport.states.listen(states.add);
       final errors = <MonkeyMuxAcpBridgeException>[];
       transport.errors.listen(errors.add);
-      await _waitUntil(() => transport.isConnected);
+      await waitUntil(() => transport.isConnected);
 
       expect(channels, hasLength(3));
       expect(errors, isEmpty);
@@ -320,9 +284,9 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
           }
         },
       );
-      await _waitUntil(() => transport.isConnected);
+      await waitUntil(() => transport.isConnected);
       await channels.single.remoteClose();
-      await _waitUntil(() => channels.length == 3 && transport.isConnected);
+      await waitUntil(() => channels.length == 3 && transport.isConnected);
 
       expect(channels[0].frames.first.containsKey('previousClientId'), isFalse);
       // The bridge reports the count of the connection the app last heard
@@ -333,12 +297,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
 
     test('a lease held elsewhere ends the attach without failing', () async {
       final (:transport, :channels) = _open(
-        answer: (channel, _) => channel.send(
-          _hello(
-            canSend: false,
-            writer: {'label': 'iPhone', 'idleSeconds': 180},
-          ),
-        ),
+        answer: (channel, _) => channel.send(_heldHello(idleSeconds: 180)),
       );
       final errors = <MonkeyMuxAcpBridgeException>[];
       transport.errors.listen(errors.add);
@@ -349,7 +308,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         utf8.encode('{"jsonrpc":"2.0","id":1,"method":"x"}\n'),
       );
 
-      await _waitUntil(
+      await waitUntil(
         () => states.any(
           (state) => state.status == MonkeyMuxAcpTransportStatus.heldElsewhere,
         ),
@@ -363,7 +322,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       );
       expect(held.writer!.leaseLost, isFalse);
       expect(errors, isEmpty);
-      await _waitUntil(() => channels.single.closed);
+      await waitUntil(() => channels.single.closed);
       // The queued input never left this device, and no reconnect follows.
       expect(channels.single.types, ['hello']);
       await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -379,12 +338,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       'a pending request fails at once when the lease is held elsewhere',
       () async {
         final (:transport, channels: _) = _open(
-          answer: (channel, _) => channel.send(
-            _hello(
-              canSend: false,
-              writer: {'label': 'iPhone', 'idleSeconds': 0},
-            ),
-          ),
+          answer: (channel, _) => channel.send(_heldHello()),
         );
         final connection = AcpJsonRpcConnection(transport: transport);
         addTearDown(connection.close);
@@ -404,20 +358,16 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       transport.states.listen(states.add);
       final errors = <MonkeyMuxAcpBridgeException>[];
       transport.errors.listen(errors.add);
-      await _waitUntil(() => transport.isConnected);
+      await waitUntil(() => transport.isConnected);
 
       channels.single
-        ..send({
-          'type': 'lease',
-          'bridgeId': _bridgeId,
-          'writer': {'label': 'iPhone', 'idleSeconds': 0},
-        })
+        ..sendLease()
         // The bridge rejects input that raced the lease move; that is expected.
         ..send({
           'type': 'error',
           'error': 'ACP bridge is attached by another writer',
         });
-      await _waitUntil(() => channels.single.closed);
+      await waitUntil(() => channels.single.closed);
 
       expect(states.last.status, MonkeyMuxAcpTransportStatus.heldElsewhere);
       expect(states.last.writer!.label, 'iPhone');
@@ -435,25 +385,15 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       var attaches = 0;
       final (:transport, :channels) = _open(
         answer: (channel, _) => channel.send(
-          ++attaches == 1
-              ? _hello(canSend: true)
-              : _hello(
-                  canSend: false,
-                  writer: {'label': 'iPhone', 'idleSeconds': 5},
-                ),
+          ++attaches == 1 ? _hello(canSend: true) : _heldHello(idleSeconds: 5),
         ),
       );
-      final states = <MonkeyMuxAcpTransportState>[];
-      transport.states.listen(states.add);
-      await _waitUntil(() => transport.isConnected);
+      final held = _held(transport);
+      await waitUntil(() => transport.isConnected);
 
       await channels.single.remoteClose();
-      await _waitUntil(
-        () =>
-            states.isNotEmpty &&
-            states.last.status == MonkeyMuxAcpTransportStatus.heldElsewhere,
-      );
-      expect(states.last.writer!.leaseLost, isTrue);
+      final state = await held;
+      expect(state.writer!.leaseLost, isTrue);
     });
 
     String prompt(int id, String sessionId) =>
@@ -464,20 +404,15 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       final (:transport, :channels) = _open(
         answer: (channel, _) => channel.send(_hello(canSend: true)),
       );
-      await _waitUntil(() => transport.isConnected);
+      await waitUntil(() => transport.isConnected);
       await transport.write(utf8.encode(prompt(1, 'kept')));
       await transport.write(utf8.encode(prompt(2, 'dropped')));
       expect(channels.single.types, ['hello', 'input', 'input']);
 
       // The bridge took the first input, then the lease moved and it dropped
       // the second.
-      channels.single.send({
-        'type': 'lease',
-        'bridgeId': _bridgeId,
-        'writer': {'label': 'iPhone', 'idleSeconds': 0},
-        'acceptedInputs': 1,
-      });
-      await _waitUntil(() => channels.single.closed);
+      channels.single.sendLease(acceptedInputs: 1);
+      await waitUntil(() => channels.single.closed);
 
       expect(transport.promptDelivery('kept'), AcpInputDelivery.delivered);
       expect(transport.promptDelivery('dropped'), AcpInputDelivery.notSent);
@@ -493,18 +428,13 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         final (:transport, :channels) = _open(
           answer: (channel, _) => channel.send(_hello(canSend: true)),
         );
-        await _waitUntil(() => transport.isConnected);
+        await waitUntil(() => transport.isConnected);
         await transport.write(utf8.encode(prompt(1, 'session')));
         await transport.write(utf8.encode(prompt(2, 'session')));
         expect(channels.single.types, ['hello', 'input', 'input']);
 
-        channels.single.send({
-          'type': 'lease',
-          'bridgeId': _bridgeId,
-          'writer': {'label': 'iPhone', 'idleSeconds': 0},
-          'acceptedInputs': 1,
-        });
-        await _waitUntil(() => channels.single.closed);
+        channels.single.sendLease(acceptedInputs: 1);
+        await waitUntil(() => channels.single.closed);
 
         expect(
           transport.promptDelivery('session', requestId: 1),
@@ -523,7 +453,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         final (:transport, :channels) = _open(
           answer: (channel, _) => channel.send(_hello(canSend: true)),
         );
-        await _waitUntil(() => transport.isConnected);
+        await waitUntil(() => transport.isConnected);
         await transport.write(utf8.encode(prompt(1, 'session')));
         // The first turn ends, and the lease moves before the follow-up the
         // app queued behind it reached the transport.
@@ -538,13 +468,8 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
               'result': {'stopReason': 'end_turn'},
             },
           })
-          ..send({
-            'type': 'lease',
-            'bridgeId': _bridgeId,
-            'writer': {'label': 'iPhone', 'idleSeconds': 0},
-            'acceptedInputs': 1,
-          });
-        await _waitUntil(() => channels.single.closed);
+          ..sendLease(acceptedInputs: 1);
+        await waitUntil(() => channels.single.closed);
 
         // The follow-up must not inherit the answered turn's delivery.
         expect(transport.promptDelivery('session'), AcpInputDelivery.notSent);
@@ -558,26 +483,21 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         final (:transport, :channels) = _open(
           reconnectBackoff: const [Duration(milliseconds: 50)],
           answer: (channel, _) => channel.send(
-            ++attaches == 1
-                ? _hello(canSend: true)
-                : _hello(
-                    canSend: false,
-                    writer: {'label': 'iPhone', 'idleSeconds': 0},
-                  ),
+            ++attaches == 1 ? _hello(canSend: true) : _heldHello(),
           ),
         );
         final states = <MonkeyMuxAcpTransportState>[];
         transport.states.listen(states.add);
-        await _waitUntil(() => transport.isConnected);
+        await waitUntil(() => transport.isConnected);
         await channels.single.remoteClose();
-        await _waitUntil(
+        await waitUntil(
           () => states.any(
             (state) => state.status == MonkeyMuxAcpTransportStatus.reconnecting,
           ),
         );
         // The phone wakes and the user sends before the reconnect answers.
         await transport.write(utf8.encode(prompt(1, 'session')));
-        await _waitUntil(
+        await waitUntil(
           () => states.last.status == MonkeyMuxAcpTransportStatus.heldElsewhere,
         );
 
@@ -592,24 +512,14 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         var attaches = 0;
         final (:transport, :channels) = _open(
           answer: (channel, _) => channel.send(
-            ++attaches == 1
-                ? _hello(canSend: true)
-                : _hello(
-                    canSend: false,
-                    writer: {'label': 'iPhone', 'idleSeconds': 0},
-                  ),
+            ++attaches == 1 ? _hello(canSend: true) : _heldHello(),
           ),
         );
-        final states = <MonkeyMuxAcpTransportState>[];
-        transport.states.listen(states.add);
-        await _waitUntil(() => transport.isConnected);
+        final held = _held(transport);
+        await waitUntil(() => transport.isConnected);
         await transport.write(utf8.encode(prompt(1, 'session')));
         await channels.single.remoteClose();
-        await _waitUntil(
-          () =>
-              states.isNotEmpty &&
-              states.last.status == MonkeyMuxAcpTransportStatus.heldElsewhere,
-        );
+        await held;
 
         expect(transport.promptDelivery('session'), AcpInputDelivery.unknown);
       },
@@ -620,22 +530,10 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       () async {
         final (:transport, channels: _) = _open(
           lastAcknowledgedSequence: 5,
-          answer: (channel, _) => channel.send(
-            _hello(
-              canSend: false,
-              writer: {'label': 'iPhone', 'idleSeconds': 0},
-            ),
-          ),
+          answer: (channel, _) => channel.send(_heldHello()),
         );
-        final states = <MonkeyMuxAcpTransportState>[];
-        transport.states.listen(states.add);
-
-        await _waitUntil(
-          () =>
-              states.isNotEmpty &&
-              states.last.status == MonkeyMuxAcpTransportStatus.heldElsewhere,
-        );
-        expect(states.last.writer!.leaseLost, isTrue);
+        final state = await _held(transport);
+        expect(state.writer!.leaseLost, isTrue);
       },
     );
 
@@ -645,15 +543,11 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         final (:transport, :channels) = _open(
           answer: (channel, _) => channel.send(_hello(canSend: true)),
         );
-        await _waitUntil(() => transport.isConnected);
+        await waitUntil(() => transport.isConnected);
         await transport.write(utf8.encode(prompt(1, 'session')));
         // A bridge built before the count existed.
-        channels.single.send({
-          'type': 'lease',
-          'bridgeId': _bridgeId,
-          'writer': {'label': 'iPhone', 'idleSeconds': 0},
-        });
-        await _waitUntil(() => channels.single.closed);
+        channels.single.sendLease();
+        await waitUntil(() => channels.single.closed);
 
         expect(transport.promptDelivery('session'), AcpInputDelivery.unknown);
       },
@@ -663,18 +557,13 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       final (:transport, :channels) = _open(
         answer: (channel, _) => channel.send(_hello(canSend: true)),
       );
-      await _waitUntil(() => transport.isConnected);
+      await waitUntil(() => transport.isConnected);
       await transport.write(utf8.encode(prompt(1, 'long-turn')));
       for (var id = 2; id < 50; id++) {
         await transport.write(utf8.encode(prompt(id, 'fork')));
       }
-      channels.single.send({
-        'type': 'lease',
-        'bridgeId': _bridgeId,
-        'writer': {'label': 'iPhone', 'idleSeconds': 0},
-        'acceptedInputs': 49,
-      });
-      await _waitUntil(() => channels.single.closed);
+      channels.single.sendLease(acceptedInputs: 49);
+      await waitUntil(() => channels.single.closed);
 
       expect(transport.promptDelivery('long-turn'), AcpInputDelivery.delivered);
       expect(transport.promptDelivery('fork'), AcpInputDelivery.delivered);
@@ -688,18 +577,13 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
             ..['previousAcceptedInputs'] = 1,
         ),
       );
-      await _waitUntil(() => transport.isConnected);
+      await waitUntil(() => transport.isConnected);
       await transport.write(utf8.encode(prompt(1, 'session')));
       // A network switch: the same process reclaims the lease on a new channel.
       await channels.single.remoteClose();
-      await _waitUntil(() => channels.length == 2 && transport.isConnected);
-      channels.last.send({
-        'type': 'lease',
-        'bridgeId': _bridgeId,
-        'writer': {'label': 'iPhone', 'idleSeconds': 0},
-        'acceptedInputs': 0,
-      });
-      await _waitUntil(() => channels.last.closed);
+      await waitUntil(() => channels.length == 2 && transport.isConnected);
+      channels.last.sendLease(acceptedInputs: 0);
+      await waitUntil(() => channels.last.closed);
 
       expect(transport.promptDelivery('session'), AcpInputDelivery.delivered);
     });
@@ -710,25 +594,15 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         var attaches = 0;
         final (:transport, :channels) = _open(
           answer: (channel, _) => channel.send(
-            ++attaches == 1
-                  ? _hello(canSend: true)
-                  : _hello(
-                      canSend: false,
-                      writer: {'label': 'iPhone', 'idleSeconds': 0},
-                    )
+            ++attaches == 1 ? _hello(canSend: true) : _heldHello()
               ..['previousAcceptedInputs'] = 0,
           ),
         );
-        final states = <MonkeyMuxAcpTransportState>[];
-        transport.states.listen(states.add);
-        await _waitUntil(() => transport.isConnected);
+        final held = _held(transport);
+        await waitUntil(() => transport.isConnected);
         await transport.write(utf8.encode(prompt(1, 'session')));
         await channels.single.remoteClose();
-        await _waitUntil(
-          () =>
-              states.isNotEmpty &&
-              states.last.status == MonkeyMuxAcpTransportStatus.heldElsewhere,
-        );
+        await held;
 
         // The bridge took nothing from the dropped channel.
         expect(transport.promptDelivery('session'), AcpInputDelivery.notSent);
@@ -745,7 +619,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
       transport.incomingFrames.listen(delivered.add);
       final errors = <MonkeyMuxAcpBridgeException>[];
       transport.errors.listen(errors.add);
-      await _waitUntil(() => transport.isConnected);
+      await waitUntil(() => transport.isConnected);
 
       channels.single
         ..send({
@@ -764,12 +638,12 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
             'params': {'sessionId': 'session'},
           },
         });
-      await _waitUntil(() => delivered.isNotEmpty);
+      await waitUntil(() => delivered.isNotEmpty);
 
       // The second frame followed the first without a gap.
       expect(delivered.single.message['method'], 'session/update');
       expect(errors, isEmpty);
-      await _waitUntil(
+      await waitUntil(
         () => channels.single.frames.any(
           (frame) => frame['type'] == 'ack' && frame['ack'] == 2,
         ),
@@ -792,7 +666,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         );
         // Named before the channel opens, so the hello says it.
         transport.setOpenSessions({'b', 'a'});
-        await _waitUntil(() => transport.isConnected);
+        await waitUntil(() => transport.isConnected);
         expect(channels.single.frames.first['sessions'], ['a', 'b']);
         expect(declared(channels.single), isEmpty);
 
@@ -811,7 +685,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         );
 
         await channels.single.remoteClose();
-        await _waitUntil(() => channels.length == 2 && transport.isConnected);
+        await waitUntil(() => channels.length == 2 && transport.isConnected);
         expect(channels.last.frames.first['sessions'], ['b']);
         expect(declared(channels.last), isEmpty);
         transport.setOpenSessions(const <String>{});
@@ -820,7 +694,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         // A hello that names no session leaves the bridge's record as it
         // was, so the client says again that it has none open.
         await channels.last.remoteClose();
-        await _waitUntil(() => channels.length == 3 && transport.isConnected);
+        await waitUntil(() => channels.length == 3 && transport.isConnected);
         expect(channels.last.frames.first.containsKey('sessions'), isFalse);
         expect(declared(channels.last), shares ? [isEmpty] : isEmpty);
         await transport.close();
@@ -852,7 +726,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         // Not written before the bridge has said what it does.
         expect(transport.sharesQueue, isFalse);
         expect(transport.sendQueueOp(op), isFalse);
-        await _waitUntil(() => transport.isConnected);
+        await waitUntil(() => transport.isConnected);
         expect(transport.sharesQueue, keepsQueue);
         // An older bridge is never sent a frame it would refuse.
         expect(transport.sendQueueOp(op), keepsQueue);
@@ -864,14 +738,14 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
         answers = false;
         await channels.single.remoteClose();
         expect(transport.sendQueueOp(op), isFalse);
-        await _waitUntil(
+        await waitUntil(
           () =>
               channels.length == 2 &&
               channels.last.frames.any((frame) => frame['type'] == 'hello'),
         );
         expect(transport.sendQueueOp(op), isFalse);
         hello(channels.last);
-        await _waitUntil(() => transport.isConnected);
+        await waitUntil(() => transport.isConnected);
         expect(written(channels.last), isEmpty);
         expect(transport.sendQueueOp(op), keepsQueue);
         await transport.close();
@@ -897,7 +771,7 @@ void registerDomainServicesMonkeymuxAcpWriterLeaseTests() {
             answer: (channel, _) =>
                 channel.send(_hello(canSend: true, leaseAware: leaseAware)),
           );
-          await _waitUntil(() => transport.isConnected);
+          await waitUntil(() => transport.isConnected);
           await Future<void>.delayed(const Duration(milliseconds: 60));
           final acks = channels.single.types.where((type) => type == 'ack');
           expect(

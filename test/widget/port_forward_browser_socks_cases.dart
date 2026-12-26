@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs, depend_on_referenced_packages
-
 import 'dart:async';
 
 import 'package:flutter/services.dart';
@@ -20,14 +18,10 @@ import 'package:webview_flutter/webview_flutter.dart'
     show WebViewController, WebViewWidget;
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 
+import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 
 class _Settings extends Mock implements SettingsService {}
-
-class _NoSessions extends ActiveSessionsNotifier {
-  @override
-  Map<int, SshConnectionState> build() => {};
-}
 
 /// Records native proxy calls and web view creation in one timeline.
 final _events = <String>[];
@@ -145,9 +139,14 @@ class _WebViewWidget extends PlatformWebViewWidget {
   Widget build(BuildContext context) => const SizedBox.expand();
 }
 
+const _running = SocksForwardRoute(connectionId: 1, port: 41080);
+
 /// Like the real source, it stops tracking the route once disposed.
 class _RouteSource extends ChangeNotifier implements SocksForwardRouteSource {
   _RouteSource(this._route);
+
+  /// Starts with the forward up on connection 1.
+  _RouteSource.running() : _route = _running;
 
   SocksForwardRoute? _route;
   int restarts = 0;
@@ -256,36 +255,12 @@ final _browserCreated = [
   'attach-store:$_store',
 ];
 
-final _forward = PortForward(
-  id: 7,
-  name: 'Office',
-  hostId: 42,
-  forwardType: 'dynamic',
-  localHost: '127.0.0.1',
-  localPort: 0,
-  remoteHost: '',
-  remotePort: 0,
-  autoStart: false,
-  createdAt: DateTime(2026),
-);
-
-final _otherForward = PortForward(
-  id: 8,
-  name: 'Lab',
-  hostId: 43,
-  forwardType: 'dynamic',
-  localHost: '127.0.0.1',
-  localPort: 0,
-  remoteHost: '',
-  remotePort: 0,
-  autoStart: false,
-  createdAt: DateTime(2026),
-);
+final _forward = testSocksForward();
+final _otherForward = testSocksForward(id: 8, hostId: 43, name: 'Lab');
 
 const _proxyChannel = MethodChannel(SocksBrowserProxyService.channelName);
 const _sinkPort = 9;
 
-/// Registers tests from port_forward_browser_socks_test.dart.
 void registerWidgetPortForwardBrowserSocksTests() {
   group('port_forward_browser_socks', () {
     late _WebViewPlatform platform;
@@ -347,16 +322,23 @@ void registerWidgetPortForwardBrowserSocksTests() {
       );
     }
 
+    Future<void> settle(WidgetTester tester) async {
+      for (var i = 0; i < 5; i++) {
+        await tester.pump();
+      }
+    }
+
+    /// Shows [screen]; each SOCKS browser in it takes the [nextSource].
     Future<void> pumpScreen(
       WidgetTester tester,
       Widget screen, {
-      _RouteSource? source,
+      _RouteSource Function()? nextSource,
     }) async {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
             settingsServiceProvider.overrideWithValue(settings),
-            activeSessionsProvider.overrideWith(_NoSessions.new),
+            activeSessionsProvider.overrideWith(TestActiveSessionsNotifier.new),
             socksBrowserProxyServiceProvider.overrideWithValue(
               SocksBrowserProxyService(
                 platform: TargetPlatform.iOS,
@@ -364,23 +346,15 @@ void registerWidgetPortForwardBrowserSocksTests() {
               ),
             ),
             socksBrowserStoreBinderProvider.overrideWithValue(stores),
-            if (source != null)
+            if (nextSource != null)
               socksForwardRouteSourceFactoryProvider.overrideWithValue(
-                (_) => source,
+                (_) => nextSource(),
               ),
           ],
           child: MaterialApp(home: screen),
         ),
       );
-      for (var i = 0; i < 5; i++) {
-        await tester.pump();
-      }
-    }
-
-    Future<void> settle(WidgetTester tester) async {
-      for (var i = 0; i < 5; i++) {
-        await tester.pump();
-      }
+      await settle(tester);
     }
 
     /// Shows a SOCKS browser for each name in [visible], stacked; a browser
@@ -391,43 +365,24 @@ void registerWidgetPortForwardBrowserSocksTests() {
       ValueNotifier<List<String>> visible,
       List<_RouteSource> sources, {
       Map<String, PortForward> forwards = const {},
-    }) async {
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            settingsServiceProvider.overrideWithValue(settings),
-            activeSessionsProvider.overrideWith(_NoSessions.new),
-            socksBrowserProxyServiceProvider.overrideWithValue(
-              SocksBrowserProxyService(
-                platform: TargetPlatform.iOS,
-                sinkPort: () async => _sinkPort,
+    }) => pumpScreen(
+      tester,
+      ValueListenableBuilder<List<String>>(
+        valueListenable: visible,
+        builder: (context, names, _) => Stack(
+          children: [
+            for (final name in names)
+              Positioned.fill(
+                key: ValueKey(name),
+                child: PortForwardBrowserScreen.socks(
+                  socksForward: forwards[name] ?? _forward,
+                ),
               ),
-            ),
-            socksBrowserStoreBinderProvider.overrideWithValue(stores),
-            socksForwardRouteSourceFactoryProvider.overrideWithValue(
-              (_) => sources.removeAt(0),
-            ),
           ],
-          child: MaterialApp(
-            home: ValueListenableBuilder<List<String>>(
-              valueListenable: visible,
-              builder: (context, names, _) => Stack(
-                children: [
-                  for (final name in names)
-                    Positioned.fill(
-                      key: ValueKey(name),
-                      child: PortForwardBrowserScreen.socks(
-                        socksForward: forwards[name] ?? _forward,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
         ),
-      );
-      await settle(tester);
-    }
+      ),
+      nextSource: () => sources.removeAt(0),
+    );
 
     Future<void> pumpBrowser(WidgetTester tester, _RouteSource source) =>
         pumpScreen(
@@ -436,7 +391,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
             socksForward: _forward,
             socksHostLabel: 'Dev box',
           ),
-          source: source,
+          nextSource: () => source,
         );
 
     /// Disposes the browser and lets its teardown run.
@@ -474,9 +429,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
       tester,
     ) async {
       mockProxyChannel();
-      final source = _RouteSource(
-        const SocksForwardRoute(connectionId: 1, port: 41080),
-      );
+      final source = _RouteSource.running();
       await pumpBrowser(tester, source);
 
       // The proxy is in place before any web view exists, and the web view
@@ -547,9 +500,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
       tester,
     ) async {
       mockProxyChannel();
-      final source = _RouteSource(
-        const SocksForwardRoute(connectionId: 1, port: 41080),
-      );
+      final source = _RouteSource.running();
       await pumpBrowser(tester, source);
       await openAddress(tester, '10.0.0.5:8080');
       final page = Uri.parse('http://10.0.0.5:8080');
@@ -595,9 +546,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
       tester,
     ) async {
       mockProxyChannel();
-      final source = _RouteSource(
-        const SocksForwardRoute(connectionId: 1, port: 41080),
-      );
+      final source = _RouteSource.running();
       await pumpBrowser(tester, source);
       await openAddress(tester, '10.0.0.5:8080');
       // A link to a second page starts, and the forward drops before it commits.
@@ -623,9 +572,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
       tester,
     ) async {
       mockProxyChannel();
-      final source = _RouteSource(
-        const SocksForwardRoute(connectionId: 1, port: 41080),
-      );
+      final source = _RouteSource.running();
       await pumpBrowser(tester, source);
       final controller = platform.controllers.single
         ..setupGate = Completer<void>();
@@ -646,9 +593,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
       tester,
     ) async {
       mockProxyChannel();
-      final source = _RouteSource(
-        const SocksForwardRoute(connectionId: 1, port: 41080),
-      );
+      final source = _RouteSource.running();
       await pumpBrowser(tester, source);
       final controller = platform.controllers.single
         ..setupGate = Completer<void>();
@@ -668,8 +613,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
       final gate = Completer<void>();
       final source = _RouteSource(null)
         ..restartGate = gate
-        ..onRestart = () =>
-            const SocksForwardRoute(connectionId: 1, port: 41080);
+        ..onRestart = () => _running;
       await pumpBrowser(tester, source);
       expect(find.text('starting tunnel'), findsOneWidget);
 
@@ -691,12 +635,11 @@ void registerWidgetPortForwardBrowserSocksTests() {
       tester,
     ) async {
       mockProxyChannel();
-      const route = SocksForwardRoute(connectionId: 1, port: 41080);
       final visible = ValueNotifier(['first']);
       addTearDown(visible.dispose);
       await pumpBrowsers(tester, visible, [
-        _RouteSource(null)..onRestart = () => route,
-        _RouteSource(route),
+        _RouteSource(null)..onRestart = () => _running,
+        _RouteSource.running(),
       ]);
       // The first browser started the forward.
       expect(_events, _browserCreated);
@@ -727,7 +670,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
         tester,
         visible,
         [
-          _RouteSource(const SocksForwardRoute(connectionId: 1, port: 41080)),
+          _RouteSource.running(),
           _RouteSource(const SocksForwardRoute(connectionId: 2, port: 41090)),
         ],
         forwards: {'lab': _otherForward},
@@ -756,15 +699,14 @@ void registerWidgetPortForwardBrowserSocksTests() {
       tester,
     ) async {
       mockProxyChannel();
-      const route = SocksForwardRoute(connectionId: 1, port: 41080);
       final gate = Completer<void>();
       final visible = ValueNotifier(['closing']);
       addTearDown(visible.dispose);
       await pumpBrowsers(tester, visible, [
         _RouteSource(null)
           ..restartGate = gate
-          ..onRestart = () => route,
-        _RouteSource(route),
+          ..onRestart = () => _running,
+        _RouteSource.running(),
       ]);
       expect(find.text('starting tunnel'), findsOneWidget);
 
@@ -793,8 +735,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
       // auto-start rule has brought it up on the session.
       final source = _RouteSource(null)
         ..startsForward = false
-        ..onRestart = () =>
-            const SocksForwardRoute(connectionId: 1, port: 41080);
+        ..onRestart = () => _running;
       await pumpBrowser(tester, source);
       expect(find.text('browse via Office'), findsOneWidget);
 
@@ -810,9 +751,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
       mockProxyChannel(
         applyFails: (port) => port == _sinkPort && sinkFailures-- > 0,
       );
-      final source = _RouteSource(
-        const SocksForwardRoute(connectionId: 1, port: 41080),
-      );
+      final source = _RouteSource.running();
       await pumpBrowser(tester, source);
       await openAddress(tester, '10.0.0.5:8080');
 
@@ -847,9 +786,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
 
     testWidgets('a forward coming back ends the sink retries', (tester) async {
       mockProxyChannel(applyFails: (port) => port == _sinkPort);
-      final source = _RouteSource(
-        const SocksForwardRoute(connectionId: 1, port: 41080),
-      );
+      final source = _RouteSource.running();
       await pumpBrowser(tester, source);
       await openAddress(tester, '10.0.0.5:8080');
       source.route = null;
@@ -876,9 +813,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
     ) async {
       final gate = Completer<void>();
       mockProxyChannel(applyGate: (port) => port == 41090 ? gate : null);
-      final source = _RouteSource(
-        const SocksForwardRoute(connectionId: 1, port: 41080),
-      );
+      final source = _RouteSource.running();
       await pumpBrowser(tester, source);
       await openAddress(tester, '10.0.0.5:8080');
 
@@ -892,9 +827,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
 
       source.route = null;
       gate.complete();
-      for (var i = 0; i < 4; i++) {
-        await tester.pump();
-      }
+      await settle(tester);
       expect(find.text('starting tunnel'), findsNothing);
       expect(find.text('tunnel down'), findsOneWidget);
       expect(find.text('Restart forward'), findsOneWidget);
@@ -917,12 +850,9 @@ void registerWidgetPortForwardBrowserSocksTests() {
       );
       expect(platform.controllers, isEmpty);
 
-      source.onRestart = () =>
-          const SocksForwardRoute(connectionId: 1, port: 41080);
+      source.onRestart = () => _running;
       await tester.tap(find.text('Restart forward'));
-      for (var i = 0; i < 4; i++) {
-        await tester.pump();
-      }
+      await settle(tester);
       expect(source.restarts, 2);
       expect(_events, _browserCreated);
       expect(find.text('browse via Office'), findsOneWidget);
@@ -937,17 +867,14 @@ void registerWidgetPortForwardBrowserSocksTests() {
       tester,
     ) async {
       mockProxyChannel();
-      final source =
-          _RouteSource(const SocksForwardRoute(connectionId: 1, port: 41080))
-            ..probeResult = false
-            ..onRestart = () =>
-                const SocksForwardRoute(connectionId: 1, port: 41095);
+      final source = _RouteSource.running()
+        ..probeResult = false
+        ..onRestart = () =>
+            const SocksForwardRoute(connectionId: 1, port: 41095);
       await pumpBrowser(tester, source);
 
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      for (var i = 0; i < 4; i++) {
-        await tester.pump();
-      }
+      await settle(tester);
       expect(source.restarts, 1);
       expect(_events.last, 'apply:41095');
       expect(find.text('browse via Office'), findsOneWidget);
@@ -956,9 +883,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
 
     testWidgets('blocks links that hand pages to other apps', (tester) async {
       mockProxyChannel();
-      final source = _RouteSource(
-        const SocksForwardRoute(connectionId: 1, port: 41080),
-      );
+      final source = _RouteSource.running();
       await pumpBrowser(tester, source);
       await openAddress(tester, '10.0.0.5:8080');
 
@@ -1005,9 +930,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
 
     testWidgets('explains why SOCKS browsing is unavailable', (tester) async {
       mockProxyChannel(supported: false);
-      final source = _RouteSource(
-        const SocksForwardRoute(connectionId: 1, port: 41080),
-      );
+      final source = _RouteSource.running();
       await pumpBrowser(tester, source);
 
       expect(find.text('socks browsing unavailable'), findsOneWidget);
@@ -1023,9 +946,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
       tester,
     ) async {
       mockProxyChannel();
-      final source = _RouteSource(
-        const SocksForwardRoute(connectionId: 1, port: 41080),
-      );
+      final source = _RouteSource.running();
       await pumpBrowser(tester, source);
 
       // Nothing to go back, forward or reload to before the first page.
@@ -1065,7 +986,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
         ProviderScope(
           overrides: [
             settingsServiceProvider.overrideWithValue(settings),
-            activeSessionsProvider.overrideWith(_NoSessions.new),
+            activeSessionsProvider.overrideWith(TestActiveSessionsNotifier.new),
             socksBrowserProxyServiceProvider.overrideWithValue(proxy),
           ],
           child: MaterialApp(
@@ -1113,8 +1034,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
       tester,
     ) async {
       mockProxyChannel();
-      const route = SocksForwardRoute(connectionId: 1, port: 41080);
-      await pumpBrowser(tester, _RouteSource(route));
+      await pumpBrowser(tester, _RouteSource.running());
       expect(stores.openedHosts, [42]);
       expect(_events, _browserCreated);
       expect(
@@ -1133,7 +1053,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
         PortForwardBrowserScreen.socks(
           socksForward: _forward.copyWith(id: 8, hostId: 43),
         ),
-        source: _RouteSource(route),
+        nextSource: _RouteSource.running,
       );
       expect(stores.openedHosts, [42, 43]);
       expect(_events, [
@@ -1150,9 +1070,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
     ) async {
       mockProxyChannel();
       stores.failOpen = 'unavailable';
-      final source = _RouteSource(null)
-        ..onRestart = () =>
-            const SocksForwardRoute(connectionId: 1, port: 41080);
+      final source = _RouteSource(null)..onRestart = () => _running;
       await pumpBrowser(tester, source);
 
       expect(source.restarts, 0);
@@ -1168,10 +1086,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
     ) async {
       mockProxyChannel();
       stores.failBind = 'configuration_missing';
-      await pumpBrowser(
-        tester,
-        _RouteSource(const SocksForwardRoute(connectionId: 1, port: 41080)),
-      );
+      await pumpBrowser(tester, _RouteSource.running());
 
       expect(_events, ['apply:41080', 'bind-store:$_store']);
       expect(platform.controllers, isEmpty);
@@ -1186,10 +1101,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
     ) async {
       mockProxyChannel();
       stores.failAttach = 'store_mismatch';
-      await pumpBrowser(
-        tester,
-        _RouteSource(const SocksForwardRoute(connectionId: 1, port: 41080)),
-      );
+      await pumpBrowser(tester, _RouteSource.running());
 
       expect(_events, _browserCreated);
       expect(platform.controllers.single.requests, isEmpty);

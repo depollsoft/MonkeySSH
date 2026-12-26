@@ -36,7 +36,6 @@ const _outerUprightCorners = BorderRadius.only(
 /// measured in from either edge.
 double _diagonalInset(double radius) => radius * (1 - math.sqrt1_2);
 
-/// Registers tests from display_fold_test.dart.
 void registerPresentationWidgetsDisplayFoldTests() {
   group('display_fold', () {
     group('resolveDisplayFold', () {
@@ -422,6 +421,25 @@ void registerPresentationWidgetsDisplayFoldTests() {
             .setMockMethodCallHandler(channel, null);
       });
 
+      // Calls [read] on every build below the platform's display features.
+      Future<void> pumpProbe(
+        WidgetTester tester,
+        MediaQueryData data,
+        void Function(BuildContext context) read,
+      ) => tester.pumpWidget(
+        MediaQuery(
+          data: data,
+          child: PlatformDisplayFeaturesMediaQuery(
+            child: Builder(
+              builder: (context) {
+                read(context);
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+
       testWidgets('adds platform features to the engine-reported ones', (
         tester,
       ) async {
@@ -431,21 +449,13 @@ void registerPresentationWidgetsDisplayFoldTests() {
           state: DisplayFeatureState.unknown,
         );
         List<DisplayFeature>? seen;
-        await tester.pumpWidget(
-          MediaQuery(
-            data: const MediaQueryData(
-              size: _openWide,
-              displayFeatures: [engineFeature],
-            ),
-            child: PlatformDisplayFeaturesMediaQuery(
-              child: Builder(
-                builder: (context) {
-                  seen = MediaQuery.of(context).displayFeatures;
-                  return const SizedBox.shrink();
-                },
-              ),
-            ),
+        await pumpProbe(
+          tester,
+          const MediaQueryData(
+            size: _openWide,
+            displayFeatures: [engineFeature],
           ),
+          (context) => seen = MediaQuery.of(context).displayFeatures,
         );
         expect(seen, const [engineFeature]);
 
@@ -483,18 +493,10 @@ void registerPresentationWidgetsDisplayFoldTests() {
         tester,
       ) async {
         List<DisplayFeature>? seen;
-        await tester.pumpWidget(
-          MediaQuery(
-            data: const MediaQueryData(size: _openWide),
-            child: PlatformDisplayFeaturesMediaQuery(
-              child: Builder(
-                builder: (context) {
-                  seen = MediaQuery.of(context).displayFeatures;
-                  return const SizedBox.shrink();
-                },
-              ),
-            ),
-          ),
+        await pumpProbe(
+          tester,
+          const MediaQueryData(size: _openWide),
+          (context) => seen = MediaQuery.of(context).displayFeatures,
         );
         const band = Rect.fromLTRB(455.5, 0, 495.5, 669);
         controller.debugSetState(
@@ -540,18 +542,10 @@ void registerPresentationWidgetsDisplayFoldTests() {
           itemColumn: Rect.fromLTWH(396, 174, 44, 470),
         );
         SystemVerticalBar? seen;
-        await tester.pumpWidget(
-          MediaQuery(
-            data: const MediaQueryData(size: Size(466, 678)),
-            child: PlatformDisplayFeaturesMediaQuery(
-              child: Builder(
-                builder: (context) {
-                  seen = SystemVerticalBarScope.maybeOf(context);
-                  return const SizedBox.shrink();
-                },
-              ),
-            ),
-          ),
+        await pumpProbe(
+          tester,
+          const MediaQueryData(size: Size(466, 678)),
+          (context) => seen = SystemVerticalBarScope.maybeOf(context),
         );
         expect(seen, isNull);
 
@@ -610,18 +604,10 @@ void registerPresentationWidgetsDisplayFoldTests() {
         tester,
       ) async {
         DisplayFold? fold;
-        await tester.pumpWidget(
-          MediaQuery(
-            data: const MediaQueryData(size: _openWide),
-            child: PlatformDisplayFeaturesMediaQuery(
-              child: Builder(
-                builder: (context) {
-                  fold = resolveDisplayFold(MediaQuery.of(context));
-                  return const SizedBox.shrink();
-                },
-              ),
-            ),
-          ),
+        await pumpProbe(
+          tester,
+          const MediaQueryData(size: _openWide),
+          (context) => fold = resolveDisplayFold(MediaQuery.of(context)),
         );
         expect(fold, isNull);
 
@@ -688,25 +674,17 @@ void registerPresentationWidgetsDisplayFoldTests() {
         tester,
       ) async {
         MediaQueryData? seen;
-        await tester.pumpWidget(
-          MediaQuery(
-            // A window with no home indicator inset, so its bottom corners
-            // are bare too, under a keyboard.
-            data: const MediaQueryData(
-              size: _openWide,
-              padding: EdgeInsets.only(right: 84),
-              viewPadding: EdgeInsets.only(right: 84),
-              viewInsets: EdgeInsets.only(bottom: 300),
-            ),
-            child: PlatformDisplayFeaturesMediaQuery(
-              child: Builder(
-                builder: (context) {
-                  seen = MediaQuery.of(context);
-                  return const SizedBox.shrink();
-                },
-              ),
-            ),
+        await pumpProbe(
+          tester,
+          // A window with no home indicator inset, so its bottom corners
+          // are bare too, under a keyboard.
+          const MediaQueryData(
+            size: _openWide,
+            padding: EdgeInsets.only(right: 84),
+            viewPadding: EdgeInsets.only(right: 84),
+            viewInsets: EdgeInsets.only(bottom: 300),
           ),
+          (context) => seen = MediaQuery.of(context),
         );
 
         controller.debugSetState(cornerRadius: _innerCorners);

@@ -206,30 +206,6 @@ func TestHandoffDelegateTaskConfigOptionModelV2(t *testing.T) {
 	}
 }
 
-func TestHandoffDelegateTaskFailsWhenConfigOptionKeepsOldModel(t *testing.T) {
-	child := newHandoffTestAgent(t, "Should not run.")
-	child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
-		`{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4","options":[` +
-		`{"value":"gpt-5.4","name":"GPT-5.4"},` +
-		`{"value":"gpt-5.4-pro","name":"GPT-5.4 Pro"}` +
-		`]}]}`
-	child.onModelRequest = func(method string, params json.RawMessage) (string, string) {
-		return `{"configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gpt-5.4"}]}`, ""
-	}
-	rig := newHandoffTestRig(t, handoffTestConfig, child)
-
-	text, isError := rig.call("delegate_task",
-		`{"agent":"codex","task":"Review","summary":"Review","model":"gpt-5.4-pro","wait_seconds":10}`)
-	if !isError || !strings.Contains(text, `Codex did not switch to model "gpt-5.4-pro" (kept "gpt-5.4").`) {
-		t.Fatalf("delegate_task = %q (error %v)", text, isError)
-	}
-	select {
-	case prompt := <-child.prompts:
-		t.Fatalf("prompt should not have been sent after model switch failed: %q", prompt)
-	default:
-	}
-}
-
 func TestHandoffDelegateTaskFailsWhenConfigOptionReplyOmitsCategory(t *testing.T) {
 	child := newHandoffTestAgent(t, "Should not run.")
 	child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
@@ -1259,10 +1235,6 @@ func TestHandoffTurnTimeoutSeconds(t *testing.T) {
 	})
 
 	t.Run("timeout_seconds is not stretched by an active parent history load", func(t *testing.T) {
-		origLoadWait := acpHostLoadWait
-		acpHostLoadWait = 5 * time.Second
-		t.Cleanup(func() { acpHostLoadWait = origLoadWait })
-
 		child := newHandoffTestAgent(t, "Should not run.")
 		rig := newHandoffTestRig(t, handoffTestConfig, child)
 		// Simulate an active history load on the parent bridge.

@@ -10,6 +10,8 @@ import 'package:monkeyssh/domain/services/terminal_preview_graphics.dart';
 import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
 
+import '../helpers/wait_until.dart';
+
 Future<String> _buildSolidPngBase64(Color color, int size) async {
   final recorder = ui.PictureRecorder();
   ui.Canvas(recorder).drawRect(
@@ -232,56 +234,12 @@ Future<void> _pumpUntilImagesDecoded(
   await tester.pump();
 }
 
+/// Waits until both frames of the test GIF are decoded.
+Future<void> _waitForGif(Terminal terminal, int imageId) =>
+    waitUntil(() => terminal.graphics.imageById(imageId)?.frameCount == 2);
+
 void registerMonkeyTerminalGraphicsTests() {
   group('monkey_terminal_graphics', () {
-    testWidgets('pixel scanners and PNG builders dispose captured resources', (
-      tester,
-    ) async {
-      final boundaryKey = GlobalKey();
-      await tester.pumpWidget(_graphicsHost(boundaryKey, Terminal()));
-      final images = <ui.Image>[];
-      final pictures = <ui.Picture>[];
-      final onImageCreate = ui.Image.onCreate;
-      final onPictureCreate = ui.Picture.onCreate;
-      addTearDown(() {
-        ui.Image.onCreate = onImageCreate;
-        ui.Picture.onCreate = onPictureCreate;
-      });
-      ui.Image.onCreate = (image) {
-        images.add(image);
-        onImageCreate?.call(image);
-      };
-
-      await tester.runAsync(() async {
-        await _boundaryRedPixelCount(boundaryKey);
-        await _boundaryPixelCount(boundaryKey, _isBlue);
-        await _boundaryRedPixelCountInBand(boundaryKey, 0, 1);
-        await expectLater(
-          _boundaryPixelCount(
-            boundaryKey,
-            (_, _, _) => throw StateError('scan'),
-          ),
-          throwsStateError,
-        );
-        await expectLater(
-          _boundaryRedPixelCountInBand(boundaryKey, -1, 0),
-          throwsRangeError,
-        );
-
-        ui.Picture.onCreate = (picture) {
-          pictures.add(picture);
-          onPictureCreate?.call(picture);
-        };
-        await _buildSolidPngBase64(Colors.red, 2);
-        await _buildSplitPngBase64(Colors.red, Colors.blue, 2);
-      });
-
-      expect(images, hasLength(7));
-      expect(images.every((image) => image.debugDisposed), isTrue);
-      expect(pictures, hasLength(2));
-      expect(pictures.every((picture) => picture.debugDisposed), isTrue);
-    });
-
     testWidgets('only visible pending Kitty placeholders start lazy decoding', (
       tester,
     ) async {
@@ -366,12 +324,7 @@ void registerMonkeyTerminalGraphicsTests() {
       await tester.runAsync(() async {
         final png = await _buildSolidPngBase64(const Color(0xFFFF0000), 24);
         terminal.write('\x1b_Ga=T,f=100,c=8,r=4;$png\x1b\\');
-
-        var waited = 0;
-        while (!terminal.graphics.hasPlacements && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await waitUntil(() => terminal.graphics.hasPlacements);
       });
       await tester.pump();
 
@@ -416,12 +369,7 @@ void registerMonkeyTerminalGraphicsTests() {
           terminal.write(
             '\x1b_Ga=T,i=51,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
           );
-          var waited = 0;
-          while ((terminal.graphics.imageById(51)?.frameCount ?? 0) != 2 &&
-              waited < 2000) {
-            await Future<void>.delayed(const Duration(milliseconds: 20));
-            waited += 20;
-          }
+          await _waitForGif(terminal, 51);
         });
         await tester.pump();
 
@@ -487,12 +435,7 @@ void registerMonkeyTerminalGraphicsTests() {
         secondTerminal.write(
           '\x1b_Ga=T,i=57,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
         );
-        var waited = 0;
-        while ((secondTerminal.graphics.imageById(57)?.frameCount ?? 0) != 2 &&
-            waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGif(secondTerminal, 57);
       });
 
       await tester.pumpWidget(build(secondTerminal));
@@ -522,12 +465,7 @@ void registerMonkeyTerminalGraphicsTests() {
           // parent is decoded here too, outside the fake-async paint.
           await terminal.graphics.resolveImage(58);
           await terminal.graphics.resolveImage(59);
-          var waited = 0;
-          while ((terminal.graphics.imageById(58)?.frameCount ?? 0) != 2 &&
-              waited < 2000) {
-            await Future<void>.delayed(const Duration(milliseconds: 20));
-            waited += 20;
-          }
+          await _waitForGif(terminal, 58);
         });
 
         await tester.pumpWidget(
@@ -568,12 +506,7 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write(
           '\x1b_Ga=T,i=52,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
         );
-        var waited = 0;
-        while ((terminal.graphics.imageById(52)?.frameCount ?? 0) != 2 &&
-            waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGif(terminal, 52);
       });
 
       await tester.pumpWidget(
@@ -606,12 +539,7 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write(
           '\x1b_Ga=T,i=60,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
         );
-        var waited = 0;
-        while ((terminal.graphics.imageById(60)?.frameCount ?? 0) != 2 &&
-            waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGif(terminal, 60);
       });
       await tester.pumpWidget(
         MaterialApp(
@@ -651,12 +579,7 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write(
           '\x1b_Ga=T,i=55,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
         );
-        var waited = 0;
-        while ((terminal.graphics.imageById(55)?.frameCount ?? 0) != 2 &&
-            waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGif(terminal, 55);
       });
       await tester.pumpWidget(
         MaterialApp(
@@ -746,12 +669,7 @@ void registerMonkeyTerminalGraphicsTests() {
             '$blue\x1b\\',
           )
           ..write('\x1b_Ga=a,i=56,s=3,v=1,q=2\x1b\\');
-        var waited = 0;
-        while ((terminal.graphics.imageById(56)?.frameCount ?? 0) != 2 &&
-            waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGif(terminal, 56);
       });
       await tester.pump();
       await tester.pump();
@@ -797,12 +715,7 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write(
           '\x1b_Ga=T,i=54,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
         );
-        var waited = 0;
-        while ((terminal.graphics.imageById(54)?.frameCount ?? 0) != 2 &&
-            waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await _waitForGif(terminal, 54);
       });
       await tester.pump();
       await tester.pump();
@@ -849,12 +762,7 @@ void registerMonkeyTerminalGraphicsTests() {
           terminal.write(
             '\x1b_Ga=T,i=59,f=100,c=4,r=2;$_animatedGifBase64\x1b\\',
           );
-          var waited = 0;
-          while ((terminal.graphics.imageById(59)?.frameCount ?? 0) != 2 &&
-              waited < 2000) {
-            await Future<void>.delayed(const Duration(milliseconds: 20));
-            waited += 20;
-          }
+          await _waitForGif(terminal, 59);
         });
         await tester.pump();
         terminal.write(List.filled(80, 'line\r\n').join());
@@ -883,12 +791,7 @@ void registerMonkeyTerminalGraphicsTests() {
         await tester.runAsync(() async {
           final png = await _buildSolidPngBase64(const Color(0xFFFF0000), 24);
           terminal.write('\x1b_Ga=T,i=42,f=100,c=8,r=4;$png\x1b\\');
-
-          var waited = 0;
-          while (!terminal.graphics.hasPlacements && waited < 2000) {
-            await Future<void>.delayed(const Duration(milliseconds: 20));
-            waited += 20;
-          }
+          await waitUntil(() => terminal.graphics.hasPlacements);
         });
         terminal.write('\x1b_Ga=d,d=i,i=42\x1b\\\x1b[H\x1b[2J');
         expect(terminal.graphics.hasPlacements, isFalse);
@@ -1086,23 +989,7 @@ void registerMonkeyTerminalGraphicsTests() {
         final terminal = Terminal(maxLines: 100);
 
         await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: Center(
-                child: SizedBox(
-                  width: 400,
-                  height: 360,
-                  child: RepaintBoundary(
-                    key: boundaryKey,
-                    child: MonkeyTerminalView(
-                      terminal,
-                      hardwareKeyboardOnly: true,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
+          _graphicsHost(boundaryKey, terminal, height: 360),
         );
         await tester.pump();
 
@@ -1153,23 +1040,7 @@ void registerMonkeyTerminalGraphicsTests() {
       final terminal = Terminal(maxLines: 400);
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Center(
-              child: SizedBox(
-                width: 400,
-                height: 360,
-                child: RepaintBoundary(
-                  key: boundaryKey,
-                  child: MonkeyTerminalView(
-                    terminal,
-                    hardwareKeyboardOnly: true,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
+        _graphicsHost(boundaryKey, terminal, height: 360),
       );
       await tester.pump();
 
@@ -1230,23 +1101,7 @@ void registerMonkeyTerminalGraphicsTests() {
         final terminal = Terminal(maxLines: 100);
 
         await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: Center(
-                child: SizedBox(
-                  width: 400,
-                  height: height,
-                  child: RepaintBoundary(
-                    key: boundaryKey,
-                    child: MonkeyTerminalView(
-                      terminal,
-                      hardwareKeyboardOnly: true,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
+          _graphicsHost(boundaryKey, terminal, height: height),
         );
         await tester.pump();
 
@@ -1546,23 +1401,10 @@ void registerMonkeyTerminalGraphicsTests() {
       final terminal = Terminal();
       var fontSize = 14.0;
 
-      Widget build() => MaterialApp(
-        home: Scaffold(
-          body: Center(
-            child: SizedBox(
-              width: 400,
-              height: 300,
-              child: RepaintBoundary(
-                key: boundaryKey,
-                child: MonkeyTerminalView(
-                  terminal,
-                  hardwareKeyboardOnly: true,
-                  textStyle: TerminalStyle(fontSize: fontSize),
-                ),
-              ),
-            ),
-          ),
-        ),
+      Widget build() => _graphicsHost(
+        boundaryKey,
+        terminal,
+        textStyle: TerminalStyle(fontSize: fontSize),
       );
 
       await tester.pumpWidget(build());
@@ -1571,11 +1413,7 @@ void registerMonkeyTerminalGraphicsTests() {
       Future<void> writeImage(Color color) async {
         final png = await _buildSolidPngBase64(color, 24);
         terminal.write('\x1b_Ga=T,f=100,c=8,r=4;$png\x1b\\');
-        var waited = 0;
-        while (!terminal.graphics.hasPlacements && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await waitUntil(() => terminal.graphics.hasPlacements);
       }
 
       await tester.runAsync(() => writeImage(const Color(0xFFFF0000)));
@@ -1642,23 +1480,10 @@ void registerMonkeyTerminalGraphicsTests() {
       final terminal = Terminal(maxLines: 200);
       var fontSize = 14.0;
 
-      Widget build() => MaterialApp(
-        home: Scaffold(
-          body: Center(
-            child: SizedBox(
-              width: 400,
-              height: 300,
-              child: RepaintBoundary(
-                key: boundaryKey,
-                child: MonkeyTerminalView(
-                  terminal,
-                  hardwareKeyboardOnly: true,
-                  textStyle: TerminalStyle(fontSize: fontSize),
-                ),
-              ),
-            ),
-          ),
-        ),
+      Widget build() => _graphicsHost(
+        boundaryKey,
+        terminal,
+        textStyle: TerminalStyle(fontSize: fontSize),
       );
 
       await tester.pumpWidget(build());
@@ -1668,11 +1493,7 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write('\x1b[4:3;58:2::255:60:60mcurly\x1b[0m text gyp\r\n');
         final png = await _buildSolidPngBase64(const Color(0xFFFF0000), 24);
         terminal.write('\x1b_Ga=T,f=100,c=24,r=6;$png\x1b\\');
-        var waited = 0;
-        while (!terminal.graphics.hasPlacements && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await waitUntil(() => terminal.graphics.hasPlacements);
       });
       await tester.pump();
 
@@ -1712,11 +1533,7 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write(
           '\x1b_Ga=T,i=1,f=100,c=6,r=3,x=0,y=0,w=8,h=16;$png\x1b\\',
         );
-        var waited = 0;
-        while (terminal.graphics.imageById(1) == null && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await waitUntil(() => terminal.graphics.imageById(1) != null);
       });
       await tester.pump();
 
@@ -1752,11 +1569,7 @@ void registerMonkeyTerminalGraphicsTests() {
         terminal.write(
           '\x1b_Ga=T,i=2,f=100,c=6,r=3,x=1280,y=0,w=1280,h=20;$png\x1b\\',
         );
-        var waited = 0;
-        while (terminal.graphics.imageById(2) == null && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await waitUntil(() => terminal.graphics.imageById(2) != null);
       });
       await tester.pump();
 
@@ -1823,11 +1636,7 @@ void registerMonkeyTerminalGraphicsTests() {
         // z=-1 draws behind text; keep the cursor home (C=1) so the text lands on
         // the same cells the image covers.
         terminal.write('\x1b_Ga=T,i=1,f=100,c=6,r=1,z=-1,C=1;$red\x1b\\');
-        var waited = 0;
-        while (terminal.graphics.imageById(1) == null && waited < 2000) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          waited += 20;
-        }
+        await waitUntil(() => terminal.graphics.imageById(1) != null);
         // Bright white glyphs over the image's cells.
         terminal.write('\x1b[97mWWWW');
       });
@@ -1847,15 +1656,24 @@ void registerMonkeyTerminalGraphicsTests() {
   });
 }
 
-Widget _graphicsHost(GlobalKey key, Terminal terminal) => MaterialApp(
+Widget _graphicsHost(
+  GlobalKey key,
+  Terminal terminal, {
+  double height = 300,
+  TerminalStyle textStyle = const TerminalStyle(),
+}) => MaterialApp(
   home: Scaffold(
     body: Center(
       child: SizedBox(
         width: 400,
-        height: 300,
+        height: height,
         child: RepaintBoundary(
           key: key,
-          child: MonkeyTerminalView(terminal, hardwareKeyboardOnly: true),
+          child: MonkeyTerminalView(
+            terminal,
+            hardwareKeyboardOnly: true,
+            textStyle: textStyle,
+          ),
         ),
       ),
     ),

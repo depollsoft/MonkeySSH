@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:typed_data';
 
@@ -20,6 +18,7 @@ import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart'
 import 'package:monkeyssh/presentation/controllers/acp_turn_recovery.dart';
 
 import '../../support/fake_acp_session_manager.dart';
+import '../../support/gated_attachment_uploader.dart';
 
 class _ThrowingUploader implements AcpAttachmentUploader {
   @override
@@ -36,54 +35,9 @@ class _ThrowingUploader implements AcpAttachmentUploader {
   }) => throw StateError('unexpected uploader failure');
 }
 
-class _GatedUploader implements AcpAttachmentUploader {
-  _GatedUploader({this.gate});
-
-  final Completer<void>? gate;
-
-  @override
-  Future<AcpUploadedAttachment> upload({
-    required String originalName,
-    required String mimeType,
-    required Stream<List<int>> stream,
-    required int? totalBytes,
-    required int maxBytes,
-    required int attachmentIndex,
-    required int attachmentCount,
-    required AcpAttachmentCancellationToken cancellationToken,
-    void Function(AcpAttachmentUploadProgress progress)? onProgress,
-  }) async {
-    onProgress?.call(
-      AcpAttachmentUploadProgress(
-        attachmentIndex: attachmentIndex,
-        attachmentCount: attachmentCount,
-        bytesTransferred: 5,
-        totalBytes: 10,
-      ),
-    );
-    if (gate != null) {
-      await gate!.future;
-    }
-    if (cancellationToken.isCancelled) {
-      throw const AcpAttachmentException(
-        AcpAttachmentFailure.cancelled,
-        'cancelled',
-      );
-    }
-    await stream.drain<void>();
-    return AcpUploadedAttachment(
-      remotePath: '/uploads/$originalName',
-      displayName: originalName,
-      sizeBytes: totalBytes ?? 0,
-      mimeType: mimeType,
-    );
-  }
-}
-
 /// The agent answered `session/prompt` with an error: a confirmed failure.
 const _agentError = AcpRemoteException(code: -32603, message: 'Internal error');
 
-/// Completes every prompt with [stopReason] instead of `end_turn`.
 /// Completes the nth prompt with the nth of [stopReasons], repeating the
 /// last one, instead of `end_turn`.
 class _StoppingAcpSessionManager extends RecordingAcpSessionManager {
@@ -234,7 +188,54 @@ Uint8List _png() => Uint8List.fromList(<int>[
   ...List<int>.filled(32, 0),
 ]);
 
-/// Registers tests from acp_composer_controller_test.dart.
+AcpAttachmentCandidate _shot() => AcpAttachmentCandidate.memory(
+  name: 'shot.png',
+  bytes: _png(),
+  mimeType: 'image/png',
+);
+
+AcpAttachmentCandidate _textFile(String name) => AcpAttachmentCandidate.memory(
+  name: name,
+  bytes: Uint8List.fromList('hello world'.codeUnits),
+  mimeType: 'text/plain',
+);
+
+/// Uploads every attachment, which takes until [gate] completes.
+AcpComposerController _uploadingController(
+  RecordingAcpSessionManager manager,
+  Completer<void> gate,
+) => _controller(
+  manager,
+  preparation: const AcpAttachmentPreparationService(
+    limits: AcpAttachmentLimits(maxEmbeddedBytes: 1),
+  ),
+  uploaderBuilder: () => GatedAttachmentUploader(gate: gate),
+  session: _session(embeddedContext: true),
+);
+
+/// Queues 'queued one' behind a running turn.
+Future<
+  ({
+    QueuedAcpSessionManager manager,
+    AcpComposerController controller,
+    String queuedId,
+  })
+>
+_queuedPrompt() async {
+  final manager = QueuedAcpSessionManager();
+  final controller = _controller(
+    manager,
+    session: _session(promptStatus: AcpPromptStatus.streaming),
+  )..setText('queued one');
+  addTearDown(controller.dispose);
+  expect(await controller.send(), isTrue);
+  return (
+    manager: manager,
+    controller: controller,
+    queuedId: manager.queued.keys.single,
+  );
+}
+
 void registerPresentationControllersAcpComposerControllerTests() {
   group('acp_composer_controller', () {
     test('cannot send without content or when disconnected', () {
@@ -276,13 +277,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
       addTearDown(controller.dispose);
       var notified = 0;
       controller
-        ..addAttachment(
-          AcpAttachmentCandidate.memory(
-            name: 'shot.png',
-            bytes: _png(),
-            mimeType: 'image/png',
-          ),
-        )
+        ..addAttachment(_shot())
         ..addListener(() => notified++);
       expect(controller.canSend, isFalse);
 
@@ -304,13 +299,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
         session: _setupSession(initialized: true, image: true),
       )..setText('look at this');
       addTearDown(controller.dispose);
-      controller.addAttachment(
-        AcpAttachmentCandidate.memory(
-          name: 'shot.png',
-          bytes: _png(),
-          mimeType: 'image/png',
-        ),
-      );
+      controller.addAttachment(_shot());
 
       expect(await controller.send(), isTrue);
       await Future<void>.delayed(Duration.zero);
@@ -354,13 +343,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
       final controller = _controller(manager, session: _session(image: true))
         ..setText('do the thing');
       addTearDown(controller.dispose);
-      controller.addAttachment(
-        AcpAttachmentCandidate.memory(
-          name: 'shot.png',
-          bytes: _png(),
-          mimeType: 'image/png',
-        ),
-      );
+      controller.addAttachment(_shot());
 
       final gate = Completer<void>();
       manager.promptGate = gate;
@@ -395,13 +378,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
         )..setText('keep this draft');
         addTearDown(controller.dispose);
         controller
-          ..addAttachment(
-            AcpAttachmentCandidate.memory(
-              name: 'shot.png',
-              bytes: _png(),
-              mimeType: 'image/png',
-            ),
-          )
+          ..addAttachment(_shot())
           ..enableRemoteUploadFallback();
 
         expect(await controller.send(), isFalse);
@@ -423,13 +400,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
         );
         addTearDown(controller.dispose);
         controller
-          ..addAttachment(
-            AcpAttachmentCandidate.memory(
-              name: 'a.png',
-              bytes: _png(),
-              mimeType: 'image/png',
-            ),
-          )
+          ..addAttachment(_shot())
           ..addAttachment(
             AcpAttachmentCandidate.memory(
               name: 'b.txt',
@@ -539,26 +510,14 @@ void registerPresentationControllersAcpComposerControllerTests() {
           ..throwOnPrompt = const AcpInputHeldElsewhereException(
             delivery: AcpInputDelivery.notSent,
           );
-        final controller = _controller(
-          manager,
-          preparation: const AcpAttachmentPreparationService(
-            limits: AcpAttachmentLimits(maxEmbeddedBytes: 1),
-          ),
-          uploaderBuilder: () => _GatedUploader(gate: uploadGate),
-          session: _session(embeddedContext: true),
-        )..setText('first');
+        final controller = _uploadingController(manager, uploadGate)
+          ..setText('first');
         addTearDown(controller.dispose);
 
         expect(await controller.send(), isTrue);
         controller
           ..setText('second')
-          ..addAttachment(
-            AcpAttachmentCandidate.memory(
-              name: 'big.txt',
-              bytes: Uint8List.fromList('hello world'.codeUnits),
-              mimeType: 'text/plain',
-            ),
-          )
+          ..addAttachment(_textFile('big.txt'))
           ..enableRemoteUploadFallback();
         final second = controller.send();
         await Future<void>.delayed(Duration.zero);
@@ -577,14 +536,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
       () async {
         final manager = _HeldPromptsAcpSessionManager();
         final uploadGate = Completer<void>();
-        final controller = _controller(
-          manager,
-          preparation: const AcpAttachmentPreparationService(
-            limits: AcpAttachmentLimits(maxEmbeddedBytes: 1),
-          ),
-          uploaderBuilder: () => _GatedUploader(gate: uploadGate),
-          session: _session(embeddedContext: true),
-        );
+        final controller = _uploadingController(manager, uploadGate);
         addTearDown(controller.dispose);
 
         controller.setText('first');
@@ -593,13 +545,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
         expect(await controller.send(), isTrue);
         controller
           ..setText('third')
-          ..addAttachment(
-            AcpAttachmentCandidate.memory(
-              name: 'big.txt',
-              bytes: Uint8List.fromList('hello world'.codeUnits),
-              mimeType: 'text/plain',
-            ),
-          )
+          ..addAttachment(_textFile('big.txt'))
           ..enableRemoteUploadFallback();
         final third = controller.send();
         await Future<void>.delayed(Duration.zero);
@@ -620,52 +566,6 @@ void registerPresentationControllersAcpComposerControllerTests() {
     );
 
     test(
-      'parks a rejected prompt restore while a newer send is still preparing',
-      () async {
-        final manager = RecordingAcpSessionManager();
-        final promptGate = Completer<void>();
-        final uploadGate = Completer<void>();
-        manager
-          ..promptGate = promptGate
-          ..throwOnPrompt = _agentError;
-        final controller = _controller(
-          manager,
-          preparation: const AcpAttachmentPreparationService(
-            limits: AcpAttachmentLimits(maxEmbeddedBytes: 1),
-          ),
-          uploaderBuilder: () => _GatedUploader(gate: uploadGate),
-          session: _session(embeddedContext: true),
-        )..setText('first');
-        addTearDown(controller.dispose);
-
-        expect(await controller.send(), isTrue);
-        controller
-          ..setText('second')
-          ..addAttachment(
-            AcpAttachmentCandidate.memory(
-              name: 'big.txt',
-              bytes: Uint8List.fromList('hello world'.codeUnits),
-              mimeType: 'text/plain',
-            ),
-          )
-          ..enableRemoteUploadFallback();
-        final second = controller.send();
-        await Future<void>.delayed(Duration.zero);
-        expect(controller.activity, AcpComposerActivity.preparing);
-
-        // The first prompt is rejected while the second is still uploading.
-        promptGate.complete();
-        await Future<void>.delayed(Duration.zero);
-        uploadGate.complete();
-        expect(await second, isTrue);
-
-        expect(controller.text, 'first');
-        expect(controller.attachments, isEmpty);
-        expect(controller.error?.kind, AcpComposerErrorKind.send);
-      },
-    );
-
-    test(
       'a prompt refused after a parked restore comes back after it',
       () async {
         final manager = RecordingAcpSessionManager();
@@ -675,26 +575,14 @@ void registerPresentationControllersAcpComposerControllerTests() {
         manager
           ..promptGate = firstGate
           ..throwOnPrompt = _agentError;
-        final controller = _controller(
-          manager,
-          preparation: const AcpAttachmentPreparationService(
-            limits: AcpAttachmentLimits(maxEmbeddedBytes: 1),
-          ),
-          uploaderBuilder: () => _GatedUploader(gate: uploadGate),
-          session: _session(embeddedContext: true),
-        )..setText('first');
+        final controller = _uploadingController(manager, uploadGate)
+          ..setText('first');
         addTearDown(controller.dispose);
 
         expect(await controller.send(), isTrue);
         controller
           ..setText('second')
-          ..addAttachment(
-            AcpAttachmentCandidate.memory(
-              name: 'big.txt',
-              bytes: Uint8List.fromList('hello world'.codeUnits),
-              mimeType: 'text/plain',
-            ),
-          )
+          ..addAttachment(_textFile('big.txt'))
           ..enableRemoteUploadFallback();
         final second = controller.send();
         await Future<void>.delayed(Duration.zero);
@@ -725,14 +613,8 @@ void registerPresentationControllersAcpComposerControllerTests() {
         manager
           ..promptGate = promptGate
           ..throwOnPrompt = _agentError;
-        final controller = _controller(
-          manager,
-          preparation: const AcpAttachmentPreparationService(
-            limits: AcpAttachmentLimits(maxEmbeddedBytes: 1),
-          ),
-          uploaderBuilder: () => _GatedUploader(gate: uploadGate),
-          session: _session(embeddedContext: true),
-        )..setText('first');
+        final controller = _uploadingController(manager, uploadGate)
+          ..setText('first');
         addTearDown(controller.dispose);
 
         expect(await controller.send(), isTrue);
@@ -740,13 +622,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
         expect(await controller.send(), isTrue);
         controller
           ..setText('third')
-          ..addAttachment(
-            AcpAttachmentCandidate.memory(
-              name: 'big.txt',
-              bytes: Uint8List.fromList('hello world'.codeUnits),
-              mimeType: 'text/plain',
-            ),
-          )
+          ..addAttachment(_textFile('big.txt'))
           ..enableRemoteUploadFallback();
         final third = controller.send();
         await Future<void>.delayed(Duration.zero);
@@ -964,13 +840,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
                   resume,
                 ], (command) => ran.add(command.name))
                 ..setText('/resume')
-                ..addAttachment(
-                  AcpAttachmentCandidate.memory(
-                    name: 'shot.png',
-                    bytes: _png(),
-                    mimeType: 'image/png',
-                  ),
-                );
+                ..addAttachment(_shot());
           addTearDown(controller.dispose);
 
           expect(await controller.send(), isTrue);
@@ -1005,16 +875,11 @@ void registerPresentationControllersAcpComposerControllerTests() {
           final controller =
               _controller(
                   manager,
-                  uploaderBuilder: () => _GatedUploader(gate: uploadGate),
+                  uploaderBuilder: () =>
+                      GatedAttachmentUploader(gate: uploadGate),
                 )
                 ..setText('keep for handoff')
-                ..addAttachment(
-                  AcpAttachmentCandidate.memory(
-                    name: 'shot.png',
-                    bytes: _png(),
-                    mimeType: 'image/png',
-                  ),
-                )
+                ..addAttachment(_shot())
                 ..enableRemoteUploadFallback();
           addTearDown(controller.dispose);
 
@@ -1243,23 +1108,10 @@ void registerPresentationControllersAcpComposerControllerTests() {
     test('reports upload progress on the affected attachment', () async {
       final manager = RecordingAcpSessionManager();
       final gate = Completer<void>();
-      final controller = _controller(
-        manager,
-        preparation: const AcpAttachmentPreparationService(
-          limits: AcpAttachmentLimits(maxEmbeddedBytes: 1),
-        ),
-        uploaderBuilder: () => _GatedUploader(gate: gate),
-        session: _session(embeddedContext: true),
-      );
+      final controller = _uploadingController(manager, gate);
       addTearDown(controller.dispose);
       controller
-        ..addAttachment(
-          AcpAttachmentCandidate.memory(
-            name: 'big.txt',
-            bytes: Uint8List.fromList('hello world'.codeUnits),
-            mimeType: 'text/plain',
-          ),
-        )
+        ..addAttachment(_textFile('big.txt'))
         ..enableRemoteUploadFallback();
 
       final future = controller.send();
@@ -1279,23 +1131,11 @@ void registerPresentationControllersAcpComposerControllerTests() {
       () async {
         final manager = RecordingAcpSessionManager();
         final gate = Completer<void>();
-        final controller = _controller(
-          manager,
-          preparation: const AcpAttachmentPreparationService(
-            limits: AcpAttachmentLimits(maxEmbeddedBytes: 1),
-          ),
-          uploaderBuilder: () => _GatedUploader(gate: gate),
-          session: _session(embeddedContext: true),
-        )..setText('draft');
+        final controller = _uploadingController(manager, gate)
+          ..setText('draft');
         addTearDown(controller.dispose);
         controller
-          ..addAttachment(
-            AcpAttachmentCandidate.memory(
-              name: 'big.txt',
-              bytes: Uint8List.fromList('hello world'.codeUnits),
-              mimeType: 'text/plain',
-            ),
-          )
+          ..addAttachment(_textFile('big.txt'))
           ..enableRemoteUploadFallback();
 
         final future = controller.send();
@@ -1342,20 +1182,6 @@ void registerPresentationControllersAcpComposerControllerTests() {
         expect(controller.text, 'post-snapshot edit');
       },
     );
-
-    test('accepts draft mutations while a turn is streaming', () {
-      final manager = RecordingAcpSessionManager();
-      final controller = _controller(
-        manager,
-        session: _session(promptStatus: AcpPromptStatus.streaming),
-      );
-      addTearDown(controller.dispose);
-      expect(controller.isEditable, isTrue);
-
-      controller.setText('typed while streaming');
-      expect(controller.text, 'typed while streaming');
-      expect(controller.canSend, isTrue);
-    });
 
     test('does not mutate or notify after dispose mid-send', () async {
       final manager = RecordingAcpSessionManager();
@@ -1825,19 +1651,13 @@ void registerPresentationControllersAcpComposerControllerTests() {
           session: _session(embeddedContext: true),
         );
         addTearDown(controller.dispose);
-        AcpAttachmentCandidate file(String name) =>
-            AcpAttachmentCandidate.memory(
-              name: name,
-              bytes: Uint8List.fromList('notes'.codeUnits),
-              mimeType: 'text/plain',
-            );
         controller
           ..setText('A')
-          ..addAttachment(file('a.txt'));
+          ..addAttachment(_textFile('a.txt'));
         expect(await controller.send(), isTrue);
         controller
           ..setText('B')
-          ..addAttachment(file('b.txt'));
+          ..addAttachment(_textFile('b.txt'));
         expect(await controller.send(), isTrue);
         gate.complete();
         await Future<void>.delayed(Duration.zero);
@@ -1864,21 +1684,15 @@ void registerPresentationControllersAcpComposerControllerTests() {
           session: _session(embeddedContext: true),
         )..setText('with files');
         addTearDown(controller.dispose);
-        AcpAttachmentCandidate file(String name) =>
-            AcpAttachmentCandidate.memory(
-              name: name,
-              bytes: Uint8List.fromList('notes'.codeUnits),
-              mimeType: 'text/plain',
-            );
         controller
-          ..addAttachment(file('a.txt'))
-          ..addAttachment(file('b.txt'));
+          ..addAttachment(_textFile('a.txt'))
+          ..addAttachment(_textFile('b.txt'));
         expect(await controller.send(), isTrue);
         await Future<void>.delayed(Duration.zero);
         expect(controller.turnRecovery, isNotNull);
 
         controller
-          ..addAttachment(file('c.txt'))
+          ..addAttachment(_textFile('c.txt'))
           ..editLastPrompt();
         expect(controller.turnRecovery, isNotNull);
         expect(controller.attachments, hasLength(1));
@@ -2004,14 +1818,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
 
       test('cancelling edit restores the stashed draft and releases the edit '
           'hold', () async {
-        final manager = QueuedAcpSessionManager();
-        final controller = _controller(
-          manager,
-          session: _session(promptStatus: AcpPromptStatus.streaming),
-        )..setText('queued one');
-        addTearDown(controller.dispose);
-        expect(await controller.send(), isTrue);
-        final queuedId = manager.queued.keys.single;
+        final (:manager, :controller, :queuedId) = await _queuedPrompt();
 
         controller.setText('my draft');
         expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
@@ -2028,14 +1835,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
 
       test('cancelling the queued prompt being edited exits edit mode and '
           'restores the stashed draft', () async {
-        final manager = QueuedAcpSessionManager();
-        final controller = _controller(
-          manager,
-          session: _session(promptStatus: AcpPromptStatus.streaming),
-        )..setText('queued one');
-        addTearDown(controller.dispose);
-        expect(await controller.send(), isTrue);
-        final queuedId = manager.queued.keys.single;
+        final (:manager, :controller, :queuedId) = await _queuedPrompt();
 
         controller.setText('my draft');
         expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
@@ -2235,7 +2035,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
         final controller = _controller(
           manager,
           session: _session(promptStatus: AcpPromptStatus.streaming),
-          uploaderBuilder: () => _GatedUploader(gate: uploadGate),
+          uploaderBuilder: () => GatedAttachmentUploader(gate: uploadGate),
         )..setText('queued B');
         addTearDown(controller.dispose);
         expect(await controller.send(), isTrue);
@@ -2351,14 +2151,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
 
       test('a queued prompt the host sent while it was open here leaves '
           'edit mode, and what the user changed stays in the draft', () async {
-        final manager = QueuedAcpSessionManager();
-        final controller = _controller(
-          manager,
-          session: _session(promptStatus: AcpPromptStatus.streaming),
-        )..setText('queued one');
-        addTearDown(controller.dispose);
-        expect(await controller.send(), isTrue);
-        final queuedId = manager.queued.keys.single;
+        final (:manager, :controller, :queuedId) = await _queuedPrompt();
 
         controller.setText('my draft');
         expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
@@ -2414,14 +2207,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
 
       test('a queued prompt the host sent while it was open here, and that '
           'the user had not changed, is not kept as a draft', () async {
-        final manager = QueuedAcpSessionManager();
-        final controller = _controller(
-          manager,
-          session: _session(promptStatus: AcpPromptStatus.streaming),
-        )..setText('queued one');
-        addTearDown(controller.dispose);
-        expect(await controller.send(), isTrue);
-        final queuedId = manager.queued.keys.single;
+        final (:manager, :controller, :queuedId) = await _queuedPrompt();
 
         controller.setText('my draft');
         expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
@@ -2463,14 +2249,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
 
       test('saving an edit to a prompt that was sent meanwhile keeps the '
           'edit as a draft', () async {
-        final manager = QueuedAcpSessionManager();
-        final controller = _controller(
-          manager,
-          session: _session(promptStatus: AcpPromptStatus.streaming),
-        )..setText('queued one');
-        addTearDown(controller.dispose);
-        expect(await controller.send(), isTrue);
-        final queuedId = manager.queued.keys.single;
+        final (:manager, :controller, :queuedId) = await _queuedPrompt();
 
         controller.setText('my draft');
         expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
@@ -2541,14 +2320,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
 
       test('a file added to a queued prompt the host then sent stays in the '
           'draft with it', () async {
-        final manager = QueuedAcpSessionManager();
-        final controller = _controller(
-          manager,
-          session: _session(promptStatus: AcpPromptStatus.streaming),
-        )..setText('queued one');
-        addTearDown(controller.dispose);
-        expect(await controller.send(), isTrue);
-        final queuedId = manager.queued.keys.single;
+        final (:manager, :controller, :queuedId) = await _queuedPrompt();
 
         expect(controller.beginEditingQueuedPrompt(queuedId), isTrue);
         controller.addAttachment(

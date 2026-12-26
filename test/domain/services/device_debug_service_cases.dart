@@ -10,156 +10,9 @@ import 'package:monkeyssh/domain/services/device_debug_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
+import '../../helpers/device_debug_fakes.dart';
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
-
-class _FakeAndroidDeviceDebugPlatform implements AndroidDeviceDebugPlatform {
-  final endpoints = <AndroidAdbServiceKind, AndroidAdbEndpoint?>{};
-  Completer<AndroidAdbEndpoint?>? pendingConnectEndpoint;
-  bool wirelessDebuggingSupported = true;
-  bool pairingPromptAllowed = true;
-  bool returnToAppSucceeds = true;
-  final returnToAppCalls = <String>[];
-  int returnPromptHiddenCount = 0;
-  final events = <String>[];
-  final pairingPromptStatuses = <String>[];
-  int pairingPromptHiddenCount = 0;
-  // ignore: close_sinks
-  final pairingCodes = StreamController<String>.broadcast();
-
-  @override
-  Stream<String> get submittedPairingCodes => pairingCodes.stream;
-
-  @override
-  Future<bool> showPairingCodePrompt({
-    required String status,
-    bool busy = false,
-  }) async {
-    pairingPromptStatuses.add(status);
-    return pairingPromptAllowed;
-  }
-
-  @override
-  Future<void> hidePairingCodePrompt() async {
-    pairingPromptHiddenCount++;
-    events.add('hide');
-  }
-
-  @override
-  Future<bool> returnToApp({required String status}) async {
-    events.add('return');
-    returnToAppCalls.add(status);
-    return returnToAppSucceeds;
-  }
-
-  @override
-  Future<void> hideReturnPrompt() async {
-    events.add('hideReturn');
-    returnPromptHiddenCount++;
-  }
-
-  @override
-  bool get supported => true;
-
-  @override
-  Future<bool> isWirelessDebuggingSupported() async =>
-      wirelessDebuggingSupported;
-
-  @override
-  Future<AndroidAdbEndpoint?> discoverEndpoint(
-    AndroidAdbServiceKind kind, {
-    Duration timeout = const Duration(seconds: 6),
-  }) async {
-    if (pendingConnectEndpoint case final pending?
-        when kind == AndroidAdbServiceKind.connect) {
-      return pending.future;
-    }
-    return endpoints[kind];
-  }
-
-  @override
-  Future<bool> openDeveloperOptions() async => true;
-}
-
-class _FakeRemoteAdbCommandRunner implements RemoteAdbCommandRunner {
-  bool available = true;
-  bool pairingSupported = true;
-  RemoteListenerScope listenerScopeResult = RemoteListenerScope.loopback;
-  DeviceDebugException? listenerScopeError;
-  DeviceDebugException? connectError;
-  Exception? disconnectError;
-  Completer<RemoteAdbCommandResult>? pendingConnect;
-  Completer<RemoteAdbCommandResult>? pendingPair;
-  Completer<RemoteAdbCommandResult>? pendingDisconnect;
-  final connectResults = <RemoteAdbCommandResult>[];
-  RemoteAdbCommandResult pairResult = const RemoteAdbCommandResult(
-    exitCode: 0,
-    output: 'Successfully paired to 127.0.0.1:41001',
-  );
-  final pairedCodes = <String>[];
-  final connectAddresses = <String>[];
-  final disconnectAddresses = <String>[];
-
-  @override
-  Future<RemoteAdbCommandResult> connect(
-    SshSession session, {
-    required String address,
-  }) async {
-    connectAddresses.add(address);
-    if (connectError case final error?) {
-      throw error;
-    }
-    if (pendingConnect case final pending?) {
-      return pending.future;
-    }
-    return connectResults.removeAt(0);
-  }
-
-  @override
-  Future<RemoteAdbCommandResult> disconnect(
-    SshSession session, {
-    required String address,
-  }) async {
-    disconnectAddresses.add(address);
-    if (disconnectError case final error?) {
-      throw error;
-    }
-    if (pendingDisconnect case final pending?) {
-      return pending.future;
-    }
-    return const RemoteAdbCommandResult(exitCode: 0, output: 'disconnected');
-  }
-
-  @override
-  Future<bool> isAvailable(SshSession session) async => available;
-
-  @override
-  Future<RemoteListenerScope> listenerScope(
-    SshSession session,
-    int port,
-  ) async {
-    if (listenerScopeError case final error?) {
-      throw error;
-    }
-    return listenerScopeResult;
-  }
-
-  @override
-  Future<bool> supportsPairing(SshSession session) async => pairingSupported;
-
-  @override
-  Future<RemoteAdbCommandResult> pair(
-    SshSession session, {
-    required String address,
-    required String pairingCode,
-  }) async {
-    pairedCodes.add(pairingCode);
-    if (pendingPair case final pending?) {
-      return pending.future;
-    }
-    return pairResult;
-  }
-}
 
 const _connected = RemoteAdbCommandResult(
   exitCode: 0,
@@ -171,7 +24,6 @@ const _notPaired = RemoteAdbCommandResult(
   output: "failed to connect to '127.0.0.1:41002'",
 );
 
-/// Registers tests from device_debug_service_test.dart.
 void registerDomainServicesDeviceDebugServiceTests() {
   group('device_debug_service', () {
     testWidgets(
@@ -274,7 +126,7 @@ void registerDomainServicesDeviceDebugServiceTests() {
             .thenAnswer((invocation) async {
               final command = invocation.positionalArguments.single as String;
               executedCommands.add(command);
-              return _adbExec(
+              return execOutput(
                 command.contains('command -v adb')
                     ? 'MOTD greeting noise\n/opt/homebrew/bin/adb\n'
                     : 'Android Debug Bridge version 1.0.41',
@@ -307,7 +159,7 @@ void registerDomainServicesDeviceDebugServiceTests() {
               .thenAnswer((invocation) async {
                 final command = invocation.positionalArguments.single as String;
                 executedCommands.add(command);
-                return _adbExec(
+                return execOutput(
                   command.contains('command -v adb')
                       ? '$resolvedPath\n'
                       : valid
@@ -363,7 +215,7 @@ void registerDomainServicesDeviceDebugServiceTests() {
                 executedCommands.add(
                   invocation.positionalArguments.single as String,
                 );
-                return _adbExec('');
+                return execOutput('');
               });
           final session = _adbSession(client, connectionId: 92);
           const runner = SshRemoteAdbCommandRunner();
@@ -513,8 +365,8 @@ void registerDomainServicesDeviceDebugServiceTests() {
 
     group('DeviceDebugSessionController', () {
       late MockSshSession session;
-      late _FakeAndroidDeviceDebugPlatform platform;
-      late _FakeRemoteAdbCommandRunner remoteRunner;
+      late FakeAndroidDeviceDebugPlatform platform;
+      late FakeRemoteAdbCommandRunner remoteRunner;
       late List<ActiveTunnelInfo> activeTunnels;
       late List<int> stoppedTunnelIds;
       late Completer<void> closedCompleter;
@@ -532,8 +384,8 @@ void registerDomainServicesDeviceDebugServiceTests() {
 
       setUp(() {
         session = MockSshSession();
-        platform = _FakeAndroidDeviceDebugPlatform();
-        remoteRunner = _FakeRemoteAdbCommandRunner();
+        platform = FakeAndroidDeviceDebugPlatform();
+        remoteRunner = FakeRemoteAdbCommandRunner();
         activeTunnels = [];
         stoppedTunnelIds = [];
         closedCompleter = Completer<void>();
@@ -583,6 +435,17 @@ void registerDomainServicesDeviceDebugServiceTests() {
         return controller;
       }
 
+      void advertiseBothEndpoints() => platform.endpoints
+        ..[AndroidAdbServiceKind.connect] = connectEndpoint
+        ..[AndroidAdbServiceKind.pairing] = pairingEndpoint;
+
+      /// Answers the pairing notification.
+      Future<void> replyWithPairingCode() async {
+        platform.pairingCodes.add('123456');
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+      }
+
       test('connects an already-paired SSH host and tears it down', () async {
         platform.endpoints[AndroidAdbServiceKind.connect] = connectEndpoint;
         remoteRunner.connectResults.add(_connected);
@@ -610,9 +473,7 @@ void registerDomainServicesDeviceDebugServiceTests() {
       });
 
       test('pairs the remote ADB identity before connecting', () async {
-        platform.endpoints
-          ..[AndroidAdbServiceKind.connect] = connectEndpoint
-          ..[AndroidAdbServiceKind.pairing] = pairingEndpoint;
+        advertiseBothEndpoints();
         remoteRunner.connectResults.addAll([
           const RemoteAdbCommandResult(
             exitCode: 1,
@@ -826,9 +687,7 @@ void registerDomainServicesDeviceDebugServiceTests() {
       });
 
       test('waits for pairing cleanup before allowing a restart', () async {
-        platform.endpoints
-          ..[AndroidAdbServiceKind.connect] = connectEndpoint
-          ..[AndroidAdbServiceKind.pairing] = pairingEndpoint;
+        advertiseBothEndpoints();
         remoteRunner.connectResults.add(
           const RemoteAdbCommandResult(
             exitCode: 1,
@@ -917,9 +776,7 @@ void registerDomainServicesDeviceDebugServiceTests() {
       });
 
       test('pairs from a code replied to the notification prompt', () async {
-        platform.endpoints
-          ..[AndroidAdbServiceKind.connect] = connectEndpoint
-          ..[AndroidAdbServiceKind.pairing] = pairingEndpoint;
+        advertiseBothEndpoints();
         remoteRunner.connectResults.addAll([_notPaired, _connected]);
         final controller = buildController();
 
@@ -932,9 +789,7 @@ void registerDomainServicesDeviceDebugServiceTests() {
         expect(platform.pairingPromptStatuses.last, contains('6-digit code'));
         expect(controller.pairingPromptUnavailable, isFalse);
 
-        platform.pairingCodes.add('123456');
-        await Future<void>.delayed(Duration.zero);
-        await Future<void>.delayed(Duration.zero);
+        await replyWithPairingCode();
 
         expect(remoteRunner.pairedCodes, ['123456']);
         expect(controller.state.phase, DeviceDebugPhase.active);
@@ -942,9 +797,7 @@ void registerDomainServicesDeviceDebugServiceTests() {
       });
 
       test('reports when the pairing notification cannot be posted', () async {
-        platform.endpoints
-          ..[AndroidAdbServiceKind.connect] = connectEndpoint
-          ..[AndroidAdbServiceKind.pairing] = pairingEndpoint;
+        advertiseBothEndpoints();
         platform.pairingPromptAllowed = false;
         remoteRunner.connectResults.add(_notPaired);
         final controller = buildController();
@@ -956,9 +809,7 @@ void registerDomainServicesDeviceDebugServiceTests() {
       });
 
       test('hides the pairing prompt when device debugging stops', () async {
-        platform.endpoints
-          ..[AndroidAdbServiceKind.connect] = connectEndpoint
-          ..[AndroidAdbServiceKind.pairing] = pairingEndpoint;
+        advertiseBothEndpoints();
         remoteRunner.connectResults.add(_notPaired);
         final controller = buildController();
         await controller.enable();
@@ -972,26 +823,14 @@ void registerDomainServicesDeviceDebugServiceTests() {
       });
 
       test('routes a replied code to the newest waiting session only', () async {
-        platform.endpoints
-          ..[AndroidAdbServiceKind.connect] = connectEndpoint
-          ..[AndroidAdbServiceKind.pairing] = pairingEndpoint;
+        advertiseBothEndpoints();
         remoteRunner.connectResults.addAll([
           _notPaired,
           _notPaired,
           _connected,
         ]);
-        final first = DeviceDebugSessionController(
-          session: session,
-          platform: platform,
-          remoteRunner: remoteRunner,
-        );
-        addTearDown(first.dispose);
-        final second = DeviceDebugSessionController(
-          session: session,
-          platform: platform,
-          remoteRunner: remoteRunner,
-        );
-        addTearDown(second.dispose);
+        final first = buildController();
+        final second = buildController();
 
         await first.enable();
         await second.enable();
@@ -999,9 +838,7 @@ void registerDomainServicesDeviceDebugServiceTests() {
         expect(first.state.phase, DeviceDebugPhase.waitingForPairingCode);
         expect(second.state.phase, DeviceDebugPhase.waitingForPairingCode);
 
-        platform.pairingCodes.add('123456');
-        await Future<void>.delayed(Duration.zero);
-        await Future<void>.delayed(Duration.zero);
+        await replyWithPairingCode();
 
         // Only the session that owns Android's single pairing dialog may pair.
         expect(remoteRunner.pairedCodes, ['123456']);
@@ -1010,17 +847,13 @@ void registerDomainServicesDeviceDebugServiceTests() {
       });
 
       test('returns to the app after pairing from the notification', () async {
-        platform.endpoints
-          ..[AndroidAdbServiceKind.connect] = connectEndpoint
-          ..[AndroidAdbServiceKind.pairing] = pairingEndpoint;
+        advertiseBothEndpoints();
         remoteRunner.connectResults.addAll([_notPaired, _connected]);
         final controller = buildController();
         await controller.enable();
         await Future<void>.delayed(Duration.zero);
 
-        platform.pairingCodes.add('123456');
-        await Future<void>.delayed(Duration.zero);
-        await Future<void>.delayed(Duration.zero);
+        await replyWithPairingCode();
 
         expect(controller.state.phase, DeviceDebugPhase.active);
         expect(platform.returnToAppCalls, hasLength(1));
@@ -1044,17 +877,13 @@ void registerDomainServicesDeviceDebugServiceTests() {
       );
 
       test('returns to the app even when connecting later fails', () async {
-        platform.endpoints
-          ..[AndroidAdbServiceKind.connect] = connectEndpoint
-          ..[AndroidAdbServiceKind.pairing] = pairingEndpoint;
+        advertiseBothEndpoints();
         remoteRunner.connectResults.addAll([_notPaired, _notPaired]);
         final controller = buildController();
         await controller.enable();
         await Future<void>.delayed(Duration.zero);
 
-        platform.pairingCodes.add('123456');
-        await Future<void>.delayed(Duration.zero);
-        await Future<void>.delayed(Duration.zero);
+        await replyWithPairingCode();
 
         // Pairing is the only step needing Settings, so the user must be brought
         // back even though the follow-up connect failed.
@@ -1064,16 +893,12 @@ void registerDomainServicesDeviceDebugServiceTests() {
       });
 
       test('cancels the return prompt when debugging stops', () async {
-        platform.endpoints
-          ..[AndroidAdbServiceKind.connect] = connectEndpoint
-          ..[AndroidAdbServiceKind.pairing] = pairingEndpoint;
+        advertiseBothEndpoints();
         remoteRunner.connectResults.addAll([_notPaired, _connected]);
         final controller = buildController();
         await controller.enable();
         await Future<void>.delayed(Duration.zero);
-        platform.pairingCodes.add('123456');
-        await Future<void>.delayed(Duration.zero);
-        await Future<void>.delayed(Duration.zero);
+        await replyWithPairingCode();
         expect(platform.returnToAppCalls, hasLength(1));
 
         await controller.stop();
@@ -1110,17 +935,6 @@ void registerDomainServicesDeviceDebugServiceTests() {
       });
     });
   });
-}
-
-SSHSession _adbExec(String output) {
-  final channel = MockSessionWithChannel();
-  when(() => channel.stdout)
-      .thenAnswer((_) => Stream.value(Uint8List.fromList(utf8.encode(output))));
-  when(() => channel.stderr).thenAnswer((_) => const Stream<Uint8List>.empty());
-  when(() => channel.done).thenAnswer((_) async {});
-  when(() => channel.exitCode).thenReturn(0);
-  when(channel.close).thenReturn(null);
-  return channel;
 }
 
 SshSession _adbSession(

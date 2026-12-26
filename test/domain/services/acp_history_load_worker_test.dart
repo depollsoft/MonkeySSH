@@ -107,6 +107,18 @@ AcpHistoryAbsorber _absorber({Map<String, String> children = const {}}) =>
       childParents: children,
     );
 
+AcpHistoryLoadWorker _startWorker(
+  void Function(AcpHistoryLoadBatch batch) onBatch, {
+  bool connected = false,
+}) => AcpHistoryLoadWorker.start(
+  bridgeId: _bridge,
+  sessionId: _session,
+  loadRequestId: 7,
+  connected: connected,
+  onBatch: onBatch,
+  onLost: () => fail('worker lost'),
+);
+
 Map<String, Object?> _subagent(String child) => {
   'sessionUpdate': 'subagent_update',
   'sessionId': child,
@@ -144,6 +156,14 @@ List<(String, Map<String, Object?>)> _familyHistory() => [
   (_session, _subagent('kid')),
   (_session, _chunk('agent_message_chunk', 'All done.')),
 ];
+
+/// The hello and one frame for each update of [history].
+String _familyWire(List<(String, Map<String, Object?>)> history) =>
+    _hello() +
+    [
+      for (final (session, update) in history)
+        _frame(_update(update, session: session)),
+    ].join();
 
 /// What the controller's loading timeline holds after [updates], given the
 /// sessions it [owns].
@@ -456,12 +476,7 @@ void main() {
 
     test('asks about each new child session and applies what it brings', () {
       final history = _familyHistory();
-      final text =
-          _hello() +
-          [
-            for (final (session, update) in history)
-              _frame(_update(update, session: session)),
-          ].join();
+      final text = _familyWire(history);
       for (final size in [1, 9, 200, text.length]) {
         final absorber = _absorber();
         final items = <Object>[];
@@ -526,12 +541,7 @@ void main() {
       final history = _familyHistory();
       final absorber = _absorber();
       final items = <Object>[];
-      final text =
-          _hello() +
-          [
-            for (final (session, update) in history)
-              _frame(_update(update, session: session)),
-          ].join();
+      final text = _familyWire(history);
       final queries = _feed(absorber, text, items, adopt: (_) => false);
       // Asked at each announcement: the controller may answer differently.
       expect(queries.map((query) => query.child), ['kid', 'kid']);
@@ -788,18 +798,12 @@ void main() {
         ];
         final batches = <AcpHistoryLoadBatch>[];
         final stopped = Completer<void>();
-        final worker = AcpHistoryLoadWorker.start(
-          bridgeId: _bridge,
-          sessionId: _session,
-          loadRequestId: 7,
-          onBatch: (batch) {
-            batches.add(batch);
-            if (batch.stopReason != null && !stopped.isCompleted) {
-              stopped.complete();
-            }
-          },
-          onLost: () => fail('worker lost'),
-        );
+        final worker = _startWorker((batch) {
+          batches.add(batch);
+          if (batch.stopReason != null && !stopped.isCompleted) {
+            stopped.complete();
+          }
+        });
         // Half as raw control lines, cut mid-frame, and half as wire bytes.
         final text = lines.join();
         final cut = text.length ~/ 2;
@@ -856,24 +860,18 @@ void main() {
       final batches = <AcpHistoryLoadBatch>[];
       final settled = Completer<void>();
       late final AcpHistoryLoadWorker worker;
-      worker = AcpHistoryLoadWorker.start(
-        bridgeId: _bridge,
-        sessionId: _session,
-        loadRequestId: 7,
-        onBatch: (batch) {
-          batches.add(batch);
-          if (batch.items.lastOrNull case final AcpChildSessionQuery query) {
-            expect((query.parent, query.child), (_session, 'kid'));
-            // Input that arrives before the answer is read after it.
-            worker
-              ..addWireBytes(utf8.encode(more), 1)
-              ..answerChild(query.id + 5, adopt: false)
-              ..answerChild(query.id, adopt: true);
-          }
-          if (batches.length == 3) settled.complete();
-        },
-        onLost: () => fail('worker lost'),
-      )..addWireBytes(utf8.encode('${_hello()}$asks$kid'), 1);
+      worker = _startWorker((batch) {
+        batches.add(batch);
+        if (batch.items.lastOrNull case final AcpChildSessionQuery query) {
+          expect((query.parent, query.child), (_session, 'kid'));
+          // Input that arrives before the answer is read after it.
+          worker
+            ..addWireBytes(utf8.encode(more), 1)
+            ..answerChild(query.id + 5, adopt: false)
+            ..answerChild(query.id, adopt: true);
+        }
+        if (batches.length == 3) settled.complete();
+      })..addWireBytes(utf8.encode('${_hello()}$asks$kid'), 1);
       await settled.future;
       expect(batches.map((batch) => batch.consumed), [true, false, true]);
       expect(_absorbed(batches[1].items), [1, 2]);
@@ -901,28 +899,22 @@ void main() {
         final settled = Completer<void>();
         var asked = 0;
         late final AcpHistoryLoadWorker worker;
-        worker = AcpHistoryLoadWorker.start(
-          bridgeId: _bridge,
-          sessionId: _session,
-          loadRequestId: 7,
-          onBatch: (batch) {
-            batches.add(batch);
-            if (batch.items.lastOrNull case final AcpChildSessionQuery query) {
-              asked += 1;
-              if (asked == 1) {
-                // The channel drops with the query open and input behind it.
-                worker
-                  ..addWireBytes(utf8.encode(kid), 1)
-                  ..reset()
-                  ..addWireBytes(utf8.encode('${_hello()}$asks$kid'), 2);
-              } else {
-                worker.answerChild(query.id, adopt: true);
-              }
+        worker = _startWorker((batch) {
+          batches.add(batch);
+          if (batch.items.lastOrNull case final AcpChildSessionQuery query) {
+            asked += 1;
+            if (asked == 1) {
+              // The channel drops with the query open and input behind it.
+              worker
+                ..addWireBytes(utf8.encode(kid), 1)
+                ..reset()
+                ..addWireBytes(utf8.encode('${_hello()}$asks$kid'), 2);
+            } else {
+              worker.answerChild(query.id, adopt: true);
             }
-            if (batches.length == 4) settled.complete();
-          },
-          onLost: () => fail('worker lost'),
-        )..addWireBytes(utf8.encode('${_hello()}$asks'), 1);
+          }
+          if (batches.length == 4) settled.complete();
+        })..addWireBytes(utf8.encode('${_hello()}$asks'), 1);
         await settled.future;
         expect(asked, 2);
         expect(
@@ -943,16 +935,9 @@ void main() {
         _frame(_update(_chunk('agent_message_chunk', 'Kid.'), session: 'kid')),
       );
       final asked = Completer<void>();
-      final worker = AcpHistoryLoadWorker.start(
-        bridgeId: _bridge,
-        sessionId: _session,
-        loadRequestId: 7,
-        connected: true,
-        onBatch: (batch) {
-          if (batch.items.lastOrNull is AcpChildSessionQuery) asked.complete();
-        },
-        onLost: () => fail('worker lost'),
-      )..addWireBytes(utf8.encode('${asks}half'), 4);
+      final worker = _startWorker((batch) {
+        if (batch.items.lastOrNull is AcpChildSessionQuery) asked.complete();
+      }, connected: true)..addWireBytes(utf8.encode('${asks}half'), 4);
       await asked.future;
       worker.addWireBytes(kid, 4);
       final result = (await worker.finish())!;
@@ -969,13 +954,7 @@ void main() {
         _hello() + history.map(_update).map(_frame).join(),
       );
       final batches = <AcpHistoryLoadBatch>[];
-      final worker = AcpHistoryLoadWorker.start(
-        bridgeId: _bridge,
-        sessionId: _session,
-        loadRequestId: 7,
-        onBatch: batches.add,
-        onLost: () => fail('worker lost'),
-      );
+      final worker = _startWorker(batches.add);
       // Every cut inside the four bytes of 🐒 and the two of é happens.
       for (var at = 0; at < bytes.length; at += 5) {
         worker.addWireBytes(
@@ -1000,13 +979,7 @@ void main() {
 
     test('returns an input it cannot decode instead of dropping it', () async {
       final stopped = Completer<AcpHistoryLoadBatch>();
-      final worker = AcpHistoryLoadWorker.start(
-        bridgeId: _bridge,
-        sessionId: _session,
-        loadRequestId: 7,
-        onBatch: stopped.complete,
-        onLost: () => fail('worker lost'),
-      );
+      final worker = _startWorker(stopped.complete);
       final line = utf8.encode('{"type":"window_list"}');
       worker.addControlLine(line, 1);
       final batch = await stopped.future;

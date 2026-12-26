@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -49,17 +47,29 @@ MonkeyMuxAcpBridgeMetadata _bridge(
   nextSequence: 1,
 );
 
-Future<void> _pumpChip(WidgetTester tester, ConnectionWindowEntry entry) =>
-    tester.pumpWidget(
-      MaterialApp(
-        theme: FluttyTheme.dark,
-        home: Scaffold(
-          body: Center(
-            child: ConnectionWindowStatusChip(entry: entry, now: () => _now),
-          ),
-        ),
+/// The window of the agent on bridge b1.
+const _agentWindow = TmuxWindow(
+  index: 0,
+  name: 'agent',
+  isActive: false,
+  nativeAcpBridgeId: 'b1',
+  nativeAcpProviderId: 'builtin:copilot-cli',
+);
+
+Future<void> _pumpChip(
+  WidgetTester tester,
+  ConnectionWindowEntry entry, {
+  DateTime Function()? now,
+}) => tester.pumpWidget(
+  MaterialApp(
+    theme: FluttyTheme.dark,
+    home: Scaffold(
+      body: Center(
+        child: ConnectionWindowStatusChip(entry: entry, now: now ?? () => _now),
       ),
-    );
+    ),
+  ),
+);
 
 ConnectionWindowEntry _single(
   TmuxWindow window, {
@@ -72,7 +82,6 @@ ConnectionWindowEntry _single(
   now: _now,
 ).single;
 
-/// Registers tests from connection_window_status_test.dart.
 void registerWidgetConnectionWindowStatusTests() {
   group('connection_window_status', () {
     group('buildConnectionWindowEntries', () {
@@ -407,16 +416,7 @@ void registerWidgetConnectionWindowStatusTests() {
 
         await _pumpChip(
           tester,
-          _single(
-            const TmuxWindow(
-              index: 0,
-              name: 'agent',
-              isActive: false,
-              nativeAcpBridgeId: 'b1',
-              nativeAcpProviderId: 'builtin:copilot-cli',
-            ),
-            bridges: {'b1': _bridge('b1', inFlight: 1)},
-          ),
+          _single(_agentWindow, bridges: {'b1': _bridge('b1', inFlight: 1)}),
         );
         expect(find.byType(MuxWindowStatusBadge), findsOneWidget);
         expect(find.text('running'), findsOneWidget);
@@ -424,16 +424,7 @@ void registerWidgetConnectionWindowStatusTests() {
 
         await _pumpChip(
           tester,
-          _single(
-            const TmuxWindow(
-              index: 0,
-              name: 'agent',
-              isActive: false,
-              nativeAcpBridgeId: 'b1',
-              nativeAcpProviderId: 'builtin:copilot-cli',
-            ),
-            bridges: {'b1': _bridge('b1')},
-          ),
+          _single(_agentWindow, bridges: {'b1': _bridge('b1')}),
         );
         expect(find.text('idle'), findsOneWidget);
 
@@ -441,13 +432,7 @@ void registerWidgetConnectionWindowStatusTests() {
         await _pumpChip(
           tester,
           _single(
-            const TmuxWindow(
-              index: 0,
-              name: 'agent',
-              isActive: false,
-              nativeAcpBridgeId: 'b1',
-              nativeAcpProviderId: 'builtin:copilot-cli',
-            ),
+            _agentWindow,
             bridges: {'b1': _bridge('b1', activeSubagents: 1)},
           ),
         );
@@ -558,24 +543,19 @@ void registerWidgetConnectionWindowStatusTests() {
 
       testWidgets('day-old labels keep advancing', (tester) async {
         var now = _now;
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: ConnectionWindowStatusChip(
-                entry: _single(
-                  TmuxWindow(
-                    index: 0,
-                    name: 'build',
-                    isActive: false,
-                    lastActivityEpochSeconds: _epochSecondsAgo(
-                      const Duration(days: 1, hours: 23).inSeconds,
-                    ),
-                  ),
-                ),
-                now: () => now,
+        await _pumpChip(
+          tester,
+          _single(
+            TmuxWindow(
+              index: 0,
+              name: 'build',
+              isActive: false,
+              lastActivityEpochSeconds: _epochSecondsAgo(
+                const Duration(days: 1, hours: 23).inSeconds,
               ),
             ),
           ),
+          now: () => now,
         );
         expect(find.text('quiet 1d'), findsOneWidget);
         now = now.add(const Duration(hours: 1));
@@ -602,22 +582,17 @@ void registerWidgetConnectionWindowStatusTests() {
         tester,
       ) async {
         var now = _now;
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: ConnectionWindowStatusChip(
-                entry: _single(
-                  TmuxWindow(
-                    index: 0,
-                    name: 'build',
-                    isActive: false,
-                    lastActivityEpochSeconds: _epochSecondsAgo(10),
-                  ),
-                ),
-                now: () => now,
-              ),
+        await _pumpChip(
+          tester,
+          _single(
+            TmuxWindow(
+              index: 0,
+              name: 'build',
+              isActive: false,
+              lastActivityEpochSeconds: _epochSecondsAgo(10),
             ),
           ),
+          now: () => now,
         );
         expect(find.text('active'), findsOneWidget);
         now = now.add(const Duration(seconds: 10));

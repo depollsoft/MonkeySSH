@@ -7,7 +7,6 @@ import 'package:monkeyssh/domain/services/tmux_service.dart';
 
 import '../../helpers/powershell_test_helpers.dart';
 
-/// Registers tests from opencode_command_test.dart.
 void registerDomainServicesOpencodeCommandTests() {
   group('opencode_command', () {
     test(

@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -58,32 +56,9 @@ void main() {
           ),
         );
 
-        final sourceDb = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(sourceDb.close);
-        final sourceEncryptionService = SecretEncryptionService.forTesting();
-        final sourceHostRepository = HostRepository(
-          sourceDb,
-          sourceEncryptionService,
+        final encodedPayload = await createImportedHostMigrationPayload(
+          password: 'hunter2',
         );
-        final sourceKeyRepository = KeyRepository(
-          sourceDb,
-          sourceEncryptionService,
-        );
-        await sourceHostRepository.insert(
-          HostsCompanion.insert(
-            label: 'Imported Host',
-            hostname: 'imported.example.com',
-            username: 'importer',
-            password: const Value('hunter2'),
-          ),
-        );
-        final sourceTransferService = SecureTransferService(
-          sourceDb,
-          sourceKeyRepository,
-          sourceHostRepository,
-        );
-        final encodedPayload = await sourceTransferService
-            .createFullMigrationPayload(transferPassphrase: '1234');
 
         final transferService = SecureTransferService(
           db,

@@ -1,10 +1,6 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
-import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
@@ -13,13 +9,11 @@ import 'package:monkeyssh/domain/models/acp_json.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
-import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
-import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_background_work_tracker.dart';
 import 'package:monkeyssh/domain/services/acp_bridge_connector.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
@@ -27,439 +21,43 @@ import 'package:monkeyssh/domain/services/acp_client_capability_service.dart';
 import 'package:monkeyssh/domain/services/acp_copilot_event_bridge.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
 import 'package:monkeyssh/domain/services/acp_mcp_over_acp_bridge.dart';
-import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/acp_session_page_cache.dart';
-import 'package:monkeyssh/domain/services/acp_transport.dart';
-import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
-import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 
-Future<void> _settle([int rounds = 6]) async {
-  for (var i = 0; i < rounds; i++) {
-    await Future<void>.delayed(Duration.zero);
-  }
-}
+import '../../helpers/acp_test_fakes.dart';
+import '../../helpers/fake_realpath_sftp.dart';
+import '../../helpers/manual_timer.dart';
+import '../../helpers/recording_diagnostics_logger.dart';
 
-/// Capturing diagnostics logger to verify no raw secrets/details are logged.
-final class _CapturingDiagnostics implements DiagnosticsLogger {
-  final List<
-    ({String level, String category, String event, Map<String, Object?> fields})
-  >
-  entries = [];
+Future<void> _settle() => pumpEventQueue(times: 6);
 
-  @override
-  void debug(String category, String event, {Map<String, Object?>? fields}) =>
-      entries.add((
-        level: 'debug',
-        category: category,
-        event: event,
-        fields: fields ?? const {},
-      ));
-
-  @override
-  void info(String category, String event, {Map<String, Object?>? fields}) =>
-      entries.add((
-        level: 'info',
-        category: category,
-        event: event,
-        fields: fields ?? const {},
-      ));
-
-  @override
-  void warning(String category, String event, {Map<String, Object?>? fields}) =>
-      entries.add((
-        level: 'warning',
-        category: category,
-        event: event,
-        fields: fields ?? const {},
-      ));
-
-  @override
-  void error(String category, String event, {Map<String, Object?>? fields}) =>
-      entries.add((
-        level: 'error',
-        category: category,
-        event: event,
-        fields: fields ?? const {},
-      ));
-}
-
-/// Fake bidirectional JSON-RPC transport for standalone client/capability tests.
-final class _DirectTransport implements AcpTransport {
-  final _incoming = StreamController<List<int>>.broadcast();
-  final List<Map<String, Object?>> sentMessages = <Map<String, Object?>>[];
-  var _closed = false;
-
-  @override
-  Stream<List<int>> get incoming => _incoming.stream;
-
-  @override
-  Future<void> write(List<int> bytes) async {
-    if (_closed) throw const AcpTransportClosedException();
-    final line = utf8.decode(bytes).trim();
-    sentMessages.add((jsonDecode(line) as Map).cast<String, Object?>());
-  }
-
-  @override
-  Future<void> close() async {
-    if (_closed) return;
-    _closed = true;
-    await _incoming.close();
-  }
-
-  void push(Map<String, Object?> message) {
-    _incoming.add(utf8.encode('${jsonEncode(message)}\n'));
-  }
-
-  void sendRequest(Object id, String method, [Object? params]) =>
-      push({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': ?params});
-
-  void sendNotification(String method, [Object? params]) =>
-      push({'jsonrpc': '2.0', 'method': method, 'params': ?params});
-
-  Map<String, Object?>? responseFor(Object id) => sentMessages
-      .where(
-        (m) =>
-            m['id'] == id &&
-            (m.containsKey('result') || m.containsKey('error')),
-      )
-      .lastOrNull;
-}
-
-/// In-memory remote filesystem supporting symlinks and dangling symlinks.
-final class _FakeFileSystem implements AcpRemoteFileSystem {
-  final Map<String, String> canonicalPaths = <String, String>{};
-  final Map<String, String> canonicalWritePaths = <String, String>{};
-  final Set<String> unresolvablePaths = <String>{};
-  final Map<String, Uint8List> files = <String, Uint8List>{};
-
-  @override
-  Future<String> canonicalizeExistingPath(String path) async {
-    if (unresolvablePaths.contains(path)) {
-      throw const AcpClientCapabilityException('Path could not be resolved');
-    }
-    return canonicalPaths[path] ?? path;
-  }
-
-  @override
-  Future<String> canonicalizeWritePath(String path) async {
-    if (unresolvablePaths.contains(path)) {
-      throw const AcpClientCapabilityException('Path could not be resolved');
-    }
-    return canonicalWritePaths[path] ?? canonicalPaths[path] ?? path;
-  }
-
-  @override
-  Future<Uint8List> read(String path, {required int maxBytes}) async =>
-      files[path] ?? Uint8List(0);
-
-  @override
-  Future<void> write(String path, Uint8List bytes) async {
-    files[path] = bytes;
-  }
-}
-
-final class _FakeTerminalExecutor extends Fake implements AcpTerminalExecutor {}
-
-final class _DanglingSymlinkSftp extends Fake implements SftpClient {
-  _DanglingSymlinkSftp({
-    required this.existingRealpaths,
-    required this.danglingLinks,
-  });
-
-  final Map<String, String> existingRealpaths;
-  final Set<String> danglingLinks;
-
-  @override
-  Future<SftpFileAttrs> stat(String path, {bool followLink = true}) async {
-    if (followLink) {
-      if (existingRealpaths.containsKey(path)) return SftpFileAttrs();
-      // ignore: only_throw_errors
-      throw SftpStatusError(SftpStatusCode.noSuchFile, 'no such file');
-    }
-    if (existingRealpaths.containsKey(path) || danglingLinks.contains(path)) {
-      return SftpFileAttrs();
-    }
-    // ignore: only_throw_errors
-    throw SftpStatusError(SftpStatusCode.noSuchFile, 'no such file');
-  }
-
-  @override
-  Future<String> absolute(String path) async {
-    final target = existingRealpaths[path];
-    if (target == null) {
-      // ignore: only_throw_errors
-      throw SftpStatusError(SftpStatusCode.noSuchFile, 'no such file');
-    }
-    return target;
-  }
-}
-
-final class _ManualTimer implements Timer {
-  _ManualTimer(this.delay, this.callback);
-
-  final Duration delay;
-  final void Function() callback;
-  var _active = true;
-
-  void fire() {
-    if (!_active) return;
-    _active = false;
-    callback();
-  }
-
-  @override
-  void cancel() => _active = false;
-
-  @override
-  bool get isActive => _active;
-
-  @override
-  int get tick => 0;
-}
-
-/// Scriptable mock ACP server for end-to-end [AcpSessionManager] tests.
-final class _ScriptedAcpServer {
-  _ScriptedAcpServer({required this.onRequest});
-
-  final FutureOr<Object?> Function(
-    _ScriptedAcpServer server,
+/// A connector to agents that answer requests with [answer].
+FakeAcpBridgeConnector _connectorTo(
+  FutureOr<Object?> Function(
+    FakeAcpTransport agent,
     Object id,
     String method,
     AcpJsonMap params,
   )
-  onRequest;
-
-  final _incomingToClient = StreamController<List<int>>.broadcast();
-  final List<({String method, AcpJsonMap params})> notificationsReceived = [];
-  final List<({String method, AcpJsonMap params})> requestsReceived = [];
-  final List<Map<String, Object?>> responsesReceived = [];
-  AcpJsonMap? initializeParams;
-
-  AcpTransport toTransport() => _ServerBackedTransport(this);
-
-  void emitNotification(String method, AcpJsonMap params) {
-    _incomingToClient.add(
-      utf8.encode(
-        '${jsonEncode(<String, Object?>{'jsonrpc': '2.0', 'method': method, 'params': params})}\n',
-      ),
-    );
-  }
-
-  void emitRequest(Object id, String method, AcpJsonMap params) {
-    _incomingToClient.add(
-      utf8.encode(
-        '${jsonEncode(<String, Object?>{'jsonrpc': '2.0', 'id': id, 'method': method, 'params': params})}\n',
-      ),
-    );
-  }
-
-  void respondResult(Object id, Object? result) {
-    _incomingToClient.add(
-      utf8.encode(
-        '${jsonEncode(<String, Object?>{'jsonrpc': '2.0', 'id': id, 'result': result})}\n',
-      ),
-    );
-  }
-
-  void respondError(Object id, int code, String message, {Object? data}) {
-    _incomingToClient.add(
-      utf8.encode(
-        '${jsonEncode(<String, Object?>{
-          'jsonrpc': '2.0',
-          'id': id,
-          'error': <String, Object?>{'code': code, 'message': message, 'data': ?data},
-        })}\n',
-      ),
-    );
-  }
-
-  Future<void> _handleFromClient(Map<String, Object?> message) async {
-    final method = message['method'];
-    if (method is! String) {
-      if (message.containsKey('id')) {
-        responsesReceived.add(message);
-      }
-      return;
-    }
-    final params =
-        AcpJson.object(message['params']) ?? const <String, Object?>{};
-    if (!message.containsKey('id')) {
-      notificationsReceived.add((method: method, params: params));
-      return;
-    }
-    final id = message['id']!;
-    if (method == 'initialize') {
-      initializeParams = params;
-    }
-    requestsReceived.add((method: method, params: params));
-    try {
-      final response = await onRequest(this, id, method, params);
-      if (response == _deferResponse) return;
-      respondResult(id, response);
-    } on AcpRemoteException catch (error) {
-      respondError(id, error.code, error.message, data: error.data);
-    }
-  }
-
-  Future<void> close() async {
-    if (!_incomingToClient.isClosed) {
-      await _incomingToClient.close();
-    }
-  }
-}
-
-const _deferResponse = Object();
-
-final class _ServerBackedTransport implements AcpTransport {
-  _ServerBackedTransport(this._server);
-  final _ScriptedAcpServer _server;
-  var _closed = false;
-
-  @override
-  Stream<List<int>> get incoming => _server._incomingToClient.stream;
-
-  @override
-  Future<void> write(List<int> bytes) async {
-    if (_closed) throw const AcpTransportClosedException();
-    final decoded = jsonDecode(utf8.decode(bytes).trim());
-    if (decoded is Map<String, Object?>) {
-      unawaited(_server._handleFromClient(decoded));
-    }
-  }
-
-  @override
-  Future<void> close() async {
-    _closed = true;
-    await _server.close();
-  }
-}
-
-MonkeyMuxAcpBridgeMetadata _bridgeMetadata(String bridgeId) =>
-    MonkeyMuxAcpBridgeMetadata(
-      id: bridgeId,
-      provider: 'test',
-      commandHash: 'hash',
-      state: MonkeyMuxAcpProviderState.running,
-      clientCount: 1,
-      pendingRequestCount: 0,
-      inFlightTurnCount: 0,
-      nextSequence: 1,
-      lastActivity: DateTime(2026),
-      startedAt: DateTime(2026),
-    );
-
-final class _FakeConnector implements AcpBridgeConnector {
-  _FakeConnector({required this.serverFactory, AcpRemoteFileSystem? fileSystem})
-    : _fileSystem = fileSystem ?? _FakeFileSystem();
-
-  final _ScriptedAcpServer Function(String bridgeId, String providerId)
-  serverFactory;
-  final AcpRemoteFileSystem _fileSystem;
-  final Map<String, _ScriptedAcpServer> servers = {};
-  var _nextBridge = 0;
-
-  @override
-  Future<MonkeyMuxAcpBridgeStartResult> startBridge({
-    required int hostId,
-    required String providerId,
-    required String providerLabel,
-    required List<String> launchArgv,
-    required String cwd,
-    MonkeyMuxInstallConfirmation? confirmInstall,
-    String? resumeSessionId,
-    bool Function()? cancelled,
-  }) async {
-    final id = 'bridge-${++_nextBridge}';
-    return MonkeyMuxAcpBridgeStartResult(bridgeId: id);
-  }
-
-  @override
-  AcpBridgeSession connect({
-    required int hostId,
-    required String bridgeId,
-    required String providerId,
-    int lastAcknowledgedSequence = 0,
-    bool takeOver = false,
-  }) {
-    final server = servers.putIfAbsent(
-      bridgeId,
-      () => serverFactory(bridgeId, providerId),
-    );
-    final client = AcpClient(
-      AcpJsonRpcConnection(transport: server.toTransport()),
-    );
-    final states = StreamController<MonkeyMuxAcpTransportState>.broadcast();
-    final errors = StreamController<MonkeyMuxAcpBridgeException>.broadcast();
-    return AcpBridgeSession(
-      client: client,
-      readStatus: () async => _bridgeMetadata(bridgeId),
-      transportStates: states.stream,
-      transportErrors: errors.stream,
-      onClose: () async {
-        await client.close();
-        await states.close();
-        await errors.close();
-      },
-    );
-  }
-
-  @override
-  Future<List<MonkeyMuxAcpBridgeMetadata>> listBridges(
-    int hostId, {
-    MonkeyMuxInstallConfirmation? confirmInstall,
-  }) async => const [];
-
-  @override
-  Future<MonkeyMuxAcpBridgeMetadata> bridgeStatus(
-    int hostId,
-    String bridgeId,
-  ) async => _bridgeMetadata(bridgeId);
-
-  @override
-  Future<void> stopBridge(
-    int hostId,
-    String bridgeId, {
-    bool waitForExit = false,
-    bool Function()? cancelled,
-  }) async {}
-
-  @override
-  Future<String> resolveWorkingDirectory(
-    int hostId,
-    String cwd, {
-    bool trustAbsolute = false,
-  }) async => cwd;
-
-  @override
-  Future<AcpHostCapabilityBinding?> resolveCapabilityBinding(
-    int hostId,
-  ) async => AcpHostCapabilityBinding(
-    fileSystem: _fileSystem,
-    terminalExecutor: _FakeTerminalExecutor(),
-  );
-}
-
-final class _InMemoryRecentSessions extends Fake
-    implements AcpRecentSessionsService {
-  @override
-  Future<List<AcpRecentSessionRef>> list() async => const [];
-
-  @override
-  Future<void> record(AcpRecentSessionRef ref) async {}
-
-  @override
-  Future<void> remove(AcpSessionKey key) async {}
-
-  @override
-  Future<AcpSessionKey?> getLastSelected() async => null;
-
-  @override
-  Future<void> setLastSelected(AcpSessionKey? key) async {}
-}
+  answer,
+) => FakeAcpBridgeConnector(
+  listAvailableBridges: false,
+  metadataBuilder: (bridgeId) => fakeAcpBridgeMetadata(
+    bridgeId,
+    provider: 'test',
+    clientCount: 1,
+    lastActivity: DateTime(2026),
+  ),
+  capabilityBinding: AcpHostCapabilityBinding(
+    fileSystem: MemoryAcpFileSystem(),
+    terminalExecutor: NoAcpTerminals(),
+  ),
+  transportFactory: (_, _, _, {required takeOver}) =>
+      FakeAcpTransport.answering(answer),
+);
 
 void main() {
-  group('Item 1 — Granular Permission Policy', () {
+  group('Granular Permission Policy', () {
     test('classifies read and mutation kinds fail-closed', () {
       expect(AcpPermissionPolicyEvaluator.isReadKind(AcpToolKind.read), isTrue);
       expect(
@@ -678,11 +276,11 @@ void main() {
     test(
       'capability service enforces ask, autoAcceptEdits, and yolo fail-closed',
       () async {
-        final transport = _DirectTransport();
+        final transport = FakeAcpTransport(sync: false);
         final client = AcpClient(AcpJsonRpcConnection(transport: transport));
-        final files = _FakeFileSystem()
+        final files = MemoryAcpFileSystem()
           ..canonicalWritePaths['/workspace/escape-link/f.dart'] = '/etc/passwd'
-          ..unresolvablePaths.add('/workspace/dangling');
+          ..missing.add('/workspace/dangling');
         final registry = AcpPendingRequestRegistry();
         final service = AcpClientCapabilityService(
           fileSystem: files,
@@ -693,18 +291,18 @@ void main() {
         )..attach(client);
 
         // 1. Validated fs/write_text_file auto-approves under autoAcceptEdits
-        transport.sendRequest('w-ok', 'fs/write_text_file', {
+        transport.request('w-ok', 'fs/write_text_file', {
           'sessionId': 's1',
           'path': '/workspace/a.dart',
           'content': 'hello',
         });
         await _settle();
-        expect(transport.responseFor('w-ok')?['result'], isNull);
-        expect(utf8.decode(files.files['/workspace/a.dart']!), 'hello');
+        expect(transport.responses['w-ok']?['result'], isNull);
+        expect(files.textOf('/workspace/a.dart'), 'hello');
 
         // 2. Prior tool_call provides kind + path, permission omits kind -> allow_once
         transport
-          ..sendNotification('session/update', {
+          ..notify('session/update', {
             'sessionId': 's1',
             'update': {
               'sessionUpdate': 'tool_call',
@@ -715,7 +313,7 @@ void main() {
               ],
             },
           })
-          ..sendRequest('p-edit', 'session/request_permission', {
+          ..request('p-edit', 'session/request_permission', {
             'sessionId': 's1',
             'toolCall': {'toolCallId': 'edit-1'},
             'options': [
@@ -724,35 +322,31 @@ void main() {
             ],
           });
         await _settle();
-        expect(transport.responseFor('p-edit')?['result'], {
+        expect(transport.responses['p-edit']?['result'], {
           'outcome': {'outcome': 'selected', 'optionId': 'once'},
         });
 
         // 3. allow_always is never selected when allow_once is absent (prompts user)
-        transport.sendRequest(
-          'p-always-fallback',
-          'session/request_permission',
-          {
-            'sessionId': 's1',
-            'toolCall': {
-              'toolCallId': 'edit-2',
-              'kind': 'edit',
-              'locations': [
-                {'path': '/workspace/b.dart'},
-              ],
-            },
-            'options': [
-              {'optionId': 'always', 'name': 'Always', 'kind': 'allow_always'},
+        transport.request('p-always-fallback', 'session/request_permission', {
+          'sessionId': 's1',
+          'toolCall': {
+            'toolCallId': 'edit-2',
+            'kind': 'edit',
+            'locations': [
+              {'path': '/workspace/b.dart'},
             ],
           },
-        );
+          'options': [
+            {'optionId': 'always', 'name': 'Always', 'kind': 'allow_always'},
+          ],
+        });
         await _settle();
-        expect(transport.responseFor('p-always-fallback'), isNull);
+        expect(transport.responses['p-always-fallback'], isNull);
         expect(registry.requests, hasLength(1));
 
         // 4. execute, command subject, outside, symlink escape, dangling -> PROMPT
         transport
-          ..sendRequest('p-exec', 'session/request_permission', {
+          ..request('p-exec', 'session/request_permission', {
             'sessionId': 's1',
             'toolCall': {
               'toolCallId': 'exec-1',
@@ -765,7 +359,7 @@ void main() {
               {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
             ],
           })
-          ..sendRequest('p-cmd-v2', 'session/request_permission', {
+          ..request('p-cmd-v2', 'session/request_permission', {
             'sessionId': 's1',
             'title': 'Run command',
             'subject': {
@@ -777,85 +371,25 @@ void main() {
               {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
             ],
           })
-          ..sendRequest('p-outside', 'session/request_permission', {
-            'sessionId': 's1',
-            'toolCall': {
-              'toolCallId': 'edit-outside',
-              'kind': 'edit',
-              'locations': [
-                {'path': '/etc/hosts'},
-              ],
-            },
-            'options': [
-              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-            ],
-          })
-          ..sendRequest('p-symlink', 'session/request_permission', {
-            'sessionId': 's1',
-            'toolCall': {
-              'toolCallId': 'edit-symlink',
-              'kind': 'edit',
-              'locations': [
-                {'path': '/workspace/escape-link/f.dart'},
-              ],
-            },
-            'options': [
-              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-            ],
-          })
-          ..sendRequest('p-dangling', 'session/request_permission', {
-            'sessionId': 's1',
-            'toolCall': {
-              'toolCallId': 'edit-dangling',
-              'kind': 'edit',
-              'locations': [
-                {'path': '/workspace/dangling'},
-              ],
-            },
-            'options': [
-              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-            ],
-          });
+          ..requestEdit('p-outside', '/etc/hosts')
+          ..requestEdit('p-symlink', '/workspace/escape-link/f.dart')
+          ..requestEdit('p-dangling', '/workspace/dangling');
         await _settle();
         expect(registry.requests, hasLength(6));
 
         // 5. Trailing-whitespace and POSIX-backslash paths fail closed under
         // autoAcceptEdits even when the trimmed/normalized path is inside root.
         transport
-          ..sendRequest('p-trailing-space', 'session/request_permission', {
-            'sessionId': 's1',
-            'toolCall': {
-              'toolCallId': 'edit-space',
-              'kind': 'edit',
-              'locations': [
-                {'path': '/workspace/a.dart '},
-              ],
-            },
-            'options': [
-              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-            ],
-          })
-          ..sendRequest('p-posix-backslash', 'session/request_permission', {
-            'sessionId': 's1',
-            'toolCall': {
-              'toolCallId': 'edit-backslash',
-              'kind': 'edit',
-              'locations': [
-                {'path': r'/workspace/foo\bar'},
-              ],
-            },
-            'options': [
-              {'optionId': 'once', 'name': 'Once', 'kind': 'allow_once'},
-            ],
-          });
+          ..requestEdit('p-trailing-space', '/workspace/a.dart ')
+          ..requestEdit('p-posix-backslash', r'/workspace/foo\bar');
         await _settle();
-        expect(transport.responseFor('p-trailing-space'), isNull);
-        expect(transport.responseFor('p-posix-backslash'), isNull);
+        expect(transport.responses['p-trailing-space'], isNull);
+        expect(transport.responses['p-posix-backslash'], isNull);
         expect(registry.requests, hasLength(8));
 
         // 6. YOLO never auto-approves interaction_* user-input questions
         service.setSessionPermissionPolicy('s1', AcpPermissionPolicy.yolo);
-        transport.sendRequest('p-interaction', 'session/request_permission', {
+        transport.request('p-interaction', 'session/request_permission', {
           'sessionId': 's1',
           'toolCall': {'toolCallId': 'interaction_42', 'title': 'Pick one'},
           'options': [
@@ -864,7 +398,7 @@ void main() {
           ],
         });
         await _settle();
-        expect(transport.responseFor('p-interaction'), isNull);
+        expect(transport.responses['p-interaction'], isNull);
         expect(registry.requests, hasLength(9));
 
         await service.close();
@@ -958,7 +492,7 @@ void main() {
     });
 
     test('SFTP canonicalizeWritePath fails closed on dangling symlinks and walks up nested dirs', () async {
-      final sftp = _DanglingSymlinkSftp(
+      final sftp = FakeRealpathSftp(
         existingRealpaths: {'/workspace': '/real/workspace'},
         danglingLinks: {'/workspace/dangling', '/workspace/dangling_dir'},
       );
@@ -979,7 +513,7 @@ void main() {
     });
   });
 
-  group('Item 2 — Copilot CLI github.com/copilot/sessionEvent', () {
+  group('Copilot CLI github.com/copilot/sessionEvent', () {
     test('correlates subagents, deltas, tool hints, compaction, and foreground signals', () {
       final bridge = AcpCopilotEventBridge();
 
@@ -1429,143 +963,140 @@ void main() {
     });
   });
 
-  group(
-    'Item 3 — Provider Quirks (Elicitation, Antigravity, Mistral Vibe)',
-    () {
-      test('links generic __other/_other, OpenCode qN_custom, Antigravity qN_other, and sorts q1..q10', () {
-        final generic = AcpElicitationSchema.parse(const {
-          'type': 'object',
-          'properties': {
-            'runtime': {
-              'type': 'string',
-              'enum': ['node', 'deno'],
-            },
-            'runtime__other': {'type': 'string'},
-            'db': {
-              'type': 'string',
-              'enum': ['pg', 'sqlite'],
-            },
-            'db_other': {'type': 'string'},
-            'requiredChoice': {
-              'type': 'string',
-              'enum': ['a', 'b'],
-            },
-            'requiredChoice_other': {'type': 'string'},
+  group('Provider Quirks (Elicitation, Antigravity, Mistral Vibe)', () {
+    test('links generic __other/_other, OpenCode qN_custom, Antigravity qN_other, and sorts q1..q10', () {
+      final generic = AcpElicitationSchema.parse(const {
+        'type': 'object',
+        'properties': {
+          'runtime': {
+            'type': 'string',
+            'enum': ['node', 'deno'],
           },
-          'required': ['requiredChoice'],
-        });
-        final byName = {for (final f in generic.fields) f.name: f};
-        expect(
-          (byName['runtime__other']! as AcpStringElicitationField).companionOf,
-          'runtime',
-        );
-        expect(
-          (byName['db_other']! as AcpStringElicitationField).companionOf,
-          'db',
-        );
-        expect(
-          (byName['requiredChoice_other']! as AcpStringElicitationField)
-              .companionOf,
-          isNull,
-        );
-
-        final opencode = AcpElicitationSchema.parse(const {
-          'type': 'object',
-          'properties': {
-            'q10': {
-              'type': 'string',
-              'oneOf': [
-                {'const': 'yes', 'title': 'Yes'},
-              ],
-            },
-            'q10_custom': {
-              'type': 'string',
-              'description': 'Add your own answer',
-            },
-            'q2': {
-              'type': 'string',
-              'oneOf': [
-                {'const': 'fast', 'title': 'Fast'},
-              ],
-            },
-            'q2_custom': {
-              'type': 'string',
-              'description': 'Type your own answer',
-            },
-            'q1': {
-              'type': 'string',
-              'oneOf': [
-                {'const': 'a', 'title': 'A'},
-              ],
-            },
+          'runtime__other': {'type': 'string'},
+          'db': {
+            'type': 'string',
+            'enum': ['pg', 'sqlite'],
           },
-          'required': ['q1', 'q2'],
-        });
-        expect(opencode.fields.map((f) => f.name), [
-          'q1',
-          'q2',
-          'q2_custom',
-          'q10',
-          'q10_custom',
-        ]);
-        expect(
-          (opencode.fields[2] as AcpStringElicitationField).companionOf,
-          'q2',
-        );
-        expect(
-          (opencode.fields[4] as AcpStringElicitationField).companionOf,
-          'q10',
-        );
-
-        final antigravity = AcpElicitationSchema.parse(const {
-          'type': 'object',
-          'properties': {
-            'q2': {
-              'type': 'array',
-              'items': {
-                'type': 'string',
-                'enum': ['ios', 'android'],
-              },
-            },
-            'q2_other': {'type': 'string', 'title': 'Other'},
-            'q1': {
-              'type': 'array',
-              'items': {
-                'type': 'string',
-                'enum': ['unit', 'widget'],
-              },
-            },
-            'q1_other': {'type': 'string', 'title': 'Other'},
+          'db_other': {'type': 'string'},
+          'requiredChoice': {
+            'type': 'string',
+            'enum': ['a', 'b'],
           },
-        });
-        expect(antigravity.fields.map((f) => f.name), [
-          'q1',
-          'q1_other',
-          'q2',
-          'q2_other',
-        ]);
-        expect(
-          (antigravity.fields[1] as AcpStringElicitationField).companionOf,
-          'q1',
-        );
-        expect(
-          (antigravity.fields[3] as AcpStringElicitationField).companionOf,
-          'q2',
-        );
+          'requiredChoice_other': {'type': 'string'},
+        },
+        'required': ['requiredChoice'],
       });
-    },
-  );
+      final byName = {for (final f in generic.fields) f.name: f};
+      expect(
+        (byName['runtime__other']! as AcpStringElicitationField).companionOf,
+        'runtime',
+      );
+      expect(
+        (byName['db_other']! as AcpStringElicitationField).companionOf,
+        'db',
+      );
+      expect(
+        (byName['requiredChoice_other']! as AcpStringElicitationField)
+            .companionOf,
+        isNull,
+      );
 
-  group('Item 4 — Post-Settle Continuations (BackgroundWorkTracker)', () {
+      final opencode = AcpElicitationSchema.parse(const {
+        'type': 'object',
+        'properties': {
+          'q10': {
+            'type': 'string',
+            'oneOf': [
+              {'const': 'yes', 'title': 'Yes'},
+            ],
+          },
+          'q10_custom': {
+            'type': 'string',
+            'description': 'Add your own answer',
+          },
+          'q2': {
+            'type': 'string',
+            'oneOf': [
+              {'const': 'fast', 'title': 'Fast'},
+            ],
+          },
+          'q2_custom': {
+            'type': 'string',
+            'description': 'Type your own answer',
+          },
+          'q1': {
+            'type': 'string',
+            'oneOf': [
+              {'const': 'a', 'title': 'A'},
+            ],
+          },
+        },
+        'required': ['q1', 'q2'],
+      });
+      expect(opencode.fields.map((f) => f.name), [
+        'q1',
+        'q2',
+        'q2_custom',
+        'q10',
+        'q10_custom',
+      ]);
+      expect(
+        (opencode.fields[2] as AcpStringElicitationField).companionOf,
+        'q2',
+      );
+      expect(
+        (opencode.fields[4] as AcpStringElicitationField).companionOf,
+        'q10',
+      );
+
+      final antigravity = AcpElicitationSchema.parse(const {
+        'type': 'object',
+        'properties': {
+          'q2': {
+            'type': 'array',
+            'items': {
+              'type': 'string',
+              'enum': ['ios', 'android'],
+            },
+          },
+          'q2_other': {'type': 'string', 'title': 'Other'},
+          'q1': {
+            'type': 'array',
+            'items': {
+              'type': 'string',
+              'enum': ['unit', 'widget'],
+            },
+          },
+          'q1_other': {'type': 'string', 'title': 'Other'},
+        },
+      });
+      expect(antigravity.fields.map((f) => f.name), [
+        'q1',
+        'q1_other',
+        'q2',
+        'q2_other',
+      ]);
+      expect(
+        (antigravity.fields[1] as AcpStringElicitationField).companionOf,
+        'q1',
+      );
+      expect(
+        (antigravity.fields[3] as AcpStringElicitationField).companionOf,
+        'q2',
+      );
+    });
+  });
+
+  group('Post-Settle Continuations (BackgroundWorkTracker)', () {
     test('keeps agentTurn alive on tool_call_update, plan_update, pending requests, Copilot signals, and v2 state_update', () {
       var now = DateTime(2026, 12, 1, 12);
-      final timers = <_ManualTimer>[];
+      final timers = <ManualTimer>[];
       var expirations = 0;
       final tracker = AcpBackgroundWorkTracker(
         clock: () => now,
         onExpired: () => expirations++,
         timer: (delay, callback) {
-          final t = _ManualTimer(delay, callback);
+          final t = ManualTimer(delay, callback);
           timers.add(t);
           return t;
         },
@@ -1659,7 +1190,7 @@ void main() {
     });
   });
 
-  group('Item 6c & 6d — Session Page Cache and env_var Auth', () {
+  group('Session Page Cache and env_var Auth', () {
     test('AcpSessionPageCache slices >256 pages, validates cwd/TTL, avoids prefix collisions, and forgets deleted sessions', () async {
       var now = DateTime(2026, 12, 1, 12);
       var tokenSeq = 0;
@@ -1784,9 +1315,9 @@ void main() {
     });
   });
 
-  group('Item 8 — MCP-over-ACP Wiring in AcpClientCapabilityService', () {
+  group('MCP-over-ACP Wiring in AcpClientCapabilityService', () {
     test('routes mcp/message (Rev 1 & Rev 2), mcp/connect, mcp/disconnect, and notifications; omits from unattendedCapabilities', () async {
-      final transport = _DirectTransport();
+      final transport = FakeAcpTransport(sync: false);
       final client = AcpClient(AcpJsonRpcConnection(transport: transport));
       final registry = AcpPendingRequestRegistry();
       final service = AcpClientCapabilityService(
@@ -1817,55 +1348,48 @@ void main() {
         ),
       );
 
-      transport.sendRequest('mcp-r1', 'mcp/message', {
+      transport.request('mcp-r1', 'mcp/message', {
         'serverId': 'local-tools',
         'requestId': 'req-1',
         'sessionId': 's1',
         'method': 'tools/list',
       });
       await _settle();
-      expect(transport.responseFor('mcp-r1')?['result'], {
+      expect(transport.responses['mcp-r1']?['result'], {
         'result': {'echo': 'tools/list'},
       });
       expect(
-        transport.sentMessages.any(
+        transport.notifications.any(
           (m) =>
-              m['method'] == 'mcp/message' &&
-              (m['params'] as Map?)?['method'] == 'notifications/progress',
+              m.method == 'mcp/message' &&
+              m.params['method'] == 'notifications/progress',
         ),
         isTrue,
       );
 
-      transport.sendRequest('mcp-conn', 'mcp/connect', {
-        'serverId': 'local-tools',
-      });
+      transport.request('mcp-conn', 'mcp/connect', {'serverId': 'local-tools'});
       await _settle();
       final connId =
-          (transport.responseFor('mcp-conn')?['result']
-                  as Map?)?['connectionId']
+          (transport.responses['mcp-conn']?['result'] as Map?)?['connectionId']
               as String?;
       expect(connId, isNotNull);
 
       transport
-        ..sendRequest('mcp-r2', 'mcp/message', {
+        ..request('mcp-r2', 'mcp/message', {
           'connectionId': connId,
           'method': 'tools/call',
         })
-        ..sendNotification('mcp/message', {
+        ..notify('mcp/message', {
           'connectionId': connId,
           'method': 'notifications/cancelled',
         });
       await _settle();
-      expect(transport.responseFor('mcp-r2')?['result'], {
-        'echo': 'tools/call',
-      });
+      expect(transport.responses['mcp-r2']?['result'], {'echo': 'tools/call'});
       expect(receivedNotifs.map((n) => n.method), ['notifications/cancelled']);
 
-      transport.sendRequest('mcp-disc', 'mcp/disconnect', {
-        'connectionId': connId,
-      });
+      transport.request('mcp-disc', 'mcp/disconnect', {'connectionId': connId});
       await _settle();
-      expect(transport.responseFor('mcp-disc')?['result'], isA<Map>());
+      expect(transport.responses['mcp-disc']?['result'], isA<Map>());
 
       await service.close();
       await client.close();
@@ -1874,7 +1398,7 @@ void main() {
 
   group('Manager Integration — Items 2, 3, 4, 6b, 7', () {
     group('Copilot Fusion', () {
-      late _ScriptedAcpServer server;
+      late FakeAcpTransport server;
       late Object promptId;
       late AcpSessionManager manager;
       late AcpSessionKey key;
@@ -1882,41 +1406,38 @@ void main() {
 
       setUp(() async {
         now = DateTime.utc(2026);
+        final connector = _connectorTo((_, id, method, _) {
+          switch (method) {
+            case 'initialize':
+              return {'protocolVersion': 1, 'agentCapabilities': {}};
+            case 'session/new':
+              return {
+                'sessionId': 'root',
+                'configOptions': [
+                  {
+                    'id': 'model',
+                    'type': 'select',
+                    'name': 'Model',
+                    'category': 'model',
+                    'currentValue': 'auto',
+                    'options': [
+                      {'value': 'auto', 'name': 'Auto'},
+                      {'value': 'gpt-6-luna', 'name': 'GPT-6 Luna'},
+                    ],
+                  },
+                ],
+              };
+            case 'session/prompt':
+              promptId = id;
+              return FakeAcpTransport.unanswered;
+            default:
+              return {};
+          }
+        });
         manager = AcpSessionManager(
           clock: () => now,
-          connector: _FakeConnector(
-            serverFactory: (_, _) => server = _ScriptedAcpServer(
-              onRequest: (_, id, method, _) {
-                switch (method) {
-                  case 'initialize':
-                    return {'protocolVersion': 1, 'agentCapabilities': {}};
-                  case 'session/new':
-                    return {
-                      'sessionId': 'root',
-                      'configOptions': [
-                        {
-                          'id': 'model',
-                          'type': 'select',
-                          'name': 'Model',
-                          'category': 'model',
-                          'currentValue': 'auto',
-                          'options': [
-                            {'value': 'auto', 'name': 'Auto'},
-                            {'value': 'gpt-6-luna', 'name': 'GPT-6 Luna'},
-                          ],
-                        },
-                      ],
-                    };
-                  case 'session/prompt':
-                    promptId = id;
-                    return _deferResponse;
-                  default:
-                    return {};
-                }
-              },
-            ),
-          ),
-          recentSessions: _InMemoryRecentSessions(),
+          connector: connector,
+          recentSessions: MemoryAcpRecentSessions(),
           isProUnlocked: () => true,
         );
         addTearDown(manager.dispose);
@@ -1926,6 +1447,7 @@ void main() {
           cwd: '/workspace',
         );
         key = (launched as AcpSessionLaunchStarted).key;
+        server = connector.transportList.single;
       });
 
       AcpSessionState current() => manager.state.byKeyValue(key.value)!;
@@ -1937,7 +1459,7 @@ void main() {
         String? agentId,
         String sessionId = 'root',
         DateTime? timestamp,
-      }) => server.emitNotification(kAcpCopilotSessionEventMethod, {
+      }) => server.notify(kAcpCopilotSessionEventMethod, {
         'sessionId': sessionId,
         'timestamp': ?timestamp?.toIso8601String(),
         'agentId': ?agentId,
@@ -1988,7 +1510,7 @@ void main() {
         await _settle();
         expect(picks().map((p) => p.modelLabel), ['GPT-6 Luna', 'new-model']);
         emit('assistant.idle', {});
-        server.respondResult(promptId, {'stopReason': 'end_turn'});
+        server.reply(promptId, {'stopReason': 'end_turn'});
         await first;
         emit('session.auto_mode_resolved', {'chosenModel': 'late'});
         await _settle();
@@ -2005,7 +1527,7 @@ void main() {
           'new-model',
           'new-model',
         ]);
-        server.respondResult(promptId, {'stopReason': 'end_turn'});
+        server.reply(promptId, {'stopReason': 'end_turn'});
         await second;
       });
 
@@ -2065,7 +1587,7 @@ void main() {
           final prompt = manager.prompt(key, const [AcpTextContent('First')]);
           await _settle();
           emit('session.fusion_resolved', {'primaryModel': 'gpt-6-luna'});
-          server.emitNotification('session/update', {
+          server.notify('session/update', {
             'sessionId': 'root',
             'update': {
               'sessionUpdate': 'agent_message_chunk',
@@ -2073,7 +1595,7 @@ void main() {
             },
           });
           await _settle();
-          server.respondError(promptId, -32603, 'Interrupted');
+          server.replyError(promptId, -32603, 'Interrupted');
           await expectLater(
             prompt,
             throwsA(isA<AcpPromptFailedMidTurnException>()),
@@ -2087,7 +1609,7 @@ void main() {
         final accepted = manager.prompt(key, const [AcpTextContent('First')]);
         await _settle();
         emit('session.fusion_resolved', {'primaryModel': 'gpt-6-luna'});
-        server.respondResult(promptId, {'stopReason': 'end_turn'});
+        server.reply(promptId, {'stopReason': 'end_turn'});
         await accepted;
         final previous = current().activeModel;
         final previousEntries = current().timeline.entries;
@@ -2099,7 +1621,7 @@ void main() {
         emit('assistant.fusion_phase_started', {'model': 'new-model'});
         await _settle();
         expect(picks(), hasLength(3));
-        server.respondError(promptId, -32602, 'Rejected');
+        server.replyError(promptId, -32602, 'Rejected');
         await expectLater(rejected, throwsA(isA<AcpRemoteException>()));
         expect(current().activeModel, previous);
         expect(current().timeline.entries, previousEntries);
@@ -2107,46 +1629,40 @@ void main() {
     });
 
     test('Copilot opt-in meta, Antigravity systemPrompt.append, Mistral retrying & -31001, and unprompted cancel/resume guard', () async {
-      final diagnostics = _CapturingDiagnostics();
-      late _ScriptedAcpServer activeServer;
-      final connector = _FakeConnector(
-        serverFactory: (bridgeId, providerId) =>
-            activeServer = _ScriptedAcpServer(
-              onRequest: (server, id, method, params) {
-                switch (method) {
-                  case 'initialize':
-                    return {
-                      'protocolVersion': 1,
-                      'agentInfo': {'name': 'test-agent', 'version': '1.0'},
-                      'agentCapabilities': {
-                        'loadSession': true,
-                        'sessionCapabilities': {'list': {}, 'resume': {}},
-                        '_meta': {
-                          'antigravity': {
-                            'systemPrompt': {'append': true},
-                          },
-                        },
-                      },
-                    };
-                  case 'session/new':
-                    return {'sessionId': 'sess-1'};
-                  case 'session/load':
-                    return {};
-                  case 'session/prompt':
-                    throw const AcpRemoteException(
-                      code: -31001,
-                      message: 'Rate limited',
-                    );
-                  default:
-                    return {};
-                }
+      final diagnostics = RecordingDiagnosticsLogger();
+      final connector = _connectorTo((server, id, method, params) {
+        switch (method) {
+          case 'initialize':
+            return {
+              'protocolVersion': 1,
+              'agentInfo': {'name': 'test-agent', 'version': '1.0'},
+              'agentCapabilities': {
+                'loadSession': true,
+                'sessionCapabilities': {'list': {}, 'resume': {}},
+                '_meta': {
+                  'antigravity': {
+                    'systemPrompt': {'append': true},
+                  },
+                },
               },
-            ),
-      );
+            };
+          case 'session/new':
+            return {'sessionId': 'sess-1'};
+          case 'session/load':
+            return {};
+          case 'session/prompt':
+            throw const AcpRemoteException(
+              code: -31001,
+              message: 'Rate limited',
+            );
+          default:
+            return {};
+        }
+      });
 
       final manager = AcpSessionManager(
         connector: connector,
-        recentSessions: _InMemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         isProUnlocked: () => true,
         diagnostics: diagnostics,
       );
@@ -2162,9 +1678,10 @@ void main() {
       );
       expect(launched, isA<AcpSessionLaunchStarted>());
       final key = (launched as AcpSessionLaunchStarted).key;
+      final agent = connector.transportList.last;
 
       final clientCaps =
-          activeServer.initializeParams!['clientCapabilities']! as Map;
+          agent.paramsFor('initialize').single['clientCapabilities']! as Map;
       final copilotMeta =
           (clientCaps['_meta'] as Map?)?[kAcpCopilotNamespace] as Map?;
       expect(copilotMeta?['events'], kAcpCopilotSubscribedEvents);
@@ -2177,18 +1694,16 @@ void main() {
         ]),
       );
 
-      final newSessionReq = activeServer.requestsReceived.firstWhere(
-        (r) => r.method == 'session/new',
-      );
-      expect(newSessionReq.params.containsKey('systemPrompt'), isFalse);
+      final newSession = agent.paramsFor('session/new').single;
+      expect(newSession.containsKey('systemPrompt'), isFalse);
       expect(
-        ((newSessionReq.params['_meta'] as Map?)?['antigravity']
+        ((newSession['_meta'] as Map?)?['antigravity']
             as Map?)?['systemPrompt'],
         {'append': 'Always keep diffs small.'},
       );
       expect(manager.state.byKeyValue(key.value)!.warning, isNull);
 
-      activeServer.emitNotification('_session/retrying', {
+      agent.notify('_session/retrying', {
         'sessionId': 'sess-1',
         'category': 'rate_limited',
         'detail': 'SECRET_TOKEN_123 retry in 5s',
@@ -2199,13 +1714,13 @@ void main() {
       expect(notice!.severity, 'warning');
       expect(notice.title, contains('Rate limited'));
       expect(
-        diagnostics.entries.any(
+        diagnostics.events.any(
           (e) => e.fields.values.any((v) => '$v'.contains('SECRET_TOKEN_123')),
         ),
         isFalse,
       );
 
-      activeServer.emitNotification(kAcpCopilotSessionEventMethod, {
+      agent.notify(kAcpCopilotSessionEventMethod, {
         'sessionId': 'sess-1',
         'type': 'assistant.turn_start',
         'data': <String, Object?>{},
@@ -2228,9 +1743,7 @@ void main() {
       expect(afterCancel.promptStatus, AcpPromptStatus.idle);
       expect(afterCancel.backgroundWork.agentTurn, isFalse);
       expect(
-        activeServer.notificationsReceived.any(
-          (n) => n.method == 'session/cancel',
-        ),
+        agent.notifications.any((n) => n.method == 'session/cancel'),
         isTrue,
       );
 
@@ -2246,175 +1759,169 @@ void main() {
       await manager.dispose();
     });
 
-    test('Item 6b — v1 session/load replay-idle readiness fallback settles before hung RPC', () async {
-      late _ScriptedAcpServer serverRef;
-      Object? hungLoadId;
-      final connector = _FakeConnector(
-        serverFactory: (bridgeId, providerId) => serverRef = _ScriptedAcpServer(
-          onRequest: (server, id, method, params) {
-            switch (method) {
-              case 'initialize':
-                return {
-                  'protocolVersion': 1,
-                  'agentCapabilities': {'loadSession': true},
-                };
-              case 'session/load':
-                hungLoadId = id;
-                scheduleMicrotask(() {
-                  server.emitNotification('session/update', {
-                    'sessionId': 'stored-1',
-                    'update': {
-                      'sessionUpdate': 'agent_message_chunk',
-                      'content': {'type': 'text', 'text': 'Replayed history'},
-                    },
-                  });
-                });
-                return _deferResponse;
-              default:
-                return {};
-            }
-          },
-        ),
-      );
-
-      final manager = AcpSessionManager(
-        connector: connector,
-        recentSessions: _InMemoryRecentSessions(),
-        isProUnlocked: () => true,
-        sessionLoadReplayIdleGap: const Duration(milliseconds: 40),
-      );
-
-      final res = await manager.resumeProviderSession(
-        hostId: 1,
-        providerId: AcpBuiltinProviderIds.claudeAgent,
-        acpSessionId: 'stored-1',
-        cwd: '/workspace',
-      );
-      expect(res, isA<AcpSessionLaunchStarted>());
-      final key = (res as AcpSessionLaunchStarted).key;
-      final state = manager.state.byKeyValue(key.value)!;
-      expect(state.status, AcpConnectionStatus.ready);
-      expect(state.timeline.entries, hasLength(1));
-
-      serverRef.respondResult(hungLoadId!, {
-        'configOptions': [
-          {
-            'id': 'model',
-            'name': 'Model',
-            'type': 'select',
-            'currentValue': 'sonnet',
-            'options': [
-              {'value': 'sonnet', 'name': 'Sonnet'},
-            ],
-          },
-        ],
-      });
-      await _settle();
-      expect(
-        manager.state.byKeyValue(key.value)!.configOptions.map((c) => c.id),
-        ['model'],
-      );
-
-      await manager.dispose();
-    });
-
-    test('Item 7 — ACP v2 async session/prompt, state_update, v2 timeline updates, cancelToolCall, and cancelTerminal', () async {
-      late _ScriptedAcpServer serverRef;
-      final connector = _FakeConnector(
-        serverFactory: (bridgeId, providerId) => serverRef = _ScriptedAcpServer(
-          onRequest: (server, id, method, params) {
-            switch (method) {
-              case 'initialize':
-                return {
-                  'protocolVersion': 2,
-                  'info': {'name': 'v2-agent', 'version': '2.0.0'},
-                  'capabilities': {
-                    'session': {
-                      'prompt': {'image': {}},
-                      'mcp': {'stdio': {}, 'acp': {}},
-                    },
+    test(
+      'v1 session/load replay-idle readiness fallback settles before hung RPC',
+      () async {
+        Object? hungLoadId;
+        final connector = _connectorTo((server, id, method, params) {
+          switch (method) {
+            case 'initialize':
+              return {
+                'protocolVersion': 1,
+                'agentCapabilities': {'loadSession': true},
+              };
+            case 'session/load':
+              hungLoadId = id;
+              scheduleMicrotask(() {
+                server.notify('session/update', {
+                  'sessionId': 'stored-1',
+                  'update': {
+                    'sessionUpdate': 'agent_message_chunk',
+                    'content': {'type': 'text', 'text': 'Replayed history'},
                   },
-                };
-              case 'session/new':
-                return {
-                  'sessionId': 'v2-sess-1',
-                  'availableCommands': [
-                    {
-                      'type': 'command',
-                      'name': 'compact',
-                      'description': 'Compact context',
-                    },
-                  ],
-                };
-              case 'session/prompt':
-                scheduleMicrotask(() {
-                  server
-                    ..emitNotification('session/update', {
-                      'sessionId': 'v2-sess-1',
-                      'update': {
-                        'sessionUpdate': 'state_update',
-                        'state': 'running',
-                        'background': [
-                          {'type': 'terminal', 'terminalId': 'term-1'},
-                        ],
-                      },
-                    })
-                    ..emitNotification('session/update', {
-                      'sessionId': 'v2-sess-1',
-                      'update': {
-                        'sessionUpdate': 'agent_message',
-                        'messageId': 'msg-1',
-                        'content': [
-                          {'type': 'text', 'text': 'Hello from v2'},
-                        ],
-                      },
-                    })
-                    ..emitNotification('session/update', {
-                      'sessionId': 'v2-sess-1',
-                      'update': {
-                        'sessionUpdate': 'terminal_update',
-                        'terminalId': 'term-1',
-                        'command': 'pytest',
-                        'capabilities': {'cancel': {}},
-                      },
-                    })
-                    ..emitNotification('session/update', {
-                      'sessionId': 'v2-sess-1',
-                      'update': {
-                        'sessionUpdate': 'terminal_output_chunk',
-                        'terminalId': 'term-1',
-                        'data': base64Encode(utf8.encode('1 passed\n')),
-                      },
-                    })
-                    ..emitNotification('session/update', {
-                      'sessionId': 'v2-sess-1',
-                      'update': {
-                        'sessionUpdate': 'state_update',
-                        'state': 'idle',
-                        'stopReason': 'end_turn',
-                        'usage': {
-                          'totalTokens': 300,
-                          'inputTokens': 200,
-                          'outputTokens': 100,
-                        },
-                        'background': <Object?>[],
-                      },
-                    });
                 });
-                return {'messageId': 'user-msg-1'};
-              case 'tool_call/cancel':
-              case 'terminal/cancel':
-                return <String, Object?>{};
-              default:
-                return <String, Object?>{};
-            }
-          },
-        ),
-      );
+              });
+              return FakeAcpTransport.unanswered;
+            default:
+              return {};
+          }
+        });
+
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: MemoryAcpRecentSessions(),
+          isProUnlocked: () => true,
+          sessionLoadReplayIdleGap: const Duration(milliseconds: 40),
+        );
+
+        final res = await manager.resumeProviderSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          acpSessionId: 'stored-1',
+          cwd: '/workspace',
+        );
+        expect(res, isA<AcpSessionLaunchStarted>());
+        final key = (res as AcpSessionLaunchStarted).key;
+        final agent = connector.transportList.last;
+        final state = manager.state.byKeyValue(key.value)!;
+        expect(state.status, AcpConnectionStatus.ready);
+        expect(state.timeline.entries, hasLength(1));
+
+        agent.reply(hungLoadId, {
+          'configOptions': [
+            {
+              'id': 'model',
+              'name': 'Model',
+              'type': 'select',
+              'currentValue': 'sonnet',
+              'options': [
+                {'value': 'sonnet', 'name': 'Sonnet'},
+              ],
+            },
+          ],
+        });
+        await _settle();
+        expect(
+          manager.state.byKeyValue(key.value)!.configOptions.map((c) => c.id),
+          ['model'],
+        );
+
+        await manager.dispose();
+      },
+    );
+
+    test('ACP v2 async session/prompt, state_update, v2 timeline updates, cancelToolCall, and cancelTerminal', () async {
+      final connector = _connectorTo((server, id, method, params) {
+        switch (method) {
+          case 'initialize':
+            return {
+              'protocolVersion': 2,
+              'info': {'name': 'v2-agent', 'version': '2.0.0'},
+              'capabilities': {
+                'session': {
+                  'prompt': {'image': {}},
+                  'mcp': {'stdio': {}, 'acp': {}},
+                },
+              },
+            };
+          case 'session/new':
+            return {
+              'sessionId': 'v2-sess-1',
+              'availableCommands': [
+                {
+                  'type': 'command',
+                  'name': 'compact',
+                  'description': 'Compact context',
+                },
+              ],
+            };
+          case 'session/prompt':
+            scheduleMicrotask(() {
+              server
+                ..notify('session/update', {
+                  'sessionId': 'v2-sess-1',
+                  'update': {
+                    'sessionUpdate': 'state_update',
+                    'state': 'running',
+                    'background': [
+                      {'type': 'terminal', 'terminalId': 'term-1'},
+                    ],
+                  },
+                })
+                ..notify('session/update', {
+                  'sessionId': 'v2-sess-1',
+                  'update': {
+                    'sessionUpdate': 'agent_message',
+                    'messageId': 'msg-1',
+                    'content': [
+                      {'type': 'text', 'text': 'Hello from v2'},
+                    ],
+                  },
+                })
+                ..notify('session/update', {
+                  'sessionId': 'v2-sess-1',
+                  'update': {
+                    'sessionUpdate': 'terminal_update',
+                    'terminalId': 'term-1',
+                    'command': 'pytest',
+                    'capabilities': {'cancel': {}},
+                  },
+                })
+                ..notify('session/update', {
+                  'sessionId': 'v2-sess-1',
+                  'update': {
+                    'sessionUpdate': 'terminal_output_chunk',
+                    'terminalId': 'term-1',
+                    'data': base64Encode(utf8.encode('1 passed\n')),
+                  },
+                })
+                ..notify('session/update', {
+                  'sessionId': 'v2-sess-1',
+                  'update': {
+                    'sessionUpdate': 'state_update',
+                    'state': 'idle',
+                    'stopReason': 'end_turn',
+                    'usage': {
+                      'totalTokens': 300,
+                      'inputTokens': 200,
+                      'outputTokens': 100,
+                    },
+                    'background': <Object?>[],
+                  },
+                });
+            });
+            return {'messageId': 'user-msg-1'};
+          case 'tool_call/cancel':
+          case 'terminal/cancel':
+            return <String, Object?>{};
+          default:
+            return <String, Object?>{};
+        }
+      });
 
       final manager = AcpSessionManager(
         connector: connector,
-        recentSessions: _InMemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         isProUnlocked: () => true,
       );
 
@@ -2425,6 +1932,7 @@ void main() {
       );
       expect(launched, isA<AcpSessionLaunchStarted>());
       final key = (launched as AcpSessionLaunchStarted).key;
+      final agent = connector.transportList.last;
       expect(
         manager.state
             .byKeyValue(key.value)!
@@ -2448,19 +1956,15 @@ void main() {
       await manager.cancelToolCall(key, 'call-9');
       await manager.cancelTerminal(key, 'term-1');
       expect(
-        serverRef.requestsReceived.any(
-          (r) =>
-              r.method == 'tool_call/cancel' &&
-              r.params['toolCallId'] == 'call-9',
-        ),
+        agent
+            .paramsFor('tool_call/cancel')
+            .any((params) => params['toolCallId'] == 'call-9'),
         isTrue,
       );
       expect(
-        serverRef.requestsReceived.any(
-          (r) =>
-              r.method == 'terminal/cancel' &&
-              r.params['terminalId'] == 'term-1',
-        ),
+        agent
+            .paramsFor('terminal/cancel')
+            .any((params) => params['terminalId'] == 'term-1'),
         isTrue,
       );
 
@@ -2494,32 +1998,26 @@ void main() {
           'stopReason': 'end_turn',
         }),
       ].join();
-      final connector = _FakeConnector(
-        serverFactory: (bridgeId, providerId) => _ScriptedAcpServer(
-          onRequest: (server, id, method, params) {
-            switch (method) {
-              case 'initialize':
-                return {
-                  'protocolVersion': 2,
-                  'info': {'name': 'v2-agent', 'version': '2.0.0'},
-                  'capabilities': {'session': <String, Object?>{}},
-                };
-              case 'session/new':
-                return {'sessionId': 'v2-sess-1'};
-              case 'session/prompt':
-                Timer.run(
-                  () => server._incomingToClient.add(utf8.encode(burst)),
-                );
-                return {'messageId': 'user-msg-1'};
-              default:
-                return <String, Object?>{};
-            }
-          },
-        ),
-      );
+      final connector = _connectorTo((server, id, method, params) {
+        switch (method) {
+          case 'initialize':
+            return {
+              'protocolVersion': 2,
+              'info': {'name': 'v2-agent', 'version': '2.0.0'},
+              'capabilities': {'session': <String, Object?>{}},
+            };
+          case 'session/new':
+            return {'sessionId': 'v2-sess-1'};
+          case 'session/prompt':
+            Timer.run(() => server.pushText(burst));
+            return {'messageId': 'user-msg-1'};
+          default:
+            return <String, Object?>{};
+        }
+      });
       final manager = AcpSessionManager(
         connector: connector,
-        recentSessions: _InMemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         isProUnlocked: () => true,
       );
       addTearDown(manager.dispose);
@@ -2542,55 +2040,47 @@ void main() {
       );
     });
 
-    test('Review fixes — UUID idempotency keys, sanitized retry diagnostics, and preserved permissionPolicy on start/resume/reconnect', () async {
-      final diagnostics = _CapturingDiagnostics();
-      late _ScriptedAcpServer activeServer;
+    test('UUID idempotency keys, sanitized retry diagnostics, and preserved permissionPolicy on start/resume/reconnect', () async {
+      final diagnostics = RecordingDiagnosticsLogger();
       final promptIdempotencyKeys = <String>[];
 
-      final connector = _FakeConnector(
-        serverFactory: (bridgeId, providerId) =>
-            activeServer = _ScriptedAcpServer(
-              onRequest: (server, id, method, params) {
-                switch (method) {
-                  case 'initialize':
-                    return {
-                      'protocolVersion': 2,
-                      'info': {'name': 'v2-agent', 'version': '2.0.0'},
-                      'capabilities': {
-                        'session': {'load': {}, 'resume': {}},
-                      },
-                    };
-                  case 'session/new':
-                    return {'sessionId': 'sess-uuid'};
-                  case 'session/load':
-                  case 'session/resume':
-                    return {'sessionId': 'sess-uuid'};
-                  case 'session/prompt':
-                    final key = params['idempotencyKey'] as String?;
-                    if (key != null) promptIdempotencyKeys.add(key);
-                    scheduleMicrotask(() {
-                      server.emitNotification('session/update', {
-                        'sessionId': 'sess-uuid',
-                        'update': {
-                          'sessionUpdate': 'state_update',
-                          'state': 'idle',
-                          'stopReason': 'end_turn',
-                        },
-                      });
-                    });
-                    return {
-                      'messageId': 'srv-msg-${promptIdempotencyKeys.length}',
-                    };
-                  default:
-                    return <String, Object?>{};
-                }
+      final connector = _connectorTo((server, id, method, params) {
+        switch (method) {
+          case 'initialize':
+            return {
+              'protocolVersion': 2,
+              'info': {'name': 'v2-agent', 'version': '2.0.0'},
+              'capabilities': {
+                'session': {'load': {}, 'resume': {}},
               },
-            ),
-      );
+            };
+          case 'session/new':
+            return {'sessionId': 'sess-uuid'};
+          case 'session/load':
+          case 'session/resume':
+            return {'sessionId': 'sess-uuid'};
+          case 'session/prompt':
+            final key = params['idempotencyKey'] as String?;
+            if (key != null) promptIdempotencyKeys.add(key);
+            scheduleMicrotask(() {
+              server.notify('session/update', {
+                'sessionId': 'sess-uuid',
+                'update': {
+                  'sessionUpdate': 'state_update',
+                  'state': 'idle',
+                  'stopReason': 'end_turn',
+                },
+              });
+            });
+            return {'messageId': 'srv-msg-${promptIdempotencyKeys.length}'};
+          default:
+            return <String, Object?>{};
+        }
+      });
 
       final managerA = AcpSessionManager(
         connector: connector,
-        recentSessions: _InMemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         isProUnlocked: () => true,
         diagnostics: diagnostics,
       );
@@ -2601,25 +2091,26 @@ void main() {
         permissionPolicy: AcpPermissionPolicy.autoAcceptEdits,
       );
       final keyA = (started as AcpSessionLaunchStarted).key;
+      final agent = connector.transportList.last;
       expect(
         managerA.state.byKeyValue(keyA.value)!.permissionPolicy,
         AcpPermissionPolicy.autoAcceptEdits,
       );
 
       // Sanitized _session/retrying category in diagnostics (never raw string).
-      activeServer.emitNotification('_session/retrying', {
+      agent.notify('_session/retrying', {
         'sessionId': 'sess-uuid',
         'category': 'https://secret:token@internal.host/retry',
         'detail': 'PRIVATE_DETAIL',
       });
       await _settle();
-      final retryLogs = diagnostics.entries
-          .where((e) => e.event == 'agent_retrying')
+      final retryLogs = diagnostics.events
+          .where((e) => e.message == 'agent_retrying')
           .toList();
       expect(retryLogs, hasLength(1));
       expect(retryLogs.single.fields['category'], 'unknown');
       expect(
-        diagnostics.entries.any(
+        diagnostics.events.any(
           (e) => e.fields.values.any((v) => '$v'.contains('secret')),
         ),
         isFalse,
@@ -2631,7 +2122,7 @@ void main() {
       // UUID v4 idempotency key (never process-local monkeyssh-user-0).
       final managerB = AcpSessionManager(
         connector: connector,
-        recentSessions: _InMemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         isProUnlocked: () => true,
       );
       final resumed = await managerB.resumeProviderSession(
@@ -2676,40 +2167,34 @@ void main() {
       await managerB.dispose();
     });
 
-    test('Review fixes — v2 unrelated idle guard, early error without uncaught zone error, messageId correlation, and scoped unprompted cancel', () async {
+    test('v2 unrelated idle guard, early error without uncaught zone error, messageId correlation, and scoped unprompted cancel', () async {
       final uncaughtErrors = <Object>[];
       await runZonedGuarded(() async {
-        late _ScriptedAcpServer serverRef;
         Object? pendingPromptId;
         var promptCallCount = 0;
 
-        final connector = _FakeConnector(
-          serverFactory: (bridgeId, providerId) =>
-              serverRef = _ScriptedAcpServer(
-                onRequest: (server, id, method, params) {
-                  switch (method) {
-                    case 'initialize':
-                      return {
-                        'protocolVersion': 2,
-                        'info': {'name': 'v2-agent', 'version': '2.0.0'},
-                        'capabilities': {'session': {}},
-                      };
-                    case 'session/new':
-                      return {'sessionId': 'v2-edge'};
-                    case 'session/prompt':
-                      promptCallCount++;
-                      pendingPromptId = id;
-                      return _deferResponse;
-                    default:
-                      return <String, Object?>{};
-                  }
-                },
-              ),
-        );
+        final connector = _connectorTo((server, id, method, params) {
+          switch (method) {
+            case 'initialize':
+              return {
+                'protocolVersion': 2,
+                'info': {'name': 'v2-agent', 'version': '2.0.0'},
+                'capabilities': {'session': {}},
+              };
+            case 'session/new':
+              return {'sessionId': 'v2-edge'};
+            case 'session/prompt':
+              promptCallCount++;
+              pendingPromptId = id;
+              return FakeAcpTransport.unanswered;
+            default:
+              return <String, Object?>{};
+          }
+        });
 
         final manager = AcpSessionManager(
           connector: connector,
-          recentSessions: _InMemoryRecentSessions(),
+          recentSessions: MemoryAcpRecentSessions(),
           isProUnlocked: () => true,
         );
         final started = await manager.startNewSession(
@@ -2721,10 +2206,11 @@ void main() {
 
         // 1. Unrelated idle from prior foreground work does NOT prematurely
         // complete a newly dispatched prompt awaiting insertion!
-        serverRef.emitNotification('session/update', {
-          'sessionId': 'v2-edge',
-          'update': {'sessionUpdate': 'state_update', 'state': 'running'},
-        });
+        final agent = connector.transportList.last
+          ..notify('session/update', {
+            'sessionId': 'v2-edge',
+            'update': {'sessionUpdate': 'state_update', 'state': 'running'},
+          });
         await _settle();
 
         var prompt1Done = false;
@@ -2735,7 +2221,7 @@ void main() {
         expect(promptCallCount, 1);
 
         // Prior foreground work ends before our prompt is acknowledged.
-        serverRef.emitNotification('session/update', {
+        agent.notify('session/update', {
           'sessionId': 'v2-edge',
           'update': {
             'sessionUpdate': 'state_update',
@@ -2746,15 +2232,15 @@ void main() {
         await _settle();
 
         // Provider now acknowledges insertion with messageId 'srv-1'.
-        serverRef.respondResult(pendingPromptId!, {'messageId': 'srv-1'});
+        agent.reply(pendingPromptId, {'messageId': 'srv-1'});
         await _settle();
         // Must STILL be running (not settled by the prior foreground idle!).
         expect(prompt1Done, isFalse);
 
         // Echo + replacement user_message for 'srv-1' must update in place
         // without creating a duplicate row.
-        serverRef
-          ..emitNotification('session/update', {
+        agent
+          ..notify('session/update', {
             'sessionId': 'v2-edge',
             'update': {
               'sessionUpdate': 'user_message',
@@ -2764,7 +2250,7 @@ void main() {
               ],
             },
           })
-          ..emitNotification('session/update', {
+          ..notify('session/update', {
             'sessionId': 'v2-edge',
             'update': {
               'sessionUpdate': 'user_message',
@@ -2774,7 +2260,7 @@ void main() {
               ],
             },
           })
-          ..emitNotification('session/update', {
+          ..notify('session/update', {
             'sessionId': 'v2-edge',
             'update': {
               'sessionUpdate': 'state_update',
@@ -2804,7 +2290,7 @@ void main() {
         ]);
         await _settle();
         expect(promptCallCount, 2);
-        serverRef.emitNotification('session/update', {
+        agent.notify('session/update', {
           'sessionId': 'v2-edge',
           'update': {
             'sessionUpdate': 'user_message',
@@ -2815,9 +2301,9 @@ void main() {
           },
         });
         await _settle();
-        serverRef
-          ..respondResult(pendingPromptId!, {'messageId': 'srv-2'})
-          ..emitNotification('session/update', {
+        agent
+          ..reply(pendingPromptId, {'messageId': 'srv-2'})
+          ..notify('session/update', {
             'sessionId': 'v2-edge',
             'update': {
               'sessionUpdate': 'user_message',
@@ -2827,7 +2313,7 @@ void main() {
               ],
             },
           })
-          ..emitNotification('session/update', {
+          ..notify('session/update', {
             'sessionId': 'v2-edge',
             'update': {
               'sessionUpdate': 'state_update',
@@ -2856,7 +2342,7 @@ void main() {
         ]);
         await _settle();
         expect(promptCallCount, 3);
-        serverRef.emitNotification('session/update', {
+        agent.notify('session/update', {
           'sessionId': 'v2-edge',
           'update': {
             'sessionUpdate': 'state_update',
@@ -2866,7 +2352,7 @@ void main() {
           },
         });
         await _settle();
-        serverRef.respondResult(pendingPromptId!, {'messageId': 'srv-3'});
+        agent.reply(pendingPromptId, {'messageId': 'srv-3'});
         await expectLater(
           prompt3Future,
           throwsA(
@@ -2876,12 +2362,12 @@ void main() {
 
         // 4. Scoped unprompted cancel does NOT blindly cancel unrelated
         // pending capability requests!
-        serverRef
-          ..emitNotification('session/update', {
+        agent
+          ..notify('session/update', {
             'sessionId': 'v2-edge',
             'update': {'sessionUpdate': 'state_update', 'state': 'running'},
           })
-          ..emitRequest('bg-perm-1', 'session/request_permission', {
+          ..request('bg-perm-1', 'session/request_permission', {
             'sessionId': 'v2-edge',
             'title': 'Independent background approval',
             'subject': {
@@ -2911,55 +2397,47 @@ void main() {
           manager.state.byKeyValue(key.value)!.pendingPermissions,
           hasLength(1),
         );
-        expect(
-          serverRef.responsesReceived.any((r) => r['id'] == 'bg-perm-1'),
-          isFalse,
-        );
+        expect(agent.responses.containsKey('bg-perm-1'), isFalse);
 
         await manager.dispose();
       }, (error, _) => uncaughtErrors.add(error));
       expect(uncaughtErrors, isEmpty);
     });
 
-    test('Review fixes — v1 session/load replay-idle keeps late replay historical and holds prompts until load RPC settles', () async {
-      late _ScriptedAcpServer serverRef;
+    test('v1 session/load replay-idle keeps late replay historical and holds prompts until load RPC settles', () async {
       Object? hungLoadId;
       var promptRequests = 0;
 
-      final connector = _FakeConnector(
-        serverFactory: (bridgeId, providerId) => serverRef = _ScriptedAcpServer(
-          onRequest: (server, id, method, params) {
-            switch (method) {
-              case 'initialize':
-                return {
-                  'protocolVersion': 1,
-                  'agentCapabilities': {'loadSession': true},
-                };
-              case 'session/load':
-                hungLoadId = id;
-                scheduleMicrotask(() {
-                  server.emitNotification('session/update', {
-                    'sessionId': 'stored-m4',
-                    'update': {
-                      'sessionUpdate': 'agent_message_chunk',
-                      'content': {'type': 'text', 'text': 'First replay chunk'},
-                    },
-                  });
-                });
-                return _deferResponse;
-              case 'session/prompt':
-                promptRequests++;
-                return {'stopReason': 'end_turn'};
-              default:
-                return <String, Object?>{};
-            }
-          },
-        ),
-      );
+      final connector = _connectorTo((server, id, method, params) {
+        switch (method) {
+          case 'initialize':
+            return {
+              'protocolVersion': 1,
+              'agentCapabilities': {'loadSession': true},
+            };
+          case 'session/load':
+            hungLoadId = id;
+            scheduleMicrotask(() {
+              server.notify('session/update', {
+                'sessionId': 'stored-m4',
+                'update': {
+                  'sessionUpdate': 'agent_message_chunk',
+                  'content': {'type': 'text', 'text': 'First replay chunk'},
+                },
+              });
+            });
+            return FakeAcpTransport.unanswered;
+          case 'session/prompt':
+            promptRequests++;
+            return {'stopReason': 'end_turn'};
+          default:
+            return <String, Object?>{};
+        }
+      });
 
       final manager = AcpSessionManager(
         connector: connector,
-        recentSessions: _InMemoryRecentSessions(),
+        recentSessions: MemoryAcpRecentSessions(),
         isProUnlocked: () => true,
         sessionLoadReplayIdleGap: const Duration(milliseconds: 40),
       );
@@ -2971,6 +2449,7 @@ void main() {
         cwd: '/workspace',
       );
       final key = (res as AcpSessionLaunchStarted).key;
+      final agent = connector.transportList.last;
       expect(
         manager.state.byKeyValue(key.value)!.status,
         AcpConnectionStatus.ready,
@@ -2978,15 +2457,15 @@ void main() {
 
       // Late history replay arrives while session/load RPC is STILL in flight:
       // it must stay historical (no phantom agentTurn, no liveTools, no startedAt).
-      serverRef
-        ..emitNotification('session/update', {
+      agent
+        ..notify('session/update', {
           'sessionId': 'stored-m4',
           'update': {
             'sessionUpdate': 'agent_message_chunk',
             'content': {'type': 'text', 'text': ' — late replay'},
           },
         })
-        ..emitNotification('session/update', {
+        ..notify('session/update', {
           'sessionId': 'stored-m4',
           'update': {
             'sessionUpdate': 'tool_call',
@@ -3016,7 +2495,7 @@ void main() {
       expect(promptRequests, 0);
 
       // Once session/load RPC finally resolves, the held prompt dispatches!
-      serverRef.respondResult(hungLoadId!, const <String, Object?>{});
+      agent.reply(hungLoadId, const <String, Object?>{});
       final promptResult = await promptFuture;
       expect(promptRequests, 1);
       expect(promptResult.stopReason, AcpStopReason.endTurn);

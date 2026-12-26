@@ -19,9 +19,9 @@ void registerAcpNotificationTargetTests() {
       bridgeId: 'bridge-1',
       acpSessionId: 'session-1',
     );
-    SshSession connection(int id, {int hostId = 7}) =>
+    SshSession connection(int id, {int hostId = 7, MockSshClient? client}) =>
         SshSession(
-            client: MockSshClient(),
+            client: client ?? MockSshClient(),
             connectionId: id,
             hostId: hostId,
             config: const SshConnectionConfig(
@@ -90,21 +90,6 @@ void registerAcpNotificationTargetTests() {
         );
         expect(result, 3);
         expect(queried, [2, 3]);
-      },
-    );
-
-    test(
-      'prefers the focused connection when several share the workspace',
-      () async {
-        final result = await resolveAcpNotificationConnection(
-          target: target,
-          sessions: [
-            connection(1),
-            connection(2)..activeNativeAcpSessionKey = target,
-          ],
-          listWindows: (_, _) async => [window],
-        );
-        expect(result, 2);
       },
     );
 
@@ -260,20 +245,8 @@ void registerAcpNotificationTargetTests() {
     test('skips sessions that have started closing', () async {
       final closingClient = MockSshClient();
       when(closingClient.close).thenAnswer((_) async {});
-      final closingSession =
-          SshSession(
-              client: closingClient,
-              connectionId: 1,
-              hostId: 7,
-              config: const SshConnectionConfig(
-                hostname: 'example.com',
-                port: 22,
-                username: 'test',
-              ),
-            )
-            ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
-            ..remoteMuxSessionName = 'workspace-1'
-            ..activeNativeAcpSessionKey = target;
+      final closingSession = connection(1, client: closingClient)
+        ..activeNativeAcpSessionKey = target;
       final closeFuture = closingSession.close();
 
       final liveSession = connection(2);

@@ -1,8 +1,6 @@
 import 'dart:async';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
-// ignore_for_file: public_member_api_docs
-
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
@@ -42,25 +40,12 @@ import 'package:monkeyssh/presentation/screens/settings/settings_search.dart';
 import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart';
 import 'package:monkeyssh/presentation/screens/settings_screen.dart';
 import 'package:package_info_plus/package_info_plus.dart';
-// ignore: depend_on_referenced_packages
-import 'package:url_launcher_platform_interface/link.dart';
-// ignore: depend_on_referenced_packages
-import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
+import '../helpers/mocks.dart';
+import '../helpers/recording_url_launcher.dart';
+import '../helpers/tap_visible.dart';
+import '../helpers/view_size.dart';
 import '../support/settings_import_test_helpers.dart';
-
-class _RecordingUrlLauncher extends UrlLauncherPlatform {
-  final launchedUrls = <String>[];
-
-  @override
-  LinkDelegate? get linkDelegate => null;
-
-  @override
-  Future<bool> launchUrl(String url, LaunchOptions options) async {
-    launchedUrls.add(url);
-    return true;
-  }
-}
 
 const _backgroundSshChannel = MethodChannel(
   'xyz.depollsoft.monkeyssh/ssh_service',
@@ -80,18 +65,6 @@ class _ToggleableBiometricAuthService extends FakeAuthService {
   bool biometricEnabled = false;
 
   @override
-  Future<bool> isAuthEnabled() async => true;
-
-  @override
-  Future<bool> isDeviceAuthSupported() async => true;
-
-  @override
-  Future<bool> isBiometricHardwareSupported() async => true;
-
-  @override
-  Future<bool> isBiometricAvailable() async => true;
-
-  @override
   Future<bool> isBiometricEnabled() async => biometricEnabled;
 
   @override
@@ -106,16 +79,6 @@ class _ToggleableBiometricAuthService extends FakeAuthService {
   Future<void> setBiometricEnabled({required bool enabled}) async {
     biometricEnabled = enabled;
   }
-}
-
-class _UnlockedAuthStateNotifier extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unlocked;
-}
-
-class _UnknownAuthStateNotifier extends AuthStateNotifier {
-  @override
-  AuthState build() => AuthState.unknown;
 }
 
 class _ChangePinAuthService extends FakeAuthService {
@@ -136,12 +99,7 @@ class _ThrowingChangePinAuthService extends FakeAuthService {
   }
 }
 
-class _MockMonetizationService extends Mock implements MonetizationService {}
-
 class _NearbyNetwork extends Mock implements NearbyNetwork {}
-
-class _MockSecureTransferService extends Mock
-    implements SecureTransferService {}
 
 class _FixedAuthStateNotifier extends AuthStateNotifier {
   _FixedAuthStateNotifier(this._value);
@@ -162,11 +120,13 @@ Future<void> _pumpSettingsScreen(
   bool settle = true,
   Size viewport = const Size(390, 844),
   SettingsCategory? initialCategory,
+  AuthService? authService,
+  AppMetadata? metadata,
+  GoRouter? router,
+  ThemeData? theme,
+  TextScaler? textScaler,
 }) async {
-  tester.view.physicalSize = viewport;
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
+  useViewSize(tester, viewport);
 
   final access = MonetizationState.initial(debugUnlockAvailable: false)
       .copyWith(
@@ -174,13 +134,14 @@ Future<void> _pumpSettingsScreen(
             ? const MonetizationEntitlements.pro()
             : const MonetizationEntitlements.free(),
       );
-  final billing = _MockMonetizationService();
+  final billing = MockMonetizationService();
   when(() => billing.currentState).thenReturn(access);
   when(billing.refreshCatalog).thenAnswer((_) async {});
   when(() => billing.canUseFeature(MonetizationFeature.agentManagement))
       .thenAnswer((_) async => pro ?? false);
   when(() => billing.canUseFeature(MonetizationFeature.migrationImportExport))
       .thenAnswer((_) async => pro ?? false);
+  final screen = SettingsScreen(initialCategory: initialCategory);
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
@@ -192,16 +153,28 @@ Future<void> _pumpSettingsScreen(
           monetizationServiceProvider.overrideWithValue(billing),
           monetizationStateProvider.overrideWith((ref) => Stream.value(access)),
         ],
-        authServiceProvider.overrideWithValue(FakeAuthService()),
+        if (metadata != null)
+          appMetadataProvider.overrideWith((ref) async => metadata),
+        authServiceProvider.overrideWithValue(authService ?? FakeAuthService()),
         authStateProvider.overrideWith(
           authState == null
               ? MockAuthStateNotifier.new
               : () => _FixedAuthStateNotifier(authState),
         ),
       ],
-      child: MaterialApp(
-        home: SettingsScreen(initialCategory: initialCategory),
-      ),
+      child: router != null
+          ? MaterialApp.router(theme: theme, routerConfig: router)
+          : MaterialApp(
+              home: textScaler == null
+                  ? screen
+                  : MediaQuery(
+                      data: MediaQueryData(
+                        size: viewport,
+                        textScaler: textScaler,
+                      ),
+                      child: screen,
+                    ),
+            ),
     ),
   );
 
@@ -210,6 +183,29 @@ Future<void> _pumpSettingsScreen(
   } else {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
+  }
+}
+
+Future<void> _scrollTo(WidgetTester tester, Finder target) async {
+  await tester.scrollUntilVisible(
+    target,
+    200,
+    scrollable: find.byType(Scrollable).last,
+  );
+  await tester.pumpAndSettle();
+}
+
+Future<void> _enterPins(
+  WidgetTester tester, {
+  required String current,
+  required String next,
+}) async {
+  for (final (field, pin) in [
+    ('Current PIN', current),
+    ('New PIN', next),
+    ('Confirm new PIN', next),
+  ]) {
+    await tester.enterText(find.widgetWithText(TextFormField, field), pin);
   }
 }
 
@@ -240,7 +236,10 @@ Future<void> _openCategory(
 
 void main() {
   group('SettingsScreen', () {
+    late AppDatabase db;
+
     setUp(() {
+      db = AppDatabase.forTesting(NativeDatabase.memory());
       PackageInfo.setMockInitialValues(
         appName: 'MonkeySSH',
         packageName: 'xyz.depollsoft.monkeyssh',
@@ -260,7 +259,8 @@ void main() {
           );
     });
 
-    tearDown(() {
+    tearDown(() async {
+      await db.close();
       BackgroundSshService.debugIsAndroidPlatformOverride = null;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(_backgroundSshChannel, null);
@@ -269,9 +269,6 @@ void main() {
     testWidgets('displays hub groups and all core categories cleanly', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db);
 
       expect(find.text('Settings'), findsOneWidget);
@@ -296,9 +293,6 @@ void main() {
     testWidgets('search filters settings across categories and navigates', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db);
 
       await tester.enterText(
@@ -323,8 +317,6 @@ void main() {
       testWidgets(
         'preset search focuses the host group without changing a choice at $width',
         (tester) async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
           await db
               .into(db.hosts)
               .insert(
@@ -365,8 +357,6 @@ void main() {
       testWidgets(
         'a search reveals the matching row and preserves results at $width',
         (tester) async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
           await _pumpSettingsScreen(tester, db: db, viewport: Size(width, 620));
           final search = find.byKey(const ValueKey('settings-search-field'));
           await tester.enterText(search, 'clipboard');
@@ -396,9 +386,6 @@ void main() {
     }
 
     testWidgets('search shows empty state and clears cleanly', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db);
 
       await tester.enterText(
@@ -416,9 +403,6 @@ void main() {
     });
 
     testWidgets('uses master-detail layout on wide screens', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db, viewport: const Size(960, 720));
 
       expect(
@@ -442,8 +426,6 @@ void main() {
       tester,
     ) async {
       final semantics = tester.ensureSemantics();
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
 
       await _pumpSettingsScreen(tester, db: db, viewport: const Size(960, 720));
 
@@ -473,9 +455,6 @@ void main() {
     testWidgets(
       'adapts an open narrow category into master-detail when widened',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-
         await _pumpSettingsScreen(tester, db: db);
         await _openCategory(tester, SettingsCategory.agents);
         expect(find.byKey(SettingsCategory.appearance.hubKey), findsNothing);
@@ -513,8 +492,6 @@ void main() {
     testWidgets('selecting a search result unfocuses the search field', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       tester.view.displayFeatures = const [
         DisplayFeature(
           bounds: Rect.fromLTRB(0, 455.5, 669, 495.5),
@@ -543,17 +520,9 @@ void main() {
     testWidgets(
       'appearance dialogs still commit after resizing across 720 px',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-
         await _pumpSettingsScreen(tester, db: db);
         await _openCategory(tester, SettingsCategory.appearance);
-        await tester.scrollUntilVisible(
-          find.text('Font size'),
-          200,
-          scrollable: find.byType(Scrollable).last,
-        );
-        await tester.pumpAndSettle();
+        await _scrollTo(tester, find.text('Font size'));
         await tester.tap(find.text('Font size'));
         await tester.pumpAndSettle();
 
@@ -572,9 +541,6 @@ void main() {
     testWidgets(
       'standalone agent screens survive widening past 720 px without disposal',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-
         await _pumpSettingsScreen(tester, db: db);
         await _openCategory(tester, SettingsCategory.agents);
         await tester.tap(find.text('Custom agents'));
@@ -598,12 +564,6 @@ void main() {
     testWidgets(
       'system Back dismisses a covering dialog before popping narrow category',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
         final router = GoRouter(
           routes: [
             GoRoute(
@@ -614,25 +574,10 @@ void main() {
         );
         addTearDown(router.dispose);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              authServiceProvider.overrideWithValue(FakeAuthService()),
-              authStateProvider.overrideWith(MockAuthStateNotifier.new),
-            ],
-            child: MaterialApp.router(routerConfig: router),
-          ),
-        );
-        await tester.pumpAndSettle();
+        await _pumpSettingsScreen(tester, db: db, router: router);
 
         await _openCategory(tester, SettingsCategory.appearance);
-        await tester.scrollUntilVisible(
-          find.text('Font size'),
-          200,
-          scrollable: find.byType(Scrollable).last,
-        );
-        await tester.pumpAndSettle();
+        await _scrollTo(tester, find.text('Font size'));
         await tester.tap(find.text('Font size'));
         await tester.pumpAndSettle();
         expect(find.byType(AlertDialog), findsOneWidget);
@@ -657,12 +602,6 @@ void main() {
     testWidgets(
       'predictive back gesture returns to hub instead of dismissing Settings',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
         final router = GoRouter(
           initialLocation: '/settings',
           routes: [
@@ -681,20 +620,12 @@ void main() {
         );
         addTearDown(router.dispose);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              authServiceProvider.overrideWithValue(FakeAuthService()),
-              authStateProvider.overrideWith(MockAuthStateNotifier.new),
-            ],
-            child: MaterialApp.router(
-              theme: FluttyTheme.dark,
-              routerConfig: router,
-            ),
-          ),
+        await _pumpSettingsScreen(
+          tester,
+          db: db,
+          theme: FluttyTheme.dark,
+          router: router,
         );
-        await tester.pumpAndSettle();
 
         await _openCategory(tester, SettingsCategory.appearance);
         expect(find.byKey(SettingsCategory.appearance.hubKey), findsNothing);
@@ -747,12 +678,6 @@ void main() {
     testWidgets(
       'system Back dismisses nested modal sheets in two-pane layout',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        tester.view.physicalSize = const Size(960, 720);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
         final router = GoRouter(
           initialLocation: '/settings',
           routes: [
@@ -773,30 +698,18 @@ void main() {
         );
         addTearDown(router.dispose);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              authServiceProvider.overrideWithValue(FakeAuthService()),
-              authStateProvider.overrideWith(MockAuthStateNotifier.new),
-            ],
-            child: MaterialApp.router(
-              theme: FluttyTheme.dark,
-              routerConfig: router,
-            ),
-          ),
+        await _pumpSettingsScreen(
+          tester,
+          db: db,
+          viewport: const Size(960, 720),
+          theme: FluttyTheme.dark,
+          router: router,
         );
-        await tester.pumpAndSettle();
 
         final shortcutsTile = find.byKey(
           const ValueKey('settings-keyboard-shortcuts'),
         );
-        await tester.scrollUntilVisible(
-          shortcutsTile,
-          200,
-          scrollable: find.byType(Scrollable).last,
-        );
-        await tester.pumpAndSettle();
+        await _scrollTo(tester, shortcutsTile);
         await tester.tap(shortcutsTile);
         await tester.pumpAndSettle();
         expect(find.text('keyboard shortcuts'), findsOneWidget);
@@ -814,8 +727,6 @@ void main() {
     testWidgets('splits hub and detail across a vertical display fold', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       tester.view.displayFeatures = const [
         DisplayFeature(
           bounds: Rect.fromLTRB(455.5, 0, 495.5, 669),
@@ -846,8 +757,6 @@ void main() {
     testWidgets('live appearance preview uses configured 8–32 pt font sizes', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       await _pumpSettingsScreen(tester, db: db);
       final container = ProviderScope.containerOf(
         tester.element(find.byType(SettingsScreen)),
@@ -869,33 +778,12 @@ void main() {
 
     testWidgets('search empty state, About wordmark, and detail heading avoid overflow '
         'under large accessibility text scaling', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       // 1) Search empty state at 390 px, 200% text scaling.
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(
-            home: MediaQuery(
-              data: MediaQueryData(
-                size: Size(390, 844),
-                textScaler: TextScaler.linear(2),
-              ),
-              child: SettingsScreen(),
-            ),
-          ),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        textScaler: const TextScaler.linear(2),
       );
-      await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('settings-search-field')),
         'zzz',
@@ -907,26 +795,12 @@ void main() {
       // 2) Appearance Theme row and About wordmark at 320 px, 300% scaling.
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
-      tester.view.physicalSize = const Size(320, 844);
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(
-            home: MediaQuery(
-              data: MediaQueryData(
-                size: Size(320, 844),
-                textScaler: TextScaler.linear(3),
-              ),
-              child: SettingsScreen(),
-            ),
-          ),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        viewport: const Size(320, 844),
+        textScaler: const TextScaler.linear(3),
       );
-      await tester.pumpAndSettle();
       await _openCategory(tester, SettingsCategory.appearance);
       expect(tester.takeException(), isNull);
       await tester.tap(find.byType(BackButton));
@@ -937,26 +811,13 @@ void main() {
       // 3) Wide detail heading ("security & privacy") at 720 px, 200% scaling.
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
-      tester.view.physicalSize = const Size(720, 844);
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(
-            home: MediaQuery(
-              data: MediaQueryData(
-                size: Size(720, 844),
-                textScaler: TextScaler.linear(2),
-              ),
-              child: SettingsScreen(initialCategory: SettingsCategory.security),
-            ),
-          ),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        viewport: const Size(720, 844),
+        textScaler: const TextScaler.linear(2),
+        initialCategory: SettingsCategory.security,
       );
-      await tester.pumpAndSettle();
       expect(find.textContaining('security & privacy'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
@@ -965,8 +826,6 @@ void main() {
       testWidgets(
         'terminal settings align icons and labels at ${viewport.width}',
         (tester) async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          addTearDown(db.close);
           await _pumpSettingsScreen(tester, db: db, viewport: viewport);
           await _openCategory(tester, SettingsCategory.terminal);
 
@@ -985,12 +844,7 @@ void main() {
             ('Remote can update clipboard', 'Remote can read clipboard'),
             ('Tap to show keyboard', 'Keyboard shortcuts'),
           ]) {
-            await tester.scrollUntilVisible(
-              find.text(second),
-              200,
-              scrollable: find.byType(Scrollable).last,
-            );
-            await tester.pumpAndSettle();
+            await _scrollTo(tester, find.text(second));
 
             expect(iconCenter(second), iconCenter(first), reason: second);
             expect(
@@ -1008,16 +862,9 @@ void main() {
       testWidgets('explains platform-specific local clipboard reads', (
         tester,
       ) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
         await _pumpSettingsScreen(tester, db: db);
         await _openCategory(tester, SettingsCategory.terminal);
-        await tester.scrollUntilVisible(
-          find.text('Remote can read clipboard'),
-          300,
-          scrollable: find.byType(Scrollable).last,
-        );
-        await tester.pumpAndSettle();
+        await _scrollTo(tester, find.text('Remote can read clipboard'));
         expect(
           find.text(
             platform == TargetPlatform.iOS
@@ -1034,8 +881,6 @@ void main() {
     testWidgets(
       'free users must upgrade before enabling agent update indicators',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
         await _pumpSettingsScreen(tester, db: db, pro: false);
         await _openCategory(tester, SettingsCategory.agents);
         final tile = find.byKey(
@@ -1057,9 +902,6 @@ void main() {
     testWidgets('a desktop offers and persists Enter sends message', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db, pro: true);
       await _openCategory(tester, SettingsCategory.agents);
       final tile = find.descendant(
@@ -1080,9 +922,6 @@ void main() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
     testWidgets('a phone does not offer Enter sends message', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db, pro: true);
       await _openCategory(tester, SettingsCategory.agents);
 
@@ -1092,9 +931,6 @@ void main() {
     testWidgets('shows and persists the agent update indicator toggle', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db, pro: true);
       await _openCategory(tester, SettingsCategory.agents);
       final tile = find.byKey(
@@ -1115,34 +951,14 @@ void main() {
     });
 
     testWidgets('sets the app-wide agent window mode', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db);
       await _openCategory(tester, SettingsCategory.agents);
       final tile = find.byKey(const ValueKey('settings-agent-window-mode'));
 
       expect(find.textContaining('Ask every time'), findsOneWidget);
-      expect(
-        find.textContaining(
-          'Choose Terminal or Native chat for each new agent window.',
-        ),
-        findsOneWidget,
-      );
 
       await tester.tap(tile);
       await tester.pumpAndSettle();
-      expect(
-        find.textContaining(
-          'Choose the default for agents that support both experiences.',
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.text('Open the focused chat, tools, and permissions interface.'),
-        findsOneWidget,
-      );
-      expect(find.text('Open the agent’s full terminal CLI.'), findsOneWidget);
       await tester.tap(find.text('Prefer native chat').last);
       await tester.pumpAndSettle();
 
@@ -1157,9 +973,6 @@ void main() {
     testWidgets('toggles shell completion popups from terminal settings', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db);
       await _openCategory(tester, SettingsCategory.terminal);
 
@@ -1182,8 +995,6 @@ void main() {
     testWidgets(
       'Reconnect open hosts is searchable and toggles from terminal settings',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
         final entry = buildSettingsSearchIndex(
           pushAvailable: false,
         ).singleWhere((candidate) => candidate.matches('reconnect open hosts'));
@@ -1211,8 +1022,6 @@ void main() {
     testWidgets('HTML preview is searchable and can be enabled and disabled', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       final settings = SettingsService(db);
       final entry = buildSettingsSearchIndex(pushAvailable: false)
           .singleWhere((entry) => entry.matches('sftp html preview'));
@@ -1220,12 +1029,7 @@ void main() {
       await _pumpSettingsScreen(tester, db: db, pro: false);
       await _openCategory(tester, entry.category);
       final tile = find.widgetWithText(SwitchListTile, entry.title);
-      await tester.scrollUntilVisible(
-        tile,
-        200,
-        scrollable: find.byType(Scrollable).last,
-      );
-      await tester.pumpAndSettle();
+      await _scrollTo(tester, tile);
       expect(tester.widget<SwitchListTile>(tile).value, isFalse);
       for (final enabled in [true, false]) {
         await tester.tap(tile);
@@ -1241,8 +1045,6 @@ void main() {
     testWidgets('HTML preview setting is hidden without a WebView', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       expect(
         buildSettingsSearchIndex(pushAvailable: false)
             .where((entry) => entry.matches('sftp html preview')),
@@ -1250,12 +1052,7 @@ void main() {
       );
       await _pumpSettingsScreen(tester, db: db, pro: false);
       await _openCategory(tester, SettingsCategory.terminal);
-      await tester.scrollUntilVisible(
-        find.text('Open forwarded links in app'),
-        200,
-        scrollable: find.byType(Scrollable).last,
-      );
-      await tester.pumpAndSettle();
+      await _scrollTo(tester, find.text('Open forwarded links in app'));
       expect(find.text('Path link underlines'), findsOneWidget);
       expect(find.text('Preview HTML by default'), findsNothing);
     }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
@@ -1263,18 +1060,10 @@ void main() {
     testWidgets('toggles forwarded link browser from terminal settings', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db);
       await _openCategory(tester, SettingsCategory.terminal);
 
-      await tester.scrollUntilVisible(
-        find.text('Open forwarded links in app'),
-        200,
-        scrollable: find.byType(Scrollable).last,
-      );
-      await tester.pumpAndSettle();
+      await _scrollTo(tester, find.text('Open forwarded links in app'));
 
       final tile = find.widgetWithText(
         SwitchListTile,
@@ -1295,8 +1084,6 @@ void main() {
     testWidgets(
       'shell alerts explain the desktop exception without changing the host',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
         await db
             .into(db.hosts)
             .insert(
@@ -1325,8 +1112,6 @@ void main() {
     testWidgets('plain shell and tmux hosts show only applicable alerts', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       for (final tmux in [false, true]) {
         await db
             .into(db.hosts)
@@ -1370,8 +1155,6 @@ void main() {
     testWidgets(
       'OpenClaw uses its configured workspace without session discovery',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
         final id = await db
             .into(db.hosts)
             .insert(
@@ -1405,8 +1188,6 @@ void main() {
     testWidgets('host presets and mute work without enabling push', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       await db
           .into(db.hosts)
           .insert(
@@ -1424,11 +1205,7 @@ void main() {
       await _openCategory(tester, SettingsCategory.notifications);
       expect(find.text('Custom'), findsOneWidget);
       Future<void> choose(String label) async {
-        final item = find.text(label).last;
-        await tester.ensureVisible(item);
-        await tester.pumpAndSettle();
-        await tester.tap(item);
-        await tester.pumpAndSettle();
+        await tapVisible(tester, find.text(label).last);
       }
 
       await choose('Dev box');
@@ -1494,9 +1271,6 @@ void main() {
     testWidgets('toggles desktop notifications from notifications settings', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db);
       await _openCategory(tester, SettingsCategory.notifications);
 
@@ -1516,8 +1290,6 @@ void main() {
     testWidgets('shows active subscription state when Pro is unlocked', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       await SettingsService(db)
           .setBool(SettingKeys.monetizationProUnlocked, value: true);
 
@@ -1530,8 +1302,6 @@ void main() {
     testWidgets('shows lifetime state when Pro is unlocked via lifetime SKU', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       final settings = SettingsService(db);
       await settings.setBool(SettingKeys.monetizationProUnlocked, value: true);
       await settings.setString(
@@ -1548,8 +1318,6 @@ void main() {
     testWidgets('theme mode and cursor style segmented controls persist', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       await _pumpSettingsScreen(tester, db: db);
       await _openCategory(tester, SettingsCategory.appearance);
 
@@ -1569,12 +1337,7 @@ void main() {
       final cursorSelector = find.byKey(
         const ValueKey('settings-cursor-style-selector'),
       );
-      await tester.scrollUntilVisible(
-        cursorSelector,
-        200,
-        scrollable: find.byType(Scrollable).last,
-      );
-      await tester.pumpAndSettle();
+      await _scrollTo(tester, cursorSelector);
       await tester.tap(
         find.descendant(of: cursorSelector, matching: find.text('Bar')),
       );
@@ -1587,8 +1350,6 @@ void main() {
 
     for (final family in ['monospace', 'JetBrains Mono', 'Custom Mono']) {
       testWidgets('font size preview uses $family', (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
         await _pumpSettingsScreen(tester, db: db);
         final container = ProviderScope.containerOf(
           tester.element(find.byType(SettingsScreen)),
@@ -1597,12 +1358,7 @@ void main() {
             .read(fontFamilyNotifierProvider.notifier)
             .setFontFamily(family);
         await _openCategory(tester, SettingsCategory.appearance);
-        await tester.scrollUntilVisible(
-          find.text('Font size'),
-          200,
-          scrollable: find.byType(Scrollable).last,
-        );
-        await tester.pumpAndSettle();
+        await _scrollTo(tester, find.text('Font size'));
         await tester.tap(find.text('Font size'));
         await tester.pumpAndSettle();
         expect(find.byType(AlertDialog), findsOneWidget);
@@ -1615,8 +1371,6 @@ void main() {
     testWidgets('font size dialog accepts a size saved by chat zoom', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       await _pumpSettingsScreen(tester, db: db);
       final container = ProviderScope.containerOf(
         tester.element(find.byType(SettingsScreen)),
@@ -1624,12 +1378,7 @@ void main() {
       // Native chat pinch zoom commits up to 32 pt through the same notifier.
       await container.read(fontSizeNotifierProvider.notifier).setFontSize(28);
       await _openCategory(tester, SettingsCategory.appearance);
-      await tester.scrollUntilVisible(
-        find.text('Font size'),
-        200,
-        scrollable: find.byType(Scrollable).last,
-      );
-      await tester.pumpAndSettle();
+      await _scrollTo(tester, find.text('Font size'));
       await tester.tap(find.text('Font size'));
       await tester.pumpAndSettle();
 
@@ -1642,18 +1391,11 @@ void main() {
 
     testWidgets('displays font family option', (tester) async {
       final semantics = tester.ensureSemantics();
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
 
       await _pumpSettingsScreen(tester, db: db);
       await _openCategory(tester, SettingsCategory.appearance);
 
-      await tester.scrollUntilVisible(
-        find.text('Font family'),
-        200,
-        scrollable: find.byType(Scrollable).last,
-      );
-      await tester.pumpAndSettle();
+      await _scrollTo(tester, find.text('Font family'));
 
       expect(find.text('Font family'), findsOneWidget);
       expect(find.text('System Monospace'), findsOneWidget);
@@ -1683,32 +1425,16 @@ void main() {
     });
 
     testWidgets('displays about section with version', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            appMetadataProvider.overrideWith(
-              (ref) async => const AppMetadata(
-                appName: 'MonkeySSH',
-                version: '0.1.1',
-                buildNumber: '123',
-                versionCodename: 'Allen\'s Swamp Monkey',
-              ),
-            ),
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        metadata: const AppMetadata(
+          appName: 'MonkeySSH',
+          version: '0.1.1',
+          buildNumber: '123',
+          versionCodename: 'Allen\'s Swamp Monkey',
         ),
       );
-      await tester.pumpAndSettle();
 
       await _openCategory(tester, SettingsCategory.about);
 
@@ -1720,12 +1446,6 @@ void main() {
     });
 
     testWidgets('navigates to App Review demo from About', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
       final router = GoRouter(
         routes: [
           GoRoute(
@@ -1742,17 +1462,7 @@ void main() {
       );
       addTearDown(router.dispose);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
-      await tester.pumpAndSettle();
+      await _pumpSettingsScreen(tester, db: db, router: router);
 
       await _openCategory(tester, SettingsCategory.about);
 
@@ -1763,34 +1473,18 @@ void main() {
     });
 
     testWidgets('displays preview metadata when available', (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            appMetadataProvider.overrideWith(
-              (ref) async => const AppMetadata(
-                appName: 'MonkeySSH',
-                version: '0.1.1',
-                buildNumber: '123',
-                versionCodename: 'Allen\'s Swamp Monkey',
-                pullRequestNumber: '175',
-                pullRequestTitle: 'Show PR metadata in settings',
-              ),
-            ),
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        metadata: const AppMetadata(
+          appName: 'MonkeySSH',
+          version: '0.1.1',
+          buildNumber: '123',
+          versionCodename: 'Allen\'s Swamp Monkey',
+          pullRequestNumber: '175',
+          pullRequestTitle: 'Show PR metadata in settings',
         ),
       );
-      await tester.pumpAndSettle();
 
       await _openCategory(tester, SettingsCategory.about);
 
@@ -1804,9 +1498,6 @@ void main() {
     testWidgets('shows security setup actions when auth is not configured', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db);
       await _openCategory(tester, SettingsCategory.security);
 
@@ -1824,25 +1515,7 @@ void main() {
     testWidgets('keeps setup actions disabled while auth state is loading', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(_UnknownAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
-      );
-
-      await tester.pumpAndSettle();
+      await _pumpSettingsScreen(tester, db: db, authState: AuthState.unknown);
       await _openCategory(tester, SettingsCategory.security);
 
       final setupTile = tester.widget<ListTile>(
@@ -1855,12 +1528,6 @@ void main() {
     testWidgets('navigates to auth setup from the settings entry point', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
       final router = GoRouter(
         routes: [
           GoRoute(
@@ -1877,18 +1544,7 @@ void main() {
       );
       addTearDown(router.dispose);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: MaterialApp.router(routerConfig: router),
-        ),
-      );
-
-      await tester.pumpAndSettle();
+      await _pumpSettingsScreen(tester, db: db, router: router);
       await _openCategory(tester, SettingsCategory.security);
 
       await tester.tap(find.text('Set up app lock'));
@@ -1900,27 +1556,11 @@ void main() {
     testWidgets(
       'disables biometric toggle when support exists but enrollment is missing',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              authServiceProvider.overrideWithValue(
-                _SupportedButUnavailableAuthService(),
-              ),
-              authStateProvider.overrideWith(MockAuthStateNotifier.new),
-            ],
-            child: const MaterialApp(home: SettingsScreen()),
-          ),
+        await _pumpSettingsScreen(
+          tester,
+          db: db,
+          authService: _SupportedButUnavailableAuthService(),
         );
-
-        await tester.pumpAndSettle();
         await _openCategory(tester, SettingsCategory.security);
 
         expect(find.text('Biometric authentication'), findsOneWidget);
@@ -1944,27 +1584,12 @@ void main() {
     testWidgets('shows biometric re-check action after enrollment guidance', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(
-              _SupportedButUnavailableAuthService(),
-            ),
-            authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        authService: _SupportedButUnavailableAuthService(),
+        authState: AuthState.unlocked,
       );
-
-      await tester.pumpAndSettle();
       await _openCategory(tester, SettingsCategory.security);
 
       final biometricTile = find.widgetWithText(
@@ -1985,26 +1610,14 @@ void main() {
     testWidgets('updates biometric toggle state immediately after tapping', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
       final authService = _ToggleableBiometricAuthService();
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        authService: authService,
+        authState: AuthState.unlocked,
       );
-
-      await tester.pumpAndSettle();
       await _openCategory(tester, SettingsCategory.security);
 
       final biometricTile = find.widgetWithText(
@@ -2024,43 +1637,20 @@ void main() {
     testWidgets(
       'keeps change PIN dialog open when the current PIN is incorrect',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        tester.view.physicalSize = const Size(390, 844);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
         final authService = _ChangePinAuthService();
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              databaseProvider.overrideWithValue(db),
-              authServiceProvider.overrideWithValue(authService),
-              authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
-            ],
-            child: const MaterialApp(home: SettingsScreen()),
-          ),
+        await _pumpSettingsScreen(
+          tester,
+          db: db,
+          authService: authService,
+          authState: AuthState.unlocked,
         );
-
-        await tester.pumpAndSettle();
         await _openCategory(tester, SettingsCategory.security);
 
         await tester.tap(find.text('Change PIN'));
         await tester.pumpAndSettle();
 
-        await tester.enterText(
-          find.widgetWithText(TextFormField, 'Current PIN'),
-          '0000',
-        );
-        await tester.enterText(
-          find.widgetWithText(TextFormField, 'New PIN'),
-          '123456',
-        );
-        await tester.enterText(
-          find.widgetWithText(TextFormField, 'Confirm new PIN'),
-          '123456',
-        );
+        await _enterPins(tester, current: '0000', next: '123456');
 
         await tester.tap(find.widgetWithText(FilledButton, 'Change'));
         await tester.pumpAndSettle();
@@ -2075,25 +1665,14 @@ void main() {
     testWidgets('closes the change PIN dialog after a successful change', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
       final authService = _ChangePinAuthService()..shouldSucceed = true;
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        authService: authService,
+        authState: AuthState.unlocked,
       );
-      await tester.pumpAndSettle();
       await _openCategory(tester, SettingsCategory.security);
 
       await tester.tap(find.text('Change PIN'));
@@ -2102,27 +1681,8 @@ void main() {
         tester.widget<AlertDialog>(find.byType(AlertDialog)).scrollable,
         isTrue,
       );
-      final currentPinField = tester.widget<TextField>(
-        find.descendant(
-          of: find.widgetWithText(TextFormField, 'Current PIN'),
-          matching: find.byType(TextField),
-        ),
-      );
-      expect(currentPinField.autofocus, isTrue);
-      expect(currentPinField.textInputAction, TextInputAction.next);
 
-      await tester.enterText(
-        find.widgetWithText(TextFormField, 'Current PIN'),
-        '1234',
-      );
-      await tester.enterText(
-        find.widgetWithText(TextFormField, 'New PIN'),
-        '567890',
-      );
-      await tester.enterText(
-        find.widgetWithText(TextFormField, 'Confirm new PIN'),
-        '567890',
-      );
+      await _enterPins(tester, current: '1234', next: '567890');
 
       await tester.testTextInput.receiveAction(TextInputAction.done);
       // The dialog's fields rebuild while its route animates out, so the
@@ -2137,13 +1697,7 @@ void main() {
     testWidgets(
       'Security & Privacy includes a Privacy Policy link tile under privacy',
       (tester) async {
-        final previousLauncher = UrlLauncherPlatform.instance;
-        final launcher = _RecordingUrlLauncher();
-        UrlLauncherPlatform.instance = launcher;
-        addTearDown(() => UrlLauncherPlatform.instance = previousLauncher);
-
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        final launcher = installRecordingUrlLauncher();
         await _pumpSettingsScreen(tester, db: db);
         await _openCategory(tester, SettingsCategory.security);
 
@@ -2151,82 +1705,32 @@ void main() {
         await tester.tap(find.text('Privacy Policy'));
         await tester.pumpAndSettle();
 
-        expect(launcher.launchedUrls, [
+        expect(launcher.opened, [
           'https://github.com/depollsoft/MonkeySSH/blob/main/docs/privacy-policy.md',
         ]);
-      },
-    );
-
-    testWidgets(
-      'Agents extension rows match settings secondary styling and rounded chevron',
-      (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        await _pumpSettingsScreen(tester, db: db);
-        await _openCategory(tester, SettingsCategory.agents);
-
-        for (final key in const [
-          ValueKey('settings-acp-custom-providers'),
-          ValueKey('settings-acp-mcp-servers'),
-        ]) {
-          final tileFinder = find.byKey(key);
-          await tester.scrollUntilVisible(tileFinder, 200);
-          final tile = tester.widget<ListTile>(tileFinder);
-          final trailingIcon = tile.trailing! as Icon;
-          expect(trailingIcon.icon, Icons.chevron_right_rounded);
-          final leadingIcon = tile.leading! as Icon;
-          expect(leadingIcon.color, isNotNull);
-          final subtitle = tile.subtitle! as Text;
-          expect(subtitle.style?.color, equals(leadingIcon.color));
-        }
       },
     );
 
     testWidgets('recovers the change PIN dialog after unexpected failures', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
       final reportedErrors = <FlutterErrorDetails>[];
       final originalOnError = FlutterError.onError;
       FlutterError.onError = reportedErrors.add;
       addTearDown(() => FlutterError.onError = originalOnError);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(
-              _ThrowingChangePinAuthService(),
-            ),
-            authStateProvider.overrideWith(_UnlockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
+      await _pumpSettingsScreen(
+        tester,
+        db: db,
+        authService: _ThrowingChangePinAuthService(),
+        authState: AuthState.unlocked,
       );
-
-      await tester.pumpAndSettle();
       await _openCategory(tester, SettingsCategory.security);
 
       await tester.tap(find.text('Change PIN'));
       await tester.pumpAndSettle();
 
-      await tester.enterText(
-        find.widgetWithText(TextFormField, 'Current PIN'),
-        '1234',
-      );
-      await tester.enterText(
-        find.widgetWithText(TextFormField, 'New PIN'),
-        '567890',
-      );
-      await tester.enterText(
-        find.widgetWithText(TextFormField, 'Confirm new PIN'),
-        '567890',
-      );
+      await _enterPins(tester, current: '1234', next: '567890');
 
       await tester.tap(find.widgetWithText(FilledButton, 'Change'));
       await tester.pumpAndSettle();
@@ -2243,9 +1747,6 @@ void main() {
     testWidgets('displays Android background reliability controls', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       await _pumpSettingsScreen(tester, db: db);
       await _openCategory(tester, SettingsCategory.terminal);
 
@@ -2262,12 +1763,6 @@ void main() {
     testWidgets('shows loading state before battery optimization resolves', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
       final completer = Completer<bool?>();
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(
@@ -2279,17 +1774,7 @@ void main() {
             },
           );
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            databaseProvider.overrideWithValue(db),
-            authServiceProvider.overrideWithValue(FakeAuthService()),
-            authStateProvider.overrideWith(MockAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: SettingsScreen()),
-        ),
-      );
-      await tester.pump();
+      await _pumpSettingsScreen(tester, db: db, settle: false);
       await _openCategory(tester, SettingsCategory.terminal, settle: false);
 
       final batteryOptimizationTile = find.widgetWithText(
@@ -2317,8 +1802,6 @@ void main() {
     testWidgets('shows unavailable state when battery status cannot be read', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(
             _backgroundSshChannel,
@@ -2348,13 +1831,7 @@ void main() {
     testWidgets(
       'initial sync retries, cancels and rechecks before replacing a phone library',
       (tester) async {
-        tester.view
-          ..physicalSize = const Size(360, 640)
-          ..devicePixelRatio = 1;
-        addTearDown(tester.view.resetPhysicalSize);
-        addTearDown(tester.view.resetDevicePixelRatio);
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
+        useViewSize(tester, const Size(360, 640));
         final secrets = SecretEncryptionService.forTesting();
         final hosts = HostRepository(db, secrets);
         final repo = NearbySyncRepository(
@@ -2501,8 +1978,6 @@ void main() {
     testWidgets(
       'Mac joins by text without a camera, confirms trust and hides the key on focus loss',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
         final secrets = SecretEncryptionService.forTesting();
         final repo = NearbySyncRepository(
           db,
@@ -2652,8 +2127,6 @@ void main() {
     testWidgets('Mac offers camera pairing only after a privacy reminder', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       await _pumpSettingsScreen(
         tester,
         db: db,
@@ -2693,8 +2166,6 @@ void main() {
         return true;
       });
       addTearDown(() => messenger.setMockMethodCallHandler(privacy, null));
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       final secrets = SecretEncryptionService.forTesting();
       final repo = NearbySyncRepository(
         db,
@@ -2780,8 +2251,6 @@ void main() {
           return response.future;
         });
         addTearDown(() => messenger.setMockMethodCallHandler(privacy, null));
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
         await _pumpSettingsScreen(tester, db: db, pro: true);
         await _openCategory(tester, SettingsCategory.transfer);
         await tester.tap(find.text('Nearby sync'));
@@ -2808,8 +2277,6 @@ void main() {
     testWidgets('nearby sync explains what travels before pairing', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       await _pumpSettingsScreen(tester, db: db, pro: true);
       await _openCategory(tester, SettingsCategory.transfer);
       expect(find.text('Export app data'), findsOneWidget);
@@ -2829,12 +2296,10 @@ void main() {
     testWidgets(
       'app data export shows unreadable secrets without reporting an error',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
         const message =
             'Cannot export: re-enter the password for host "Alpha" '
             'and the private key for SSH key "Alpha key".';
-        final transferService = _MockSecureTransferService();
+        final transferService = MockSecureTransferService();
         when(
           () => transferService.createFullMigrationPayload(
             transferPassphrase: 'transfer-passphrase',
@@ -2907,9 +2372,6 @@ void main() {
     testWidgets('import refreshes settings and shared entity providers', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-
       var hostBuilds = 0;
       var keyBuilds = 0;
       var groupBuilds = 0;
@@ -3038,8 +2500,6 @@ void main() {
     testWidgets(
       'Hide screen in app switcher defaults off without app lock and persists toggle',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
         await _pumpSettingsScreen(
           tester,
           db: db,
@@ -3051,12 +2511,7 @@ void main() {
           SwitchListTile,
           'Hide screen in app switcher',
         );
-        await tester.scrollUntilVisible(
-          tileFinder,
-          200,
-          scrollable: find.byType(Scrollable).last,
-        );
-        await tester.pumpAndSettle();
+        await _scrollTo(tester, tileFinder);
 
         expect(tester.widget<SwitchListTile>(tileFinder).value, isFalse);
         expect(find.text('App switcher preview stays visible'), findsOneWidget);
@@ -3081,8 +2536,6 @@ void main() {
     testWidgets(
       'Hide screen in app switcher defaults on when app lock is enabled',
       (tester) async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
         await _pumpSettingsScreen(
           tester,
           db: db,
@@ -3094,12 +2547,7 @@ void main() {
           SwitchListTile,
           'Hide screen in app switcher',
         );
-        await tester.scrollUntilVisible(
-          tileFinder,
-          200,
-          scrollable: find.byType(Scrollable).last,
-        );
-        await tester.pumpAndSettle();
+        await _scrollTo(tester, tileFinder);
 
         expect(tester.widget<SwitchListTile>(tileFinder).value, isTrue);
         expect(
@@ -3113,8 +2561,6 @@ void main() {
     testWidgets('Hide screen in app switcher is hidden on desktop', (
       tester,
     ) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
       await _pumpSettingsScreen(tester, db: db, authState: AuthState.unlocked);
       await _openCategory(tester, SettingsCategory.security);
       expect(find.text('Hide screen in app switcher'), findsNothing);

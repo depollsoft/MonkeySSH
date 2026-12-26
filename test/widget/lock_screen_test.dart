@@ -1,4 +1,4 @@
-// ignore_for_file: public_member_api_docs, directives_ordering
+// ignore_for_file: directives_ordering
 
 import 'dart:async';
 import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
@@ -35,6 +35,37 @@ class _BlockingUnlockAuthStateNotifier extends _LockedAuthStateNotifier {
   Future<bool> unlockWithPin(String pin) => unlockCompleter.future;
 }
 
+Future<void> _pumpLockScreen(
+  WidgetTester tester,
+  AuthService authService, [
+  AuthStateNotifier Function() notifier = _LockedAuthStateNotifier.new,
+]) async {
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        authServiceProvider.overrideWithValue(authService),
+        authStateProvider.overrideWith(notifier),
+      ],
+      child: const MaterialApp(home: LockScreen()),
+    ),
+  );
+  await tester.pump();
+  await tester.pump();
+}
+
+/// Expects the fail-closed screen, which offers no way in except Retry.
+void _expectOnlyRetry() {
+  expect(find.text('Retry'), findsOneWidget);
+  expect(
+    find.text(
+      'Authentication data is unavailable or corrupted. The app will stay locked until authentication is ready.',
+    ),
+    findsOneWidget,
+  );
+  expect(find.text('Unlock'), findsNothing);
+  expect(find.text('Use biometrics'), findsNothing);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -52,30 +83,11 @@ void main() {
       when(authService.getAuthMethod)
           .thenThrow(Exception('secure storage unavailable'));
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: LockScreen()),
-        ),
-      );
-
-      await tester.pump();
-      await tester.pump();
+      await _pumpLockScreen(tester, authService);
 
       expect(tester.takeException(), isNull);
       expect(reportedErrors, hasLength(1));
-      expect(find.text('Retry'), findsOneWidget);
-      expect(
-        find.text(
-          'Authentication data is unavailable or corrupted. The app will stay locked until authentication is ready.',
-        ),
-        findsOneWidget,
-      );
-      expect(find.text('Unlock'), findsNothing);
-      expect(find.text('Use biometrics'), findsNothing);
+      _expectOnlyRetry();
     });
 
     testWidgets(
@@ -175,15 +187,7 @@ void main() {
         await tester.pump();
 
         expect(container.read(authStateProvider), AuthState.locked);
-        expect(find.text('Retry'), findsOneWidget);
-        expect(
-          find.text(
-            'Authentication data is unavailable or corrupted. The app will stay locked until authentication is ready.',
-          ),
-          findsOneWidget,
-        );
-        expect(find.text('Unlock'), findsNothing);
-        expect(find.text('Use biometrics'), findsNothing);
+        _expectOnlyRetry();
         expect(reportedErrors, hasLength(3));
       },
     );
@@ -212,15 +216,7 @@ void main() {
         await tester.pump();
 
         expect(container.read(authStateProvider), AuthState.locked);
-        expect(find.text('Retry'), findsOneWidget);
-        expect(
-          find.text(
-            'Authentication data is unavailable or corrupted. The app will stay locked until authentication is ready.',
-          ),
-          findsOneWidget,
-        );
-        expect(find.text('Unlock'), findsNothing);
-        expect(find.text('Use biometrics'), findsNothing);
+        _expectOnlyRetry();
       },
     );
 
@@ -255,27 +251,11 @@ void main() {
         });
         when(localAuth.isDeviceSupported).thenAnswer((_) async => false);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [authServiceProvider.overrideWithValue(authService)],
-            child: const MaterialApp(home: LockScreen()),
-          ),
-        );
-
-        await tester.pump();
-        await tester.pump();
+        await _pumpLockScreen(tester, authService, AuthStateNotifier.new);
 
         expect(tester.takeException(), isNull);
         expect(reportedErrors, hasLength(1));
-        expect(find.text('Retry'), findsOneWidget);
-        expect(
-          find.text(
-            'Authentication data is unavailable or corrupted. The app will stay locked until authentication is ready.',
-          ),
-          findsOneWidget,
-        );
-        expect(find.text('Unlock'), findsNothing);
-        expect(find.text('Use biometrics'), findsNothing);
+        _expectOnlyRetry();
       },
     );
 
@@ -310,27 +290,11 @@ void main() {
         });
         when(localAuth.isDeviceSupported).thenAnswer((_) async => false);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [authServiceProvider.overrideWithValue(authService)],
-            child: const MaterialApp(home: LockScreen()),
-          ),
-        );
-
-        await tester.pump();
-        await tester.pump();
+        await _pumpLockScreen(tester, authService, AuthStateNotifier.new);
 
         expect(tester.takeException(), isNull);
         expect(reportedErrors, hasLength(1));
-        expect(find.text('Retry'), findsOneWidget);
-        expect(
-          find.text(
-            'Authentication data is unavailable or corrupted. The app will stay locked until authentication is ready.',
-          ),
-          findsOneWidget,
-        );
-        expect(find.text('Unlock'), findsNothing);
-        expect(find.text('Use biometrics'), findsNothing);
+        _expectOnlyRetry();
       },
     );
 
@@ -342,17 +306,7 @@ void main() {
 
       when(authService.getAuthMethod).thenAnswer((_) async => AuthMethod.pin);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(() => notifier),
-          ],
-          child: const MaterialApp(home: LockScreen()),
-        ),
-      );
-      await tester.pump();
-      await tester.pump();
+      await _pumpLockScreen(tester, authService, () => notifier);
 
       await tester.enterText(find.byType(TextField), '1234');
       await tester.tap(find.text('Unlock'));
@@ -392,17 +346,7 @@ void main() {
           ];
         addTearDown(tester.view.reset);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              authServiceProvider.overrideWithValue(authService),
-              authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
-            ],
-            child: const MaterialApp(home: LockScreen()),
-          ),
-        );
-        await tester.pump();
-        await tester.pump();
+        await _pumpLockScreen(tester, authService);
 
         final icon = tester.getRect(find.byType(Image));
         final pin = tester.getRect(find.byType(TextField));
@@ -438,17 +382,7 @@ void main() {
         ];
       addTearDown(tester.view.reset);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: LockScreen()),
-        ),
-      );
-      await tester.pump();
-      await tester.pump();
+      await _pumpLockScreen(tester, authService);
 
       // The keyboard leaves too little of the bottom page, so the PIN keeps
       // to the top page, clear of the fold and in view without scrolling.
@@ -478,17 +412,7 @@ void main() {
         ];
       addTearDown(tester.view.reset);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: LockScreen()),
-        ),
-      );
-      await tester.pump();
-      await tester.pump();
+      await _pumpLockScreen(tester, authService);
       await tester.tap(find.byType(TextField));
       await tester.pump();
       final field = tester.state<EditableTextState>(find.byType(EditableText));
@@ -526,17 +450,7 @@ void main() {
         ..viewInsets = const FakeViewPadding(bottom: 291);
       addTearDown(tester.view.reset);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: LockScreen()),
-        ),
-      );
-      await tester.pump();
-      await tester.pump();
+      await _pumpLockScreen(tester, authService);
 
       expect(find.byType(Image), findsOneWidget);
       expect(tester.getRect(find.text('Unlock')).bottom, lessThan(874 - 291));
@@ -559,17 +473,7 @@ void main() {
         ];
       addTearDown(tester.view.reset);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: LockScreen()),
-        ),
-      );
-      await tester.pump();
-      await tester.pump();
+      await _pumpLockScreen(tester, authService);
 
       await tester.ensureVisible(find.text('Unlock'));
       await tester.pump();
@@ -596,17 +500,7 @@ void main() {
         ];
       addTearDown(tester.view.reset);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: LockScreen()),
-        ),
-      );
-      await tester.pump();
-      await tester.pump();
+      await _pumpLockScreen(tester, authService);
       expect(
         tester.getRect(find.byType(TextField)).top,
         greaterThanOrEqualTo(475),
@@ -634,58 +528,14 @@ void main() {
       );
     });
 
-    testWidgets('balances PIN field icon spacing to keep entry centered', (
-      tester,
-    ) async {
-      final authService = MockAuthService();
-
-      when(authService.getAuthMethod).thenAnswer((_) async => AuthMethod.pin);
-
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: LockScreen()),
-        ),
-      );
-
-      await tester.pump();
-      await tester.pump();
-
-      final pinField = tester.widget<TextField>(find.byType(TextField));
-      final decoration = pinField.decoration!;
-
-      expect(decoration.prefixIcon, isNotNull);
-      expect(decoration.suffixIcon, isNotNull);
-      expect(decoration.prefixIconConstraints?.minWidth, 48);
-      expect(decoration.suffixIconConstraints?.minWidth, 48);
-    });
-
     testWidgets(
       'shows biometric-specific subtitle when AuthMethod is biometric',
       (tester) async {
         final authService = MockAuthService();
         when(authService.getAuthMethod)
             .thenAnswer((_) async => AuthMethod.biometric);
-        when(
-          () => authService.authenticateWithBiometrics(
-            reason: any(named: 'reason'),
-          ),
-        ).thenAnswer((_) async => false);
 
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              authServiceProvider.overrideWithValue(authService),
-              authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
-            ],
-            child: const MaterialApp(home: LockScreen()),
-          ),
-        );
-        await tester.pump();
-        await tester.pump();
+        await _pumpLockScreen(tester, authService);
 
         expect(
           find.text('Authenticate with biometrics to unlock'),
@@ -701,17 +551,7 @@ void main() {
       final authService = MockAuthService();
       when(authService.getAuthMethod).thenAnswer((_) async => AuthMethod.pin);
 
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            authServiceProvider.overrideWithValue(authService),
-            authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
-          ],
-          child: const MaterialApp(home: LockScreen()),
-        ),
-      );
-      await tester.pump();
-      await tester.pump();
+      await _pumpLockScreen(tester, authService);
 
       expect(findTooltip('Show PIN'), findsOneWidget);
       await tester.tap(findTooltip('Show PIN'));

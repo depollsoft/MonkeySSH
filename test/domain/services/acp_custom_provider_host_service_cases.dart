@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -18,6 +16,8 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
+import '../../helpers/powershell_test_helpers.dart';
+import '../../helpers/test_directory.dart';
 
 /// An exec channel that speaks ACP: answers initialize and pages through
 /// session/list, ignoring stdin EOF like a stubborn agent would.
@@ -101,17 +101,13 @@ AcpCustomProviderDefinition _approvedAgent() =>
       ),
     ).approve();
 
-String _decodeEncodedPowerShell(String command) {
-  final encoded = command.split(' ').last;
-  final bytes = base64.decode(encoded);
-  final units = <int>[
-    for (var index = 0; index + 1 < bytes.length; index += 2)
-      bytes[index] | (bytes[index + 1] << 8),
-  ];
-  return String.fromCharCodes(units);
-}
+SshSession _session(MockSshClient client) => SshSession(
+  connectionId: 41,
+  hostId: 1,
+  client: client,
+  config: const SshConnectionConfig(hostname: 'host', port: 22, username: 'u'),
+);
 
-/// Registers tests from acp_custom_provider_host_service_test.dart.
 void registerDomainServicesAcpCustomProviderHostServiceTests() {
   group('acp_custom_provider_host_service', () {
     group('environment probe', () {
@@ -121,16 +117,7 @@ void registerDomainServicesAcpCustomProviderHostServiceTests() {
           () async {
             final client = MockSshClient();
             when(() => client.remoteVersion).thenReturn('SSH-2.0-OpenSSH_9.9');
-            final session = SshSession(
-              connectionId: 52,
-              hostId: 7,
-              client: client,
-              config: const SshConnectionConfig(
-                hostname: 'test',
-                port: 22,
-                username: 'test',
-              ),
-            );
+            final session = _session(client);
             final mux = MockMonkeyMuxService();
             const output =
                 'monkeyssh-env-unset:MISSING\nmonkeyssh-env-unset:UNREQUESTED\n';
@@ -232,8 +219,7 @@ void registerDomainServicesAcpCustomProviderHostServiceTests() {
             isWindows: false,
           );
 
-          final home = await Directory.systemTemp.createTemp('acp-env-home');
-          addTearDown(() => home.delete(recursive: true));
+          final home = createTestDirectory('acp-env-home');
           final result = await Process.run(
             '/bin/sh',
             ['-c', command],
@@ -254,7 +240,7 @@ void registerDomainServicesAcpCustomProviderHostServiceTests() {
       );
 
       test('Windows probe checks each variable with PowerShell', () {
-        final script = _decodeEncodedPowerShell(
+        final script = decodeEncodedPowerShell(
           buildAcpEnvironmentProbeCommand(const ['API_KEY'], isWindows: true),
         );
         expect(script, contains(r'[string]::IsNullOrEmpty($env:API_KEY)'));
@@ -277,8 +263,7 @@ void registerDomainServicesAcpCustomProviderHostServiceTests() {
       test(
         'reports exported variables as set and others as unset, never values',
         () async {
-          final home = await Directory.systemTemp.createTemp('acp-env-home');
-          addTearDown(() => home.delete(recursive: true));
+          final home = createTestDirectory('acp-env-home');
           // A profile export is visible to the agent; a plain shell variable is
           // not exported, so the agent would not see it either.
           await File('${home.path}/.profile')
@@ -334,16 +319,7 @@ void registerDomainServicesAcpCustomProviderHostServiceTests() {
               commands.add(invocation.positionalArguments.single as String);
               return agent.exec;
             });
-        final session = SshSession(
-          connectionId: 41,
-          hostId: 1,
-          client: client,
-          config: const SshConnectionConfig(
-            hostname: 'host',
-            port: 22,
-            username: 'u',
-          ),
-        );
+        final session = _session(client);
         final listing = await AcpCustomProviderHostService(
           diagnostics: const NoopDiagnosticsLogger(),
         ).listSessions(session, _approvedAgent());
@@ -354,16 +330,7 @@ void registerDomainServicesAcpCustomProviderHostServiceTests() {
         'queued session listing does not start an agent after share revocation',
         () async {
           final client = MockSshClient();
-          final session = SshSession(
-            connectionId: 41,
-            hostId: 1,
-            client: client,
-            config: const SshConnectionConfig(
-              hostname: 'host',
-              port: 22,
-              username: 'u',
-            ),
-          );
+          final session = _session(client);
           final gate = Completer<void>();
           final slots = [
             for (var i = 0; i < 2; i++)

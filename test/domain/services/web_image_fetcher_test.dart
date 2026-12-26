@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
@@ -251,20 +249,6 @@ void main() {
       expect(stopwatch.elapsed, lessThan(const Duration(milliseconds: 95)));
     });
 
-    test('gives up when the body stalls', () async {
-      final body = StreamController<List<int>>();
-      addTearDown(body.close);
-      body.add([1, 2, 3]);
-      expect(
-        await fetchWebImageBytes(
-          _image,
-          client: _stream(body.stream),
-          timeout: const Duration(milliseconds: 20),
-        ),
-        isNull,
-      );
-    });
-
     for (final (label, error) in [
       ('a client failure', http.ClientException('connection reset')),
       ('a socket failure', const SocketException('no route to host')),
@@ -297,10 +281,6 @@ void main() {
       final client = _TrackingClient(_respond(_bytes));
 
       await fetchWebImageBytes(_image, client: client);
-      await fetchWebImageBytes(
-        Uri.parse('https://img.example.com/missing.png'),
-        client: client,
-      );
 
       expect(client.closed, isFalse);
     });

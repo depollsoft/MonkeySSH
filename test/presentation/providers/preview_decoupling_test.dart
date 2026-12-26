@@ -1,7 +1,5 @@
 import 'dart:async';
 
-import 'package:dartssh2/dartssh2.dart';
-import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -24,92 +22,57 @@ import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/providers/host_row_providers.dart';
 import 'package:monkeyssh/presentation/widgets/connection_viewer.dart';
 
+import '../../helpers/fake_ssh_service.dart';
+import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
 import '../../support/fake_acp_session_manager.dart';
-
-class _MockHostRepository extends Mock implements HostRepository {}
+import '../../support/settings_import_test_helpers.dart';
 
 class _MockKeyRepository extends Mock implements KeyRepository {}
 
 class _MockKnownHostsRepository extends Mock implements KnownHostsRepository {}
 
-class _MockSshClient extends Mock implements SSHClient {}
-
-class _MockMonetizationService extends Mock implements MonetizationService {}
-
-class _StaticTerminalThemeSettingsNotifier
-    extends TerminalThemeSettingsNotifier {
-  @override
-  TerminalThemeSettings build() => const TerminalThemeSettings(
-    lightThemeId: 'default-light',
-    darkThemeId: 'default-dark',
+/// A container over fake services whose hosts all connect at once.
+ProviderContainer _createContainer() {
+  final db = openTestDatabase();
+  final monetizationService = MockMonetizationService();
+  final freeState = MonetizationState.initial(debugUnlockAvailable: false);
+  when(() => monetizationService.currentState).thenReturn(freeState);
+  final hostRepo = MockHostRepository();
+  final keyRepo = _MockKeyRepository();
+  final knownHostsRepo = _MockKnownHostsRepository();
+  when(() => hostRepo.getById(any())).thenAnswer((_) async => null);
+  final fakeSshService = FakeSshService(
+    hostRepository: hostRepo,
+    keyRepository: keyRepo,
+    knownHostsRepository: knownHostsRepo,
   );
-}
+  final fakeAcpManager = FakeAcpSessionManager();
 
-class _FakeSshService extends SshService {
-  _FakeSshService({
-    required super.hostRepository,
-    required super.keyRepository,
-    required super.knownHostsRepository,
-  });
-
-  final Map<int, SshSession> _sessions = {};
-  int _nextId = 1;
-
-  @override
-  Map<int, SshSession> get sessions => Map.unmodifiable(_sessions);
-
-  @override
-  Iterable<SshSession> get allSessions => _sessions.values;
-
-  @override
-  SshSession? getSession(int connectionId) => _sessions[connectionId];
-
-  @override
-  Future<SshConnectionResult> connectToHost(
-    int hostId, {
-    ConnectionProgressCallback? onProgress,
-    bool useHostThemeOverrides = true,
-    SshConnectionCancellationToken? cancellationToken,
-  }) async {
-    final connectionId = _nextId++;
-    final client = _MockSshClient();
-    final done = Completer<void>();
-    when(() => client.done).thenAnswer((_) => done.future);
-    when(() => client.isClosed).thenReturn(false);
-    when(client.close).thenAnswer((_) async {
-      if (!done.isCompleted) done.complete();
-    });
-    when(client.disconnect).thenAnswer((_) async {
-      if (!done.isCompleted) done.complete();
-    });
-    final session = SshSession(
-      connectionId: connectionId,
-      hostId: hostId,
-      client: client,
-      config: SshConnectionConfig(
-        hostname: 'host-$hostId.example.com',
-        port: 22,
-        username: 'user',
+  final container = ProviderContainer(
+    overrides: [
+      databaseProvider.overrideWithValue(db),
+      hostRepositoryProvider.overrideWithValue(hostRepo),
+      keyRepositoryProvider.overrideWithValue(keyRepo),
+      knownHostsRepositoryProvider.overrideWithValue(knownHostsRepo),
+      sshServiceProvider.overrideWithValue(fakeSshService),
+      monetizationServiceProvider.overrideWithValue(monetizationService),
+      acpSessionManagerProvider.overrideWithValue(fakeAcpManager),
+      acpSessionManagerStateProvider.overrideWith(
+        (ref) => Stream<AcpSessionManagerState>.value(fakeAcpManager.state),
       ),
-    );
-    _sessions[connectionId] = session;
-    return SshConnectionResult(success: true, connectionId: connectionId);
-  }
-
-  @override
-  Future<void> disconnect(int connectionId) async {
-    final session = _sessions.remove(connectionId);
-    await session?.close();
-  }
-
-  @override
-  Future<void> disconnectAll() async {
-    final active = _sessions.values.toList(growable: false);
-    _sessions.clear();
-    for (final session in active) {
-      await session.close();
-    }
-  }
+      allHostsProvider.overrideWith((ref) => Stream.value(const <Host>[])),
+      allTerminalThemesProvider.overrideWith(
+        (ref) => Future.value(TerminalThemes.all),
+      ),
+      terminalThemeSettingsProvider.overrideWith(
+        StaticTerminalThemeSettingsNotifier.new,
+      ),
+      monetizationStateProvider.overrideWith((ref) => Stream.value(freeState)),
+    ],
+  );
+  addTearDown(container.dispose);
+  return container;
 }
 
 void main() {
@@ -130,47 +93,7 @@ void main() {
   });
 
   test('preview refreshes emit 0 recomputations for waitingOnYouProvider, connectionAttemptProvider, and idle activeConnectionProvider', () async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
-    final monetizationService = _MockMonetizationService();
-    final freeState = MonetizationState.initial(debugUnlockAvailable: false);
-    when(() => monetizationService.currentState).thenReturn(freeState);
-    final hostRepo = _MockHostRepository();
-    final keyRepo = _MockKeyRepository();
-    final knownHostsRepo = _MockKnownHostsRepository();
-    when(() => hostRepo.getById(any())).thenAnswer((_) async => null);
-    final fakeSshService = _FakeSshService(
-      hostRepository: hostRepo,
-      keyRepository: keyRepo,
-      knownHostsRepository: knownHostsRepo,
-    );
-    final fakeAcpManager = FakeAcpSessionManager();
-
-    final container = ProviderContainer(
-      overrides: [
-        databaseProvider.overrideWithValue(db),
-        hostRepositoryProvider.overrideWithValue(hostRepo),
-        keyRepositoryProvider.overrideWithValue(keyRepo),
-        knownHostsRepositoryProvider.overrideWithValue(knownHostsRepo),
-        sshServiceProvider.overrideWithValue(fakeSshService),
-        monetizationServiceProvider.overrideWithValue(monetizationService),
-        acpSessionManagerProvider.overrideWithValue(fakeAcpManager),
-        acpSessionManagerStateProvider.overrideWith(
-          (ref) => Stream<AcpSessionManagerState>.value(fakeAcpManager.state),
-        ),
-        allHostsProvider.overrideWith((ref) => Stream.value(const <Host>[])),
-        allTerminalThemesProvider.overrideWith(
-          (ref) => Future.value(TerminalThemes.all),
-        ),
-        terminalThemeSettingsProvider.overrideWith(
-          _StaticTerminalThemeSettingsNotifier.new,
-        ),
-        monetizationStateProvider.overrideWith(
-          (ref) => Stream.value(freeState),
-        ),
-      ],
-    );
-    addTearDown(container.dispose);
+    final container = _createContainer();
 
     final notifier = container.read(activeSessionsProvider.notifier);
     final first = await notifier.connect(1, forceNew: true);
@@ -266,16 +189,15 @@ void main() {
   testWidgets(
     'a preview on screen settles, and stays previewed while it changes',
     (tester) async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final monetizationService = _MockMonetizationService();
+      final db = openTestDatabase();
+      final monetizationService = MockMonetizationService();
       final freeState = MonetizationState.initial(debugUnlockAvailable: false);
       when(() => monetizationService.currentState).thenReturn(freeState);
-      final hostRepo = _MockHostRepository();
+      final hostRepo = MockHostRepository();
       when(() => hostRepo.getById(any())).thenAnswer((_) async => null);
       final keyRepo = _MockKeyRepository();
       final knownHostsRepo = _MockKnownHostsRepository();
-      final sshService = _FakeSshService(
+      final sshService = FakeSshService(
         hostRepository: hostRepo,
         keyRepository: keyRepo,
         knownHostsRepository: knownHostsRepo,
@@ -295,7 +217,7 @@ void main() {
             (ref) => Future.value(TerminalThemes.all),
           ),
           terminalThemeSettingsProvider.overrideWith(
-            _StaticTerminalThemeSettingsNotifier.new,
+            StaticTerminalThemeSettingsNotifier.new,
           ),
         ],
       );
@@ -364,47 +286,7 @@ void main() {
   );
 
   test('connectionPreviewProvider does not resurrect cleared nullable fields from cached metadata', () async {
-    final db = AppDatabase.forTesting(NativeDatabase.memory());
-    addTearDown(db.close);
-    final monetizationService = _MockMonetizationService();
-    final freeState = MonetizationState.initial(debugUnlockAvailable: false);
-    when(() => monetizationService.currentState).thenReturn(freeState);
-    final hostRepo = _MockHostRepository();
-    final keyRepo = _MockKeyRepository();
-    final knownHostsRepo = _MockKnownHostsRepository();
-    when(() => hostRepo.getById(any())).thenAnswer((_) async => null);
-    final fakeSshService = _FakeSshService(
-      hostRepository: hostRepo,
-      keyRepository: keyRepo,
-      knownHostsRepository: knownHostsRepo,
-    );
-    final fakeAcpManager = FakeAcpSessionManager();
-
-    final container = ProviderContainer(
-      overrides: [
-        databaseProvider.overrideWithValue(db),
-        hostRepositoryProvider.overrideWithValue(hostRepo),
-        keyRepositoryProvider.overrideWithValue(keyRepo),
-        knownHostsRepositoryProvider.overrideWithValue(knownHostsRepo),
-        sshServiceProvider.overrideWithValue(fakeSshService),
-        monetizationServiceProvider.overrideWithValue(monetizationService),
-        acpSessionManagerProvider.overrideWithValue(fakeAcpManager),
-        acpSessionManagerStateProvider.overrideWith(
-          (ref) => Stream<AcpSessionManagerState>.value(fakeAcpManager.state),
-        ),
-        allHostsProvider.overrideWith((ref) => Stream.value(const <Host>[])),
-        allTerminalThemesProvider.overrideWith(
-          (ref) => Future.value(TerminalThemes.all),
-        ),
-        terminalThemeSettingsProvider.overrideWith(
-          _StaticTerminalThemeSettingsNotifier.new,
-        ),
-        monetizationStateProvider.overrideWith(
-          (ref) => Stream.value(freeState),
-        ),
-      ],
-    );
-    addTearDown(container.dispose);
+    final container = _createContainer();
 
     final notifier = container.read(activeSessionsProvider.notifier);
     final result = await notifier.connect(1, forceNew: true);

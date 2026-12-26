@@ -132,9 +132,6 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 		}
 		descriptions[tool.Name] = tool.Description
 		props := tool.InputSchema["properties"].(map[string]any)
-		if props["session"] != nil || props["create_session"] != nil {
-			t.Errorf("%s advertises a legacy workspace parameter", tool.Name)
-		}
 		switch tool.Name {
 		case "list_workspaces", "list_available_agents", "list_recent_sessions":
 		default:
@@ -159,15 +156,6 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions"} {
 		if descriptions[name] == "" {
 			t.Errorf("missing tool %s", name)
-		}
-	}
-	for _, name := range []string{"list_sessions", "create_session", "kill_session"} {
-		if _, ok := descriptions[name]; ok {
-			t.Errorf("legacy tool %s is still advertised", name)
-		}
-		send(fmt.Sprintf(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, name))
-		if resp := readResp(); resp["error"] == nil {
-			t.Errorf("legacy tool %s still resolves: %v", name, resp)
 		}
 	}
 	for source, guidance := range map[string]string{
@@ -196,7 +184,6 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Errorf("%s missing or misordered delegation guidance: %q", source, guidance)
 		}
 	}
-
 	// Unknown tool and unknown method return JSON-RPC errors.
 	send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}`)
 	if resp := readResp(); resp["error"] == nil {

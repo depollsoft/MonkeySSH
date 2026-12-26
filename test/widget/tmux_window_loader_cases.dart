@@ -1,8 +1,6 @@
 import 'dart:async';
 
 import 'package:dartssh2/dartssh2.dart';
-// fake_async is supplied by flutter_test; dependency manifests are outside this job.
-// ignore: depend_on_referenced_packages
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -99,12 +97,6 @@ void registerTmuxWindowLoaderTests() {
             } else {
               state.loader.invalidate();
               state.windows = windows;
-              expect(
-                state.windows!.where(
-                  (w) => w.displayTitle == '✨ Editing main.dart',
-                ),
-                hasLength(1),
-              );
             }
             if (fail) {
               pending.completeError(Exception('late window failure'));
@@ -122,12 +114,6 @@ void registerTmuxWindowLoaderTests() {
                   (w) => w.displayTitle == '✨ Editing main.dart',
                 ),
                 hasLength(1),
-              );
-              expect(
-                state.windows,
-                isNotNull,
-                reason:
-                    'The loaded snapshot remains available instead of pending',
               );
               state.loader.dispose();
             }

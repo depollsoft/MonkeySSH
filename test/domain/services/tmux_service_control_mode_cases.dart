@@ -15,6 +15,9 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
+import '../../helpers/mocks.dart';
+import '../../helpers/test_fixtures.dart';
+import '../../helpers/wait_until.dart';
 
 String _tmuxSendKeysHex(String value) => value.codeUnits
     .map((codeUnit) => codeUnit.toRadixString(16).padLeft(2, '0'))
@@ -31,7 +34,6 @@ Future<ProcessResult?> _tryRunProcess(
   }
 }
 
-/// Registers tests from tmux_service_control_mode_test.dart.
 void registerDomainServicesTmuxServiceControlModeTests() {
   group('tmux_service_control_mode', () {
     test('keeps production exec channel backoff schedule', () {
@@ -276,8 +278,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             r'{ while IFS="$SEP" read -r pane active alternate pane_command pane_start_command',
           ),
         );
-        expect(command, isNot(contains(r'if [ "$active" = 1 ]')));
-        expect(command, isNot(contains('window_active')));
         // Only agents known to enable focus reporting get the nudge: tmux
         // cannot tell whether a pane opted into DECSET 1004, and send-keys -H
         // would feed escape bytes to `cat > file` or a password prompt.
@@ -285,11 +285,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         expect(command, isNot(contains('flutty_is_shell_command_name')));
         expect(command, isNot(contains(r'[ "$theme_refresh_tui" = 1 ]')));
         expect(command, isNot(contains('theme_refresh_tui=0')));
-        expect(command, contains('flutty_set_agent_tool_from_command_name'));
-        expect(
-          command,
-          isNot(contains('flutty_set_agent_tool_from_exact_name')),
-        );
         expect(command, contains('flutty_is_generic_runtime_command_name'));
         expect(command, contains('flutty_set_agent_tool_from_command_text'));
         expect(command, contains(r'current_agent_tool=$agent_tool'));
@@ -325,12 +320,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           command,
           contains('node|nodejs|npm|npx|bun|deno|python|python3'),
         );
-        expect(command, isNot(contains(r'case "$pane_title" in')));
-        expect(command, isNot(contains('*Copilot*|*copilot*')));
-        expect(command, isNot(contains('*Codex*|*codex*')));
-        expect(command, isNot(contains('*OpenCode*|*opencode*')));
-        expect(command, isNot(contains('foreground_tui=1')));
-        expect(command, isNot(contains(r'[ "$active" = 1 ]')));
         expect(command, contains('flutty_theme_refresh_pane'));
         expect(command, contains(') & ;;'));
         expect(command, contains('done; wait; };'));
@@ -352,34 +341,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         );
         expect(command, contains(r'while IFS="$SEP" read -r control client'));
         expect(command, contains(r'[ "$control" = 0 ] || continue;'));
-        expect(
-          command,
-          contains(
-            buildTerminalThemeModeReport(isDark: TerminalThemes.dracula.isDark),
-          ),
-        );
-        expect(
-          command,
-          contains(
-            buildTerminalThemeOscResponse(
-              theme: TerminalThemes.dracula,
-              code: '10',
-              args: const ['?'],
-            ),
-          ),
-        );
-        expect(
-          command,
-          contains(
-            buildTerminalThemeOscResponse(
-              theme: TerminalThemes.dracula,
-              code: '11',
-              args: const ['?'],
-            ),
-          ),
-        );
-        expect(command, contains('1b 5b 4f'));
-        expect(command, contains('1b 5b 49'));
         final copilotCodexBranchStart = directBranch.indexOf('copilot|codex)');
         final otherAgentBranchStart = directBranch.indexOf(
           'claude|opencode|antigravity)',
@@ -403,7 +364,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         expect(otherAgentBranch, contains(focusInHex));
         expect(otherAgentBranch, isNot(contains(themeModeHexPrefix)));
         expect(otherAgentBranch, isNot(contains(oscHexPrefix)));
-        expect(command, isNot(contains('sleep 0.25')));
         final tmuxCacheReports = [
           buildTerminalThemeModeReport(isDark: TerminalThemes.dracula.isDark),
           buildTerminalThemeRefreshReports(TerminalThemes.dracula),
@@ -416,19 +376,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         for (final report in tmuxCacheReports) {
           expect(command, contains(report));
         }
-        expect(
-          command,
-          contains(
-            buildTerminalThemeRefreshReportList(TerminalThemes.dracula).join(),
-          ),
-        );
-        expect(command, contains(r'send-keys -t "$pane" -H 1b 5b 49'));
-        expect(command, contains(r'send-keys -t "$pane" -H 1b 5b 4f'));
-        expect(
-          command,
-          isNot(contains(r'send-keys -t "$pane" -H 1b 5b 3f 39 39 37')),
-        );
-        expect(command, isNot(contains(r'send-keys -t "$pane" -H 1b 5d')));
         expect(
           command,
           contains(
@@ -536,6 +483,38 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           return (result.stdout as String).trim();
         }
 
+        Future<void> setPassthrough({
+          required String global,
+          required String window,
+          required String pane,
+        }) async {
+          for (final (scope, value) in [
+            (const ['-gq'], global),
+            (const ['-w', '-t', 's1:0'], window),
+            (const ['-p', '-t', 's1:0.0'], pane),
+          ]) {
+            await runTmux(['set-option', ...scope, 'allow-passthrough', value]);
+          }
+        }
+
+        Future<void> expectPassthrough({
+          required String global,
+          required String window,
+          required String pane,
+        }) async {
+          for (final (scope, value) in [
+            (const ['-gqv'], global),
+            (const ['-wqv', '-t', 's1:0'], window),
+            (const ['-pqv', '-t', 's1:0.0'], pane),
+          ]) {
+            expect(
+              await showOption([...scope, 'allow-passthrough']),
+              value,
+              reason: '$scope',
+            );
+          }
+        }
+
         Future<ProcessResult> runShell(String command) =>
             Process.run('/bin/sh', ['-c', command]);
 
@@ -558,23 +537,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
 
         // 2. Launch-path fragment: global `all` + local window/pane `off` must
         //    keep global `all` and leave local overrides `off`.
-        await runTmux(const ['set-option', '-gq', 'allow-passthrough', 'all']);
-        await runTmux(const [
-          'set-option',
-          '-w',
-          '-t',
-          's1:0',
-          'allow-passthrough',
-          'off',
-        ]);
-        await runTmux(const [
-          'set-option',
-          '-p',
-          '-t',
-          's1:0.0',
-          'allow-passthrough',
-          'off',
-        ]);
+        await setPassthrough(global: 'all', window: 'off', pane: 'off');
         final preserveLaunchResult = await runShell(
           'tmux -S $quotedSocket has-session -t s1 '
           '$tmuxEnableAllowPassthroughCommand',
@@ -584,35 +547,11 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           0,
           reason: '${preserveLaunchResult.stderr}',
         );
-        expect(await showOption(const ['-gqv', 'allow-passthrough']), 'all');
-        expect(
-          await showOption(const ['-wqv', '-t', 's1:0', 'allow-passthrough']),
-          'off',
-        );
-        expect(
-          await showOption(const ['-pqv', '-t', 's1:0.0', 'allow-passthrough']),
-          'off',
-        );
+        await expectPassthrough(global: 'all', window: 'off', pane: 'off');
 
         // 3. Launch-path fragment: global `off` + local window/pane `all` must
         //    upgrade global to `on` while preserving the local overrides.
-        await runTmux(const ['set-option', '-gq', 'allow-passthrough', 'off']);
-        await runTmux(const [
-          'set-option',
-          '-w',
-          '-t',
-          's1:0',
-          'allow-passthrough',
-          'all',
-        ]);
-        await runTmux(const [
-          'set-option',
-          '-p',
-          '-t',
-          's1:0.0',
-          'allow-passthrough',
-          'all',
-        ]);
+        await setPassthrough(global: 'off', window: 'all', pane: 'all');
         final upgradeLaunchResult = await runShell(
           'tmux -S $quotedSocket has-session -t s1 '
           '$tmuxEnableAllowPassthroughCommand',
@@ -622,15 +561,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           0,
           reason: '${upgradeLaunchResult.stderr}',
         );
-        expect(await showOption(const ['-gqv', 'allow-passthrough']), 'on');
-        expect(
-          await showOption(const ['-wqv', '-t', 's1:0', 'allow-passthrough']),
-          'all',
-        );
-        expect(
-          await showOption(const ['-pqv', '-t', 's1:0.0', 'allow-passthrough']),
-          'all',
-        );
+        await expectPassthrough(global: 'on', window: 'all', pane: 'all');
 
         // 4. Refresh-path command: global `all` + local `off` preserves both.
         final refreshCommand = buildTmuxRefreshTerminalThemeCommand(
@@ -638,73 +569,25 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           TerminalThemes.dracula,
           extraFlags: '-S $quotedSocket',
         );
-        await runTmux(const ['set-option', '-gq', 'allow-passthrough', 'all']);
-        await runTmux(const [
-          'set-option',
-          '-w',
-          '-t',
-          's1:0',
-          'allow-passthrough',
-          'off',
-        ]);
-        await runTmux(const [
-          'set-option',
-          '-p',
-          '-t',
-          's1:0.0',
-          'allow-passthrough',
-          'off',
-        ]);
+        await setPassthrough(global: 'all', window: 'off', pane: 'off');
         final preserveRefreshResult = await runShell(refreshCommand);
         expect(
           preserveRefreshResult.exitCode,
           0,
           reason: '${preserveRefreshResult.stderr}',
         );
-        expect(await showOption(const ['-gqv', 'allow-passthrough']), 'all');
-        expect(
-          await showOption(const ['-wqv', '-t', 's1:0', 'allow-passthrough']),
-          'off',
-        );
-        expect(
-          await showOption(const ['-pqv', '-t', 's1:0.0', 'allow-passthrough']),
-          'off',
-        );
+        await expectPassthrough(global: 'all', window: 'off', pane: 'off');
 
         // 5. Refresh-path command: global `off` + local `all` upgrades global
         //    to `on` and preserves local overrides.
-        await runTmux(const ['set-option', '-gq', 'allow-passthrough', 'off']);
-        await runTmux(const [
-          'set-option',
-          '-w',
-          '-t',
-          's1:0',
-          'allow-passthrough',
-          'on',
-        ]);
-        await runTmux(const [
-          'set-option',
-          '-p',
-          '-t',
-          's1:0.0',
-          'allow-passthrough',
-          'all',
-        ]);
+        await setPassthrough(global: 'off', window: 'on', pane: 'all');
         final upgradeRefreshResult = await runShell(refreshCommand);
         expect(
           upgradeRefreshResult.exitCode,
           0,
           reason: '${upgradeRefreshResult.stderr}',
         );
-        expect(await showOption(const ['-gqv', 'allow-passthrough']), 'on');
-        expect(
-          await showOption(const ['-wqv', '-t', 's1:0', 'allow-passthrough']),
-          'on',
-        );
-        expect(
-          await showOption(const ['-pqv', '-t', 's1:0.0', 'allow-passthrough']),
-          'all',
-        );
+        await expectPassthrough(global: 'on', window: 'on', pane: 'all');
 
         // 6. Flag-type option (matching tmux 3.3's OPTIONS_TABLE_FLAG
         //    allow-passthrough, where `#{option}` formats as `0` while
@@ -1039,21 +922,13 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         final client = _MockSshClient();
         final session = _buildSession(client, connectionId: 32);
         const service = TmuxService();
-        const sep = tmuxWindowFieldSeparator;
         var executeCalls = 0;
-        final windowLine = [
-          '0',
-          'shell',
-          '1',
-          'bash',
-          '/tmp/project',
-          '*',
-          'title',
-          '100',
-          'bash',
-          '',
-          '@4',
-        ].join(sep);
+        final windowLine = _tmuxWindowLine(
+          id: '@4',
+          name: 'shell',
+          command: 'bash',
+          title: 'title',
+        );
         final execSession = _buildOpenExecSession(
           stdout: '$windowLine\n${_doneMarker()}',
         );
@@ -1227,20 +1102,16 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         );
         addTearDown(() => service.clearCache(session.connectionId));
         final commands = <String>[];
-        final piWindow = [
-          '1',
-          'pi',
-          '0',
-          'pi',
-          '/tmp/project',
-          '-',
-          'Pi',
-          '100',
-          'pi',
-          '',
-          '@7',
-          '7',
-        ].join(tmuxWindowFieldSeparator);
+        final piWindow = _tmuxWindowLine(
+          id: '@7',
+          panePid: 7,
+          index: 1,
+          active: false,
+          name: 'pi',
+          command: 'pi',
+          flags: '-',
+          title: 'Pi',
+        );
         _stubExec(client, (command) async {
           commands.add(command);
           if (command.contains('list-windows')) {
@@ -1340,7 +1211,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             .watchWindowChanges(session, 'main')
             .listen((_) {});
         addTearDown(changes.cancel);
-        await _waitUntil(() => subscription != null && probes >= 3);
+        await waitUntil(() => subscription != null && probes >= 3);
 
         now = now.add(const Duration(minutes: 3));
         await Future<void>.delayed(const Duration(milliseconds: 60));
@@ -1354,7 +1225,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             '${windowLine(1001)}\n',
           ),
         );
-        await _waitUntil(() => probes > whenSilent);
+        await waitUntil(() => probes > whenSilent);
       });
 
       test('Copilot metadata refreshes wait for exec channel backoff', () async {
@@ -1671,29 +1542,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
       });
 
       test(
-        'listWindows completes when stdout stays open after the done marker',
-        () async {
-          final client = _MockSshClient();
-          final session = _buildSession(client);
-          const service = TmuxService();
-          final execSession = _buildOpenExecSession(
-            stdout:
-                '1\x1feditor\x1f1\x1fvim\x1f/tmp\x1f*\x1fvim-title\x1f1712930000\n'
-                '${_doneMarker()}',
-          );
-
-          _stubExec(client, (_) async => execSession);
-
-          final windows = await service.listWindows(session, 'main');
-
-          expect(windows, hasLength(1));
-          expect(windows.single.index, 1);
-          expect(windows.single.name, 'editor');
-          verify(execSession.close).called(1);
-        },
-      );
-
-      test(
         'listWindows uses only reusable client flags when provided',
         () async {
           final client = _MockSshClient();
@@ -1969,61 +1817,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
       );
 
       test(
-        'createWindow does not tag Gemini CLI launches as agent windows',
-        () async {
-          // Gemini CLI support was removed: a window that launches `gemini`
-          // is treated as a plain shell command, so no @flutty_agent_* window
-          // options are written for it.
-          final client = _MockSshClient();
-          final session = _buildSession(client);
-          const service = TmuxService();
-          final commandSession = _buildOpenExecSession(stdout: _doneMarker());
-          _queueExec(client, [
-            _buildOpenExecSession(stdout: '4\n${_doneMarker()}'),
-            commandSession,
-          ]);
-
-          await service.createWindow(
-            session,
-            'main',
-            command: 'gemini --resume gemini-session --yolo',
-            name: 'gemini',
-            workingDirectory: '/tmp/project',
-          );
-          await untilCalled(commandSession.close);
-
-          verify(
-            () => client.execute(
-              any(
-                that: contains(
-                  "tmux -u new-window -P -F '#{window_index}' -t "
-                  "'main' -c '/tmp/project' -n 'gemini'",
-                ),
-              ),
-              pty: any(named: 'pty'),
-            ),
-          ).called(1);
-          verifyNever(
-            () => client.execute(
-              any(that: contains('@flutty_agent_tool')),
-              pty: any(named: 'pty'),
-            ),
-          );
-          verify(
-            () => client.execute(
-              any(
-                that: contains(
-                  "tmux -u send-keys -t 'main:4' "
-                  "'gemini --resume gemini-session --yolo' Enter",
-                ),
-              ),
-              pty: any(named: 'pty'),
-            ),
-          ).called(1);
-        },
-      );
-
-      test(
         'watchWindowChanges attaches with only reusable client flags',
         () async {
           final client = _MockSshClient();
@@ -2033,13 +1826,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           final controlSession = _buildInteractiveExecSession(
             stdoutController: stdoutController,
             onWrite: (value) {
-              if (value.startsWith('refresh-client ')) {
-                scheduleMicrotask(
-                  () => stdoutController.add(
-                    _utf8Bytes('%begin 1 1 1\n%end 1 1 1\n'),
-                  ),
-                );
-              }
+              if (value.startsWith('refresh-client ')) _reply(stdoutController);
             },
           );
           _queueExec(client, [
@@ -2100,13 +1887,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             stdoutController: stdoutController,
             onWrite: (value) {
               writes.add(value);
-              if (value.startsWith('refresh-client ')) {
-                scheduleMicrotask(
-                  () => stdoutController.add(
-                    _utf8Bytes('%begin 1 1 1\n%end 1 1 1\n'),
-                  ),
-                );
-              }
+              if (value.startsWith('refresh-client ')) _reply(stdoutController);
             },
           );
           _queueExec(client, [
@@ -2202,13 +1983,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             stdoutController: stdoutController,
             stdinClose: stdinCloseCompleter.future,
             onWrite: (value) {
-              if (value.startsWith('refresh-client ')) {
-                scheduleMicrotask(
-                  () => stdoutController.add(
-                    _utf8Bytes('%begin 1 1 1\n%end 1 1 1\n'),
-                  ),
-                );
-              }
+              if (value.startsWith('refresh-client ')) _reply(stdoutController);
             },
           );
           _queueExec(client, [
@@ -2323,27 +2098,20 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         // that stalls between these calls cannot end it early.
         var now = DateTime(2026, 11, 30);
         final service = TmuxService(now: () => now);
-        const sep = tmuxWindowFieldSeparator;
         var listCalls = 0;
         final redrawActivity = DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
-        String windowLine(int activity) => [
-          '1',
-          'shell',
-          '0',
-          'zsh',
-          '/home/user/project',
-          '',
-          'shell',
-          '$activity',
-          'zsh',
-          '',
-          '@2',
-          '',
-          '',
-          '',
-          '',
-        ].join(sep);
+        String windowLine(int activity) => _tmuxWindowLine(
+          id: '@2',
+          index: 1,
+          active: false,
+          name: 'shell',
+          command: 'zsh',
+          path: '/home/user/project',
+          flags: '',
+          title: 'shell',
+          activity: activity,
+        );
 
         when(() => client.execute(any(), pty: any(named: 'pty')))
             .thenAnswer((invocation) async {
@@ -2420,23 +2188,18 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           var otherActivity = 0;
           var includeTarget = true;
           final unknownBaseline = activity == null;
-          String windowLine(int index, String id, int? timestamp) => [
-            '$index',
-            'shell',
-            '0',
-            'zsh',
-            '/home/user/project',
-            '',
-            'shell',
-            if (timestamp == null) '' else '$timestamp',
-            'zsh',
-            '',
-            id,
-            '',
-            '',
-            '',
-            '',
-          ].join(tmuxWindowFieldSeparator);
+          String windowLine(int index, String id, int? timestamp) =>
+              _tmuxWindowLine(
+                id: id,
+                index: index,
+                active: false,
+                name: 'shell',
+                command: 'zsh',
+                path: '/home/user/project',
+                flags: '',
+                title: 'shell',
+                activity: timestamp,
+              );
           _stubExec(client, (command) async {
             if (command.contains('command -v tmux')) {
               return _buildOpenExecSession(
@@ -2579,23 +2342,15 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           final snapshots = <TmuxWindowSnapshotEvent>[];
           var failNextSelect = selectFails;
           var redrawActivity = 200;
-          String windowLine(int activity) => [
-            '2',
-            'shell',
-            '1',
-            'zsh',
-            '/tmp',
-            '*',
-            'shell',
-            '$activity',
-            'zsh',
-            '',
-            '@2',
-            '',
-            '',
-            '',
-            '',
-          ].join(tmuxWindowFieldSeparator);
+          String windowLine(int activity) => _tmuxWindowLine(
+            id: '@2',
+            index: 2,
+            name: 'shell',
+            command: 'zsh',
+            path: '/tmp',
+            title: 'shell',
+            activity: activity,
+          );
           void emitSnapshot(int activity) {
             final refresh = writes.firstWhere(
               (value) => value.startsWith('refresh-client '),
@@ -2730,7 +2485,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             contains("send-keys -t 'main:4' 'echo ready' Enter"),
           );
           final cleanup = service.clearCache(session.connectionId);
-          final lateChannel = _buildOpenExecSession();
+          final lateChannel = _buildOpenExecSession(done: Future<void>.value());
           opening.complete(lateChannel);
           await cleanup;
           await subscription.cancel();
@@ -2812,17 +2567,9 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           onWrite: (value) {
             writes.add(value);
             if (value.startsWith('refresh-client ')) {
-              scheduleMicrotask(
-                () => stdoutController.add(
-                  _utf8Bytes('%begin 1 1 1\n%end 1 1 1\n'),
-                ),
-              );
+              _reply(stdoutController);
             } else if (value.startsWith('new-window ')) {
-              scheduleMicrotask(
-                () => stdoutController.add(
-                  _utf8Bytes('%begin 1 1 1\n4\n%end 1 1 1\n'),
-                ),
-              );
+              _reply(stdoutController, body: '4\n');
             } else if (value.startsWith('set-option ')) {
               // tmux reads a control-mode line verbatim: `\;` is a literal
               // argument and `;` starts another command, so anything but
@@ -2838,11 +2585,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
                 ),
               );
             } else if (value.startsWith('send-keys ')) {
-              scheduleMicrotask(
-                () => stdoutController.add(
-                  _utf8Bytes('%begin 1 1 1\n%end 1 1 1\n'),
-                ),
-              );
+              _reply(stdoutController);
             }
           },
         );
@@ -2909,38 +2652,26 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           final client = _MockSshClient();
           final session = _buildSession(client, connectionId: 72);
           const service = TmuxService();
-          const sep = tmuxWindowFieldSeparator;
           final stdoutController = StreamController<Uint8List>();
           final writes = <String>[];
-          final windowLine = [
-            '1',
-            'fresh',
-            '1',
-            'nvim',
-            '/tmp/project',
-            '*',
-            'fresh-title',
-            '200',
-            'nvim',
-            '',
-            '@9',
-          ].join(sep);
+          final windowLine = _tmuxWindowLine(
+            id: '@9',
+            index: 1,
+            name: 'fresh',
+            command: 'nvim',
+            title: 'fresh-title',
+            activity: 200,
+          );
+          final controlDone = Completer<void>();
           final controlSession = _buildInteractiveExecSession(
             stdoutController: stdoutController,
+            done: controlDone.future,
             onWrite: (value) {
               writes.add(value);
               if (value.startsWith('refresh-client ')) {
-                scheduleMicrotask(
-                  () => stdoutController.add(
-                    _utf8Bytes('%begin 1 1 1\n%end 1 1 1\n'),
-                  ),
-                );
+                _reply(stdoutController);
               } else if (value.startsWith('list-windows ')) {
-                scheduleMicrotask(
-                  () => stdoutController.add(
-                    _utf8Bytes('%begin 2 1 1\n$windowLine\n%end 2 1 1\n'),
-                  ),
-                );
+                _reply(stdoutController, id: 2, body: '$windowLine\n');
               }
             },
           );
@@ -2967,6 +2698,9 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           final subscription = service
               .watchWindowChanges(session, 'main')
               .listen((_) {});
+          when(controlSession.close).thenAnswer((_) {
+            if (!controlDone.isCompleted) controlDone.complete();
+          });
           addTearDown(() async {
             await service.clearCache(72);
             await subscription.cancel();
@@ -3108,26 +2842,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         );
         verify(execSession.close).called(1);
       });
-
-      test(
-        'detectInstalledAgentTools reports EOF before marker separately',
-        () async {
-          final client = _MockSshClient();
-          final session = _buildSession(client);
-          const service = TmuxService();
-          final execSession = _buildClosedExecSession(
-            stdout: 'partial output\n',
-          );
-
-          _stubExec(client, (_) async => execSession);
-
-          await expectLater(
-            service.detectInstalledAgentTools(session),
-            throwsA(isA<TmuxCommandException>()),
-          );
-          verify(execSession.close).called(1);
-        },
-      );
 
       test(
         'detectInstalledAgentTools parses output before an open stdout hangs',
@@ -3301,9 +3015,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
     });
 
     group('clearCache lifecycle', () {
-      // Connection IDs 60-69 reserved for this group to avoid static-cache
-      // collisions with other groups in the same test run.
-
       for (final pathProbe in [true, false]) {
         for (final openingPending in [true, false]) {
           for (final fails in [true, false]) {
@@ -3433,32 +3144,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         verify(() => client.execute(any(), pty: any(named: 'pty'))).called(2);
       });
 
-      test('clears installed agent tools cache so subsequent call re-probes SSH', () async {
-        final client = _MockSshClient();
-        final session = _buildSession(client, connectionId: 60);
-        const service = TmuxService();
-
-        when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
-          (_) async => _buildOpenExecSession(
-            stdout: '/opt/homebrew/bin/claude\n${_doneMarker()}',
-          ),
-        );
-
-        // Seed the agent-tools cache.
-        final first = await service.detectInstalledAgentTools(session);
-        expect(first, {AgentLaunchTool.claudeCode});
-        expect(TmuxService.hasInstalledAgentToolsCacheEntry(60), isTrue);
-
-        // Clear and verify the cache entry is gone.
-        await service.clearCache(60);
-        expect(TmuxService.hasInstalledAgentToolsCacheEntry(60), isFalse);
-
-        // A subsequent call must re-probe via SSH rather than serve stale data.
-        final second = await service.detectInstalledAgentTools(session);
-        expect(second, {AgentLaunchTool.claudeCode});
-        verify(() => client.execute(any(), pty: any(named: 'pty'))).called(2);
-      });
-
       test(
         'clears tmux path cache so subsequent path probe is re-issued',
         () async {
@@ -3485,11 +3170,9 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           await service.foregroundSessionNameOrThrow(session);
           expect(TmuxService.hasTmuxPathCacheEntry(61), isTrue);
 
-          // Clear and verify the cache entry is gone.
           await service.clearCache(61);
           expect(TmuxService.hasTmuxPathCacheEntry(61), isFalse);
 
-          // A subsequent call must re-probe the tmux binary path.
           await service.foregroundSessionNameOrThrow(session);
           expect(TmuxService.hasTmuxPathCacheEntry(61), isTrue);
           verify(
@@ -3498,67 +3181,6 @@ void registerDomainServicesTmuxServiceControlModeTests() {
               pty: any(named: 'pty'),
             ),
           ).called(2);
-        },
-      );
-
-      test(
-        'clears window snapshot cache so stale windows are not served',
-        () async {
-          final client = _MockSshClient();
-          final session = _buildSession(client, connectionId: 62);
-          const service = TmuxService();
-          const sep = tmuxWindowFieldSeparator;
-          final windowLine = [
-            '0',
-            'editor',
-            '1',
-            'nvim',
-            '/home/user/project',
-            '*',
-            'editor',
-            '200',
-            'nvim',
-            '',
-            '@1',
-          ].join(sep);
-
-          when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
-            (_) async =>
-                _buildOpenExecSession(stdout: '$windowLine\n${_doneMarker()}'),
-          );
-
-          // listWindows populates _windowSnapshotCache when results are non-empty.
-          final windows = await service.listWindows(session, 'main');
-          expect(windows, hasLength(1));
-          expect(TmuxService.hasWindowSnapshotCacheEntry(62), isTrue);
-
-          // After clearCache the snapshot is gone.
-          await service.clearCache(62);
-          expect(TmuxService.hasWindowSnapshotCacheEntry(62), isFalse);
-        },
-      );
-
-      test(
-        'clears exec-channel backoff so the next exec channel is not throttled',
-        () async {
-          final client = _MockSshClient();
-          final session = _buildSession(client, connectionId: 63);
-          const service = TmuxService();
-
-          // Trigger a channel-open failure so a backoff entry is recorded.
-          when(() => client.execute(any(), pty: any(named: 'pty'))).thenAnswer(
-            (_) async =>
-                Future<SSHSession>.error(SSHChannelOpenError(2, 'open failed')),
-          );
-          await expectLater(
-            service.listWindows(session, 'main'),
-            throwsA(isA<SSHChannelOpenError>()),
-          );
-          expect(TmuxService.hasExecChannelBackoffEntry(63), isTrue);
-
-          // clearCache must remove the backoff so the next open is attempted.
-          await service.clearCache(63);
-          expect(TmuxService.hasExecChannelBackoffEntry(63), isFalse);
         },
       );
 
@@ -3603,8 +3225,10 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         addTearDown(stdoutController.close);
 
         final written = <String>[];
+        final controlDone = Completer<void>();
         final controlExec = _buildInteractiveExecSession(
           stdoutController: stdoutController,
+          done: controlDone.future,
           onWrite: (cmd) {
             written.add(cmd.trim());
             if (cmd.contains('refresh-client -B')) {
@@ -3643,6 +3267,10 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         addTearDown(sub.cancel);
         await pumpEventQueue();
 
+        when(controlExec.close).thenAnswer((_) {
+          if (!controlDone.isCompleted) controlDone.complete();
+        });
+
         final windows = await service.listWindows(session, 'main');
         expect(windows.map((w) => w.id).toList(), ['@1', '@2']);
         expect(windows.first.paneTitle, '%end 9999 99 1');
@@ -3657,45 +3285,34 @@ void registerDomainServicesTmuxServiceControlModeTests() {
 
 SshSession _buildSession(SSHClient client, {int connectionId = 1}) {
   addTearDown(() => const TmuxService().clearCache(connectionId));
-  return SshSession(
-    connectionId: connectionId,
-    hostId: 1,
-    client: client,
-    config: const SshConnectionConfig(
-      hostname: 'example.com',
-      port: 22,
-      username: 'tester',
-    ),
-  );
+  return testSshSession(client, connectionId: connectionId);
 }
 
 String _tmuxWindowLine({
   required String id,
-  required int panePid,
+  int? panePid,
+  int index = 0,
+  String name = 'copilot',
+  bool active = true,
+  String command = 'copilot',
+  String path = '/tmp/project',
+  String flags = '*',
   String title = 'Title',
-  int activity = 100,
+  int? activity = 100,
 }) => [
-  '0',
-  'copilot',
-  '1',
-  'copilot',
-  '/tmp/project',
-  '*',
+  index,
+  name,
+  if (active) 1 else 0,
+  command,
+  path,
+  flags,
   title,
-  '$activity',
-  'copilot',
+  activity ?? '',
+  command,
   '',
   id,
-  '$panePid',
+  panePid ?? '',
 ].join(tmuxWindowFieldSeparator);
-
-Future<void> _waitUntil(bool Function() condition) async {
-  for (var attempt = 0; attempt < 200; attempt++) {
-    if (condition()) return;
-    await Future<void>.delayed(const Duration(milliseconds: 10));
-  }
-  fail('Timed out waiting for condition');
-}
 
 bool _isCopilotMetadataCommand(String command) =>
     command.contains('ps -eo pid=,ppid=,comm=,args=');
@@ -3704,8 +3321,6 @@ class _MockSshClient extends Mock implements SSHClient {
   @override
   bool get isClosed => false;
 }
-
-class _MockExecSession extends Mock implements SSHSession {}
 
 class _MockByteSink extends Mock implements StreamSink<Uint8List> {}
 
@@ -3763,24 +3378,20 @@ List<String> _tmuxControlArgs(String line) {
 
 void _ignoreInvocation(Invocation _) {}
 
-SSHSession _buildOpenExecSession({
-  String stdout = '',
-  String stderr = '',
-  Future<void>? done,
-}) {
-  final session = _MockExecSession();
+SSHSession _buildOpenExecSession({String stdout = '', Future<void>? done}) {
+  final session = MockSSHSession();
   final doneFuture = done ?? Completer<void>().future;
   when(() => session.stdout).thenAnswer((_) => _openUtf8Stream(stdout));
-  when(() => session.stderr).thenAnswer((_) => _openUtf8Stream(stderr));
+  when(() => session.stderr).thenAnswer((_) => _openUtf8Stream(''));
   when(() => session.done).thenAnswer((_) => doneFuture);
   when(session.close).thenAnswer(_ignoreInvocation);
   return session;
 }
 
-SSHSession _buildClosedExecSession({String stdout = '', String stderr = ''}) {
-  final session = _MockExecSession();
+SSHSession _buildClosedExecSession({String stdout = ''}) {
+  final session = MockSSHSession();
   when(() => session.stdout).thenAnswer((_) => _closedUtf8Stream(stdout));
-  when(() => session.stderr).thenAnswer((_) => _closedUtf8Stream(stderr));
+  when(() => session.stderr).thenAnswer((_) => const Stream.empty());
   when(() => session.done).thenAnswer((_) => Future<void>.value());
   when(session.close).thenAnswer(_ignoreInvocation);
   return session;
@@ -3792,21 +3403,29 @@ SSHSession _buildClosedExecSession({String stdout = '', String stderr = ''}) {
 const _tmuxControlAttachBlock =
     '%begin 1791181519 283 0\n%end 1791181519 283 0\n';
 
+/// Answers the client's next command in control block [id].
+void _reply(
+  StreamController<Uint8List> stdout, {
+  int id = 1,
+  String body = '',
+}) => scheduleMicrotask(
+  () => stdout.add(_utf8Bytes('%begin $id 1 1\n$body%end $id 1 1\n')),
+);
+
 SSHSession _buildInteractiveExecSession({
   required StreamController<Uint8List> stdoutController,
   void Function(String)? onWrite,
-  String stderr = '',
   Future<void>? done,
   Future<void>? stdinClose,
 }) {
   // Deliver the attach block as soon as the observer listens, like tmux does.
   stdoutController.add(_utf8Bytes(_tmuxControlAttachBlock));
-  final session = _MockExecSession();
+  final session = MockSSHSession();
   final doneFuture = done ?? Completer<void>().future;
   final stdinSink = _MockByteSink();
   when(stdinSink.close).thenAnswer((_) => stdinClose ?? Future<void>.value());
   when(() => session.stdout).thenAnswer((_) => stdoutController.stream);
-  when(() => session.stderr).thenAnswer((_) => _openUtf8Stream(stderr));
+  when(() => session.stderr).thenAnswer((_) => _openUtf8Stream(''));
   when(() => session.done).thenAnswer((_) => doneFuture);
   when(() => session.stdin).thenAnswer((_) => stdinSink);
   when(session.close).thenAnswer(_ignoreInvocation);

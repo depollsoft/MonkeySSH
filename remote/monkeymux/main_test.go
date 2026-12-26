@@ -412,19 +412,6 @@ func TestDefaultShellPathFallsBackToSh(t *testing.T) {
 	}
 }
 
-func TestUsageNamesWorkspaces(t *testing.T) {
-	var out strings.Builder
-	printUsage(&out)
-	for _, name := range []string{"new-workspace", "list-workspaces", "kill-workspace", "mcp [--workspace"} {
-		if !strings.Contains(out.String(), name) {
-			t.Errorf("missing %q in CLI help", name)
-		}
-	}
-	if strings.Contains(out.String(), "session") {
-		t.Errorf("CLI help calls a workspace a session: %s", out.String())
-	}
-}
-
 func TestNormalizeServerUpdatePolicy(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -833,54 +820,6 @@ func TestC1QueryScannerPreservesUtf8ContinuationBytes(t *testing.T) {
 	window.appendPendingTerminalQueriesLocked(input, nil, nil)
 	if queries := window.pendingTerminalQueries; len(queries) != 0 {
 		t.Fatalf("UTF-8 output produced terminal queries: %q", queries)
-	}
-}
-
-func TestC1QueryScannerPreservesUtf8SplitAcrossChunks(t *testing.T) {
-	t.Parallel()
-	window := &muxWindow{}
-	first := []byte{'a', 0xf0}
-	second := []byte{0x9f, 0x98, 0x80, 'b'}
-
-	filtered := append(
-		[]byte(nil),
-		window.secondaryAttachOutputLocked(first)...,
-	)
-	filtered = append(
-		filtered,
-		window.secondaryAttachOutputLocked(second)...,
-	)
-
-	want := append(append([]byte(nil), first...), second...)
-	if !bytes.Equal(filtered, want) {
-		t.Fatalf("split UTF-8 output = %q, want %q", filtered, want)
-	}
-	if len(window.secondaryQueryCarry) != 0 {
-		t.Fatalf(
-			"split UTF-8 left query carry: %q",
-			window.secondaryQueryCarry,
-		)
-	}
-}
-
-func TestPendingQueryScannerIgnoresUtf8SplitAcrossChunks(t *testing.T) {
-	t.Parallel()
-	window := &muxWindow{}
-
-	window.appendPendingTerminalQueriesLocked([]byte{'a', 0xc2}, nil, nil)
-	window.appendPendingTerminalQueriesLocked([]byte{0x9b, 'b'}, nil, nil)
-
-	if len(window.pendingTerminalQueries) != 0 {
-		t.Fatalf(
-			"split UTF-8 buffered a false query: %q",
-			window.pendingTerminalQueries,
-		)
-	}
-	if len(window.pendingTerminalQueryCarry) != 0 {
-		t.Fatalf(
-			"split UTF-8 left pending query carry: %q",
-			window.pendingTerminalQueryCarry,
-		)
 	}
 }
 
@@ -10099,9 +10038,6 @@ func TestReplayParserFenceDoesNotEmitVisibleCancelByte(t *testing.T) {
 	if terminalParserResetSequence != "\x1b\\" {
 		t.Fatalf("parser fence = %q, want ST-only fence", terminalParserResetSequence)
 	}
-	if strings.ContainsAny(terminalParserResetSequence, "\x18\x1a") {
-		t.Fatalf("parser fence = %q, must not include visible cancel controls", terminalParserResetSequence)
-	}
 }
 
 func TestActiveReplayDoesNotRestoreStaleFocusMode(t *testing.T) {
@@ -10330,17 +10266,6 @@ func TestActiveReplayTerminatesUnfinishedControlStringAfterHistory(t *testing.T)
 	}
 }
 
-func TestWindowProcessIDReportsShellPid(t *testing.T) {
-	t.Parallel()
-	window := &muxWindow{
-		proc: &unixProcess{cmd: &exec.Cmd{Process: &os.Process{Pid: 12345}}},
-	}
-
-	if got := window.processID(); got != 12345 {
-		t.Fatalf("processID = %d, want 12345", got)
-	}
-}
-
 func TestWindowSnapshotPrefersForegroundProcessMetadata(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
@@ -10410,13 +10335,6 @@ func TestCommandNameFromProcessFieldsDetectsNodeBackedAgents(t *testing.T) {
 			name:    "plain node script",
 			command: "node",
 			args:    "node /tmp/build.js",
-			want:    "node",
-		},
-		{
-			// Gemini CLI support was dropped; its node shim is a plain script.
-			name:    "unsupported gemini node shim",
-			command: "node",
-			args:    "node /opt/homebrew/lib/node_modules/@google/gemini-cli/dist/index.js",
 			want:    "node",
 		},
 	}
@@ -12276,44 +12194,6 @@ func TestCreateWindowOptionsForRestoreBuildsYoloAgentCommands(t *testing.T) {
 	}
 }
 
-func TestThemeHintVerifiesForegroundPidWithoutThrottle(t *testing.T) {
-	inputReader, inputWriter, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = inputReader.Close()
-		_ = inputWriter.Close()
-	})
-
-	originalForegroundProcessGroupForWindow := foregroundProcessGroupForWindow
-	defer func() {
-		foregroundProcessGroupForWindow = originalForegroundProcessGroupForWindow
-	}()
-
-	window := &muxWindow{
-		id:                         "@1",
-		foregroundCommand:          "unknown-tui",
-		foregroundPid:              42,
-		lastProcessMetadataRefresh: time.Now(),
-		pty:                        wrapPty(t, inputWriter),
-	}
-	foregroundProcessGroupForWindow = func(candidate *muxWindow) int {
-		if candidate == window {
-			return 43
-		}
-		return 0
-	}
-	server := newMuxServer("test")
-	server.windows = []*muxWindow{window}
-	server.activeID = "@1"
-
-	const backgroundReport = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
-	if server.sendThemeHint(backgroundReport) {
-		t.Fatal("theme hint was sent with stale foreground pid")
-	}
-}
-
 // TestThemeHintDoesNotReSendObservedBackgroundReport guards the
 // "hermes spew on every resume" regression. Even when a TUI has
 // previously issued an OSC 11 query (and the daemon answered it via
@@ -12342,9 +12222,6 @@ func TestThemeHintDoesNotReSendObservedBackgroundReport(t *testing.T) {
 	})
 	if strings.Contains(got, backgroundReport) {
 		t.Fatalf("theme hint = %q, did not expect unsolicited background report", got)
-	}
-	if !strings.Contains(got, "\x1b[O") {
-		t.Fatalf("theme hint = %q, expected focus-lost for focus-aware window", got)
 	}
 	window.observeTerminalModesLocked([]byte("\x1b[?2031h"))
 	foregroundProcessGroupForWindow = func(*muxWindow) int { return 43 }

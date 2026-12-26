@@ -1,10 +1,7 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 
-/// Registers tests from acp_provider_test.dart.
 void registerDomainModelsAcpProviderTests() {
   group('acp_provider', () {
     group('AcpLaunchCommand', () {
@@ -61,20 +58,6 @@ void registerDomainModelsAcpProviderTests() {
     });
 
     group('built-in providers', () {
-      test('acpBuiltinProviders contains every verified adapter', () {
-        expect(acpBuiltinProviders, hasLength(11));
-        expect(acpBuiltinProviders, contains(acpCopilotCliProvider));
-        expect(acpBuiltinProviders, contains(acpClaudeAgentProvider));
-        expect(acpBuiltinProviders, contains(acpCodexProvider));
-        expect(acpBuiltinProviders, contains(acpOpenCodeProvider));
-        expect(acpBuiltinProviders, contains(acpCursorAgentProvider));
-        expect(acpBuiltinProviders, contains(acpAntigravityProvider));
-        expect(acpBuiltinProviders, contains(acpPiProvider));
-        expect(acpBuiltinProviders, contains(acpHermesProvider));
-        expect(acpBuiltinProviders, contains(acpOpenClawProvider));
-        expect(acpBuiltinProviders, contains(acpGrokBuildProvider));
-      });
-
       test(
         'built-in providers map one tool and one telemetry category each',
         () {

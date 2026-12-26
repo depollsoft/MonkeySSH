@@ -10,6 +10,7 @@ import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:xterm/xterm.dart';
 
 import '../test/helpers/terminal_session_fixture.dart';
+import '../test/helpers/view_size.dart';
 
 Future<double> _waitForKeyboardInset(
   WidgetTester tester, {
@@ -63,8 +64,7 @@ void main() {
   testWidgets(
     'first long press keeps selection toolbar visible after keyboard input',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(430, 932));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await useSurfaceSize(tester, const Size(430, 932));
 
       final fixture = TerminalSessionFixture(hostId: 1, connectionId: 7);
       final session = fixture.session;
@@ -167,8 +167,7 @@ void main() {
   testWidgets('selection survives animated progress on selected line', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(430, 932));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await useSurfaceSize(tester, const Size(430, 932));
 
     final fixture = TerminalSessionFixture(
       hostId: 43,

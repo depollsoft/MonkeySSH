@@ -8,13 +8,11 @@ import 'package:monkeyssh/domain/services/remote_file_service.dart';
 
 import '../../helpers/mocks.dart';
 
-class _MockSftpFile extends Mock implements SftpFile {}
-
 void registerRemoteFileServiceCrashlyticsTests() {
   group('remote_file_service_crashlytics', () {
     const service = RemoteFileService();
     late MockSftpClient sftp;
-    late _MockSftpFile file;
+    late MockSftpFile file;
 
     setUpAll(() {
       registerFallbackValue(SftpFileOpenMode.read);
@@ -25,7 +23,7 @@ void registerRemoteFileServiceCrashlyticsTests() {
 
     setUp(() {
       sftp = MockSftpClient();
-      file = _MockSftpFile();
+      file = MockSftpFile();
       when(() => sftp.stat('/upload', followLink: false))
           .thenThrow(SftpStatusError(SftpStatusCode.noSuchFile, 'missing'));
       when(() => sftp.remove('/upload')).thenAnswer((_) async {});

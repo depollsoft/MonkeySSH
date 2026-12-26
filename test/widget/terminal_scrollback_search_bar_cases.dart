@@ -32,7 +32,6 @@ TerminalScrollbackSearchController _controller(Terminal terminal) =>
       typingDebounce: Duration.zero,
     );
 
-/// Registers tests from terminal_scrollback_search_bar_test.dart.
 void registerWidgetTerminalScrollbackSearchBarTests() {
   group('terminal_scrollback_search_bar', () {
     group('TerminalScrollbackSearchBar', () {
@@ -52,25 +51,69 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
 
       tearDown(() => search.dispose());
 
-      Future<void> pumpBar(WidgetTester tester, {ThemeData? theme}) async {
+      Future<void> pumpBar(
+        WidgetTester tester, {
+        ThemeData? theme,
+        TerminalScrollbackSearchController? controller,
+        MediaQueryData? media,
+      }) async {
         await tester.pumpWidget(
           MaterialApp(
             theme: theme ?? FluttyTheme.dark,
-            home: Scaffold(
-              body: Column(
-                children: [
-                  const Expanded(child: SizedBox.expand()),
-                  TerminalScrollbackSearchBar(
-                    controller: search,
-                    onClose: () => closes++,
-                    onRevealRow: revealed.add,
+            home: Builder(
+              builder: (context) => MediaQuery(
+                data: media ?? MediaQuery.of(context),
+                child: Scaffold(
+                  body: Column(
+                    children: [
+                      const Expanded(child: SizedBox.expand()),
+                      TerminalScrollbackSearchBar(
+                        controller: controller ?? search,
+                        onClose: () => closes++,
+                        onRevealRow: revealed.add,
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
             ),
           ),
         );
         await tester.pump();
+      }
+
+      /// Shows a bar below another field when [shown], and returns a callback
+      /// that shows or hides it.
+      Future<void Function({required bool shown})> pumpBarBelowField(
+        WidgetTester tester,
+        FocusNode other, {
+        required bool shown,
+      }) async {
+        var visible = shown;
+        late StateSetter setBarState;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: FluttyTheme.dark,
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) {
+                  setBarState = setState;
+                  return Column(
+                    children: [
+                      Expanded(child: TextField(focusNode: other)),
+                      if (visible)
+                        TerminalScrollbackSearchBar(
+                          controller: search,
+                          onClose: () {},
+                        ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        return ({required shown}) => setBarState(() => visible = shown);
       }
 
       testWidgets('counts matches and steps with buttons and keys', (
@@ -194,26 +237,7 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
             size: const Size(390, 600),
             textScaler: TextScaler.linear(scale),
           );
-          await tester.pumpWidget(
-            MaterialApp(
-              theme: FluttyTheme.dark,
-              home: MediaQuery(
-                data: media,
-                child: Scaffold(
-                  body: Column(
-                    children: [
-                      const Expanded(child: SizedBox.expand()),
-                      TerminalScrollbackSearchBar(
-                        controller: search,
-                        onClose: () {},
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          );
-          await tester.pump();
+          await pumpBar(tester, media: media);
           await tester.pump(const Duration(seconds: 1));
 
           // The query line fits its field, and the bar is as tall as the
@@ -245,29 +269,12 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
       }
 
       testWidgets('hands toolbar input over to a new search', (tester) async {
-        Widget bar(TerminalScrollbackSearchController controller) =>
-            MaterialApp(
-              theme: FluttyTheme.dark,
-              home: Scaffold(
-                body: Column(
-                  children: [
-                    const Expanded(child: SizedBox.expand()),
-                    TerminalScrollbackSearchBar(
-                      controller: controller,
-                      onClose: () {},
-                    ),
-                  ],
-                ),
-              ),
-            );
-        await tester.pumpWidget(bar(search));
-        await tester.pump();
+        await pumpBar(tester);
         expect(search.fieldInput.hasFocus, isTrue);
 
         final next = _controller(terminal);
         addTearDown(next.dispose);
-        await tester.pumpWidget(bar(next));
-        await tester.pump();
+        await pumpBar(tester, controller: next);
         expect(search.fieldInput.hasFocus, isFalse);
         expect(next.fieldInput.hasFocus, isTrue);
         next.fieldInput.insertText('beta');
@@ -347,35 +354,12 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
       testWidgets('takes focus even when another field had it', (tester) async {
         final other = FocusNode();
         addTearDown(other.dispose);
-        var open = false;
-        late StateSetter setOuterState;
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.dark,
-            home: Scaffold(
-              body: StatefulBuilder(
-                builder: (context, setState) {
-                  setOuterState = setState;
-                  return Column(
-                    children: [
-                      Expanded(child: TextField(focusNode: other)),
-                      if (open)
-                        TerminalScrollbackSearchBar(
-                          controller: search,
-                          onClose: () {},
-                        ),
-                    ],
-                  );
-                },
-              ),
-            ),
-          ),
-        );
+        final setShown = await pumpBarBelowField(tester, other, shown: false);
         other.requestFocus();
         await tester.pump();
         expect(other.hasFocus, isTrue);
 
-        setOuterState(() => open = true);
+        setShown(shown: true);
         await tester.pump();
         await tester.pump();
 
@@ -399,40 +383,17 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
       ) async {
         final other = FocusNode();
         addTearDown(other.dispose);
-        var shown = true;
-        late StateSetter setOuterState;
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: FluttyTheme.dark,
-            home: Scaffold(
-              body: StatefulBuilder(
-                builder: (context, setState) {
-                  setOuterState = setState;
-                  return Column(
-                    children: [
-                      Expanded(child: TextField(focusNode: other)),
-                      if (shown)
-                        TerminalScrollbackSearchBar(
-                          controller: search,
-                          onClose: () {},
-                        ),
-                    ],
-                  );
-                },
-              ),
-            ),
-          ),
-        );
+        final setShown = await pumpBarBelowField(tester, other, shown: true);
         await tester.pump();
         expect(other.hasFocus, isFalse);
 
         // Hidden behind a native chat, then shown again with the terminal
         // (here the other field) focused.
-        setOuterState(() => shown = false);
+        setShown(shown: false);
         await tester.pump();
         other.requestFocus();
         await tester.pump();
-        setOuterState(() => shown = true);
+        setShown(shown: true);
         await tester.pump();
         await tester.pump();
 
@@ -564,6 +525,32 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
     });
 
     group('find bar clearance', () {
+      Future<ScrollController> pumpView(
+        WidgetTester tester,
+        Terminal terminal,
+      ) async {
+        final controller = ScrollController();
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 400,
+                height: 300,
+                child: MonkeyTerminalView(
+                  terminal,
+                  scrollController: controller,
+                  hardwareKeyboardOnly: true,
+                  bottomScrollClearance: 60,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        return controller;
+      }
+
       test('leaves out space the terminal view already keeps free', () {
         const media = MediaQueryData(padding: EdgeInsets.only(bottom: 34));
         expect(terminalSearchBarObscuredHeight(media), 94);
@@ -576,25 +563,7 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
         (tester) async {
           final out = <String>[];
           final terminal = Terminal()..onOutput = out.add;
-          final controller = ScrollController();
-          addTearDown(controller.dispose);
-          await tester.pumpWidget(
-            MaterialApp(
-              home: Scaffold(
-                body: SizedBox(
-                  width: 400,
-                  height: 300,
-                  child: MonkeyTerminalView(
-                    terminal,
-                    scrollController: controller,
-                    hardwareKeyboardOnly: true,
-                    bottomScrollClearance: 60,
-                  ),
-                ),
-              ),
-            ),
-          );
-          await tester.pump();
+          final controller = await pumpView(tester, terminal);
           terminal.write('\x1b[?1049h');
           for (var row = 0; row < 40; row++) {
             terminal.write('tui row $row\r\n');
@@ -618,25 +587,7 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
       testWidgets('the alternate screen gets none, so a full-screen program keeps its top '
           'rows in view', (tester) async {
         final terminal = Terminal();
-        final controller = ScrollController();
-        addTearDown(controller.dispose);
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: SizedBox(
-                width: 400,
-                height: 300,
-                child: MonkeyTerminalView(
-                  terminal,
-                  scrollController: controller,
-                  hardwareKeyboardOnly: true,
-                  bottomScrollClearance: 60,
-                ),
-              ),
-            ),
-          ),
-        );
-        await tester.pump();
+        final controller = await pumpView(tester, terminal);
         // A fresh main screen has no scrollback, so it has as many rows as
         // the alternate screen: the switch below keeps the row count.
         final rows = terminal.buffer.lines.length;
@@ -661,39 +612,53 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
     });
 
     group('TerminalScrollbackSearchOverlay', () {
-      testWidgets('scrolls the terminal to an off-screen match', (
-        tester,
-      ) async {
-        final terminal = Terminal()..resize(40, 10);
-        for (var row = 0; row < 200; row++) {
-          terminal.write(row == 4 ? 'needle\r\n' : 'line $row\r\n');
-        }
+      /// Shows [terminal] with find open over it. With [media], the view keeps
+      /// free the space that the bar covers.
+      Future<
+        ({
+          TerminalScrollbackSearchController search,
+          ScrollController scroll,
+          MonkeyTerminalViewState view,
+        })
+      >
+      pumpOverlay(
+        WidgetTester tester,
+        Terminal terminal, {
+        MediaQueryData? media,
+      }) async {
         final search = _controller(terminal);
         addTearDown(search.dispose);
-        final scrollController = ScrollController();
-        addTearDown(scrollController.dispose);
+        final scroll = ScrollController();
+        addTearDown(scroll.dispose);
         final viewKey = GlobalKey<MonkeyTerminalViewState>();
-
         await tester.pumpWidget(
           MaterialApp(
             theme: FluttyTheme.dark,
-            home: Scaffold(
-              body: SizedBox(
-                width: 400,
-                height: 300,
-                child: TerminalScrollbackSearchOverlay(
-                  search: search,
-                  scrollController: scrollController,
-                  lineHeight: () =>
-                      viewKey.currentState?.renderTerminal.lineHeight ?? 0,
-                  onClose: () {},
-                  child: MonkeyTerminalView(
-                    terminal,
-                    key: viewKey,
-                    scrollController: scrollController,
-                    autoResize: false,
-                    hardwareKeyboardOnly: true,
-                    searchHits: search,
+            home: Builder(
+              builder: (context) => MediaQuery(
+                data: media ?? MediaQuery.of(context),
+                child: Scaffold(
+                  body: SizedBox(
+                    width: 400,
+                    height: 300,
+                    child: TerminalScrollbackSearchOverlay(
+                      search: search,
+                      scrollController: scroll,
+                      lineHeight: () =>
+                          viewKey.currentState?.renderTerminal.lineHeight ?? 0,
+                      onClose: () {},
+                      child: MonkeyTerminalView(
+                        terminal,
+                        key: viewKey,
+                        scrollController: scroll,
+                        autoResize: false,
+                        hardwareKeyboardOnly: true,
+                        searchHits: search,
+                        bottomScrollClearance: media == null
+                            ? 0
+                            : terminalSearchBarObscuredHeight(media),
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -701,6 +666,18 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
           ),
         );
         await tester.pump();
+        return (search: search, scroll: scroll, view: viewKey.currentState!);
+      }
+
+      testWidgets('scrolls the terminal to an off-screen match', (
+        tester,
+      ) async {
+        final terminal = Terminal()..resize(40, 10);
+        for (var row = 0; row < 200; row++) {
+          terminal.write(row == 4 ? 'needle\r\n' : 'line $row\r\n');
+        }
+        final overlay = await pumpOverlay(tester, terminal);
+        final scrollController = overlay.scroll;
         final bottom = scrollController.position.maxScrollExtent;
         expect(scrollController.offset, bottom);
 
@@ -708,8 +685,8 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
         await _settle(tester);
         await tester.pumpAndSettle();
 
-        final lineHeight = viewKey.currentState!.renderTerminal.lineHeight;
-        expect(search.currentMatchRow, 4);
+        final lineHeight = overlay.view.renderTerminal.lineHeight;
+        expect(overlay.search.currentMatchRow, 4);
         expect(scrollController.offset, lessThanOrEqualTo(4 * lineHeight));
         expect(scrollController.offset, lessThan(bottom));
       });
@@ -723,55 +700,19 @@ void registerWidgetTerminalScrollbackSearchBarTests() {
               terminal.write('line $row\r\n');
             }
             terminal.write('the needle is here');
-            final search = _controller(terminal);
-            addTearDown(search.dispose);
-            final scrollController = ScrollController();
-            addTearDown(scrollController.dispose);
-            final viewKey = GlobalKey<MonkeyTerminalViewState>();
             final media = const MediaQueryData(size: Size(400, 300))
                 .copyWith(padding: EdgeInsets.only(bottom: bottomPadding));
             final clearance = terminalSearchBarObscuredHeight(media);
 
-            await tester.pumpWidget(
-              MaterialApp(
-                theme: FluttyTheme.dark,
-                home: MediaQuery(
-                  data: media,
-                  child: Scaffold(
-                    body: SizedBox(
-                      width: 400,
-                      height: 300,
-                      child: TerminalScrollbackSearchOverlay(
-                        search: search,
-                        scrollController: scrollController,
-                        lineHeight: () =>
-                            viewKey.currentState?.renderTerminal.lineHeight ??
-                            0,
-                        onClose: () {},
-                        child: MonkeyTerminalView(
-                          terminal,
-                          key: viewKey,
-                          scrollController: scrollController,
-                          autoResize: false,
-                          hardwareKeyboardOnly: true,
-                          searchHits: search,
-                          bottomScrollClearance: clearance,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            );
-            await tester.pump();
+            final overlay = await pumpOverlay(tester, terminal, media: media);
 
             await tester.enterText(find.byKey(_field), 'needle');
             await _settle(tester);
             await tester.pumpAndSettle();
 
-            final lineHeight = viewKey.currentState!.renderTerminal.lineHeight;
-            final row = search.currentMatchRow!;
-            final position = scrollController.position;
+            final lineHeight = overlay.view.renderTerminal.lineHeight;
+            final row = overlay.search.currentMatchRow!;
+            final position = overlay.scroll.position;
             final rowBottom = (row + 1) * lineHeight;
             expect(
               rowBottom,

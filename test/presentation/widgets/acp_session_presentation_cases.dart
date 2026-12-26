@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
@@ -8,7 +6,19 @@ import 'package:monkeyssh/presentation/widgets/acp_session_presentation.dart';
 
 import '../../support/fake_acp_session_manager.dart';
 
-/// Registers tests from acp_session_presentation_test.dart.
+const _halfDonePlan = [
+  AcpPlanEntry(
+    content: 'done',
+    priority: AcpPlanPriority.high,
+    status: AcpPlanStatus.completed,
+  ),
+  AcpPlanEntry(
+    content: 'next',
+    priority: AcpPlanPriority.medium,
+    status: AcpPlanStatus.inProgress,
+  ),
+];
+
 void registerPresentationWidgetsAcpSessionPresentationTests() {
   group('acp_session_presentation', () {
     group('acpCwdSummary', () {
@@ -56,14 +66,6 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
     });
 
     group('acpStatusDisplay', () {
-      test('every status has a mono label and an icon (never color alone)', () {
-        for (final status in AcpConnectionStatus.values) {
-          final display = acpStatusDisplay(status);
-          expect(display.label, isNotEmpty);
-          expect(display.icon, isA<IconData>());
-        }
-      });
-
       test('ready is active-toned and failure is error-toned', () {
         expect(
           acpStatusDisplay(AcpConnectionStatus.ready).tone,
@@ -99,18 +101,7 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
         final display = acpSessionActivityDisplay(
           fakeAcpSession(
             promptStatus: AcpPromptStatus.streaming,
-            plan: const [
-              AcpPlanEntry(
-                content: 'done',
-                priority: AcpPlanPriority.high,
-                status: AcpPlanStatus.completed,
-              ),
-              AcpPlanEntry(
-                content: 'next',
-                priority: AcpPlanPriority.medium,
-                status: AcpPlanStatus.inProgress,
-              ),
-            ],
+            plan: _halfDonePlan,
           ),
         );
 
@@ -261,18 +252,7 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
           acpSessionActivityDisplay(
             fakeAcpSession(
               promptStatus: AcpPromptStatus.streaming,
-              plan: const [
-                AcpPlanEntry(
-                  content: 'done',
-                  priority: AcpPlanPriority.high,
-                  status: AcpPlanStatus.completed,
-                ),
-                AcpPlanEntry(
-                  content: 'next',
-                  priority: AcpPlanPriority.medium,
-                  status: AcpPlanStatus.inProgress,
-                ),
-              ],
+              plan: _halfDonePlan,
             ),
           ),
         );

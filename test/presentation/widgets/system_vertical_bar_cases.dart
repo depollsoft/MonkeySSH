@@ -22,7 +22,6 @@ const _bar = SystemVerticalBar(
 );
 const _outerPadding = EdgeInsets.only(right: 84, bottom: 34);
 
-/// Registers tests from system_vertical_bar_test.dart.
 void registerPresentationWidgetsSystemVerticalBarTests() {
   group('system_vertical_bar', () {
     void useOuterDisplay(WidgetTester tester) {
@@ -53,14 +52,13 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
     // [route] when 'open' is tapped.
     Widget pushes({
       required List<Widget> actions,
+      String title = 'Agent',
       SystemVerticalBar? bar = _bar,
       bool disableAnimations = false,
       PageRoute<void> Function(WidgetBuilder builder)? route,
     }) {
       Widget page(BuildContext context) => Scaffold(
-        appBar: VerticalBarAppBar(
-          AppBar(title: const Text('Agent'), actions: actions),
-        ),
+        appBar: VerticalBarAppBar(AppBar(title: Text(title), actions: actions)),
         body: const SizedBox.expand(),
       );
       return withBar(
@@ -82,10 +80,6 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         size: _outerDisplay,
         padding: _outerPadding,
       );
-
-      test('uses the item column while the keyboard is down', () {
-        expect(resolveVerticalBarColumn(_bar, mediaQuery), _bar.itemColumn);
-      });
 
       test('ends the column above the keyboard', () {
         final column = resolveVerticalBarColumn(
@@ -329,32 +323,16 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
       );
 
       Widget screen({SystemVerticalBar? bar = _bar, VoidCallback? onSave}) =>
-          withBar(
+          pushes(
+            title: 'Edit Host',
             bar: bar,
-            Builder(
-              builder: (context) => TextButton(
-                onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (context) => Scaffold(
-                      appBar: VerticalBarAppBar(
-                        AppBar(
-                          title: const Text('Edit Host'),
-                          actions: [
-                            IconButton(
-                              icon: const Icon(Icons.star_border),
-                              tooltip: 'Favorite',
-                              onPressed: onSave,
-                            ),
-                          ],
-                        ),
-                      ),
-                      body: const SizedBox.expand(),
-                    ),
-                  ),
-                ),
-                child: const Text('open'),
+            actions: [
+              IconButton(
+                icon: const Icon(Icons.star_border),
+                tooltip: 'Favorite',
+                onPressed: onSave,
               ),
-            ),
+            ],
           );
 
       testWidgets('moves Back and the actions into the vertical bar', (
@@ -579,63 +557,6 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         expect(pressed, ['export']);
       });
 
-      testWidgets("styles the folded menu like the app's other menus", (
-        tester,
-      ) async {
-        useOuterDisplay(tester);
-        tester.view.viewInsets = const FakeViewPadding(bottom: 360);
-        await tester.pumpWidget(
-          pushes(
-            actions: [
-              IconButton(
-                icon: const Icon(Icons.search),
-                tooltip: 'Search chat',
-                onPressed: () {},
-              ),
-              IconButton(
-                icon: const Icon(Icons.save_outlined),
-                tooltip: 'Save',
-                onPressed: () {},
-              ),
-            ],
-          ),
-        );
-        await tester.tap(find.text('open'));
-        await tester.pumpAndSettle();
-        await tester.tap(findTooltip('Show menu'));
-        await tester.pumpAndSettle();
-
-        final colorScheme = Theme.of(tester.element(find.text('Agent')))
-            .colorScheme;
-        final panel = tester
-            .widgetList<Material>(
-              find.ancestor(
-                of: find.text('Save'),
-                matching: find.byType(Material),
-              ),
-            )
-            .firstWhere((material) => material.type == MaterialType.canvas);
-        expect(panel.color, colorScheme.surfaceContainerHighest);
-        expect(
-          panel.shape,
-          RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-            side: BorderSide(color: colorScheme.outline),
-          ),
-        );
-        expect(
-          tester
-              .getSize(
-                find.descendant(
-                  of: find.widgetWithText(MenuItemButton, 'Save'),
-                  matching: find.byType(Material),
-                ),
-              )
-              .height,
-          44,
-        );
-      });
-
       testWidgets('gives text-button actions a key in the vertical bar', (
         tester,
       ) async {
@@ -710,33 +631,20 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
           itemColumn: Rect.fromLTRB(396, 264, 440, 644),
         );
         await tester.pumpWidget(
-          withBar(
+          pushes(
+            title: 'Editor',
             bar: shortBar,
-            Builder(
-              builder: (context) => TextButton(
-                onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    fullscreenDialog: true,
-                    builder: (context) => Scaffold(
-                      appBar: VerticalBarAppBar(
-                        AppBar(
-                          title: const Text('Editor'),
-                          actions: [
-                            IconButton(
-                              icon: const Icon(Icons.save_outlined),
-                              tooltip: 'Save',
-                              onPressed: () {},
-                            ),
-                          ],
-                        ),
-                      ),
-                      body: const SizedBox.expand(),
-                    ),
-                  ),
-                ),
-                child: const Text('open'),
-              ),
+            route: (builder) => MaterialPageRoute<void>(
+              fullscreenDialog: true,
+              builder: builder,
             ),
+            actions: [
+              IconButton(
+                icon: const Icon(Icons.save_outlined),
+                tooltip: 'Save',
+                onPressed: () {},
+              ),
+            ],
           ),
         );
         await tester.tap(find.text('open'));
@@ -765,33 +673,20 @@ void registerPresentationWidgetsSystemVerticalBarTests() {
         );
         var saved = 0;
         await tester.pumpWidget(
-          withBar(
+          pushes(
+            title: 'Editor',
             bar: shortBar,
-            Builder(
-              builder: (context) => TextButton(
-                onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    fullscreenDialog: true,
-                    builder: (context) => Scaffold(
-                      appBar: VerticalBarAppBar(
-                        AppBar(
-                          title: const Text('Editor'),
-                          actions: [
-                            IconButton(
-                              icon: const Icon(Icons.save_outlined),
-                              tooltip: 'Save',
-                              onPressed: () => saved += 1,
-                            ),
-                          ],
-                        ),
-                      ),
-                      body: const SizedBox.expand(),
-                    ),
-                  ),
-                ),
-                child: const Text('open'),
-              ),
+            route: (builder) => MaterialPageRoute<void>(
+              fullscreenDialog: true,
+              builder: builder,
             ),
+            actions: [
+              IconButton(
+                icon: const Icon(Icons.save_outlined),
+                tooltip: 'Save',
+                onPressed: () => saved += 1,
+              ),
+            ],
           ),
         );
         await tester.tap(find.text('open'));

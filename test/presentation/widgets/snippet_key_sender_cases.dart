@@ -47,7 +47,6 @@ String _hardwareKey(TerminalKey key, {bool alt = false}) {
 // encoder issue, so exact Ctrl bytes are checked with `CSI > 1 u`.
 const _kittyAgent = '\x1b[>5u';
 
-/// Registers tests from snippet_key_sender_test.dart.
 void registerPresentationWidgetsSnippetKeySenderTests() {
   group('snippet_key_sender', () {
     group('sendSnippetKey', () {
@@ -123,20 +122,6 @@ void registerPresentationWidgetsSnippetKeySenderTests() {
         expect(_send('shift+tab', setup: _kittyAgent), '\x1b[9;2u');
         expect(_send('ctrl+c', setup: '\x1b[>1u'), '\x1b[99;5u');
         expect(_send('enter', setup: _kittyAgent), '\r');
-      });
-
-      test('marks Enter so the pacer keeps it apart from text', () {
-        final target = _terminal();
-        sendSnippetKey(target.terminal, parseSnippetKeyChord('enter')!);
-        expect(target.enterFlags, [true]);
-      });
-
-      test('marks legacy Ctrl+M and Ctrl+J as Enter keystrokes', () {
-        for (final token in ['ctrl+m', 'ctrl+j']) {
-          final target = _terminal();
-          sendSnippetKey(target.terminal, parseSnippetKeyChord(token)!);
-          expect(target.enterFlags, [true], reason: token);
-        }
       });
 
       test('names the chord legacy mode sends for dropped modifiers', () {

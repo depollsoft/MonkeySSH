@@ -1,5 +1,3 @@
-// ignore_for_file: public_member_api_docs
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/app_link_handler.dart';
@@ -12,19 +10,13 @@ import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/services/acp_recent_sessions_service.dart';
-import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/presentation/widgets/app_link_preset_sheet.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/recording_diagnostics_logger.dart';
+import '../helpers/test_fixtures.dart';
 
 class _MockRecentSessions extends Mock implements AcpRecentSessionsService {}
-
-class _MockPresetService extends Mock implements AgentLaunchPresetService {}
-
-class _MockCliPreferences extends Mock
-    implements HostCliLaunchPreferencesService {}
 
 class _RecordingEffects implements AppLinkEffects {
   final terminals = <String>[];
@@ -64,26 +56,13 @@ Host _host({
   String username = 'deploy',
   int port = 22,
   int? autoConnectSnippetId,
-}) => Host(
+}) => testHost(
   id: id,
   label: label,
   hostname: hostname,
   username: username,
   port: port,
-  isFavorite: false,
-  autoConnectRequiresConfirmation: false,
-  autoForwardPorts: false,
   autoConnectSnippetId: autoConnectSnippetId,
-  createdAt: DateTime(2026),
-  updatedAt: DateTime(2026),
-  sortOrder: 0,
-  notifyAgentAttention: true,
-  notifyAgentFinished: true,
-  notifyWindowAlerts: true,
-  notifyShellNotifications: true,
-  pushWhenClosed: true,
-  agentHandoff: false,
-  agentOrchestrator: false,
 );
 
 AcpRecentSessionRef _chat({
@@ -100,13 +79,12 @@ AcpRecentSessionRef _chat({
   lastActivityAt: DateTime(2026),
 );
 
-/// Registers tests from app_link_handler_test.dart.
 void registerAppAppLinkHandlerTests() {
   group('app_link_handler', () {
     late MockHostRepository hosts;
     late _MockRecentSessions recentSessions;
-    late _MockPresetService presets;
-    late _MockCliPreferences cliPreferences;
+    late MockAgentLaunchPresetService presets;
+    late MockHostCliLaunchPreferencesService cliPreferences;
     late MockMonetizationService monetization;
     late _RecordingEffects effects;
     late RecordingDiagnosticsLogger diagnostics;
@@ -122,8 +100,8 @@ void registerAppAppLinkHandlerTests() {
       when(() => monetization.canUseFeature(any()))
           .thenAnswer((_) async => true);
       recentSessions = _MockRecentSessions();
-      presets = _MockPresetService();
-      cliPreferences = _MockCliPreferences();
+      presets = MockAgentLaunchPresetService();
+      cliPreferences = MockHostCliLaunchPreferencesService();
       effects = _RecordingEffects();
       diagnostics = RecordingDiagnosticsLogger();
       handler = AppLinkHandler(

@@ -99,7 +99,7 @@ class FastfileHarness
 
   def method_missing(name, *args)
     return instance_exec(*args, &@lanes.fetch(name)) if @lanes.key?(name)
-    return @calls << [name, args.first] if %i[pilot match deliver update_code_signing_settings build_app].include?(name)
+    return @calls << [name, args.first] if %i[pilot match deliver update_code_signing_settings build_app build_mac_app].include?(name)
 
     super
   end
@@ -107,7 +107,22 @@ class FastfileHarness
   def respond_to_missing?(name, *) = @lanes.key?(name) || super
 end
 
+module MethodStubs
+  private
+
+  def with_stub(object, name, value)
+    original = object.method(name)
+    replacement = value.is_a?(Proc) ? value : proc { |*| value }
+    object.define_singleton_method(name) { |*args, **kwargs| replacement.call(*args, **kwargs) }
+    yield
+  ensure
+    object.define_singleton_method(name, original)
+  end
+end
+
 class FastfileDeliveryTest < Minitest::Test
+  include MethodStubs
+
   def setup
     @harness = FastfileHarness.new
     @env = ENV.to_h
@@ -373,15 +388,6 @@ class FastfileDeliveryTest < Minitest::Test
 
   private
 
-  def with_stub(object, name, value)
-    original = object.method(name)
-    replacement = value.is_a?(Proc) ? value : proc { |*| value }
-    object.define_singleton_method(name) { |*args, **kwargs| replacement.call(*args, **kwargs) }
-    yield
-  ensure
-    object.define_singleton_method(name, original)
-  end
-
   def with_followup(version: '1.2.3')
     Dir.mktmpdir do |dir|
       path = File.join(dir, 'metadata.json')
@@ -456,9 +462,7 @@ module UI
   def self.important(*) = nil
 end
 
-class MacosFastfileHarness
-  attr_reader :lanes, :calls
-
+class MacosFastfileHarness < FastfileHarness
   def initialize
     @lanes = {}
     @calls = []
@@ -468,25 +472,11 @@ class MacosFastfileHarness
     @lanes[:check_match_persistence] = proc {}
     @lanes[:resolved_pkg_path] = proc { |options| options.fetch(:pkg_path) }
   end
-
-  def default_platform(*) = nil
-  def desc(*) = nil
-  def before_all(*) = nil
-  def platform(*) = yield
-  def lane(name, &block) = @lanes[name] = block
-  alias private_lane lane
-
-  def method_missing(name, *args)
-    return instance_exec(*args, &@lanes.fetch(name)) if @lanes.key?(name)
-    return @calls << [name, args.first] if %i[pilot match deliver update_code_signing_settings build_mac_app].include?(name)
-
-    super
-  end
-
-  def respond_to_missing?(name, *) = @lanes.key?(name) || super
 end
 
 class MacosFastfileDeliveryTest < Minitest::Test
+  include MethodStubs
+
   def setup
     @env = ENV.to_h
     @harness = MacosFastfileHarness.new
@@ -565,18 +555,14 @@ class MacosFastfileDeliveryTest < Minitest::Test
       )))
       watched = nil
       processed = Struct.new(:app_version, :version).new('1.2.3', '456')
-      original_find = Spaceship::ConnectAPI::App.method(:find)
-      original_wait = FastlaneCore::BuildWatcher.method(:wait_for_build_processing_to_be_complete)
-      Spaceship::ConnectAPI::App.define_singleton_method(:find) { |*| Struct.new(:id).new('app-id') }
-      FastlaneCore::BuildWatcher.define_singleton_method(:wait_for_build_processing_to_be_complete) do |**kwargs|
+      watch = lambda do |**kwargs|
         watched = kwargs
         processed
       end
-      begin
-        @harness.finish_testflight(scheme: 'Private', metadata_path: followup)
-      ensure
-        Spaceship::ConnectAPI::App.define_singleton_method(:find, original_find)
-        FastlaneCore::BuildWatcher.define_singleton_method(:wait_for_build_processing_to_be_complete, original_wait)
+      with_stub(Spaceship::ConnectAPI::App, :find, Struct.new(:id).new('app-id')) do
+        with_stub(FastlaneCore::BuildWatcher, :wait_for_build_processing_to_be_complete, watch) do
+          @harness.finish_testflight(scheme: 'Private', metadata_path: followup)
+        end
       end
 
       assert_equal 'MAC_OS', watched[:platform]
@@ -623,12 +609,8 @@ class MacosFastfileDeliveryTest < Minitest::Test
       Object.new
     end
 
-    original_app_find = Spaceship::ConnectAPI::App.method(:find)
-    Spaceship::ConnectAPI::App.define_singleton_method(:find) { |_| app }
-    begin
+    with_stub(Spaceship::ConnectAPI::App, :find, app) do
       @harness.release(scheme: 'Production', pkg_path: '/tmp/MonkeySSH.pkg', skip_metadata: 'false')
-    ensure
-      Spaceship::ConnectAPI::App.define_singleton_method(:find, original_app_find)
     end
 
     refute_empty updated_copyright['copyright']
@@ -686,12 +668,8 @@ class MacosFastfileDeliveryTest < Minitest::Test
     app.define_singleton_method(:get_edit_app_store_version) { |platform:| version }
     app.define_singleton_method(:get_live_app_store_version) { |platform:, includes:| nil }
 
-    original_app_find = Spaceship::ConnectAPI::App.method(:find)
-    Spaceship::ConnectAPI::App.define_singleton_method(:find) { |_| app }
-    begin
+    with_stub(Spaceship::ConnectAPI::App, :find, app) do
       @harness.release(scheme: 'Production', pkg_path: '/tmp/MonkeySSH.pkg', skip_metadata: skip_metadata)
-    ensure
-      Spaceship::ConnectAPI::App.define_singleton_method(:find, original_app_find)
     end
 
     @harness.calls.reverse.find { |name, _| name == :deliver }.last
@@ -707,18 +685,12 @@ class MacosFastfileDeliveryTest < Minitest::Test
       end
     end.new('asc-app-id', [])
 
-    original_bundle_find = Spaceship::ConnectAPI::BundleId.method(:find)
-    original_app_find = Spaceship::ConnectAPI::App.method(:find)
-    original_post_version = Spaceship::ConnectAPI.method(:post_app_store_version)
-    Spaceship::ConnectAPI::BundleId.define_singleton_method(:find) { |_| Object.new }
-    Spaceship::ConnectAPI::App.define_singleton_method(:find) { |_| app }
-    Spaceship::ConnectAPI.define_singleton_method(:post_app_store_version) { |**kwargs| created << kwargs }
-    begin
-      @harness.regenerate_profiles(scheme: 'Private')
-    ensure
-      Spaceship::ConnectAPI::BundleId.define_singleton_method(:find, original_bundle_find)
-      Spaceship::ConnectAPI::App.define_singleton_method(:find, original_app_find)
-      Spaceship::ConnectAPI.define_singleton_method(:post_app_store_version, original_post_version)
+    with_stub(Spaceship::ConnectAPI::BundleId, :find, Object.new) do
+      with_stub(Spaceship::ConnectAPI::App, :find, app) do
+        with_stub(Spaceship::ConnectAPI, :post_app_store_version, ->(**kwargs) { created << kwargs }) do
+          @harness.regenerate_profiles(scheme: 'Private')
+        end
+      end
     end
 
     assert_equal 1, created.length

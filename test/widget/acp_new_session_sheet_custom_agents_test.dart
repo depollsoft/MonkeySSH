@@ -1,12 +1,10 @@
-// ignore_for_file: public_member_api_docs, avoid_redundant_argument_values
+// ignore_for_file: avoid_redundant_argument_values
 
 import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mocktail/mocktail.dart';
-import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
@@ -17,26 +15,22 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
-import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_custom_provider_host_service.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_launcher.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
-import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_custom_agent_launch.dart';
-import 'package:monkeyssh/presentation/widgets/acp_new_session_sheet.dart';
 
 import '../helpers/mocks.dart';
+import '../helpers/tap_visible.dart';
 import '../helpers/test_fixtures.dart';
+import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_agent_worktree.dart';
-import '../support/memory_settings_service.dart';
+import '../support/new_session_sheet.dart';
 
 class _FakeHostService extends AcpCustomProviderHostService {
   _FakeHostService({this.unset = const <String>[], this.listing});
@@ -116,23 +110,6 @@ class _ResumingManager extends FakeAcpSessionManager {
   }
 }
 
-/// Records the prompts a started session is sent.
-class _PromptingManager extends _ResumingManager {
-  final prompts = <List<AcpContentBlock>>[];
-
-  @override
-  Future<AcpPromptResult> prompt(
-    AcpSessionKey key,
-    List<AcpContentBlock> content, {
-    void Function(String localMessageId)? onQueued,
-  }) async {
-    prompts.add(content);
-    return const AcpPromptResult(stopReason: AcpStopReason.endTurn);
-  }
-}
-
-Host _host() => testHost();
-
 AcpCustomProviderDefinition _goose({
   AcpCustomProviderCwdPolicy cwdPolicy =
       AcpCustomProviderCwdPolicy.chosenDirectory,
@@ -157,77 +134,32 @@ Future<void> _pumpSheet(
   AgentLaunchPreset? preset,
   AgentWorktreeLauncher? worktreeLauncher,
 }) async {
-  tester.view.physicalSize = const Size(800, 1400);
-  tester.view.devicePixelRatio = 1;
-  addTearDown(tester.view.resetPhysicalSize);
-  addTearDown(tester.view.resetDevicePixelRatio);
-  final ssh = MockSshService();
-  final session = SshSession(
-    connectionId: 7,
-    hostId: 1,
-    client: MockSshClient(),
-    config: const SshConnectionConfig(
+  useViewSize(tester, const Size(800, 1400));
+  await openNewSessionSheet(
+    tester,
+    manager,
+    initialProviderId: 'goose',
+    initialWorkingDirectory: '/repo',
+    providers: providers,
+    preset: preset,
+    worktreeLauncher: worktreeLauncher,
+    activeSession: testSshSession(
+      MockSshClient(),
+      connectionId: 7,
       hostname: 'alpha.example.com',
-      port: 22,
       username: 'root',
     ),
-  );
-  when(() => ssh.allSessions).thenReturn(<SshSession>[session]);
-  when(() => ssh.getSessionsForHost(any())).thenReturn(<SshSession>[session]);
-  when(() => ssh.getSession(any())).thenReturn(session);
-  final presets = MockAgentLaunchPresetService();
-  when(presets.getAllPresets).thenAnswer((_) async => {1: ?preset});
-  final launchPreferences = MockHostCliLaunchPreferencesService();
-  when(() => launchPreferences.getPreferencesForHost(any()))
-      .thenAnswer((_) async => const HostCliLaunchPreferences());
-  await tester.pumpWidget(
-    ProviderScope(
-      overrides: [
-        acpSessionManagerProvider.overrideWithValue(manager),
-        settingsServiceProvider.overrideWithValue(MemorySettingsService()),
-        activeSessionsProvider.overrideWith(TestActiveSessionsNotifier.new),
-        sshServiceProvider.overrideWithValue(ssh),
-        agentLaunchPresetServiceProvider.overrideWithValue(presets),
-        hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-          launchPreferences,
-        ),
-        acpCustomProviderHostServiceProvider.overrideWithValue(hostService),
-        acpCustomProviderLookupProvider.overrideWithValue(
-          lookup ?? _FakeLookup(providers),
-        ),
-        allHostsProvider.overrideWith((ref) => Stream.value(<Host>[_host()])),
-        acpProvidersProvider.overrideWith((ref) => Stream.value(providers)),
-        if (worktreeLauncher != null)
-          agentWorktreeLauncherProvider.overrideWithValue(worktreeLauncher),
-      ],
-      child: MaterialApp(
-        home: Scaffold(
-          body: Builder(
-            builder: (context) => ElevatedButton(
-              onPressed: () => showAcpNewSessionSheet(
-                context,
-                initialHostId: 1,
-                initialProviderId: 'goose',
-                initialWorkingDirectory: '/repo',
-              ),
-              child: const Text('open'),
-            ),
-          ),
-        ),
+    overrides: [
+      acpCustomProviderHostServiceProvider.overrideWithValue(hostService),
+      acpCustomProviderLookupProvider.overrideWithValue(
+        lookup ?? _FakeLookup(providers),
       ),
-    ),
+    ],
   );
-  await tester.tap(find.text('open'));
-  await tester.pumpAndSettle();
 }
 
-Future<void> _tapStart(WidgetTester tester, String label) async {
-  final button = find.widgetWithText(FilledButton, label);
-  await tester.ensureVisible(button);
-  await tester.pumpAndSettle();
-  await tester.tap(button);
-  await tester.pumpAndSettle();
-}
+Future<void> _tapStart(WidgetTester tester, String label) =>
+    tapVisible(tester, find.widgetWithText(FilledButton, label));
 
 void main() {
   group('host preset worktree and initial prompt', () {
@@ -253,7 +185,7 @@ void main() {
       tester,
     ) async {
       final goose = _goose(environment: const []);
-      final manager = _PromptingManager()
+      final manager = _ResumingManager()
         ..startNewSessionResult = AcpSessionLaunchStarted(
           fakeAcpKey(providerId: goose.id),
         );
@@ -271,9 +203,9 @@ void main() {
       final record = worktrees.created.single;
       expect(manager.starts.single.providerId, 'goose');
       expect(manager.starts.single.cwd, record.startDirectory);
-      expect(manager.prompts, hasLength(1));
+      expect(manager.sentPrompts, hasLength(1));
       expect(
-        (manager.prompts.single.single as AcpTextContent).text,
+        (manager.sentPrompts.single.single as AcpTextContent).text,
         'Read AGENTS.md and list the open tasks.',
       );
     });
@@ -284,7 +216,7 @@ void main() {
         cwdPolicy: AcpCustomProviderCwdPolicy.homeDirectory,
         environment: const [],
       );
-      final manager = _PromptingManager()
+      final manager = _ResumingManager()
         ..startNewSessionResult = AcpSessionLaunchStarted(
           fakeAcpKey(providerId: goose.id),
         );
@@ -321,14 +253,14 @@ void main() {
 
       expect(worktrees.created, isEmpty);
       expect(manager.starts.single.providerId, 'goose');
-      expect(manager.prompts, hasLength(1));
+      expect(manager.sentPrompts, hasLength(1));
     });
 
     testWidgets('resuming a listed session uses neither preset option', (
       tester,
     ) async {
       final goose = _goose(environment: const []);
-      final manager = _PromptingManager();
+      final manager = _ResumingManager();
       await _pumpSheet(
         tester,
         manager: manager,
@@ -373,7 +305,7 @@ void main() {
 
       expect(manager.resumes.single.cwd, '/work/project');
       expect(worktrees.created, isEmpty);
-      expect(manager.prompts, isEmpty);
+      expect(manager.sentPrompts, isEmpty);
     });
   });
 
@@ -745,34 +677,45 @@ void main() {
           for (final id in ids) info(id),
         ]);
 
-    testWidgets('a host change mid-lookup leaves the section usable', (
-      tester,
+    /// Pumps the section [build] returns and gives a way to build it again.
+    Future<StateSetter> pumpSection(
+      WidgetTester tester,
+      Widget Function() build,
     ) async {
-      var hostId = 1;
       late StateSetter rebuild;
-      final pending = <Completer<AcpCustomAgentSessionListing?>>[];
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
             body: StatefulBuilder(
               builder: (context, setState) {
                 rebuild = setState;
-                return AcpCustomAgentSessions(
-                  definition: _goose(),
-                  hostId: hostId,
-                  enabled: true,
-                  selected: null,
-                  onSelected: (_) {},
-                  loadSessions: () {
-                    final completer =
-                        Completer<AcpCustomAgentSessionListing?>();
-                    pending.add(completer);
-                    return completer.future;
-                  },
-                );
+                return build();
               },
             ),
           ),
+        ),
+      );
+      return rebuild;
+    }
+
+    testWidgets('a host change mid-lookup leaves the section usable', (
+      tester,
+    ) async {
+      var hostId = 1;
+      final pending = <Completer<AcpCustomAgentSessionListing?>>[];
+      final rebuild = await pumpSection(
+        tester,
+        () => AcpCustomAgentSessions(
+          definition: _goose(),
+          hostId: hostId,
+          enabled: true,
+          selected: null,
+          onSelected: (_) {},
+          loadSessions: () {
+            final completer = Completer<AcpCustomAgentSessionListing?>();
+            pending.add(completer);
+            return completer.future;
+          },
         ),
       );
 
@@ -796,29 +739,21 @@ void main() {
       tester,
     ) async {
       AcpSessionInfo? selected;
-      late StateSetter rebuild;
+      late final StateSetter rebuild;
       final results = <AcpCustomAgentSessionListing>[
         listed(['a', 'b']),
         listed(['a', 'b']),
         listed(['a']),
       ];
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: StatefulBuilder(
-              builder: (context, setState) {
-                rebuild = setState;
-                return AcpCustomAgentSessions(
-                  definition: _goose(),
-                  hostId: 1,
-                  enabled: true,
-                  selected: selected,
-                  onSelected: (value) => rebuild(() => selected = value),
-                  loadSessions: () async => results.removeAt(0),
-                );
-              },
-            ),
-          ),
+      rebuild = await pumpSection(
+        tester,
+        () => AcpCustomAgentSessions(
+          definition: _goose(),
+          hostId: 1,
+          enabled: true,
+          selected: selected,
+          onSelected: (value) => rebuild(() => selected = value),
+          loadSessions: () async => results.removeAt(0),
         ),
       );
 
@@ -847,24 +782,15 @@ void main() {
       tester,
     ) async {
       var enabled = true;
-      late StateSetter rebuild;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: StatefulBuilder(
-              builder: (context, setState) {
-                rebuild = setState;
-                return AcpCustomAgentSessions(
-                  definition: _goose(),
-                  hostId: 1,
-                  enabled: enabled,
-                  selected: null,
-                  onSelected: (_) {},
-                  loadSessions: () async => listed(['a']),
-                );
-              },
-            ),
-          ),
+      final rebuild = await pumpSection(
+        tester,
+        () => AcpCustomAgentSessions(
+          definition: _goose(),
+          hostId: 1,
+          enabled: enabled,
+          selected: null,
+          onSelected: (_) {},
+          loadSessions: () async => listed(['a']),
         ),
       );
       await tester.tap(find.text('Find sessions'));

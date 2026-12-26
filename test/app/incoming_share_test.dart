@@ -11,6 +11,29 @@ import 'package:monkeyssh/presentation/models/incoming_share.dart';
 
 import '../support/fake_acp_session_manager.dart';
 
+({FakeAcpSessionManager manager, AcpComposerController composer}) _composer({
+  AcpPromptCapabilities prompt = const AcpPromptCapabilities(),
+  AcpAttachmentLimits limits = const AcpAttachmentLimits(),
+  AcpAttachmentUploader? Function()? uploaderBuilder,
+  AcpShellCommandHandler? onShellCommand,
+  String draft = '',
+}) {
+  final manager = FakeAcpSessionManager();
+  addTearDown(manager.dispose);
+  final composer = AcpComposerController(
+    manager: manager,
+    sessionKey: fakeAcpKey(),
+    initialSession: fakeAcpSession(
+      capabilities: AcpAgentCapabilities(prompt: prompt),
+    ),
+    preparationService: AcpAttachmentPreparationService(limits: limits),
+    uploaderBuilder: uploaderBuilder,
+    onShellCommand: onShellCommand,
+  )..setText(draft);
+  addTearDown(composer.dispose);
+  return (manager: manager, composer: composer);
+}
+
 void main() {
   group('incoming shares', () {
     test(
@@ -123,17 +146,10 @@ void main() {
     test(
       'incompatible or over-limit shares leave the whole existing draft intact',
       () {
-        final manager = FakeAcpSessionManager();
-        addTearDown(manager.dispose);
-        final composer = AcpComposerController(
-          manager: manager,
-          sessionKey: fakeAcpKey(),
-          initialSession: fakeAcpSession(),
-          preparationService: const AcpAttachmentPreparationService(
-            limits: AcpAttachmentLimits(maxTotalBytes: 5, maxCount: 2),
-          ),
-        )..setText('draft');
-        addTearDown(composer.dispose);
+        final (manager: _, :composer) = _composer(
+          limits: const AcpAttachmentLimits(maxTotalBytes: 5, maxCount: 2),
+          draft: 'draft',
+        );
         final image = IncomingShare.decode({
           'name': 'screen.png',
           'bytes': Uint8List(3),
@@ -162,19 +178,11 @@ void main() {
     );
 
     test('combined base64 bytes keep an oversized incoming blob pending', () {
-      final manager = FakeAcpSessionManager();
-      addTearDown(manager.dispose);
-      final composer = AcpComposerController(
-        manager: manager,
-        sessionKey: fakeAcpKey(),
-        initialSession: fakeAcpSession(
-          capabilities: const AcpAgentCapabilities(
-            prompt: AcpPromptCapabilities(embeddedContext: true),
-          ),
-        ),
+      final (:manager, :composer) = _composer(
+        prompt: const AcpPromptCapabilities(embeddedContext: true),
         uploaderBuilder: () => fail('Share admission must never upload'),
-      )..setText('Existing draft');
-      addTearDown(composer.dispose);
+        draft: 'Existing draft',
+      );
       AcpMemoryAttachmentCandidate blob(String name) =>
           AcpMemoryAttachmentCandidate(
             name: name,
@@ -196,21 +204,11 @@ void main() {
     });
 
     test('share preflight reserves UTF-8 text and paste chips but not native images or remote links', () async {
-      final manager = FakeAcpSessionManager();
-      addTearDown(manager.dispose);
-      final composer = AcpComposerController(
-        manager: manager,
-        sessionKey: fakeAcpKey(),
-        preparationService: const AcpAttachmentPreparationService(
-          limits: AcpAttachmentLimits(maxTotalEmbeddedBytes: 14),
-        ),
-        initialSession: fakeAcpSession(
-          capabilities: const AcpAgentCapabilities(
-            prompt: AcpPromptCapabilities(image: true, embeddedContext: true),
-          ),
-        ),
-      )..setText('a');
-      addTearDown(composer.dispose);
+      final (:manager, :composer) = _composer(
+        prompt: const AcpPromptCapabilities(image: true, embeddedContext: true),
+        limits: const AcpAttachmentLimits(maxTotalEmbeddedBytes: 14),
+        draft: 'a',
+      );
       expect(composer.addPastedText('b'), isTrue);
       expect(
         composer.addAttachment(
@@ -272,18 +270,9 @@ void main() {
     });
 
     test('share preflight counts an existing local file without reading its stream', () {
-      final manager = FakeAcpSessionManager();
-      addTearDown(manager.dispose);
-      final composer = AcpComposerController(
-        manager: manager,
-        sessionKey: fakeAcpKey(),
-        initialSession: fakeAcpSession(
-          capabilities: const AcpAgentCapabilities(
-            prompt: AcpPromptCapabilities(embeddedContext: true),
-          ),
-        ),
+      final (:manager, :composer) = _composer(
+        prompt: const AcpPromptCapabilities(embeddedContext: true),
       );
-      addTearDown(composer.dispose);
       final local = AcpAttachmentCandidate.localFile(
         name: 'existing.txt',
         sizeBytes: 700 * 1024,
@@ -302,19 +291,14 @@ void main() {
     test(
       'video remains outside the draft even when EBML is sniffed as audio',
       () {
-        final manager = FakeAcpSessionManager();
-        addTearDown(manager.dispose);
-        final composer = AcpComposerController(
-          manager: manager,
-          sessionKey: fakeAcpKey(),
-          initialSession: fakeAcpSession(
-            capabilities: const AcpAgentCapabilities(
-              prompt: AcpPromptCapabilities(audio: true, embeddedContext: true),
-            ),
+        final (:manager, :composer) = _composer(
+          prompt: const AcpPromptCapabilities(
+            audio: true,
+            embeddedContext: true,
           ),
           uploaderBuilder: () => fail('Uploading requires a separate choice'),
-        )..setText('Keep me');
-        addTearDown(composer.dispose);
+          draft: 'Keep me',
+        );
         final header = Uint8List.fromList([
           0x1A,
           0x45,
@@ -367,22 +351,14 @@ void main() {
       () {
         const size = 768 * 1024;
         for (final memory in [false, true]) {
-          final manager = FakeAcpSessionManager();
-          addTearDown(manager.dispose);
-          final composer = AcpComposerController(
-            manager: manager,
-            sessionKey: fakeAcpKey(),
-            initialSession: fakeAcpSession(
-              capabilities: const AcpAgentCapabilities(
-                prompt: AcpPromptCapabilities(
-                  image: true,
-                  embeddedContext: true,
-                ),
-              ),
+          final (:manager, :composer) = _composer(
+            prompt: const AcpPromptCapabilities(
+              image: true,
+              embeddedContext: true,
             ),
             uploaderBuilder: () => fail('No fallback upload'),
-          )..setText('Keep me');
-          addTearDown(composer.dispose);
+            draft: 'Keep me',
+          );
           final text = memory
               ? AcpAttachmentCandidate.memory(
                   name: 'existing.txt',
@@ -413,19 +389,10 @@ void main() {
     test(
       'a file too large for an empty draft offers explicit SFTP selection',
       () {
-        final manager = FakeAcpSessionManager();
-        addTearDown(manager.dispose);
-        final composer = AcpComposerController(
-          manager: manager,
-          sessionKey: fakeAcpKey(),
-          initialSession: fakeAcpSession(
-            capabilities: const AcpAgentCapabilities(
-              prompt: AcpPromptCapabilities(embeddedContext: true),
-            ),
-          ),
+        final (:manager, :composer) = _composer(
+          prompt: const AcpPromptCapabilities(embeddedContext: true),
           uploaderBuilder: () => fail('No upload without a destination'),
         );
-        addTearDown(composer.dispose);
         final file = IncomingShare.decode({
           'name': 'large.txt',
           'bytes': Uint8List(kAcpAttachmentMaxEmbeddedBytes + 1),
@@ -438,13 +405,7 @@ void main() {
     );
 
     test('encoded prompt budget keeps the second shared image pending', () {
-      final manager = FakeAcpSessionManager();
-      addTearDown(manager.dispose);
-      final composer = AcpComposerController(
-        manager: manager,
-        sessionKey: fakeAcpKey(),
-      )..setText('Existing draft');
-      addTearDown(composer.dispose);
+      final (manager: _, :composer) = _composer(draft: 'Existing draft');
       composer.updateSession(
         fakeAcpSession(
           capabilities: const AcpAgentCapabilities(
@@ -464,18 +425,10 @@ void main() {
     });
 
     test('a non-UTF-8 text share stays available for SFTP without editing the draft', () {
-      final manager = FakeAcpSessionManager();
-      addTearDown(manager.dispose);
-      final composer = AcpComposerController(
-        manager: manager,
-        sessionKey: fakeAcpKey(),
-        initialSession: fakeAcpSession(
-          capabilities: const AcpAgentCapabilities(
-            prompt: AcpPromptCapabilities(embeddedContext: true),
-          ),
-        ),
-      )..setText('original');
-      addTearDown(composer.dispose);
+      final (manager: _, :composer) = _composer(
+        prompt: const AcpPromptCapabilities(embeddedContext: true),
+        draft: 'original',
+      );
       final file = IncomingShare.decode({
         'name': 'legacy.txt',
         'bytes': Uint8List.fromList([0x61, 0xff]),
@@ -489,16 +442,10 @@ void main() {
 
     for (final prefix in ['!', '!!']) {
       test('shared $prefix text stays literal through explicit Send', () async {
-        final manager = FakeAcpSessionManager();
-        addTearDown(manager.dispose);
-        final composer = AcpComposerController(
-          manager: manager,
-          sessionKey: fakeAcpKey(),
-          initialSession: fakeAcpSession(),
+        final (:manager, :composer) = _composer(
           onShellCommand: (_, {required bool sendToAgent}) =>
               fail('A share must never run a shell command'),
         );
-        addTearDown(composer.dispose);
         final shared = '${prefix}date';
         final pending = '${prefix}pending';
         composer.setText(pending);
