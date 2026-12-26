@@ -357,13 +357,17 @@ final class AcpMessageEntry extends AcpTimelineEntry {
   );
 }
 
+/// Fewer characters than this can be in two texts by chance.
+const _certainRepeat = 16;
+
 /// How much of the start of [later] is in [earlier] already, when both are
 /// from one text that only grows, or `null` when [later] has all of it.
-int? _repeatedLength(String earlier, String later) {
+///
+/// Only when it [isLong] can [later] be from the middle of [earlier].
+int? _repeatedLength(String earlier, String later, {bool? isLong}) {
   if (later.contains(earlier)) return null;
-  // A few characters can be anywhere in it by chance.
   if (earlier.startsWith(later) ||
-      later.length >= 16 && earlier.contains(later)) {
+      (isLong ?? later.length >= _certainRepeat) && earlier.contains(later)) {
     return later.length;
   }
   return _overlap(earlier.codeUnits, later.codeUnits);
@@ -1477,6 +1481,8 @@ final class AcpDisplayTerminal {
     this.cwd,
     this.size,
     this.output = '',
+    this.strayBytes = const <int>[],
+    this.pendingBytes = const <int>[],
     this.hasWholeOutput = false,
     this.outputTruncated = false,
     this.exitStatus,
@@ -1499,6 +1505,13 @@ final class AcpDisplayTerminal {
   /// Bounded UTF-8 decoded output (never logged).
   final String output;
 
+  /// The bytes that [output] starts with of a character whose start is not
+  /// here. Each of them reads as U+FFFD.
+  final List<int> strayBytes;
+
+  /// The bytes of a character after [output] whose rest has yet to arrive.
+  final List<int> pendingBytes;
+
   /// Whether the agent sent all output so far at once, replacing what came
   /// before, so that nothing goes before [output].
   final bool hasWholeOutput;
@@ -1518,29 +1531,92 @@ final class AcpDisplayTerminal {
 
   /// This terminal as it went on in [later], the same one from another
   /// timeline, which can have begun after the first updates.
+  ///
+  /// The bytes of both are joined, not what they read as: a character can have
+  /// been cut in two. The output is what one decoder makes of them.
   AcpDisplayTerminal continuedBy(AcpDisplayTerminal later) {
-    final repeated = later.hasWholeOutput
-        ? null
-        : _repeatedLength(output, later.output);
-    final joined = repeated == null
-        ? later.output
-        : '$output${later.output.substring(repeated)}';
-    final kept = _tailSubstring(joined, kAcpToolStreamedOutputMaxChars);
+    final joined = _joinedWith(later);
     final granting = later.hasCapabilities ? later : this;
     return AcpDisplayTerminal(
       terminalId: terminalId,
       command: later.command ?? command,
       cwd: later.cwd ?? cwd,
       size: later.size ?? size,
-      output: kept,
+      output: joined?.output ?? later.output,
+      strayBytes: joined?.strayBytes ?? later.strayBytes,
+      pendingBytes: joined?.pendingBytes ?? later.pendingBytes,
       hasWholeOutput: later.hasWholeOutput || hasWholeOutput,
-      outputTruncated:
-          (repeated == null ? later.outputTruncated : outputTruncated) ||
-          kept.length < joined.length,
+      outputTruncated: joined?.truncated ?? later.outputTruncated,
       exitStatus: later.exitStatus ?? exitStatus,
       canCancel: granting.canCancel,
       hasCapabilities: granting.hasCapabilities,
     );
+  }
+
+  /// A decoder with the output of this and of [later], or `null` when [later]
+  /// has all of it that can be shown.
+  AcpV2TerminalDecoder? _joinedWith(AcpDisplayTerminal later) {
+    // Often it does, and this takes no time then.
+    if (later.hasWholeOutput ||
+        strayBytes.isEmpty &&
+            pendingBytes.isEmpty &&
+            later.output.contains(output, later.strayBytes.length)) {
+      return null;
+    }
+    int charactersIn(String bytes) =>
+        bytes.codeUnits.where((byte) => byte & 0xC0 != 0x80).length;
+    final here = _bytes;
+    final since = later._bytes;
+    int? repeated;
+    if (latin1.decode(pendingBytes).startsWith(since)) {
+      repeated = since.length;
+    } else if (later.output.isEmpty || output.length == strayBytes.length) {
+      // One has only a part of a character. That is in many, so only where the
+      // two meet does it say something.
+      repeated = _overlap(here.codeUnits, since.codeUnits);
+    } else {
+      repeated = _repeatedLength(
+        here,
+        since,
+        isLong: charactersIn(since) >= _certainRepeat,
+      );
+    }
+    if (charactersIn(repeated == null ? here : since.substring(0, repeated)) <
+        _certainRepeat) {
+      // Something can be missing before what is left of a long output.
+      if (later.outputTruncated) return null;
+      if (_endsInside(later)) repeated = 0;
+    }
+    if (repeated == null) return null;
+    final joined = AcpV2TerminalDecoder()
+      ..restore('', truncated: outputTruncated)
+      ..addBytes(latin1.encode('$here${since.substring(repeated)}'));
+    // No more came of a character that was unfinished when the command ended.
+    if (later.exitStatus != null && later.pendingBytes.isEmpty) joined.flush();
+    return joined;
+  }
+
+  /// The bytes of the output, each as one character, to be searched like a text.
+  String get _bytes => [
+    strayBytes,
+    utf8.encode(output.substring(strayBytes.length)),
+    pendingBytes,
+  ].map(latin1.decode).join();
+
+  /// Whether this can end inside a character that goes on in [later].
+  bool _endsInside(AcpDisplayTerminal later) {
+    final more = later.strayBytes.length;
+    if (pendingBytes.isNotEmpty) {
+      final missing =
+          AcpV2TerminalDecoder.characterLength(pendingBytes.first) -
+          pendingBytes.length;
+      // With less than it takes, [later] can have nothing else.
+      final isAll = more == later.output.length && later.pendingBytes.isEmpty;
+      return more == missing || more < missing && isAll;
+    }
+    return strayBytes.isNotEmpty &&
+        strayBytes.length == output.length &&
+        strayBytes.length + more <= AcpV2TerminalDecoder.maxStrayBytes;
   }
 
   @override
@@ -1552,6 +1628,8 @@ final class AcpDisplayTerminal {
           cwd == other.cwd &&
           size == other.size &&
           output == other.output &&
+          const ListEquality<int>().equals(strayBytes, other.strayBytes) &&
+          const ListEquality<int>().equals(pendingBytes, other.pendingBytes) &&
           hasWholeOutput == other.hasWholeOutput &&
           outputTruncated == other.outputTruncated &&
           exitStatus == other.exitStatus &&
@@ -1565,6 +1643,8 @@ final class AcpDisplayTerminal {
     cwd,
     size,
     output,
+    const ListEquality<int>().hash(strayBytes),
+    const ListEquality<int>().hash(pendingBytes),
     hasWholeOutput,
     outputTruncated,
     exitStatus,
@@ -4004,12 +4084,9 @@ class AcpTimelineBuilder {
     keep(since: false);
     earlier.forEach((key, terminal) {
       final later = here[key];
-      _terminals[key] = later == null
-          ? _MutableDisplayTerminal.of(terminal)
-          : _MutableDisplayTerminal.of(
-              terminal.continuedBy(later.snapshot()),
-              pendingBytes: later.decoder.pendingBytes,
-            );
+      _terminals[key] = _MutableDisplayTerminal.of(
+        later == null ? terminal : terminal.continuedBy(later.snapshot()),
+      );
     });
     keep(since: true);
     while (_terminals.length > _kMaxRetainedTerminals) {
@@ -5895,24 +5972,22 @@ class AcpTimelineBuilder {
 final class _MutableDisplayTerminal {
   _MutableDisplayTerminal(this.terminalId, {this.order = 0});
 
-  /// Goes on from [terminal], whose output ended with [pendingBytes] of a
-  /// character.
-  factory _MutableDisplayTerminal.of(
-    AcpDisplayTerminal terminal, {
-    List<int> pendingBytes = const [],
-  }) => _MutableDisplayTerminal(terminal.terminalId)
-    ..command = terminal.command
-    ..cwd = terminal.cwd
-    ..size = terminal.size
-    ..exitStatus = terminal.exitStatus
-    ..hasWholeOutput = terminal.hasWholeOutput
-    ..canCancel = terminal.canCancel
-    ..hasCapabilities = terminal.hasCapabilities
-    ..decoder.restore(
-      terminal.output,
-      truncated: terminal.outputTruncated,
-      pendingBytes: pendingBytes,
-    );
+  /// Goes on from [terminal].
+  factory _MutableDisplayTerminal.of(AcpDisplayTerminal terminal) =>
+      _MutableDisplayTerminal(terminal.terminalId)
+        ..command = terminal.command
+        ..cwd = terminal.cwd
+        ..size = terminal.size
+        ..exitStatus = terminal.exitStatus
+        ..hasWholeOutput = terminal.hasWholeOutput
+        ..canCancel = terminal.canCancel
+        ..hasCapabilities = terminal.hasCapabilities
+        ..decoder.restore(
+          terminal.output,
+          truncated: terminal.outputTruncated,
+          strayBytes: terminal.strayBytes,
+          pendingBytes: terminal.pendingBytes,
+        );
 
   final String terminalId;
 
@@ -5933,6 +6008,8 @@ final class _MutableDisplayTerminal {
     cwd: cwd,
     size: size,
     output: decoder.output,
+    strayBytes: decoder.strayBytes,
+    pendingBytes: decoder.pendingBytes,
     hasWholeOutput: hasWholeOutput,
     outputTruncated: decoder.truncated,
     exitStatus: exitStatus,

@@ -139,6 +139,12 @@ class AcpChatHistory extends ChangeNotifier {
   var _paged = const <domain.AcpTimelineEntry>[];
   var _pagedPlaces = const <Object, int>{};
 
+  /// The terminals of [_pages].
+  var _pagedTerminals = const <String, domain.AcpDisplayTerminal>{};
+
+  /// The length of the output in [_pagedTerminals] that no page has as it is.
+  var _joinedOutputSize = 0;
+
   /// The cursors that came with [_pages], and those with the ones of the live
   /// timeline that they were last joined to.
   var _pagedCursors = const AcpSessionCursors.empty();
@@ -836,16 +842,29 @@ class AcpChatHistory extends ChangeNotifier {
     for (final key in ambiguous) {
       _pagedPlaces.remove(key);
     }
+    _pagedTerminals = _joinedTerminals([
+      for (final page in _pages) page.timeline.terminals,
+    ]);
+    final ofPages = Set<String>.identity()
+      ..addAll([
+        for (final page in _pages)
+          for (final terminal in page.timeline.terminals.values)
+            terminal.output,
+      ]);
+    _joinedOutputSize = _pagedTerminals.values
+        .map((terminal) => terminal.output)
+        .where((output) => !ofPages.contains(output))
+        .fold(0, (size, output) => size + output.length);
     _pagedCursors = joinAcpSessionCursors(
       _pages.map((page) => page.timeline.cursors),
     );
     _joinedCursors = null;
   }
 
-  /// About how much memory the pages take, with what the live timeline dropped
-  /// after them.
+  /// About how much memory the pages take, with the output that was joined from
+  /// several of them and what the live timeline dropped after them.
   int get _pagesSize => _dropped.fold(
-    _pages.fold(0, (size, page) => size + page.size),
+    _pages.fold(_joinedOutputSize, (size, page) => size + page.size),
     (size, item) => size + domain.approximateTimelineEntryBytes(item.entry),
   );
 
@@ -1038,6 +1057,7 @@ class AcpChatHistory extends ChangeNotifier {
             ? entries
             : _withOwnersHere(entries, livePlaces, overlap),
         live: live,
+        terminals: _pagedTerminals,
         cursors: _cursorsWith(live.cursors),
         queuedPrompts: _joined ? live.queuedPrompts : const [],
       ),
@@ -1166,37 +1186,44 @@ class AcpChatHistory extends ChangeNotifier {
   static final _continuedBefore =
       Expando<(domain.AcpTimelineEntry, domain.AcpTimelineEntry)>();
 
-  /// A timeline of [entries], which are from [pages] and from [live].
+  /// The terminals of [parts], oldest first. One can go on over several.
+  static Map<String, domain.AcpDisplayTerminal> _joinedTerminals(
+    List<Map<String, domain.AcpDisplayTerminal>> parts,
+  ) {
+    final joined = <String, domain.AcpDisplayTerminal>{};
+    for (final MapEntry(:key, :value) in parts.expand((it) => it.entries)) {
+      joined[key] = joined[key]?.continuedBy(value) ?? value;
+    }
+    return joined;
+  }
+
+  /// A timeline of [entries], which are from [pages] and from [live], with the
+  /// [terminals] of the pages.
   static domain.AcpTimeline _timelineOf(
     List<AcpHistoryPage> pages,
     List<domain.AcpTimelineEntry> entries, {
     required domain.AcpTimeline live,
+    required Map<String, domain.AcpDisplayTerminal> terminals,
     AcpSessionCursors cursors = const AcpSessionCursors.empty(),
     Iterable<domain.AcpMessageEntry> queuedPrompts = const [],
-  }) {
-    final terminals = {for (final page in pages) ...page.timeline.terminals};
-    for (final MapEntry(:key, :value) in live.terminals.entries) {
-      terminals[key] = terminals[key]?.continuedBy(value) ?? value;
-    }
-    return domain.AcpTimeline(
-      entries: entries,
-      queuedPrompts: queuedPrompts,
-      overflowed: live.overflowed,
-      source: live.source,
-      cursors: cursors,
-      userMessageAliases: live.userMessageAliases,
-      childLabels: {
-        for (final page in pages) ...page.timeline.childLabels,
-        ...live.childLabels,
-      },
-      childRuntimes: {
-        for (final page in pages) ...page.timeline.childRuntimes,
-        ...live.childRuntimes,
-      },
-      terminals: terminals,
-      legacyPlanUpdateSequence: live.legacyPlanUpdateSequence,
-    );
-  }
+  }) => domain.AcpTimeline(
+    entries: entries,
+    queuedPrompts: queuedPrompts,
+    overflowed: live.overflowed,
+    source: live.source,
+    cursors: cursors,
+    userMessageAliases: live.userMessageAliases,
+    childLabels: {
+      for (final page in pages) ...page.timeline.childLabels,
+      ...live.childLabels,
+    },
+    childRuntimes: {
+      for (final page in pages) ...page.timeline.childRuntimes,
+      ...live.childRuntimes,
+    },
+    terminals: _joinedTerminals([terminals, live.terminals]),
+    legacyPlanUpdateSequence: live.legacyPlanUpdateSequence,
+  );
 
   /// Follows the subagent [launchId], if the pages have something of it: with
   /// what they have now and what the live timeline has got since, whether or
@@ -1223,6 +1250,7 @@ class AcpChatHistory extends ChangeNotifier {
       for (final row in _dropped)
         if (!row.beforeJoin || _isChildUpdate(row.entry)) row.entry,
     ];
+    final terminals = _pagedTerminals;
     return (session) {
       final live = session.timeline;
       final livePlaces = <int>{};
@@ -1266,6 +1294,7 @@ class AcpChatHistory extends ChangeNotifier {
                     (_) => true,
                   ),
             live: live,
+            terminals: terminals,
           ),
         ),
       );
