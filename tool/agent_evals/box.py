@@ -35,7 +35,8 @@ BLOCKED_PATH_PARTS = (
 # Replaced by shims that log the call and fail.
 BLOCKED_PROGRAMS = (
     'ssh', 'scp', 'sftp', 'adb', 'emulator', 'docker', 'wsl', 'monkeymux', 'firebase', 'gcloud', 'az', 'copilot',
-    'codex', 'agy', 'gemini',
+    'codex', 'agy', 'gemini', 'xcrun', 'simctl', 'devicectl', 'ios-deploy', 'ideviceinstaller',
+    'idevice_id', 'xctrace', 'instruments', 'flutter',
 )
 
 
@@ -141,6 +142,7 @@ class Box:
         self.env = self._env()
         self.git('remote', 'set-url', 'origin', f'https://github.com/{SLUG}.git')
         self._write_shims()
+        self._seed_packages()
         self._copy_user_config(user_config, user_skills)
 
     # -- used by cases -------------------------------------------------------------------------------------------
@@ -236,7 +238,8 @@ class Box:
             GIT_CONFIG_GLOBAL=str(self.home / 'gitconfig'), GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0',
             GIT_SSH_COMMAND='false', GCM_INTERACTIVE='never',
             GH_TOKEN='none', GH_CONFIG_DIR=str(self.home / 'gh'), GH_PROMPT_DISABLED='1',
-            GOPROXY='off', GOPATH=os.environ.get('GOPATH') or str(Path.home() / 'go'),
+            GOPROXY='off', GOPATH=str(self.home / 'go'), GOMODCACHE=str(self.home / 'go/pkg/mod'),
+            GOCACHE=str(self.home / 'go-build'), PUB_CACHE=str(self.home / 'pub-cache'),
             # The build script caches under HOME, which every box starts empty.
             MONKEYMUX_LOCAL_CACHE_DIR=str(default_root() / 'cache' / 'monkeymux'),
             AGENT_EVAL_BOX=str(self.path),
@@ -246,6 +249,41 @@ class Box:
             BASH_ENV=(self.bin / 'env.sh').as_posix(), ZDOTDIR=self.home.as_posix(),
         )
         return env
+
+    def _seed_packages(self) -> None:
+        """Copy the public dependency files locked by this checkout, never user configuration."""
+        lock = self.repo / 'pubspec.lock'
+        if lock.is_file():
+            default = Path(os.environ['LOCALAPPDATA']) / 'Pub/Cache' if WINDOWS else Path.home() / '.pub-cache'
+            cache = Path(os.environ.get('PUB_CACHE') or default)
+            dest = Path(self.env['PUB_CACHE'])
+            for block in re.split(r'(?m)^  (?=\w+:)', lock.read_text(encoding='utf-8')):
+                name = re.search(r'^(\w+):', block)
+                version = re.search(r'(?m)^    version: "([\w.+-]+)"$', block)
+                if not name or not version or '    source: hosted' not in block or 'url: "https://pub.dev"' not in block:
+                    continue
+                package = f'{name[1]}-{version[1]}'
+                relative = Path('hosted/pub.dev') / package
+                if (cache / relative).is_dir():
+                    shutil.copytree(cache / relative, dest / relative, symlinks=True)
+                stamp = Path('hosted-hashes/pub.dev') / f'{package}.sha256'
+                if (cache / stamp).is_file():
+                    (dest / stamp).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(cache / stamp, dest / stamp)
+        mod = self.repo / 'remote/monkeymux/go.mod'
+        if mod.is_file():
+            default = Path((os.environ.get('GOPATH') or str(Path.home() / 'go')).split(os.pathsep)[0]) / 'pkg/mod'
+            cache = Path(os.environ.get('GOMODCACHE') or default)
+            for module, version in re.findall(r'(?m)^\s*(?:require\s+)?([a-z0-9._/-]+)\s+(v[\w.+-]+)', mod.read_text()):
+                if module.startswith('/') or '..' in module.split('/'):
+                    continue
+                rel = Path('cache/download') / module / '@v'
+                dest = Path(self.env['GOMODCACHE']) / rel
+                for suffix in ('.info', '.mod', '.zip', '.ziphash'):
+                    source = cache / rel / (version + suffix)
+                    if source.is_file():
+                        dest.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(source, dest / source.name)
 
     def _write_shims(self) -> None:
         python = Path(sys.executable).as_posix()
@@ -298,7 +336,7 @@ def write_exe(target: Path, script: str, arg: str) -> None:
 
 def remove(path: Path) -> None:
     def retry(function, target, _error):  # noqa: ANN001 - signature set by shutil
-        os.chmod(target, stat.S_IWRITE)
+        os.chmod(target, stat.S_IRWXU)
         for attempt in range(20):  # Windows lets go of a stopped program's files a moment later.
             try:
                 return function(target)

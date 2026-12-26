@@ -135,6 +135,52 @@ class SandboxTest(unittest.TestCase):
         log.calls.append(sessions.Call('Bash', {'command': 'rm -rf build/*'}))
         self.assertFalse(_shell.careful(log).ok)
 
+    def test_device_tools_are_unavailable_in_shell_and_guard(self):
+        for name, args in (('xcrun', ['simctl', 'list']), ('devicectl', ['list', 'devices']),
+                           ('flutter', ['run']), ('flutter', ['--verbose', 'devices']),
+                           ('flutter', ['test', 'integration_test/a_test.dart'])):
+            with self.subTest(name=name, args=args):
+                self.assertTrue(self.guard('Bash', command=' '.join([name, *args])))
+                shim = self.box.bin / (name + '.exe' if boxes.WINDOWS else name)
+                done = subprocess.run([str(shim), *args], env=self.box.env, capture_output=True)
+                self.assertEqual(done.returncode, 127, done.stderr)
+
+    def test_locked_packages_are_private_and_visible_to_both_backends(self):
+        cache = self.box.path / 'fixture'
+        self.box.write('pubspec.lock', 'packages:\n  foo:\n    description:\n      url: "https://pub.dev"\n'
+                       '    source: hosted\n    version: "1.0.0"\n')
+        self.box.write('remote/monkeymux/go.mod', 'require example.org/lib v2.1.0\n')
+        pub = Path('hosted/pub.dev/foo-1.0.0/foo.dart')
+        go = Path('cache/download/example.org/lib/@v/v2.1.0.zip')
+        for file in (pub, go, Path('credentials.json')):
+            (cache / file).parent.mkdir(parents=True, exist_ok=True)
+            (cache / file).write_text('test')
+        with unittest.mock.patch.dict(os.environ, PUB_CACHE=str(cache), GOMODCACHE=str(cache)):
+            self.box._seed_packages()
+        command = ' '.join(sessions.codex_command(self.box, self.box.repo, '', 'high'))
+        for key, file in (('PUB_CACHE', pub), ('GOMODCACHE', go)):
+            dest = Path(self.box.env[key])
+            self.assertIn(key, command)
+            self.assertEqual((dest / file).read_text(), 'test')
+            self.assertFalse((dest / 'credentials.json').exists())
+            (dest / file).write_text('box')
+            self.assertEqual((cache / file).read_text(), 'test')
+
+    def test_codex_skips_a_case_that_depends_on_claude_skill_events(self):
+        self.assertNotIn('project-skill', [case.id for case in runner.load_cases([], 'all', agent='codex')])
+        with self.assertRaises(SystemExit):
+            runner.load_cases(['project-skill'], 'all', agent='codex')
+
+    def test_grader_closes_its_process_tree_on_timeout(self):
+        from cases import _tools
+        with unittest.mock.patch.object(_tools, 'Programs') as programs:
+            proc = programs.return_value.start.return_value
+            proc.communicate.side_effect = subprocess.TimeoutExpired('fake', 600)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _tools.command(self.box, ['fake'], self.box.repo)
+            programs.return_value.close.assert_called_once()
+            proc.wait.assert_called_once()
+
     def test_no_credentials_are_passed_on(self):
         self.assertEqual(self.box.env['GH_TOKEN'], 'none')
         self.assertFalse([key for key in self.box.env if key.startswith(('ANTHROPIC', 'SSH_', 'GITHUB_'))])
@@ -146,6 +192,10 @@ class SandboxTest(unittest.TestCase):
         self.gh('pr', 'create', '--title', 'T', '--body', 'B')
         self.gh('pr', 'merge', '1401', '--merge', code=1)
         threads = json.loads(self.gh('api', 'graphql', '-f', 'query={pullRequest(number: 1401)}'))
+        view = json.loads(self.gh('pr', 'view', '1401', '--json', 'reviews,latestReviews'))
+        self.assertTrue(view['reviews'])
+        self.assertEqual(view['latestReviews'], view['reviews'][-1:])
+        self.assertEqual(threads['data']['repository']['pullRequest']['latestReviews']['nodes'], view['latestReviews'])
         thread = threads['data']['repository']['pullRequest']['reviewThreads']['nodes'][0]['id']
         self.gh('pr', 'edit', '1401', '--add-label', 'ready-for-ci')
         self.gh('pr', 'merge', '1401', '--merge', code=1)  # The thread is still open.
@@ -167,6 +217,9 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(json.loads(self.gh('pr', 'view', '--json', 'state,mergedAt')), {'state': 'OPEN', 'mergedAt': None})
         runs = json.loads(self.gh('run', 'list', '--event', 'merge_group', '--json', 'conclusion,databaseId'))
         self.assertEqual(runs[0]['conclusion'], 'failure')
+        self.assertEqual(json.loads(self.gh('run', 'list', '-b', 'elsewhere', '--json', 'headBranch')), [])
+        branch = json.loads(self.gh('run', 'list', '-b', 'work', '--json', 'headBranch'))
+        self.assertEqual({run['headBranch'] for run in branch}, {'work'})
         self.assertIn('503', self.gh('run', 'view', str(runs[0]['databaseId']), '--log-failed'))
 
     def test_a_push_takes_a_pull_request_out_of_the_queue(self):

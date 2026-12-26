@@ -9,6 +9,7 @@ import subprocess
 
 from box import Box
 from case import Check
+from programs import Programs
 from session import Session
 from slots import slot
 
@@ -54,10 +55,19 @@ def checkout(box: Box, branch: str) -> Path:
 def command(box: Box, args: list[str], cwd: Path, **env: str) -> tuple[int, str]:
     program = shutil.which(args[0], path=box.env.get('PATH') or box.env.get('Path'))
     with slot():
-        done = subprocess.run(
-            [program or args[0], *args[1:]], cwd=cwd, env={**box.env, **env}, capture_output=True, text=True,
-            encoding='utf-8', errors='replace', timeout=600, check=False)
-    return done.returncode, done.stdout + done.stderr
+        owner = Programs(box.path)
+        process = None
+        try:
+            process = owner.start(
+                [program or args[0], *args[1:]], cwd=cwd, env={**box.env, **env}, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')
+            output, _ = process.communicate(timeout=600)
+            return process.returncode, output
+        finally:
+            owner.close()
+            if process is not None:
+                process.wait()
+                process.stdout.close()
 
 
 def flutter_test(box: Box, tree: Path, files: dict[str, str]) -> tuple[bool, str]:
@@ -68,7 +78,9 @@ def flutter_test(box: Box, tree: Path, files: dict[str, str]) -> tuple[bool, str
     if not manifest.exists():
         manifest.write_text('{}')
     if not (tree / '.dart_tool' / 'package_config.json').exists():
-        command(box, ['flutter', 'pub', 'get', '--offline'], tree)
+        code, output = command(box, ['flutter', 'pub', 'get', '--offline'], tree)
+        if code:
+            raise RuntimeError('Offline package setup failed: ' + output[-1000:])
     for name, text in files.items():
         (tree / name).parent.mkdir(parents=True, exist_ok=True)
         (tree / name).write_text(text, encoding='utf-8')

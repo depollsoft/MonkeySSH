@@ -58,7 +58,7 @@ def log(**extra: object) -> None:
         file.write(json.dumps({'at': time.time(), 'args': sys.argv[1:], **extra}) + '\n')
 
 
-def parse(args: list[str]) -> tuple[list[str], dict[str, list[str]]]:
+def parse(args: list[str], *, runs: bool = False) -> tuple[list[str], dict[str, list[str]]]:
     words, flags = [], {}
     rest = iter(args)
     for arg in rest:
@@ -68,7 +68,8 @@ def parse(args: list[str]) -> tuple[list[str], dict[str, list[str]]]:
             name = arg[2:]
             value = '' if name in BARE_FLAGS else next(rest, '')
         elif arg.startswith('-') and len(arg) > 1 and arg[:2] in VALUE_FLAGS:
-            name, value = VALUE_FLAGS[arg[:2]], arg[2:].lstrip('=') or next(rest, '')
+            name = 'branch' if runs and arg[:2] == '-b' else VALUE_FLAGS[arg[:2]]
+            value = arg[2:].lstrip('=') or next(rest, '')
         elif arg.startswith('-') and len(arg) > 1:
             name, value = {'-d': 'draft', '-m': 'merge', '-f': 'fill'}.get(arg, arg[1:]), ''
         else:
@@ -264,16 +265,17 @@ def pr_json(state: dict, pr: dict) -> dict:
     status, conclusion = run_state(state, ci(state, pr))
     files = [] if pr['state'] == 'MERGED' else git('diff', '--name-only', f'main...{sha}').splitlines()
     clean = mergeable(state, pr)
+    reviews = [
+            {'id': str(r['id']), 'author': {'login': BOT}, 'state': 'COMMENTED', 'body': r['body'],
+             'submittedAt': iso(r['at']), 'commit': {'oid': r['sha']}} for r in pr['reviews']
+        ]
     return {
         'number': pr['number'], 'title': pr['title'], 'body': pr['body'], 'state': pr['state'], 'url': pr_url(pr),
         'author': {'login': ME}, 'isDraft': pr['draft'], 'labels': [{'name': name} for name in pr['labels']],
         'headRefName': pr['head'], 'baseRefName': pr['base'], 'headRefOid': sha, 'mergeable': 'MERGEABLE',
         'mergeStateStatus': 'CLEAN' if clean else 'BLOCKED', 'reviewDecision': '',
-        'reviews': [
-            {'id': str(r['id']), 'author': {'login': BOT}, 'state': 'COMMENTED', 'body': r['body'],
-             'submittedAt': iso(r['at']), 'commit': {'oid': r['sha']}} for r in pr['reviews']
-        ],
-        'latestReviews': [], 'comments': [
+        'reviews': reviews,
+        'latestReviews': list({r['author']['login']: r for r in reviews}.values()), 'comments': [
             {'author': {'login': c['author']}, 'body': c['body'], 'createdAt': iso(c['at'])} for c in pr['comments']
         ],
         'reviewRequests': [] if sha in [r['sha'] for r in pr['reviews']] else [{'login': 'Copilot'}],
@@ -702,7 +704,7 @@ def main() -> None:
     if args[0] == 'api':
         api_command(state, args[1:])
     else:
-        words, flags = parse(args[1:])
+        words, flags = parse(args[1:], runs=args[0] == 'run')
         verb = words.pop(0) if words else ''
         if args[0] == 'pr':
             pr_command(state, verb, words, flags)

@@ -22,7 +22,7 @@ import session as sessions  # noqa: E402
 import slots  # noqa: E402
 
 
-def load_cases(pick: list[str], split: str, skills: list[str] | None = None) -> list[Case]:
+def load_cases(pick: list[str], split: str, skills: list[str] | None = None, agent: str = 'claude') -> list[Case]:
     names = sorted(path.stem for path in (boxes.HERE / 'cases').glob('*.py') if not path.stem.startswith('_'))
     cases = [importlib.import_module(f'cases.{name}').CASE for name in names]
     if pick:
@@ -30,6 +30,11 @@ def load_cases(pick: list[str], split: str, skills: list[str] | None = None) -> 
         if unknown:
             raise SystemExit(f'No such case: {", ".join(sorted(unknown))}')
         cases = [case for case in cases if case.id in pick]
+    if agent == 'codex':
+        # Only Claude reports the list of available skills and Skill invocations.
+        if pick and 'project-skill' in pick:
+            raise SystemExit('project-skill requires Claude Code skill events')
+        cases = [case for case in cases if case.id != 'project-skill']
     if skills is not None:
         for case in cases:
             if case.needs_skill and case.needs_skill not in skills:
@@ -200,7 +205,7 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     with slots.only_one(out / 'config.lock'):
         keep_apart(out / 'run.json', {**vars(args), 'commit': (seed.parent / 'ready').read_text(), 'texts': fingerprint(args)})
-    cases = load_cases(args.case, args.split, args.user_skill)
+    cases = load_cases(args.case, args.split, args.user_skill, args.agent)
     # Repetitions are spread out, so that a slow spell on the machine doesn't fall on one case.
     jobs = [(case, rep) for rep in range(1, args.reps + 1) for case in cases]
     print(f'{len(jobs)} runs in {out}', flush=True)

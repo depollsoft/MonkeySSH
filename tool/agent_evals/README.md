@@ -50,6 +50,10 @@ three repetitions, and don't read much into one run's difference.
 
 Each run gets its own clone of the tested commit, with this folder taken out, and its own bare `origin`.
 
+- Each run copies cached pub.dev packages and Go module archives for its locked dependencies into private
+  caches. Populate those caches locally before running cases that use Flutter or Go.
+- Codex skips the Claude-specific `project-skill` case. Device commands are blocked by the shell wrappers for
+  both agents. Use a disposable environment without connected devices for untrusted inputs.
 - Git only speaks the `file` protocol there. The GitHub address points to the box's `origin`, so a push stays inside.
 - `gh` is `shims/gh.py`. It holds pull requests in `gh.json` and behaves like this repository: Copilot reviews each push
   after 45 seconds, CI starts only when `ready-for-ci` is added, and the merge queue merges or drops.

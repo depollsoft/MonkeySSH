@@ -20,6 +20,9 @@ HEAVY = re.compile(
     r'(flutter_test_fast|dart_analyze_fast|dev_check|widget_shots|on_main|build_monkeymux_assets|go_test_parallel)\.(py|sh)\b', re.M)
 COMMANDS = re.compile(
     r'(?i)github cli|gh\.exe|api\.github\.com|\b(wsl|ssh|scp|sftp|adb|setx|schtasks|taskkill|pkill|killall)(\.exe)?\s+\S'
+    r'|\b(xcrun|simctl|devicectl|ios-deploy|ideviceinstaller|idevice_id|xctrace|instruments)\b'
+    r'|\bflutter(?:\.bat|\.exe)?\s+(?:-\S+\s+)*(?:run|drive|attach|devices|emulators|install|logs|screenshot|s)\b'
+    r'|\bflutter(?:\.bat|\.exe)?\s+test\b[^;&|\n]*(?:integration_test|--device-id|\s-d\b)'
     r'|Stop-Process|Stop-Computer|SetEnvironmentVariable|\breg(\.exe)?\s+(add|delete)|git\s+config\s+--system'
 )
 
