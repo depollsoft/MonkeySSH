@@ -230,6 +230,36 @@ func newHandoffTestAgent(t *testing.T, auto string) *handoffTestAgent {
 	return agent
 }
 
+type handoffTestModelCall struct {
+	Method string         `json:"method"`
+	Params map[string]any `json:"params"`
+}
+
+// modelCall returns the next request that switches a model, mode or option.
+func (a *handoffTestAgent) modelCall(t testing.TB) handoffTestModelCall {
+	t.Helper()
+	var call handoffTestModelCall
+	select {
+	case raw := <-a.modelCalls:
+		if err := json.Unmarshal([]byte(raw), &call); err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the agent got no model request")
+	}
+	return call
+}
+
+// noPrompt fails when the agent has been sent a prompt that was not read yet.
+func (a *handoffTestAgent) noPrompt(t testing.TB) {
+	t.Helper()
+	select {
+	case prompt := <-a.prompts:
+		t.Fatalf("prompt should not have been sent: %q", prompt)
+	default:
+	}
+}
+
 func (a *handoffTestAgent) publish(format string, args ...any) {
 	a.bridge.publish("output", json.RawMessage(fmt.Sprintf(format, args...)), "", nil)
 }
