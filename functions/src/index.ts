@@ -6,9 +6,11 @@
  */
 import { initializeApp } from "firebase-admin/app";
 import { getMessaging } from "firebase-admin/messaging";
-import { setGlobalOptions } from "firebase-functions";
 import { HttpsError, onCall, onRequest } from "firebase-functions/https";
 import * as logger from "firebase-functions/logger";
+// Not from the "firebase-functions" root, which loads every trigger provider,
+// Firestore and gRPC included, and slows every cold start.
+import { setGlobalOptions } from "firebase-functions/options";
 import { defineSecret } from "firebase-functions/params";
 
 import { handlePushNotify } from "./notify";
