@@ -351,6 +351,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   final ScrollController _fileListScrollController = ScrollController();
   String _currentPath = '/';
   int _directoryRequest = 0;
+  int _entryTap = 0;
   final _folderRevision = ValueNotifier<int>(0);
   ({String path, Route<Object?> route})? _folderPreview;
   List<SftpName> _files = [];
@@ -2246,6 +2247,46 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   void _handleFileTap(SftpName file, {String? directory}) {
     _clearHighlightedFile();
+    _entryTap++;
+    // A batch selection takes the link itself. A file picker can open folders.
+    if (file.attr.isSymbolicLink && (_isSelectionMode || !_selectionActive)) {
+      unawaited(_openSymbolicLink(file, directory: directory ?? _currentPath));
+      return;
+    }
+    _openEntry(file, directory: directory);
+  }
+
+  /// Opens the folder a link points to; any other link opens as a file.
+  ///
+  /// Listings describe the link itself, not what it points to.
+  Future<void> _openSymbolicLink(
+    SftpName link, {
+    required String directory,
+  }) async {
+    final sftp = _sftp;
+    if (sftp == null) return;
+    final request = _directoryRequest;
+    final tap = _entryTap;
+    final path = joinRemotePath(directory, link.filename);
+    var isDirectory = false;
+    try {
+      isDirectory = (await withSftpOperationTimeout(sftp.stat(path)))
+          .isDirectory;
+    } on Object catch (error) {
+      if (error is! Exception && !isExpectedSshOperationError(error)) {
+        rethrow;
+      }
+      // Opening it as a file reports what is wrong with the link.
+    }
+    if (!mounted || request != _directoryRequest || tap != _entryTap) return;
+    if (isDirectory) {
+      await _navigateTo(path);
+    } else {
+      _openEntry(link, directory: directory);
+    }
+  }
+
+  void _openEntry(SftpName file, {String? directory}) {
     if (_selectionActive && !file.attr.isDirectory) {
       _toggleRemoteFileSelection(file);
       return;
@@ -2288,6 +2329,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
     }
 
+    // A link that is still being looked up must not change the folder now.
+    _entryTap++;
     _clearHighlightedFile();
     final previewKind = resolveSftpPreviewKind(
       isDirectory: file.attr.isDirectory,
@@ -2571,17 +2614,28 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         labelText: 'New name',
         confirmLabel: 'Rename',
         initialValue: file.filename,
+        validator: (name) => validateSftpRename(name, directory: _currentPath),
       ),
     );
 
-    if (newName != null && newName.isNotEmpty && _sftp != null) {
+    final sftp = _sftp;
+    if (newName != null && newName != file.filename && sftp != null) {
       try {
-        await _sftp!.rename(
-          joinRemotePath(_currentPath, file.filename),
-          joinRemotePath(_currentPath, newName),
-        );
+        if (!await _renameWithoutReplacing(sftp, file.filename, newName)) {
+          _showMessage('"$newName" already exists here');
+          return;
+        }
         await _loadDirectory(_currentPath);
         _showMessage('Renamed to "$newName"');
+      } on _SftpRenameStoppedHalfwayException catch (e) {
+        await _loadDirectory(_currentPath);
+        _showSftpFailureSnackBar(
+          message:
+              'Could not finish renaming "${file.filename}". '
+              'It is now called "${e.currentName}".',
+          eventName: 'rename_undo_failed',
+          error: e.cause,
+        );
       } on Object catch (e) {
         if (e is! Exception && !isExpectedSshOperationError(e)) {
           rethrow;
@@ -2593,6 +2647,47 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         );
       }
     }
+  }
+
+  /// Renames an item of the current folder. False when [to] is taken.
+  Future<bool> _renameWithoutReplacing(
+    SftpClient sftp,
+    String from,
+    String to,
+  ) async {
+    final directory = _currentPath;
+    final source = joinRemotePath(directory, from);
+    final target = joinRemotePath(directory, to);
+    final onlyCaseDiffers = from.toLowerCase() == to.toLowerCase();
+    // A host that ignores case finds the item itself under its new spelling, so
+    // the folder's listing has to tell. The rename alone would not do: servers
+    // let it replace a link that points nowhere.
+    final taken = onlyCaseDiffers
+        ? (await sftp.listdir(directory)).any((entry) => entry.filename == to)
+        : await _remoteEntryExists(sftp, target);
+    if (taken) return false;
+    try {
+      await sftp.renameNoReplace(source, target);
+      return true;
+    } on SftpStatusError {
+      if (!onlyCaseDiffers) rethrow;
+    }
+    // Moved aside, the item no longer takes its own new name.
+    final suffix = math.Random().nextInt(1 << 32).toRadixString(16);
+    final asideName = 'renaming-$suffix';
+    final aside = joinRemotePath(directory, asideName);
+    await sftp.renameNoReplace(source, aside);
+    try {
+      await sftp.renameNoReplace(aside, target);
+    } on Object {
+      try {
+        await sftp.renameNoReplace(aside, source);
+      } on Object catch (error) {
+        throw _SftpRenameStoppedHalfwayException(asideName, error);
+      }
+      rethrow;
+    }
+    return true;
   }
 
   Future<void> _deleteFile(SftpName file) async {
@@ -3885,7 +3980,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         rethrow;
       }
       _showSftpFailureSnackBar(
-        message: 'Could not save changes. Check permissions and try again.',
+        message: 'Could not open file. Check permissions and try again.',
         eventName: 'edit_failed',
         error: e,
       );
@@ -4127,6 +4222,16 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
     _showMessage(message);
   }
+}
+
+/// A rename that could be neither finished nor undone.
+class _SftpRenameStoppedHalfwayException implements Exception {
+  const _SftpRenameStoppedHalfwayException(this.currentName, this.cause);
+
+  /// The temporary name the item was left with.
+  final String currentName;
+
+  final Object cause;
 }
 
 class _SftpNameDialog extends StatefulWidget {
