@@ -259,6 +259,13 @@ class WaitTest(unittest.TestCase):
             code = pr_next.main()
         return code, stream.getvalue()
 
+    def test_titles_and_thread_text_are_printed_without_terminal_controls(self):
+        marker = '\x1b]0;title\x07'
+        status = pr_next.Status(False, f'next{marker}', [f'title{marker}', 'review\x1b[0m\nbody'])
+        code, output = self.invoke(status)
+        self.assertEqual(code, 3)
+        self.assertEqual(output, 'title\nreview\nbody\n\nNEXT: next\n')
+
     def test_timeout_differs_from_a_failure(self):
         self.assertEqual(self.invoke(pr_next.Status(True, 'waiting'))[0], 75)
 

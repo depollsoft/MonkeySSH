@@ -354,7 +354,7 @@ def main() -> int:
         except (RuntimeError, ValueError, KeyError) as error:  # A lost connection must not end a long wait.
             errors += 1
             if not args.wait or errors > 5:
-                print(f'Could not read the pull request: {error}', file=sys.stderr)
+                print(plain(f'Could not read the pull request: {error}'), file=sys.stderr)
                 return 1
             status = None
         if status and (not args.wait or not status.waiting):
@@ -364,8 +364,8 @@ def main() -> int:
         time.sleep(args.interval)
     if status is None:
         return 1
-    print('\n'.join(status.facts))
-    print(f'\nNEXT: {status.next}')
+    print(plain('\n'.join(status.facts)))
+    print(plain(f'\nNEXT: {status.next}'))
     for job in status.failed_jobs[:3]:
         if not job.get('databaseId'):
             continue
