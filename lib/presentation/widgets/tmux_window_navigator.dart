@@ -401,9 +401,9 @@ Future<TmuxNavigatorAction?> showTmuxNewWindowPicker({
   required BuildContext context,
   required bool isProUser,
   required bool startClisInYoloMode,
+  required Future<Set<AgentLaunchTool>> installedToolsFuture,
   AgentWindowModePreference agentWindowModePreference =
       AgentWindowModePreference.askEveryTime,
-  Future<Set<AgentLaunchTool>>? installedToolsFuture,
   AgentLaunchTool? preferredTool,
   Map<AgentLaunchTool, String> nativeAcpProviderIds = const {},
   Set<AgentLaunchTool> hiddenTools = const {},
@@ -704,7 +704,7 @@ Future<TmuxNewWindowAction?> showTmuxNewWindowContextMenu({
   required BuildContext context,
   required BuildContext anchorContext,
   required bool startClisInYoloMode,
-  Future<Set<AgentLaunchTool>>? installedToolsFuture,
+  required Future<Set<AgentLaunchTool>> installedToolsFuture,
   AgentLaunchTool? preferredTool,
   bool windows = false,
 }) async {
@@ -2243,8 +2243,8 @@ class TmuxToolPickerSheet extends StatelessWidget {
   const TmuxToolPickerSheet({
     required this.onToolSelected,
     required this.onEmptyWindow,
+    required this.installedToolsFuture,
     this.onToolLongPressed,
-    this.installedToolsFuture,
     this.preferredTool,
     this.nativeAcpTools = const <AgentLaunchTool>{},
     this.hiddenTools = const <AgentLaunchTool>{},
@@ -2252,12 +2252,11 @@ class TmuxToolPickerSheet extends StatelessWidget {
   });
 
   /// Future that resolves to the set of agent CLIs detected on the remote
-  /// host, or `null` if the caller could not initiate detection. While the
-  /// future is pending the picker shows a loading indicator. Once it
-  /// completes, only the detected tools are listed; if it resolves to an
-  /// empty set (or fails), no CLI tools are shown but "Empty window"
+  /// host. While the future is pending the picker shows a loading indicator.
+  /// Once it completes, only the detected tools are listed; if it resolves to
+  /// an empty set (or fails), no CLI tools are shown but "Empty window"
   /// remains available.
-  final Future<Set<AgentLaunchTool>>? installedToolsFuture;
+  final Future<Set<AgentLaunchTool>> installedToolsFuture;
 
   /// Host-configured preferred tool, if one exists.
   final AgentLaunchTool? preferredTool;
@@ -2276,9 +2275,6 @@ class TmuxToolPickerSheet extends StatelessWidget {
 
   /// Called when the user selects an empty window.
   final VoidCallback onEmptyWindow;
-
-  /// All tools that can be shown in the picker, in display order.
-  static const _allTools = AgentLaunchTool.uiDisplayOrder;
 
   @override
   Widget build(BuildContext context) {
@@ -2314,8 +2310,7 @@ class TmuxToolPickerSheet extends StatelessWidget {
                 FutureBuilder<Set<AgentLaunchTool>>(
                   future: installedToolsFuture,
                   builder: (context, snapshot) {
-                    if (installedToolsFuture != null &&
-                        snapshot.connectionState != ConnectionState.done) {
+                    if (snapshot.connectionState != ConnectionState.done) {
                       return const Padding(
                         padding: EdgeInsets.symmetric(
                           horizontal: 16,
@@ -2341,21 +2336,11 @@ class TmuxToolPickerSheet extends StatelessWidget {
                         ),
                       );
                     }
-                    final Iterable<AgentLaunchTool> availableTools;
-                    if (installedToolsFuture == null) {
-                      availableTools = [
-                        ...AgentLaunchTool.activeDisplayOrder,
-                        if (preferredTool != null &&
-                            preferredTool!.isDeprecated)
-                          preferredTool!,
-                      ];
-                    } else if (snapshot.hasError) {
-                      availableTools = const <AgentLaunchTool>[];
-                    } else {
-                      final installed =
-                          snapshot.data ?? const <AgentLaunchTool>{};
-                      availableTools = _allTools.where(installed.contains);
-                    }
+                    final installed =
+                        snapshot.data ?? const <AgentLaunchTool>{};
+                    final availableTools = AgentLaunchTool.uiDisplayOrder.where(
+                      installed.contains,
+                    );
                     final tools = orderedAgentLaunchTools(
                       availableTools.where(
                         (tool) => !hiddenTools.contains(tool),
