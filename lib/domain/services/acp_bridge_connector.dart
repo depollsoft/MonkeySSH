@@ -93,6 +93,7 @@ final class AcpBridgeSession {
     bool Function(Map<String, Object?> op)? sendQueueOp,
     bool Function(String sessionId)? leftEarlierMessages,
     bool Function()? pagesHistory,
+    bool Function()? sendsRewoundHistory,
     Future<String> Function(Map<String, Object?> request)? requestHistory,
     this.beginHistoryLoad,
   }) : authBrowserUrls = authBrowserUrls ?? const Stream<Uri>.empty(),
@@ -117,6 +118,7 @@ final class AcpBridgeSession {
        _sendQueueOp = sendQueueOp,
        _leftEarlierMessages = leftEarlierMessages,
        _pagesHistory = pagesHistory,
+       _sendsRewoundHistory = sendsRewoundHistory,
        _requestHistory = requestHistory;
 
   /// Requests current bridge metadata over the attached transport.
@@ -196,6 +198,7 @@ final class AcpBridgeSession {
 
   final bool Function(String sessionId)? _leftEarlierMessages;
   final bool Function()? _pagesHistory;
+  final bool Function()? _sendsRewoundHistory;
   final Future<String> Function(Map<String, Object?> request)? _requestHistory;
 
   /// Whether the bridge sent only the end of [sessionId]'s conversation when
@@ -207,6 +210,10 @@ final class AcpBridgeSession {
   /// Whether [requestHistory] brings any part of a conversation. Known once
   /// the bridge has said hello.
   bool get pagesHistory => _pagesHistory?.call() ?? false;
+
+  /// Whether [requestHistory] also brings the end of a conversation as a rewind
+  /// left it. Known once the bridge has said hello.
+  bool get sendsRewoundHistory => _sendsRewoundHistory?.call() ?? false;
 
   /// Asks the bridge for the list of a conversation's prompts or for a page of
   /// it. Completes with the body of its answer, and fails when the connection
@@ -893,6 +900,7 @@ final class MonkeyMuxAcpBridgeConnector
       sendQueueOp: transport.sendQueueOp,
       leftEarlierMessages: transport.leftEarlierMessages,
       pagesHistory: () => transport.pagesHistory,
+      sendsRewoundHistory: () => transport.sendsRewoundHistory,
       requestHistory: transport.requestHistory,
       beginHistoryLoad: transport.beginHistoryLoad,
       onClose: client.close,

@@ -1218,6 +1218,7 @@ void main() {
         final (:transport, :channel) = await open(
           capabilities: [monkeyMuxAcpHistoryPagesCapability],
         );
+        expect(transport.sendsRewoundHistory, isFalse);
         expect(
           _decodeFrame(channel.writes.first)['capabilities'],
           contains(monkeyMuxAcpHistoryPagesCapability),
@@ -1249,8 +1250,12 @@ void main() {
 
       test('is not waited for once the connection is gone', () async {
         final (:transport, :channel) = await open(
-          capabilities: [monkeyMuxAcpHistoryPagesCapability],
+          capabilities: [
+            monkeyMuxAcpHistoryPagesCapability,
+            monkeyMuxAcpHistoryRewindsCapability,
+          ],
         );
+        expect(transport.sendsRewoundHistory, isTrue);
         final page = expectLater(
           transport.requestHistory({'op': 'page', 'before': 7}),
           throwsA(isA<AcpTransportClosedException>()),

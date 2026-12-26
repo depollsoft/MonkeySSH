@@ -2508,6 +2508,11 @@ final class MonkeyMuxAcpTransport
   bool get pagesHistory => _bridgePagesHistory;
   var _bridgePagesHistory = false;
 
+  /// Whether the bridge's last hello advertised `history_rewinds`, so that
+  /// [requestHistory] brings what a rewind left.
+  bool get sendsRewoundHistory => _bridgeSendsRewoundHistory;
+  var _bridgeSendsRewoundHistory = false;
+
   final _historyRequests = <int, Completer<String>>{};
   var _lastHistoryRef = 0;
 
@@ -3600,6 +3605,10 @@ final class MonkeyMuxAcpTransport
     _bridgePagesHistory =
         capabilities is List &&
         capabilities.contains(monkeyMuxAcpHistoryPagesCapability);
+    _bridgeSendsRewoundHistory =
+        _bridgePagesHistory &&
+        capabilities is List &&
+        capabilities.contains(monkeyMuxAcpHistoryRewindsCapability);
     _agentSessions = switch (message['openSessions']) {
       final List<Object?> sessions => sessions.whereType<String>().toSet(),
       _ => const {},
