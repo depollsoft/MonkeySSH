@@ -1150,14 +1150,22 @@ AcpCommandToolPresentation _buildCommandPresentation({
 
   // Extracting diffs removes their leading text from the content blocks.
   // A command can also report separate stdout, such as a completion message.
+  final preamble = textBeforeDiffs.isEmpty
+      ? ''
+      : AcpCommandToolPresentation.normalizeForComparison(textBeforeDiffs);
+  bool containsPreamble(String? text) =>
+      text != null &&
+      AcpCommandToolPresentation.normalizeForComparison(text)
+          .contains(preamble);
+
   final showTextBeforeDiffs =
-      textBeforeDiffs.isNotEmpty &&
-      !(explicitStderr?.contains(textBeforeDiffs) ?? false) &&
-      !(streamedOutput?.contains(textBeforeDiffs) ?? false);
+      preamble.isNotEmpty &&
+      !containsPreamble(explicitStderr) &&
+      !containsPreamble(streamedOutput);
   final String? stdout;
   if (explicitStdout != null && explicitStdout.isNotEmpty) {
     final output = _boundText(explicitStdout, maxToolTextChars);
-    stdout = showTextBeforeDiffs && !output.contains(textBeforeDiffs)
+    stdout = showTextBeforeDiffs && !containsPreamble(output)
         ? _boundText('$textBeforeDiffs\n$output', maxToolTextChars)
         : output;
   } else if (contentText != null &&

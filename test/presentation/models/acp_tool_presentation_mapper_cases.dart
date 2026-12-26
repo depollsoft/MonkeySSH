@@ -294,6 +294,27 @@ void registerAcpToolPresentationMapperTests() {
         null,
         'Done',
       ),
+      (
+        'colored stream with Windows line endings',
+        'On branch main\nClean',
+        {'exitCode': 1, 'stdout': 'Done'},
+        '\x1B[32mOn branch main\x1B[0m\r\nClean\r\n--- a',
+        'Done',
+      ),
+      (
+        'colored stdout keeps its formatting',
+        'On branch main',
+        {'exitCode': 1, 'stdout': 'On \x1B[32mbranch\x1B[0m main\r\nDone'},
+        null,
+        'On \x1B[32mbranch\x1B[0m main\r\nDone',
+      ),
+      (
+        'colored preamble already in stderr',
+        'On \x1B[32mbranch\x1B[0m main',
+        {'exitCode': 1, 'stdout': 'Done', 'stderr': 'On branch main'},
+        null,
+        'Done',
+      ),
       ('same error', 'denied', {'exitCode': 1, 'stderr': 'denied'}, null, null),
       ('same stream', 'On main', {'exitCode': 1}, 'On main\n--- a', null),
       (
