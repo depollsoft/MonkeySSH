@@ -2139,11 +2139,12 @@ class _TerminalView extends LeafRenderObjectWidget {
     MonkeyRenderTerminal renderObject,
   ) {
     renderObject
+      // Before the terminal, which is resized as it is set.
+      ..resizeTerminalToViewport = resizeTerminalToViewport
       ..terminal = terminal
       ..controller = controller
       ..offset = offset
       ..alignToTrailingEdges = alignToTrailingEdges
-      ..resizeTerminalToViewport = resizeTerminalToViewport
       ..resizeBottomInset = resizeBottomInset
       ..liveOutputAutoScroll = liveOutputAutoScroll
       ..liveOutputAutoScrollListenable = liveOutputAutoScrollListenable

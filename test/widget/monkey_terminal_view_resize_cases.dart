@@ -219,6 +219,26 @@ void registerMonkeyTerminalViewResizeTests() {
       },
     );
 
+    testWidgets('a view that switches to a shared terminal keeps its grid', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        buildTerminal(terminal: Terminal(), size: const Size(320, 240)),
+      );
+      final shared = Terminal()..resize(160, 50);
+
+      await tester.pumpWidget(
+        buildTerminal(
+          terminal: shared,
+          size: const Size(320, 240),
+          resizeTerminalToViewport: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect((shared.viewWidth, shared.viewHeight), (160, 50));
+    });
+
     testWidgets('size refresh re-sends the current viewport dimensions', (
       tester,
     ) async {
