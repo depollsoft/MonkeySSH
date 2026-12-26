@@ -39,9 +39,13 @@ jobs:
           TARGET: ${{ inputs.target }}
         run: |
           $files = @(Get-ChildItem -LiteralPath signing -File -Recurse -Force)
-          if ($files.Count -ne 1) { throw 'Expected a single executable' }
-          $pattern = if ($env:TARGET -eq 'app') { '^monkeyssh\.exe$' } else { '^MonkeySSH-\d+\.\d+\.\d+-windows-x64-setup\.exe$' }
-          if ($files[0].Name -cnotmatch $pattern) { throw 'Unexpected signing input' }
+          if ($env:TARGET -eq 'app') {
+            if ($files.Count -ne 2 -or $files.Name -cnotcontains 'monkeyssh.exe' -or
+                $files.Name -cnotcontains 'monkeyssh-update.exe') { throw 'Expected app and updater' }
+          } elseif ($files.Count -ne 1 -or $files[0].Name -cnotmatch '^MonkeySSH-\d+\.\d+\.\d+-windows-x64-setup\.exe$') {
+            throw 'Unexpected installer input'
+          }
+          $files.Name | Set-Content -LiteralPath "$env:RUNNER_TEMP/signing-inputs.txt"
 
       - uses: azure/login@v3.1.0
         with:
@@ -69,12 +73,15 @@ jobs:
           PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
         run: |
           $files = @(Get-ChildItem -LiteralPath signing -File -Recurse -Force)
-          if ($files.Count -ne 1) { throw 'Unexpected signing output' }
-          $signature = Get-AuthenticodeSignature -LiteralPath $files[0].FullName
-          if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
-              !$signature.TimeStamperCertificate -or !$env:PUBLISHER -or
-              $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -cne $env:PUBLISHER) {
-            throw 'Missing or invalid MonkeySSH signature, timestamp or publisher'
+          $expected = @(Get-Content -LiteralPath "$env:RUNNER_TEMP/signing-inputs.txt")
+          if (!$files.Count -or (Compare-Object -CaseSensitive $expected $files.Name)) { throw 'Unexpected signing output' }
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+                !$signature.TimeStamperCertificate -or !$env:PUBLISHER -or
+                $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -cne $env:PUBLISHER) {
+              throw 'Missing or invalid MonkeySSH signature, timestamp or publisher'
+            }
           }
 
       - uses: actions/upload-artifact@v7.0.2

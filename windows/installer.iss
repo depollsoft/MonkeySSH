@@ -1,6 +1,9 @@
 [Setup]
 AppId=xyz.depollsoft.monkeyssh
 AppName=MonkeySSH
+AppMutex=Local\DepollSoft.MonkeySSH
+Uninstallable=not Portable
+CreateUninstallRegKey=not Portable
 AppVersion={#AppVersion}
 AppPublisher=DepollSoft
 AppPublisherURL=https://github.com/depollsoft/MonkeySSH
@@ -18,6 +21,13 @@ WizardStyle=modern
 
 [Files]
 Source: "{#Bundle}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#Bundle}\data\desktop-version"; DestDir: "{app}\data"; DestName: "installed"; Flags: ignoreversion; Check: not Portable
 
 [Icons]
-Name: "{autoprograms}\MonkeySSH"; Filename: "{app}\monkeyssh.exe"; AppUserModelID: "xyz.depollsoft.monkeyssh"
+Name: "{autoprograms}\MonkeySSH"; Filename: "{app}\monkeyssh.exe"; AppUserModelID: "xyz.depollsoft.monkeyssh"; Check: not Portable
+
+[Code]
+function Portable: Boolean;
+begin
+  Result := ExpandConstant('{param:PORTABLE|0}') = '1';
+end;

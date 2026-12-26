@@ -387,6 +387,19 @@ class DeploymentContractsTest(unittest.TestCase):
                 if missing:
                     (Path(temp) / missing.name).rename(missing)
 
+    def test_release_signs_and_ships_the_updater_alongside_the_app(self):
+        jobs = self.workflows['release.yml']['jobs']
+        steps = jobs['build-desktop']['steps']
+        updater = next(s for s in steps if s.get('working-directory') == 'desktop/updater')
+        self.assertIn('main.current=$VERSION', updater['run'])
+        self.assertIn('MONKEYSSH_DESKTOP_UPDATES=true', json.dumps(steps))
+        upload = next(s for s in steps if s.get('with', {}).get('name') == 'windows-app-unsigned')
+        self.assertEqual(set(upload['with']['path'].splitlines()), {
+            'build/desktop/windows/monkeyssh.exe', 'build/desktop/windows/monkeyssh-update.exe'})
+        self.assertIn('monkeyssh-update.exe', json.dumps(jobs['package-windows']))
+        signer = self.workflows['sign-windows-desktop.yml']['jobs']['sign']
+        self.assertIn('monkeyssh-update.exe', json.dumps(signer['steps']))
+
     def test_desktop_signer_runs_without_a_checkout_or_cache(self):
         job = self.workflows['sign-windows-desktop.yml']['jobs']['sign']
         self.assertIn("github.event_name == 'release'", job['if'])

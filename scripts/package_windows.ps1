@@ -11,11 +11,14 @@ $desktop = Join-Path $root 'build\desktop'
 $bundle = Join-Path $desktop 'windows'
 if ($Phase -eq 'stage') {
     $release = Join-Path $root 'build\windows\x64\runner\Release'
+    $helper = Join-Path $root 'build\monkeyssh-update.exe'
     # A clean staging directory keeps symbols, import libraries and any
     # leftover files from earlier builds out of the distribution.
     New-Item -ItemType Directory -Path $bundle | Out-Null
     Copy-Item -LiteralPath "$release\monkeyssh.exe" -Destination $bundle
     Copy-Item -LiteralPath "$release\data" -Destination $bundle -Recurse
+    Copy-Item -LiteralPath $helper -Destination $bundle
+    Set-Content -LiteralPath "$bundle\data\desktop-version" -Value $Version -NoNewline -Encoding ascii
     Get-ChildItem -LiteralPath $release -File -Filter '*.dll' |
         Copy-Item -Destination $bundle
 
@@ -28,7 +31,7 @@ if ($Phase -eq 'stage') {
     Get-ChildItem -LiteralPath $crt.FullName -File -Filter '*.dll' |
         Copy-Item -Destination $bundle
 }
-foreach ($file in @('monkeyssh.exe', 'flutter_windows.dll', 'vcruntime140.dll', 'msvcp140.dll',
+foreach ($file in @('monkeyssh.exe', 'monkeyssh-update.exe', 'data\desktop-version', 'flutter_windows.dll', 'vcruntime140.dll', 'msvcp140.dll',
         'data\icudtl.dat', 'data\app.so', 'data\flutter_assets\assets\monkeymux\manifest.json')) {
     if (!(Test-Path -LiteralPath (Join-Path $bundle $file) -PathType Leaf)) { throw "Missing $file" }
 }

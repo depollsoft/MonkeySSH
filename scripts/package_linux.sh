@@ -19,6 +19,7 @@ desktop="usr/share/applications/$app.desktop"
 icon="usr/share/icons/hicolor/256x256/apps/$app.png"
 mkdir -p "$root/usr/bin" "$root/usr/lib/monkeyssh" "$root/$(dirname "$desktop")" "$root/$(dirname "$icon")"
 cp -a "$bundle/." "$root/usr/lib/monkeyssh/"
+install -m 755 build/monkeyssh-update "$root/usr/lib/monkeyssh/monkeyssh-update"
 ln -s ../lib/monkeyssh/monkeyssh "$root/usr/bin/monkeyssh"
 convert assets/icons/monkeyssh_icon.png -resize 256x256 "$root/$icon"
 cat > "$root/$desktop" <<EOF
@@ -44,13 +45,14 @@ Section: net
 Priority: optional
 Homepage: https://github.com/depollsoft/MonkeySSH
 Depends: libc6 (>= 2.39), libstdc++6, libgtk-3-0t64 | libgtk-3-0, libsecret-1-0, liblzma5, libgl1, libegl1
-Recommends: avahi-daemon, default-dbus-session-bus | dbus-session-bus, gnome-keyring | keepassxc
+Recommends: pkexec, avahi-daemon, default-dbus-session-bus | dbus-session-bus, gnome-keyring | keepassxc
 Description: SSH client with SFTP, terminal sessions and agent chat
 EOF
 deb="$out/MonkeySSH-$version-linux-amd64.deb"
 dpkg-deb --build --root-owner-group "$root" "$deb"
 dpkg-deb --extract "$deb" "$work/installed"
 test -x "$work/installed/usr/bin/monkeyssh"
+test -x "$work/installed/usr/lib/monkeyssh/monkeyssh-update"
 cmp "$bundle/monkeyssh" "$work/installed/usr/bin/monkeyssh"
 
 # Reuse the exact same file tree. Supply the runtime embedded in the pinned
@@ -69,4 +71,5 @@ ARCH=x86_64 "$tool" --appimage-extract-and-run --runtime-file "$work/runtime" "$
 # Test the published image without requiring FUSE in CI.
 (cd "$work" && "$image" --appimage-extract >/dev/null)
 test -x "$work/squashfs-root/AppRun"
+test -x "$work/squashfs-root/usr/lib/monkeyssh/monkeyssh-update"
 cmp "$bundle/monkeyssh" "$work/squashfs-root/AppRun"

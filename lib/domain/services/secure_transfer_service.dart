@@ -256,6 +256,12 @@ class SecureTransferService {
     SettingKeys.monetizationEntitlementUpdatedAt,
   };
 
+  static const _preservedSettings = {
+    ..._billingSettings,
+    SettingKeys.desktopAutoUpdate,
+    SettingKeys.desktopLastUpdateCheck,
+  };
+
   /// Settings that stay on this device and never travel. The MonkeyMux offer
   /// list belongs to this device's onboarding, and its host ids would point
   /// at other hosts elsewhere. Agent forwarding hands a host this phone's
@@ -264,7 +270,7 @@ class SecureTransferService {
   /// exist on this device. Extended keyboard visibility depends on the
   /// device's own keyboard and form factor.
   static const _deviceLocalSettingsKeys = {
-    ..._billingSettings,
+    ..._preservedSettings,
     SettingKeys.nearbyProSources,
     SettingKeys.nearbySyncKey,
     SettingKeys.nearbySyncState,
@@ -1284,7 +1290,7 @@ class SecureTransferService {
     if (clearExisting) {
       await (_db.delete(
         _db.settings,
-      )..where((row) => row.key.isNotIn(_billingSettings))).go();
+      )..where((row) => row.key.isNotIn(_preservedSettings))).go();
     }
     if (localShowKeyboardToolbar != null) {
       await _db

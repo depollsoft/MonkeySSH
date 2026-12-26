@@ -22,6 +22,12 @@ import 'settings_json_list.dart';
 
 /// Keys for app settings.
 abstract final class SettingKeys {
+  /// Check GitHub automatically on this desktop installation.
+  static const desktopAutoUpdate = 'desktop_auto_update';
+
+  /// Local timestamp of a successful no-update check.
+  static const desktopLastUpdateCheck = 'desktop_last_update_check';
+
   /// Encrypted local enrollment for nearby sync.
   static const nearbySyncKey = 'nearby_sync_key';
 

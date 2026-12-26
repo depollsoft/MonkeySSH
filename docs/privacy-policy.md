@@ -12,6 +12,15 @@ When you connect to a server, your device sends the information required by SSH,
 
 Saved credentials and private keys are stored locally using platform security features where available. MonkeySSH supports PIN and biometric app unlock to help protect local app data. You are responsible for the servers, accounts, and keys you add to the app.
 
+## Desktop updates
+
+Windows and Linux builds from GitHub Releases check GitHub for a stable release
+by default. GitHub and its download providers see the network address and the
+requested release files. When verifying a download, the updater also requests
+public signing metadata from Sigstore. No saved hosts, SSH credentials, session
+content or account identifiers are sent. Turn off future automatic checks in
+**Settings → About**. You can still check and update manually.
+
 ## Nearby sync
 
 If you enable nearby sync, MonkeySSH advertises a temporary service name and port

@@ -131,8 +131,11 @@ build targets Ubuntu 24.04 and compatible systems. It uses GTK 3, a desktop
 Secret Service keyring and Avahi for Nearby sync.
 
 See [desktop verification and setup](docs/deployment.md#desktop-downloads)
-to check a package before installing it. To update, download the new version
-and rerun the installer or replace the extracted bundle or AppImage.
+to check a package before installing it. GitHub desktop builds check for stable
+updates daily. Under **Settings → About → Automatic updates**, you can turn off
+future checks or check manually. Windows installs when you close all windows.
+An AppImage updates in place for the next launch. Debian users choose **Install
+update** and approve the system prompt. No update forces an SSH session to close.
 
 ## Development
 

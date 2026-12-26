@@ -31,6 +31,7 @@ import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/agent_session_discovery_service.dart';
 import '../../domain/services/app_review_demo_service.dart';
 import '../../domain/services/auth_service.dart';
+import '../../domain/services/desktop_update_service.dart';
 import '../../domain/services/hidden_agent_tools.dart';
 import '../../domain/services/home_screen_shortcut_service.dart';
 import '../../domain/services/host_cli_launch_preferences_service.dart';
@@ -194,6 +195,30 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   // Nothing in build reads this flag, so no rebuild is needed to clear it.
   void _releaseTerminalRouteGuard() => _isOpeningTerminalRoute = false;
 
+  DesktopUpdateService? _updates;
+
+  void _notifyDesktopUpdate() {
+    final updates = _updates;
+    if (!mounted ||
+        updates == null ||
+        ModalRoute.isCurrentOf(context) != true) {
+      return;
+    }
+    if (updates.status != DesktopUpdateStatus.debian &&
+        updates.status != DesktopUpdateStatus.windows &&
+        updates.status != DesktopUpdateStatus.updated) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(updates.message),
+        action: updates.status == DesktopUpdateStatus.debian
+            ? SnackBarAction(label: 'Install', onPressed: updates.installDebian)
+            : null,
+      ),
+    );
+  }
+
   StreamSubscription<String>? _incomingTransferSubscription;
   final Queue<String> _incomingTransferQueue = Queue<String>();
   String? _activeIncomingTransferPayload;
@@ -223,6 +248,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     super.initState();
     _selectedIndex = widget.initialTab.index;
     WidgetsBinding.instance.addObserver(this);
+    if (supportsDesktopUpdates) {
+      final updates = ref.read(desktopUpdateServiceProvider);
+      _updates = updates;
+      updates.addListener(_notifyDesktopUpdate);
+    }
     final transferIntentService = ref.read(transferIntentServiceProvider);
     _incomingTransferSubscription = transferIntentService.incomingPayloads
         .listen((payload) {
@@ -258,6 +288,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _updates?.removeListener(_notifyDesktopUpdate);
     unawaited(_incomingTransferSubscription?.cancel());
     unawaited(_homeScreenShortcutSubscription?.cancel());
     super.dispose();

@@ -15,6 +15,7 @@ import '../domain/services/acp_lifecycle_service.dart';
 import '../domain/services/app_privacy_cover_service.dart';
 import '../domain/services/auth_service.dart';
 import '../domain/services/background_ssh_service.dart';
+import '../domain/services/desktop_update_service.dart';
 import '../domain/services/home_screen_shortcut_service.dart';
 import '../domain/services/host_agent_features_service.dart';
 import '../domain/services/local_notification_service.dart';
@@ -214,6 +215,11 @@ class _BackgroundLifecycleBridgeState
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (supportsDesktopUpdates) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) ref.read(desktopUpdateServiceProvider);
+      });
+    }
     if (supportsNearbySync) {
       _nearbySyncSubscription = ref.listenManual(
         nearbySyncStartupProvider,

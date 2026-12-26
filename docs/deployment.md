@@ -133,11 +133,11 @@ Install and start Avahi for Nearby sync.
 The [Windows helper setup](monkeymux-assets.md#enable-windows-signing)
 must be enabled. The desktop signing jobs reuse the helper workflow’s
 authorized environment and Azure Artifact Signing profile. No additional
-client secret is needed. Each signing job handles one executable without
-checking out the source. It checks the timestamp, publisher and Authenticode
-status. The packaging job compares the signed app with the original build
-and uses it for both the ZIP and Inno Setup installer. A second signing job
-signs the resulting installer.
+client secret is needed. The first signing job signs the app and updater
+without checking out the source. It checks the timestamp, publisher and
+Authenticode status of both. The packaging job compares both executables
+with the originals and puts them in the ZIP and Inno Setup installer.
+A separate signing job signs the resulting installer.
 
 GitHub Actions signs the digests of all four downloads with a Sigstore
 build provenance attestation and verifies it before upload. This also
@@ -152,11 +152,53 @@ gh attestation verify MonkeySSH-1.2.3-linux-x64.AppImage \
 ```
 
 A missing package, approval or signature stops the release asset upload.
-The store deployment jobs remain independent. For local packaging tests,
-run `flutter build linux --release --no-tree-shake-icons` followed by
-`bash scripts/package_linux.sh 1.2.3`, or run `flutter build windows
---release --no-tree-shake-icons` followed by `./scripts/package_windows.ps1
--Phase stage -Version 1.2.3` and the same command with `-Phase package`.
+The store deployment jobs remain independent.
+
+#### Automatic updates
+
+The GitHub desktop packages ship with `monkeyssh-update` beside the main
+executable. It checks the public latest release and accepts only a higher
+stable `x.y.z` version, with an optional `v` tag prefix. Keep tag and package
+versions aligned. The updater verifies Sigstore provenance for the exact
+`depollsoft/MonkeySSH` release workflow and tag, the filename and SHA-256.
+It also checks Authenticode for Windows installers. Missing assets, failed
+verification and network errors leave the running copy alone.
+
+The automatic check runs at startup and during foreground use. After a
+successful check with no newer release it waits a day. Failed checks can
+retry on the next launch or hourly while open. The switch in **Settings →
+About** controls future checks on that device. A manual check also downloads
+and applies a newer release, even with the switch off.
+
+- **Windows** waits for all windows to close and runs Setup in the current
+  directory without restarting applications. An extracted ZIP receives the
+  same signed installer in portable mode, without creating shortcuts or an
+  uninstall entry.
+- **AppImage** requires write access to the directory containing the image.
+  The updater replaces it atomically, keeping the original filename. The
+  running application continues using the previous image.
+- **Debian** waits for **Install update** before requesting authorization through
+  `pkexec`. A desktop polkit agent and `dpkg` are required. If the prompt is
+  dismissed or unavailable, the downloaded release can also be installed
+  manually from GitHub. Reopen the application to use the new version.
+
+For local packaging tests, run the following from the repository root in
+Bash or Git Bash, using the same version in each step. Development builds
+leave automatic updates off unless the release flag is explicitly enabled.
+
+```bash
+# Linux
+(cd desktop/updater && go build -trimpath -ldflags '-s -w -X main.current=1.2.3' -o ../../build/monkeyssh-update .)
+flutter build linux --release --no-tree-shake-icons --build-name=1.2.3
+bash scripts/package_linux.sh 1.2.3
+
+# Windows
+(cd desktop/updater && go build -trimpath -ldflags '-s -w -H=windowsgui -X main.current=1.2.3' -o ../../build/monkeyssh-update.exe .)
+flutter build windows --release --no-tree-shake-icons --build-name=1.2.3
+pwsh -File scripts/package_windows.ps1 -Phase stage -Version 1.2.3
+pwsh -File scripts/package_windows.ps1 -Phase package -Version 1.2.3
+```
+
 Local builds under `build/desktop` are unsigned. The release uses Inno Setup 6
 and the x64 Visual C++ redistributable files from Visual Studio.
 

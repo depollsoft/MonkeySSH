@@ -178,7 +178,7 @@ def classify(paths):
         )
         result['windows'] |= windows_test_input
         result['windows_native'] |= path in WINDOWS_TEST_INPUTS
-        result['go'] |= daemon or payload or contract or path in {
+        result['go'] |= daemon or payload or contract or path.startswith('desktop/updater/') or path in {
             '.github/workflows/ci.yml', 'scripts/go_test_parallel.py',
         }
         result['functions'] |= (

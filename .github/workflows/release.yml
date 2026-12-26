@@ -292,10 +292,31 @@ jobs:
         if: runner.os == 'Windows'
         run: python scripts/fetch_windows_firebase_sdk.py --dest "$env:RUNNER_TEMP/firebase-cpp-sdk"
 
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: desktop/updater/go.mod
+          cache-dependency-path: desktop/updater/go.sum
+
+      - name: Build the release verifier and updater
+        working-directory: desktop/updater
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go test -mod=readonly ./...
+          flags="-s -w -X main.current=$VERSION"
+          binary=monkeyssh-update
+          if [[ "$TARGET" == windows ]]; then
+            flags="$flags -H=windowsgui"
+            binary+=.exe
+          fi
+          go build -mod=readonly -trimpath -ldflags "$flags" -o "../../build/$binary" .
+
       - name: Build release from the published tag
         shell: bash
         run: |
           flutter build "$TARGET" --release --no-pub --no-tree-shake-icons \
+            --dart-define=MONKEYSSH_DESKTOP_UPDATES=true \
             --build-name="$VERSION" --build-number="$BUILD_NUMBER"
 
       - name: Package and check Linux downloads
@@ -321,7 +342,9 @@ jobs:
         if: runner.os == 'Windows'
         with:
           name: windows-app-unsigned
-          path: build/desktop/windows/monkeyssh.exe
+          path: |
+            build/desktop/windows/monkeyssh.exe
+            build/desktop/windows/monkeyssh-update.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -368,9 +391,11 @@ jobs:
       - name: Verify the signed executable matches the build
         shell: pwsh
         run: |
-          python -c "import sys; sys.path.insert(0, 'scripts'); from pathlib import Path; from windows_monkeymux_signing import check_contents; check_contents(Path('build/desktop/windows/monkeyssh.exe').read_bytes(), Path('signed/monkeyssh.exe').read_bytes())"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Copy-Item -LiteralPath signed/monkeyssh.exe -Destination build/desktop/windows/monkeyssh.exe -Force
+          foreach ($name in 'monkeyssh.exe', 'monkeyssh-update.exe') {
+            python -c "import sys; sys.path.insert(0, 'scripts'); from pathlib import Path; from windows_monkeymux_signing import check_contents; check_contents(Path('build/desktop/windows/$name').read_bytes(), Path('signed/$name').read_bytes())"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Copy-Item -LiteralPath "signed/$name" -Destination "build/desktop/windows/$name" -Force
+          }
 
       - name: Build installer and portable ZIP from the same signed app
         run: ./scripts/package_windows.ps1 -Phase package -Version $env:VERSION
