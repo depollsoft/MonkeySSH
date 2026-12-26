@@ -16,6 +16,7 @@ import 'package:monkeyssh/presentation/widgets/acp_audio_player.dart';
 import 'package:monkeyssh/presentation/widgets/acp_code_block.dart';
 import 'package:monkeyssh/presentation/widgets/acp_entry_actions.dart';
 import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
+import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_virtualization.dart';
 import 'package:monkeyssh/presentation/widgets/acp_message_thread.dart';
@@ -62,6 +63,9 @@ Widget wrap(
     child: Scaffold(body: child),
   ),
 );
+
+String _codeLine(int i, int first, String indent) =>
+    '${i == first ? '$indent```text\n' : ''}$indent$i ${'word ' * 12}\n';
 
 void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
@@ -2508,6 +2512,75 @@ void main() {
       expect(horizontal().position.maxScrollExtent, 0);
     },
   );
+
+  final words = List.filled(20, 'words').join(' ');
+  for (final (what, block) in [
+    ('list', (int i) => '- item $i with [a link](/$i), `code` and $words\n'),
+    ('table', (int i) => i == 0 ? '| a |\n|---|\n' : '| cell $i $words |\n'),
+    (
+      'fence after a list',
+      (int i) => i < 9 ? '- item $i\n' : _codeLine(i, 9, ''),
+    ),
+    (
+      'fence in an item',
+      (int i) => i < 9 ? '- item $i\n' : _codeLine(i, 9, '  '),
+    ),
+  ]) {
+    testWidgets('a $what that streams past the split looks as if it were new', (
+      tester,
+    ) async {
+      const size = Size(800, 5000);
+      await tester.binding.setSurfaceSize(size);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      // The reply shortly before the split, at it and after it, each with a
+      // line that has only started.
+      final replies = <String>[];
+      final source = StringBuffer();
+      for (var i = 0; replies.length < 3; i++) {
+        source.write(block(i));
+        if (source.length >
+            kAcpMarkdownVirtualChunkChars + 400 * (replies.length - 1)) {
+          replies.add('$source${block(i + 1).substring(0, 6)}');
+        }
+      }
+      Future<List<Object>> shown(Key key, String markdown) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMessageThread(
+              key: key,
+              entries: [
+                AcpAssistantMessageEntry(
+                  id: 'reply',
+                  markdown: markdown,
+                  status: AcpStreamStatus.streaming,
+                ),
+              ],
+            ),
+            size: size,
+          ),
+        );
+        await tester.pump(const Duration(seconds: 1));
+        return [
+          for (final text in tester.widgetList<EditableText>(
+            find.byType(EditableText),
+          ))
+            (tester.getRect(find.byWidget(text)), text.controller.text),
+          for (final block in tester.widgetList<AcpCodeBlock>(
+            find.byType(AcpCodeBlock),
+          ))
+            block.code,
+        ];
+      }
+
+      const grown = ValueKey('grown');
+      final streamed = [for (final reply in replies) await shown(grown, reply)];
+      expect(find.byType(AcpMarkdown), findsAtLeastNWidgets(2));
+      for (final (i, reply) in replies.indexed) {
+        expect(streamed[i], isNotEmpty);
+        expect(streamed[i], await shown(UniqueKey(), reply));
+      }
+    });
+  }
 
   testWidgets('keeps long transcripts lazy', (tester) async {
     await tester.pumpWidget(
