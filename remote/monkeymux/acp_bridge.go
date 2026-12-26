@@ -191,9 +191,12 @@ type acpWireMessage struct {
 // acpBridgeInfo contains only bounded bridge/session metadata. It excludes the
 // launch command, stderr, prompts, responses, and all other ACP payloads.
 type acpBridgeInfo struct {
-	ID         string `json:"id"`
-	ProviderID string `json:"providerId,omitempty"`
-	SessionID  string `json:"sessionId,omitempty"`
+	// DrainingExit keeps a new watcher or an expiring hold from retiring the
+	// window early without hiding the provider's actual state from clients.
+	DrainingExit bool   `json:"drainingExit,omitempty"`
+	ID           string `json:"id"`
+	ProviderID   string `json:"providerId,omitempty"`
+	SessionID    string `json:"sessionId,omitempty"`
 	// OpenSessionIDs lists the sessions the agent has open beside SessionID:
 	// the one the bridge was started to load, until it is, and those its
 	// clients show. HandoffChild marks the bridge of an agent another agent
@@ -283,6 +286,8 @@ type acpBridgeClient struct {
 	// lastTaken is when that last happened, in Unix nanoseconds.
 	room      chan struct{}
 	lastTaken atomic.Int64
+	// finalFlushed reports that the writer flushed the last state and all preceding output.
+	finalFlushed chan struct{}
 	// primed is written before anything else: the hello, then the markers
 	// and pending requests the attach composed. replay is the retained
 	// events snapshotted at attach, of which those after replayAfter are
@@ -538,6 +543,7 @@ type acpBridge struct {
 	done                        chan struct{}
 	servedDone                  chan struct{}
 	ended                       chan struct{} // guarded by mu; see endLocked
+	drainingExit                bool          // guarded by mu; native window cleanup must wait for the final state
 	servedDoneOnce              sync.Once
 }
 
@@ -782,7 +788,7 @@ func waitForAcpBridge(id string, status func(string) (acpBridgeInfo, error), tic
 				fmt.Fprint(output, "The agent keeps running when this terminal disconnects.\r\n")
 				introduced = true
 			}
-			if acpStateEnded(info.State) {
+			if acpStateEnded(info.State) && !info.DrainingExit {
 				return nil
 			}
 		} else if isStaleUnixSocketError(err) {
@@ -1129,7 +1135,10 @@ func isAcpHangup(err error) bool {
 }
 
 func isAcpConnectionResetError(err error) bool {
-	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+	// macOS returns ENOTCONN on write to a Unix socket whose peer closed while
+	// the connection was still in the listen backlog or tearing down.
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ENOTCONN) {
 		return true
 	}
 	return runtime.GOOS == "windows" &&
@@ -1778,8 +1787,9 @@ func (b *acpBridge) waitForProvider() {
 		exitCode = exitErr.ExitCode()
 	}
 	b.mu.Lock()
+	var drain []*acpBridgeClient
 	if b.state != "stopped" {
-		b.endLocked("exited")
+		drain = b.startDrainLocked("exited")
 		b.lastActivity = time.Now()
 	}
 	b.pendingRequests = map[string]struct{}{}
@@ -1804,6 +1814,7 @@ func (b *acpBridge) waitForProvider() {
 	b.releaseAllPendingReplayLocked()
 	b.mu.Unlock()
 	b.publish("state", nil, "exited", &exitCode)
+	b.finishDrain("exited", drain)
 }
 
 func (b *acpBridge) awaitProviderReapReady() {
@@ -3719,12 +3730,14 @@ func tryEnqueueAcpClient(client *acpBridgeClient, message acpWireMessage) bool {
 
 func (b *acpBridge) failProviderProtocol() {
 	b.mu.Lock()
+	var drain []*acpBridgeClient
 	if b.state == "running" {
-		b.endLocked("protocol_error")
+		drain = b.startDrainLocked("protocol_error")
 		b.lastActivity = time.Now()
 	}
 	b.mu.Unlock()
 	b.publish("state", nil, "protocol_error", nil)
+	b.finishDrain("protocol_error", drain)
 	b.closeProviderInput()
 	b.stopProviderProcess()
 }
@@ -3953,6 +3966,7 @@ func (b *acpBridge) handleAttach(
 		send:           make(chan acpWireMessage, acpClientLiveQueueCapacity),
 		done:           make(chan struct{}),
 		room:           make(chan struct{}, 1),
+		finalFlushed:   make(chan struct{}, 1),
 		label:          lease.label,
 		token:          lease.token,
 		leaseAware:     lease.aware,
@@ -4619,8 +4633,9 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 		// lease-aware writers flush per frame so a takeover immediately preempts
 		// queued frames instead of delivering frames already buffered in bw.
 		displaced := false
+		final := message.Type == "state" && acpStateEnded(message.State)
 		if !client.leaseAware {
-			for bw.Buffered() < 32*1024 {
+			for !final && bw.Buffered() < 32*1024 {
 				select {
 				case <-client.done:
 					return
@@ -4638,6 +4653,7 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 					displaced = true
 				case next := <-client.send:
 					client.noteRoom()
+					final = next.Type == "state" && acpStateEnded(next.State)
 					if err := writeAcpWireFrame(bw, next); err != nil {
 						b.detachClient(client.id)
 						return
@@ -4651,6 +4667,12 @@ func (b *acpBridge) writeClient(client *acpBridgeClient) {
 		if err := bw.Flush(); err != nil {
 			b.detachClient(client.id)
 			return
+		}
+		if final {
+			select {
+			case client.finalFlushed <- struct{}{}:
+			default:
+			}
 		}
 		if displaced {
 			writeLeaseNotice(client)
@@ -4946,6 +4968,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		Provider:        b.provider,
 		CommandHash:     b.commandHash,
 		State:           b.state,
+		DrainingExit:    b.drainingExit,
 		ClientCount:     len(b.clients),
 		PendingRequest:  len(b.pendingRequests),
 		InFlightTurn:    len(b.inFlightTurns) + len(b.push.activeTurns),

@@ -1,11 +1,16 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:crypto/crypto.dart' show sha256;
+import 'package:flutter/foundation.dart'
+    show SynchronousFuture, defaultTargetPlatform;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../domain/models/host_notifications.dart';
 import '../domain/services/auth_service.dart';
+import '../domain/services/background_ssh_service.dart';
 import '../domain/services/host_notification_prefs_reader.dart';
 import '../domain/services/local_notification_service.dart';
 import '../domain/services/monkeymux_service.dart';
@@ -208,8 +213,30 @@ class PushNotificationBridge extends ConsumerStatefulWidget {
       _PushNotificationBridgeState();
 }
 
+class _LiveActivityTapObserver with WidgetsBindingObserver {
+  _LiveActivityTapObserver(this._openLiveActivity);
+
+  final Future<void> Function(String) _openLiveActivity;
+
+  // Registered before the general link handler. An external URL is never
+  // trusted as a push payload. Only a match still in Notification Center can
+  // take the ordinary push tap path, including its app-lock gate.
+  @override
+  Future<bool> didPushRouteInformation(RouteInformation routeInformation) {
+    final uri = routeInformation.uri;
+    if (uri.scheme != 'monkeyssh' || uri.host != 'activity') {
+      return super.didPushRouteInformation(routeInformation);
+    }
+    if (RegExp(r'^/[a-f0-9]{64}$').hasMatch(uri.path)) {
+      unawaited(_openLiveActivity(uri.path.substring(1)));
+    }
+    return SynchronousFuture(true);
+  }
+}
+
 class _PushNotificationBridgeState
     extends ConsumerState<PushNotificationBridge> {
+  _LiveActivityTapObserver? _activityTaps;
   AppLifecycleListener? _lifecycle;
   StreamSubscription<PushRemoteMessage>? _foregroundMessages;
   StreamSubscription<PushRemoteMessage>? _openedMessages;
@@ -301,6 +328,31 @@ class _PushNotificationBridgeState
     _active = true;
     // Builds the controller, which loads settings and starts host sync.
     ref.read(pushNotificationControllerProvider);
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      final observer = _activityTaps = _LiveActivityTapObserver(
+        _openLiveActivity,
+      );
+      WidgetsBinding.instance.addObserver(observer);
+      ref.listenManual(
+        pushNotificationControllerProvider.select(
+          (state) =>
+              state.enabled &&
+              state.failure != PushSetupFailure.permissionDenied,
+        ),
+        (_, enabled) {
+          final controller = ref.read(
+            pushNotificationControllerProvider.notifier,
+          );
+          unawaited(
+            BackgroundSshService.setLiveActivityPush(
+              enabled ? controller.setLiveActivityToken : null,
+            ),
+          );
+          if (!enabled) controller.setLiveActivityToken(null);
+        },
+        fireImmediately: true,
+      );
+    }
     final gateway = ref.read(pushMessagingGatewayProvider);
     _foregroundMessages = gateway.onMessage.listen(_handleForegroundMessage);
     _openedMessages = gateway.onMessageOpenedApp.listen(_handleOpenedMessage);
@@ -326,6 +378,10 @@ class _PushNotificationBridgeState
     _router?.routerDelegate.removeListener(_reportVisibility);
     unawaited(_windowStates?.cancel());
     if (_active) {
+      if (_activityTaps case final observer?) {
+        WidgetsBinding.instance.removeObserver(observer);
+        unawaited(BackgroundSshService.setLiveActivityPush(null));
+      }
       unawaited(_foregroundMessages?.cancel());
       unawaited(_openedMessages?.cancel());
       unawaited(_localPushTaps?.cancel());
@@ -660,6 +716,26 @@ class _PushNotificationBridgeState
     }
     return target.bridgeId == null &&
         controller.shouldSuppressInForeground(target);
+  }
+
+  Future<void> _openLiveActivity(String digest) async {
+    final List<DeliveredNotification> delivered;
+    try {
+      delivered = await ref
+          .read(localNotificationServiceProvider)
+          .deliveredNotifications();
+    } on Object {
+      return;
+    }
+    if (!mounted) return;
+    for (final notification in delivered) {
+      final payload = notification.pushPayload;
+      if (payload != null &&
+          sha256.convert(utf8.encode(payload)).toString() == digest) {
+        await _handleOpenedMessage(_localPushMessage(payload));
+        return;
+      }
+    }
   }
 
   Future<void> _handleInitialMessage(PushMessagingGateway gateway) async {

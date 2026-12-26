@@ -10677,6 +10677,16 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     }
   }
 
+  var _backgroundWork = (working: 0, waiting: 0);
+
+  /// Keep ordinary SSH lifecycle updates and changes in agent work on the
+  /// same queue so a late update cannot restart a stopped service.
+  Future<void> updateBackgroundWork(({int working, int waiting}) counts) async {
+    if (_backgroundWork == counts) return;
+    _backgroundWork = counts;
+    await _queueBackgroundStatusSync();
+  }
+
   Future<void> _syncBackgroundStatus() async {
     final connections = getActiveConnections();
     if (connections.isEmpty) {
@@ -10691,6 +10701,8 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     await BackgroundSshService.updateStatus(
       connectionCount: connections.length,
       connectedCount: connectedCount,
+      workingCount: _backgroundWork.working,
+      waitingCount: _backgroundWork.waiting,
     );
   }
 
