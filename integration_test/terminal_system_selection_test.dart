@@ -79,7 +79,6 @@ void main() {
     final terminal = Terminal();
     final controller = TerminalController();
     final terminalViewKey = GlobalKey<MonkeyTerminalViewState>();
-    final selectionChanges = <SelectedContent?>[];
 
     await tester.pumpWidget(
       MaterialApp(
@@ -91,7 +90,6 @@ void main() {
               controller: controller,
               readOnly: true,
               useSystemSelection: true,
-              onSystemSelectionChanged: selectionChanges.add,
             ),
           ),
         ),
@@ -108,6 +106,19 @@ void main() {
           renderTerminal.cellSize.center(Offset.zero),
     );
 
+    final selectionChanges = <String?>[];
+    void recordSelection() {
+      final selection = controller.selection;
+      selectionChanges.add(
+        selection == null
+            ? null
+            : terminal.buffer.getText(selection).trimRight(),
+      );
+    }
+
+    controller.addListener(recordSelection);
+    addTearDown(() => controller.removeListener(recordSelection));
+
     await tester.longPressAt(cellCenter(const CellOffset(13, 0)));
     await tester.pumpAndSettle();
 
@@ -115,7 +126,7 @@ void main() {
     expect(controller.selection, isNotNull);
     expect(renderTerminal.getSelectedContent()?.plainText, 'alpha');
     expect(selectionChanges, isNotEmpty);
-    expect(selectionChanges.last?.plainText, 'alpha');
+    expect(selectionChanges.last, 'alpha');
 
     controller.setSelection(
       terminal.buffer.createAnchorFromOffset(const CellOffset(11, 0)),

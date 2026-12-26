@@ -527,17 +527,29 @@ class TmuxService implements RemoteMultiplexerService {
         }
         output = result.output;
       } else {
-        output = session.remoteIsWindows
-            ? await _execWindowsPowerShell(
-                session,
-                buildWindowsAgentToolDetectionScript(),
-                priority: priority,
-              )
-            : await _exec(
-                session,
-                buildAgentToolDetectionCommand(),
-                priority: priority,
-              );
+        if (session.remoteIsWindows) {
+          final result = await _execWindowsPowerShell(
+            session,
+            buildWindowsAgentToolDetectionScript(),
+            priority: priority,
+          );
+          final known = state.installedAgentTools;
+          if (result.timedOut &&
+              result.output.trim().isEmpty &&
+              known != null &&
+              _ownsState(session.connectionId, state)) {
+            // The probe prints only once it is done, so this says nothing about
+            // the agents that an earlier one found.
+            return known.tools;
+          }
+          output = result.output;
+        } else {
+          output = await _exec(
+            session,
+            buildAgentToolDetectionCommand(),
+            priority: priority,
+          );
+        }
       }
       final installed = parseInstalledAgentTools(output);
       final preferredExecutables = <AgentLaunchTool, String>{
@@ -2683,7 +2695,7 @@ class TmuxService implements RemoteMultiplexerService {
     }, priority: priority);
   }
 
-  Future<String> _execWindowsPowerShell(
+  Future<({String output, bool timedOut})> _execWindowsPowerShell(
     SshSession session,
     String script, {
     SshExecPriority priority = SshExecPriority.normal,
@@ -2704,7 +2716,7 @@ class TmuxService implements RemoteMultiplexerService {
           commandKind: 'tool_detection',
         );
         finished = !result.timedOut;
-        return result.output;
+        return result;
       } finally {
         if (finished) {
           execSession.close();

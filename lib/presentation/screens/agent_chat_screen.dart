@@ -3989,14 +3989,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     AcpUnreadState? unread,
     List<ui.AcpTimelineEntry> entries,
   ) {
-    final liveIndex = unread?.dividerEntryIndex;
-    if (unread == null || liveIndex == null) return null;
-    var index = liveIndex;
-    if (!identical(entries, _lastLiveEntries)) {
-      final id = _lastLiveEntries?.elementAtOrNull(liveIndex)?.id;
-      index = entries.indexWhere((entry) => entry.id == id);
-      if (index < 0) return null;
-    }
+    final index = unread?.dividerIndexIn(_lastLiveEntries, entries);
+    if (unread == null || index == null) return null;
     return AcpThreadUnreadDivider(
       entryIndex: index,
       earlierHistoryUnavailable: unread.earlierHistoryUnavailable,
