@@ -3261,6 +3261,7 @@ void registerDomainModelsAcpTimelineTests() {
           'output': entry.rawOutput,
           'terminal': entry.streamedTerminalOutput,
           'exit': entry.streamedTerminalExitCode,
+          'canCancel': entry.canCancel,
         },
         AcpActivityRecord() => (
           entry.fields['title'],
@@ -3305,6 +3306,7 @@ void registerDomainModelsAcpTimelineTests() {
               'title': 'Build',
               'kind': 'execute',
               'status': 'pending',
+              'capabilities': {'cancel': <String, Object?>{}},
               'rawInput': {'command': 'make'},
               'locations': [
                 {'path': '/repo/Makefile'},
@@ -3317,6 +3319,20 @@ void registerDomainModelsAcpTimelineTests() {
             }),
             tool({'status': 'completed', 'rawOutput': 'Built'}),
             tool({'title': 'Build it', 'content': <Object?>[]}),
+          ],
+        ),
+        (
+          'a tool call that can no longer be stopped',
+          [
+            tool({
+              'sessionUpdate': 'tool_call',
+              'title': 'Wait',
+              'capabilities': {'cancel': <String, Object?>{}},
+            }),
+            tool({'status': 'in_progress'}),
+            tool({'capabilities': null}),
+            chunk('Done'),
+            tool({'status': 'completed'}),
           ],
         ),
         (
@@ -3453,6 +3469,24 @@ void registerDomainModelsAcpTimelineTests() {
           }
         });
       }
+
+      test('cannot be stopped again after too much output for one entry', () {
+        AcpToolCallEntry toolOf(Map<String, Object?> fields) {
+          final builder = AcpTimelineBuilder(
+            limits: const AcpTimelineLimits(maxEntryBytes: 512),
+          )..apply(AcpSessionUpdate.fromJson(tool(fields)));
+          return builder.snapshot().entries.single as AcpToolCallEntry;
+        }
+
+        final here = toolOf({
+          'title': 'Build',
+          'capabilities': {'cancel': <String, Object?>{}},
+        });
+        final later = toolOf({'rawOutput': 'x' * 2000, 'capabilities': null});
+        expect(later.rawOutput.toString().length, lessThan(2000));
+        expect(here.canCancel, isTrue);
+        expect(here.continuedBy(later).canCancel, isFalse);
+      });
 
       test('joins a text that repeats itself where most of it meets', () {
         final updates = [

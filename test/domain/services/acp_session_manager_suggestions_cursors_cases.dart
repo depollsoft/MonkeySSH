@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,7 +10,9 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_json.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
+import 'package:monkeyssh/domain/models/acp_session_cursors.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
+import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_timeline.dart';
 import 'package:monkeyssh/domain/models/acp_updates.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
@@ -273,6 +276,9 @@ class _Connector extends FakeAcpBridgeConnector {
   /// What the bridges send with the attach.
   void Function(_Agent agent)? replay;
 
+  /// Has the bridges say what a rewind left of the conversation when set.
+  Future<String> Function(AcpJsonMap request)? answerHistory;
+
   @override
   MonkeyMuxAcpBridgeMetadata Function(String bridgeId) get metadataBuilder =>
       (bridgeId) => fakeAcpBridgeMetadata(
@@ -309,6 +315,9 @@ class _Connector extends FakeAcpBridgeConnector {
       agentHasOpen: (_) => agentHasOpen,
       waitForReplay: () => replayed,
       beginHistoryLoad: beginHistoryLoad,
+      pagesHistory: () => answerHistory != null,
+      sendsRewoundHistory: () => answerHistory != null,
+      requestHistory: (request) => answerHistory!(request),
       onClose: () async {
         await client.close();
         await states.close();
@@ -688,6 +697,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
     });
 
     group('rewind', () {
+      late _Connector speaking;
       late AcpSessionManager v2;
       late _Agent agent;
       late AcpSessionKey key;
@@ -705,7 +715,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
       }
 
       setUp(() async {
-        final speaking = _Connector(() => _Agent(v2: true));
+        speaking = _Connector(() => _Agent(v2: true));
         v2 = build(speaking);
         key = await startAcpTestSession(
           v2,
@@ -890,6 +900,465 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           );
         });
       }
+
+      group('to before what is here', () {
+        final requests = <AcpJsonMap>[];
+
+        Map<String, Object?> says(
+          String id,
+          String text, {
+          bool user = false,
+        }) => {
+          'sessionUpdate': user ? 'user_message' : 'agent_message',
+          'messageId': id,
+          'content': [
+            {'type': 'text', 'text': text},
+          ],
+        };
+        Map<String, Object?> before(String id) => _cursor(
+          'before:$id',
+          anchor: {
+            'type': 'user_message',
+            'messageId': id,
+            'position': 'before',
+          },
+          capabilities: {
+            'fork': <String, Object?>{},
+            'rewind': <String, Object?>{},
+          },
+        );
+
+        /// The host's answer with [updates], the end of what is left.
+        String page(
+          List<Map<String, Object?>> updates, {
+          bool whole = false,
+          bool stale = false,
+          List<String> children = const [],
+        }) => base64Encode(
+          gzip.encode(
+            utf8.encode(
+              jsonEncode({
+                'epoch': 2,
+                if (stale) 'stale': true,
+                if (!whole) 'from': 40,
+                'to': 50,
+                if (whole) ...{'first': true, 'complete': true},
+                if (children.isNotEmpty) 'children': children,
+                'frames': [
+                  for (final update in updates)
+                    {
+                      'jsonrpc': '2.0',
+                      'method': 'session/update',
+                      'params': {
+                        'sessionId': key.acpSessionId,
+                        'update': update,
+                      },
+                    },
+                ],
+              }),
+            ),
+          ),
+        );
+        List<Map<String, Object?>> earlier() => [
+          says('u-1', 'older', user: true),
+          says('a-1', 'older reply'),
+          before('u-1'),
+        ];
+
+        /// Has the host answer each request with the next of [answers].
+        void answer(List<Future<String> Function()> answers) {
+          speaking.answerHistory = (request) {
+            requests.add(request);
+            return answers.removeAt(0)();
+          };
+        }
+
+        void rewoundElsewhere(String cursorId) => agent.push(key.acpSessionId, {
+          'sessionUpdate': 'session_rewound',
+          'cursorId': cursorId,
+        });
+
+        setUp(requests.clear);
+
+        test('shows what the host says is left', () async {
+          answer([() async => page(earlier())]);
+          rewoundElsewhere('before:u0');
+          await _pump();
+          expect(requests, [
+            {
+              'op': 'page',
+              'rewound': 'before:u0',
+              'sessionId': key.acpSessionId,
+            },
+          ]);
+          expect(messages(), ['older', 'older reply']);
+          final state = v2.state.byKeyValue(key.value)!;
+          expect(state.notices, isEmpty);
+          expect(state.earlierMessages, AcpEarlierMessages.onHost);
+          // Its messages can be edited like any other.
+          expect(acpRewindCursors(state.timeline).values, ['before:u-1']);
+
+          await send('third');
+          expect(messages(), ['older', 'older reply', 'third', 'reply 3']);
+        });
+
+        test('asks too when the place is the first that is here', () async {
+          answer([
+            () async => page(earlier()),
+            () async => throw const SocketException('gone'),
+          ]);
+          rewoundElsewhere('before:u0');
+          await _pump();
+          rewoundElsewhere('before:u-1');
+          expect(messages(), ['older', 'older reply']);
+          await _pump();
+          expect(requests.last['rewound'], 'before:u-1');
+          // All that is here is known to be gone.
+          expect(messages(), isEmpty);
+          final state = v2.state.byKeyValue(key.value)!;
+          expect(state.notices, isEmpty);
+          expect(state.earlierMessages, AcpEarlierMessages.onHost);
+        });
+
+        test('knows when that is the whole conversation', () async {
+          answer([() async => page(earlier(), whole: true)]);
+          rewoundElsewhere('before:u0');
+          await _pump();
+          expect(
+            v2.state.byKeyValue(key.value)!.earlierMessages,
+            AcpEarlierMessages.none,
+          );
+          expect(timeline().overflowed, isFalse);
+        });
+
+        test('keeps what came before the host answered', () async {
+          final gate = Completer<String>();
+          answer([() => gate.future]);
+          rewoundElsewhere('before:u0');
+          agent
+            ..push(key.acpSessionId, says('u9', 'edited there', user: true))
+            ..push(key.acpSessionId, before('u9'))
+            ..push(key.acpSessionId, says('a9', 'reply 9'));
+          await _pump();
+          gate.complete(page(earlier()));
+          await _pump();
+          expect(messages(), [
+            'older',
+            'older reply',
+            'edited there',
+            'reply 9',
+          ]);
+          expect(acpRewindCursors(timeline()).values, [
+            'before:u-1',
+            'before:u9',
+          ]);
+        });
+
+        test('takes the answer about the last of two rewinds', () async {
+          final gates = [Completer<String>(), Completer<String>()];
+          answer([() => gates[0].future, () => gates[1].future]);
+          rewoundElsewhere('before:u0');
+          await _pump();
+          rewoundElsewhere('before:u-1');
+          await _pump();
+          expect(requests.map((request) => request['rewound']), [
+            'before:u0',
+            'before:u-1',
+          ]);
+          gates[1].complete(page([says('a-2', 'oldest reply')]));
+          await _pump();
+          gates[0].complete(page(earlier()));
+          await _pump();
+          expect(messages(), ['oldest reply']);
+        });
+
+        for (final (how, answers) in [
+          ('fails', () async => throw const SocketException('gone')),
+          ('no longer knows', () async => null),
+        ]) {
+          test('says so when the host $how', () async {
+            answer([() async => await answers() ?? page([], stale: true)]);
+            rewoundElsewhere('before:u0');
+            await _pump();
+            expect(messages(), ['first', 'reply 1', 'second', 'reply 2']);
+            expect(
+              v2.state.byKeyValue(key.value)!.notices.single.severity,
+              'warning',
+            );
+          });
+        }
+
+        test('edits a message that came in a page', () async {
+          const paged = AcpSessionCursor(
+            cursorId: 'before:u0',
+            anchor: AcpCursorAnchor(
+              type: 'user_message',
+              entityId: 'u0',
+              position: 'before',
+            ),
+            canFork: true,
+            canRewind: true,
+          );
+          final gate = Completer<String>();
+          answer([() => gate.future]);
+          // Only the cursor that the page has.
+          expect(await v2.rewindSession(key, 'before:u0'), _notRewound);
+          expect(
+            await v2.rewindSession(key, 'before:u7', paged: paged),
+            _notRewound,
+          );
+          expect(agent.rewindParams, isEmpty);
+
+          var done = false;
+          final rewinding = v2
+              .rewindSession(key, 'before:u0', paged: paged)
+              .whenComplete(() => done = true);
+          await _pump();
+          expect(agent.rewindParams.single['cursorId'], 'before:u0');
+          // What is sent next goes below what is left.
+          expect(done, isFalse);
+          gate.complete(page(earlier()));
+          expect(await rewinding, _rewound);
+          expect(messages(), ['older', 'older reply']);
+          await send('edited');
+          expect(messages(), ['older', 'older reply', 'edited', 'reply 3']);
+        });
+
+        for (final fails in [false, true]) {
+          test('waits for a rewind elsewhere that came after its own'
+              '${fails ? ', also when that fails' : ''}', () async {
+            const paged = AcpSessionCursor(
+              cursorId: 'before:u0',
+              canFork: true,
+              canRewind: true,
+            );
+            if (fails) {
+              agent
+                ..rewindErrorCode = -32603
+                ..rewindsBeforeError = true;
+            }
+            final gates = [Completer<String>(), Completer<String>()];
+            answer([() => gates[0].future, () => gates[1].future]);
+            var done = false;
+            final rewinding = v2
+                .rewindSession(key, 'before:u0', paged: paged)
+                .whenComplete(() => done = true);
+            await _pump();
+            rewoundElsewhere('before:u-1');
+            await _pump();
+            expect(requests, hasLength(2));
+            gates[0].complete(page(earlier()));
+            await _pump();
+            expect(done, isFalse);
+            gates[1].complete(page([says('a-2', 'oldest')]));
+            expect(await rewinding, _rewound);
+            expect(messages(), ['oldest']);
+          });
+        }
+
+        test('edits one whose cursor only got a new place since', () async {
+          const paged = AcpSessionCursor(
+            cursorId: 'before:u0',
+            canFork: true,
+            canRewind: true,
+          );
+          // It says nothing of what the cursor grants.
+          agent.push(
+            key.acpSessionId,
+            {...before('u0')}..remove('capabilities'),
+          );
+          await _pump();
+          expect(timeline().cursors.canRewind('before:u0'), isFalse);
+          answer([() async => page(earlier())]);
+          expect(
+            await v2.rewindSession(key, 'before:u0', paged: paged),
+            _rewound,
+          );
+          expect(messages(), ['older', 'older reply']);
+        });
+
+        test('stops offering a paged cursor the agent rejects', () async {
+          const paged = AcpSessionCursor(
+            cursorId: 'before:u0',
+            anchor: AcpCursorAnchor(
+              type: 'user_message',
+              entityId: 'u0',
+              position: 'before',
+            ),
+            canFork: true,
+            canRewind: true,
+          );
+          agent.rewindErrorCode = -32602;
+          expect(
+            await v2.rewindSession(key, 'before:u0', paged: paged),
+            _notRewound,
+          );
+          final cursor = timeline().cursors['before:u0'];
+          expect(cursor?.canRewind, isFalse);
+          expect(cursor?.canFork, isTrue);
+          expect(cursor?.anchor?.entityId, 'u0');
+        });
+
+        void launch(String child) => agent.push(key.acpSessionId, {
+          'sessionUpdate': 'subagent_update',
+          'sessionId': child,
+          'title': child,
+          'state': {'state': 'running'},
+        });
+        void work(String child, String text) =>
+            agent.push(child, says('m-$child-$text', text));
+
+        test('keeps the subagents from before the part it gets', () async {
+          launch('early');
+          launch('gone');
+          await _pump();
+          final gate = Completer<String>();
+          answer([() => gate.future]);
+          rewoundElsewhere('before:u0');
+          work('early', 'on');
+          work('gone', 'late');
+          await _pump();
+          gate.complete(page(earlier(), children: ['early']));
+          await _pump();
+          work('early', 'and on');
+          work('gone', 'later');
+          await _pump();
+          expect(messages(), ['older', 'older reply', 'on', 'and on']);
+          expect(v2.state.byKeyValue(key.value)!.childStates.keys, ['early']);
+        });
+
+        test('forgets one it removes that started long before', () async {
+          launch('gone');
+          launch('left');
+          await _pump();
+          // More than the timeline holds.
+          for (var i = 0; i < 2000; i++) {
+            agent.push(key.acpSessionId, says('m$i', 'message $i'));
+          }
+          await _pump();
+          Iterable<String> running() =>
+              v2.state.byKeyValue(key.value)!.childStates.keys;
+          expect(running(), ['gone', 'left']);
+          expect(timeline().entries.whereType<AcpActivityRecord>(), isEmpty);
+          final gate = Completer<String>();
+          answer([() => gate.future]);
+          rewoundElsewhere('before:u0');
+          launch('since');
+          await _pump();
+          gate.complete(page(earlier(), children: ['left']));
+          await _pump();
+          expect(messages(), ['older', 'older reply']);
+          expect(running(), ['left', 'since']);
+        });
+
+        test('keeps one that started before all that is here', () async {
+          launch('left');
+          agent
+            ..push(key.acpSessionId, says('u3', 'third', user: true))
+            ..push(key.acpSessionId, before('u3'));
+          // With these the timeline holds no more.
+          for (var i = 0; i < 1999; i++) {
+            agent.push(key.acpSessionId, says('m$i', 'message $i'));
+          }
+          await _pump();
+          expect(messages().first, 'third');
+          answer([() async => throw const SocketException('gone')]);
+          rewoundElsewhere('before:u3');
+          await _pump();
+          expect(requests, hasLength(1));
+          expect(messages(), isEmpty);
+          expect(v2.state.byKeyValue(key.value)!.childStates.keys, ['left']);
+        });
+
+        test('hears a subagent again that the host says is left', () async {
+          launch('early');
+          answer([
+            () async => page([says('a-2', 'oldest')], children: ['early']),
+          ]);
+          agent.push(key.acpSessionId, before('u1'));
+          await _pump();
+          // All that is here goes, without asking the host.
+          rewoundElsewhere('before:u1');
+          await _pump();
+          work('early', 'unheard');
+          agent.push(key.acpSessionId, says('u9', 'edited', user: true));
+          await _pump();
+          expect(messages(), ['edited']);
+          rewoundElsewhere('before:u0');
+          await _pump();
+          work('early', 'on');
+          await _pump();
+          expect(messages(), ['oldest', 'on']);
+        });
+
+        test('keeps the subagents from before a place it knows', () async {
+          launch('early');
+          answer([
+            () async => page(earlier(), children: ['early']),
+            () async => throw const SocketException('gone'),
+          ]);
+          rewoundElsewhere('before:u0');
+          await _pump();
+          launch('gone');
+          await _pump();
+          rewoundElsewhere('before:u-1');
+          await _pump();
+          expect(requests, hasLength(2));
+          work('early', 'on');
+          work('gone', 'late');
+          await _pump();
+          expect(messages(), ['on']);
+          expect(v2.state.byKeyValue(key.value)!.childStates.keys, ['early']);
+        });
+
+        test('forgets the subagents it removes', () async {
+          launch('gone');
+          launch('left');
+          await _pump();
+          final gate = Completer<String>();
+          answer([() => gate.future]);
+          rewoundElsewhere('before:u0');
+          work('gone', 'late');
+          work('left', 'on');
+          await _pump();
+          gate.complete(
+            page([
+              ...earlier(),
+              {
+                'sessionUpdate': 'subagent_update',
+                'sessionId': 'left',
+                'title': 'left',
+                'state': {'state': 'running'},
+              },
+            ]),
+          );
+          await _pump();
+          work('gone', 'later');
+          work('left', 'and on');
+          await _pump();
+          expect(messages(), ['older', 'older reply', 'on', 'and on']);
+          expect(v2.state.byKeyValue(key.value)!.childStates.keys, ['left']);
+        });
+      });
+
+      test('leaves an empty chat when nothing was before it', () async {
+        speaking.answerHistory = (_) => fail('There is nothing to ask for.');
+        agent.push(
+          key.acpSessionId,
+          _cursor(
+            'start',
+            anchor: {
+              'type': 'user_message',
+              'messageId': 'u1',
+              'position': 'before',
+            },
+            capabilities: {'rewind': <String, Object?>{}},
+          ),
+        );
+        await _pump();
+        expect(await v2.rewindSession(key, 'start'), _rewound);
+        expect(messages(), isEmpty);
+      });
 
       test('follows a rewind made while it was away', () async {
         agent
