@@ -54,17 +54,23 @@ func expectQuiet(t *testing.T, reads chan string, period time.Duration) {
 }
 
 func TestPacedClientReceivesBatches(t *testing.T) {
-	client, reads := pacedPeer(t, 400*time.Millisecond)
+	const pace = 400 * time.Millisecond
+	// Too long to end while the batch is put together, however slow the machine.
+	client, reads := pacedPeer(t, time.Hour)
+	started := time.Now()
 	client.enqueue([]byte("first"), false)
 	if got := readWithin(t, reads, 200*time.Millisecond); got != "first" {
 		t.Fatalf("leading output = %q", got)
 	}
 	for range 20 {
 		client.enqueue([]byte("."), false)
-		time.Sleep(5 * time.Millisecond)
 	}
-	expectQuiet(t, reads, 150*time.Millisecond)
-	if got := readWithin(t, reads, time.Second); got != strings.Repeat(".", 20) {
+	client.setPace(pace)
+	got := readWithin(t, reads, testHangGuard)
+	if waited := time.Since(started); waited < pace {
+		t.Fatalf("batch came after %v, want no sooner than %v", waited, pace)
+	}
+	if got != strings.Repeat(".", 20) {
 		t.Fatalf("batch = %q, want every spinner tick in one write", got)
 	}
 }

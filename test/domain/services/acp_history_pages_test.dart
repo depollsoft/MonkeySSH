@@ -56,6 +56,7 @@ void main() {
       expect(index.complete, isTrue);
       expect(index.anchor, 1);
       expect(index.anchorStart, 12);
+      expect(index.kept, isNull);
       expect(index.prompts, const [
         AcpHistoryPrompt(start: 0, text: 'First'),
         AcpHistoryPrompt(start: 5, text: 'Handed-off chat'),
@@ -71,6 +72,15 @@ void main() {
       final none = await readAcpHistoryIndex(_body({'epoch': 1}));
       expect(none.anchor, isNull);
       expect(none.anchorStart, isNull);
+    });
+
+    test('says up to where earlier positions hold', () async {
+      for (final kept in [0, 9]) {
+        final index = await readAcpHistoryIndex(
+          _body({'epoch': 2, 'kept': kept}),
+        );
+        expect(index.kept, kept);
+      }
     });
 
     test('that is no answer is refused', () async {
@@ -131,6 +141,56 @@ void main() {
       ];
       expect(orders, List.of(orders)..sort());
       expect(orders.toSet(), hasLength(orders.length));
+    });
+
+    test('has the cursors of its messages', () async {
+      final page = await readAcpHistoryPage(
+        _body({
+          'epoch': 1,
+          'to': 1,
+          'frames': [
+            _frame(_text('user_message_chunk', 'Hello', id: 'u1')),
+            _frame({
+              'sessionUpdate': 'cursor_update',
+              'cursorId': 'before:u1',
+              'anchor': {
+                'type': 'user_message',
+                'messageId': 'u1',
+                'position': 'before',
+              },
+              'capabilities': {'rewind': <String, Object?>{}},
+            }),
+          ],
+        }),
+        sessionId: _session,
+      );
+      final cursor = page.timeline.cursors.values.single;
+      expect(cursor.cursorId, 'before:u1');
+      expect(cursor.anchor?.entityId, 'u1');
+      expect((cursor.canRewind, cursor.canFork), (true, false));
+    });
+
+    test('can go where the live messages were', () async {
+      final page = await readAcpHistoryPage(
+        _body({
+          'epoch': 2,
+          'from': 7,
+          'to': 9,
+          'first': true,
+          'complete': true,
+          'frames': [
+            _frame(_text('user_message_chunk', 'Left')),
+            _frame(_text('agent_message_chunk', 'Too')),
+          ],
+        }),
+        sessionId: _session,
+        firstOrder: 500,
+      );
+      expect(
+        [for (final entry in page.timeline.entries) entry.order],
+        [500, 501],
+      );
+      expect((page.first, page.complete), (true, true));
     });
 
     test('leaves out what is not of the conversation', () async {
@@ -214,6 +274,23 @@ void main() {
       );
       expect(empty.isEmpty, isTrue);
       expect(empty.stale, isFalse);
+    });
+
+    test('names the subagents that a rewind left', () async {
+      final page = await readAcpHistoryPage(
+        _body({
+          'epoch': 2,
+          'to': 1,
+          'children': ['one', '', 3, 'two'],
+        }),
+        sessionId: _session,
+      );
+      expect(page.children, {'one', 'two'});
+      final other = await readAcpHistoryPage(
+        _body({'epoch': 2, 'to': 1}),
+        sessionId: _session,
+      );
+      expect(other.children, isEmpty);
     });
 
     test('that is large is read on another isolate', () async {

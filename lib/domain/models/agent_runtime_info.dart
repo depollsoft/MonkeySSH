@@ -1,4 +1,5 @@
 import 'agent_catalog.dart';
+import 'agent_changelog.dart';
 
 /// Type of remote coding-agent runtime managed by MonkeySSH.
 enum AgentRuntimeKind {
@@ -80,6 +81,7 @@ class AgentRuntimeDefinition {
     this.deprecationMessage,
     this.rejectedResolvedPathSubstrings = const <String>[],
     this.rejectedVersionOutputPattern,
+    this.changelog,
   });
 
   /// Stable runtime identifier.
@@ -229,6 +231,9 @@ class AgentRuntimeDefinition {
   /// Pattern matched against version output that proves a detected binary
   /// belongs to another agent rather than this runtime.
   final RegExp? rejectedVersionOutputPattern;
+
+  /// Public release notes, when the agent publishes them.
+  final AgentChangelogSource? changelog;
 
   /// Whether the launcher performs its own updates (see
   /// [syncUpdateEnvironment]).

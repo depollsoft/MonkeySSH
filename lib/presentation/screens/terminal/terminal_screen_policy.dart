@@ -1415,10 +1415,13 @@ bool terminalTextLooksLikeSensitiveInputPrompt(
   return _terminalSensitivePromptPattern.hasMatch(normalizedLine);
 }
 
+/// The characters programs echo in place of a typed secret.
+const _maskCodePoints = {0x2A, 0x2022, 0x25CF}; // * • ●
+
 /// Cheap gate before [terminalSensitivePromptTextBeforeCursor]: the prompt
 /// pattern needs a trailing `:`/`：`, so the wrapped-prefix walk and the
-/// regexes are skipped when the cursor row's last visible character is
-/// something else. Returns true when the row is blank before the cursor (the
+/// regexes are skipped when the cursor row's last visible character, apart from
+/// echoed mask characters, is something else. Returns true when the row is blank before the cursor (the
 /// colon may sit on an earlier wrapped row) or the cursor is inside a wide cell.
 bool terminalCursorMayFollowSensitivePrompt(Terminal terminal) {
   final buffer = terminal.buffer;
@@ -1430,7 +1433,9 @@ bool terminalCursorMayFollowSensitivePrompt(Terminal terminal) {
   final cursorX = buffer.cursorX.clamp(0, buffer.viewWidth);
   for (var column = cursorX - 1; column >= 0; column--) {
     final codePoint = line.getCodePoint(column);
-    if (codePoint == 0 || _isWhitespaceCodePoint(codePoint)) {
+    if (codePoint == 0 ||
+        _isWhitespaceCodePoint(codePoint) ||
+        _maskCodePoints.contains(codePoint)) {
       continue;
     }
     if (line.getWidth(column) == 2 && column + 1 == cursorX) {
@@ -1456,7 +1461,8 @@ bool _isWhitespaceCodePoint(int codePoint) =>
     codePoint == 0x3000 ||
     codePoint == 0xFEFF;
 
-/// Reads a wrapped cursor prefix, returning null when its trimmed text is too long.
+/// Reads a wrapped cursor prefix without the mask characters echoed after it,
+/// returning null when its trimmed text is too long.
 String? terminalSensitivePromptTextBeforeCursor(Terminal terminal) {
   final buffer = terminal.buffer;
   var row = buffer.absoluteCursorY;
@@ -1466,6 +1472,7 @@ String? terminalSensitivePromptTextBeforeCursor(Terminal terminal) {
   var column = buffer.cursorX.clamp(0, buffer.viewWidth);
   final characters = <int>[];
   var length = 0;
+  var masks = 0;
   while (true) {
     final line = buffer.lines[row];
     while (column > 0) {
@@ -1478,6 +1485,14 @@ String? terminalSensitivePromptTextBeforeCursor(Terminal terminal) {
       }
       final codePoint = line.getCodePoint(column);
       final character = codePoint == 0 ? 0x20 : codePoint;
+      if (characters.isEmpty && _maskCodePoints.contains(character)) {
+        // This runs on every update, so output of nothing but masks must not
+        // make it read the whole scrollback.
+        if (++masks > 1000) {
+          return null;
+        }
+        continue;
+      }
       if (characters.isEmpty && _isWhitespaceCodePoint(character)) {
         continue;
       }
@@ -1658,12 +1673,18 @@ final _terminalLinkPattern = RegExp(
   caseSensitive: false,
 );
 
-final _terminalFilePathPattern = RegExp(
-  r'''(?:[A-Za-z]:[\\/](?:[^\s<>"'$#&|;]+)?|~(?:/[^\s<>"'$#&|;]+)?|/(?:[^\s<>"'$#&|;]+)|\.\.?/(?:[^\s<>"'$#&|;]+)|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)''',
+/// Matches what may be a file path.
+///
+/// A relative path is only tried at the start of a word. Trying it at every
+/// character finds nothing more, since the rest of a word fails where the word
+/// does, but takes quadratic time in a long word such as a hex dump or a token.
+@visibleForTesting
+final terminalFilePathPattern = RegExp(
+  r'''(?:[A-Za-z]:[\\/](?:[^\s<>"'$#&|;]+)?|~(?:/[^\s<>"'$#&|;]+)?|/(?:[^\s<>"'$#&|;]+)|\.\.?/(?:[^\s<>"'$#&|;]+)|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)''',
 );
 
 final _terminalFilePathLineSuffixPattern = RegExp(
-  r'''(?:[A-Za-z]:[\\/](?:[^\s<>"'$#&|;]+)?|~(?:/[^\s<>"'$#&|;]+)?/?|/(?:[^\s<>"'$#&|;]+)?|\.\.?/(?:[^\s<>"'$#&|;]+)?|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?)$''',
+  r'''(?:[A-Za-z]:[\\/](?:[^\s<>"'$#&|;]+)?|~(?:/[^\s<>"'$#&|;]+)?/?|/(?:[^\s<>"'$#&|;]+)?|\.\.?/(?:[^\s<>"'$#&|;]+)?|(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+/?)$''',
 );
 
 // A wrapped `L360:430` range only follows an extension (`main.dartL360:430`);
@@ -2444,7 +2465,7 @@ bool _startsFreshTerminalFilePathLine(String text) =>
     text.startsWith('../');
 
 String? _leadingTerminalFilePathCandidate(String text) {
-  final match = _terminalFilePathPattern.matchAsPrefix(text);
+  final match = terminalFilePathPattern.matchAsPrefix(text);
   if (match == null) {
     return null;
   }
@@ -2600,7 +2621,7 @@ bool _looksLikeTerminalPathContinuationAcrossRenderedLines({
             (previousIsBareOrSingleSegmentRootSlash &&
                 !previousHasWordContext)) &&
         trimmedNextText.startsWith('/')) {
-      final nextTokenMatch = _terminalFilePathPattern.matchAsPrefix(
+      final nextTokenMatch = terminalFilePathPattern.matchAsPrefix(
         trimmedNextText,
       );
       if (nextTokenMatch != null) {
@@ -2678,169 +2699,256 @@ bool _isSingleTokenTerminalContinuationFragment(String lineText) {
   return core.isNotEmpty && !_singleWhitespacePattern.hasMatch(core);
 }
 
-({int groupStartIndex, String accumulatedText}) _resolveTerminalPathWindowGroup(
-  List<({int start, int end, String text})> window,
-) {
-  var groupStartIndex = 0;
-  var accumulatedText = window[0].text;
-  for (var i = 1; i < window.length; i++) {
-    if (isTerminalPathContinuationAcrossLines(
-      previousLineText: accumulatedText,
-      nextLineText: window[i].text,
-    )) {
-      accumulatedText = _joinTerminalPathContinuationLines(
-        accumulatedText,
-        window[i].text,
-      );
-    } else {
-      groupStartIndex = i;
-      accumulatedText = window[i].text;
-    }
-  }
-  return (groupStartIndex: groupStartIndex, accumulatedText: accumulatedText);
+/// A soft-wrapped logical line of a [TerminalPathRowRangeScan].
+class _TerminalPathSoftLine {
+  _TerminalPathSoftLine({
+    required this.start,
+    required this.end,
+    required this.text,
+  });
+
+  final int start;
+  final int end;
+  final String text;
+
+  late final bool canBeContinuation = _canBeTerminalPathContinuationNextLine(
+    text,
+  );
+  late final bool isSingleTokenFragment =
+      _isSingleTokenTerminalContinuationFragment(text);
 }
+
+/// How far down the lines continue one another from a first line.
+///
+/// Whether a line continues depends on the text of all lines above it in the
+/// group. That text is kept once for each first line, and only while the group
+/// may still grow.
+class _TerminalPathLineGroup {
+  _TerminalPathLineGroup(_TerminalPathSoftLine first)
+    : end = first.end,
+      text = first.text;
+
+  /// The last row known to belong to the group.
+  int end;
+
+  /// The joined text through row [end], or null once the group is complete.
+  String? text;
+}
+
+/// The rows of one wrapped file-path or URL group, and every row that was read
+/// to find it.
+typedef TerminalPathSnapshotRowRange = ({
+  int startRow,
+  int endRow,
+  int signatureStartRow,
+  int signatureEndRow,
+});
 
 /// Resolves the contiguous row range of the wrapped file-path or URL group
 /// containing [row], preserving accumulated logical-line context across
 /// multi-row hard wraps.
-({int startRow, int endRow, int signatureStartRow, int signatureEndRow})
-resolveTerminalPathSnapshotRowRange({
+TerminalPathSnapshotRowRange resolveTerminalPathSnapshotRowRange({
   required int lineCount,
   required int row,
   required bool Function(int lineIndex) isWrappedAt,
   required String Function(int lineIndex) lineTextAt,
-}) {
-  var signatureStartRow = row;
-  var signatureEndRow = row;
-  void recordInspectedRow(int lineIndex) {
-    if (lineIndex < signatureStartRow) {
-      signatureStartRow = lineIndex;
+}) => TerminalPathRowRangeScan(
+  lineCount: lineCount,
+  isWrappedAt: isWrappedAt,
+  lineTextAt: lineTextAt,
+).resolve(row);
+
+/// Resolves [resolveTerminalPathSnapshotRowRange] for many rows of a buffer
+/// that does not change in between.
+///
+/// Rows of a list of paths each look back over the same lines, up to 128 of
+/// them. The scan reads each line and compares each pair of lines once.
+class TerminalPathRowRangeScan {
+  /// Creates a scan over a buffer of [lineCount] rows.
+  TerminalPathRowRangeScan({
+    required this.lineCount,
+    required this.isWrappedAt,
+    required this.lineTextAt,
+  });
+
+  /// Number of rows in the buffer.
+  final int lineCount;
+
+  /// Whether a row continues the row above it.
+  final bool Function(int lineIndex) isWrappedAt;
+
+  /// The text of one row.
+  final String Function(int lineIndex) lineTextAt;
+
+  final _softLines = <int, _TerminalPathSoftLine>{};
+
+  /// The groups that start at the lines seen so far, keyed by first row.
+  final _groups = <int, _TerminalPathLineGroup>{};
+
+  /// Whether [next] continues the group that starts at [first]. The lines in
+  /// between must have been found to continue it.
+  bool _continuesGroup(
+    _TerminalPathSoftLine first,
+    _TerminalPathSoftLine next,
+  ) {
+    final group = _groups[first.start] ??= _TerminalPathLineGroup(first);
+    if (next.start <= group.end) {
+      return true;
     }
-    if (lineIndex > signatureEndRow) {
-      signatureEndRow = lineIndex;
+    final text = group.text;
+    if (text == null) {
+      return false;
     }
+    assert(next.start == group.end + 1, 'Lines must be checked in order');
+    if (!isTerminalPathContinuationAcrossLines(
+      previousLineText: text,
+      nextLineText: next.text,
+    )) {
+      group.text = null;
+      return false;
+    }
+    group
+      ..text = _joinTerminalPathContinuationLines(text, next.text)
+      ..end = next.end;
+    return true;
   }
 
-  final softLines = <int, ({int start, int end, String text})>{};
-  ({int start, int end, String text}) softLineAt(int lineIndex) {
-    var start = lineIndex;
-    recordInspectedRow(start);
-    while (start > 0 && isWrappedAt(start)) {
-      start--;
-      recordInspectedRow(start);
+  /// The index in [window] of the first line of the last line's group.
+  int _groupStartIndexIn(List<_TerminalPathSoftLine> window) {
+    var groupStartIndex = 0;
+    for (var i = 1; i < window.length; i++) {
+      if (!_continuesGroup(window[groupStartIndex], window[i])) {
+        groupStartIndex = i;
+      }
     }
-    return softLines.putIfAbsent(start, () {
-      var end = lineIndex;
-      while (end + 1 < lineCount) {
-        recordInspectedRow(end + 1);
-        if (!isWrappedAt(end + 1)) {
-          break;
+    return groupStartIndex;
+  }
+
+  /// Resolves the group containing [row].
+  TerminalPathSnapshotRowRange resolve(int row) {
+    var signatureStartRow = row;
+    var signatureEndRow = row;
+    void recordInspectedRow(int lineIndex) {
+      if (lineIndex < signatureStartRow) {
+        signatureStartRow = lineIndex;
+      }
+      if (lineIndex > signatureEndRow) {
+        signatureEndRow = lineIndex;
+      }
+    }
+
+    _TerminalPathSoftLine softLineAt(int lineIndex) {
+      var start = lineIndex;
+      while (start > 0 && isWrappedAt(start)) {
+        start--;
+      }
+      final line = _softLines.putIfAbsent(start, () {
+        var end = lineIndex;
+        while (end + 1 < lineCount && isWrappedAt(end + 1)) {
+          end++;
         }
-        end++;
-      }
-      if (start == end) {
-        return (start: start, end: end, text: lineTextAt(start));
-      }
-      final buffer = StringBuffer();
-      for (var i = start; i <= end; i++) {
-        buffer.write(lineTextAt(i));
-      }
-      return (start: start, end: end, text: buffer.toString());
-    });
-  }
+        if (start == end) {
+          return _TerminalPathSoftLine(
+            start: start,
+            end: end,
+            text: lineTextAt(start),
+          );
+        }
+        final buffer = StringBuffer();
+        for (var i = start; i <= end; i++) {
+          buffer.write(lineTextAt(i));
+        }
+        return _TerminalPathSoftLine(
+          start: start,
+          end: end,
+          text: buffer.toString(),
+        );
+      });
+      recordInspectedRow(start);
+      // The row after the line was read to see where the line ends.
+      recordInspectedRow(min(line.end + 1, lineCount - 1));
+      return line;
+    }
 
-  final currentLine = softLineAt(row);
-  // Candidate logical lines collected bottom-to-top from [currentLine] upward.
-  // Walking back through directly-joining lines and single-token continuation
-  // fragments first lets a single top-to-bottom pass locate the anchored group
-  // in linear time without quadratic chain re-checks.
-  final backwardLines = <({int start, int end, String text})>[currentLine];
+    final currentLine = softLineAt(row);
+    // Candidate logical lines collected bottom-to-top from [currentLine] upward.
+    // Walking back through directly-joining lines and single-token continuation
+    // fragments first lets a single top-to-bottom pass locate the anchored group
+    // in linear time without quadratic chain re-checks.
+    final backwardLines = <_TerminalPathSoftLine>[currentLine];
 
-  bool extendBackwardTo(int maxLines) {
-    while (backwardLines.last.start > 0) {
-      final cursor = backwardLines.last;
-      if (!_canBeTerminalPathContinuationNextLine(cursor.text)) {
+    bool extendBackwardTo(int maxLines) {
+      while (backwardLines.last.start > 0) {
+        final cursor = backwardLines.last;
+        if (!cursor.canBeContinuation) {
+          return false;
+        }
+        if (backwardLines.length >= maxLines) {
+          return true;
+        }
+
+        final previous = softLineAt(cursor.start - 1);
+        if (_continuesGroup(previous, cursor) ||
+            (previous.isSingleTokenFragment && previous.canBeContinuation)) {
+          backwardLines.add(previous);
+          continue;
+        }
         return false;
-      }
-      if (backwardLines.length >= maxLines) {
-        return true;
-      }
-
-      final previous = softLineAt(cursor.start - 1);
-      if (isTerminalPathContinuationAcrossLines(
-            previousLineText: previous.text,
-            nextLineText: cursor.text,
-          ) ||
-          (_isSingleTokenTerminalContinuationFragment(previous.text) &&
-              _canBeTerminalPathContinuationNextLine(previous.text))) {
-        backwardLines.add(previous);
-        continue;
       }
       return false;
     }
-    return false;
-  }
 
-  final hitBackwardCap = extendBackwardTo(_maxTerminalPathContinuationLines);
+    final hitBackwardCap = extendBackwardTo(_maxTerminalPathContinuationLines);
 
-  var window = backwardLines.reversed.toList(growable: false);
-  var (:groupStartIndex, :accumulatedText) = _resolveTerminalPathWindowGroup(
-    window,
-  );
+    var window = backwardLines.reversed.toList(growable: false);
+    var groupStartIndex = _groupStartIndexIn(window);
 
-  if (hitBackwardCap) {
-    // Even if the initial 128-line window reset [groupStartIndex] onto a later
-    // path-like fragment (for example `/seg/part` after slashless URL chunks),
-    // an earlier anchor up to 128 lines before that reset point may still own
-    // the chain. Extend backward to cover that anchor and re-evaluate so rows
-    // past the original anchor's cap stay standalone instead of splitting off
-    // an unanchored suffix.
-    final extraLinesNeeded =
-        _maxTerminalPathContinuationLines - groupStartIndex;
-    extendBackwardTo(backwardLines.length + extraLinesNeeded);
-    if (backwardLines.length > window.length) {
-      window = backwardLines.reversed.toList(growable: false);
-      (:groupStartIndex, :accumulatedText) = _resolveTerminalPathWindowGroup(
-        window,
-      );
-      if (window.length - groupStartIndex > _maxTerminalPathContinuationLines) {
-        return (
-          startRow: currentLine.start,
-          endRow: currentLine.end,
-          signatureStartRow: signatureStartRow,
-          signatureEndRow: signatureEndRow,
-        );
+    if (hitBackwardCap) {
+      // Even if the initial 128-line window reset [groupStartIndex] onto a later
+      // path-like fragment (for example `/seg/part` after slashless URL chunks),
+      // an earlier anchor up to 128 lines before that reset point may still own
+      // the chain. Extend backward to cover that anchor and re-evaluate so rows
+      // past the original anchor's cap stay standalone instead of splitting off
+      // an unanchored suffix.
+      final extraLinesNeeded =
+          _maxTerminalPathContinuationLines - groupStartIndex;
+      extendBackwardTo(backwardLines.length + extraLinesNeeded);
+      if (backwardLines.length > window.length) {
+        window = backwardLines.reversed.toList(growable: false);
+        groupStartIndex = _groupStartIndexIn(window);
+        if (window.length - groupStartIndex >
+            _maxTerminalPathContinuationLines) {
+          return (
+            startRow: currentLine.start,
+            endRow: currentLine.end,
+            signatureStartRow: signatureStartRow,
+            signatureEndRow: signatureEndRow,
+          );
+        }
       }
     }
-  }
 
-  final startRow = window[groupStartIndex].start;
+    final firstLine = window[groupStartIndex];
 
-  var groupLineCount = window.length - groupStartIndex;
-  var endRow = currentLine.end;
-  while (groupLineCount < _maxTerminalPathContinuationLines &&
-      endRow + 1 < lineCount) {
-    final nextLine = softLineAt(endRow + 1);
-    if (!isTerminalPathContinuationAcrossLines(
-      previousLineText: accumulatedText,
-      nextLineText: nextLine.text,
-    )) {
-      break;
+    var groupLineCount = window.length - groupStartIndex;
+    var endRow = currentLine.end;
+    while (groupLineCount < _maxTerminalPathContinuationLines &&
+        endRow + 1 < lineCount) {
+      final nextLine = softLineAt(endRow + 1);
+      if (!_continuesGroup(firstLine, nextLine)) {
+        break;
+      }
+      endRow = nextLine.end;
+      groupLineCount++;
     }
-    accumulatedText = _joinTerminalPathContinuationLines(
-      accumulatedText,
-      nextLine.text,
-    );
-    endRow = nextLine.end;
-    groupLineCount++;
-  }
 
-  return (
-    startRow: startRow,
-    endRow: endRow,
-    signatureStartRow: signatureStartRow,
-    signatureEndRow: signatureEndRow,
-  );
+    return (
+      startRow: firstLine.start,
+      endRow: endRow,
+      signatureStartRow: signatureStartRow,
+      signatureEndRow: signatureEndRow,
+    );
+  }
 }
 
 /// Whether a terminal buffer row may contain path-like content.
@@ -3031,9 +3139,7 @@ List<TerminalPathMatch> detectTerminalFilePathMatches(
 ) {
   final detectedPaths = <TerminalPathMatch>[];
 
-  for (final match in _terminalFilePathPattern.allMatches(
-    normalizedText.text,
-  )) {
+  for (final match in terminalFilePathPattern.allMatches(normalizedText.text)) {
     final previousCharacter = match.start == 0
         ? null
         : normalizedText.text.substring(match.start - 1, match.start);
