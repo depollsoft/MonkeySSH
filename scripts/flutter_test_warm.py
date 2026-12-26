@@ -113,6 +113,7 @@ import '__TEST_URL__' as test;
 
 final _clock = Stopwatch()..start();
 int _passed = 0, _skipped = 0, _failed = 0;
+final _quiet = Platform.environment['WARM_TEST_QUIET'] == '1';
 
 void _line(String text) {
   String two(int n) => '$n'.padLeft(2, '0');
@@ -129,7 +130,7 @@ void _error(String name, Object error, StackTrace trace) {
 }
 
 Future<bool> _run(LiveTest live, {bool counts = true}) async {
-  _line(live.test.name);
+  if (!_quiet) _line(live.test.name);
   var late = false;
   // What the test prints, and why it is skipped.
   live.onMessage.listen((message) => Zone.root.print(message.text));
@@ -163,9 +164,9 @@ Future<void> _runGroup(Suite suite, Group group, List<Group> parents) async {
         await _runGroup(suite, entry, groups);
       } else if (entry.metadata.skip) {
         _skipped++;
-        _line('${entry.name} (skipped)');
+        if (!_quiet) _line('${entry.name} (skipped)');
         final reason = entry.metadata.skipReason;
-        if (reason != null) Zone.root.print('  Skip: $reason');
+        if (!_quiet && reason != null) Zone.root.print('  Skip: $reason');
       } else {
         await _run((entry as Test).load(suite, groups: groups));
       }
@@ -754,7 +755,9 @@ def parse_arguments(argv: list[str], root: Path) -> argparse.Namespace:
     parser.add_argument('files', nargs='*')
     parser.add_argument('--name', action='append', default=[])
     parser.add_argument('--plain-name', action='append', default=[])
-    parser.add_argument('-r', '--reporter', choices=['compact', 'expanded'])
+    # Our bootstrap prints expanded progress. Delegate compact, machine and
+    # any other explicit formats to Flutter itself.
+    parser.add_argument('-r', '--reporter', choices=['expanded'])
     parser.add_argument('-j', '--concurrency', type=int, default=max(1, (os.cpu_count() or 2) // 2))
     parser.add_argument('--no-pub', action='store_true')
     args = parser.parse_intermixed_args(argv)
@@ -802,6 +805,7 @@ def run_test(root: Path, reply: dict, args: argparse.Namespace, capture: bool, i
     result = kernel.with_suffix('.json')
     env = {
         **os.environ, **reply['environment'], 'WARM_TEST_RESULT': str(result),
+        'WARM_TEST_QUIET': '1' if not args.reporter and not sys.stdout.isatty() else '0',
         'WARM_TEST_FILTERS': json.dumps({'name': args.name, 'plain-name': args.plain_name}),
     }
     # As in Flutter, and not what it was when the compiler started.
@@ -875,6 +879,8 @@ def run_warm(root: Path, args: argparse.Namespace) -> int | None:
     if left:
         options = [part for flag, values in (('--name', args.name), ('--plain-name', args.plain_name))
                    for value in values for part in (flag, value)]
+        if args.reporter:
+            options.extend(['--reporter', args.reporter])
         code = run_normally([*options, *(['--no-pub'] if args.no_pub else []),
                              f'--concurrency={args.concurrency}', *left])
         if code not in (0, 79):

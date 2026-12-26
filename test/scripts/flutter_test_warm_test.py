@@ -196,7 +196,7 @@ class ArgumentsTest(unittest.TestCase):
         (self.root / 'test' / 'marked_test.dart').write_text("@TestOn('linux')\nlibrary;\n")
         (self.root / 'test' / 'sub' / 'b_test.dart').write_text('void main() {}')
         (self.root / 'test' / 'sub' / 'flutter_test_config.dart').write_text('')
-        for argv in ([], ['test'], ['test/missing_test.dart'], ['test/marked_test.dart'],
+        for argv in (['test/a_test.dart', '--reporter=compact'], ['test/a_test.dart', '-r', 'json'], [], ['test'], ['test/missing_test.dart'], ['test/marked_test.dart'],
                      ['test/sub/b_test.dart'], ['test/a_test.dart', '--coverage'],
                      ['test/a_test.dart', '--update-goldens'], ['test/a_test.dart', '--plain', 'x'],
                      ['test/a_test.dart', '--dart-define=A=1'], ['/etc/hosts']):
@@ -232,6 +232,16 @@ class ArgumentsTest(unittest.TestCase):
                     mock.patch('builtins.print'):
                 self.assertEqual(warm.run_warm(self.root, args), want)
             normal.assert_called_once_with(['--name', '^a b', '--no-pub', '--concurrency=2', 'test/b_test.dart'])
+
+    def test_partial_fallback_keeps_explicit_reporter(self):
+        (self.root / 'test' / 'b_test.dart').write_text('void main() {}')
+        args = self.parse('test/a_test.dart', 'test/b_test.dart', '-r', 'expanded', '-j1')
+        with mock.patch.object(warm, 'ask', side_effect=[{'kernel': 'x'}, None]), \
+                mock.patch.object(warm, 'find_flutter_root', return_value=self.root), \
+                mock.patch.object(warm, 'run_test', return_value=dict(passed=1, skipped=0, failed=0, output='')), \
+                mock.patch.object(warm, 'run_normally', return_value=0) as normal, mock.patch('builtins.print'):
+            self.assertEqual(warm.run_warm(self.root, args), 0)
+        normal.assert_called_once_with(['--reporter', 'expanded', '--concurrency=1', 'test/b_test.dart'])
 
     def test_fingerprint_follows_packages_and_the_sdk(self):
         (self.root / 'pubspec.yaml').write_text('')
