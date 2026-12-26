@@ -539,19 +539,22 @@ void registerPresentationScreensSftpBatchTransfersTests() {
       }
     });
 
-    for (final (posixRename, unanswered) in [
-      (true, 0),
-      (true, 16),
-      (false, 0),
-      (false, 16),
+    for (final (posixRename, unanswered, version) in [
+      (true, 0, '1'),
+      (true, 16, '1'),
+      (false, 0, '1'),
+      (false, 16, '1'),
+      // Announced in a version that the client does not use.
+      (false, 16, '2'),
     ]) {
       testWidgets('a dropped connection leaves no partial replacement, '
-          'posix-rename: $posixRename, applied unanswered: $unanswered', (
-        tester,
-      ) async {
+          'posix-rename: $posixRename, version $version, '
+          'applied unanswered: $unanswered', (tester) async {
         var everDone = 0;
         for (var answers = 3; answers < 260; answers += 11) {
-          final server = _BusyServer()..posixRename = posixRename;
+          final server = _BusyServer()
+            ..posixRename = posixRename
+            ..posixRenameVersion = version;
           for (final name in many.skip(20)) {
             server.writeFile('$_home/$name', [0]);
           }

@@ -46,6 +46,10 @@ class InMemorySftpClient extends Fake implements SftpClient {
   /// fails with a generic failure, as plain SFTP v3 rename does.
   bool posixRename = true;
 
+  /// Version of the posix-rename extension that this server announces. The
+  /// client uses only version 1.
+  String posixRenameVersion = '1';
+
   /// Runs when a rename is refused because its target exists, so a test can
   /// change the host during that round trip.
   void Function(String oldPath, String newPath)? onRefusedRename;
@@ -139,8 +143,10 @@ class InMemorySftpClient extends Fake implements SftpClient {
   }
 
   @override
-  Future<SftpHandsake> get handshake async =>
-      SftpHandsake(3, {if (posixRename) 'posix-rename@openssh.com': '1'});
+  Future<SftpHandsake> get handshake async => SftpHandsake(3, {
+    if (posixRename || posixRenameVersion != '1')
+      'posix-rename@openssh.com': posixRenameVersion,
+  });
 
   String _resolve(String path) => links[path] ?? path;
 
