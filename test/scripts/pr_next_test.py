@@ -105,6 +105,15 @@ class AssessTest(unittest.TestCase):
         checks = [check('Tests'), check('CI', conclusion='TIMED_OUT')]
         self.assert_next(pull(checks=checks), False, 'https://ci/1/CI')
 
+    def test_open_threads_are_reported_even_in_the_queue(self):
+        queued = {'state': 'AWAITING_CHECKS', 'position': 1}
+        self.assert_next(pull(threads=1, mergeQueueEntry=queued), False, 'open thread')
+
+    def test_cancelled_run_with_label_still_present_needs_remove_then_add(self):
+        checks = [check('Tests', conclusion='CANCELLED'), check('CI', conclusion='SKIPPED')]
+        status = self.assert_next(pull(checks=checks, labels=READY), False, '--remove-label')
+        self.assertLess(status.next.index('--remove-label'), status.next.index('--add-label'))
+
     def test_a_cancelled_run_has_to_be_asked_for_again(self):
         checks = [check('Tests', conclusion='CANCELLED'), check('CI', conclusion='SKIPPED')]
         self.assert_next(pull(checks=checks), False, '--add-label ready-for-ci')

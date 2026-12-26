@@ -279,13 +279,6 @@ def assess(pr: dict, number: int, queue_run: dict | None = None, now: datetime |
     threads = [thread for thread in pr['reviewThreads']['nodes'] if not thread['isResolved']]
     ci, failed = ci_state(pr, now or datetime.now(timezone.utc))
     facts += [f'review of this head: {"done" if reviewed else "not in yet"}, {len(threads)} open threads', f'CI on this head: {ci}']
-    if pr['mergeQueueEntry']:
-        facts.append(f'merge queue: {pr["mergeQueueEntry"]["state"].lower()}, position {pr["mergeQueueEntry"]["position"]}')
-        queued = pr['attemptJobs'] if 'attemptJobs' in pr else current_run({'checks': pr.get('queue', [])})
-        errors = [j for j in queued if j['conclusion'] in FAILED]
-        if errors or pr['mergeQueueEntry']['state'] == 'UNMERGEABLE':
-            return failure('The merge queue run failed.', [j for j in errors if j['name'] != 'CI'] or errors, facts)
-        return Status(True, 'It is in the merge queue. Wait until it has merged before you say so.', facts)
     if threads:
         for thread in threads:
             first = thread['comments']['nodes'][0]
@@ -293,6 +286,13 @@ def assess(pr: dict, number: int, queue_run: dict | None = None, now: datetime |
                          + first['body'].strip())
         return Status(False, 'Check each open thread against the code. Fix it or explain why not, push, then answer it with '
                              '--reply THREAD --resolve and the text on standard input.', facts)
+    if pr['mergeQueueEntry']:
+        facts.append(f'merge queue: {pr["mergeQueueEntry"]["state"].lower()}, position {pr["mergeQueueEntry"]["position"]}')
+        queued = pr['attemptJobs'] if 'attemptJobs' in pr else current_run({'checks': pr.get('queue', [])})
+        errors = [j for j in queued if j['conclusion'] in FAILED]
+        if errors or pr['mergeQueueEntry']['state'] == 'UNMERGEABLE':
+            return failure('The merge queue run failed.', [j for j in errors if j['name'] != 'CI'] or errors, facts)
+        return Status(True, 'It is in the merge queue. Wait until it has merged before you say so.', facts)
     if ci == 'failed':
         return failure('CI failed.', failed, facts)
     if ci == 'running':
@@ -305,6 +305,9 @@ def assess(pr: dict, number: int, queue_run: dict | None = None, now: datetime |
     if ci == 'did not start':
         return Status(False, 'ready-for-ci has been set for more than five minutes and CI has not started. Remove the label and '
                              f'add it again: gh pr edit {number} --remove-label ready-for-ci, then --add-label.', facts)
+    if ci == 'not started' and any(label['name'] == 'ready-for-ci' for label in pr['labels']['nodes']):
+        return Status(False, f'CI was cancelled. Run gh pr edit {number} --remove-label ready-for-ci '
+                             f'then gh pr edit {number} --add-label ready-for-ci to start it again.', facts)
     if ci == 'not started':
         return Status(False, f'Reviewed, nothing open. If you are to merge it, start CI: gh pr edit {number} --add-label ready-for-ci', facts)
     removed = dropped(pr)
