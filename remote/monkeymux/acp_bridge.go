@@ -3565,7 +3565,7 @@ func (b *acpBridge) publishRouted(
 		State:             state,
 		ExitCode:          exitCode,
 	}
-	b.supersedeCardCopyLocked(message, card, transcriptKind, route)
+	b.supersedeCardCopyLocked(message, card, route)
 	b.appendReplayLocked(message, pendingID, route)
 	if isStateUpdate && !b.childInLoadLocked(stateUpdate.SessionID) {
 		if !b.childSessionLocked(stateUpdate.SessionID) {

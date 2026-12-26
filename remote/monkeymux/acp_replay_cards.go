@@ -23,12 +23,13 @@ const (
 	acpCardRunsMax = 64
 )
 
-// acpToolCallIDSpellings are byte strings of which every frame with a toolCallId
-// field contains at least one: the plain name, or the start of an escaped ASCII
+// acpCardRunMarks are byte strings. Any frame that can end a run contains one
+// of them: it names a call or a rewind, or it spells a name with an escaped
 // letter, such as \u0049 for I. Encoders escape control characters, but not
-// letters, so few other frames contain any.
-var acpToolCallIDSpellings = [][]byte{
-	[]byte(`"toolCallId"`), []byte(`\u004`), []byte(`\u005`), []byte(`\u006`), []byte(`\u007`),
+// letters.
+var acpCardRunMarks = [][]byte{
+	[]byte(`"toolCallId"`), []byte("session_rewound"),
+	[]byte(`\u004`), []byte(`\u005`), []byte(`\u006`), []byte(`\u007`),
 }
 
 type acpCardCall struct {
@@ -62,12 +63,19 @@ func parseAcpCardCopy(kind string, params, data json.RawMessage) *acpCardCall {
 	block := acpExactFields(item["content"], "type", "text")
 	frame := acpExactFields(data, "jsonrpc", "method", "params")
 	isString := func(value json.RawMessage) bool { return bytes.HasPrefix(value, []byte{'"'}) }
-	if string(frame["jsonrpc"]) != `"2.0"` || !isString(update["title"]) ||
-		string(item["type"]) != `"content"` || string(block["type"]) != `"text"` || !isString(block["text"]) {
+	if string(frame["jsonrpc"]) != `"2.0"` || string(update["sessionUpdate"]) != `"tool_call_update"` ||
+		string(item["type"]) != `"content"` || string(block["type"]) != `"text"` ||
+		!isString(update["title"]) || !isString(block["text"]) {
 		return nil
 	}
+	return parseAcpCardCall(fields, update)
+}
+
+// parseAcpCardCall returns the call that a session/update with these fields is
+// about, or nil if it does not say.
+func parseAcpCardCall(params, update map[string]json.RawMessage) *acpCardCall {
 	var call acpCardCall
-	if json.Unmarshal(fields["sessionId"], &call.sessionID) != nil ||
+	if json.Unmarshal(params["sessionId"], &call.sessionID) != nil ||
 		json.Unmarshal(update["toolCallId"], &call.toolCallID) != nil {
 		return nil
 	}
@@ -80,11 +88,21 @@ func parseAcpCardCopy(kind string, params, data json.RawMessage) *acpCardCall {
 	return &call
 }
 
+// acpFields returns the fields of a JSON object as the app reads them: by their
+// exact names, and the last of two with one name. A struct would not.
+func acpFields(data json.RawMessage) map[string]json.RawMessage {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil {
+		return nil
+	}
+	return fields
+}
+
 // acpExactFields returns the fields of a JSON object that has all of names and
 // no others, or nil.
 func acpExactFields(data json.RawMessage, names ...string) map[string]json.RawMessage {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(data, &fields) != nil || len(fields) != len(names) {
+	fields := acpFields(data)
+	if len(fields) != len(names) {
 		return nil
 	}
 	for _, name := range names {
@@ -97,17 +115,15 @@ func acpExactFields(data json.RawMessage, names ...string) map[string]json.RawMe
 
 // supersedeCardCopyLocked empties the copy that message, about to join the
 // replay buffer, supersedes. It goes first so that the buffer is trimmed by
-// what it still has to hold. card is nil for any message but a copy, and kind
-// is that of its session/update.
+// what it still has to hold. card is nil for any message but a copy.
 func (b *acpBridge) supersedeCardCopyLocked(
 	message acpWireMessage,
 	card *acpCardCall,
-	kind string,
 	route acpEventRoute,
 ) {
 	if card == nil {
 		if len(b.cardRuns) > 0 {
-			b.endCardRunsLocked(message.Data, kind)
+			b.endCardRunsLocked(message.Data)
 		}
 		return
 	}
@@ -137,32 +153,21 @@ func (b *acpBridge) supersedeCardCopyLocked(
 	b.cardRuns[*card] = run
 }
 
-// endCardRunsLocked ends the run of the call that data is about. A rewind, and
-// a mention of a call anywhere but in an update for it, such as in a permission
+// endCardRunsLocked ends the run of the call that data is an update for. A
+// rewind, and a mention of a call in anything else, such as a permission
 // request, end them all.
-func (b *acpBridge) endCardRunsLocked(data json.RawMessage, kind string) {
-	if kind == "session_rewound" {
+func (b *acpBridge) endCardRunsLocked(data json.RawMessage) {
+	if !slices.ContainsFunc(acpCardRunMarks, func(mark []byte) bool { return bytes.Contains(data, mark) }) {
+		return
+	}
+	params := acpFields(acpFields(data)["params"])
+	update := acpFields(params["update"])
+	call := parseAcpCardCall(params, update)
+	if call == nil || !bytes.HasPrefix(update["sessionUpdate"], []byte(`"tool_call`)) {
 		clear(b.cardRuns)
 		return
 	}
-	if !slices.ContainsFunc(acpToolCallIDSpellings, func(spelling []byte) bool {
-		return bytes.Contains(data, spelling)
-	}) {
-		return
-	}
-	var frame struct {
-		Params struct {
-			SessionID string `json:"sessionId"`
-			Update    struct {
-				ToolCallID string `json:"toolCallId"`
-			} `json:"update"`
-		} `json:"params"`
-	}
-	if json.Unmarshal(data, &frame) != nil || frame.Params.Update.ToolCallID == "" {
-		clear(b.cardRuns)
-		return
-	}
-	delete(b.cardRuns, acpCardCall{frame.Params.SessionID, frame.Params.Update.ToolCallID})
+	delete(b.cardRuns, *call)
 }
 
 // emptyCardCopyLocked leaves only the ID of call in the copy of its card at
