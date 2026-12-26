@@ -1467,7 +1467,56 @@ void registerDomainServicesAcpHandoffServiceTests() {
         expect(parsed.userBlocks.single.toJson(), task.toJson());
       });
 
-      test('a cancelled prompt does not send its context twice', () async {
+      test(
+        'a v2 cancellation before insertion keeps the note for retry',
+        () async {
+          final env = await startWithHandoff(
+            sampleHandoff,
+            onRequest: (transport, id, method, params) {
+              if (method == 'initialize') {
+                transport.reply(id, const {
+                  'protocolVersion': 2,
+                  'info': {'name': 'codex-acp', 'version': '2.5.0'},
+                  'capabilities': <String, Object?>{},
+                });
+                return true;
+              }
+              if (method != 'session/prompt' ||
+                  sentPromptBlocks(transport).length > 1) {
+                return false;
+              }
+              transport.replyError(id, -32800, 'Cancelled before insertion');
+              return true;
+            },
+          );
+          final wire = env.conn.transports[env.key.bridgeId]!;
+          final result = await env.mgr.prompt(env.key, const [
+            AcpTextContent('/doit start'),
+          ]);
+          expect(result.stopReason.value, 'cancelled');
+          final stopped = env.mgr.state.byKeyValue(env.key.value)!;
+          expect(stopped.pendingHandoffContext, sampleHandoff);
+          expect(
+            stopped.timeline.entries.whereType<AcpMessageEntry>(),
+            isEmpty,
+          );
+
+          const retry = AcpTextContent('Try again');
+          await env.mgr.prompt(env.key, const [retry]);
+          expect(sentPromptBlocks(wire).last, [
+            AcpTextContent(sampleHandoff.note).toJson(),
+            retry.toJson(),
+          ]);
+          final retried = env.mgr.state.byKeyValue(env.key.value)!;
+          expect(retried.pendingHandoffContext, isNull);
+          expect(
+            retried.timeline.entries.whereType<AcpMessageEntry>(),
+            hasLength(1),
+          );
+        },
+      );
+
+      test('a cancelled v1 prompt does not send its context twice', () async {
         final env = await startWithHandoff(
           sampleHandoff,
           onRequest: (transport, id, method, params) {

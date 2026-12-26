@@ -17252,23 +17252,31 @@ class _SessionController {
           if (identical(_pendingV2Turn, v2Turn)) {
             _pendingV2Turn = null;
           }
-          // A peer cancellation keeps the dispatched prompt in the timeline,
-          // just like a cancelled stop reason. Its note went with it, even
-          // when the agent had not yet replied.
-          final cancelledAfterDelivery =
-              sent &&
-              appliedHandoff != null &&
-              error is AcpRequestCancelledException &&
-              !error.cancelledLocally;
-          final restoreHandoff =
-              appliedHandoff ?? (clearsHandoff ? pendingHandoff : null);
-          if (restoreHandoff != null &&
-              !cancelledAfterDelivery &&
+          // In v2 a peer can cancel before it inserts the prompt. Drop the
+          // optimistic copy in that case so only the retry carries the note.
+          // A cancelled v1 turn keeps its prompt, even with no output.
+          final peerCancelled =
+              error is AcpRequestCancelledException && !error.cancelledLocally;
+          final cancelledBeforeInsertion =
+              peerCancelled && v2Turn != null && !v2Turn.inserted;
+          final noOutput =
+              (outputAtError ?? _rootOutputRevision) == outputAtDispatch;
+          if (trackingHandoffDelivery &&
               (!sent ||
-                  (outputAtError ?? _rootOutputRevision) == outputAtDispatch) &&
+                  cancelledBeforeInsertion ||
+                  (noOutput && (!peerCancelled || clearsHandoff))) &&
               !_disposed &&
               _state.pendingHandoffContext == null) {
-            _update((s) => s.copyWith(pendingHandoffContext: restoreHandoff));
+            _update(
+              (s) => s.copyWith(
+                pendingHandoffContext: pendingHandoff,
+                timeline: cancelledBeforeInsertion
+                    ? _timelineBuilder.removeLocalUserPrompt(
+                        queued.localMessageId,
+                      )
+                    : null,
+              ),
+            );
           }
           if (trackingHandoffDelivery && _handoffDeliveryInFlight) {
             _handoffDeliveryInFlight = false;
