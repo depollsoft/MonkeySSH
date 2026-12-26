@@ -19,6 +19,8 @@ bool _needsAttention(
   AcpSessionState? session,
   AttentionReason? reason,
 ) {
+  // A retained bell can mask a later program error in reportedStatus.
+  if (window?.programStatus?.state == TerminalProgramState.error) return true;
   final attention =
       reason ?? (window == null ? null : terminalWindowAttentionReason(window));
   // A final terminal bell or completion notification often follows the

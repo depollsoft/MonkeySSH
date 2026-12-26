@@ -1103,3 +1103,26 @@ func TestBuildOrchestratorAcpShellCommandForOSAndEnvValidation(t *testing.T) {
 		t.Fatalf("unexpected decoded Windows PowerShell script: %q", decoded)
 	}
 }
+
+func TestTaskInputAcrossWrites(t *testing.T) {
+	for input, resumes := range map[string]bool{
+		"\x1b[I":                    false,
+		"\x1b[O":                    false,
+		"\x1b[<64;1;1M":             false,
+		"\x1b[M\140!!":              false,
+		"\x1b[O\x1b[<65;1;1M\x1b[I": false,
+		"\x1b[<0;1;1M":              true,
+		"\x1b[M !!":                 true,
+		"\x1b[<64;1;1Mhello":        true,
+	} {
+		for i := 0; i <= len(input); i++ {
+			var task windowTask
+			if got := task.inputResumes([]byte(input[:i])) || task.inputResumes([]byte(input[i:])); got != resumes {
+				t.Fatalf("input %q split at %d resumed=%t, want %t", input, i, got, resumes)
+			}
+			if !resumes && task.inputPrefix != "" {
+				t.Fatalf("left input buffered for %q", input)
+			}
+		}
+	}
+}

@@ -400,6 +400,20 @@ void main() {
       expect(regular.foldedCount, 0);
     });
 
+    test('a terminal error outranks both a retained bell and settlement', () {
+      const failed = TmuxWindow(
+        index: 3,
+        name: 'Tests',
+        isActive: false,
+        flags: '!',
+        taskStatus: MuxTaskStatus.settled,
+        programStatus: TerminalProgramStatus(state: TerminalProgramState.error),
+      );
+      final inbox = MuxInbox<TmuxWindow>(enabled: true);
+      expect(inbox.keep(failed, window: failed, selected: false), isTrue);
+      expect(inbox.foldedCount, 0);
+    });
+
     test('native turns leave Working on a decision, failure or completion', () {
       final session = AcpSessionState(
         key: AcpSessionKey.of(

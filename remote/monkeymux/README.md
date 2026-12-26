@@ -802,9 +802,10 @@ window list.
 
 MonkeyMux checks hourly for windows settled for at least 72 hours. It
 closes eligible windows through the normal close path, leaving the agent's
-saved history alone. Visible windows, busy chats, and terminals without a
-quiet, resumable agent in the original process group are protected. A
-new native prompt, queued message, steering input or terminal typing
+saved history alone. It skips visible terminals, busy chats and native
+chats with an attached or expected client. A terminal must still have
+a quiet, resumable agent in the original process group. A new native
+prompt, queued message, steering input, terminal typing or mouse click
 clears the report. A replacement agent starts with no report.
 
 MCP results identify workspaces with `workspace`, `workspaces`,

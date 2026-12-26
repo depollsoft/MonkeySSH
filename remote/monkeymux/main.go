@@ -14992,7 +14992,7 @@ func (s *muxServer) writeWindowDataLocked(
 	}
 	window.wheelGovernor.paneRows = window.screenHeight
 	if !response {
-		if window.nativeAcpBridgeID == "" && window.task.Status != "" && (bracketedPaste || taskInputResumes(data)) {
+		if window.nativeAcpBridgeID == "" && window.task.Status != "" && (bracketedPaste || window.task.inputResumes(data)) {
 			s.resumeTaskLocked(window)
 		}
 		if bracketedPaste {

@@ -40,6 +40,8 @@ type windowTask struct {
 	Input     uint64 `json:"input,omitempty"`
 	// A terminal can return to its shell or start a different agent.
 	processGroup int
+	// Bounded by wheelReportPrefixLen. Kept only until the next input.
+	inputPrefix string
 }
 
 func (c *orchestratorClient) toolReportTaskStatus(ctx context.Context, raw json.RawMessage) orchestratorToolOutcome {
@@ -147,10 +149,24 @@ func (s *muxServer) resumeTaskLocked(w *muxWindow) {
 }
 
 // Looking at a terminal, including a focus nudge or mouse scroll, isn't work.
-func taskInputResumes(data []byte) bool {
-	for data = stripFocusReportsFromAttachInput(data); len(data) > 0; {
-		n, _, _ := wheelReport(data)
-		if n == 0 {
+// The input stream may split a focus or mouse report across writes, even
+// when wheel acceleration is off. Classify it without delaying delivery.
+func (t *windowTask) inputResumes(data []byte) bool {
+	if t.inputPrefix != "" {
+		data = append([]byte(t.inputPrefix), data...)
+		t.inputPrefix = ""
+	}
+	for len(data) > 0 {
+		if len(data) >= 3 && data[0] == '\x1b' && data[1] == '[' && (data[2] == 'I' || data[2] == 'O') {
+			data = data[3:]
+			continue
+		}
+		if wheelReportPrefixLen(data) > 0 {
+			t.inputPrefix = string(data)
+			return false
+		}
+		n, _, button := wheelReport(data)
+		if n == 0 || button < 0 {
 			return true
 		}
 		data = data[n:]

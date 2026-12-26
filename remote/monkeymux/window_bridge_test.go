@@ -168,7 +168,7 @@ func TestAcpBridgeStopIfIdleRejectsBusyAndBlocksRaces(t *testing.T) {
 		now:                  func() time.Time { return now },
 	}
 
-	callStopIfIdle := func(sessionID string) acpWireMessage {
+	callStop := func(sessionID string, taskInput *uint64) acpWireMessage {
 		t.Helper()
 		serverConn, clientConn := net.Pipe()
 		defer clientConn.Close()
@@ -176,7 +176,7 @@ func TestAcpBridgeStopIfIdleRejectsBusyAndBlocksRaces(t *testing.T) {
 		go func() {
 			defer close(done)
 			defer serverConn.Close()
-			b.handleStopIfIdleCommand(serverConn, sessionID)
+			b.handleIdleStop(serverConn, sessionID, taskInput)
 		}()
 		reply, err := readAcpWireFrame(bufio.NewReader(clientConn))
 		if err != nil {
@@ -184,6 +184,23 @@ func TestAcpBridgeStopIfIdleRejectsBusyAndBlocksRaces(t *testing.T) {
 		}
 		<-done
 		return reply
+	}
+
+	callStopIfIdle := func(sessionID string) acpWireMessage {
+		return callStop(sessionID, nil)
+	}
+
+	// An automatic stop must spare readers, even in a completely idle chat.
+	b.taskTracked = true
+	input := b.taskInput
+	b.clients["reader"] = &acpBridgeClient{}
+	if reply := callStop(b.sessionID, &input); reply.Type != "error" || b.state != "running" {
+		t.Fatalf("stopped a chat with an attached reader: %+v", reply)
+	}
+	delete(b.clients, "reader")
+	b.expectClient()
+	if reply := callStop(b.sessionID, &input); reply.Type != "error" || b.state != "running" {
+		t.Fatalf("stopped a chat awaiting a reader: %+v", reply)
 	}
 
 	// Unknown session is rejected without stopping.

@@ -3979,7 +3979,7 @@ func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 	case "stop-settled":
 		b.handleIdleStop(conn, message.SessionID, &message.Sequence)
 	case "stop-if-idle":
-		b.handleStopIfIdleCommand(conn, message.SessionID)
+		b.handleIdleStop(conn, message.SessionID, nil)
 	default:
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
@@ -5091,14 +5091,12 @@ func (b *acpBridge) busyReasonLocked(now time.Time) string {
 	return ""
 }
 
-func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID string) {
-	b.handleIdleStop(conn, requestedSessionID, nil)
-}
-
 func (b *acpBridge) handleIdleStop(conn net.Conn, requestedSessionID string, taskInput *uint64) {
 	b.mu.Lock()
+	// Native chats can be visible while the shared terminal is hidden.
+	// Check attachment under the same lock as the stop decision.
 	if taskInput != nil && (!b.taskTracked || b.taskInput != *taskInput || requestedSessionID != b.sessionID ||
-		len(b.openSessions) > 1 || b.taskPendingLocked()) {
+		b.hasOrExpectsClientLocked() || len(b.openSessions) > 1 || b.taskPendingLocked()) {
 		b.mu.Unlock()
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion, Type: "error", Error: "conversation is no longer settled",
@@ -5152,6 +5150,10 @@ func (b *acpBridge) handleIdleStop(conn net.Conn, requestedSessionID string, tas
 	b.stop()
 }
 
+func (b *acpBridge) hasOrExpectsClientLocked() bool {
+	return len(b.clients) > 0 || b.clock().Before(b.expectedClientUntil)
+}
+
 // claimUnattachedStop reports whether no client is attached or about to be,
 // and if so marks the bridge stopped at once: a client that attaches before
 // stop has run finds a bridge that is stopping, not an agent about to be
@@ -5159,7 +5161,7 @@ func (b *acpBridge) handleIdleStop(conn net.Conn, requestedSessionID string, tas
 func (b *acpBridge) claimUnattachedStop() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.clients) > 0 || b.clock().Before(b.expectedClientUntil) {
+	if b.hasOrExpectsClientLocked() {
 		return false
 	}
 	b.snapshotStoppingSessionsLocked()

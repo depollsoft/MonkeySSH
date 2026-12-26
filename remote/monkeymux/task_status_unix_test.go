@@ -49,11 +49,6 @@ func TestTaskStatusTerminal(t *testing.T) {
 	if len(server.snapshots()) != 1 {
 		t.Fatal("expired a shell")
 	}
-	for _, input := range []string{"\x1b[I", "\x1b[O", "\x1b[<64;1;1M"} {
-		if taskInputResumes([]byte(input)) {
-			t.Fatalf("passive input %q resumed a task", input)
-		}
-	}
 	if err := server.writeWindowInput(window.id, []byte("hello"), false); err != nil {
 		t.Fatal(err)
 	}
