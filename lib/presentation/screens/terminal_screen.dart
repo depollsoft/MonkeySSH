@@ -489,6 +489,13 @@ typedef _TerminalPathTapSnapshot = ({
   List<int> rowStarts,
   List<List<int>> columnOffsets,
 });
+
+/// Line snapshots and row ranges shared by the rows of one underline refresh.
+typedef _TerminalPathScan = ({
+  ({String text, List<int> columnOffsets}) Function(int lineIndex)
+  lineSnapshotAt,
+  TerminalPathRowRangeScan rowRanges,
+});
 typedef _TerminalPathSnapshotAnalysis = ({
   List<TerminalPathMatch> detectedPaths,
   NormalizedTerminalPathSnapshot normalizedSnapshot,

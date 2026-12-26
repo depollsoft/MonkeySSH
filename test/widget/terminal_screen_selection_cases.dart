@@ -2947,6 +2947,71 @@ void registerTerminalScreenSelectionTests() {
         expect(reads, lessThanOrEqualTo(130));
       });
 
+      test(
+        'a scan shared by many rows gives each the range of its own scan',
+        () {
+          const pieces = [
+            'alpha',
+            'lib/',
+            'lib/main.dart',
+            '/srv/app/lib',
+            '~/code/',
+            '/',
+            '/doit',
+            'https://example.com/a',
+            'dules/pkg',
+            'L30:40',
+            'Read ',
+            'word word',
+            '',
+            '- item',
+            '日本/語.md',
+          ];
+          final random = Random(5);
+          for (var screen = 0; screen < 150; screen++) {
+            final lineCount = 1 + random.nextInt(random.nextBool() ? 30 : 300);
+            final boxed = random.nextBool();
+            final mixed = random.nextBool();
+            final wrapChance = random.nextInt(3) / 8;
+            final repeated = pieces[random.nextInt(pieces.length)];
+            final lines = List.generate(lineCount, (_) {
+              final text = mixed || random.nextInt(20) == 0
+                  ? pieces[random.nextInt(pieces.length)] +
+                        pieces[random.nextInt(pieces.length)]
+                  : repeated;
+              return boxed ? '│ $text │' : text;
+            });
+            final wrapped = List.generate(
+              lineCount,
+              (row) => row > 0 && random.nextDouble() < wrapChance,
+            );
+            final reads = List.filled(lineCount, 0);
+            final scan = TerminalPathRowRangeScan(
+              lineCount: lineCount,
+              isWrappedAt: (row) => wrapped[row],
+              lineTextAt: (row) {
+                reads[row]++;
+                return lines[row];
+              },
+            );
+            for (var i = 0; i < 25; i++) {
+              final row = random.nextInt(lineCount);
+              expect(
+                scan.resolve(row),
+                resolveTerminalPathSnapshotRowRange(
+                  lineCount: lineCount,
+                  row: row,
+                  isWrappedAt: (row) => wrapped[row],
+                  lineTextAt: (row) => lines[row],
+                ),
+                reason: 'screen $screen, row $row',
+              );
+            }
+            expect(reads, everyElement(lessThanOrEqualTo(1)));
+          }
+        },
+      );
+
       test('records signatureStartRow and signatureEndRow across every inspected wrapped row', () {
         const lines = [
           'Open /Users/me/lib',
