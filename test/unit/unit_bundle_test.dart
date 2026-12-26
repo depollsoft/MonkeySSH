@@ -5,6 +5,7 @@ import '../data/repositories/decrypt_cost_characterization_cases.dart';
 import '../data/repositories/repositories_cases.dart';
 import '../domain/commands/save_host_command_cases.dart';
 import '../domain/services/auth_service_cases.dart';
+import '../domain/services/pbkdf2_hmac_sha256_cases.dart';
 import '../domain/services/port_forward_browser_service_cases.dart';
 import '../main_bundled_licenses_cases.dart';
 import 'native_project_configuration_cases.dart';
@@ -23,6 +24,7 @@ void main() {
   registerUnitAuthServiceTests();
   registerUnitDomainServicesPortForwardBrowserServiceTests();
   registerUnitNativeProjectConfigurationTests();
+  registerUnitPbkdf2HmacSha256Tests();
   registerUnitSecretEncryptionServiceTests();
   registerUnitTerminalCsiCancellationTests();
   registerUnitTerminalQueryResponseTests();

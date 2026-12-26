@@ -61,6 +61,19 @@ const _fastArgon2idProfile = TransferArgon2idProfile(
   memoryKiB: 8192,
 );
 
+/// A host in the version 1 format, whose key comes from PBKDF2 with 120,000
+/// iterations. The passphrase is 'example passphrase'.
+const _version1Payload =
+    'MSSH1:eyJ2IjoxLCJhbGciOiJBRVMtR0NNLTI1NiIsImtkZiI6IlBCS0RGMi1ITUFDLVNIQT'
+    'I1NiIsIml0ZXIiOjEyMDAwMCwic2FsdCI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHc9PSIsIm'
+    '5vbmNlIjoiQUFFQ0F3UUZCZ2NJQ1FvTCIsImNpcGhlcnRleHQiOiJTVDlNNVlxcjlJbjlLVm'
+    'Z6cmFGRzNUa2VCNmtYaFFEbEd1ZmwxTVBZb3FISW41cTJNNmp2TUt3RUI1cHdoTnZXenZPZn'
+    'VLRkNEUktJMWJGeVgxc0wzUXBleDRCLXRjd1JfZFQwNWh1WXVDM3h3OXIwN0xMQ0c5Vk94aH'
+    'BJTDIybnhsWm54aHZMVWVoSVB2c0ZmQlMzSEk3bVI5dnZlYnJvdjNiclJBUEpKUGM2d0tuXz'
+    'ZkY0FRZXBpUXo0VTUxckEyZWN4aTJESFBrbG9tNGJmIiwibWFjIjoiUXJZcDBJcGNTSVdTNz'
+    'BlUGh6dHUtdz09IiwiY2hlY2tzdW0iOiItekxrRVRRb3VEVDRFR1NUY0lLc0FzRHhlM2VJUU'
+    'JwQ19VTDJPcVMyMy00PSJ9';
+
 void main() {
   test('keeps production Argon2id work factors', () {
     const profile = TransferArgon2idProfile();
@@ -1730,6 +1743,27 @@ void main() {
         expect(await commands(), ['{key:esc}{key:esc}']);
         expect(await flag(), 'true');
       });
+    });
+
+    test('opens a version 1 payload', () async {
+      final payload = await transferService.decryptPayload(
+        encodedPayload: _version1Payload,
+        transferPassphrase: 'example passphrase',
+      );
+
+      expect(payload.type, TransferPayloadType.host);
+      expect(payload.data['host'], {
+        'label': 'Old file',
+        'hostname': 'old.example.com',
+        'username': 'user',
+      });
+      await expectLater(
+        transferService.decryptPayload(
+          encodedPayload: _version1Payload,
+          transferPassphrase: 'example passphrasf',
+        ),
+        throwsFormatException,
+      );
     });
 
     test('rejects invalid passphrase', () async {
