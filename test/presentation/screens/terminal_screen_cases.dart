@@ -1100,9 +1100,15 @@ class _TextCountingLine extends BufferLine {
 
   static final read = <BufferLine>{};
 
+  /// How often a row was read, rows that were read again included.
+  static int reads = 0;
+
   @override
   String getGrapheme(int index) {
     read.add(this);
+    if (index == 0) {
+      reads++;
+    }
     return super.getGrapheme(index);
   }
 }
@@ -32883,6 +32889,12 @@ void registerTerminalScreenTests({
             // One path, and up to 128 lines before it that it could go on from.
             expect(await rowsReadAfterScrolling(1), lessThanOrEqualTo(131));
           }
+
+          // The paths on a new screen share one scan of the rows before them.
+          _TextCountingLine.reads = 0;
+          final rows = await rowsReadAfterScrolling(64);
+          expect(rows, greaterThan(131));
+          expect(_TextCountingLine.reads, lessThanOrEqualTo(2 * rows));
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
         testWidgets('opens no part of a path or link over many lines', (
@@ -32934,6 +32946,10 @@ void registerTerminalScreenTests({
               for (final part in parts) '│ ${part.padRight(width)} │',
             ]);
             expect(terminal.buffer.lines[row].getText(0, 11), '│ /file/end');
+            expect(
+              view(tester).inlineUnderlines.any((line) => line.row == row),
+              isRead,
+            );
             expect(
               targetAt(tester, CellOffset(4, row)),
               isRead ? '$_sftpPathTargetPrefix${parts.join()}' : isNull,
