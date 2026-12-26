@@ -11,6 +11,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/app/notification_navigation.dart';
+import 'package:monkeyssh/app/router.dart';
 import 'package:monkeyssh/app/theme.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/snippet_repository.dart';
@@ -632,6 +634,76 @@ void main() {
       variant: TargetPlatformVariant.only(TargetPlatform.android),
     );
   }
+
+  testWidgets('navigating to a tab selects it after a manual switch', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    late GoRouter router;
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        overrides: [
+          activeSessionsProvider.overrideWith(_TestActiveSessionsNotifier.new),
+          allHostsProvider.overrideWith((ref) => Stream.value(const <Host>[])),
+          authServiceProvider.overrideWithValue(FakeAuthService()),
+          authStateProvider.overrideWith(MockAuthStateNotifier.new),
+        ],
+        child: Consumer(
+          builder: (context, ref, _) => MaterialApp.router(
+            routerConfig: router = ref.watch(routerProvider),
+          ),
+        ),
+      ),
+    );
+    Future<void> settle() async {
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+    }
+
+    HomeScreenTab selectedTab() =>
+        HomeScreenTab.values[tester
+            .widget<NavigationBar>(
+              find.byType(NavigationBar, skipOffstage: false),
+            )
+            .selectedIndex];
+    Future<void> tapTab(String label) async {
+      await tester.tap(find.widgetWithText(NavigationDestination, label));
+      await settle();
+    }
+
+    await settle();
+    router.go(buildTmuxAlertHomeLocation());
+    await settle();
+    expect(selectedTab(), HomeScreenTab.connections);
+
+    // A page opened over home and closed again leaves the tab alone.
+    await tapTab('Keys');
+    unawaited(router.push<void>('/terminal/none'));
+    await settle();
+    expect(selectedTab(), HomeScreenTab.keys);
+
+    // Both with that page above home and from home itself.
+    router.go(buildTmuxAlertHomeLocation());
+    await settle();
+    expect(selectedTab(), HomeScreenTab.connections);
+    await tapTab('Hosts');
+    router.go(buildTmuxAlertHomeLocation());
+    await settle();
+    expect(selectedTab(), HomeScreenTab.connections);
+
+    // Going home without naming a tab keeps the one the user switched to.
+    router.go(buildHomeTabLocation('hosts'));
+    await settle();
+    await tapTab('Keys');
+    router.go('/');
+    await settle();
+    expect(selectedTab(), HomeScreenTab.keys);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
 
   group('HomeScreen mobile insets', () {
     const systemNavigationBarHeight = 24.0;

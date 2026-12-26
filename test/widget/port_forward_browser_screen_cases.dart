@@ -11,6 +11,8 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/socks_browser_proxy_service.dart';
 import 'package:monkeyssh/presentation/screens/port_forward_browser_screen.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
+import 'package:url_launcher_platform_interface/link.dart';
+import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 
 import '../helpers/tooltip_finder.dart';
@@ -46,6 +48,10 @@ class _Controller extends Fake
   final requests = <Uri>[];
   void Function(PlatformWebViewPermissionRequest request)? onPermissionRequest;
 
+  /// What a web view reports before its first page has loaded.
+  @override
+  Future<String?> currentUrl() async => null;
+
   @override
   Future<void> loadRequest(LoadRequestParams params) async {
     requests.add(params.uri);
@@ -60,6 +66,19 @@ class _Controller extends Fake
 
   @override
   dynamic noSuchMethod(Invocation invocation) => Future<void>.value();
+}
+
+class _UrlLauncher extends UrlLauncherPlatform {
+  final launched = <String>[];
+
+  @override
+  LinkDelegate? get linkDelegate => null;
+
+  @override
+  Future<bool> launchUrl(String url, LaunchOptions options) async {
+    launched.add(url);
+    return true;
+  }
 }
 
 class _NavigationDelegate extends Fake
@@ -187,6 +206,22 @@ void registerWidgetPortForwardBrowserScreenTests() {
         Uri.parse('about:blank'),
       ]);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('opens the shown address in the system browser before a page '
+        'has loaded', (tester) async {
+      final previous = UrlLauncherPlatform.instance;
+      final launcher = _UrlLauncher();
+      UrlLauncherPlatform.instance = launcher;
+      addTearDown(() => UrlLauncherPlatform.instance = previous);
+      await _pumpBrowser(tester, [
+        PortForwardBrowserInitialTab(uri: Uri.parse('http://localhost:8080')),
+      ]);
+
+      await tester.tap(findTooltip('Open in system browser'));
+      await tester.pump();
+
+      expect(launcher.launched, ['http://localhost:8080']);
     });
 
     testWidgets('a closed browser blanks its pages before SOCKS may route', (

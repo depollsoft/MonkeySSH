@@ -125,10 +125,18 @@ enum HomeScreenTab {
 /// The main home screen - Termius-style sidebar layout.
 class HomeScreen extends ConsumerStatefulWidget {
   /// Creates a new [HomeScreen].
-  const HomeScreen({super.key, this.initialTab = HomeScreenTab.hosts});
+  const HomeScreen({
+    super.key,
+    this.initialTab = HomeScreenTab.hosts,
+    this.navigationId,
+  });
 
   /// The tab selected when the home screen route is opened.
   final HomeScreenTab initialTab;
+
+  /// Identifies the navigation that opened the route. A new value selects
+  /// [initialTab] again, while other rebuilds keep the user's tab.
+  final String? navigationId;
 
   @override
   ConsumerState<HomeScreen> createState() => _HomeScreenState();
@@ -240,7 +248,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   @override
   void didUpdateWidget(covariant HomeScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.initialTab != widget.initialTab) {
+    if (oldWidget.initialTab != widget.initialTab ||
+        widget.navigationId != null &&
+            oldWidget.navigationId != widget.navigationId) {
       _selectedIndex = widget.initialTab.index;
     }
   }

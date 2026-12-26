@@ -465,6 +465,35 @@ void registerWidgetAppLinkNavigationTests() {
       });
     }
 
+    testWidgets('a link tapped while locked wins over one that was queued '
+        'behind an earlier link', (tester) async {
+      final lookup = Completer<Host?>();
+      when(() => hosts.getById(3)).thenAnswer((_) => lookup.future);
+      for (final id in [4, 5]) {
+        when(() => hosts.getById(id)).thenAnswer((_) async => _host(id));
+      }
+      final auth = await pumpBridge(tester);
+
+      links.receive(Uri.parse('monkeyssh://open?host=3'));
+      await tester.pump();
+      await tester.pump();
+      links.receive(Uri.parse('monkeyssh://open?host=4'));
+      await tester.pump();
+      await tester.pump();
+      auth.current = AuthState.locked;
+      links.receive(Uri.parse('monkeyssh://open?host=5'));
+      await tester.pump();
+      lookup.complete(_host(3));
+      await tester.pumpAndSettle();
+
+      auth.current = AuthState.unlocked;
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('terminal /terminal/5?linkTap='),
+        findsOneWidget,
+      );
+    });
+
     testWidgets('an unknown host shows a clear message', (tester) async {
       await pumpBridge(tester);
 
@@ -659,7 +688,8 @@ void registerWidgetAppLinkNavigationTests() {
         // Each one replaced the stack, leaving Connections underneath.
         router.pop();
         await tester.pumpAndSettle();
-        expect(router.state.uri.toString(), '/?tab=connections');
+        expect(router.state.uri.path, '/');
+        expect(router.state.uri.queryParameters['tab'], 'connections');
         expect(router.canPop(), isFalse);
       });
 

@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../app/notification_navigation.dart';
 import '../../app/routes.dart';
 import '../../app/theme.dart';
 import '../../domain/services/app_review_demo_service.dart';
@@ -87,12 +88,14 @@ class _AppReviewDemoScreenState extends ConsumerState<AppReviewDemoScreen> {
                     runSpacing: 8,
                     children: [
                       FilledButton.icon(
-                        onPressed: () => context.goNamed(Routes.home),
+                        onPressed: () =>
+                            context.go(buildHomeTabLocation('hosts')),
                         icon: const Icon(Icons.home_outlined, size: 18),
                         label: const Text('Open Hosts'),
                       ),
                       OutlinedButton.icon(
-                        onPressed: () => context.go('/?tab=connections'),
+                        onPressed: () =>
+                            context.go(buildHomeTabLocation('connections')),
                         icon: const Icon(Icons.terminal, size: 18),
                         label: const Text('Connections'),
                       ),
