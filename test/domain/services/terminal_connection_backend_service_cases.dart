@@ -81,9 +81,8 @@ void registerDomainServicesTerminalConnectionBackendServiceTests() {
 
         final backend = service.resolve(_buildSession(MockSshClient()));
 
-        expect(backend.type, TerminalBackendType.direct);
         expect(backend.remoteMuxBackend, isNull);
-        expect(backend.capabilities.clientCommandsUseControlChannel, isFalse);
+        expect(backend.clientCommandsUseControlChannel, isFalse);
       });
 
       test('runs direct client commands through the SSH exec queue', () async {
@@ -180,8 +179,7 @@ void registerDomainServicesTerminalConnectionBackendServiceTests() {
           await backend.killWindow(3);
           await backend.killWindow(3, windowId: '@8');
 
-          expect(backend.type, TerminalBackendType.tmux);
-          expect(backend.capabilities.clientCommandsUseControlChannel, isFalse);
+          expect(backend.clientCommandsUseControlChannel, isFalse);
           expect(context?.currentPath, '/repo');
           expect(
             tmuxMultiplexer.calls,

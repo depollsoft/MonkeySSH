@@ -303,7 +303,9 @@ class _Billing extends Fake implements MonetizationService {
   Future<bool> canUseFeature(MonetizationFeature feature) async => pro;
 }
 
-class _Preference extends ShowUsageRingsNotifier {
+class _Preference extends BooleanSettingsNotifier {
+  _Preference() : super(SettingKeys.showUsageRings, defaultValue: true);
+
   bool enabled = true;
   @override
   bool build() => enabled;

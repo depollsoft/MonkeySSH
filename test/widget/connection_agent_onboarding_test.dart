@@ -378,7 +378,7 @@ void main() {
     'hides setup across reconnection, rebuild and a fresh provider scope',
     (tester) async {
       await pump(tester);
-      sessions.change(SshConnectionState.reconnecting);
+      sessions.change(SshConnectionState.disconnected);
       await tester.pumpAndSettle();
       expect(setup, findsNothing);
       sessions.change(SshConnectionState.connected);

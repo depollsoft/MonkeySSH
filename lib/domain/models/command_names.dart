@@ -1,10 +1,4 @@
 /// Shared helpers for reasoning about a process by its command line.
-///
-/// Several layers (tmux window metadata, shell completion, agent launch
-/// presets, MonkeyMux control-report suppression) each used to carry their own
-/// copy of "take the first token, strip the directory, lower-case it and drop
-/// a Windows executable suffix". They disagreed on details such as login-shell
-/// dashes and which suffixes count, so the shared versions live here.
 library;
 
 final _whitespacePattern = RegExp(r'\s+');

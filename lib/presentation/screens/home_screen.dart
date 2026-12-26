@@ -2584,7 +2584,6 @@ class _ConnectionChooserTile extends ConsumerWidget {
           SshConnectionState.connected => 'Connected',
           SshConnectionState.connecting => 'Connecting',
           SshConnectionState.authenticating => 'Auth',
-          SshConnectionState.reconnecting => 'Reconnecting',
           SshConnectionState.error => 'Error',
           SshConnectionState.disconnected => 'Disconnected',
         },

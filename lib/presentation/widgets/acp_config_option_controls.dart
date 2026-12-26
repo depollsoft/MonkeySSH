@@ -514,11 +514,7 @@ class _AcpSelectOptionPickerSheetState
     extends State<_AcpSelectOptionPickerSheet> {
   String? _openGroup;
 
-  Widget _buildRadioTile(
-    AcpQuickChoice choice, {
-    bool inGroup = false,
-    bool indented = false,
-  }) {
+  Widget _buildRadioTile(AcpQuickChoice choice, {bool indented = false}) {
     final description = choice.description?.trim();
     return RadioListTile<String>(
       value: choice.value,
@@ -528,7 +524,7 @@ class _AcpSelectOptionPickerSheetState
               end: FluttyTheme.spacingMd,
             )
           : null,
-      title: Text(inGroup ? choice.name ?? choice.label : choice.label),
+      title: Text(choice.label),
       subtitle: description == null || description.isEmpty
           ? null
           : Text(description),
@@ -630,7 +626,7 @@ class _AcpSelectOptionPickerSheetState
                     ),
                     if (group.name == openGroup)
                       for (final choice in group.choices)
-                        _buildRadioTile(choice, inGroup: true, indented: true),
+                        _buildRadioTile(choice, indented: true),
                   ]
                 else
                   for (final (index, group) in sections.groups.indexed) ...[
@@ -645,8 +641,7 @@ class _AcpSelectOptionPickerSheetState
                       theme,
                       firstSection: index == 0 && sections.ungrouped.isEmpty,
                     ),
-                    for (final choice in group.choices)
-                      _buildRadioTile(choice, inGroup: true),
+                    for (final choice in group.choices) _buildRadioTile(choice),
                   ],
               ],
             ],

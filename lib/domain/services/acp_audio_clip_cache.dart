@@ -169,16 +169,6 @@ class AcpAudioClipCache {
     return AcpAudioClipLease(file: entry.file, onRelease: () => _release(key));
   }
 
-  /// Deletes every retained clip file, including leased ones.
-  Future<void> clear() async {
-    final files = [for (final entry in _entries.values) entry.file];
-    _entries.clear();
-    _retainedBytes = 0;
-    for (final file in files) {
-      await _deleteQuietly(file);
-    }
-  }
-
   Future<_CachedClip> _decode({
     required String key,
     required String data,

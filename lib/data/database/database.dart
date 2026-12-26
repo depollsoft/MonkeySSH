@@ -374,7 +374,7 @@ class AppDatabase extends _$AppDatabase {
   /// from outliving widget tests or deadlocking [close] during teardown.
   AppDatabase.forTesting(QueryExecutor e)
     : _databaseFileFuture = null,
-      _appleDatabaseFilePolicyApplier = _noOpAppleDatabaseFilePolicy,
+      _appleDatabaseFilePolicyApplier = _applyAppleDatabaseFilePolicy,
       super(
         e is DatabaseConnection
             ? e
@@ -419,19 +419,13 @@ class AppDatabase extends _$AppDatabase {
         final hostColumnNames = await _readColumnNames('hosts');
         if (!hostColumnNames.contains(hosts.sortOrder.$name)) {
           await m.addColumn(hosts, hosts.sortOrder);
-          await _backfillSortOrder(
-            tableName: 'hosts',
-            columnName: 'sort_order',
-          );
+          await _backfillSortOrder('hosts');
         }
 
         final snippetColumnNames = await _readColumnNames('snippets');
         if (!snippetColumnNames.contains(snippets.sortOrder.$name)) {
           await m.addColumn(snippets, snippets.sortOrder);
-          await _backfillSortOrder(
-            tableName: 'snippets',
-            columnName: 'sort_order',
-          );
+          await _backfillSortOrder('snippets');
         }
       }
       if (from < 7) {
@@ -507,10 +501,8 @@ class AppDatabase extends _$AppDatabase {
         await customStatement('PRAGMA journal_mode = WAL');
         await customStatement('PRAGMA synchronous = NORMAL');
         await customStatement('PRAGMA busy_timeout = 5000');
-        await _applyDatabaseFilePolicy(
-          await databaseFileFuture,
-          applyFilePolicy: _appleDatabaseFilePolicyApplier,
-        );
+        final file = await databaseFileFuture;
+        await _appleDatabaseFilePolicyApplier(file.parent, file);
       }
 
       if (!details.wasCreated) {
@@ -615,15 +607,12 @@ class AppDatabase extends _$AppDatabase {
     return columns.map((row) => row.read<String>('name')).toSet();
   }
 
-  Future<void> _backfillSortOrder({
-    required String tableName,
-    required String columnName,
-  }) async {
+  Future<void> _backfillSortOrder(String tableName) async {
     final rows = await customSelect('SELECT id FROM $tableName ORDER BY id')
         .get();
     for (var index = 0; index < rows.length; index += 1) {
       await customStatement(
-        'UPDATE $tableName SET $columnName = ? WHERE id = ?',
+        'UPDATE $tableName SET sort_order = ? WHERE id = ?',
         [index, rows[index].read<int>('id')],
       );
     }
@@ -668,11 +657,6 @@ typedef AppleDatabaseFilePolicyApplier = Future<void> Function(
   Directory databaseDirectory,
   File databaseFile,
 );
-
-Future<void> _noOpAppleDatabaseFilePolicy(
-  Directory databaseDirectory,
-  File databaseFile,
-) async {}
 
 /// Resolves the database file path and migrates legacy storage if needed.
 ///
@@ -810,14 +794,6 @@ Future<void> _moveFileWithFallback(File source, File destination) async {
     await source.copy(destination.path);
     await source.delete();
   }
-}
-
-Future<void> _applyDatabaseFilePolicy(
-  File databaseFile, {
-  AppleDatabaseFilePolicyApplier? applyFilePolicy,
-}) {
-  final filePolicyApplier = applyFilePolicy ?? _applyAppleDatabaseFilePolicy;
-  return filePolicyApplier(databaseFile.parent, databaseFile);
 }
 
 @visibleForTesting

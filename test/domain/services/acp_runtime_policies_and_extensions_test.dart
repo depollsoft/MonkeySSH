@@ -1769,8 +1769,11 @@ void main() {
       expect(isEnvVarGuidanceAuthMethod(envMethodWithVars), isTrue);
       expect(isEnvVarGuidanceAuthMethod(envMethodEmpty), isFalse);
       expect(
-        usableAcpAuthMethods([envMethodWithVars, envMethodEmpty, agentMethod])
-            .map((m) => m.id),
+        [
+          envMethodWithVars,
+          envMethodEmpty,
+          agentMethod,
+        ].where(isUsableAcpAuthMethod).map((m) => m.id),
         ['oauth'],
       );
       expect(
@@ -2194,7 +2197,7 @@ void main() {
         'detail': 'SECRET_TOKEN_123 retry in 5s',
       });
       await _settle();
-      final notice = manager.state.byKeyValue(key.value)!.notice;
+      final notice = manager.state.byKeyValue(key.value)!.notices.firstOrNull;
       expect(notice, isNotNull);
       expect(notice!.severity, 'warning');
       expect(notice.title, contains('Rate limited'));

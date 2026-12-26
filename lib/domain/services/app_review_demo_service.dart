@@ -169,9 +169,7 @@ class AppReviewDemoService {
     final bastionHost = await _ensureHost(
       hosts,
       label: _bastionHostLabel,
-      hostname: '127.0.0.1',
       port: 2200,
-      username: 'reviewer',
       keyId: keyId,
       groupId: groupId,
       color: '#58A38C',
@@ -188,9 +186,7 @@ class AppReviewDemoService {
     final workspaceHost = await _ensureHost(
       hosts,
       label: _workspaceHostLabel,
-      hostname: '127.0.0.1',
       port: 2201,
-      username: 'reviewer',
       keyId: keyId,
       groupId: groupId,
       jumpHostId: bastionHost.id,
@@ -216,9 +212,7 @@ class AppReviewDemoService {
     final agentHost = await _ensureHost(
       hosts,
       label: _agentHostLabel,
-      hostname: '127.0.0.1',
       port: 2202,
-      username: 'reviewer',
       keyId: keyId,
       groupId: groupId,
       color: '#8BCBE5',
@@ -242,9 +236,7 @@ class AppReviewDemoService {
     final sftpHost = await _ensureHost(
       hosts,
       label: _sftpHostLabel,
-      hostname: '127.0.0.1',
       port: 2222,
-      username: 'reviewer',
       keyId: keyId,
       groupId: groupId,
       color: '#D6CC76',
@@ -264,9 +256,7 @@ class AppReviewDemoService {
       portForwards,
       name: 'Review web preview',
       hostId: workspaceHost.id,
-      forwardType: 'local',
       localPort: 8080,
-      remoteHost: '127.0.0.1',
       remotePort: 3000,
       autoStart: true,
     );
@@ -274,9 +264,7 @@ class AppReviewDemoService {
       portForwards,
       name: 'Review API tunnel',
       hostId: sftpHost.id,
-      forwardType: 'local',
       localPort: 8081,
-      remoteHost: '127.0.0.1',
       remotePort: 8000,
       autoStart: false,
     );
@@ -390,8 +378,6 @@ class AppReviewDemoService {
   Future<({bool created, int id})> _ensureHost(
     Map<String, int> existing, {
     required String label,
-    required String hostname,
-    required String username,
     required int keyId,
     required int groupId,
     required String color,
@@ -413,9 +399,9 @@ class AppReviewDemoService {
     final id = await _hostRepository.insert(
       HostsCompanion.insert(
         label: label,
-        hostname: hostname,
+        hostname: '127.0.0.1',
         port: Value(port),
-        username: username,
+        username: 'reviewer',
         keyId: Value(keyId),
         groupId: Value(groupId),
         jumpHostId: Value(jumpHostId),
@@ -440,9 +426,7 @@ class AppReviewDemoService {
     Set<(String, int)> existing, {
     required String name,
     required int hostId,
-    required String forwardType,
     required int localPort,
-    required String remoteHost,
     required int remotePort,
     required bool autoStart,
   }) async {
@@ -451,9 +435,9 @@ class AppReviewDemoService {
       PortForwardsCompanion.insert(
         name: name,
         hostId: hostId,
-        forwardType: forwardType,
+        forwardType: 'local',
         localPort: localPort,
-        remoteHost: remoteHost,
+        remoteHost: '127.0.0.1',
         remotePort: remotePort,
         autoStart: Value(autoStart),
       ),

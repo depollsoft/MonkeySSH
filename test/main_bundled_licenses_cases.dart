@@ -13,7 +13,7 @@ void registerMainBundledLicensesTests() {
       () async {
         LicenseRegistry.reset();
         addTearDown(LicenseRegistry.reset);
-        app.installBundledLicensesForTesting();
+        app.installBundledLicenses();
 
         final entries = await LicenseRegistry.licenses.toList();
         const assets = {

@@ -18,7 +18,6 @@ class AcpQuickChoice {
     required this.label,
     this.description,
     this.group,
-    this.name,
   });
 
   /// Stable option value sent back to the agent or handler.
@@ -32,9 +31,6 @@ class AcpQuickChoice {
 
   /// Name of the group the agent lists this choice under, if it has one.
   final String? group;
-
-  /// The choice's name within [group]; [label] names both.
-  final String? name;
 }
 
 /// View model for one horizontal quick selector chip above the ACP composer.
@@ -161,9 +157,6 @@ abstract class AcpProviderChatAdapter {
   }) => const <AcpQuickSelectorData>[];
 }
 
-/// The model id Copilot CLI gives Copilot Fusion.
-const copilotFusionModelId = kAcpCopilotFusionModelId;
-
 /// The Copilot CLI command that sets the Copilot Fusion [tier].
 String copilotFusionTierCommand(String tier) => '/model fusion $tier';
 
@@ -174,14 +167,10 @@ final class PiAcpProviderChatState extends AcpProviderChatState {
   PiAcpProviderChatState({
     VoidCallback? onChanged,
     List<String>? enabledModelPatterns,
-    PiModelScopeMetadataService metadataService =
-        const PiModelScopeMetadataService(),
   }) : _onChanged = onChanged,
-       _enabledModelPatterns = enabledModelPatterns,
-       _metadataService = metadataService;
+       _enabledModelPatterns = enabledModelPatterns;
 
   final VoidCallback? _onChanged;
-  final PiModelScopeMetadataService _metadataService;
   String? _identity;
   List<String>? _enabledModelPatterns;
   var _loading = false;
@@ -212,7 +201,10 @@ final class PiAcpProviderChatState extends AcpProviderChatState {
     try {
       final sftp = await ensureSftpClient();
       if (sftp != null) {
-        patterns = await _metadataService.load(sftp, cwd: cwd);
+        patterns = await const PiModelScopeMetadataService().load(
+          sftp,
+          cwd: cwd,
+        );
       }
     } on Object {
       patterns = null;
@@ -328,7 +320,7 @@ final class CopilotAcpProviderChatAdapter extends AcpProviderChatAdapter {
     // Copilot can list Auto more than once. Keep its first position and
     // leave every concrete model (including identically named ones) alone.
     final first = choices.indexWhere(
-      (choice) => choice.value == copilotFusionModelId,
+      (choice) => choice.value == kAcpCopilotFusionModelId,
     );
     if (first < 0) {
       return (visible: choices, hidden: const <AcpQuickChoice>[]);
@@ -336,12 +328,12 @@ final class CopilotAcpProviderChatAdapter extends AcpProviderChatAdapter {
     final relabeled = List<AcpQuickChoice>.unmodifiable([
       ...choices.take(first),
       const AcpQuickChoice(
-        value: copilotFusionModelId,
+        value: kAcpCopilotFusionModelId,
         label: kAcpCopilotFusionLabel,
         description: 'Copilot picks the models and workflow for each task.',
       ),
       for (final choice in choices.skip(first + 1))
-        if (choice.value != copilotFusionModelId) choice,
+        if (choice.value != kAcpCopilotFusionModelId) choice,
     ]);
     return (visible: relabeled, hidden: const <AcpQuickChoice>[]);
   }
@@ -356,8 +348,10 @@ final class CopilotAcpProviderChatAdapter extends AcpProviderChatAdapter {
   }) {
     final offered =
         sendPrompt != null &&
-        currentModelId == copilotFusionModelId &&
-        rawModelChoices.any((choice) => choice.value == copilotFusionModelId) &&
+        currentModelId == kAcpCopilotFusionModelId &&
+        rawModelChoices.any(
+          (choice) => choice.value == kAcpCopilotFusionModelId,
+        ) &&
         session.availableCommands.any((command) => command.name == 'model');
     if (!offered) return const <AcpQuickSelectorData>[];
     final copilotState = state is CopilotAcpProviderChatState ? state : null;

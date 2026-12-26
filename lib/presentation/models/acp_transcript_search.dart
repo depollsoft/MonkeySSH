@@ -208,7 +208,7 @@ final class AcpTranscriptSearchIndex {
     }
     final newestFirst = <(_EntryText, int)>[];
     var overflow = false;
-    final texts = _textsFor(entries, entryIndex);
+    final texts = _textsOf(entry);
     scan:
     for (var textIndex = texts.length - 1; textIndex >= 0; textIndex--) {
       final text = texts[textIndex];
@@ -231,9 +231,6 @@ final class AcpTranscriptSearchIndex {
       overflow: overflow,
     );
   }
-
-  List<_EntryText> _textsFor(List<AcpTimelineEntry> entries, int entryIndex) =>
-      _textsOf(entries[entryIndex]);
 
   /// The searchable text of [entry], cached per entry. A subagent transcript
   /// is rebuilt on every mapping while the entries nested in it are not, so
@@ -477,10 +474,7 @@ String _segmentText(AcpThreadChild child) {
   return switch (child.entry) {
     AcpUserPromptEntry(:final parts) => _promptText(parts),
     AcpAssistantMessageEntry(:final markdown) => markdown,
-    AcpThoughtEntry(:final title, :final markdown) => _joinNonEmpty([
-      title,
-      markdown,
-    ]),
+    AcpThoughtEntry(:final markdown) => markdown,
     AcpToolCallEntry(:final toolCall) => _toolText(toolCall),
     AcpPlanEntry(:final plan) => _joinNonEmpty([
       plan.markdown,

@@ -561,16 +561,10 @@ class _MockSftpClient extends Mock implements SftpClient {
 
 class _FakeAndroidDeviceDebugPlatform implements AndroidDeviceDebugPlatform {
   @override
-  bool get supported => true;
-
-  @override
   Stream<String> get submittedPairingCodes => const Stream<String>.empty();
 
   @override
-  Future<bool> showPairingCodePrompt({
-    required String status,
-    bool busy = false,
-  }) async => true;
+  Future<bool> showPairingCodePrompt({required String status}) async => true;
 
   @override
   Future<void> hidePairingCodePrompt() async {}
@@ -1153,8 +1147,7 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   /// gets a fresh session, as a real reconnect does.
   SshSession reconnectSession;
   final Completer<void>? connectCompleter;
-  final Future<void> Function({required int hostId, int? connectionId})?
-  onWaitForResumeLivenessProbe;
+  final Future<void> Function()? onWaitForResumeLivenessProbe;
   final bool reuseExistingOnConnect;
   final disconnectedConnectionIds = <int>[];
   final connectForceNewValues = <bool>[];
@@ -1171,14 +1164,8 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   ConnectionAttemptStatus? _connectionAttempt;
 
   @override
-  Future<void> waitForResumeLivenessProbe({
-    required int hostId,
-    int? connectionId,
-  }) async {
-    final handler = onWaitForResumeLivenessProbe;
-    if (handler != null) {
-      await handler(hostId: hostId, connectionId: connectionId);
-    }
+  Future<void> waitForResumeLivenessProbe({required int hostId}) async {
+    await onWaitForResumeLivenessProbe?.call();
   }
 
   @override
@@ -2177,8 +2164,6 @@ void registerTerminalScreenTests({
       when(() => hostRepository.getById(host.id)).thenAnswer((_) async => host);
       when(() => hostRepository.getAgentFeatures(any()))
           .thenAnswer((_) async => const HostAgentFeatures());
-      when(() => hostRepository.watchAgentFeatures(any()))
-          .thenAnswer((_) => Stream.value(const HostAgentFeatures()));
       when(() => hostRepository.watchAllAgentFeatures())
           .thenAnswer((_) => Stream.value(const <int, HostAgentFeatures>{}));
       _stubTrueColorLoginShell(sshClient, shellChannel);
@@ -14836,11 +14821,10 @@ void registerTerminalScreenTests({
           activeSessions = _TestActiveSessionsNotifier(
             session,
             reconnectSession: reconnectSession,
-            onWaitForResumeLivenessProbe:
-                ({required hostId, connectionId}) async {
-                  await probeGate.future;
-                  await activeSessions.disconnect(session.connectionId);
-                },
+            onWaitForResumeLivenessProbe: () async {
+              await probeGate.future;
+              await activeSessions.disconnect(session.connectionId);
+            },
           )..disconnectedConnectionIds.add(reconnectSession.connectionId);
 
           host = _buildHost(
@@ -15307,7 +15291,6 @@ void registerTerminalScreenTests({
               ),
             ]
             ..authenticationRequest = AcpAuthenticationRequest(
-              hostId: host.id,
               providerId: key.providerId,
               providerLabel: 'Copilot CLI',
               methods: const [
@@ -19738,12 +19721,6 @@ void registerTerminalScreenTests({
                             (_) async =>
                                 const HostAgentFeatures(agentHandoff: true),
                           );
-                      when(() => hostRepository.watchAgentFeatures(host.id))
-                          .thenAnswer(
-                            (_) => Stream.value(
-                              const HostAgentFeatures(agentHandoff: true),
-                            ),
-                          );
                       await tester.drag(
                         find.byKey(
                           boundWindow
@@ -20117,12 +20094,6 @@ void registerTerminalScreenTests({
                             .thenAnswer(
                               (_) async =>
                                   const HostAgentFeatures(agentHandoff: true),
-                            );
-                        when(() => hostRepository.watchAgentFeatures(host.id))
-                            .thenAnswer(
-                              (_) => Stream.value(
-                                const HostAgentFeatures(agentHandoff: true),
-                              ),
                             );
                         for (final key in [
                           LogicalKeyboardKey.controlLeft,

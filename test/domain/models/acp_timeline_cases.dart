@@ -1972,7 +1972,6 @@ void registerDomainModelsAcpTimelineTests() {
         expect(entry.streamedTerminalOutputTruncated, isFalse);
         expect(entry.streamedTerminalExitCode, 0);
         expect(entry.streamedTerminalSignal, 'NONE');
-        expect(entry.hasLiveOutput, isTrue);
         expect(entry.streamUpdateCount, 4);
         expect(entry.meta.containsKey('terminal_output'), isFalse);
         expect(entry.startedAt, DateTime.utc(2026, 1, 1, 12));
@@ -2484,12 +2483,16 @@ void registerDomainModelsAcpTimelineTests() {
 
         // Direct appendToolContent transitions: single + visible image -> multiple,
         // none + restricted image -> restricted.
-        final singleTrimmed = AcpToolCallEntry(
+        final single = AcpToolCallEntry(
           toolCallId: 't2',
           order: 0,
-          imageResults: AcpToolImageResults.single,
+          content: const [
+            AcpToolContentBlock(
+              content: AcpImageContent(data: 'AA==', mimeType: 'image/png'),
+            ),
+          ],
         );
-        final withText = singleTrimmed.appendToolContent(
+        final withText = single.appendToolContent(
           const AcpToolContentBlock(content: AcpTextContent('caption')),
         );
         expect(withText.imageResults, AcpToolImageResults.single);

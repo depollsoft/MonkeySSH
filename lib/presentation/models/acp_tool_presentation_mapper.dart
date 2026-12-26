@@ -16,7 +16,8 @@ import '../../domain/models/acp_tool_meta.dart';
 import '../../domain/models/acp_tool_subject.dart';
 import '../widgets/syntax_highlight_language.dart';
 import 'acp_timeline.dart';
-import 'acp_timeline_mapper.dart' show countAcpUnifiedDiffLines;
+import 'acp_timeline_mapper.dart'
+    show buildAcpUnifiedDiff, countAcpUnifiedDiffLines;
 
 /// Maximum number of structured search matches surfaced per tool call.
 const int kAcpMaxSearchMatches = 200;
@@ -325,14 +326,12 @@ String? _subjectFromInput(
   required String title,
   required String? subject,
 }) {
-  // 1. Top-level ACP tool_call / tool_call_update reason field.
   final topLevel = _normalizeReason(entry.reason);
   if (topLevel != null &&
       !_isDuplicateReason(topLevel, title: title, subject: subject)) {
     return (reason: topLevel, consumedInputKey: null);
   }
 
-  // 2. `_meta` top-level keys, then any provider namespace in `_meta`.
   if (entry.meta.isNotEmpty) {
     final fromMeta = _firstReasonFromMap(
       entry.meta,
@@ -358,7 +357,6 @@ String? _subjectFromInput(
     }
   }
 
-  // 3. `rawInput` reason/intent keys.
   if (inputMap != null && inputMap.isNotEmpty) {
     final normalizedName = toolName?.trim().toLowerCase() ?? '';
     final isCommandTool =
@@ -683,12 +681,6 @@ List<AcpDiff> synthesizeAcpDiffsFromRawInput({
   required AcpToolKind kind,
   required String? toolName,
   required List<AcpToolLocation> locations,
-  required String Function({
-    required String path,
-    required String newText,
-    String? oldText,
-  })
-  buildUnifiedDiff,
 }) {
   if (inputMap == null || inputMap.isEmpty) return const <AcpDiff>[];
   final locationPath = locations.firstOrNull?.path;
@@ -707,7 +699,6 @@ List<AcpDiff> synthesizeAcpDiffsFromRawInput({
     kind: kind,
     toolName: toolName,
     locations: locations,
-    buildUnifiedDiff: buildUnifiedDiff,
   );
   if (rawInput is Map) {
     _expandoSynthesizedDiffs[rawInput] = (
@@ -725,12 +716,6 @@ List<AcpDiff> _computeSynthesizedDiffs({
   required AcpToolKind kind,
   required String? toolName,
   required List<AcpToolLocation> locations,
-  required String Function({
-    required String path,
-    required String newText,
-    String? oldText,
-  })
-  buildUnifiedDiff,
 }) {
   // 1. Patch / diff string in rawInput (e.g. Codex `apply_patch`).
   final patchText = _firstString(inputMap, const ['patch', 'diff', 'input']);
@@ -770,7 +755,7 @@ List<AcpDiff> _computeSynthesizedDiffs({
     return List<AcpDiff>.unmodifiable(<AcpDiff>[
       AcpDiff.lazy(
         path: path,
-        computeUnifiedDiff: () => buildUnifiedDiff(
+        computeUnifiedDiff: () => buildAcpUnifiedDiff(
           path: path,
           oldText: oldText,
           newText: effectiveNew,
@@ -811,7 +796,7 @@ List<AcpDiff> _computeSynthesizedDiffs({
       diffs.add(
         AcpDiff.lazy(
           path: editPath,
-          computeUnifiedDiff: () => buildUnifiedDiff(
+          computeUnifiedDiff: () => buildAcpUnifiedDiff(
             path: editPath,
             oldText: editOld,
             newText: effectiveNew,
@@ -841,7 +826,7 @@ List<AcpDiff> _computeSynthesizedDiffs({
         AcpDiff.lazy(
           path: filePath,
           computeUnifiedDiff: () =>
-              buildUnifiedDiff(path: filePath, newText: content),
+              buildAcpUnifiedDiff(path: filePath, newText: content),
           computeLineCounts: () => countAcpUnifiedDiffLines(newText: content),
           newText: content,
         ),
@@ -932,8 +917,6 @@ AcpToolPresentation? buildAcpToolPresentation({
   String? consumedReasonKey,
   AcpBackgroundCommandFacts? background,
 }) {
-  final isActive =
-      status == AcpToolStatus.pending || status == AcpToolStatus.running;
   final normalizedName = toolName?.trim().toLowerCase() ?? '';
   final commandMetaMap = rawOutputMap ?? outputMap;
 
@@ -960,7 +943,6 @@ AcpToolPresentation? buildAcpToolPresentation({
   if (isCommand) {
     return _buildCommandPresentation(
       entry: entry,
-      isActive: isActive,
       inputMap: inputMap,
       outputMap: outputMap,
       rawOutputMap: commandMetaMap,
@@ -1073,7 +1055,6 @@ AcpToolPresentation? buildAcpToolPresentation({
 
 AcpCommandToolPresentation _buildCommandPresentation({
   required d.AcpToolCallEntry entry,
-  required bool isActive,
   required Map<String, Object?>? inputMap,
   required Map<String, Object?>? outputMap,
   required Map<String, Object?>? rawOutputMap,
@@ -1179,11 +1160,6 @@ AcpCommandToolPresentation _buildCommandPresentation({
       outputMap?['interrupted'] == true ||
       rawOutputMap?['interrupted'] == true ||
       metaResponse?['interrupted'] == true;
-  final hasStreamContent =
-      terminalIds.isNotEmpty ||
-      primaryDisplayTerminal != null ||
-      (streamedOutput?.isNotEmpty ?? false) ||
-      (contentText?.isNotEmpty ?? false);
   final outputTruncated =
       (primaryDisplayTerminal?.outputTruncated ?? false) ||
       entry.streamedTerminalOutputTruncated ||
@@ -1204,10 +1180,6 @@ AcpCommandToolPresentation _buildCommandPresentation({
     signal: signal,
     exited: exited,
     interrupted: interrupted,
-    isLiveOutput:
-        isActive &&
-        !(primaryDisplayTerminal?.exited ?? false) &&
-        hasStreamContent,
     outputTruncated: outputTruncated,
     runsInBackground: background != null,
     outputPath: background?.outputPath,

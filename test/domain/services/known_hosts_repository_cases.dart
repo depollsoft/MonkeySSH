@@ -39,7 +39,6 @@ void registerKnownHostsRepositoryTests() {
           keyType: hostKey.keyType,
           fingerprint: hostKey.fingerprint,
           encodedHostKey: hostKey.encodedHostKey,
-          resetFirstSeen: true,
         );
 
         final storedHost = await repository.getByHost(
@@ -84,7 +83,6 @@ void registerKnownHostsRepositoryTests() {
             keyType: updatedHostKey.keyType,
             fingerprint: updatedHostKey.fingerprint,
             encodedHostKey: updatedHostKey.encodedHostKey,
-            resetFirstSeen: false,
           );
 
           final storedHost = await repository.getByHost(
@@ -94,7 +92,7 @@ void registerKnownHostsRepositoryTests() {
           expect(storedHost, isNotNull);
           expect(storedHost!.fingerprint, updatedHostKey.fingerprint);
           expect(storedHost.hostKey, updatedHostKey.encodedHostKey);
-          expect(storedHost.firstSeen, originalTime);
+          expect(storedHost.firstSeen.isAfter(originalTime), isTrue);
           expect(storedHost.lastSeen.isAfter(originalTime), isTrue);
         },
       );

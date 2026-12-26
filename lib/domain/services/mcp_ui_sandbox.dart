@@ -404,27 +404,14 @@ String buildMcpUiHostDeliverJavaScript(Map<String, Object?> message) {
   return 'window.$kMcpUiHostDeliverFunction($jsStringLiteral);';
 }
 
-/// Returns a validated `http:` or `https:` [Uri] for external links
-/// (`ui/open-link` and `text/uri-list`), or `null` if the URL is disallowed.
-Uri? sanitizeMcpUiExternalUrl(String raw) => validateMcpUiExternalUrl(raw);
-
 /// Returns whether a top-level WebView navigation to [url] should be allowed.
 ///
-/// Only the initial in-memory shell documents (`about:blank`, `about:srcdoc`,
-/// or the exact [initialBaseUrl] passed to `loadHtmlString`) are allowed. All
-/// other top-level navigations are blocked so guest content cannot navigate
-/// the host WebView.
-bool isAllowedMcpUiTopLevelNavigation(String url, {String? initialBaseUrl}) {
-  final trimmed = url.trim();
-  if (trimmed.isEmpty) return false;
-  final lower = trimmed.toLowerCase();
-  if (lower == 'about:blank' || lower == 'about:srcdoc') return true;
-  if (initialBaseUrl != null &&
-      initialBaseUrl.isNotEmpty &&
-      trimmed == initialBaseUrl) {
-    return true;
-  }
-  return false;
+/// Only the initial in-memory shell documents (`about:blank` and
+/// `about:srcdoc`) are allowed. All other top-level navigations are blocked so
+/// guest content cannot navigate the host WebView.
+bool isAllowedMcpUiTopLevelNavigation(String url) {
+  final lower = url.trim().toLowerCase();
+  return lower == 'about:blank' || lower == 'about:srcdoc';
 }
 
 /// Returns whether a subframe (iframe) WebView navigation to [url] should be
@@ -473,7 +460,6 @@ bool isAllowedMcpUiSubframeNavigation(String url, McpUiCsp csp) {
 
   final targetPort = uri.hasPort ? uri.port : 443;
   final allowedDomains = sanitizeMcpUiCspDomains(csp.frameDomains);
-  if (allowedDomains.isEmpty) return false;
 
   for (final allowed in allowedDomains) {
     // Sanitized entries always have the canonical form `https://<host>[:port]`.

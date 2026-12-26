@@ -28,7 +28,7 @@ import 'presentation/widgets/terminal_scrollback_export.dart';
 /// Entry point for the MonkeySSH client.
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  _installBundledLicenses();
+  installBundledLicenses();
   _installPerformanceDiagnostics();
   // Before the first widget, so that everything else that follows the app's
   // lifecycle already sees the new level.
@@ -93,28 +93,22 @@ Future<void> _escapeLegacySnippetKeyTokens(AppDatabase database) async {
   }
 }
 
-/// Registers bundled licenses without starting the app in tests.
+/// Registers the licenses of bundled files that no package declares.
 @visibleForTesting
-void installBundledLicensesForTesting() => _installBundledLicenses();
-
-void _installBundledLicenses() {
+void installBundledLicenses() {
   LicenseRegistry.addLicense(() async* {
-    final license = await rootBundle.loadString(
-      'remote/monkeymux/conpty/LICENSE.microsoft-terminal',
-    );
-    yield LicenseEntryWithLineBreaks(const [
-      'Microsoft Windows Terminal ConPTY',
-    ], license);
-    final interLicense = await rootBundle.loadString(
-      'assets/fonts/OFL-Inter.txt',
-    );
-    yield LicenseEntryWithLineBreaks(const ['Inter'], interLicense);
-    final jetBrainsMonoLicense = await rootBundle.loadString(
-      'assets/fonts/OFL-JetBrainsMono.txt',
-    );
-    yield LicenseEntryWithLineBreaks(const [
-      'JetBrains Mono',
-    ], jetBrainsMonoLicense);
+    for (final (name, asset) in const [
+      (
+        'Microsoft Windows Terminal ConPTY',
+        'remote/monkeymux/conpty/LICENSE.microsoft-terminal',
+      ),
+      ('Inter', 'assets/fonts/OFL-Inter.txt'),
+      ('JetBrains Mono', 'assets/fonts/OFL-JetBrainsMono.txt'),
+    ]) {
+      yield LicenseEntryWithLineBreaks([
+        name,
+      ], await rootBundle.loadString(asset));
+    }
   });
 }
 
@@ -125,28 +119,7 @@ void _installPerformanceDiagnostics() {
   // Frame jank monitor: discriminates UI-thread vs raster-thread stalls.
   PerformanceDiagnosticsService.instance.start();
   // Surface terminal image inflate/decode timing from the vendored xterm.
-  terminalGraphicsDecodeObserver =
-      ({
-        required int payloadBytes,
-        required int inflateMicros,
-        required int decodeMicros,
-        required bool compressed,
-        required bool success,
-        String? imageId,
-        String? action,
-        bool? reused,
-      }) => logTerminalGraphicsDecode(
-        TerminalGraphicsDecodeStats(
-          payloadBytes: payloadBytes,
-          inflateMicros: inflateMicros,
-          decodeMicros: decodeMicros,
-          compressed: compressed,
-          success: success,
-          imageId: imageId,
-          action: action,
-          reused: reused ?? false,
-        ),
-      );
+  terminalGraphicsDecodeObserver = logTerminalGraphicsDecode;
 }
 
 /// Installs the last-resort reporters while preserving existing error handlers.

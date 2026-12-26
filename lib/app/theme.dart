@@ -241,7 +241,6 @@ abstract final class FluttyTheme {
         : ThemeData.light().textTheme;
 
     final textTheme = _interTextTheme(baseTextTheme).copyWith(
-      // Headings with more weight
       headlineLarge: _inter(
         fontSize: 32,
         fontWeight: FontWeight.w700,
@@ -300,7 +299,6 @@ abstract final class FluttyTheme {
       scaffoldBackgroundColor: background,
       pageTransitionsTheme: _buildPageTransitionsTheme(background),
 
-      // App bar
       appBarTheme: AppBarTheme(
         backgroundColor: background,
         foregroundColor: textPrimary,
@@ -315,7 +313,6 @@ abstract final class FluttyTheme {
         ),
       ),
 
-      // Grouped surfaces
       cardTheme: CardThemeData(
         color: card,
         elevation: isDark ? 0 : 1,
@@ -327,7 +324,6 @@ abstract final class FluttyTheme {
         margin: EdgeInsets.zero,
       ),
 
-      // Primary floating action
       floatingActionButtonTheme: FloatingActionButtonThemeData(
         backgroundColor: colorScheme.primary,
         foregroundColor: colorScheme.onPrimary,
@@ -335,7 +331,6 @@ abstract final class FluttyTheme {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       ),
 
-      // Inputs
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: inputFill,
@@ -371,7 +366,6 @@ abstract final class FluttyTheme {
         prefixIconColor: textSecondary,
       ),
 
-      // Buttons
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
           backgroundColor: colorScheme.primary,
@@ -418,7 +412,6 @@ abstract final class FluttyTheme {
         ),
       ),
 
-      // Segmented buttons
       segmentedButtonTheme: SegmentedButtonThemeData(
         style: ButtonStyle(
           backgroundColor: WidgetStateProperty.resolveWith((states) {
@@ -437,7 +430,6 @@ abstract final class FluttyTheme {
         ),
       ),
 
-      // Chips
       chipTheme: ChipThemeData(
         backgroundColor: card,
         selectedColor: primarySoft,
@@ -463,10 +455,8 @@ abstract final class FluttyTheme {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
       ),
 
-      // Dividers
       dividerTheme: DividerThemeData(color: border, thickness: 1, space: 1),
 
-      // List tiles
       listTileTheme: ListTileThemeData(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -475,7 +465,6 @@ abstract final class FluttyTheme {
         iconColor: textSecondary,
       ),
 
-      // Bottom sheet
       bottomSheetTheme: BottomSheetThemeData(
         backgroundColor: surface,
         shape: const RoundedRectangleBorder(
@@ -483,7 +472,6 @@ abstract final class FluttyTheme {
         ),
       ),
 
-      // Dialog
       dialogTheme: DialogThemeData(
         backgroundColor: surface,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
@@ -494,7 +482,6 @@ abstract final class FluttyTheme {
         ),
       ),
 
-      // Snackbar
       snackBarTheme: SnackBarThemeData(
         backgroundColor: snackBarBackground,
         contentTextStyle: _inter(color: snackBarForeground),
@@ -505,7 +492,6 @@ abstract final class FluttyTheme {
         behavior: SnackBarBehavior.floating,
       ),
 
-      // Tab bar
       tabBarTheme: TabBarThemeData(
         labelColor: primaryText,
         unselectedLabelColor: textSecondary,
@@ -515,17 +501,14 @@ abstract final class FluttyTheme {
         unselectedLabelStyle: _inter(fontSize: 14, fontWeight: FontWeight.w500),
       ),
 
-      // Progress indicators
       progressIndicatorTheme: ProgressIndicatorThemeData(
         color: colorScheme.primary,
         linearTrackColor: border,
         circularTrackColor: border,
       ),
 
-      // Icons
       iconTheme: IconThemeData(color: textSecondary, size: 24),
 
-      // Popup menu
       popupMenuTheme: PopupMenuThemeData(
         color: card,
         shape: RoundedRectangleBorder(
@@ -535,7 +518,6 @@ abstract final class FluttyTheme {
         textStyle: _inter(fontSize: 14, color: textPrimary),
       ),
 
-      // Expansion tile
       expansionTileTheme: ExpansionTileThemeData(
         iconColor: textSecondary,
         collapsedIconColor: textSecondary,
@@ -588,7 +570,6 @@ abstract final class FluttyTheme {
         surfaceTintColor: Colors.transparent,
       ),
 
-      // Tooltips
       tooltipTheme: TooltipThemeData(
         decoration: BoxDecoration(
           color: tooltipBackground,
@@ -606,7 +587,6 @@ abstract final class FluttyTheme {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       ),
 
-      // Switch
       switchTheme: SwitchThemeData(
         thumbColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {

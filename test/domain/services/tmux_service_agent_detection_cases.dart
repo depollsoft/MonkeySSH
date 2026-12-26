@@ -134,17 +134,12 @@ exec /bin/sh -c "$2"
           return (result.stdout as String).trim();
         }
 
-        expect(
-          await run(
-            buildAgentToolDetectionCommand(tool: AgentLaunchTool.copilotCli),
-          ),
-          contains(cli),
-        );
+        expect(await run(buildAgentToolDetectionCommand()), contains(cli));
         expect(await run('${remoteProfilePathPrefix}command -v copilot'), cli);
-        final paths = parseMonkeyMuxAcpExecutableProbeOutput(
+        final paths = parseMonkeyMuxAcpExecutableProbeResult(
           await run(buildMonkeyMuxAcpExecutableProbeCommand({'copilot'})),
           {'copilot'},
-        );
+        ).paths;
         expect(paths['copilot'], cli);
         final launch = buildMonkeyMuxAcpProviderCommand(const [
           '/bin/sh',
@@ -306,40 +301,46 @@ exec /bin/sh -c "$2"
       }
     });
 
-    group('agentToolForBinaryName', () {
+    group('agentLaunchToolForCommandName', () {
       test('maps each command name back to its tool', () {
         for (final tool in AgentLaunchTool.values) {
-          expect(agentToolForBinaryName(tool.commandName), tool);
+          expect(agentLaunchToolForCommandName(tool.commandName), tool);
         }
       });
 
       test('maps Windows command shim names back to their tools', () {
         expect(
-          agentToolForBinaryName('copilot.cmd'),
+          agentLaunchToolForCommandName('copilot.cmd'),
           AgentLaunchTool.copilotCli,
         );
         expect(
-          agentToolForBinaryName('claude.ps1'),
+          agentLaunchToolForCommandName('claude.ps1'),
           AgentLaunchTool.claudeCode,
         );
-        expect(agentToolForBinaryName('codex.exe'), AgentLaunchTool.codex);
+        expect(
+          agentLaunchToolForCommandName('codex.exe'),
+          AgentLaunchTool.codex,
+        );
       });
 
       test('returns null for unknown binaries', () {
-        expect(agentToolForBinaryName('vim'), isNull);
-        expect(agentToolForBinaryName(''), isNull);
+        expect(agentLaunchToolForCommandName('vim'), isNull);
+        expect(agentLaunchToolForCommandName(''), isNull);
       });
 
       test('returns null for the unsupported Gemini CLI', () {
-        expect(agentToolForBinaryName('gemini'), isNull);
-        expect(agentToolForBinaryName('gemini.cmd'), isNull);
-        expect(agentToolForBinaryName('gemini-cli'), isNull);
+        expect(agentLaunchToolForCommandName('gemini'), isNull);
+        expect(agentLaunchToolForCommandName('gemini.cmd'), isNull);
+        expect(agentLaunchToolForCommandName('gemini-cli'), isNull);
       });
 
       test('recognizes Grok Build 2.0 agent-host binaries and ignores Grok cursor-agent aliases', () async {
-        expect(agentToolForBinaryName('agent-host'), AgentLaunchTool.grokBuild);
         expect(
-          agentToolForBinaryName('agent-host-2.0.13-macos-aarch64'),
+          agentLaunchToolForCommandName('agent-host'),
+          AgentLaunchTool.grokBuild,
+        );
+        expect(
+          agentLaunchToolForCommandName('agent-host-2.0.13-macos-aarch64'),
           AgentLaunchTool.grokBuild,
         );
         expect(

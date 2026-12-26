@@ -16,6 +16,7 @@ import 'package:monkeyssh/domain/services/agent_worktree_launcher.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_registry.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
+import 'package:monkeyssh/domain/services/shell_quoting.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
@@ -189,12 +190,30 @@ void _copyDirectorySync(Directory source, Directory destination) {
   }
 }
 
+extension on AgentWorktreeService {
+  Future<AgentWorktreeRecord> create(
+    AgentWorktreeShell shell, {
+    required int hostId,
+    required String repository,
+    required String baseRef,
+    required AgentWorktreeTarget target,
+    String? launchId,
+  }) async => add(
+    shell,
+    hostId: hostId,
+    plan: await plan(
+      shell,
+      repository: repository,
+      baseRef: baseRef,
+      target: target,
+    ),
+    launchId: launchId,
+  );
+}
+
 void registerAgentWorktreeCoreTests() {
   test('quotes paths so the shell evaluates nothing but a leading ~', () {
-    expect(
-      quoteAgentWorktreeShellWord(r"it's $(rm -rf ~)"),
-      r"'it'\''s $(rm -rf ~)'",
-    );
+    expect(shellEscapePosix(r"it's $(rm -rf ~)"), r"'it'\''s $(rm -rf ~)'");
     expect(quoteAgentWorktreeRemotePath('~'), r'"$HOME"');
     expect(
       quoteAgentWorktreeRemotePath(r'~/src/$app'),
@@ -1107,7 +1126,7 @@ void registerAgentWorktreeShellTests(String shellPath) {
         'for a in "\$@"; do\n'
         '  [ "\$a" != --absolute-git-dir ] || exit 1\n'
         'done\n'
-        'exec ${quoteAgentWorktreeShellWord(realGit)} "\$@"\n',
+        'exec ${shellEscapePosix(realGit)} "\$@"\n',
       );
       await Process.run('chmod', ['+x', '${bin.path}/git']);
       final wrapped = _LocalShell(

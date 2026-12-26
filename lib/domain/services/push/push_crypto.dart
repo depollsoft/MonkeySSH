@@ -61,18 +61,14 @@ Future<PushDeviceKeyPair> pushDeviceKeyPairFromSeed(List<int> seed) async {
 }
 
 /// Creates a new device key pair from a secure random seed.
-Future<PushDeviceKeyPair> generatePushDeviceKeyPair({Random? random}) {
-  final source = random ?? Random.secure();
-  return pushDeviceKeyPairFromSeed(
-    List<int>.generate(_keyBytes, (_) => source.nextInt(256)),
-  );
-}
+Future<PushDeviceKeyPair> generatePushDeviceKeyPair() =>
+    pushDeviceKeyPairFromSeed(generatePushHostRefKey());
 
 /// Creates the random key behind host references.
-Uint8List generatePushHostRefKey({Random? random}) {
-  final source = random ?? Random.secure();
+Uint8List generatePushHostRefKey() {
+  final random = Random.secure();
   return Uint8List.fromList(
-    List<int>.generate(_keyBytes, (_) => source.nextInt(256)),
+    List<int>.generate(_keyBytes, (_) => random.nextInt(256)),
   );
 }
 

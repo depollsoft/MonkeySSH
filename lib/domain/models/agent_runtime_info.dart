@@ -52,7 +52,6 @@ class AgentRuntimeDefinition {
     required this.kind,
     required this.executableNames,
     this.tool,
-    this.versionArguments = const ['--version'],
     this.registry,
     this.packageName,
     this.packageExtras = const [],
@@ -63,9 +62,7 @@ class AgentRuntimeDefinition {
     this.installerPicksBinFromPath = false,
     this.selfUpdateArguments = const [],
     this.backgroundUpdateExitCode,
-    this.sharesCliInstallation = false,
     this.versionEnvironment = const {},
-    this.updateEnvironment = const {},
     this.syncUpdateEnvironment = const {},
     this.posixVersionFallback,
     this.repairScript,
@@ -84,6 +81,47 @@ class AgentRuntimeDefinition {
     this.changelog,
   });
 
+  /// Creates the metadata of [tool]'s own command-line tool.
+  AgentRuntimeDefinition.cli(
+    AgentLaunchTool this.tool, {
+    List<String>? executableNames,
+    this.registry,
+    this.packageName,
+    this.packageExtras = const [],
+    this.homebrewFormula,
+    this.posixInstallerUrl,
+    this.windowsInstallerUrl,
+    this.installerEnvironment = const {},
+    this.installerPicksBinFromPath = false,
+    this.selfUpdateArguments = const [],
+    this.backgroundUpdateExitCode,
+    this.versionEnvironment = const {},
+    this.syncUpdateEnvironment = const {},
+    this.posixVersionFallback,
+    this.repairScript,
+    this.officialVersionLookup,
+    this.windowsOfficialVersionUrl,
+    this.latestVersionUrlPlatformSuffix = false,
+    this.installerUpgradeBelowVersion,
+    this.legacyInstallation,
+    this.installerLayout,
+    this.retiredRegistry,
+    this.selfManagedInstallMethods = const <String>{},
+    String? deprecationMessage,
+    this.rejectedResolvedPathSubstrings = const <String>[],
+    this.rejectedVersionOutputPattern,
+    this.changelog,
+  }) : id = 'cli:${agentDescriptorFor(tool).identity.usageId}',
+       label = agentDescriptorFor(tool).identity.label,
+       kind = AgentRuntimeKind.cli,
+       executableNames =
+           executableNames ??
+           agentDescriptorFor(tool).identity.candidateCommandNames,
+       deprecated = agentDescriptorFor(tool).identity.isDeprecated,
+       deprecationMessage =
+           deprecationMessage ??
+           agentDescriptorFor(tool).identity.deprecationNotice;
+
   /// Stable runtime identifier.
   final String id;
 
@@ -98,9 +136,6 @@ class AgentRuntimeDefinition {
 
   /// Executable names checked on the remote PATH, in priority order.
   final List<String> executableNames;
-
-  /// Arguments used to read the installed version.
-  final List<String> versionArguments;
 
   /// Registry used for latest-version checks and installation.
   final AgentPackageRegistry? registry;
@@ -148,19 +183,13 @@ class AgentRuntimeDefinition {
   /// Whether this runtime has a built-in updater.
   bool get supportsSelfUpdate => selfUpdateArguments.isNotEmpty;
 
-  /// Whether this adapter ships as part of its agent CLI.
-  final bool sharesCliInstallation;
-
   /// Environment applied to the version probe (for example to keep a launcher
   /// from updating itself while it is only asked for its version).
   final Map<String, String> versionEnvironment;
 
-  /// Environment applied to the POSIX self-update command.
-  final Map<String, String> updateEnvironment;
-
   /// Environment that makes the launcher's own version probe perform a
   /// synchronous update. When set, the launcher owns updates: MonkeySSH runs
-  /// `<executable> versionArguments` with this environment instead of
+  /// `<executable> --version` with this environment instead of
   /// installing a second copy.
   final Map<String, String> syncUpdateEnvironment;
 

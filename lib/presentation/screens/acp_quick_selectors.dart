@@ -13,7 +13,6 @@ export '../models/acp_provider_chat_adapter.dart'
         AcpProviderPromptSender,
         AcpQuickChoice,
         AcpQuickSelectorData,
-        copilotFusionModelId,
         copilotFusionTierCommand;
 
 List<AcpQuickSelectorData> buildAcpQuickSelectors(

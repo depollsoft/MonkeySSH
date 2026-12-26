@@ -59,17 +59,19 @@ void registerDomainModelsAgentUsageRingsTests() {
 
       test('uses live selection before legacy model and rejects unknowns', () {
         expect(
-          piUsageModelProvider(session(model: 'anthropic/claude')),
+          usageModelProviderForSession(session(model: 'anthropic/claude')),
           'anthropic',
         );
         expect(
-          piUsageModelProvider(
+          usageModelProviderForSession(
             session(model: 'anthropic/claude', selection: 'openai-codex/gpt'),
           ),
           'openai-codex',
         );
         expect(
-          piUsageModelProvider(session(model: 'openrouter/vendor/model')),
+          usageModelProviderForSession(
+            session(model: 'openrouter/vendor/model'),
+          ),
           'openrouter',
         );
         for (final model in [
@@ -80,14 +82,14 @@ void registerDomainModelsAgentUsageRingsTests() {
           'custom/claude',
         ]) {
           expect(
-            piUsageModelProvider(
+            usageModelProviderForSession(
               session(model: 'anthropic/claude', selection: model),
             ),
             isNull,
           );
         }
         expect(
-          piUsageModelProvider(
+          usageModelProviderForSession(
             session(
               model: 'anthropic/claude',
               providerId: AcpBuiltinProviderIds.openCode,
@@ -95,7 +97,7 @@ void registerDomainModelsAgentUsageRingsTests() {
           ),
           isNull,
         );
-        expect(piUsageModelProvider(null), isNull);
+        expect(usageModelProviderForSession(null), isNull);
       });
 
       AgentUsageRings? pi(AgentUsage usage, String? provider) =>

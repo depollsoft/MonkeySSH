@@ -282,7 +282,7 @@ Future<bool> openMcpUiExternalUrlWithConfirmation(
   required String rawUrl,
   AcpMcpAppOpenLinkCallback? onOpenLink,
 }) async {
-  final uri = sanitizeMcpUiExternalUrl(rawUrl);
+  final uri = validateMcpUiExternalUrl(rawUrl);
   if (uri == null) return false;
   final confirmed = await confirmMcpUiOpenLink(
     context,

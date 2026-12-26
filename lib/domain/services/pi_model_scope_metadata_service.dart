@@ -308,6 +308,5 @@ final class _PiModelReference {
   final String id;
   final String name;
 
-  bool get isAlias =>
-      id.endsWith('-latest') || !RegExp(r'-\d{8}$').hasMatch(id);
+  bool get isAlias => !RegExp(r'-\d{8}$').hasMatch(id);
 }

@@ -33,9 +33,6 @@ class AcpSftpClientCache {
   // one (connection B) and overwriting the cache with a stale client.
   int _generation = 0;
 
-  /// The connectionId that currently owns the cached client, if any.
-  int? get connectionId => _connectionId;
-
   /// Returns the cached client only when it is owned by [connectionId];
   /// otherwise returns `null` (the caller should [ensure] a fresh one).
   SftpClient? clientForConnection(int? connectionId) {

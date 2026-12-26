@@ -411,7 +411,6 @@ void main() {
 
       controller.settleUnknownTransportError();
       expect(_ids(controller.displayedWindows), ['@1', '@2']);
-      expect(controller.hasPendingIntents, isFalse);
 
       // Daemon restarts at rev 1.
       controller.resetForNewIncarnation();
@@ -623,7 +622,6 @@ void main() {
       expect(_ids(controller.displayedWindows), ['@2', '@1']);
       expect(_pins(controller.displayedWindows), [true, false]);
       expect(controller.confirmedOrderRevision, 5);
-      expect(controller.confirmedStateRevision, 6);
 
       final staleLegacySnapshot = controller.applyWindowSnapshot(
         _win('@1', 0, 'one', active: true, paneTitle: 'stale-legacy'),

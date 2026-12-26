@@ -122,10 +122,6 @@ class SaveHostInput {
   final HostAgentFeatures agentFeatures;
 }
 
-// ---------------------------------------------------------------------------
-// Agent-preset action
-// ---------------------------------------------------------------------------
-
 /// Describes what [SaveHostCommand] should do with the stored agent preset.
 sealed class AgentPresetAction {
   const AgentPresetAction();
@@ -151,10 +147,6 @@ final class LeaveAgentPresetUnchanged extends AgentPresetAction {
   /// Creates a [LeaveAgentPresetUnchanged] action.
   const LeaveAgentPresetUnchanged();
 }
-
-// ---------------------------------------------------------------------------
-// Command
-// ---------------------------------------------------------------------------
 
 /// Orchestrates the transactional persistence of a host and its associated
 /// settings (agent preset, CLI launch preferences).
@@ -295,7 +287,6 @@ class SaveHostCommand {
       );
     }
 
-    // Handle agent preset.
     switch (presetAction) {
       case SaveAgentPreset(:final preset):
         await _presetService.setPresetForHost(savedHostId, preset);
@@ -305,7 +296,6 @@ class SaveHostCommand {
         break;
     }
 
-    // Handle CLI preferences.
     if (cliPreferences != null) {
       await _cliPreferencesService.setPreferencesForHost(
         savedHostId,

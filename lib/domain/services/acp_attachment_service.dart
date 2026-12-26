@@ -856,19 +856,17 @@ final class AcpAttachmentPreparationService {
           sizeBytes: value.length,
           capabilities: capabilities,
           remainingEmbeddedWireBytes: remainingEmbeddedWireBytes,
+        )!;
+        return (
+          block: _inlineBlock(
+            name: candidate.name,
+            bytes: value,
+            mimeType: mimeType,
+            kind: kind,
+          ),
+          bytes: value.length,
+          embeddedWireBytes: _embeddedWireBytesForKind(kind, value.length),
         );
-        if (kind != null) {
-          return (
-            block: _inlineBlock(
-              name: candidate.name,
-              bytes: value,
-              mimeType: mimeType,
-              kind: kind,
-            ),
-            bytes: value.length,
-            embeddedWireBytes: _embeddedWireBytesForKind(kind, value.length),
-          );
-        }
       }
 
       final buffered = BytesBuilder(copy: false);

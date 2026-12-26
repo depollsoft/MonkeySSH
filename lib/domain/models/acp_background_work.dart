@@ -143,24 +143,19 @@ final _expiresInPattern = RegExp(
 /// Kind of passive watch, schedule, or workflow waiting in the background.
 enum AcpBackgroundWatchKind {
   /// Event watcher such as Claude Code's `Monitor`.
-  monitor('monitor'),
+  monitor,
 
   /// Background multi-agent workflow such as Claude Code's `Workflow`.
-  workflow('workflow'),
+  workflow,
 
   /// One-shot scheduled wakeup or timer (`ScheduleWakeup`, `schedule`).
-  schedule('schedule'),
+  schedule,
 
   /// Recurring or session-scoped cron job (`CronCreate`, `schedule` cron).
-  cron('cron'),
+  cron,
 
   /// Live swarm worker spawned by an orchestrator such as Antigravity's `swarm`.
-  swarm('swarm');
-
-  const AcpBackgroundWatchKind(this.wireName);
-
-  /// Stable wire name used in MonkeyMux bridge snapshots.
-  final String wireName;
+  swarm;
 
   /// Parses [value], defaulting to [monitor] for unknown values.
   static AcpBackgroundWatchKind fromWireName(String? value) => switch (value) {
@@ -215,21 +210,16 @@ enum AcpWatchLifecycle {
   /// Starts on running/completed and outlives the tool call until stopped or
   /// expired (for example `Monitor`, `ScheduleWakeup`, `CronCreate`, or a
   /// detached `Workflow` / `schedule`).
-  detached('detached'),
+  detached,
 
   /// Active only while the tool call stays `in_progress` or `paused`, and ends
   /// as soon as the tool call completes (for example `run_workflow`,
   /// `swarm_wait`, or an inline `schedule`).
-  whileRunning('while_running'),
+  whileRunning,
 
   /// Becomes active only once the spawn tool call completes successfully and
   /// stays live until explicitly stopped (for example `swarm(action: "add")`).
-  afterCompletion('after_completion');
-
-  const AcpWatchLifecycle(this.wireName);
-
-  /// Stable wire name used in MonkeyMux bridge snapshots.
-  final String wireName;
+  afterCompletion;
 
   /// Parses [value], defaulting to [detached] for omitted or unknown values.
   static AcpWatchLifecycle fromWireName(String? value) => switch (value) {
@@ -359,7 +349,7 @@ final class AcpBackgroundToolView {
 
   /// Reads a view from a merged timeline entry.
   factory AcpBackgroundToolView.fromEntry(AcpToolCallEntry entry) {
-    final name = entry.name ?? _toolNameOf(entry.meta);
+    final name = entry.name ?? acpMetaToolName(entry.meta);
     final input = _slimInput(entry.rawInput) ?? const <String, Object?>{};
     final contentFull = _joinedContentText(entry.content);
     final rawOutputFull = _joinedRawOutputText(entry.rawOutput);
@@ -467,7 +457,7 @@ final class AcpBackgroundToolView {
         AcpJson.objectField(meta, 'terminal_output') ??
         AcpJson.objectField(meta, 'terminal_output_delta');
     final chunk = output == null ? null : AcpJson.string(output, 'data');
-    final mergedName = update.name ?? _toolNameOf(meta) ?? name;
+    final mergedName = update.name ?? acpMetaToolName(meta) ?? name;
     final mergedTitle = update.title ?? title;
     final mergedInput = _slimInput(update.rawInput) ?? input;
     final content = update.content;
@@ -1114,75 +1104,7 @@ final class AcpBackgroundToolView {
 
     return ids.toList(growable: false);
   }
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpBackgroundToolView &&
-          toolCallId == other.toolCallId &&
-          name == other.name &&
-          title == other.title &&
-          kind == other.kind &&
-          status == other.status &&
-          hasTerminal == other.hasTerminal &&
-          const ListEquality<String>().equals(terminalIds, other.terminalIds) &&
-          terminalOutput == other.terminalOutput &&
-          contentText == other.contentText &&
-          contentTail == other.contentTail &&
-          rawOutputText == other.rawOutputText &&
-          rawOutputTail == other.rawOutputTail &&
-          exited == other.exited &&
-          hasShellExit == other.hasShellExit &&
-          const ListEquality<String>().equals(
-            exitedShellIds,
-            other.exitedShellIds,
-          ) &&
-          const ListEquality<String>().equals(
-            listedExitedShellIds,
-            other.listedExitedShellIds,
-          ) &&
-          const DeepCollectionEquality().equals(input, other.input) &&
-          const DeepCollectionEquality().equals(
-            rawOutputMap,
-            other.rawOutputMap,
-          ) &&
-          const DeepCollectionEquality().equals(
-            toolResponse,
-            other.toolResponse,
-          );
-
-  @override
-  int get hashCode => Object.hash(
-    toolCallId,
-    name,
-    title,
-    kind,
-    status,
-    hasTerminal,
-    const ListEquality<String>().hash(terminalIds),
-    terminalOutput,
-    contentText,
-    contentTail,
-    rawOutputText,
-    rawOutputTail,
-    exited,
-    hasShellExit,
-    const ListEquality<String>().hash(exitedShellIds),
-    const ListEquality<String>().hash(listedExitedShellIds),
-    const DeepCollectionEquality().hash(input),
-    const DeepCollectionEquality().hash(rawOutputMap),
-    const DeepCollectionEquality().hash(toolResponse),
-  );
 }
-
-/// Whether the agent reported that [entry]'s terminal exited, with or without
-/// an exit code: `_meta.terminal_exit` can carry `null` for both the code and
-/// the signal.
-bool acpToolTerminalExited(AcpToolCallEntry entry) =>
-    entry.meta['terminal_exit'] is Map ||
-    entry.streamedTerminalExitCode != null ||
-    entry.streamedTerminalSignal != null ||
-    _shellExitInfoOf(entry.rawOutput).hasShellExit;
 
 /// Background command facts of a merged timeline [entry], or `null`.
 AcpBackgroundCommandFacts? acpBackgroundCommandFacts(AcpToolCallEntry entry) {
@@ -1381,15 +1303,6 @@ final class AcpBackgroundCommandSnapshotEntry {
 
   /// Command metadata.
   final AcpLiveBackgroundCommand command;
-
-  @override
-  bool operator ==(Object other) =>
-      other is AcpBackgroundCommandSnapshotEntry &&
-      toolCallId == other.toolCallId &&
-      command == other.command;
-
-  @override
-  int get hashCode => Object.hash(toolCallId, command);
 }
 
 /// One watch or scheduled-wait entry inside an [AcpBackgroundWorkSnapshot].
@@ -1406,15 +1319,6 @@ final class AcpBackgroundWatchSnapshotEntry {
 
   /// Watch or schedule metadata.
   final AcpLiveBackgroundWatch watch;
-
-  @override
-  bool operator ==(Object other) =>
-      other is AcpBackgroundWatchSnapshotEntry &&
-      toolCallId == other.toolCallId &&
-      watch == other.watch;
-
-  @override
-  int get hashCode => Object.hash(toolCallId, watch);
 }
 
 /// Bridge-primed snapshot of background commands and watches still live on the
@@ -1560,8 +1464,6 @@ final class AcpBackgroundWork {
     const MapEquality<String, AcpLiveBackgroundWatch>().hash(watches),
   );
 }
-
-String? _toolNameOf(AcpJsonMap meta) => acpMetaToolName(meta);
 
 AcpJsonMap? _toolResponseOf(AcpJsonMap meta) {
   final response = acpMetaToolResponse(meta);

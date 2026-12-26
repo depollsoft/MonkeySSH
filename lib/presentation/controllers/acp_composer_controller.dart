@@ -21,18 +21,13 @@ import '../../domain/models/monkeymux_acp_bridge.dart';
 import '../../domain/services/acp_attachment_service.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../models/acp_slash_command.dart';
-import '../widgets/acp_markdown_virtualization.dart'
-    show acpUserTextLineCount, shouldCollapseAcpUserText;
+import '../widgets/acp_markdown_virtualization.dart' show acpUserTextLineCount;
 import 'acp_turn_recovery.dart';
 
 export '../../domain/models/acp_composer_draft.dart'
     show AcpRestoredDraftNotice;
 export '../widgets/acp_markdown_virtualization.dart'
     show kAcpLargePasteThresholdChars, kAcpLargePasteThresholdLines;
-
-/// Whether [text] is large enough to collapse out of the editable field.
-bool shouldCollapseAcpComposerPaste(String text) =>
-    shouldCollapseAcpUserText(text);
 
 /// Launches a command with the sharing choice made at submission time.
 typedef AcpShellCommandHandler = bool Function(
@@ -134,7 +129,6 @@ class AcpComposerAttachment {
     this.fallback = AcpAttachmentFallback.reject,
     this.status = AcpComposerAttachmentStatus.ready,
     this.progress,
-    this.errorMessage,
   });
 
   /// Stable local identifier for keying and updates.
@@ -151,9 +145,6 @@ class AcpComposerAttachment {
 
   /// Upload progress fraction in `0.0`–`1.0`, when uploading and known.
   final double? progress;
-
-  /// Content-free failure explanation, when [status] is failed.
-  final String? errorMessage;
 
   /// User-visible file name.
   String get name => candidate.name;
@@ -176,15 +167,12 @@ class AcpComposerAttachment {
     AcpComposerAttachmentStatus? status,
     double? progress,
     bool clearProgress = false,
-    String? errorMessage,
-    bool clearError = false,
   }) => AcpComposerAttachment(
     id: id,
     candidate: candidate,
     fallback: fallback ?? this.fallback,
     status: status ?? this.status,
     progress: clearProgress ? null : (progress ?? this.progress),
-    errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
   );
 }
 
@@ -210,19 +198,6 @@ final class AcpSteeringTarget {
 
   /// Local composer session-rebind counter when steering was requested.
   final int rebindGeneration;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AcpSteeringTarget &&
-          sessionKey == other.sessionKey &&
-          turnToken == other.turnToken &&
-          turnGeneration == other.turnGeneration &&
-          rebindGeneration == other.rebindGeneration;
-
-  @override
-  int get hashCode =>
-      Object.hash(sessionKey, turnToken, turnGeneration, rebindGeneration);
 }
 
 /// Holds and coordinates the multiline text, ordered attachments, preparation
@@ -270,7 +245,7 @@ class AcpComposerController extends ChangeNotifier {
   AcpSessionState? _session;
   List<AcpAvailableCommand> _clientCommands = const <AcpAvailableCommand>[];
   void Function(AcpAvailableCommand command)? _onClientCommand;
-  AcpShellCommandHandler? _onShellCommand;
+  final AcpShellCommandHandler? _onShellCommand;
 
   /// Opens a separate conversation. False leaves the draft for another try.
   final Future<bool> Function(String question)? onSideChat;
@@ -308,8 +283,6 @@ class AcpComposerController extends ChangeNotifier {
   var _rebindGeneration = 0;
   var _pauseGeneration = 0;
 
-  // A rejected prompt's draft, held while a newer send is still preparing so
-  // that send's clear cannot wipe the restored text and attachments.
   /// Rejected drafts waiting for the in-flight send to clear the field,
   /// oldest first; every one of them is merged back once it does.
   final List<
@@ -719,13 +692,9 @@ class AcpComposerController extends ChangeNotifier {
               attachment.copyWith(
                 status: AcpComposerAttachmentStatus.ready,
                 clearProgress: true,
-                clearError: true,
               ),
           ];
-          _exitEditingQueuedPrompt(
-            restoreStashedDraft: true,
-            expectedMessageId: editingId,
-          );
+          _exitEditingQueuedPrompt(expectedMessageId: editingId);
           if (_error == null || _error == _sendFailedError) {
             _error = _heldElsewhereError;
           }
@@ -958,7 +927,6 @@ class AcpComposerController extends ChangeNotifier {
     }
     _attachments[index] = _attachments[index].copyWith(
       status: AcpComposerAttachmentStatus.ready,
-      clearError: true,
       clearProgress: true,
     );
     notifyListeners();
@@ -977,25 +945,10 @@ class AcpComposerController extends ChangeNotifier {
       _attachments[i] = _attachments[i].copyWith(
         fallback: AcpAttachmentFallback.remoteUpload,
         status: AcpComposerAttachmentStatus.ready,
-        clearError: true,
       );
     }
     _error = null;
     notifyListeners();
-  }
-
-  /// Sets the handler invoked when the user runs a leading `!` shell command.
-  ///
-  /// Returning `true` clears the composer text while leaving any staged
-  /// attachments untouched for the next agent prompt.
-  void setShellCommandHandler(AcpShellCommandHandler? onRun) {
-    final hadHandler = _onShellCommand != null;
-    _onShellCommand = onRun;
-    if (_disposed) return;
-    if (hadHandler != (onRun != null)) {
-      _recomputeSlash();
-      notifyListeners();
-    }
   }
 
   /// Sets the commands this app runs itself, such as `/resume`.
@@ -1128,7 +1081,6 @@ class AcpComposerController extends ChangeNotifier {
           (attachment) => attachment.copyWith(
             status: AcpComposerAttachmentStatus.ready,
             clearProgress: true,
-            clearError: true,
           ),
         ),
       );
@@ -1168,7 +1120,7 @@ class AcpComposerController extends ChangeNotifier {
     if (messageId == null || !isEditable) {
       return;
     }
-    _exitEditingQueuedPrompt(restoreStashedDraft: true);
+    _exitEditingQueuedPrompt();
     _manager.endEditingQueuedPrompt(sessionKey, messageId);
     _recomputeSlash();
     notifyListeners();
@@ -1185,7 +1137,7 @@ class AcpComposerController extends ChangeNotifier {
     }
     final cancelled = _manager.cancelQueuedPrompt(sessionKey, localMessageId);
     if (cancelled && editingThis && isEditable) {
-      _exitEditingQueuedPrompt(restoreStashedDraft: true);
+      _exitEditingQueuedPrompt();
       _recomputeSlash();
       notifyListeners();
     }
@@ -1208,13 +1160,9 @@ class AcpComposerController extends ChangeNotifier {
         attachment.copyWith(
           status: AcpComposerAttachmentStatus.ready,
           clearProgress: true,
-          clearError: true,
         ),
     ];
-    _exitEditingQueuedPrompt(
-      restoreStashedDraft: true,
-      expectedMessageId: editingId,
-    );
+    _exitEditingQueuedPrompt(expectedMessageId: editingId);
     if (!changed) return;
     _text = _text.isEmpty ? editedText : '$editedText\n\n$_text';
     _caret = editedText.length;
@@ -1225,45 +1173,27 @@ class AcpComposerController extends ChangeNotifier {
     }
   }
 
-  void _exitEditingQueuedPrompt({
-    required bool restoreStashedDraft,
-    String? expectedMessageId,
-  }) {
+  void _exitEditingQueuedPrompt({String? expectedMessageId}) {
     if (_editingQueuedMessageId == null ||
         (expectedMessageId != null &&
             _editingQueuedMessageId != expectedMessageId)) {
       return;
     }
-    final stashed = _stashedDraft;
+    final stashed = _stashedDraft!;
     _editingQueuedMessageId = null;
     _stashedDraft = null;
     _editingPreservedBlocks = const <AcpContentBlock>[];
-    if (!restoreStashedDraft) {
-      return;
-    }
-    if (stashed != null) {
-      _text = stashed.text;
-      _caret = stashed.caret.clamp(0, _text.length);
-      _selectionCollapsed = true;
-      _attachments
-        ..clear()
-        ..addAll(stashed.attachments);
-      _restoredDraftNotice = stashed.restoredDraftNotice;
-      _lastRestore = stashed.lastRestore;
-      _error = stashed.error;
-      _retryableFailure = stashed.retryableFailure;
-      _maybeSentRestored = stashed.maybeSentRestored;
-    } else {
-      _text = '';
-      _caret = 0;
-      _selectionCollapsed = true;
-      _attachments.clear();
-      _restoredDraftNotice = null;
-      _lastRestore = null;
-      _error = null;
-      _retryableFailure = false;
-      _maybeSentRestored = false;
-    }
+    _text = stashed.text;
+    _caret = stashed.caret.clamp(0, _text.length);
+    _selectionCollapsed = true;
+    _attachments
+      ..clear()
+      ..addAll(stashed.attachments);
+    _restoredDraftNotice = stashed.restoredDraftNotice;
+    _lastRestore = stashed.lastRestore;
+    _error = stashed.error;
+    _retryableFailure = stashed.retryableFailure;
+    _maybeSentRestored = stashed.maybeSentRestored;
   }
 
   /// Clears the current error.
@@ -1330,11 +1260,8 @@ class AcpComposerController extends ChangeNotifier {
     if (editingMessageId == null) {
       if (isShellCommandMode) {
         final command = shellCommandText;
-        final handler = _onShellCommand;
-        if (command.isEmpty || handler == null) {
-          return false;
-        }
-        if (!handler(command, sendToAgent: sendsShellOutput) || _disposed) {
+        if (!_onShellCommand!(command, sendToAgent: sendsShellOutput) ||
+            _disposed) {
           return false;
         }
         _text = '';
@@ -1379,7 +1306,7 @@ class AcpComposerController extends ChangeNotifier {
     _retryableFailure = false;
     _maybeSentRestored = false;
     _sendState = _SendState.preparing;
-    _markAttachments(AcpComposerAttachmentStatus.ready, clearError: true);
+    _markAttachments(AcpComposerAttachmentStatus.ready);
     notifyListeners();
 
     List<AcpContentBlock> content;
@@ -1414,7 +1341,6 @@ class AcpComposerController extends ChangeNotifier {
         _markAttachments(
           AcpComposerAttachmentStatus.ready,
           clearProgress: true,
-          clearError: true,
         );
         _applyPendingRestore();
         notifyListeners();
@@ -1436,10 +1362,7 @@ class AcpComposerController extends ChangeNotifier {
           !_session!.timeline.queuedPrompts.any(
             (prompt) => prompt.messageId == editingMessageId,
           )) {
-        _exitEditingQueuedPrompt(
-          restoreStashedDraft: true,
-          expectedMessageId: editingMessageId,
-        );
+        _exitEditingQueuedPrompt(expectedMessageId: editingMessageId);
         _recomputeSlash();
       }
       _applyPendingRestore();
@@ -1456,7 +1379,6 @@ class AcpComposerController extends ChangeNotifier {
         _markAttachments(
           AcpComposerAttachmentStatus.ready,
           clearProgress: true,
-          clearError: true,
         );
         _applyPendingRestore();
         notifyListeners();
@@ -1546,10 +1468,7 @@ class AcpComposerController extends ChangeNotifier {
           ..text = snapshotText
           ..attachments = snapshotAttachments;
       }
-      _exitEditingQueuedPrompt(
-        restoreStashedDraft: true,
-        expectedMessageId: editingMessageId,
-      );
+      _exitEditingQueuedPrompt(expectedMessageId: editingMessageId);
       _applyPendingRestore();
       _recomputeSlash();
       notifyListeners();
@@ -1648,7 +1567,7 @@ class AcpComposerController extends ChangeNotifier {
             localMessageId != null &&
             _editingQueuedMessageId == localMessageId &&
             isEditable) {
-          _exitEditingQueuedPrompt(restoreStashedDraft: true);
+          _exitEditingQueuedPrompt();
           _recomputeSlash();
           notifyListeners();
         }
@@ -1711,13 +1630,9 @@ class AcpComposerController extends ChangeNotifier {
             attachment.copyWith(
               status: AcpComposerAttachmentStatus.ready,
               clearProgress: true,
-              clearError: true,
             ),
         ];
-        _exitEditingQueuedPrompt(
-          restoreStashedDraft: true,
-          expectedMessageId: localMessageId,
-        );
+        _exitEditingQueuedPrompt(expectedMessageId: localMessageId);
         if (reason != null && (_error == null || _error == _sendFailedError)) {
           _error = reason;
         }
@@ -1990,12 +1905,7 @@ class AcpComposerController extends ChangeNotifier {
     required AcpComposerError? error,
     required bool retryable,
   }) {
-    final stashed = _stashedDraft ??= _StashedDraft(
-      text: '',
-      caret: 0,
-      attachments: <AcpComposerAttachment>[],
-      restoredDraftNotice: null,
-    );
+    final stashed = _stashedDraft!;
     if (error case final reason?
         when stashed.error == null || stashed.error == _sendFailedError) {
       stashed.error = reason;
@@ -2106,11 +2016,7 @@ class AcpComposerController extends ChangeNotifier {
 
   void _applyAttachmentFailure(AcpAttachmentException exception) {
     if (exception.failure == AcpAttachmentFailure.cancelled) {
-      _markAttachments(
-        AcpComposerAttachmentStatus.ready,
-        clearProgress: true,
-        clearError: true,
-      );
+      _markAttachments(AcpComposerAttachmentStatus.ready, clearProgress: true);
       return;
     }
     _markAttachments(AcpComposerAttachmentStatus.failed, clearProgress: true);
@@ -2127,13 +2033,11 @@ class AcpComposerController extends ChangeNotifier {
   void _markAttachments(
     AcpComposerAttachmentStatus status, {
     bool clearProgress = false,
-    bool clearError = false,
   }) {
     for (var i = 0; i < _attachments.length; i++) {
       _attachments[i] = _attachments[i].copyWith(
         status: status,
         clearProgress: clearProgress,
-        clearError: clearError,
       );
     }
   }

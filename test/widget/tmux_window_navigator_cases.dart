@@ -76,7 +76,10 @@ Finder _windowsHeader() => find.byWidgetPredicate(
   (widget) => widget is PanelHeader && widget.title == 'windows',
 );
 
-class _TestConfirmMuxWindowCloseNotifier extends ConfirmMuxWindowCloseNotifier {
+class _TestConfirmMuxWindowCloseNotifier extends BooleanSettingsNotifier {
+  _TestConfirmMuxWindowCloseNotifier()
+    : super(SettingKeys.confirmMuxWindowClose, defaultValue: true);
+
   @override
   bool build() => true;
 

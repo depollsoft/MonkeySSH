@@ -86,7 +86,6 @@ class MonetizationService {
     Duration restoreTimeout = const Duration(seconds: 45),
     Duration restoreEmptyResultGracePeriod = const Duration(seconds: 2),
     Duration catalogTimeout = const Duration(seconds: 30),
-    Future<String> Function()? packageNameLoader,
     DiagnosticsLogger? diagnostics,
   }) : _inAppPurchase = inAppPurchase ?? InAppPurchase.instance,
        _androidPlatformAddition = androidPlatformAddition,
@@ -95,7 +94,6 @@ class MonetizationService {
        _restoreTimeout = restoreTimeout,
        _restoreEmptyResultGracePeriod = restoreEmptyResultGracePeriod,
        _catalogTimeout = catalogTimeout,
-       _packageNameLoader = packageNameLoader ?? _loadPackageName,
        _diagnostics = diagnostics ?? DiagnosticsLogService.instance;
 
   final SettingsService _settings;
@@ -111,7 +109,6 @@ class MonetizationService {
   // instead of blocking on the full [_restoreTimeout].
   final Duration _restoreEmptyResultGracePeriod;
   final Duration _catalogTimeout;
-  final Future<String> Function() _packageNameLoader;
   final DiagnosticsLogger _diagnostics;
   Timer? _restoreEmptyResultTimer;
   final _controller = StreamController<MonetizationState>.broadcast();
@@ -450,7 +447,7 @@ class MonetizationService {
 
   Future<Set<String>> _productIdsForCurrentStorefront() async {
     final packageName = switch (defaultTargetPlatform) {
-      TargetPlatform.iOS || TargetPlatform.macOS => await _packageNameLoader(),
+      TargetPlatform.iOS || TargetPlatform.macOS => await _loadPackageName(),
       _ => null,
     };
     return MonetizationProductIds.forPlatform(
@@ -1424,7 +1421,6 @@ _CatalogOfferCandidate _buildOfferCandidate({
   String? priceLabel,
   double? rawPrice,
   String? currencyCode,
-  String? currencySymbol,
   String? introductoryOfferLabel,
   String? offerToken,
 }) {
@@ -1444,7 +1440,6 @@ _CatalogOfferCandidate _buildOfferCandidate({
       ),
       rawPrice: rawPrice ?? details.rawPrice,
       currencyCode: currencyCode ?? details.currencyCode,
-      currencySymbol: currencySymbol ?? details.currencySymbol,
       detailLabel: _defaultOfferDetailLabel(billingPeriod),
       introductoryOfferLabel: introductoryOfferLabel,
     ),
@@ -1484,10 +1479,6 @@ _CatalogOfferCandidate? _buildGooglePlayOfferCandidate(
     priceLabel: priceLabel,
     rawPrice: recurringPhase.priceAmountMicros / 1000000,
     currencyCode: recurringPhase.priceCurrencyCode,
-    currencySymbol: _extractCurrencySymbol(
-      priceLabel,
-      recurringPhase.priceCurrencyCode,
-    ),
     introductoryOfferLabel: _buildGooglePlayIntroductoryOfferLabel(
       offerDetails.pricingPhases,
     ),
@@ -1569,9 +1560,6 @@ PricingPhaseWrapper _findRecurringPricingPhase(
     phases.last;
 
 int _googlePlayOfferPriority(SubscriptionOfferDetailsWrapper offerDetails) {
-  if (offerDetails.pricingPhases.isEmpty) {
-    return 0;
-  }
   final firstPhase = offerDetails.pricingPhases.first;
   if (firstPhase.priceAmountMicros == 0) {
     return 2;
@@ -1662,9 +1650,6 @@ String? _defaultOfferDetailLabel(MonetizationBillingPeriod billingPeriod) =>
 String? _buildGooglePlayIntroductoryOfferLabel(
   List<PricingPhaseWrapper> pricingPhases,
 ) {
-  if (pricingPhases.isEmpty) {
-    return null;
-  }
   final firstPhase = pricingPhases.first;
   final recurringPhase = _findRecurringPricingPhase(pricingPhases);
   final duration = _formatPricingPhaseDuration(firstPhase);
@@ -1776,19 +1761,6 @@ String? _formatIsoDuration(String isoDuration, {required int repeatCount}) {
 
 String _pluralize(int count, String unit) =>
     count == 1 ? '1 $unit' : '$count ${unit}s';
-
-String _extractCurrencySymbol(
-  String formattedPrice,
-  String fallbackCurrencyCode,
-) {
-  final currencySymbol = RegExp(r'^[^\d ]+|[^\d ]+$')
-      .firstMatch(formattedPrice)
-      ?.group(0);
-  if (currencySymbol == null || currencySymbol.isEmpty) {
-    return fallbackCurrencyCode;
-  }
-  return currencySymbol;
-}
 
 class _MonetizationCatalog {
   const _MonetizationCatalog({

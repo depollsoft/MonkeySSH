@@ -157,15 +157,6 @@ Future<SftpFileAttrs?> _createdFileAttrs(
   }
 }
 
-/// Remote path syntax to use when building paths.
-enum RemotePathStyle {
-  /// SFTP/POSIX path syntax using `/` separators.
-  sftp,
-
-  /// Windows shell path syntax using `\` separators.
-  windows,
-}
-
 /// Returns the user-facing terminal upload directory display path.
 String remoteClipboardUploadDirectoryDisplayFor({required bool windows}) =>
     windows
@@ -173,16 +164,12 @@ String remoteClipboardUploadDirectoryDisplayFor({required bool windows}) =>
     : remoteClipboardUploadDirectoryDisplay;
 
 /// Builds the remote directory for files pasted directly into a terminal.
-String buildRemoteClipboardUploadDirectory(
-  String homeDirectory, {
-  RemotePathStyle style = RemotePathStyle.sftp,
-}) => joinRemotePath(homeDirectory, '.cache/monkeyssh/uploads', style: style);
+String buildRemoteClipboardUploadDirectory(String homeDirectory) =>
+    joinRemotePath(homeDirectory, '.cache/monkeyssh/uploads');
 
 /// Builds the app-owned parent directory for terminal uploads.
-String buildRemoteClipboardUploadParentDirectory(
-  String homeDirectory, {
-  RemotePathStyle style = RemotePathStyle.sftp,
-}) => joinRemotePath(homeDirectory, '.cache/monkeyssh', style: style);
+String buildRemoteClipboardUploadParentDirectory(String homeDirectory) =>
+    joinRemotePath(homeDirectory, '.cache/monkeyssh');
 
 String _normalizeSftpPathSeparators(String value) =>
     value.replaceAll(r'\', '/');
@@ -247,27 +234,19 @@ String parentSftpPath(String remotePath) {
     final parent = path.posix.dirname(_normalizeSftpPathSeparators(remotePath));
     return parent.isEmpty || parent == '.' ? '/' : parent;
   }
-  if (normalizedPath == '/') {
-    return '/';
-  }
-
   final windowsRoot = _splitSftpWindowsDriveRoot(normalizedPath);
   if (windowsRoot != null) {
     if (normalizedPath == windowsRoot.root) {
       return windowsRoot.root;
     }
-    final trimmedPath = normalizedPath.endsWith('/')
-        ? normalizedPath.substring(0, normalizedPath.length - 1)
-        : normalizedPath;
-    final slashIndex = trimmedPath.lastIndexOf('/');
+    final slashIndex = normalizedPath.lastIndexOf('/');
     if (slashIndex < windowsRoot.root.length) {
       return windowsRoot.root;
     }
-    return trimmedPath.substring(0, slashIndex);
+    return normalizedPath.substring(0, slashIndex);
   }
 
-  final parent = path.posix.dirname(normalizedPath);
-  return parent.isEmpty || parent == '.' ? '/' : parent;
+  return path.posix.dirname(normalizedPath);
 }
 
 /// Joins a remote directory and child name into a normalized absolute path.
@@ -277,15 +256,7 @@ String parentSftpPath(String remotePath) {
 /// characters. Only Windows drive paths convert `\` to `/`. User-entered
 /// paths belong in [resolveRequestedSftpPath] or [normalizeSftpAbsolutePath],
 /// which also trim and accept either separator.
-String joinRemotePath(
-  String directory,
-  String name, {
-  RemotePathStyle style = RemotePathStyle.sftp,
-}) {
-  if (style == RemotePathStyle.windows) {
-    return _joinWindowsRemotePath(directory, name);
-  }
-
+String joinRemotePath(String directory, String name) {
   final base = directory.startsWith('/') || _isWindowsDriveSftpPath(directory)
       ? directory
       : '/$directory';
@@ -312,14 +283,6 @@ String? _collapseSftpPath(String remotePath) {
   }
   final segments = _normalizeSftpPathSegments(remotePath);
   return segments.isEmpty ? '/' : '/${segments.join('/')}';
-}
-
-String _joinWindowsRemotePath(String directory, String name) {
-  final cleanName = name.replaceFirst(RegExp(r'^[\\/]+'), '');
-  final baseDirectory = directory.isEmpty
-      ? r'\'
-      : sftpPathToWindowsShellPath(directory);
-  return path.windows.normalize(path.windows.join(baseDirectory, cleanName));
 }
 
 /// Converts a Windows OpenSSH SFTP path into a native Windows shell path.

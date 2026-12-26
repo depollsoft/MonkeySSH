@@ -210,15 +210,6 @@ final allTerminalThemesProvider = FutureProvider<List<TerminalThemeData>>((
   return service.getAllThemes();
 });
 
-/// Provider for custom themes only.
-final customTerminalThemesProvider = FutureProvider<List<TerminalThemeData>>((
-  ref,
-) {
-  ref.watch(settingsGenerationProvider);
-  final service = ref.watch(terminalThemeServiceProvider);
-  return service.getCustomThemes();
-});
-
 /// Active terminal connection theme override for app-wide UI theming.
 final terminalAppThemeOverrideProvider =
     NotifierProvider<

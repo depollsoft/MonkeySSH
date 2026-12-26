@@ -86,7 +86,6 @@ void registerAcpToolPresentationMapperTests() {
       expect(livePres.description, 'Run widget tests');
       expect(livePres.terminalId, 'term-9');
       expect(livePres.streamedOutput, '00:01 +5: All tests passed!\n');
-      expect(livePres.isLiveOutput, isTrue);
 
       // Now complete with both content text AND structured rawOutput metadata.
       final completedEntry = runningEntry.merge(
@@ -106,7 +105,7 @@ void registerAcpToolPresentationMapperTests() {
       );
       final doneCall = _mapOne(completedEntry);
       expect(doneCall.isStreaming, isFalse);
-      expect(doneCall.duration, const Duration(seconds: 4));
+      expect(doneCall.completedAt, updated);
       final donePres = doneCall.presentation! as p.AcpCommandToolPresentation;
       expect(donePres.stdout, '1 test failed');
       expect(donePres.primaryOutput, contains('All tests passed!'));
@@ -114,7 +113,6 @@ void registerAcpToolPresentationMapperTests() {
       expect(donePres.stderr, 'AssertionError: expected true');
       expect(donePres.exitCode, 2);
       expect(donePres.interrupted, isFalse);
-      expect(donePres.isLiveOutput, isFalse);
     });
 
     test('a display terminal from _meta.terminal_info is not a client-run terminal', () {
@@ -152,7 +150,6 @@ void registerAcpToolPresentationMapperTests() {
       var presentation = call.presentation! as p.AcpCommandToolPresentation;
       expect(presentation.terminalId, 'toolu_1');
       expect(presentation.primaryOutput, 'total 0\n');
-      expect(presentation.isLiveOutput, isTrue);
 
       builder.apply(
         const AcpToolCallUpdate(

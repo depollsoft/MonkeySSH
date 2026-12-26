@@ -89,7 +89,6 @@ class AgentLatestVersionCache {
     required AgentVersionLookupResolver lookupResolver,
     http.Client? client,
     DateTime Function()? now,
-    this.ttl = agentUpstreamLatestVersionTtl,
   }) : _lookupResolver = lookupResolver,
        _client = client,
        _now = now ?? DateTime.now;
@@ -98,9 +97,6 @@ class AgentLatestVersionCache {
   final http.Client? _client;
   final DateTime Function() _now;
 
-  /// How long a fetched upstream version remains fresh.
-  final Duration ttl;
-
   final Map<String, ({DateTime fetchedAt, String versionOutput})> _entries = {};
   final Map<String, Future<String?>> _inFlight = {};
 
@@ -108,7 +104,8 @@ class AgentLatestVersionCache {
   bool get isEnabled => _client != null;
 
   /// Returns a cached latest-version string for [definition], or null if
-  /// absent or older than [maxAge] (defaults to [ttl]).
+  /// absent or older than [maxAge] (defaults to
+  /// [agentUpstreamLatestVersionTtl]).
   String? lookup(
     AgentRuntimeDefinition definition, {
     bool windows = false,
@@ -119,7 +116,8 @@ class AgentLatestVersionCache {
     if (key == null) return null;
     final entry = _entries[key];
     if (entry == null) return null;
-    if (_now().difference(entry.fetchedAt) >= (maxAge ?? ttl)) {
+    if (_now().difference(entry.fetchedAt) >=
+        (maxAge ?? agentUpstreamLatestVersionTtl)) {
       return null;
     }
     return entry.versionOutput;
@@ -135,11 +133,6 @@ class AgentLatestVersionCache {
     final key = _cacheKey(definition, windows: windows, platform: platform);
     if (key == null || parseAgentVersion(versionOutput) == null) return;
     _entries[key] = (fetchedAt: _now(), versionOutput: versionOutput);
-  }
-
-  /// Clears all cached upstream version entries.
-  void clear() {
-    _entries.clear();
   }
 
   /// Resolves latest versions for [definitions] from cache or direct HTTP.
@@ -178,8 +171,7 @@ class AgentLatestVersionCache {
         results[definition.id] = cached;
         continue;
       }
-      final key = _cacheKey(definition, windows: windows, platform: platform);
-      if (key == null) continue;
+      final key = _cacheKey(definition, windows: windows, platform: platform)!;
       futures.add(() async {
         final value = await _fetchOne(
           client,
@@ -206,7 +198,6 @@ class AgentLatestVersionCache {
     bool windows = false,
     String? platform,
   }) {
-    if (definition.deprecated) return false;
     if (definition.latestVersionUrlPlatformSuffix &&
         (platform == null || platform.isEmpty)) {
       return false;
@@ -243,8 +234,7 @@ class AgentLatestVersionCache {
   }) {
     final existing = _inFlight[key];
     if (existing != null) return existing;
-    final lookup = _lookupResolver(definition, windows: windows);
-    if (lookup == null) return Future<String?>.value();
+    final lookup = _lookupResolver(definition, windows: windows)!;
     final urlString = definition.latestVersionUrlPlatformSuffix
         ? '${lookup.url}$platform.json'
         : lookup.url;
@@ -332,12 +322,12 @@ Map<String, Object?>? serializeHostRuntimeSnapshot(
 /// Deserializes a single host's runtime snapshot against [definitions].
 ///
 /// Returns null when the snapshot is malformed, missing an endpoint
-/// fingerprint, expired beyond [maxAge], or contains only failed entries.
+/// fingerprint, expired beyond [agentHostRuntimeSnapshotMaxAge], or contains
+/// only failed entries.
 AgentHostRuntimeSnapshot? deserializeHostRuntimeSnapshot(
   Object? raw,
   List<AgentRuntimeDefinition> definitions, {
   required DateTime now,
-  Duration maxAge = agentHostRuntimeSnapshotMaxAge,
 }) {
   if (raw is! Map<String, Object?>) return null;
   if (raw['v'] != _snapshotSchemaVersion) return null;
@@ -351,7 +341,7 @@ AgentHostRuntimeSnapshot? deserializeHostRuntimeSnapshot(
     return null;
   }
   final checkedAt = DateTime.fromMillisecondsSinceEpoch(checkedAtMs);
-  if (now.difference(checkedAt) >= maxAge) return null;
+  if (now.difference(checkedAt) >= agentHostRuntimeSnapshotMaxAge) return null;
 
   final statusByName = {
     for (final status in AgentRuntimeStatus.values) status.name: status,
@@ -439,7 +429,6 @@ Map<int, AgentHostRuntimeSnapshot> deserializeAllHostRuntimeSnapshots(
   Map<String, dynamic>? stored,
   List<AgentRuntimeDefinition> definitions, {
   required DateTime now,
-  Duration maxAge = agentHostRuntimeSnapshotMaxAge,
 }) {
   if (stored == null || stored.isEmpty) return const {};
   final result = <int, AgentHostRuntimeSnapshot>{};
@@ -450,7 +439,6 @@ Map<int, AgentHostRuntimeSnapshot> deserializeAllHostRuntimeSnapshots(
       entry.value,
       definitions,
       now: now,
-      maxAge: maxAge,
     );
     if (parsed != null) {
       result[hostId] = parsed;

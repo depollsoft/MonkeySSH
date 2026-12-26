@@ -4,7 +4,6 @@ import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../data/database/database.dart';
 import '../data/repositories/host_repository.dart';
 import '../domain/models/monetization.dart';
 import '../domain/services/app_review_demo_service.dart';
@@ -47,12 +46,6 @@ class _InFlightRestore {
   final SshConnectionCancellationToken token;
   Object? owner;
 }
-
-/// Computes an opaque identity digest for [host] so a restored entry never
-/// connects to a different server after a host edit, deletion, or replacement.
-@visibleForTesting
-String openHostRestoreIdentity(Host host) =>
-    computeOpenHostRestoreIdentity(host);
 
 /// Tracks open SSH hosts and restores them on cold start after an unexpected
 /// close (OS background kill, crash, or reboot).

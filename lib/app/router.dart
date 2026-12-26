@@ -338,19 +338,7 @@ PortForwardBrowserLaunch? _portForwardBrowserLaunchFromRouteState(
     return extra;
   }
 
-  final uri = Uri.tryParse(state.uri.queryParameters['url'] ?? '');
-  if (uri == null || !isPortForwardBrowserEntryUri(uri)) {
-    return null;
-  }
-
-  return PortForwardBrowserLaunch(
-    tabs: [
-      PortForwardBrowserInitialTab(
-        uri: normalizePortForwardBrowserUri(uri),
-        title: state.uri.queryParameters['title'],
-      ),
-    ],
-  );
+  return null;
 }
 
 bool _portForwardBrowserLaunchIsValid(PortForwardBrowserLaunch launch) =>
@@ -368,8 +356,6 @@ bool _portForwardBrowserLaunchIsValid(PortForwardBrowserLaunch launch) =>
 
 HomeScreenTab _homeScreenTabFromRoute(String? tab) => switch (tab) {
   'connections' => HomeScreenTab.connections,
-  'keys' => HomeScreenTab.keys,
-  'snippets' => HomeScreenTab.snippets,
   _ => HomeScreenTab.hosts,
 };
 
@@ -405,16 +391,6 @@ class _RouteFallbackScreen extends StatelessWidget {
   );
 }
 
-class _UnavailableContinuation extends StatelessWidget {
-  const _UnavailableContinuation();
-
-  @override
-  Widget build(BuildContext context) => const _RouteFallbackScreen(
-    title: 'Session Unavailable',
-    message: 'Choose a session on Home to reconnect.',
-  );
-}
-
 _LiveMaterialPage<void> _buildTerminalRoutePage({
   required GoRouterState state,
   required int? hostId,
@@ -433,7 +409,10 @@ _LiveMaterialPage<void> _buildTerminalRoutePage({
               initialNativeAcpSessionKey: target.chat,
               initialTmuxSessionName: target.window?.workspace,
             )
-          : const _UnavailableContinuation(),
+          : const _RouteFallbackScreen(
+              title: 'Session Unavailable',
+              message: 'Choose a session on Home to reconnect.',
+            ),
     );
   }
   final connectionProcessGeneration =

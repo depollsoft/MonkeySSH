@@ -857,14 +857,14 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
         agent.rewindErrorCode = -32602;
         expect(await v2.rewindSession(key, 'before:u2'), _notRewound);
         expect(messages(), hasLength(4));
-        expect(timeline().cursors.canRewind('before:u2'), isFalse);
+        expect(timeline().cursors['before:u2']!.canRewind, isFalse);
         expect(timeline().cursors.canFork('before:u2'), isTrue);
       });
 
       test('keeps offering a cursor after a failure worth a retry', () async {
         agent.rewindErrorCode = -32603;
         expect(await v2.rewindSession(key, 'before:u2'), _notRewound);
-        expect(timeline().cursors.canRewind('before:u2'), isTrue);
+        expect(timeline().cursors['before:u2']!.canRewind, isTrue);
         agent.rewindErrorCode = null;
         expect(await v2.rewindSession(key, 'before:u2'), _rewound);
       });
@@ -1256,7 +1256,7 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
             {...before('u0')}..remove('capabilities'),
           );
           await _pump();
-          expect(timeline().cursors.canRewind('before:u0'), isFalse);
+          expect(timeline().cursors['before:u0']!.canRewind, isFalse);
           answer([() async => page(earlier())]);
           expect(
             await v2.rewindSession(key, 'before:u0', paged: paged),

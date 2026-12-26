@@ -365,7 +365,7 @@ void registerAcpConnectionSupportTests() {
                   if (!adapterWasInstalled)
                     decodeEncodedPowerShell(
                       buildAgentInstallCommand(
-                        agentAcpRuntimeDefinitions.singleWhere(
+                        agentStandaloneAcpRuntimeDefinitions.singleWhere(
                           (definition) => definition.id == 'acp:muse',
                         ),
                         windows: windows,

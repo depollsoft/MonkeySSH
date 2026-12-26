@@ -51,9 +51,6 @@ class SshConfigSkippedDirective {
 
   /// Short explanation shown in the import preview.
   final String reason;
-
-  @override
-  String toString() => 'line $lineNumber $keyword: $reason';
 }
 
 /// One hop of a `ProxyJump` list: `[user@]host[:port]`.
@@ -181,10 +178,7 @@ class SshConfigHostPattern {
   /// Whether this pattern names exactly one host alias.
   bool get isConcrete => !negated && !hasWildcard;
 
-  /// Whether [host] matches the pattern, ignoring its negation.
-  bool matches(String host) => matchesLowerCase(host.toLowerCase());
-
-  /// [matches] for a host name that is already lower case.
+  /// Whether the pattern matches the lower-case [host], ignoring [negated].
   bool matchesLowerCase(String host) => hasWildcard
       ? sshConfigPatternMatches(_lowerPattern, host)
       : _lowerPattern == host;
@@ -218,15 +212,7 @@ class SshConfigDirective {
 @immutable
 class SshConfigBlock {
   /// Creates a block.
-  const SshConfigBlock({
-    required this.patterns,
-    required this.directives,
-    this.lineNumber,
-  });
-
-  /// One-based line of the `Host` or `Match all` line; null for the global
-  /// block before the first `Host`.
-  final int? lineNumber;
+  const SshConfigBlock({required this.patterns, required this.directives});
 
   /// Host patterns. Empty means the block applies to every host.
   final List<SshConfigHostPattern> patterns;
@@ -251,7 +237,6 @@ class SshConfigBlock {
 class SshConfigResolvedOptions {
   /// Creates resolved options.
   const SshConfigResolvedOptions({
-    required this.name,
     required this.localForwards,
     required this.remoteForwards,
     required this.identityFiles,
@@ -261,9 +246,6 @@ class SshConfigResolvedOptions {
     this.proxyJump,
     this.proxyCommandLine,
   });
-
-  /// The name that was resolved.
-  final String name;
 
   /// First `HostName`, unexpanded.
   final String? hostName;
@@ -379,7 +361,6 @@ class SshConfigDocument {
       }
     }
     return SshConfigResolvedOptions(
-      name: name,
       hostName: hostName,
       port: port,
       user: user,
@@ -754,7 +735,6 @@ SshConfigDocument parseSshConfig(String text) {
         (currentLine != null || currentDirectives.isNotEmpty)) {
       blocks.add(
         SshConfigBlock(
-          lineNumber: currentLine,
           patterns: List.unmodifiable(currentPatterns),
           directives: List.unmodifiable(currentDirectives),
         ),

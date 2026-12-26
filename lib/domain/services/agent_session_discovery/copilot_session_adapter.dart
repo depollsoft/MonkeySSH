@@ -117,25 +117,14 @@ final class _CopilotSessionDiscoveryAdapter
     AgentSessionDiscoveryService service,
     SshSession session,
     _AgentSessionDiscoveryRequest request,
-  ) => _discoverCopilotSessions(
-    service,
-    session,
-    request.workingDirectory,
-    request.relatedWorkingDirectories,
-    request.max,
-    previewOnly: request.previewOnly,
-    useAcp: request.allowAcpDiscovery,
-  );
-
-  Future<_ToolDiscoveryResult> _discoverCopilotSessions(
-    AgentSessionDiscoveryService service,
-    SshSession session,
-    String? workingDirectory,
-    List<String> relatedWorkingDirectories,
-    int max, {
-    bool useAcp = true,
-    bool previewOnly = false,
-  }) async {
+  ) async {
+    final _AgentSessionDiscoveryRequest(
+      :workingDirectory,
+      :relatedWorkingDirectories,
+      :max,
+      :previewOnly,
+      allowAcpDiscovery: useAcp,
+    ) = request;
     try {
       final scanLimit = _sessionScanLimit(
         max,
@@ -198,30 +187,12 @@ final class _CopilotSessionDiscoveryAdapter
           '/',
         );
         final snapshot = workspaceSnapshots[workspacePath];
-        if (snapshot == null) {
-          hadError = true;
-          metadataByWorkspacePath[workspacePath] = (
-            summary: null,
-            workingDirectory: null,
-            updatedAt: null,
-          );
-          planPathsNeedingFallback.add('${dirPath}plan.md');
-          continue;
-        }
-
-        try {
-          final metadata = parseCopilotWorkspaceYamlMetadata(snapshot.content);
-          metadataByWorkspacePath[workspacePath] = metadata;
-          if (metadata.summary?.isEmpty ?? true) {
-            planPathsNeedingFallback.add('${dirPath}plan.md');
-          }
-        } on Object {
-          hadError = true;
-          metadataByWorkspacePath[workspacePath] = (
-            summary: null,
-            workingDirectory: null,
-            updatedAt: null,
-          );
+        if (snapshot == null) hadError = true;
+        final metadata = parseCopilotWorkspaceYamlMetadata(
+          snapshot?.content ?? '',
+        );
+        metadataByWorkspacePath[workspacePath] = metadata;
+        if (metadata.summary?.isEmpty ?? true) {
           planPathsNeedingFallback.add('${dirPath}plan.md');
         }
       }
@@ -235,12 +206,7 @@ final class _CopilotSessionDiscoveryAdapter
 
       for (final file in recentWorkspaceFiles) {
         final workspacePath = file.path;
-        final metadata = metadataByWorkspacePath[workspacePath];
-        if (metadata == null) {
-          hadError = true;
-          continue;
-        }
-
+        final metadata = metadataByWorkspacePath[workspacePath]!;
         final dirPath = workspacePath.replaceFirst(
           RegExp(r'/workspace\.yaml$'),
           '/',

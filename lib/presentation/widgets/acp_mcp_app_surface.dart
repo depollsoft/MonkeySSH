@@ -536,7 +536,7 @@ class _AcpMcpAppSurfaceState extends State<AcpMcpAppSurface> {
 
   Future<bool> _handleOpenLink(Uri uri) async {
     if (!mounted) return false;
-    final sanitized = sanitizeMcpUiExternalUrl(uri.toString());
+    final sanitized = validateMcpUiExternalUrl(uri.toString());
     if (sanitized == null) return false;
     final confirmed = await confirmMcpUiOpenLink(
       context,

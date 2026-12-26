@@ -2,7 +2,6 @@ import 'dart:async';
 
 import '../models/acp_provider.dart';
 import '../models/acp_writer_lease.dart';
-import '../models/host_agent_features.dart';
 import '../models/monkeymux_acp_bridge.dart';
 import '../models/terminal_chat_bridge.dart';
 import 'acp_client.dart';
@@ -467,7 +466,6 @@ final class MonkeyMuxAcpBridgeConnector
     required Future<SshSession> Function(int hostId) sessionResolver,
     Future<SshSession> Function(int connectionId)? connectionSessionResolver,
     MonkeyMuxService? monkeyMux,
-    Future<HostAgentFeatures> Function(int hostId)? agentFeaturesReader,
     HostOrchestratorPolicyCoordinator? orchestratorPolicyCoordinator,
     this.defaultRequestTimeout = const Duration(seconds: 60),
     this.capabilityLimits = const AcpClientCapabilityLimits(),
@@ -475,7 +473,6 @@ final class MonkeyMuxAcpBridgeConnector
        _monkeyMux = monkeyMux,
        _sessionResolver = sessionResolver,
        _connectionSessionResolver = connectionSessionResolver,
-       _agentFeaturesReader = agentFeaturesReader,
        _orchestratorPolicyCoordinator = orchestratorPolicyCoordinator;
 
   final MonkeyMuxAcpBridgeService _bridgeService;
@@ -483,7 +480,6 @@ final class MonkeyMuxAcpBridgeConnector
   final Future<SshSession> Function(int hostId) _sessionResolver;
   final Future<SshSession> Function(int connectionId)?
   _connectionSessionResolver;
-  final Future<HostAgentFeatures> Function(int hostId)? _agentFeaturesReader;
   final HostOrchestratorPolicyCoordinator? _orchestratorPolicyCoordinator;
 
   /// Default per-request timeout applied to the ACP JSON-RPC connection.
@@ -494,25 +490,9 @@ final class MonkeyMuxAcpBridgeConnector
 
   OrchestratorMcpHandshakeAcquirer? _orchestratorHandshakeAcquirer(int hostId) {
     final coordinator = _orchestratorPolicyCoordinator;
-    final reader = _agentFeaturesReader;
-    if (coordinator != null) {
-      return () => coordinator.acquirePolicyHandshake(
-        hostId,
-        readFlag: reader == null
-            ? null
-            : () async => (await reader(hostId)).agentOrchestrator,
-      );
-    }
-    if (reader == null) return null;
-    return () async {
-      try {
-        return OrchestratorMcpHandshakeLease(
-          enabled: (await reader(hostId)).agentOrchestrator,
-        );
-      } on Object {
-        return OrchestratorMcpHandshakeLease.unverified();
-      }
-    };
+    return coordinator == null
+        ? null
+        : () => coordinator.acquirePolicyHandshake(hostId);
   }
 
   @override

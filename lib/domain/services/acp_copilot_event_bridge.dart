@@ -151,10 +151,8 @@ final class AcpCopilotEventBridge {
   /// Creates a Copilot event bridge.
   AcpCopilotEventBridge({
     DateTime Function() clock = DateTime.now,
-    Duration pendingDeltaTtl = defaultPendingDeltaTtl,
     Iterable<String> knownCompactions = const <String>[],
-  }) : _clock = clock,
-       _pendingDeltaTtl = pendingDeltaTtl {
+  }) : _clock = clock {
     // A conversation from before a restart has some of them already.
     for (final id in knownCompactions) {
       if (!id.startsWith(_compactionPrefix)) continue;
@@ -165,8 +163,8 @@ final class AcpCopilotEventBridge {
 
   static const _compactionPrefix = 'copilot-compaction-';
 
-  /// Default expiry for buffered subagent deltas awaiting correlation.
-  static const Duration defaultPendingDeltaTtl = Duration(seconds: 5);
+  /// Expiry for buffered subagent deltas awaiting correlation.
+  static const _pendingDeltaTtl = Duration(seconds: 5);
 
   static const _maxTrackedAgents = 256;
   static const _maxPendingDeltas = 64;
@@ -174,7 +172,6 @@ final class AcpCopilotEventBridge {
   static const _searchToolNames = <String>{'glob', 'grep', 'rg'};
 
   final DateTime Function() _clock;
-  final Duration _pendingDeltaTtl;
   final LinkedHashMap<String, String> _taskByAgentId =
       LinkedHashMap<String, String>();
   final LinkedHashSet<String> _activeTasks = LinkedHashSet<String>();

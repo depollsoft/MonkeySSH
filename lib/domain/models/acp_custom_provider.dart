@@ -63,7 +63,7 @@ final _invisibleTextPattern = RegExp(
 /// `builtin:` prefix, so native window titles could pick the wrong agent.
 final Set<String> acpReservedCustomProviderIds = Set.unmodifiable({
   for (final provider in acpBuiltinProviders)
-    provider.id.substring(acpBuiltinProviderIdPrefix.length),
+    provider.id.substring(kAgentBuiltinAcpProviderIdPrefix.length),
 });
 
 // Characters cmd.exe re-parses when Windows runs an npm `.cmd` shim, plus the
@@ -87,7 +87,7 @@ String validateAcpCustomProviderId(String id, {bool allowReserved = false}) {
   if (trimmed.isEmpty) {
     throw const FormatException('Agent ID must not be blank.');
   }
-  if (trimmed.startsWith(acpBuiltinProviderIdPrefix)) {
+  if (trimmed.startsWith(kAgentBuiltinAcpProviderIdPrefix)) {
     throw const FormatException('Agent ID must not use the built-in prefix.');
   }
   if (trimmed.length > acpCustomProviderIdMaxLength) {
@@ -584,9 +584,6 @@ final class AcpCustomProviderDefinition implements AcpProvider {
         updatedAt: updatedAt,
       );
 
-  /// Returns a copy with no approval record.
-  AcpCustomProviderDefinition withoutApproval() => _withApproval(null);
-
   AcpCustomProviderDefinition _withApproval(AcpCommandApproval? approval) =>
       AcpCustomProviderDefinition._(
         id: id,
@@ -616,7 +613,7 @@ final class AcpCustomProviderDefinition implements AcpProvider {
   /// Encodes this definition for on-device storage, including its approval.
   Map<String, Object?> toJson() => <String, Object?>{
     'schemaVersion': 1,
-    ..._exportFields(),
+    ...toExportJson(),
     'approval': ?approval?.toJson(),
     'createdAt': createdAt.toUtc().toIso8601String(),
     'updatedAt': updatedAt.toUtc().toIso8601String(),
@@ -627,9 +624,7 @@ final class AcpCustomProviderDefinition implements AcpProvider {
   ///
   /// An export carries what to run, never an approval, timestamps or any
   /// environment variable value.
-  Map<String, Object?> toExportJson() => _exportFields();
-
-  Map<String, Object?> _exportFields() => <String, Object?>{
+  Map<String, Object?> toExportJson() => <String, Object?>{
     'id': id,
     'label': label,
     'command': launchCommand.argv,
@@ -827,12 +822,9 @@ List<AcpCustomProviderDefinition> decodeAcpCustomProviderImport(
 /// A stored ID that has since become reserved for a built-in agent is not
 /// dropped: the definition moves to `custom-<id>`, loses its approval and
 /// records [AcpCustomProviderDefinition.renamedFromId] so the UI can say
-/// why. At most [limit] definitions are returned; pass `null` to keep them
-/// all, for callers that must reject an oversized list instead.
-List<AcpCustomProviderDefinition> decodeStoredAcpCustomProviders(
-  Object? raw, {
-  int? limit = acpCustomProviderMaxCount,
-}) => _decodeStored(raw, limit: limit);
+/// why. At most [acpCustomProviderMaxCount] definitions are returned.
+List<AcpCustomProviderDefinition> decodeStoredAcpCustomProviders(Object? raw) =>
+    _decodeStored(raw, limit: acpCustomProviderMaxCount);
 
 /// Decodes both sides of a settings migration: the [local] stored list and
 /// the [imported] one, each in full.
@@ -942,7 +934,7 @@ List<AcpCustomProviderDefinition> mergeImportedAcpCustomProviders({
         existing.fingerprint == definition.fingerprint;
     return keepsApproval
         ? definition._withApproval(existing.approval)
-        : definition.withoutApproval();
+        : definition._withApproval(null);
   }
 
   final importedById = {

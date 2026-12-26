@@ -56,9 +56,6 @@ final class AgentWorktreeLaunch {
   final AgentWorktreeShell _shell;
   var _settled = false;
 
-  /// Whether [abandon] or [launched] has already run.
-  bool get isSettled => _settled;
-
   /// Rolls the worktree back because the launch never started the agent.
   void abandon() {
     if (_settled) return;

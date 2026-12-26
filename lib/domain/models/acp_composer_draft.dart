@@ -9,10 +9,6 @@ import 'acp_attachment.dart';
 import 'acp_session_keys.dart';
 
 /// Format version written into every saved draft.
-///
-/// Version 1 came from this feature's first preview builds: pasted text was
-/// inline, attachments had no `addedAt`, and local files no modification
-/// time. It is still read; see [AcpSavedComposerDraft.tryFromJson].
 const int kAcpSavedComposerDraftVersion = 2;
 
 /// The session a composer draft belongs to.
@@ -219,20 +215,12 @@ sealed class AcpSavedDraftAttachment {
   };
 
   /// Parses a reference written by [toJson], or returns `null`.
-  ///
-  /// [legacyAddedAt] stands in for `addedAt` in a version 1 row, which did
-  /// not record it.
-  static AcpSavedDraftAttachment? tryFromJson(
-    Object? json, {
-    DateTime? legacyAddedAt,
-  }) {
+  static AcpSavedDraftAttachment? tryFromJson(Object? json) {
     if (json is! Map) return null;
     final name = json['name'];
     final addedAtMs = json['addedAt'];
-    if (name is! String || name.isEmpty) return null;
-    final addedAt = addedAtMs is int
-        ? _utcFromMillis(addedAtMs)
-        : legacyAddedAt;
+    if (name is! String || name.isEmpty || addedAtMs is! int) return null;
+    final addedAt = _utcFromMillis(addedAtMs);
     if (addedAt == null) return null;
     final fallback = json['fallback'] == AcpAttachmentFallback.remoteUpload.name
         ? AcpAttachmentFallback.remoteUpload
@@ -244,19 +232,8 @@ sealed class AcpSavedDraftAttachment {
     switch (json['kind']) {
       case AcpSavedPastedText.kind:
         final chip = json['chip'];
-        if (chip is int && chip >= 0) {
-          return AcpSavedPastedText(name: name, chip: chip, addedAt: addedAt);
-        }
-        // Version 1 kept the pasted text inline.
-        final text = json['text'];
-        if (legacyAddedAt == null || text is! String || text.isEmpty) {
-          return null;
-        }
-        return AcpSavedPastedText.legacy(
-          name: name,
-          text: text,
-          addedAt: addedAt,
-        );
+        if (chip is! int || chip < 0) return null;
+        return AcpSavedPastedText(name: name, chip: chip, addedAt: addedAt);
       case AcpSavedLocalFile.kind:
         final path = json['path'];
         final modified = json['modified'];
@@ -292,35 +269,19 @@ final class AcpSavedPastedText extends AcpSavedDraftAttachment {
   /// Creates a saved pasted-text chip.
   const AcpSavedPastedText({
     required super.name,
-    required int this.chip,
+    required this.chip,
     required super.addedAt,
-  }) : legacyText = null,
-       super(fallback: AcpAttachmentFallback.reject);
-
-  /// A chip read from a version 1 row, which kept its text inline.
-  const AcpSavedPastedText.legacy({
-    required super.name,
-    required String text,
-    required super.addedAt,
-  }) : chip = null,
-       legacyText = text,
-       super(fallback: AcpAttachmentFallback.reject);
+  }) : super(fallback: AcpAttachmentFallback.reject);
 
   /// Storage tag.
   static const kind = 'pastedText';
 
   /// Index of the text in the draft's chips row.
-  final int? chip;
-
-  /// The text of a chip from a version 1 row.
-  final String? legacyText;
+  final int chip;
 
   /// The chip's text, given the draft's chips row.
-  String? textFrom(List<String> chips) {
-    final index = chip;
-    if (index == null) return legacyText;
-    return index < chips.length ? chips[index] : null;
-  }
+  String? textFrom(List<String> chips) =>
+      chip < chips.length ? chips[chip] : null;
 
   @override
   Map<String, Object?> toJson() => {..._common(kind), 'chip': chip};
@@ -412,7 +373,6 @@ final class AcpSavedComposerDraft {
         const <AcpSavedDraftAttachment>[],
     this.unsavedAttachmentCount = 0,
     Iterable<String> unsavedAttachmentNames = const <String>[],
-    this.version = kAcpSavedComposerDraftVersion,
   }) : attachments = List<AcpSavedDraftAttachment>.unmodifiable(attachments),
        unsavedAttachmentNames = List<String>.unmodifiable(
          unsavedAttachmentNames,
@@ -439,13 +399,6 @@ final class AcpSavedComposerDraft {
   /// and malformed attachments, have none.
   final List<String> unsavedAttachmentNames;
 
-  /// Format version this draft was read from.
-  final int version;
-
-  /// Whether this draft was read from an older format and should be
-  /// rewritten in the current one.
-  bool get isLegacy => version < kAcpSavedComposerDraftVersion;
-
   /// JSON form. `savedAt` comes first so pruning can read it from a prefix.
   Map<String, Object?> toJson() => <String, Object?>{
     'savedAt': savedAt.millisecondsSinceEpoch,
@@ -460,15 +413,10 @@ final class AcpSavedComposerDraft {
 
   /// Parses a draft written by [toJson], or returns `null` when [json] is
   /// malformed or from an unknown format version.
-  ///
-  /// Version 1 rows are read too. Their text and pasted-text chips are kept
-  /// and their remote files dated by the save time. Their local files are
-  /// counted as unavailable, since version 1 did not record the modification
-  /// time the file check needs.
   static AcpSavedComposerDraft? tryFromJson(Object? json) {
-    if (json is! Map) return null;
-    final version = json['v'];
-    if (version is! int || version < 1 || version > 2) return null;
+    if (json is! Map || json['v'] != kAcpSavedComposerDraftVersion) {
+      return null;
+    }
     final savedAtMs = json['savedAt'];
     final text = json['text'];
     final rawAttachments = json['attachments'];
@@ -484,10 +432,7 @@ final class AcpSavedComposerDraft {
     final attachments = <AcpSavedDraftAttachment>[];
     var unreadable = 0;
     for (final item in rawAttachments) {
-      final attachment = AcpSavedDraftAttachment.tryFromJson(
-        item,
-        legacyAddedAt: version == 1 ? savedAt : null,
-      );
+      final attachment = AcpSavedDraftAttachment.tryFromJson(item);
       if (attachment == null) {
         unreadable++;
       } else {
@@ -503,7 +448,6 @@ final class AcpSavedComposerDraft {
       unsavedAttachmentNames: rawUnsavedNames is List
           ? rawUnsavedNames.whereType<String>().take(unsavedCount)
           : const <String>[],
-      version: version,
     );
   }
 

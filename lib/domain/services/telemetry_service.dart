@@ -151,7 +151,14 @@ class TelemetryService {
     'unknown',
   };
   static const _allowedMuxBackends = <String>{'auto', 'monkeymux', 'tmux'};
-  static final Set<String> _allowedAgentTools = _buildAllowedAgentTools();
+  static final Set<String> _allowedAgentTools = <String>{
+    'all',
+    'unknown',
+    for (final AgentDescriptor(:identity) in agentCatalog) ...[
+      _normalizeToken(identity.tool.name),
+      _normalizeToken(identity.label),
+    ],
+  };
   // Derived from the feature enum so a new paywall cannot drift to `unknown`.
   static final Set<String> _allowedPaywallFeatures = <String>{
     for (final feature in MonetizationFeature.values)
@@ -308,7 +315,7 @@ class TelemetryService {
     } else if (enabled) {
       await _runSdkUpdate(
         'crash_metadata_update_failed',
-        operation: () => _setCrashMetadata(this),
+        operation: () => _setCrashMetadata(this, crashReporter),
       );
     }
   }
@@ -948,33 +955,6 @@ class TelemetryService {
     }
     return 'debug';
   }
-
-  /// Builds the agent-tool analytics allowlist from [agentCatalog].
-  ///
-  /// Uses [agentCatalog] as the curated shipped-tool set so analytics stays
-  /// aligned with product UI. Includes both snake_case and compacted legacy
-  /// forms so older event values remain accepted.
-  static Set<String> _buildAllowedAgentTools() {
-    final allowed = <String>{'all', 'unknown'};
-    for (final descriptor in agentCatalog) {
-      final identity = descriptor.identity;
-      allowed
-        ..addAll(_telemetryAllowlistTokens(identity.tool.name))
-        ..addAll(_telemetryAllowlistTokens(identity.commandName))
-        ..addAll(_telemetryAllowlistTokens(identity.label))
-        ..addAll(_telemetryAllowlistTokens(identity.wireId))
-        ..addAll(_telemetryAllowlistTokens(identity.usageId));
-      for (final command in identity.candidateCommandNames) {
-        allowed.addAll(_telemetryAllowlistTokens(command));
-      }
-    }
-    return Set<String>.unmodifiable(allowed);
-  }
-
-  static Set<String> _telemetryAllowlistTokens(String value) {
-    final snake = _normalizeToken(value);
-    return {snake, snake.replaceAll('_', '')};
-  }
 }
 
 /// Limits absorbed reports by runtime type for the lifetime of this process.
@@ -1500,14 +1480,11 @@ class _FirebaseTelemetryCrashReporter implements TelemetryCrashReporter {
       _crashlytics.setCustomKey(key, value);
 }
 
-Future<void> _setCrashMetadata(TelemetryService service) async {
-  if (!service.isAvailable || !service.collectionEnabled) {
-    return;
-  }
-  final crashReporter = service._crashReporter;
-  if (crashReporter == null) {
-    return;
-  }
+Future<void> _setCrashMetadata(
+  TelemetryService service,
+  TelemetryCrashReporter crashReporter,
+) async {
+  if (!service.collectionEnabled) return;
   await Future.wait([
     crashReporter.setCustomKey('platform', defaultTargetPlatform.name),
     crashReporter.setCustomKey('flutter_mode', service._flutterMode()),

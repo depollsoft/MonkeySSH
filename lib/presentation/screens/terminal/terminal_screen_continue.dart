@@ -504,7 +504,6 @@ extension _TerminalContinuation on _TerminalScreenState {
             sharedClipboardLocalReadNotifierProvider,
           ),
           session: session,
-          waitForInitialSync: false,
         ),
       );
       if (created != null) {

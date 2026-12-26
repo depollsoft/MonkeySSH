@@ -1,41 +1,5 @@
 import 'package:flutter/foundation.dart';
 
-import 'remote_multiplexer.dart';
-
-/// Terminal transport currently serving an interactive SSH session.
-enum TerminalBackendType {
-  /// Plain SSH shell without a remote multiplexer.
-  direct,
-
-  /// Remote host tmux backend.
-  tmux,
-
-  /// Bundled MonkeyMux helper backend.
-  monkeyMux,
-}
-
-/// Presentation helpers for [TerminalBackendType].
-extension TerminalBackendTypePresentation on TerminalBackendType {
-  /// The corresponding remote multiplexer backend, when this is multiplexed.
-  RemoteMuxBackend? get remoteMuxBackend => switch (this) {
-    TerminalBackendType.direct => null,
-    TerminalBackendType.tmux => RemoteMuxBackend.tmux,
-    TerminalBackendType.monkeyMux => RemoteMuxBackend.monkeyMux,
-  };
-}
-
-/// Capabilities exposed by a terminal backend.
-@immutable
-class TerminalBackendCapabilities {
-  /// Creates a terminal backend capability set.
-  const TerminalBackendCapabilities({
-    required this.clientCommandsUseControlChannel,
-  });
-
-  /// Whether client commands run through the backend control channel.
-  final bool clientCommandsUseControlChannel;
-}
-
 /// Output from a backend-scoped client command.
 @immutable
 class TerminalClientCommandResult {

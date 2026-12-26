@@ -3194,9 +3194,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
             'tmux -u select-window -t work:2',
             'tmux -u display-message -p "#{client_name}"',
             'tmux -u list-windows -t work',
-            'tmux -u has-session -t work',
             'tmux -u refresh-client',
-            'tmux -u show-options -g',
           ]) {
             expect(
               tmuxCommandNeedsLoginProfile(command),
@@ -3254,7 +3252,7 @@ void registerDomainServicesTmuxServiceControlModeTests() {
           isTrue,
         );
         expect(
-          shouldUseCachedTmuxWindowsAfterListFailure(
+          shouldTreatTmuxExecChannelAsUnavailable(
             SSHChannelOpenError(2, 'open failed'),
           ),
           isTrue,

@@ -202,10 +202,6 @@ void main() {
     });
 
     test('enforces https-only URLs and rejects unsafe schemes', () {
-      expect(
-        isValidAcpRegistryHttpsUrl('https://example.com/a.tar.gz'),
-        isTrue,
-      );
       for (final badUrl in const [
         'http://example.com/a.tar.gz',
         'file:///etc/passwd',
@@ -215,7 +211,6 @@ void main() {
         'https://',
         '',
       ]) {
-        expect(isValidAcpRegistryHttpsUrl(badUrl), isFalse, reason: badUrl);
         expect(
           () => AcpRegistryBinaryTarget.fromJson(<String, Object?>{
             'archive': badUrl,
@@ -301,58 +296,6 @@ void main() {
           reason: badCmd,
         );
       }
-    });
-
-    test('maps OS and architecture to ACP Registry platform keys', () {
-      expect(
-        resolveAcpRegistryPlatformKey('Darwin', 'arm64'),
-        'darwin-aarch64',
-      );
-      expect(
-        resolveAcpRegistryPlatformKey('macOS', 'aarch64'),
-        'darwin-aarch64',
-      );
-      expect(
-        resolveAcpRegistryPlatformKey('Darwin', 'x86_64'),
-        'darwin-x86_64',
-      );
-      expect(
-        resolveAcpRegistryPlatformKey('Linux', 'aarch64'),
-        'linux-aarch64',
-      );
-      expect(resolveAcpRegistryPlatformKey('Linux', 'amd64'), 'linux-x86_64');
-      expect(
-        resolveAcpRegistryPlatformKey('Linux', 'x86_64', musl: true),
-        'linux-x86_64-musl',
-      );
-      expect(
-        resolveAcpRegistryPlatformKey('Linux', 'arm64', musl: true),
-        'linux-aarch64-musl',
-      );
-      expect(
-        resolveAcpRegistryPlatformKey('Windows', 'amd64'),
-        'windows-x86_64',
-      );
-      expect(
-        resolveAcpRegistryPlatformKey('Windows', 'arm64'),
-        'windows-aarch64',
-      );
-      expect(resolveAcpRegistryPlatformKey('FreeBSD', 'x86_64'), isNull);
-      expect(resolveAcpRegistryPlatformKey('Linux', 'riscv64'), isNull);
-
-      final catalog = AcpRegistryCatalog.fromJson(_sampleRegistryJson());
-      final claude = catalog.agents[2];
-      expect(
-        claude.distribution.binaryTargetForPlatform('Darwin', 'arm64'),
-        isNotNull,
-      );
-      // Non-musl linux-aarch64 falls back to static linux-aarch64-musl target.
-      expect(
-        claude.distribution
-            .binaryTargetForPlatform('Linux', 'arm64')
-            ?.normalizedRelativeCmd,
-        'bin/claude-agent-acp',
-      );
     });
 
     test(
@@ -845,9 +788,9 @@ void main() {
         http503.fetchCatalog(),
         throwsA(
           isA<AcpRegistryFetchException>().having(
-            (e) => e.statusCode,
-            'statusCode',
-            503,
+            (e) => e.message,
+            'message',
+            contains('HTTP 503'),
           ),
         ),
       );
@@ -879,9 +822,9 @@ void main() {
         timedOut.fetchCatalog(),
         throwsA(
           isA<AcpRegistryFetchException>().having(
-            (e) => e.isTimeout,
-            'isTimeout',
-            isTrue,
+            (e) => e.message,
+            'message',
+            contains('Timed out'),
           ),
         ),
       );
@@ -939,9 +882,11 @@ void main() {
       await expectLater(
         httpDowngrade.fetchCatalog(),
         throwsA(
-          isA<AcpRegistryFetchException>()
-              .having((e) => e.statusCode, 'statusCode', 302)
-              .having((e) => e.message, 'message', contains('insecure')),
+          isA<AcpRegistryFetchException>().having(
+            (e) => e.message,
+            'message',
+            contains('insecure'),
+          ),
         ),
       );
 

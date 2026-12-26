@@ -66,34 +66,13 @@ final class AcpSessionPageCache {
   AcpSessionPageCache({
     DateTime Function() clock = DateTime.now,
     String Function()? tokenFactory,
-    this.maxListedSessions = kAcpMaxListedSessions,
-    this.maxContinuations = kAcpMaxSessionListContinuations,
-    this.ttl = kAcpSessionListContinuationTtl,
-  }) : assert(maxListedSessions > 0),
-       assert(maxContinuations > 0),
-       _clock = clock,
+  }) : _clock = clock,
        _tokenFactory = tokenFactory ?? const Uuid().v4;
-
-  /// Maximum sessions returned per page.
-  final int maxListedSessions;
-
-  /// Maximum concurrent continuation buffers retained.
-  final int maxContinuations;
-
-  /// Continuation lifetime.
-  final Duration ttl;
 
   final DateTime Function() _clock;
   final String Function() _tokenFactory;
   final LinkedHashMap<String, _CachedSessionPage> _continuations =
       LinkedHashMap<String, _CachedSessionPage>();
-
-  /// Number of currently cached continuation tails.
-  int get cachedContinuationCount => _continuations.length;
-
-  /// Whether [cursor] is currently tracked as a local continuation token
-  /// (strict map membership — never prefix-matched).
-  bool containsCursor(String cursor) => _continuations.containsKey(cursor);
 
   /// Fetches one bounded page for [cwd] and [cursor].
   ///
@@ -138,23 +117,20 @@ final class AcpSessionPageCache {
     }
   }
 
-  /// Clears all cached continuations.
-  void clear() => _continuations.clear();
-
   AcpSessionListResult _sliceAndStore(
     AcpSessionListResult listed, {
     required String? cwd,
   }) {
     _evictExpired();
-    if (listed.sessions.length <= maxListedSessions) {
+    if (listed.sessions.length <= kAcpMaxListedSessions) {
       return listed;
     }
 
-    final pageSessions = listed.sessions.sublist(0, maxListedSessions);
-    final remainingSessions = listed.sessions.sublist(maxListedSessions);
+    final pageSessions = listed.sessions.sublist(0, kAcpMaxListedSessions);
+    final remainingSessions = listed.sessions.sublist(kAcpMaxListedSessions);
     final token = '$kAcpSessionListContinuationPrefix${_tokenFactory()}';
 
-    while (_continuations.length >= maxContinuations) {
+    while (_continuations.length >= kAcpMaxSessionListContinuations) {
       _continuations.remove(_continuations.keys.first);
     }
     _continuations[token] = _CachedSessionPage(
@@ -165,7 +141,7 @@ final class AcpSessionPageCache {
         meta: listed.meta,
         extensions: listed.extensions,
       ),
-      expiresAt: _clock().add(ttl),
+      expiresAt: _clock().add(kAcpSessionListContinuationTtl),
     );
 
     final extensions = listed.extensions.containsKey('longNextCursor')

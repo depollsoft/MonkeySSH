@@ -281,8 +281,11 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             ...List.filled(3, AttentionReason.input),
           ]);
           for (final item in items) {
-            expect(item.chatLocation, isNot(contains('private')));
-            expect(item.chatLocation, isNot(contains(item.request!.anchor)));
+            expect(item.terminalLocation(), isNot(contains('private')));
+            expect(
+              item.terminalLocation(),
+              isNot(contains(item.request!.anchor)),
+            );
           }
         },
       );
@@ -431,10 +434,12 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         expect(item.hostLabel, 'Beta');
         expect(item.title, 'Fix the flaky test');
         expect(item.since, DateTime(2026, 1, 1, 11));
-        expect(item.tracked, isTrue);
-        expect(item.chatLocation, startsWith('/terminal/2?'));
-        expect(Uri.parse(item.chatLocation).queryParameters['b'], 'b2');
-        expect(Uri.parse(item.chatLocation).queryParameters['s'], 'session-1');
+        expect(item.terminalLocation(), startsWith('/terminal/2?'));
+        expect(Uri.parse(item.terminalLocation()).queryParameters['b'], 'b2');
+        expect(
+          Uri.parse(item.terminalLocation()).queryParameters['s'],
+          'session-1',
+        );
       });
 
       test(
@@ -484,7 +489,6 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
             items.map((item) => item.reason),
             everyElement(AttentionReason.hostRequest),
           );
-          expect(items.first.tracked, isFalse);
           expect(items.first.key.acpSessionId, 'remote-session');
         },
       );
@@ -625,7 +629,7 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
                   expect(row.reported, isTrue);
                   expect(row.request, isNull);
                   expect(
-                    Uri.parse(row.chatLocation).queryParameters['s'],
+                    Uri.parse(row.terminalLocation()).queryParameters['s'],
                     'session-1',
                   );
                   expect(
@@ -1289,7 +1293,6 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           ], _bridge(id: 'shared', sessionId: 'fork-b', pending: 1));
           expect(listed, hasLength(1));
           expect(listed.single.key.acpSessionId, 'fork-b');
-          expect(listed.single.tracked, isFalse);
         });
 
         test('a tracked fork that lists the request takes it alone', () {
@@ -1371,7 +1374,6 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
           hostLabels: const {},
         );
         expect(listed.single.key, failed.key);
-        expect(listed.single.tracked, isTrue);
         expect(listed.single.reason, AttentionReason.hostRequest);
       });
 
@@ -2426,8 +2428,10 @@ void registerPresentationProvidersConnectionAttentionProviderTests() {
         async.elapse(connectionAttentionPollInterval);
         final item = inbox.read().items.single as WaitingOnYouItem;
         expect(item.key, saved.key);
-        expect(item.tracked, isFalse);
-        expect(Uri.parse(item.chatLocation).queryParameters['s'], 'saved-fork');
+        expect(
+          Uri.parse(item.terminalLocation()).queryParameters['s'],
+          'saved-fork',
+        );
         expect(inbox.read().unavailable, isEmpty);
         inbox.close();
         container.dispose();

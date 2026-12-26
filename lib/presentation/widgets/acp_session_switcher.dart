@@ -23,6 +23,7 @@ import '../../domain/models/acp_provider.dart';
 import '../../domain/models/acp_recent_session.dart';
 import '../../domain/models/acp_session_keys.dart';
 import '../../domain/models/acp_session_state.dart';
+import '../../domain/models/agent_catalog.dart';
 import '../../domain/models/connection_attention.dart';
 import '../../domain/services/acp_session_manager.dart';
 import '../../domain/services/hidden_agent_tools.dart';
@@ -103,7 +104,7 @@ List<AcpRecentSessionRef> visibleAcpRecents(
   return [
     for (final recent in recents)
       if (hidden[recent.hostId]?.contains(
-            agentLaunchToolForBuiltinAcpProviderId(recent.providerId),
+            agentToolForBuiltinAcpProviderId(recent.providerId),
           ) ==
           false)
         recent,

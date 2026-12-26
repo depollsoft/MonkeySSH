@@ -932,7 +932,6 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
           'usage',
         ]);
 
-        // resolveAcpInlineTerminalAnchorId skips usage, status, and queued prompts.
         final withQueued = <AcpTimelineEntry>[
           ...base,
           AcpUserPromptEntry(
@@ -941,7 +940,15 @@ void registerPresentationControllersAcpInlineTerminalControllerTests() {
             parts: const [AcpTextPart('waiting')],
           ),
         ];
-        expect(resolveAcpInlineTerminalAnchorId(withQueued), 'u2');
+        final registry = AcpInlineTerminalRegistry();
+        addTearDown(registry.dispose);
+        final launched = registry.launch(
+          sessionKey: _sessionKey(),
+          command: 'ls',
+          start: noopStart,
+          entries: withQueued,
+        );
+        expect(launched.anchorEntryId, 'u2');
       },
     );
   });

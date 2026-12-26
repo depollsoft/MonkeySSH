@@ -4,10 +4,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
+import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
 import 'package:monkeyssh/presentation/models/acp_resumable_sessions.dart';
+import 'package:monkeyssh/presentation/widgets/tmux_window_policy.dart';
 
 import '../../support/fake_acp_session_manager.dart';
 
@@ -41,7 +43,7 @@ void registerAcpResumableSessionsTests() {
         ];
       var fellBack = false;
 
-      final result = await loadResumableAcpSessions(
+      final (:result, fromAcp: _) = await loadResumableAcpSessions(
         manager: manager,
         key: key,
         toolName: 'Codex',
@@ -75,7 +77,7 @@ void registerAcpResumableSessionsTests() {
 
     test('reads session files when the agent does not list sessions', () async {
       final manager = FakeAcpSessionManager();
-      final result = await loadResumableAcpSessions(
+      final (:result, fromAcp: _) = await loadResumableAcpSessions(
         manager: manager,
         key: key,
         toolName: 'Codex',
@@ -87,7 +89,7 @@ void registerAcpResumableSessionsTests() {
 
     test('reads session files when the agent lists none', () async {
       final manager = FakeAcpSessionManager()..storedSessions = const [];
-      final result = await loadResumableAcpSessions(
+      final (:result, fromAcp: _) = await loadResumableAcpSessions(
         manager: manager,
         key: key,
         toolName: 'Codex',
@@ -100,7 +102,7 @@ void registerAcpResumableSessionsTests() {
     test('without session files, an empty list stays empty and a failure is '
         'reported', () async {
       final empty = FakeAcpSessionManager()..storedSessions = const [];
-      final result = await loadResumableAcpSessions(
+      final (:result, fromAcp: _) = await loadResumableAcpSessions(
         manager: empty,
         key: key,
         toolName: 'My agent',
@@ -501,7 +503,7 @@ void registerAcpResumableSessionsTests() {
       expect(restoredActive.sessions.single.archived, isFalse);
     });
 
-    test('mergeLiveAcpSessionsIntoDiscoveredResult surfaces live ACP tools '
+    test('mergeLiveMonkeyMuxAgentSessions surfaces live ACP tools '
         'and clears prior discovery failure for that tool', () {
       final liveSession = fakeAcpSession(
         key: fakeAcpKey(
@@ -513,14 +515,18 @@ void registerAcpResumableSessionsTests() {
         cwd: '/repo',
         title: 'Live Codex work',
       );
-      final merged = mergeLiveAcpSessionsIntoDiscoveredResult(
+      final merged = mergeLiveMonkeyMuxAgentSessions(
         DiscoveredSessionsResult(
           sessions: const <ToolSessionInfo>[],
           failedTools: const <String>['Codex'],
           attemptedTools: const <String>['Codex'],
         ),
-        AcpSessionManagerState(sessions: [liveSession]),
-        hostId: 7,
+        backend: RemoteMuxBackend.monkeyMux,
+        windows: const [],
+        extraLiveSessions: liveAcpToolSessionsForHost(
+          AcpSessionManagerState(sessions: [liveSession]),
+          hostId: 7,
+        ),
       );
       expect(merged.sessions.single.sessionId, 'ses-live');
       expect(merged.sessions.single.toolName, 'Codex');

@@ -56,7 +56,7 @@ void main() {
           ];
         addTearDown(manager.dispose);
 
-        final result = await loadResumableAcpSessions(
+        final (:result, fromAcp: _) = await loadResumableAcpSessions(
           manager: manager,
           key: key,
           toolName: 'Claude Code',
@@ -87,7 +87,7 @@ void main() {
           AcpSessionArchiveFilter.include,
         ]) {
           var fellBack = false;
-          final result = await loadResumableAcpSessions(
+          final (:result, fromAcp: _) = await loadResumableAcpSessions(
             manager: manager,
             key: key,
             toolName: 'Claude Code',
@@ -115,7 +115,10 @@ void main() {
 
         // Active (exclude) filter still falls back when session/list is empty.
         var excludeFellBack = false;
-        final excludeResult = await loadResumableAcpSessions(
+        final (
+          result: excludeResult,
+          fromAcp: _,
+        ) = await loadResumableAcpSessions(
           manager: manager,
           key: key,
           toolName: 'Claude Code',

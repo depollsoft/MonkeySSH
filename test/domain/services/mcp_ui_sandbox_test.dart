@@ -451,29 +451,22 @@ void main() {
   group('Link and top-level navigation allowlists', () {
     test('allows only http and https external URLs', () {
       expect(
-        sanitizeMcpUiExternalUrl('https://docs.example.com/a?b=2'),
+        validateMcpUiExternalUrl('https://docs.example.com/a?b=2'),
         Uri.parse('https://docs.example.com/a?b=2'),
       );
       expect(
-        sanitizeMcpUiExternalUrl('http://example.com'),
+        validateMcpUiExternalUrl('http://example.com'),
         Uri.parse('http://example.com'),
       );
-      expect(sanitizeMcpUiExternalUrl('javascript:alert(1)'), isNull);
-      expect(sanitizeMcpUiExternalUrl('file:///etc/passwd'), isNull);
-      expect(sanitizeMcpUiExternalUrl('data:text/html,hi'), isNull);
-      expect(sanitizeMcpUiExternalUrl('ssh://user@host'), isNull);
+      expect(validateMcpUiExternalUrl('javascript:alert(1)'), isNull);
+      expect(validateMcpUiExternalUrl('file:///etc/passwd'), isNull);
+      expect(validateMcpUiExternalUrl('data:text/html,hi'), isNull);
+      expect(validateMcpUiExternalUrl('ssh://user@host'), isNull);
     });
 
     test('blocks external top-level WebView navigations', () {
       expect(isAllowedMcpUiTopLevelNavigation('about:blank'), isTrue);
       expect(isAllowedMcpUiTopLevelNavigation('about:srcdoc'), isTrue);
-      expect(
-        isAllowedMcpUiTopLevelNavigation(
-          'https://monkeyssh.invalid/',
-          initialBaseUrl: 'https://monkeyssh.invalid/',
-        ),
-        isTrue,
-      );
       expect(
         isAllowedMcpUiTopLevelNavigation('https://evil.example.com/phish'),
         isFalse,

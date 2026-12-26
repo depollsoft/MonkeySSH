@@ -2252,25 +2252,25 @@ void main() {
 
   test('parses adapter probe output through the requested allowlist', () {
     expect(
-      parseMonkeyMuxAcpExecutableProbeOutput(
+      parseMonkeyMuxAcpExecutableProbeResult(
         'profile chatter\n'
         'claude-agent-acp\u001f/Users/demo/bin/claude-agent-acp\n'
         'npx\u001f/opt/homebrew/bin/npx\n'
         'npx\u001fnpx\n'
         'unrequested\u001f/usr/bin/unrequested\n',
         const {'claude-agent-acp', 'npx'},
-      ),
+      ).paths,
       {
         'claude-agent-acp': '/Users/demo/bin/claude-agent-acp',
         'npx': '/opt/homebrew/bin/npx',
       },
     );
     expect(
-      parseMonkeyMuxAcpExecutableProbeOutput(
+      parseMonkeyMuxAcpExecutableProbeResult(
         'npx\u001fC:/Program Files/nodejs/npx.cmd\n'
         'pi-acp\u001f/Users/Demo User/bin/not-pi\n',
         const {'npx', 'pi-acp'},
-      ),
+      ).paths,
       {'npx': 'C:/Program Files/nodejs/npx.cmd'},
     );
     final parsed = parseMonkeyMuxAcpExecutableProbeResult(
@@ -2290,12 +2290,12 @@ void main() {
       throwsArgumentError,
     );
     expect(
-      parseMonkeyMuxAcpExecutableProbeOutput(
+      parseMonkeyMuxAcpExecutableProbeResult(
         'grok\u001f/Users/demo/.grok/bin/grok\n'
         'agent\u001f/Users/demo/.grok/bin/agent\n'
         'cursor-agent\u001fC:/Users/demo/.grok/bin/agent-host.exe\n',
         const {'grok', 'agent', 'cursor-agent'},
-      ),
+      ).paths,
       {'grok': '/Users/demo/.grok/bin/grok'},
     );
     expect(
@@ -2743,15 +2743,18 @@ touch "$HOME/installed"
         'muse\u001f/tools/custom-muse\n'
         'npx\u001f/tools/unapproved-adapter\n';
     expect(
-      parseMonkeyMuxAcpExecutableProbeOutput(output, const ['muse', 'npx']),
+      parseMonkeyMuxAcpExecutableProbeResult(output, const [
+        'muse',
+        'npx',
+      ]).paths,
       isEmpty,
     );
     expect(
-      parseMonkeyMuxAcpExecutableProbeOutput(
+      parseMonkeyMuxAcpExecutableProbeResult(
         output,
         const ['muse', 'npx'],
         dependencyNames: const {'muse'},
-      ),
+      ).paths,
       {'muse': '/tools/custom-muse'},
     );
   });
@@ -4979,7 +4982,8 @@ touch "$HOME/installed"
       sessionProvider: () async => _sshSession(client),
       bridgeId: _bridgeId,
       providerId: 'copilot',
-      orchestratorMcpProvider: () => readFlag(),
+      orchestratorMcpHandshake: () async =>
+          OrchestratorMcpHandshakeLease(enabled: await readFlag()),
       reconnectBackoff: const [Duration(milliseconds: 10)],
     );
     addTearDown(transport.close);
@@ -5901,7 +5905,7 @@ touch "$HOME/installed"
     );
 
     test(
-      'writeMessage sends decoded prompt directly and enforces maxPayloadBytes',
+      'sends a prepared prompt directly and enforces maxPayloadBytes',
       () async {
         final h = harness(connectionId: 1806);
         final transport = h.bridge.connect(
@@ -5912,21 +5916,21 @@ touch "$HOME/installed"
         addTearDown(transport.close);
         await _waitUntil(() => transport.isConnected);
 
-        final rejected = await transport.writeMessage(const {
+        final rejected = transport.prepareMessage(const {
           'jsonrpc': '2.0',
           'id': 1,
           'method': 'session/prompt',
           'params': {'sessionId': 's1', 'prompt': 'too large'},
         }, maxPayloadBytes: 16);
-        expect(rejected, isFalse);
+        expect(rejected, isNull);
 
-        final accepted = await transport.writeMessage(const {
+        final accepted = transport.prepareMessage(const {
           'jsonrpc': '2.0',
           'id': 2,
           'method': 'session/prompt',
           'params': {'sessionId': 's1', 'prompt': 'hello'},
         }, maxPayloadBytes: 1024);
-        expect(accepted, isTrue);
+        await transport.writePreparedMessage(accepted!);
 
         await _waitUntil(
           () => framesOfType(
@@ -7581,8 +7585,6 @@ touch "$HOME/installed"
           capturedCwd = invocation.namedArguments[#cwd] as String?;
           return const MonkeyMuxWindowPromoteResult(
             bridgeId: _otherBridgeId,
-            windowId: '@3',
-            agentTool: 'claude',
             agentSessionId: '11111111-1111-4111-8111-111111111111',
           );
         });
@@ -7607,7 +7609,6 @@ touch "$HOME/installed"
         );
 
         expect(result.bridgeId, _otherBridgeId);
-        expect(result.windowId, '@3');
         expect(capturedCwd, r'C:\Users\demo\repo');
         expect(
           capturedCommand,

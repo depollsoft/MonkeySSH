@@ -37,9 +37,6 @@ class AcpSessionStatusLookup extends ChangeNotifier {
   /// Whether the agent reported [sessionId] as open.
   bool isOpen(String sessionId) => _answers[sessionId] == AcpSessionStatus.open;
 
-  /// Whether [sessionId] has been answered (open, saved, or unknown).
-  bool isAnswered(String sessionId) => _answers.containsKey(sessionId);
-
   /// Asks for [sessionId] unless it is answered, queued, or in flight.
   ///
   /// Safe to call from `build`: it never notifies synchronously.

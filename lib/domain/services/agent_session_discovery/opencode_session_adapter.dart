@@ -126,25 +126,14 @@ final class _OpenCodeSessionDiscoveryAdapter
     AgentSessionDiscoveryService service,
     SshSession session,
     _AgentSessionDiscoveryRequest request,
-  ) => _discoverOpenCodeSessions(
-    service,
-    session,
-    request.workingDirectory,
-    request.relatedWorkingDirectories,
-    request.max,
-    previewOnly: request.previewOnly,
-    useAcp: request.allowAcpDiscovery,
-  );
-
-  Future<_ToolDiscoveryResult> _discoverOpenCodeSessions(
-    AgentSessionDiscoveryService service,
-    SshSession session,
-    String? workingDirectory,
-    List<String> relatedWorkingDirectories,
-    int max, {
-    bool useAcp = true,
-    bool previewOnly = false,
-  }) async {
+  ) async {
+    final _AgentSessionDiscoveryRequest(
+      :workingDirectory,
+      :relatedWorkingDirectories,
+      :max,
+      :previewOnly,
+      allowAcpDiscovery: useAcp,
+    ) = request;
     if (session.remoteIsWindows) {
       return _discoverWindowsOpenCodeSessions(
         service,

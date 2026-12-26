@@ -107,7 +107,6 @@ void main() {
         final diff = call.diffs.single;
         expect(diff.path, '/workspace/lib/app.dart');
         expect(diff.isPatchless, isFalse);
-        expect(diff.patchFormat, 'git_patch');
         expect(diff.changes.single.operation, 'modify');
         expect(acpToolCallDiffStats(call), (additions: 2, deletions: 1));
 

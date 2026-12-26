@@ -28,13 +28,6 @@ final hostAgentFeaturesReaderProvider =
       };
     });
 
-/// Watches a single host's agent feature flags without decrypting secrets.
-final hostAgentFeaturesProvider = StreamProvider.autoDispose
-    .family<HostAgentFeatures, int>((ref, hostId) {
-      final repository = ref.watch(hostRepositoryProvider);
-      return repository.watchAgentFeatures(hostId);
-    });
-
 /// Watches all saved hosts' agent feature flags keyed by host ID.
 final allHostAgentFeaturesProvider =
     StreamProvider<Map<int, HostAgentFeatures>>(
@@ -271,9 +264,8 @@ class HostOrchestratorPolicyCoordinator {
   /// policy-bearing handshake frame is transmitted, coordinating with live
   /// synchronization so a delayed grant cannot overwrite a newer revocation.
   Future<OrchestratorMcpHandshakeLease> acquirePolicyHandshake(
-    int hostId, {
-    Future<bool?> Function()? readFlag,
-  }) async {
+    int hostId,
+  ) async {
     _verificationRetries.remove(hostId)?.cancel();
     var retried = false;
     while (true) {
@@ -286,15 +278,13 @@ class HostOrchestratorPolicyCoordinator {
       }
 
       final revisionBefore = _effectiveRevision(hostId);
-      bool? resolved;
+      bool resolved;
       var unverified = _hadStreamError;
       if (_hadStreamError) {
         resolved = false;
       } else {
         try {
-          resolved = readFlag != null
-              ? await readFlag()
-              : (await _readHostFeatures(hostId)).agentOrchestrator;
+          resolved = (await _readHostFeatures(hostId)).agentOrchestrator;
         } on Object catch (error) {
           // A handshake writes the policy for every open chat. If an
           // enabled host has a transient read error, verify once more.
@@ -330,7 +320,7 @@ class HostOrchestratorPolicyCoordinator {
         continue;
       }
 
-      final effectiveEnabled = _hadStreamError ? false : resolved;
+      final effectiveEnabled = !_hadStreamError && resolved;
       final handshakeRevision = _effectiveRevision(hostId);
       DiagnosticsLogService.instance.debug(
         'mux.orchestrator',
@@ -364,12 +354,11 @@ class HostOrchestratorPolicyCoordinator {
           if (_effectiveRevision(hostId) == handshakeRevision) {
             if (unverified) {
               _pendingConnectSyncHosts.add(hostId);
-              if (!_hadStreamError) _retryVerification(hostId, readFlag);
+              if (!_hadStreamError) _retryVerification(hostId);
             }
           } else {
             final currentEnabled = _currentEffectivePolicy(hostId);
-            if (effectiveEnabled != null &&
-                currentEnabled != null &&
+            if (currentEnabled != null &&
                 (effectiveEnabled != currentEnabled ||
                     unverified != _hadStreamError)) {
               syncCurrentPolicyForHost(hostId);
@@ -382,18 +371,15 @@ class HostOrchestratorPolicyCoordinator {
 
   // A failed one-shot read need not cause another stream event. Try once
   // after the denial settles, without ever authorizing from the snapshot.
-  void _retryVerification(int hostId, Future<bool?> Function()? readFlag) {
+  void _retryVerification(int hostId) {
     _verificationRetries.remove(hostId)?.cancel();
     late final Timer retry;
     retry = Timer(const Duration(milliseconds: 500), () async {
       try {
-        final enabled = readFlag != null
-            ? await readFlag()
-            : (await _readHostFeatures(hostId)).agentOrchestrator;
+        final enabled = (await _readHostFeatures(hostId)).agentOrchestrator;
         if (!identical(_verificationRetries[hostId], retry) ||
             _disposed ||
             _hadStreamError ||
-            enabled == null ||
             enabled != _currentEffectivePolicy(hostId)) {
           return;
         }
@@ -461,16 +447,6 @@ final hostOrchestratorPolicyCoordinatorProvider =
       );
       return coordinator;
     });
-
-/// Keeps connected MonkeyMux hosts in sync when a host's workspace orchestrator
-/// setting changes (through Host Edit or backup import) or when SSH becomes
-/// reachable.
-///
-/// Listened to once at app startup via `ref.listenManual` so changes propagate
-/// even before any native chat is opened.
-final hostOrchestratorSyncProvider = Provider<void>((ref) {
-  ref.watch(hostOrchestratorPolicyCoordinatorProvider);
-});
 
 /// Pushes an updated per-host orchestrator setting to connected SSH sessions
 /// for a host, using attached MonkeyMux workspaces when present and falling

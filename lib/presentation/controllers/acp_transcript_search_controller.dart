@@ -16,17 +16,11 @@ import '../widgets/acp_message_thread.dart';
 /// chat is usually read from the bottom; [previous] walks towards older
 /// messages. Nothing here logs or persists the query or the transcript.
 class AcpTranscriptSearchController extends ChangeNotifier {
-  /// Creates a search controller.
-  AcpTranscriptSearchController({
-    this.queryDebounce = const Duration(milliseconds: 150),
-    this.refreshInterval = const Duration(milliseconds: 400),
-  });
-
   /// Delay between the last keystroke and running the search.
-  final Duration queryDebounce;
+  static const _queryDebounce = Duration(milliseconds: 150);
 
   /// Minimum delay before re-running a search over newly streamed entries.
-  final Duration refreshInterval;
+  static const _refreshInterval = Duration(milliseconds: 400);
 
   var _open = false;
   var _query = '';
@@ -143,7 +137,7 @@ class AcpTranscriptSearchController extends ChangeNotifier {
     if (value == _query) return;
     _query = value;
     _queryTimer?.cancel();
-    _queryTimer = Timer(queryDebounce, () {
+    _queryTimer = Timer(_queryDebounce, () {
       _queryTimer = null;
       _run(resetActive: true);
     });
@@ -157,7 +151,7 @@ class AcpTranscriptSearchController extends ChangeNotifier {
     _entries = entries;
     if (!_open || _query.trim().isEmpty) return;
     if (_queryTimer != null || _refreshTimer != null) return;
-    _refreshTimer = Timer(refreshInterval, () {
+    _refreshTimer = Timer(_refreshInterval, () {
       _refreshTimer = null;
       if (_queryTimer == null) _run(resetActive: false);
     });

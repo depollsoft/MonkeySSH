@@ -40,12 +40,10 @@ void registerDomainModelsAcpBackgroundWorkTests() {
       expect(facts.description, 'Sleep 20s then print a marker');
       expect(facts.command, 'sleep 20; echo done');
       expect(facts.exited, isFalse);
-      expect(acpToolTerminalExited(running), isFalse);
 
       final ended = _apply(builder, [probeBackgroundBashExit()]);
       expect(ended.streamedTerminalExitCode, isNull);
       expect(ended.streamedTerminalSignal, isNull);
-      expect(acpToolTerminalExited(ended), isTrue);
       expect(acpBackgroundCommandFacts(ended)!.exited, isTrue);
     });
 

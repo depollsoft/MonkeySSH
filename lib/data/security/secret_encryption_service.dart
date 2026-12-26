@@ -131,10 +131,7 @@ class SecretEncryptionService {
       return _cachedMasterKey!;
     }
 
-    final store = _store;
-    if (store == null) {
-      throw StateError('Secure storage is not available for secret encryption');
-    }
+    final store = _store!;
 
     await _masterKeyQueue.run(() async {
       if (_cachedMasterKey != null) {

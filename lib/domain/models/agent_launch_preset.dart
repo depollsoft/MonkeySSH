@@ -97,10 +97,6 @@ class AgentLaunchPreset {
   /// Whether each launch creates a new git worktree first.
   bool get launchesInNewWorktree => worktree != null;
 
-  /// Whether a native session started from this preset sends a prompt.
-  bool get hasInitialPrompt =>
-      initialPrompt != null && initialPrompt!.trim().isNotEmpty;
-
   /// This preset launching in [directory] without creating a worktree, used
   /// once the worktree for a launch exists.
   AgentLaunchPreset launchingIn(String directory) => AgentLaunchPreset(
@@ -358,11 +354,11 @@ String buildAgentLaunchCommand(
       allowCommandSeparators: false,
     );
     final commandParts = <String>[
-      'tmux new-session -A -s ${_quoteShellArgument(tmuxSessionName)}',
+      'tmux new-session -A -s ${shellEscapePosixArg(tmuxSessionName)}',
       if (workingDirectory != null && workingDirectory.isNotEmpty)
         '-c ${_quoteShellPath(workingDirectory)}',
       ...tmuxExtraFlags.map(_quoteTmuxFlagToken),
-      _quoteShellArgument(baseCommand),
+      shellEscapePosixArg(baseCommand),
       if (preset.tmuxDisableStatusBar) tmuxDisableStatusBarCommand,
       tmuxEnableFocusEventsCommand,
       tmuxEnableAllowPassthroughCommand,
@@ -408,7 +404,7 @@ List<String> buildAgentGlobalLaunchArguments(
       ? profile
       : windows
       ? _quoteWindowsShellArgument(profile)
-      : _quoteShellArgument(profile);
+      : shellEscapePosixArg(profile);
   return <String>[
     if (profileArgument != null &&
         profileArgument.isNotEmpty &&
@@ -457,7 +453,7 @@ String buildAgentToolCommand(
     else if (windows)
       _formatWindowsExecutableToken(effectiveExecutable)
     else
-      _quoteShellArgument(effectiveExecutable),
+      shellEscapePosixArg(effectiveExecutable),
     ...buildAgentGlobalLaunchArguments(
       tool,
       startInYoloMode: startInYoloMode,
@@ -523,7 +519,7 @@ String replaceDefaultAgentExecutable(
       .firstMatch(command.substring(offset));
   if (token == null || executable == tool.commandName) return command;
   return command.substring(0, offset) +
-      _quoteShellArgument(executable) +
+      shellEscapePosixArg(executable) +
       command.substring(offset + token.end);
 }
 
@@ -943,7 +939,7 @@ String buildAgentResumeCommand(
       ? powerShellSingleQuote
       : windows
       ? _quoteWindowsShellArgument
-      : _quoteShellArgument;
+      : shellEscapePosixArg;
   final commandParts = <String>[
     if (!usesWindowsPowerShellWrapper)
       ..._buildAgentToolEnvironmentAssignments(
@@ -957,7 +953,7 @@ String buildAgentResumeCommand(
     else if (windows)
       _formatWindowsExecutableToken(effectiveExecutable)
     else
-      _quoteShellArgument(effectiveExecutable),
+      shellEscapePosixArg(effectiveExecutable),
     ...buildAgentGlobalLaunchArguments(
       tool,
       startInYoloMode: startInYoloMode,
@@ -1045,7 +1041,7 @@ String? _stripArgumentPatterns(
 String _quoteTmuxFlagToken(String value) =>
     _unquotedTmuxFlagTokenPattern.hasMatch(value)
     ? value
-    : _quoteShellArgument(value);
+    : shellEscapePosixArg(value);
 
 String _quoteShellPath(String value) {
   if (value == '~') {
@@ -1058,10 +1054,8 @@ String _quoteShellPath(String value) {
     }
     return '"\$HOME/${_escapeForDoubleQuotedShellContent(relativePath)}"';
   }
-  return _quoteShellArgument(value);
+  return shellEscapePosixArg(value);
 }
-
-String _quoteShellArgument(String value) => shellEscapePosixArg(value);
 
 String _normalizeWindowsExecutablePath(String value) =>
     RegExp('^[A-Za-z]:/').hasMatch(value) || value.startsWith('//')

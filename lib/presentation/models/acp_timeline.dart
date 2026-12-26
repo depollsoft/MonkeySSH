@@ -231,7 +231,6 @@ final class AcpThoughtEntry extends AcpTimelineEntry {
     required this.markdown,
     super.parentToolCallId,
     this.status = AcpStreamStatus.complete,
-    this.title,
     this.startedAt,
   });
 
@@ -244,16 +243,12 @@ final class AcpThoughtEntry extends AcpTimelineEntry {
   /// Whether the thought is still streaming.
   final AcpStreamStatus status;
 
-  /// Optional short label for the thought group (e.g. `Planning`).
-  final String? title;
-
   @override
   List<Object?> get props => [
     id,
     parentToolCallId,
     markdown,
     status,
-    title,
     startedAt,
   ];
 }
@@ -963,7 +958,6 @@ class AcpDiff extends Equatable {
     this.oldText,
     this.newText,
     this.changes = const <AcpDiffChange>[],
-    this.patchFormat,
   }) : _unifiedDiff = unifiedDiff,
        _computeUnifiedDiff = null,
        _computeLineCounts = null;
@@ -980,7 +974,6 @@ class AcpDiff extends Equatable {
     this.oldText,
     this.newText,
     this.changes = const <AcpDiffChange>[],
-    this.patchFormat,
   }) : _unifiedDiff = null,
        _computeUnifiedDiff = computeUnifiedDiff,
        _computeLineCounts = computeLineCounts;
@@ -1019,9 +1012,6 @@ class AcpDiff extends Equatable {
   /// Structured file-level changes (ACP v2), empty for v1 diffs.
   final List<AcpDiffChange> changes;
 
-  /// Optional patch format discriminator (for example `git_patch`).
-  final String? patchFormat;
-
   /// Whether this diff carries textual patch lines (or computes them lazily).
   bool get hasPatch =>
       _computeUnifiedDiff != null ||
@@ -1033,8 +1023,8 @@ class AcpDiff extends Equatable {
 
   @override
   List<Object?> get props => _unifiedDiff != null
-      ? [path, _unifiedDiff, oldText, newText, changes, patchFormat]
-      : [path, oldText, newText, changes, patchFormat];
+      ? [path, _unifiedDiff, oldText, newText, changes]
+      : [path, oldText, newText, changes];
 }
 
 /// Presentation snapshot of an ACP v2 agent-owned display terminal attached
@@ -1117,7 +1107,6 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
     this.signal,
     this.exited = false,
     this.interrupted = false,
-    this.isLiveOutput = false,
     this.outputTruncated = false,
     this.runsInBackground = false,
     this.outputPath,
@@ -1157,9 +1146,6 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
 
   /// Whether the command was interrupted.
   final bool interrupted;
-
-  /// Whether output is actively streaming.
-  final bool isLiveOutput;
 
   /// Whether earlier output was dropped to stay within memory limits.
   final bool outputTruncated;
@@ -1235,7 +1221,6 @@ final class AcpCommandToolPresentation extends AcpToolPresentation {
     signal,
     exited,
     interrupted,
-    isLiveOutput,
     outputTruncated,
     runsInBackground,
     outputPath,
@@ -1560,7 +1545,6 @@ class AcpToolCall extends Equatable {
     this.subject,
     this.reason,
     this.startedAt,
-    this.updatedAt,
     this.completedAt,
     this.isStreaming = false,
     this.backgroundStatusLabel,
@@ -1622,9 +1606,6 @@ class AcpToolCall extends Equatable {
   /// replayed history without live timing.
   final DateTime? startedAt;
 
-  /// When this tool call last received a live update, or `null` for replay.
-  final DateTime? updatedAt;
-
   /// When this tool call reached a terminal status live, or `null` while active
   /// or for replayed history.
   final DateTime? completedAt;
@@ -1642,11 +1623,6 @@ class AcpToolCall extends Equatable {
   /// Optional live background status label shown on the card while the tool's
   /// detached work continues (e.g. `watching`, `scheduled`, `in background`).
   final String? backgroundStatusLabel;
-
-  /// Elapsed duration when both [startedAt] and [completedAt] are known.
-  Duration? get duration => startedAt != null && completedAt != null
-      ? completedAt!.difference(startedAt!)
-      : null;
 
   /// File locations touched by the tool call.
   final List<AcpToolLocation> locations;
@@ -1695,7 +1671,6 @@ class AcpToolCall extends Equatable {
     subject,
     reason,
     startedAt,
-    updatedAt,
     completedAt,
     isStreaming,
     backgroundStatusLabel,

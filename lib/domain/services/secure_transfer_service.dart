@@ -828,12 +828,9 @@ class SecureTransferService {
     final idMapping = <int, int>{};
     while (pending.isNotEmpty) {
       var progress = false;
-      final pendingIds = pending.keys.toList(growable: false);
-      for (final oldId in pendingIds) {
-        final item = pending[oldId];
-        if (item == null) {
-          continue;
-        }
+      for (final MapEntry(key: oldId, value: item) in pending.entries.toList(
+        growable: false,
+      )) {
         final parentOldId = _optionalInt(item['parentId']);
         if (parentOldId != null && !idMapping.containsKey(parentOldId)) {
           continue;
@@ -1539,9 +1536,6 @@ class SecureTransferService {
   }
 
   DateTime? _optionalDateTime(Object? value) {
-    if (value is DateTime) {
-      return value;
-    }
     if (value is num) {
       return _dateTimeFromMillisecondsSinceEpoch(value.toInt());
     }
@@ -1571,15 +1565,9 @@ class SecureTransferService {
 
   String _normalizedImportedKnownHostFingerprint(Map<String, dynamic> item) {
     final hostKey = _normalizedImportedKnownHostHostKey(item);
-    if (hostKey.isNotEmpty) {
-      try {
-        final hostKeyBytes = base64.decode(hostKey);
-        return formatSshHostKeyFingerprint(hostKeyBytes);
-      } on FormatException {
-        return _requiredString(item, 'fingerprint');
-      }
-    }
-    return _requiredString(item, 'fingerprint');
+    return hostKey.isEmpty
+        ? _requiredString(item, 'fingerprint')
+        : formatSshHostKeyFingerprint(base64.decode(hostKey));
   }
 
   String _normalizedImportedKnownHostHostKey(Map<String, dynamic> item) {
@@ -1631,11 +1619,6 @@ class SecureTransferService {
       );
     }
 
-    final fallbackHostKey =
-        preferImported ||
-            _tryDecodeKnownHostKey(existingKnownHost.hostKey) == null
-        ? ''
-        : existingKnownHost.hostKey;
     final mergedFingerprint = _preferKnownHostFingerprint(
       existingKnownHost.fingerprint,
       importedKnownHost.fingerprint,
@@ -1643,13 +1626,12 @@ class SecureTransferService {
     );
     final mergedKeyType = canonicalizeSshHostKeyType(
       preferImported ? importedKnownHost.keyType : existingKnownHost.keyType,
-      encodedHostKey: fallbackHostKey.isEmpty ? null : fallbackHostKey,
     );
 
     return KnownHostsCompanion(
       keyType: Value(mergedKeyType),
       fingerprint: Value(mergedFingerprint),
-      hostKey: Value(fallbackHostKey),
+      hostKey: const Value(''),
       firstSeen: Value(mergedFirstSeen),
       lastSeen: Value(mergedLastSeen),
     );

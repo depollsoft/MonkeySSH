@@ -25,7 +25,7 @@ final remoteAdbCommandRunnerProvider = Provider<RemoteAdbCommandRunner>(
 );
 
 /// Registry for device-debug controllers scoped to active SSH sessions.
-final deviceDebugSessionServiceProvider = Provider<DeviceDebugSessionRegistry>((
+final deviceDebugSessionServiceProvider = Provider<DeviceDebugSessionService>((
   ref,
 ) {
   final service = DeviceDebugSessionService(
@@ -42,9 +42,6 @@ final deviceDebugSessionServiceProvider = Provider<DeviceDebugSessionRegistry>((
 /// never see the terminal action.
 final deviceDebugSupportedProvider = FutureProvider<bool>((ref) async {
   final platform = ref.watch(androidDeviceDebugPlatformProvider);
-  if (!platform.supported) {
-    return false;
-  }
   return platform.isWirelessDebuggingSupported();
 });
 
@@ -61,11 +58,7 @@ enum AndroidAdbServiceKind {
 @immutable
 class AndroidAdbEndpoint {
   /// Creates a discovered endpoint.
-  const AndroidAdbEndpoint({
-    required this.serviceName,
-    required this.host,
-    required this.port,
-  });
+  const AndroidAdbEndpoint({required this.host, required this.port});
 
   /// Creates an endpoint from a platform-channel value.
   @visibleForTesting
@@ -73,23 +66,17 @@ class AndroidAdbEndpoint {
     if (value is! Map<Object?, Object?>) {
       throw const FormatException('ADB endpoint was not a map');
     }
-    final serviceName = value['serviceName'];
     final host = value['host'];
     final port = value['port'];
-    if (serviceName is! String ||
-        serviceName.isEmpty ||
-        host is! String ||
+    if (host is! String ||
         host.isEmpty ||
         port is! int ||
         port < 1 ||
         port > 65535) {
       throw const FormatException('ADB endpoint fields were invalid');
     }
-    return AndroidAdbEndpoint(serviceName: serviceName, host: host, port: port);
+    return AndroidAdbEndpoint(host: host, port: port);
   }
-
-  /// mDNS service instance name.
-  final String serviceName;
 
   /// Device-local address resolved from mDNS.
   final String host;
@@ -100,9 +87,6 @@ class AndroidAdbEndpoint {
 
 /// Platform boundary for Android Wireless ADB discovery and settings.
 abstract interface class AndroidDeviceDebugPlatform {
-  /// Whether Android device debugging is available on this platform.
-  bool get supported;
-
   /// Whether this Android version supports secure Wireless debugging.
   Future<bool> isWirelessDebuggingSupported();
 
@@ -110,10 +94,7 @@ abstract interface class AndroidDeviceDebugPlatform {
   ///
   /// Returns `false` when notifications are disabled, since the prompt is the
   /// only way to type the code without pausing Android's pairing screen.
-  Future<bool> showPairingCodePrompt({
-    required String status,
-    bool busy = false,
-  });
+  Future<bool> showPairingCodePrompt({required String status});
 
   /// Removes the pairing-code notification.
   Future<void> hidePairingCodePrompt();
@@ -170,17 +151,13 @@ class MethodChannelAndroidDeviceDebugPlatform
   }
 
   @override
-  Future<bool> showPairingCodePrompt({
-    required String status,
-    bool busy = false,
-  }) async {
+  Future<bool> showPairingCodePrompt({required String status}) async {
     if (!supported) {
       return false;
     }
     try {
       return await _channel.invokeMethod<bool>('showPairingCodePrompt', {
             'status': status,
-            'busy': busy,
           }) ??
           false;
     } on PlatformException {
@@ -235,7 +212,7 @@ class MethodChannelAndroidDeviceDebugPlatform
     }
   }
 
-  @override
+  /// Whether Android device debugging is available on this platform.
   bool get supported =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
@@ -846,7 +823,6 @@ class SshRemoteAdbCommandRunner implements RemoteAdbCommandRunner {
     SshSession session,
     String command, {
     String? input,
-    SshExecPriority priority = SshExecPriority.normal,
   }) => session.runQueuedExec(() async {
     SSHSession? execSession;
     try {
@@ -910,7 +886,7 @@ class SshRemoteAdbCommandRunner implements RemoteAdbCommandRunner {
     } finally {
       execSession?.close();
     }
-  }, priority: priority);
+  });
 
   Future<String> _collectOutput(Stream<Uint8List> stream) async {
     final output = StringBuffer();
@@ -931,13 +907,7 @@ class SshRemoteAdbCommandRunner implements RemoteAdbCommandRunner {
 }
 
 /// Registry that keeps one controller alive for each connected SSH session.
-abstract interface class DeviceDebugSessionRegistry {
-  /// Returns the controller owned by [session].
-  DeviceDebugSessionController controllerFor(SshSession session);
-}
-
-/// Default implementation of [DeviceDebugSessionRegistry].
-class DeviceDebugSessionService implements DeviceDebugSessionRegistry {
+class DeviceDebugSessionService {
   /// Creates a device-debug session registry.
   DeviceDebugSessionService({
     required AndroidDeviceDebugPlatform platform,
@@ -949,7 +919,7 @@ class DeviceDebugSessionService implements DeviceDebugSessionRegistry {
   final RemoteAdbCommandRunner _remoteRunner;
   final Map<int, DeviceDebugSessionController> _controllers = {};
 
-  @override
+  /// Returns the controller owned by [session].
   DeviceDebugSessionController controllerFor(SshSession session) {
     final existing = _controllers[session.connectionId];
     if (existing != null) {
@@ -1375,18 +1345,12 @@ class DeviceDebugSessionController extends ChangeNotifier {
     required int generation,
     required bool canRequestPairing,
   }) async {
-    if (!_owns(generation)) {
-      return;
-    }
     _setState(
       const DeviceDebugState(
         phase: DeviceDebugPhase.connecting,
         message: 'Opening a private ADB tunnel on the SSH host…',
       ),
     );
-    if (!_owns(generation)) {
-      return;
-    }
     await _session.stopForward(_connectTunnelId);
     if (!_owns(generation)) {
       return;
@@ -1406,10 +1370,6 @@ class DeviceDebugSessionController extends ChangeNotifier {
         message: 'Connecting remote ADB to this Android device…',
       ),
     );
-    if (!_owns(generation)) {
-      await _stopTunnelQuietly(_connectTunnelId);
-      return;
-    }
     late final RemoteAdbCommandResult result;
     try {
       result = await _remoteRunner.connect(_session, address: remoteSerial);

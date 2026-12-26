@@ -464,15 +464,6 @@ const _AcpToolImageState _emptyToolImageState = (
 
 int _clampToolImageCount(int count) => count > 2 ? 2 : count;
 
-_AcpToolImageState _toolImageStateFromResults(
-  AcpToolImageResults results,
-) => switch (results) {
-  AcpToolImageResults.none => _emptyToolImageState,
-  AcpToolImageResults.single => (embedded: 1, links: 0, restricted: false),
-  AcpToolImageResults.multiple => (embedded: 2, links: 0, restricted: false),
-  AcpToolImageResults.restricted => (embedded: 0, links: 0, restricted: true),
-};
-
 _AcpToolImageState _appendToolImageState(
   _AcpToolImageState current,
   AcpToolContent item,
@@ -596,7 +587,6 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     AcpToolStatus? status,
     List<AcpToolContent> content = const <AcpToolContent>[],
     bool hasWholeContent = false,
-    AcpToolImageResults? imageResults,
     List<AcpToolLocation> locations = const <AcpToolLocation>[],
     Object? rawInput,
     Object? rawOutput,
@@ -625,9 +615,7 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
     status: status,
     content: content,
     hasWholeContent: hasWholeContent,
-    imageState: imageResults == null
-        ? _toolImageStateFromContent(content)
-        : _toolImageStateFromResults(imageResults),
+    imageState: _toolImageStateFromContent(content),
     locations: locations,
     rawInput: rawInput,
     rawOutput: rawOutput,
@@ -784,12 +772,6 @@ final class AcpToolCallEntry extends AcpTimelineEntry {
 
   /// Signal reported by `_meta.terminal_exit`.
   final String? streamedTerminalSignal;
-
-  /// Whether this entry has live streaming output (either accumulated via
-  /// `_meta.terminal_output` or bound to a client-managed terminal).
-  bool get hasLiveOutput =>
-      (streamedTerminalOutput?.isNotEmpty ?? false) ||
-      content.any((item) => item is AcpToolTerminal);
 
   /// Whether this entry was synthesized from an uncorrelated
   /// `monkeyssh/mcp_ui/tool_event` notification.
@@ -2520,11 +2502,6 @@ class AcpTimelineBuilder {
 
   /// Latest `title` and `description` seen for each announced child session.
   Map<String, AcpChildLabel> get childLabels => Map.unmodifiable(_childLabels);
-
-  /// Latest runtime identity (`agent`, `providerId`, `model`) seen for each
-  /// announced child session.
-  Map<String, AcpChildRuntime> get childRuntimes =>
-      Map.unmodifiable(_childRuntimes);
 
   /// Whether any transcript entries have been collected.
   bool get isEmpty => _entries.isEmpty;
@@ -4842,32 +4819,28 @@ class AcpTimelineBuilder {
       return true;
     }
 
-    if (remoteMessageId.isNotEmpty) {
-      for (final MapEntry(:key, :value) in _promptEchoes.entries) {
-        if (value.remoteId != remoteMessageId) continue;
-        if (!blocksMatch(value)) return false;
-        _finishConsumedPromptEchoUpsert(key, remoteMessageId);
-        return true;
-      }
+    for (final MapEntry(:key, :value) in _promptEchoes.entries) {
+      if (value.remoteId != remoteMessageId) continue;
+      if (!blocksMatch(value)) return false;
+      _finishConsumedPromptEchoUpsert(key, remoteMessageId);
+      return true;
+    }
 
-      for (final MapEntry(:key, :value) in _ambiguousEchoes.entries) {
-        if (value.remoteId != remoteMessageId) continue;
-        final pending = _promptEchoes[key];
-        if (pending == null || !blocksMatch(pending)) continue;
-        _finishConsumedPromptEchoUpsert(
-          key,
-          remoteMessageId,
-          clearsAmbiguousStream: true,
-        );
-        return true;
-      }
+    for (final MapEntry(:key, :value) in _ambiguousEchoes.entries) {
+      if (value.remoteId != remoteMessageId) continue;
+      final pending = _promptEchoes[key];
+      if (pending == null || !blocksMatch(pending)) continue;
+      _finishConsumedPromptEchoUpsert(
+        key,
+        remoteMessageId,
+        clearsAmbiguousStream: true,
+      );
+      return true;
     }
 
     final eligible = <String>[];
     for (final MapEntry(:key, :value) in _promptEchoes.entries) {
-      if (value.remoteId != null &&
-          remoteMessageId.isNotEmpty &&
-          value.remoteId != remoteMessageId) {
+      if (value.remoteId != null && value.remoteId != remoteMessageId) {
         continue;
       }
       if (!blocksMatch(value)) continue;
@@ -4875,33 +4848,19 @@ class AcpTimelineBuilder {
     }
     if (eligible.isEmpty) return false;
 
-    String? chosen;
-    if (_ambiguousEchoes.isNotEmpty &&
-        remoteMessageId.isNotEmpty &&
-        _ambiguousEchoes.values.any(
-          (echo) => echo.remoteId != null && echo.remoteId != remoteMessageId,
-        )) {
-      for (final id in eligible) {
-        if (!_ambiguousEchoes.containsKey(id)) {
-          chosen = id;
-          break;
-        }
-      }
-      if (chosen == null) {
-        final firstAmbiguous = _ambiguousEchoes.keys.first;
-        for (final id in eligible) {
-          if (id != firstAmbiguous) {
-            chosen = id;
-            break;
-          }
-        }
-        if (chosen == null && _ambiguousEchoes.length > 1) {
-          chosen = eligible.first;
-        }
-        if (chosen == null) return false;
-      }
+    var chosen = eligible.first;
+    if (_ambiguousEchoes.values.any(
+      (echo) => echo.remoteId != null && echo.remoteId != remoteMessageId,
+    )) {
+      final firstAmbiguous = _ambiguousEchoes.keys.first;
+      final other =
+          eligible.firstWhereOrNull(
+            (id) => !_ambiguousEchoes.containsKey(id),
+          ) ??
+          eligible.firstWhereOrNull((id) => id != firstAmbiguous);
+      if (other == null && _ambiguousEchoes.length == 1) return false;
+      chosen = other ?? chosen;
     }
-    chosen ??= eligible.first;
     _finishConsumedPromptEchoUpsert(chosen, remoteMessageId);
     return true;
   }
@@ -4917,10 +4876,7 @@ class AcpTimelineBuilder {
       _ambiguousEchoes.clear();
     } else if (_ambiguousEchoes.containsKey(localMessageId)) {
       final removed = _ambiguousEchoes.remove(localMessageId)!;
-      final effectiveRemoteId =
-          remoteIdForAmbiguous ??
-          (remoteMessageId.isNotEmpty ? remoteMessageId : null);
-      if (effectiveRemoteId != null && removed.remoteId == effectiveRemoteId) {
+      if (removed.remoteId == (remoteIdForAmbiguous ?? remoteMessageId)) {
         _ambiguousEchoes.clear();
       } else if (_ambiguousEchoes.length == 1) {
         _commitEcho(_ambiguousEchoes.entries.single);

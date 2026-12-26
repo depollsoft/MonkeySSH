@@ -1089,10 +1089,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
       _registrations = null;
       if (deviceId != null) {
         // Every saved host's registration for this device goes.
-        final reached = await _unregisterFromLiveHosts(
-          hostIds: null,
-          entryFor: (_) => deviceId,
-        );
+        final reached = await _unregisterFromLiveHosts(deviceId);
         for (final hostId in _registeredHostIds.difference(reached)) {
           _pendingUnregister
               .putIfAbsent(hostId, () => <String>{})
@@ -1214,10 +1211,7 @@ class PushNotificationController extends Notifier<PushNotificationState> {
             hostId: hostId,
           ),
         );
-        final reached = await _unregisterFromLiveHosts(
-          hostIds: {hostId},
-          entryFor: (_) => entry,
-        );
+        final reached = await _unregisterFromLiveHosts(entry, hostId: hostId);
         if (!reached.contains(hostId) && _registeredHostIds.contains(hostId)) {
           _pendingUnregister.putIfAbsent(hostId, () => <String>{}).add(entry);
         }
@@ -1256,16 +1250,13 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     };
   }
 
-  Future<Set<int>> _unregisterFromLiveHosts({
-    required Set<int>? hostIds,
-    required String Function(PushHostLink link) entryFor,
-  }) async {
+  Future<Set<int>> _unregisterFromLiveHosts(String entry, {int? hostId}) async {
     final reached = <int>{};
     for (final link in _links()) {
-      if (hostIds != null && !hostIds.contains(link.hostId)) continue;
+      if (hostId != null && link.hostId != hostId) continue;
       try {
         final result = await link
-            .send(_unregisterCommand(entryFor(link)))
+            .send(_unregisterCommand(entry))
             .timeout(const Duration(seconds: 8));
         // A helper that refused it may share the machine with a newer one
         // that holds the registration, so only a removal counts.
@@ -1283,10 +1274,6 @@ class PushNotificationController extends Notifier<PushNotificationState> {
     }
     return reached;
   }
-
-  /// Sends a test and reports only its outcome.
-  Future<PushTestOutcome> sendTest() async =>
-      (await sendTestWithResult()).outcome;
 
   /// Selects the actual registration after sync, including after a single
   /// not_registered retry. Never move a retry to a different saved host.

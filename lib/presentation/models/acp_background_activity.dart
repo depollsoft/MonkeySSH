@@ -3,11 +3,6 @@ import '../../domain/models/acp_session_state.dart';
 import '../../domain/models/acp_timeline.dart' show acpChildGroup;
 import 'acp_ongoing_activity.dart';
 
-/// Whether the tool call [scopedToolId] is background work shown as its own
-/// activity row rather than as a running tool.
-bool acpIsBackgroundActivity(AcpSessionState session, String scopedToolId) =>
-    session.backgroundWork.containsToolCall(scopedToolId);
-
 /// Activity rows for the background commands, monitors/watches, workflows, and
 /// scheduled wakeups confirmed on the current connection. [targets] holds the
 /// transcript rows still retained, keyed by scoped tool call id.

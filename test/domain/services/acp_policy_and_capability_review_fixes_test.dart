@@ -291,7 +291,6 @@ void main() {
           locations: [AcpToolLocation(path: '/workspace/c.dart')],
         ),
       );
-      expect(tracker.trackedSessionCount, 2);
       // s1 stayed hot, s2 was evicted -> fail-closed.
       expect(tracker.lookup('s1', 'c1')?.pathsUnknown, isFalse);
       expect(tracker.lookup('s2', 'c2')?.pathsUnknown, isTrue);
@@ -555,10 +554,7 @@ void main() {
           '/C:/other/secret.txt': '/C:/other/secret.txt',
         },
       );
-      final fs = AcpSftpRemoteFileSystem(
-        () async => sftp,
-        remoteIsWindows: true,
-      );
+      final fs = AcpSftpRemoteFileSystem(() async => sftp);
       final transport = _DirectTransport();
       final client = AcpClient(AcpJsonRpcConnection(transport: transport));
       final registry = AcpPendingRequestRegistry();
@@ -720,7 +716,6 @@ void main() {
               terminalExecutor: null,
               allowedRoots: const ['/workspace'],
               registry: registry,
-              permissionPolicy: AcpPermissionPolicy.ask,
             )
             ..sharesBridge = (() => true)
             ..hasChatFor = ((_) => chatOpen)

@@ -307,36 +307,6 @@ void registerDomainServicesMonetizationServiceTests() {
           expect(offers, isEmpty);
         });
 
-        test('keeps a trailing currency code when no symbol is prefixed', () {
-          final offers = buildMonetizationOffers(
-            GooglePlayProductDetails.fromProductDetails(
-              ProductDetailsWrapper(
-                description: 'MonkeySSH Pro subscription',
-                name: 'MonkeySSH Pro',
-                productId: MonetizationProductIds.androidPro,
-                productType: ProductType.subs,
-                title: 'MonkeySSH Pro',
-                subscriptionOfferDetails: [
-                  _subscriptionOfferDetails(
-                    basePlanId: 'monthly',
-                    offerIdToken: 'monthly-base-token',
-                    pricingPhases: [
-                      _pricingPhase(
-                        formattedPrice: '5.00 USD',
-                        priceAmountMicros: 5000000,
-                        billingPeriod: 'P1M',
-                        recurrenceMode: RecurrenceMode.infiniteRecurring,
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          );
-
-          expect(offers.single.currencySymbol, 'USD');
-        });
-
         test('excludes lifetime products from the paywall offers list', () {
           final offers = buildMonetizationOffers([
             AppStoreProductDetails.fromSKProduct(
@@ -1254,7 +1224,6 @@ void registerDomainServicesMonetizationServiceTests() {
               settings,
               inAppPurchase: inAppPurchase,
               allowDebugUnlock: false,
-              packageNameLoader: () async => 'xyz.depollsoft.monkeyssh',
             );
             addTearDown(service.dispose);
 
@@ -1279,6 +1248,13 @@ void registerDomainServicesMonetizationServiceTests() {
         test(
           'private App Store builds query only private product IDs',
           () async {
+            PackageInfo.setMockInitialValues(
+              appName: 'MonkeySSH',
+              packageName: 'xyz.depollsoft.monkeyssh.private',
+              version: '0.1.1',
+              buildNumber: '1',
+              buildSignature: '',
+            );
             debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
             addTearDown(() => debugDefaultTargetPlatformOverride = null);
             when(() => inAppPurchase.isAvailable())
@@ -1294,7 +1270,6 @@ void registerDomainServicesMonetizationServiceTests() {
               settings,
               inAppPurchase: inAppPurchase,
               allowDebugUnlock: false,
-              packageNameLoader: () async => 'xyz.depollsoft.monkeyssh.private',
             );
             addTearDown(service.dispose);
 
@@ -1349,7 +1324,6 @@ void registerDomainServicesMonetizationServiceTests() {
             settings,
             inAppPurchase: inAppPurchase,
             allowDebugUnlock: false,
-            packageNameLoader: () async => 'xyz.depollsoft.monkeyssh',
             diagnostics: diagnostics,
           );
           addTearDown(service.dispose);

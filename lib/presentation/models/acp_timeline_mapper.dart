@@ -145,7 +145,6 @@ class AcpTimelineMapperCache {
   }
 }
 
-/// Builds a bounded plain-text preview for Hosts/Connections cards.
 final _previewMarkdownImagePattern = RegExp(r'!\[[^\]]*\]\([^)]+\)');
 final _previewWhitespacePattern = RegExp(r'\s+');
 
@@ -334,7 +333,6 @@ List<AcpTimelineEntry> mapAcpSessionTimeline(d.AcpSessionState state) {
               id: id,
               parts: parts,
               parentToolCallId: entry.parentToolCallId,
-              queued: entry.queued,
               localMessageId: entry.isLocalPrompt ? entry.messageId : null,
               startedAt: entry.startedAt,
             ),
@@ -1854,7 +1852,6 @@ List<AcpTimelineEntry> _nestSubagentEntries(
 }
 
 /// Returns the [d.AcpTimelineEntry.order] of the message that should render as
-
 /// still-streaming, or `null` when nothing is streaming.
 int? _streamingTailOrder(
   d.AcpSessionState state,
@@ -1888,10 +1885,7 @@ AcpTimelineEntry? _mapMessage(
   switch (entry.role) {
     case d.AcpMessageRole.user:
       if (_mapHandoffMessage(entry) case final reported?) return reported;
-      final handoffPrompt = entry.queued
-          ? null
-          : parseAcpHandoffContextBlocks(entry.content);
-      final parts = _mapPromptParts(handoffPrompt?.userBlocks ?? entry.content);
+      final parts = _mapPromptParts(entry.content);
       if (parts.isEmpty) {
         return null;
       }
@@ -2214,7 +2208,7 @@ AcpToolCallEntry _mapToolCall(
             AcpDiff.lazy(
               path: content.path,
               computeUnifiedDiff: () =>
-                  _sharedUnifiedDiffs[content] ??= _buildUnifiedDiff(
+                  _sharedUnifiedDiffs[content] ??= buildAcpUnifiedDiff(
                     path: content.path,
                     oldText: content.oldText,
                     newText: content.newText,
@@ -2451,7 +2445,6 @@ AcpToolCallEntry _mapToolCall(
       kind: mappedKind,
       toolName: resolvedName,
       locations: mappedLocations,
-      buildUnifiedDiff: _buildUnifiedDiff,
     );
     if (synthesized.isNotEmpty) diffs.addAll(synthesized);
   }
@@ -2520,7 +2513,6 @@ AcpToolCallEntry _mapToolCall(
       subject: subject,
       reason: extractedReason.reason,
       startedAt: entry.startedAt,
-      updatedAt: entry.updatedAt,
       // A background command's call completes when it detaches; it ends at
       // its terminal exit, the call's last update. Live watches and scheduled
       // waits likewise stay open until they end or expire.
@@ -3082,7 +3074,6 @@ List<AcpDiff> _mapV2ToolDiff(d.AcpToolDiff diff) {
   }
 
   final boundedPatch = _bound(patchText, kAcpMapperMaxDiffSourceChars * 2);
-  final patchFormat = rawPatch.format;
 
   // Bare `@@ ` hunk-only patch without `diff --git` or `---`/`+++` headers:
   // synthesize absolute-path headers from `changes[0]` without `a/`/`b/`.
@@ -3112,12 +3103,7 @@ List<AcpDiff> _mapV2ToolDiff(d.AcpToolDiff diff) {
     final newHeader = primary?.operation == 'delete' ? '/dev/null' : targetPath;
     final normalized = '--- $oldHeader\n+++ $newHeader\n$boundedPatch';
     return <AcpDiff>[
-      AcpDiff(
-        path: targetPath,
-        unifiedDiff: normalized,
-        changes: changes,
-        patchFormat: patchFormat,
-      ),
+      AcpDiff(path: targetPath, unifiedDiff: normalized, changes: changes),
     ];
   }
 
@@ -3130,12 +3116,7 @@ List<AcpDiff> _mapV2ToolDiff(d.AcpToolDiff diff) {
           ? changes.first.path
           : (extractedPath ?? fallbackPath);
       return <AcpDiff>[
-        AcpDiff(
-          path: resolvedPath,
-          unifiedDiff: section,
-          changes: changes,
-          patchFormat: patchFormat,
-        ),
+        AcpDiff(path: resolvedPath, unifiedDiff: section, changes: changes),
       ];
     }
     final matched = <AcpDiffChange>[];
@@ -3158,7 +3139,6 @@ List<AcpDiff> _mapV2ToolDiff(d.AcpToolDiff diff) {
         changes: List<AcpDiffChange>.unmodifiable(
           matched.isNotEmpty ? matched : changes,
         ),
-        patchFormat: patchFormat,
       ),
       if (matched.isNotEmpty && unmatched.isNotEmpty)
         AcpDiff(
@@ -3194,7 +3174,6 @@ List<AcpDiff> _mapV2ToolDiff(d.AcpToolDiff diff) {
         path: resolvedPath,
         unifiedDiff: section,
         changes: List<AcpDiffChange>.unmodifiable(sectionChanges),
-        patchFormat: patchFormat,
       ),
     );
   }
@@ -3815,7 +3794,8 @@ int? _myersEditDistance(List<String> oldLines, List<String> newLines) {
   return null;
 }
 
-String _buildUnifiedDiff({
+/// Builds a bounded unified diff from the texts before and after an edit.
+String buildAcpUnifiedDiff({
   required String path,
   required String newText,
   String? oldText,

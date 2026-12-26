@@ -51,10 +51,10 @@ class AgentUsageRings {
 /// support provider-scoped usage rings or when the active provider is unknown.
 String? usageModelProviderForSession(AcpSessionState? session) {
   if (session == null) return null;
-  final descriptor = agentDescriptorForAcpProviderId(session.key.providerId);
-  if (descriptor == null || !descriptor.usage.supportsModelProvider) {
-    return null;
-  }
+  final strategy = agentDescriptorForAcpProviderId(session.key.providerId)
+      ?.usage
+      .ringStrategy;
+  if (strategy is! MultiProviderScopedRingStrategy) return null;
   final option = session.configOptions
       .whereType<AcpSelectConfigOption>()
       .where((option) => option.category?.toLowerCase() == 'model')
@@ -64,21 +64,7 @@ String? usageModelProviderForSession(AcpSessionState? session) {
   final separator = model.indexOf('/');
   if (separator <= 0 || separator == model.length - 1) return null;
   final provider = model.substring(0, separator);
-  return switch (descriptor.usage.ringStrategy) {
-    MultiProviderScopedRingStrategy(:final providerLabels) =>
-      providerLabels.containsKey(provider) ? provider : null,
-    _ => provider,
-  };
-}
-
-/// Reads Pi's live provider-qualified model selection, never a saved default.
-String? piUsageModelProvider(AcpSessionState? session) {
-  if (session == null ||
-      session.key.providerId !=
-          agentDescriptorFor(AgentLaunchTool.pi).identity.acpProviderId) {
-    return null;
-  }
-  return usageModelProviderForSession(session);
+  return strategy.providerLabels.containsKey(provider) ? provider : null;
 }
 
 /// Agents with numerical quota readers, including multi-provider agents with a
@@ -157,14 +143,8 @@ bool isAgentUsageRingWindow(
 }
 
 /// Hard display-age limit, independent of how long an SSH request is queued.
-Duration agentUsageSnapshotMaxAge(AgentLaunchTool tool) {
-  final refreshGrace =
-      agentDescriptorFor(tool).usage.refreshInterval +
-      const Duration(minutes: 1);
-  return refreshGrace > const Duration(minutes: 5)
-      ? refreshGrace
-      : const Duration(minutes: 5);
-}
+Duration agentUsageSnapshotMaxAge(AgentLaunchTool tool) =>
+    agentDescriptorFor(tool).usage.refreshInterval + const Duration(minutes: 1);
 
 /// Projects the same reported numerical allowances used by Agent Management.
 /// Account-window agents do not substitute scoped model limits for account-wide

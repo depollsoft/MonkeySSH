@@ -279,17 +279,6 @@ class MonkeyMuxWindowLayoutController {
   /// Highest accepted structural order revision for the current daemon.
   int? get confirmedOrderRevision => _confirmedOrderRevision;
 
-  /// Highest accepted state revision (structural + active/metadata) for the
-  /// current daemon.
-  int? get confirmedStateRevision => _confirmedStateRevision;
-
-  /// Whether any optimistic layout intent is awaiting server settlement.
-  bool get hasPendingIntents => _pendingOps.isNotEmpty;
-
-  /// Whether revision-based stale-frame filtering is active.
-  bool get hasRevisionTracking =>
-      _confirmedOrderRevision != null || _confirmedStateRevision != null;
-
   /// Accepts or rejects a frame from [serverId] opened at [connectionEpoch].
   ///
   /// Transitions cleanly to a newer daemon incarnation while rejecting late
@@ -353,10 +342,7 @@ class MonkeyMuxWindowLayoutController {
 
   /// Resets revision state for a freshly connected or restarted daemon that
   /// does not report a `serverId`.
-  void resetForNewIncarnation({
-    int? connectionEpoch,
-    bool clearPending = false,
-  }) {
+  void resetForNewIncarnation({int? connectionEpoch}) {
     if (connectionEpoch != null && connectionEpoch > _activeServerEpoch) {
       _activeServerEpoch = connectionEpoch;
     }
@@ -364,10 +350,6 @@ class MonkeyMuxWindowLayoutController {
     _confirmedStateRevision = null;
     _retiredRequestIds.clear();
     _retiredRequestIdSet.clear();
-    if (clearPending) {
-      _pendingOps.clear();
-      _recomputeDisplayed();
-    }
   }
 
   /// Clears all cached layout state when a session or server runtime resets.

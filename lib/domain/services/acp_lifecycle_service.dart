@@ -238,7 +238,7 @@ class AcpLifecycleService {
     ]);
   }
 
-  Future<bool> _detachSafely(
+  Future<void> _detachSafely(
     AcpSessionKey key, {
     required AcpDetachReason reason,
   }) async {
@@ -249,7 +249,6 @@ class AcpLifecycleService {
         'auto_detached',
         fields: {'hostId': key.hostId, 'reason': _diagnosticsReason(reason)},
       );
-      return true;
     } on Object catch (error) {
       _diagnostics.warning(
         'acp.lifecycle',
@@ -260,7 +259,6 @@ class AcpLifecycleService {
           'errorType': error.runtimeType,
         },
       );
-      return false;
     }
   }
 
