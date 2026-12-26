@@ -2,37 +2,25 @@
 
 import 'dart:async';
 
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/app/theme.dart';
-import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
-import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/acp_agent_config_store.dart';
-import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
-import 'package:monkeyssh/domain/services/settings_service.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
-import 'package:monkeyssh/presentation/widgets/acp_new_session_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/ai_session_picker.dart';
 
-import '../helpers/mocks.dart';
 import '../helpers/tap_visible.dart';
-import '../helpers/test_fixtures.dart';
 import '../helpers/view_size.dart';
 import '../support/agent_chat_app.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/memory_settings_service.dart';
+import '../support/new_session_sheet.dart';
 
 const _openBadge = ValueKey('acp-session-open-badge');
 
@@ -41,79 +29,6 @@ Widget _chat(FakeAcpSessionManager manager) =>
 
 Future<void> _openChatMenu(WidgetTester tester) async {
   await tester.tap(find.byIcon(Icons.more_vert));
-  await tester.pumpAndSettle();
-}
-
-class _ConnectedSessions extends ActiveSessionsNotifier {
-  @override
-  Map<int, SshConnectionState> build() => <int, SshConnectionState>{};
-
-  @override
-  Future<SshConnectionResult> connect(
-    int hostId, {
-    SshConnectionCancellationToken? cancellationToken,
-    bool forceNew = false,
-    bool useHostThemeOverrides = true,
-  }) async => const SshConnectionResult(success: true, connectionId: 1);
-}
-
-/// Opens the new-session sheet for host 1 with Claude selected.
-Future<void> _openNewSessionSheet(
-  WidgetTester tester,
-  FakeAcpSessionManager manager, {
-  SettingsService? settings,
-  bool startInYoloMode = false,
-}) async {
-  final ssh = MockSshService();
-  final presets = MockAgentLaunchPresetService();
-  final launchPreferences = MockHostCliLaunchPreferencesService();
-  when(() => ssh.allSessions).thenReturn(const <SshSession>[]);
-  when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
-  when(() => ssh.getSession(any())).thenReturn(null);
-  when(presets.getAllPresets).thenAnswer((_) async => {});
-  when(() => launchPreferences.getPreferencesForHost(any())).thenAnswer(
-    (_) async => HostCliLaunchPreferences(startInYoloMode: startInYoloMode),
-  );
-  await tester.pumpWidget(
-    ProviderScope(
-      overrides: [
-        acpSessionManagerProvider.overrideWithValue(manager),
-        settingsServiceProvider.overrideWithValue(
-          settings ?? MemorySettingsService(),
-        ),
-        activeSessionsProvider.overrideWith(_ConnectedSessions.new),
-        sshServiceProvider.overrideWithValue(ssh),
-        agentLaunchPresetServiceProvider.overrideWithValue(presets),
-        hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-          launchPreferences,
-        ),
-        allHostsProvider.overrideWith(
-          (ref) => Stream.value(<Host>[testHost()]),
-        ),
-        acpProvidersProvider.overrideWith(
-          (ref) => Stream.value(<AcpProvider>[...acpBuiltinProviders]),
-        ),
-      ],
-      child: MaterialApp(
-        home: Scaffold(
-          body: Builder(
-            builder: (context) => ElevatedButton(
-              onPressed: () => unawaited(
-                showAcpNewSessionSheet(
-                  context,
-                  initialHostId: 1,
-                  initialProviderId: AcpBuiltinProviderIds.claudeAgent,
-                  initialWorkingDirectory: '~/src/app',
-                ),
-              ),
-              child: const Text('open'),
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-  await tester.tap(find.text('open'));
   await tester.pumpAndSettle();
 }
 
@@ -435,7 +350,7 @@ void registerWidgetAcpSessionMetaTests() {
           ]
           ..sessionStatuses = {'held': AcpSessionStatus.open};
         addTearDown(manager.dispose);
-        await _openNewSessionSheet(tester, manager);
+        await openNewSessionSheet(tester, manager);
 
         final held = find.ancestor(
           of: find.text('Still running'),
@@ -467,7 +382,7 @@ void registerWidgetAcpSessionMetaTests() {
           ..newSessionOptionsResult = _options
           ..startNewSessionResult = AcpSessionLaunchStarted(_claudeKey);
         addTearDown(manager.dispose);
-        await _openNewSessionSheet(tester, manager);
+        await openNewSessionSheet(tester, manager);
 
         expect(find.text('Session settings'), findsOneWidget);
         expect(find.text(' · Sonnet'), findsOneWidget);
@@ -507,7 +422,7 @@ void registerWidgetAcpSessionMetaTests() {
         final manager = FakeAcpSessionManager()
           ..newSessionOptionsResult = _options;
         addTearDown(manager.dispose);
-        await _openNewSessionSheet(tester, manager);
+        await openNewSessionSheet(tester, manager);
 
         await tester.tap(
           find.byKey(const ValueKey('provider-${AcpBuiltinProviderIds.codex}')),
@@ -561,7 +476,7 @@ void registerWidgetAcpSessionMetaTests() {
           ..newSessionOptionsResult = optionsWithModelDependentEffort
           ..startNewSessionResult = AcpSessionLaunchStarted(_claudeKey);
         addTearDown(manager.dispose);
-        await _openNewSessionSheet(tester, manager, settings: settings);
+        await openNewSessionSheet(tester, manager, settings: settings);
 
         // Remembered model is shown immediately in the summary.
         expect(find.text(' · Opus'), findsOneWidget);
@@ -622,7 +537,7 @@ void registerWidgetAcpSessionMetaTests() {
           ..newSessionOptionsResult = optionsWithPermission
           ..startNewSessionResult = AcpSessionLaunchStarted(_claudeKey);
         addTearDown(manager.dispose);
-        await _openNewSessionSheet(
+        await openNewSessionSheet(
           tester,
           manager,
           settings: settings,
@@ -641,7 +556,7 @@ void registerWidgetAcpSessionMetaTests() {
           'the agent keeps its own', (tester) async {
         final manager = FakeAcpSessionManager();
         addTearDown(manager.dispose);
-        await _openNewSessionSheet(tester, manager);
+        await openNewSessionSheet(tester, manager);
         expect(manager.newSessionOptionsQueries, hasLength(1));
         expect(find.text('Session settings'), findsNothing);
 

@@ -5,8 +5,6 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mocktail/mocktail.dart';
-import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
@@ -17,20 +15,14 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
-import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/services/acp_custom_provider_host_service.dart';
 import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_launcher.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
-import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/widgets/acp_auth_method_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_custom_agent_launch.dart';
-import 'package:monkeyssh/presentation/widgets/acp_new_session_sheet.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/tap_visible.dart';
@@ -38,7 +30,7 @@ import '../helpers/test_fixtures.dart';
 import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_agent_worktree.dart';
-import '../support/memory_settings_service.dart';
+import '../support/new_session_sheet.dart';
 
 class _FakeHostService extends AcpCustomProviderHostService {
   _FakeHostService({this.unset = const <String>[], this.listing});
@@ -118,8 +110,6 @@ class _ResumingManager extends FakeAcpSessionManager {
   }
 }
 
-Host _host() => testHost();
-
 AcpCustomProviderDefinition _goose({
   AcpCustomProviderCwdPolicy cwdPolicy =
       AcpCustomProviderCwdPolicy.chosenDirectory,
@@ -145,64 +135,27 @@ Future<void> _pumpSheet(
   AgentWorktreeLauncher? worktreeLauncher,
 }) async {
   useViewSize(tester, const Size(800, 1400));
-  final ssh = MockSshService();
-  final session = SshSession(
-    connectionId: 7,
-    hostId: 1,
-    client: MockSshClient(),
-    config: const SshConnectionConfig(
+  await openNewSessionSheet(
+    tester,
+    manager,
+    initialProviderId: 'goose',
+    initialWorkingDirectory: '/repo',
+    providers: providers,
+    preset: preset,
+    worktreeLauncher: worktreeLauncher,
+    activeSession: testSshSession(
+      MockSshClient(),
+      connectionId: 7,
       hostname: 'alpha.example.com',
-      port: 22,
       username: 'root',
     ),
-  );
-  when(() => ssh.allSessions).thenReturn(<SshSession>[session]);
-  when(() => ssh.getSessionsForHost(any())).thenReturn(<SshSession>[session]);
-  when(() => ssh.getSession(any())).thenReturn(session);
-  final presets = MockAgentLaunchPresetService();
-  when(presets.getAllPresets).thenAnswer((_) async => {1: ?preset});
-  final launchPreferences = MockHostCliLaunchPreferencesService();
-  when(() => launchPreferences.getPreferencesForHost(any()))
-      .thenAnswer((_) async => const HostCliLaunchPreferences());
-  await tester.pumpWidget(
-    ProviderScope(
-      overrides: [
-        acpSessionManagerProvider.overrideWithValue(manager),
-        settingsServiceProvider.overrideWithValue(MemorySettingsService()),
-        activeSessionsProvider.overrideWith(TestActiveSessionsNotifier.new),
-        sshServiceProvider.overrideWithValue(ssh),
-        agentLaunchPresetServiceProvider.overrideWithValue(presets),
-        hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-          launchPreferences,
-        ),
-        acpCustomProviderHostServiceProvider.overrideWithValue(hostService),
-        acpCustomProviderLookupProvider.overrideWithValue(
-          lookup ?? _FakeLookup(providers),
-        ),
-        allHostsProvider.overrideWith((ref) => Stream.value(<Host>[_host()])),
-        acpProvidersProvider.overrideWith((ref) => Stream.value(providers)),
-        if (worktreeLauncher != null)
-          agentWorktreeLauncherProvider.overrideWithValue(worktreeLauncher),
-      ],
-      child: MaterialApp(
-        home: Scaffold(
-          body: Builder(
-            builder: (context) => ElevatedButton(
-              onPressed: () => showAcpNewSessionSheet(
-                context,
-                initialHostId: 1,
-                initialProviderId: 'goose',
-                initialWorkingDirectory: '/repo',
-              ),
-              child: const Text('open'),
-            ),
-          ),
-        ),
+    overrides: [
+      acpCustomProviderHostServiceProvider.overrideWithValue(hostService),
+      acpCustomProviderLookupProvider.overrideWithValue(
+        lookup ?? _FakeLookup(providers),
       ),
-    ),
+    ],
   );
-  await tester.tap(find.text('open'));
-  await tester.pumpAndSettle();
 }
 
 Future<void> _tapStart(WidgetTester tester, String label) =>

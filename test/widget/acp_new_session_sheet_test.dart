@@ -5,7 +5,6 @@ import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -21,17 +20,12 @@ import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/agent_worktree.dart';
-import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
-import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_worktree_launcher.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_acp_bridge_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
-import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
 import 'package:monkeyssh/presentation/widgets/acp_new_session_sheet.dart';
 
 import '../helpers/mocks.dart';
@@ -40,30 +34,7 @@ import '../helpers/test_fixtures.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/fake_agent_worktree.dart';
 import '../support/memory_settings_service.dart';
-
-class _FakeActiveSessions extends ActiveSessionsNotifier {
-  _FakeActiveSessions({
-    this.result = const SshConnectionResult(success: true, connectionId: 1),
-  });
-
-  final SshConnectionResult result;
-
-  @override
-  Map<int, SshConnectionState> build() => <int, SshConnectionState>{};
-
-  @override
-  Future<SshConnectionResult> connect(
-    int hostId, {
-    SshConnectionCancellationToken? cancellationToken,
-    bool forceNew = false,
-    bool useHostThemeOverrides = true,
-  }) async {
-    if (!result.success) {
-      reportConnectionAttemptError(hostId, result.error ?? 'Connection failed');
-    }
-    return result;
-  }
-}
+import '../support/new_session_sheet.dart';
 
 const _cursorProbe = 'cursor-agent\u001f/Users/demo/.local/bin/cursor-agent\n';
 
@@ -196,116 +167,79 @@ Future<AcpSessionKey? Function()> _pumpAndLaunch(
 }) async {
   AcpSessionKey? returned;
   var completed = false;
-  final ssh = MockSshService();
-  final presetService = MockAgentLaunchPresetService();
-  final launchPreferencesService = MockHostCliLaunchPreferencesService();
-  when(() => ssh.allSessions).thenReturn(<SshSession>[?activeSession]);
-  when(() => ssh.getSessionsForHost(any()))
-      .thenReturn(<SshSession>[?activeSession]);
-  when(() => ssh.getSession(any())).thenReturn(activeSession);
-  when(presetService.getAllPresets).thenAnswer((_) async {
-    if (presetError != null) {
-      throw presetError;
-    }
-    return {1: ?preset};
-  });
-  when(() => launchPreferencesService.getPreferencesForHost(any())).thenAnswer(
-    (_) async => HostCliLaunchPreferences(startInYoloMode: startInYoloMode),
-  );
-  await tester.pumpWidget(
-    ProviderScope(
-      overrides: [
-        acpSessionManagerProvider.overrideWithValue(manager),
-        settingsServiceProvider.overrideWithValue(
-          MemorySettingsService({
-            SettingKeys.hiddenAgentTools: jsonEncode({'1': hiddenTools}),
-          }),
-        ),
-        activeSessionsProvider.overrideWith(
-          () => _FakeActiveSessions(result: connectionResult),
-        ),
-        sshServiceProvider.overrideWithValue(ssh),
-        agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-        hostCliLaunchPreferencesServiceProvider.overrideWithValue(
-          launchPreferencesService,
-        ),
-        allHostsProvider.overrideWith(
-          (ref) => Stream.value(<Host>[host ?? _host()]),
-        ),
-        if (worktreeLauncher != null)
-          agentWorktreeLauncherProvider.overrideWithValue(worktreeLauncher),
-        acpProvidersProvider.overrideWith(
-          (ref) => Stream.value(
-            providers ??
-                <AcpProvider>[
-                  for (final builtin in acpBuiltinProviders) builtin,
-                ],
-          ),
-        ),
-      ],
-      child: useRouter
-          ? MaterialApp.router(
-              routerConfig: GoRouter(
-                routes: [
-                  GoRoute(
-                    path: '/',
-                    builder: (context, state) => Scaffold(
-                      body: Builder(
-                        builder: (context) => ElevatedButton(
-                          onPressed: () async {
-                            returned = (await showAcpNewSessionSheet(
-                              context,
-                              initialHostId: initialHostId,
-                              initialProviderId: initialProviderId,
-                              initialWorkingDirectory: initialWorkingDirectory,
-                              lockHost: lockHost,
-                              lockProvider: lockProvider,
-                            ))?.key;
-                            completed = true;
-                          },
-                          child: const Text('open'),
-                        ),
+  await openNewSessionSheet(
+    tester,
+    manager,
+    app: useRouter
+        ? MaterialApp.router(
+            routerConfig: GoRouter(
+              routes: [
+                GoRoute(
+                  path: '/',
+                  builder: (context, state) => Scaffold(
+                    body: Builder(
+                      builder: (context) => ElevatedButton(
+                        onPressed: () async {
+                          returned = (await showAcpNewSessionSheet(
+                            context,
+                            initialHostId: initialHostId,
+                            initialProviderId: initialProviderId,
+                            initialWorkingDirectory: initialWorkingDirectory,
+                            lockHost: lockHost,
+                            lockProvider: lockProvider,
+                          ))?.key;
+                          completed = true;
+                        },
+                        child: const Text('open'),
                       ),
                     ),
                   ),
-                  GoRoute(
-                    path: '/terminal/:hostId',
-                    builder: (context, state) =>
-                        const Scaffold(body: Text('terminal-route')),
-                  ),
-                ],
-              ),
-            )
-          : MaterialApp(
-              home: Scaffold(
-                body: Builder(
-                  builder: (context) => ElevatedButton(
-                    onPressed: () async {
-                      returned = (await showAcpNewSessionSheet(
-                        context,
-                        initialHostId: initialHostId,
-                        initialProviderId: initialProviderId,
-                        initialWorkingDirectory: initialWorkingDirectory,
-                        lockHost: lockHost,
-                        registerShareRoute: fromShare
-                            ? (_, {onRevoke}) => true
-                            : null,
-                        allowPresetPrompt: !fromShare,
-                        isShareCurrent: isShareCurrent,
-                        lockProvider: lockProvider,
-                      ))?.key;
-                      completed = true;
-                    },
-                    child: const Text('open'),
-                  ),
+                ),
+                GoRoute(
+                  path: '/terminal/:hostId',
+                  builder: (context, state) =>
+                      const Scaffold(body: Text('terminal-route')),
+                ),
+              ],
+            ),
+          )
+        : MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () async {
+                    returned = (await showAcpNewSessionSheet(
+                      context,
+                      initialHostId: initialHostId,
+                      initialProviderId: initialProviderId,
+                      initialWorkingDirectory: initialWorkingDirectory,
+                      lockHost: lockHost,
+                      registerShareRoute: fromShare
+                          ? (_, {onRevoke}) => true
+                          : null,
+                      allowPresetPrompt: !fromShare,
+                      isShareCurrent: isShareCurrent,
+                      lockProvider: lockProvider,
+                    ))?.key;
+                    completed = true;
+                  },
+                  child: const Text('open'),
                 ),
               ),
             ),
-    ),
+          ),
+    host: host,
+    providers: providers,
+    settings: MemorySettingsService({
+      SettingKeys.hiddenAgentTools: jsonEncode({'1': hiddenTools}),
+    }),
+    startInYoloMode: startInYoloMode,
+    preset: preset,
+    presetError: presetError,
+    worktreeLauncher: worktreeLauncher,
+    activeSession: activeSession,
+    connectionResult: connectionResult,
   );
-
-  await tester.tap(find.text('open'));
-  await tester.pumpAndSettle();
   if (startSession) {
     await tapVisible(tester, _startButton);
   }

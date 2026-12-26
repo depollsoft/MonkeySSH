@@ -20,6 +20,7 @@ import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart'
 import 'package:monkeyssh/presentation/controllers/acp_turn_recovery.dart';
 
 import '../../support/fake_acp_session_manager.dart';
+import '../../support/gated_attachment_uploader.dart';
 
 class _ThrowingUploader implements AcpAttachmentUploader {
   @override
@@ -34,50 +35,6 @@ class _ThrowingUploader implements AcpAttachmentUploader {
     required AcpAttachmentCancellationToken cancellationToken,
     void Function(AcpAttachmentUploadProgress progress)? onProgress,
   }) => throw StateError('unexpected uploader failure');
-}
-
-class _GatedUploader implements AcpAttachmentUploader {
-  _GatedUploader({this.gate});
-
-  final Completer<void>? gate;
-
-  @override
-  Future<AcpUploadedAttachment> upload({
-    required String originalName,
-    required String mimeType,
-    required Stream<List<int>> stream,
-    required int? totalBytes,
-    required int maxBytes,
-    required int attachmentIndex,
-    required int attachmentCount,
-    required AcpAttachmentCancellationToken cancellationToken,
-    void Function(AcpAttachmentUploadProgress progress)? onProgress,
-  }) async {
-    onProgress?.call(
-      AcpAttachmentUploadProgress(
-        attachmentIndex: attachmentIndex,
-        attachmentCount: attachmentCount,
-        bytesTransferred: 5,
-        totalBytes: 10,
-      ),
-    );
-    if (gate != null) {
-      await gate!.future;
-    }
-    if (cancellationToken.isCancelled) {
-      throw const AcpAttachmentException(
-        AcpAttachmentFailure.cancelled,
-        'cancelled',
-      );
-    }
-    await stream.drain<void>();
-    return AcpUploadedAttachment(
-      remotePath: '/uploads/$originalName',
-      displayName: originalName,
-      sizeBytes: totalBytes ?? 0,
-      mimeType: mimeType,
-    );
-  }
 }
 
 /// The agent answered `session/prompt` with an error: a confirmed failure.
@@ -255,7 +212,7 @@ AcpComposerController _uploadingController(
   preparation: const AcpAttachmentPreparationService(
     limits: AcpAttachmentLimits(maxEmbeddedBytes: 1),
   ),
-  uploaderBuilder: () => _GatedUploader(gate: gate),
+  uploaderBuilder: () => GatedAttachmentUploader(gate: gate),
   session: _session(embeddedContext: true),
 );
 
@@ -922,7 +879,8 @@ void registerPresentationControllersAcpComposerControllerTests() {
           final controller =
               _controller(
                   manager,
-                  uploaderBuilder: () => _GatedUploader(gate: uploadGate),
+                  uploaderBuilder: () =>
+                      GatedAttachmentUploader(gate: uploadGate),
                 )
                 ..setText('keep for handoff')
                 ..addAttachment(_shot())
@@ -2081,7 +2039,7 @@ void registerPresentationControllersAcpComposerControllerTests() {
         final controller = _controller(
           manager,
           session: _session(promptStatus: AcpPromptStatus.streaming),
-          uploaderBuilder: () => _GatedUploader(gate: uploadGate),
+          uploaderBuilder: () => GatedAttachmentUploader(gate: uploadGate),
         )..setText('queued B');
         addTearDown(controller.dispose);
         expect(await controller.send(), isTrue);

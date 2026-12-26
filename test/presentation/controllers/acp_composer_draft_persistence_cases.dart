@@ -20,6 +20,7 @@ import 'package:monkeyssh/presentation/controllers/acp_composer_controller.dart'
 import 'package:monkeyssh/presentation/controllers/acp_composer_draft_persistence.dart';
 
 import '../../support/fake_acp_session_manager.dart';
+import '../../support/gated_attachment_uploader.dart';
 import '../../support/memory_settings_service.dart';
 
 AcpSessionKey _key({
@@ -541,7 +542,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         final uploadGate = Completer<void>();
         final harness = _Harness(
           settings,
-          uploaderBuilder: () => _GatedUploader(uploadGate),
+          uploaderBuilder: () => GatedAttachmentUploader(gate: uploadGate),
         )..start();
         addTearDown(harness.dispose);
         harness.controller
@@ -700,7 +701,7 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
         final gate = Completer<void>();
         final controller = _controller(
           manager,
-          uploaderBuilder: () => _GatedUploader(gate),
+          uploaderBuilder: () => GatedAttachmentUploader(gate: gate),
         )..setText('sending');
         addTearDown(controller.dispose);
         controller
@@ -913,32 +914,4 @@ void registerPresentationControllersAcpComposerDraftPersistenceTests() {
       );
     });
   });
-}
-
-class _GatedUploader implements AcpAttachmentUploader {
-  _GatedUploader(this.gate);
-
-  final Completer<void> gate;
-
-  @override
-  Future<AcpUploadedAttachment> upload({
-    required String originalName,
-    required String mimeType,
-    required Stream<List<int>> stream,
-    required int? totalBytes,
-    required int maxBytes,
-    required int attachmentIndex,
-    required int attachmentCount,
-    required AcpAttachmentCancellationToken cancellationToken,
-    void Function(AcpAttachmentUploadProgress progress)? onProgress,
-  }) async {
-    await gate.future;
-    await stream.drain<void>();
-    return AcpUploadedAttachment(
-      remotePath: '/uploads/$originalName',
-      displayName: originalName,
-      sizeBytes: totalBytes ?? 0,
-      mimeType: mimeType,
-    );
-  }
 }

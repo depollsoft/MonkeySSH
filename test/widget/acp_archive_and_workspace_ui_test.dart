@@ -2,34 +2,23 @@
 
 import 'dart:async';
 
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
-import 'package:monkeyssh/domain/models/host_cli_launch_preferences.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
-import 'package:monkeyssh/domain/services/acp_provider_service.dart';
 import 'package:monkeyssh/domain/services/acp_session_manager.dart';
-import 'package:monkeyssh/domain/services/agent_launch_preset_service.dart';
 import 'package:monkeyssh/domain/services/agent_session_discovery_service.dart';
-import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
-import 'package:monkeyssh/domain/services/settings_service.dart';
-import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/acp_resumable_sessions.dart';
-import 'package:monkeyssh/presentation/providers/entity_list_providers.dart';
-import 'package:monkeyssh/presentation/widgets/acp_new_session_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_session_workspace_section.dart';
 import 'package:monkeyssh/presentation/widgets/ai_session_picker.dart';
 
-import '../helpers/mocks.dart';
 import '../helpers/test_fixtures.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/fake_acp_session_manager.dart';
-import '../support/memory_settings_service.dart';
+import '../support/new_session_sheet.dart';
 
 void main() {
   group('loadResumableAcpSessions archive filter', () {
@@ -1017,79 +1006,23 @@ Future<void> _openNewSessionSheet(
   WidgetTester tester,
   FakeAcpSessionManager manager, {
   String workingDirectory = '/repo',
-}) async {
-  final ssh = MockSshService();
-  when(() => ssh.allSessions).thenReturn(const <SshSession>[]);
-  when(() => ssh.getSessionsForHost(1)).thenReturn(const <SshSession>[]);
-  when(() => ssh.getSession(1)).thenReturn(null);
-
-  final launchPrefs = MockHostCliLaunchPreferencesService();
-  when(() => launchPrefs.getPreferencesForHost(any()))
-      .thenAnswer((_) async => const HostCliLaunchPreferences());
-
-  final presetService = MockAgentLaunchPresetService();
-  when(presetService.getAllPresets).thenAnswer((_) async => const {});
-
-  final host = testHost(
+}) => openNewSessionSheet(
+  tester,
+  manager,
+  initialProviderId: AcpBuiltinProviderIds.copilotCli,
+  initialWorkingDirectory: workingDirectory,
+  host: testHost(
     label: 'devbox',
     hostname: 'devbox.local',
     username: 'dev',
     remoteMuxBackend: 'monkeymux',
-  );
-
-  await tester.pumpWidget(
-    ProviderScope(
-      overrides: [
-        allHostsProvider.overrideWith((_) => Stream.value([host])),
-        acpProvidersProvider.overrideWith(
-          (_) => Stream.value(<AcpProvider>[
-            acpBuiltinProviders.firstWhere(
-              (p) => p.id == AcpBuiltinProviderIds.copilotCli,
-            ),
-          ]),
-        ),
-        acpSessionManagerProvider.overrideWithValue(manager),
-        settingsServiceProvider.overrideWithValue(MemorySettingsService()),
-        sshServiceProvider.overrideWithValue(ssh),
-        activeSessionsProvider.overrideWith(_FakeActiveSessions.new),
-        hostCliLaunchPreferencesServiceProvider.overrideWithValue(launchPrefs),
-        agentLaunchPresetServiceProvider.overrideWithValue(presetService),
-      ],
-      child: MaterialApp(
-        home: Scaffold(
-          body: Builder(
-            builder: (context) => TextButton(
-              onPressed: () => showAcpNewSessionSheet(
-                context,
-                initialHostId: 1,
-                initialProviderId: AcpBuiltinProviderIds.copilotCli,
-                initialWorkingDirectory: workingDirectory,
-              ),
-              child: const Text('Open sheet'),
-            ),
-          ),
-        ),
-      ),
+  ),
+  providers: [
+    acpBuiltinProviders.firstWhere(
+      (p) => p.id == AcpBuiltinProviderIds.copilotCli,
     ),
-  );
-  await tester.pumpAndSettle();
-
-  await tester.tap(find.text('Open sheet'));
-  await tester.pumpAndSettle();
-}
-
-class _FakeActiveSessions extends ActiveSessionsNotifier {
-  @override
-  Map<int, SshConnectionState> build() => <int, SshConnectionState>{};
-
-  @override
-  Future<SshConnectionResult> connect(
-    int hostId, {
-    SshConnectionCancellationToken? cancellationToken,
-    bool forceNew = false,
-    bool useHostThemeOverrides = true,
-  }) async => const SshConnectionResult(success: true, connectionId: 1);
-}
+  ],
+);
 
 class _WorkspaceInstructionsFakeManager extends FakeAcpSessionManager {
   _WorkspaceInstructionsFakeManager({

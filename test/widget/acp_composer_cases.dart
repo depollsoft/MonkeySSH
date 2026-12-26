@@ -28,40 +28,7 @@ import '../helpers/platform_channel_recorder.dart';
 import '../helpers/tooltip_finder.dart';
 import '../helpers/view_size.dart';
 import '../support/fake_acp_session_manager.dart';
-
-class _UploadStub implements AcpAttachmentUploader {
-  _UploadStub({this.gate, this.started});
-
-  final Completer<void>? gate;
-  final Completer<void>? started;
-
-  @override
-  Future<AcpUploadedAttachment> upload({
-    required String originalName,
-    required String mimeType,
-    required Stream<List<int>> stream,
-    required int? totalBytes,
-    required int maxBytes,
-    required int attachmentIndex,
-    required int attachmentCount,
-    required AcpAttachmentCancellationToken cancellationToken,
-    void Function(AcpAttachmentUploadProgress progress)? onProgress,
-  }) async {
-    await stream.drain<void>();
-    if (started case final completer? when !completer.isCompleted) {
-      completer.complete();
-    }
-    if (gate case final blocker?) {
-      await blocker.future;
-    }
-    return AcpUploadedAttachment(
-      remotePath: '/uploads/$originalName',
-      displayName: originalName,
-      sizeBytes: totalBytes ?? 0,
-      mimeType: mimeType,
-    );
-  }
-}
+import '../support/gated_attachment_uploader.dart';
 
 AcpSessionKey _key() => AcpSessionKey.of(
   hostId: 1,
@@ -229,7 +196,8 @@ _pumpGatedUploadSteer(WidgetTester tester, {String draft = ''}) async {
           preparationService: const AcpAttachmentPreparationService(
             limits: AcpAttachmentLimits(maxImageBytes: 2),
           ),
-          uploaderBuilder: () => _UploadStub(gate: gate, started: started),
+          uploaderBuilder: () =>
+              GatedAttachmentUploader(gate: gate, started: started),
         )
         ..setText(draft)
         ..addAttachment(
@@ -273,7 +241,7 @@ void registerWidgetAcpComposerTests() {
         initialSession: _session(
           promptCapabilities: const AcpPromptCapabilities(image: true),
         ),
-        uploaderBuilder: () => _UploadStub(started: uploaded),
+        uploaderBuilder: () => GatedAttachmentUploader(started: uploaded),
       )..setText('Before');
       addTearDown(composer.dispose);
       final video = AcpAttachmentCandidate.localFile(
@@ -2013,7 +1981,7 @@ void registerWidgetAcpComposerTests() {
             preparationService: const AcpAttachmentPreparationService(
               limits: AcpAttachmentLimits(maxImageBytes: 2),
             ),
-            uploaderBuilder: _UploadStub.new,
+            uploaderBuilder: GatedAttachmentUploader.new,
           )..addAttachment(
             AcpAttachmentCandidate.memory(
               name: 'large.png',
