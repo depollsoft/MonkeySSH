@@ -629,6 +629,110 @@ class FakeAcpSessionManager extends AcpSessionManager {
   @override
   Stream<AcpSessionKey> get sessionStops => _stops.stream;
 
+  final _rekeys = StreamController<AcpSessionRekey>.broadcast();
+
+  @override
+  Stream<AcpSessionRekey> get sessionRekeys => _rekeys.stream;
+
+  /// Records of [handOffSession] calls, in order.
+  final List<({AcpSessionKey key, String providerId, String cwd})>
+  handedOffSessions = <({AcpSessionKey key, String providerId, String cwd})>[];
+
+  /// Launch command overrides passed to [handOffSession], in call order.
+  final List<AcpLaunchCommand?> handOffLaunchOverrides = <AcpLaunchCommand?>[];
+
+  /// Permission policies passed to [handOffSession], in call order.
+  final List<AcpPermissionPolicy> handOffPermissionPolicies =
+      <AcpPermissionPolicy>[];
+
+  /// Pending handoff contexts passed to [handOffSession], in call order.
+  final List<AcpPendingHandoffContext?> handOffPendingContexts =
+      <AcpPendingHandoffContext?>[];
+
+  /// Queued results returned by [handOffSession].
+  final List<AcpSessionLaunchResult> handOffResults =
+      <AcpSessionLaunchResult>[];
+
+  /// Optional provisional state published via `onSessionPublished` before
+  /// [handOffGate] completes.
+  AcpSessionState? handOffPublishedState;
+
+  /// Optional final state emitted when [handOffSession] succeeds.
+  AcpSessionState? handOffSessionState;
+
+  /// Optional gate delaying completion of [handOffSession].
+  Completer<void>? handOffGate;
+
+  @override
+  Future<AcpSessionLaunchResult> handOffSession(
+    AcpSessionKey key, {
+    required String providerId,
+    required String cwd,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+    AcpAuthenticationChooser? chooseAuthentication,
+    AcpLaunchCommand? launchCommandOverride,
+    String? providerLabelOverride,
+    bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
+    AcpSessionWorkspaceOptions? workspace,
+    AcpPendingHandoffContext? pendingHandoffContext,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    final resolvedPolicy =
+        permissionPolicy ??
+        (autoApprovePermissions
+            ? AcpPermissionPolicy.yolo
+            : AcpPermissionPolicy.ask);
+    handedOffSessions.add((key: key, providerId: providerId, cwd: cwd));
+    handOffLaunchOverrides.add(launchCommandOverride);
+    handOffPermissionPolicies.add(resolvedPolicy);
+    handOffPendingContexts.add(pendingHandoffContext);
+    await _askChooser(chooseAuthentication);
+    final remaining = _current.sessions
+        .where((session) => session.key != key)
+        .toList();
+    final published = handOffPublishedState;
+    if (published != null) {
+      emit(AcpSessionManagerState(sessions: [...remaining, published]));
+      _rekeys.add((from: key, to: published.key));
+      onSessionPublished?.call(published.key);
+    }
+    final gate = handOffGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    final result = handOffResults.isNotEmpty
+        ? handOffResults.removeAt(0)
+        : handOffSessionState != null
+        ? AcpSessionLaunchStarted(handOffSessionState!.key)
+        : startNewSessionResults.isNotEmpty
+        ? startNewSessionResults.removeAt(0)
+        : startNewSessionResult;
+    if (result case AcpSessionLaunchStarted(key: final nextKey)) {
+      final nextState =
+          handOffSessionState ??
+          fakeAcpSession(
+            key: nextKey,
+            providerLabel:
+                providerLabelOverride ??
+                acpBuiltinProviderForId(providerId)?.label ??
+                providerId,
+            cwd: cwd,
+          ).copyWith(
+            permissionPolicy: resolvedPolicy,
+            pendingHandoffContext: pendingHandoffContext,
+          );
+      emit(AcpSessionManagerState(sessions: [...remaining, nextState]));
+      if (published == null) {
+        _rekeys.add((from: key, to: nextKey));
+        onSessionPublished?.call(nextKey);
+      } else if (published.key != nextKey) {
+        _rekeys.add((from: published.key, to: nextKey));
+      }
+    }
+    return result;
+  }
+
   @override
   Future<void> stopSession(AcpSessionKey key) async {
     stopped.add(key.value);
@@ -1325,6 +1429,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
   Future<void> dispose() async {
     await _emitter.close();
     await _stops.close();
+    await _rekeys.close();
   }
 }
 

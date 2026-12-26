@@ -3096,6 +3096,9 @@ exit 17
           opening.complete(controlSession);
           await tester.pump();
           expect(requests, hasLength(1));
+          // A paste waits for this list, so the helper must not run its
+          // process probes first; their results follow on this channel.
+          expect(requests.single['cached'], isTrue);
 
           _respondToWindowListRequest(
             stdoutController,

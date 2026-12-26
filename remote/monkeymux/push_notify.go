@@ -571,6 +571,9 @@ type pushNotifier struct {
 	// are dropped and an in-flight push that lands afterward triggers a clear.
 	closedWindows map[string]pushClosedWindowInfo
 	pendingCloses []pushClosedWindow
+	// sending counts posts and bridge polls in progress. A replaced server
+	// waits for them before it gives up its windows.
+	sending int
 	// inflight tracks posts so tests can wait for them, and queued the window
 	// events taken in but not yet raised or held.
 	inflight sync.WaitGroup
@@ -2070,6 +2073,13 @@ func (s *muxServer) raisePushAttention(
 		key := pushAttentionKey{deviceID: device.DeviceID, bridgeID: chat.BridgeID, kind: kind}
 		previous := max(notifier.delivered[key], info.PushDelivered[acpPushDeliveredKey(device.DeviceID, kind)])
 		if previous >= generation {
+			// Another server may have sent it, under any host reference of
+			// this device. This one still withdraws it when the window closes.
+			for _, alias := range devices {
+				if alias.DeviceID == device.DeviceID {
+					notifier.noteWindowPushedLocked(alias.DeviceID, windowID, alias.HostRef, now)
+				}
+			}
 			notifier.delivered[key] = previous
 			continue
 		}
@@ -2162,6 +2172,7 @@ func (n *pushNotifier) post(job pushJob, done func(string)) {
 	// Once a closing server's drain waits on inflight, a later post is not
 	// counted: WaitGroup.Add must not race its Wait.
 	n.mu.Lock()
+	n.sending++
 	counted := !n.stopPosts
 	if counted {
 		n.inflight.Add(1)
@@ -2171,6 +2182,7 @@ func (n *pushNotifier) post(job pushJob, done func(string)) {
 		if counted {
 			defer n.inflight.Done()
 		}
+		defer n.doneSending()
 		if status {
 			defer func() {
 				n.mu.Lock()
@@ -2187,6 +2199,12 @@ func (n *pushNotifier) post(job pushJob, done func(string)) {
 			done(result)
 		}
 	}()
+}
+
+func (n *pushNotifier) doneSending() {
+	n.mu.Lock()
+	n.sending--
+	n.mu.Unlock()
 }
 
 var pushTicketHashPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -2674,7 +2692,25 @@ func (s *muxServer) pollPushBridges() {
 		notifier.mu.Unlock()
 		return
 	}
+	notifier.mu.Lock()
+	superseded := s.superseded.Load()
+	if superseded {
+		// The newer server watches these chats, and only it knows whether the
+		// user already looks at one. Should it fail, start from a new baseline.
+		clear(notifier.bridges)
+		clear(notifier.pending)
+		notifier.deferred = slices.DeleteFunc(notifier.deferred, func(event pushDeferred) bool {
+			return event.chat.BridgeID != ""
+		})
+	} else {
+		notifier.sending++
+		defer notifier.doneSending()
+	}
+	notifier.mu.Unlock()
 	s.flushPushDeferred()
+	if superseded {
+		return
+	}
 	type target struct{ windowID, bridgeID string }
 	s.mu.Lock()
 	targets := make([]target, 0)

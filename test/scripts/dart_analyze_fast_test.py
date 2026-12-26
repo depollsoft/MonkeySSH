@@ -6,17 +6,191 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts' / 'dart_analyze_fast.py'
 sys.path.insert(0, str(ROOT / 'scripts'))
 import dart_analyze_fast  # noqa: E402
+
+
+def process_is_running(pid: int) -> bool:
+    if os.name != 'nt':
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        # An ended process keeps its id until its new parent collects it.
+        state = subprocess.run(
+            ['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout
+        return bool(state.strip()) and not state.strip().startswith('Z')
+    import ctypes
+    kernel32 = ctypes.WinDLL('kernel32')
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    synchronize, wait_timeout = 0x100000, 0x102
+    handle = kernel32.OpenProcess(synchronize, False, pid)
+    if not handle:
+        return False
+    try:
+        return kernel32.WaitForSingleObject(handle, 0) == wait_timeout
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def ends_within(pid: int, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while process_is_running(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+class EndChildrenTest(unittest.TestCase):
+    """Needs no Dart SDK, so CI runs it on Linux too."""
+
+    PARENT = (
+        'import subprocess, sys\n'
+        'sys.path.insert(0, sys.argv[1])\n'
+        'import dart_analyze_fast\n'
+        'ended = dart_analyze_fast.end_children_with_this_process()\n'
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        '    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)\n'
+        'print(child.pid, flush=True)\n'
+        'sys.stdin.readline()\n'
+        'child.kill()\n'
+        'child.wait()\n'
+        'ended()\n'
+    )
+
+    def setUp(self):
+        self.parent = subprocess.Popen(
+            [sys.executable, '-c', self.PARENT, str(ROOT / 'scripts')],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        self.addCleanup(self.parent.communicate)
+        self.addCleanup(self.parent.kill)
+        self.child = int(self.parent.stdout.readline())
+        self.assertTrue(process_is_running(self.child))
+
+    def test_a_killed_process_takes_its_children_along(self):
+        self.parent.kill()
+        self.assertTrue(ends_within(self.child, 10), 'the child outlived its parent')
+
+    def test_a_daemon_that_fails_while_starting_leaves_no_server(self):
+        daemon = (
+            'import subprocess, sys\n'
+            'from pathlib import Path\n'
+            'sys.path.insert(0, sys.argv[1])\n'
+            'import dart_analyze_fast\n'
+            'def fail_after_starting_the_server(root, dart_bin):\n'
+            "    server = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+            '        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n'
+            '    print(server.pid, flush=True)\n'
+            "    raise RuntimeError('cannot start a thread')\n"
+            'dart_analyze_fast.AnalysisServerBridge = fail_after_starting_the_server\n'
+            "dart_analyze_fast.run_daemon(Path(sys.argv[2]), 'dart', 'fingerprint', 60)\n"
+        )
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as state:
+            result = subprocess.run(
+                [sys.executable, '-c', daemon, str(ROOT / 'scripts'), root],
+                env={**os.environ, 'DART_ANALYZE_DAEMON_STATE_DIR': state},
+                capture_output=True,
+                text=True,
+                start_new_session=True,
+                timeout=30,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('cannot start a thread', result.stderr)
+            self.assertTrue(ends_within(int(result.stdout), 10), 'the server outlived its daemon')
+
+    def test_a_process_that_ends_its_children_itself_exits_normally(self):
+        self.parent.stdin.write('\n')
+        self.parent.stdin.flush()
+        self.assertEqual(self.parent.wait(timeout=10), 0)
+        self.assertFalse(process_is_running(self.child))
+
+
+class ServerSlotTest(unittest.TestCase):
+    """The limit on analysis servers over all worktrees of one user."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        environment = mock.patch.dict(
+            os.environ, {'DART_ANALYZE_DAEMON_STATE_DIR': str(self.dir)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.asked: list[str] = []
+        self.held: dict[str, dart_analyze_fast.ServerSlot] = {}
+        requests = mock.patch.object(dart_analyze_fast, 'request_daemon', self._request)
+        requests.start()
+        self.addCleanup(requests.stop)
+        self.addCleanup(lambda: [slot.close() for slot in self.held.values()])
+
+    def _request(self, address: Path, payload: dict, timeout: float) -> dict:
+        self.assertEqual(payload, {'action': 'evict'})
+        self.asked.append(address.name)
+        self.held.pop(address.name).close()  # What the end of its process does.
+        return {'ok': True}
+
+    def _start(self, name: str, idle: float = 0) -> bool:
+        slot = dart_analyze_fast.acquire_server_slot(Path(name), 2)
+        if slot is None:
+            return False
+        self.held[name] = slot
+        self._set_idle(name, idle)
+        return True
+
+    def _set_idle(self, name: str, idle: float) -> None:
+        then = time.time() - idle
+        os.utime(self.held[name]._holder, (then, then))
+
+    def test_stops_the_least_recently_used_server_for_a_new_one(self):
+        self.assertTrue(self._start('a', idle=900))
+        self.assertTrue(self._start('b', idle=1000))
+        self.assertTrue(self._start('c'))
+        self.assertEqual(self.asked, ['b'])
+        self.assertEqual(sorted(self.held), ['a', 'c'])
+
+    def test_leaves_servers_alone_that_were_used_a_moment_ago(self):
+        self.assertTrue(self._start('a', idle=5))
+        self.assertTrue(self._start('b', idle=5))
+        self.assertFalse(self._start('c'))
+        self.assertEqual(self.asked, [])
+
+    def test_a_check_marks_its_slot_as_used(self):
+        self.assertTrue(self._start('a', idle=900))
+        self.assertTrue(self._start('b', idle=1000))
+        self.held['b'].touch()
+        self.assertTrue(self._start('c'))
+        self.assertEqual(self.asked, ['a'])
+
+    def test_a_restarted_daemon_waits_for_the_slot_of_the_one_it_replaces(self):
+        self.assertTrue(self._start('a', idle=5))
+        self.assertTrue(self._start('b', idle=5))
+        leaving = threading.Timer(0.3, self.held['a'].close)
+        leaving.start()
+        self.addCleanup(leaving.join)
+        self.assertTrue(self._start('a'))
+        self.assertEqual(self.asked, [])
+
+    def test_a_limit_of_zero_starts_no_server(self):
+        self.assertIsNone(dart_analyze_fast.acquire_server_slot(Path('a'), 0))
 
 
 class DartAnalyzeFastUnitTest(unittest.TestCase):
@@ -53,6 +227,28 @@ class DartAnalyzeFastUnitTest(unittest.TestCase):
         deep = Path('/' + '/'.join(['very-long-worktree-segment'] * 8))
         sock = dart_analyze_fast.socket_path_for(deep)
         self.assertLess(len(str(sock)), 96)
+
+    def test_a_late_retry_spares_the_address_of_a_new_daemon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            address = Path(tmp) / 'daemon.sock'
+            address.write_text('old', encoding='utf-8')
+            unlink = Path.unlink
+            attempts = []
+
+            def refuse_once(path):
+                attempts.append(path)
+                if len(attempts) > 1:
+                    return unlink(path)
+                # Meanwhile the client lets go and a new daemon takes over.
+                replacement = Path(tmp) / 'new.sock'
+                replacement.write_text('new', encoding='utf-8')
+                replacement.replace(address)
+                raise PermissionError('open in another process')
+
+            with mock.patch.object(Path, 'unlink', refuse_once):
+                dart_analyze_fast._unlink_own_socket(address, os.lstat(address).st_ino)
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(address.read_text(encoding='utf-8'), 'new')
 
     def test_startup_lock_excludes_other_processes_until_released(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -98,6 +294,9 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.pkg = Path(self._tmp.name).resolve()
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        self.state = Path(state.name)
         (self.pkg / 'lib').mkdir()
         (self.pkg / '.dart_tool').mkdir()
         (self.pkg / 'pubspec.yaml').write_text(
@@ -132,10 +331,15 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
             'CI': '',
             'DART_ANALYZE_DAEMON': '1',
             'DART_ANALYZE_DAEMON_IDLE': '60',
+            'DART_ANALYZE_DAEMON_MAX': '2',
+            # Its own slots, so that a test never stops a developer's server.
+            'DART_ANALYZE_DAEMON_STATE_DIR': str(self.state),
         }
         self.addCleanup(self._stop_daemon)
 
     def _stop_daemon(self):
+        running = dart_analyze_fast.request_daemon(
+            dart_analyze_fast.socket_path_for(self.pkg), {'action': 'ping'}, timeout=5)
         subprocess.run(
             [sys.executable, str(SCRIPT), '--root', str(self.pkg), '--stop'],
             env=self.env,
@@ -143,6 +347,10 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
             text=True,
             timeout=15,
         )
+        if running and running.get('ok'):
+            # It answers before it exits, and until then it holds its slot file.
+            for pid in (running['server_pid'], running['pid']):
+                self.assertTrue(ends_within(pid, 20), 'still running after --stop')
 
     def _run_fast(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -285,8 +493,73 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
             silent.settimeout(5)
             self.assertIn('bad request', dart_analyze_fast._recv_line(silent))
 
+    def _ping(self) -> dict:
+        reply = dart_analyze_fast.request_daemon(
+            dart_analyze_fast.socket_path_for(self.pkg), {'action': 'ping'}, timeout=5)
+        self.assertTrue(reply and reply['ok'], reply)
+        self.assertTrue(process_is_running(reply['pid']))
+        self.assertTrue(process_is_running(reply['server_pid']))
+        return reply
+
+    def test_killing_the_daemon_ends_its_server(self):
+        self._warm_up()
+        reply = self._ping()
+        # On Windows this ends the process at once, as SIGKILL does elsewhere.
+        os.kill(reply['pid'], getattr(signal, 'SIGKILL', signal.SIGTERM))
+        self.assertTrue(ends_within(reply['pid'], 10))
+        self.assertTrue(ends_within(reply['server_pid'], 10), 'the server outlived its daemon')
+        # The slot and the leftover address do not stop the next daemon.
+        self.env['DART_ANALYZE_DAEMON_MAX'] = '1'
+        self._warm_up()
+        self.assertNotEqual(self._ping()['pid'], reply['pid'])
+
+    def test_stopping_ends_the_server_while_a_client_has_the_address_open(self):
+        self._warm_up()
+        reply = self._ping()
+        address = dart_analyze_fast.socket_path_for(self.pkg)
+        # Windows cannot delete a file that is open; a Unix socket cannot be opened.
+        held = open(address, encoding='utf-8') if os.name == 'nt' else None
+        try:
+            self._stop_daemon()
+            self.assertTrue(ends_within(reply['server_pid'], 15))
+            self.assertTrue(ends_within(reply['pid'], 10))
+        finally:
+            if held:
+                held.close()
+
+    def test_another_worktree_takes_over_the_slot_of_an_idle_server(self):
+        self.env['DART_ANALYZE_DAEMON_MAX'] = '1'
+        self._warm_up()
+        first = self._ping()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.pkg = shutil.copytree(self.pkg, Path(tmp).resolve() / 'other')
+            # Used a moment ago: the check runs `dart analyze` instead.
+            self._warm_up()
+            self.assertEqual(self._run_fast('--status').returncode, 1)
+            # The holder checks again itself: it may have been used meanwhile.
+            address = Path(json.loads((self.state / 'slot-1.json').read_text())['socket'])
+            self.assertEqual(
+                dart_analyze_fast.request_daemon(address, {'action': 'evict'}, timeout=5),
+                {'ok': False})
+            self.assertTrue(process_is_running(first['server_pid']))
+            then = time.time() - 600
+            os.utime(self.state / 'slot-1.json', (then, then))
+            self._warm_up()
+            self.assertFalse(process_is_running(first['server_pid']))
+            self._ping()
+            self._stop_daemon()
+
+    def test_without_a_free_slot_a_check_runs_dart_analyze(self):
+        self.env['DART_ANALYZE_DAEMON_MAX'] = '0'
+        start = time.monotonic()
+        result = self._run_fast('--fatal-warnings', '--fatal-infos')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertLess(time.monotonic() - start, 40)
+        self.assertEqual(self._run_fast('--status').returncode, 1)
+
     def test_removing_the_package_ends_the_daemon(self):
         self._warm_up()
+        reply = self._ping()
         address = dart_analyze_fast.socket_path_for(self.pkg)
         self.assertTrue(address.exists())
         shutil.rmtree(self.pkg)
@@ -295,6 +568,8 @@ class DartAnalyzeFastIntegrationTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(address.exists())
         self.assertFalse(self.pkg.exists())
+        self.assertTrue(ends_within(reply['server_pid'], 15))
+        self.assertTrue(ends_within(reply['pid'], 15))
         self.pkg.mkdir()  # For the temporary directory's own cleanup.
 
     def test_no_daemon_fallback_accepts_multiple_target_files(self):
