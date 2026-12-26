@@ -5792,11 +5792,14 @@ void registerTerminalScreenTests({
             await pumpRows(tester, owner, rows: 5000);
             void jumpToRow(int row) =>
                 scroll().jumpTo(row * render().cellSize.height);
-            // Never on screen here, so only something that reads the whole
-            // selection reads them.
+            // Rows that get selected below, off screen where a selection
+            // reaches that far. The terminal's own only spans the screen.
             final lines = terminal.buffer.lines;
-            final offscreen = [
-              for (final row in [2500, 3000, 3500])
+            final selected = [
+              for (final row
+                  in owner == _SelectionOwner.desktopTerminal
+                      ? [4509]
+                      : [2500, 3000, 3500])
                 lines[row] = _CountedLine(lines[row]),
             ];
             jumpToRow(2000);
@@ -5809,6 +5812,9 @@ void registerTerminalScreenTests({
             await drag.moveTo(cell(1, 10));
             await tester.pump();
             screenBuilds = 0;
+            for (final line in selected) {
+              line.reads = 0;
+            }
             for (var i = 0; i < 20; i++) {
               await drag.moveTo(cell(i % 6, 8 + i % 7));
               terminal.write('output $i\r\n');
@@ -5818,8 +5824,7 @@ void registerTerminalScreenTests({
                 4500 + 8 + i % 7,
               );
             }
-            // Back up across thousands of rows, past where it started. The
-            // terminal's own selection only reaches across the screen.
+            // Back up across thousands of rows, past where it started.
             jumpToRow(1000);
             await tester.pump();
             await drag.moveTo(cell(1, 7));
@@ -5832,7 +5837,7 @@ void registerTerminalScreenTests({
             );
 
             expect(screenBuilds, 0);
-            expect(offscreen.map((line) => line.reads), everyElement(0));
+            expect(selected.map((line) => line.reads), everyElement(0));
             await drag.up();
             await _settle(tester);
           }, variant: variant);
