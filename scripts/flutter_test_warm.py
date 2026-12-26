@@ -554,13 +554,25 @@ def prepare(root: Path) -> tuple[list[str], list[str], dict[str, str]]:
     recorded, test = work / 'environment.json', work / 'prepare_test.dart'
     recorded.unlink(missing_ok=True)
     test.write_text(_PRIME_TEST % json.dumps(str(recorded)), encoding='utf-8')
-    run = subprocess.run(
+    process = subprocess.Popen(
         ['flutter', 'test', '--no-pub', '-v', str(test)], cwd=root, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8',
-        errors='replace')
-    if run.returncode or not recorded.is_file():
+        errors='replace', start_new_session=True)
+    try:
+        output, _ = process.communicate()
+    except BaseException:
+        # The Flutter launcher may already have started a compiler. End its
+        # entire group before the server releases this compiler slot.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        process.stdout.close()
+        raise
+    if process.returncode or not recorded.is_file():
         raise Unsupported('the preparation run failed')
-    compiler, tester = parse_commands(run.stdout)
+    compiler, tester = parse_commands(output)
     environment = json.loads(recorded.read_text(encoding='utf-8'))
     fonts = environment.pop('fonts', None)
     if fonts is not None:

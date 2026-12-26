@@ -410,6 +410,24 @@ class ServersTest(unittest.TestCase):
         self.assertEqual(started[0][1].wait(10), 0)
         self.assertTrue(self.answers(started[1][0]))
 
+    def test_stop_during_flutter_preparation_also_stops_its_child(self):
+        fake = self.folder / 'flutter'
+        # A bounded stand-in for a compiler that outlives its launcher.
+        child = ("import pathlib,time\np=pathlib.Path('beat')\n"
+                 "for i in range(100): p.write_text(str(i)); time.sleep(0.04)\n")
+        fake.write_text(f'#!{sys.executable}\nimport subprocess,sys\n'
+                        f'subprocess.run([sys.executable, "-c", {child!r}])\n')
+        fake.chmod(0o700)
+        with mock.patch.dict(os.environ, PATH=str(self.folder) + os.pathsep + os.environ['PATH']):
+            root, process = self.start('active', 'warm.prepare')
+        beat = root / 'beat'
+        self.wait_for(lambda: beat.exists() and beat.read_text())
+        warm.stop(root)
+        self.assertEqual(process.wait(5), 0)
+        last = beat.read_text()
+        time.sleep(0.3)
+        self.assertEqual(beat.read_text(), last)
+
     def test_stop_reaches_a_server_that_is_still_preparing(self):
         root, process = self.start('app', 'lambda root: time.sleep(60)')
         lock = warm.socket_path(root).with_suffix('.lock')
