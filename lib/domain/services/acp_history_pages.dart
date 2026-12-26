@@ -49,6 +49,7 @@ final class AcpHistoryIndex {
     required this.prompts,
     this.anchor,
     this.anchorStart,
+    this.kept,
   });
 
   /// Positions hold until the bridge replaces or rewinds the conversation,
@@ -66,6 +67,10 @@ final class AcpHistoryIndex {
 
   /// Where that anchor starts.
   final int? anchorStart;
+
+  /// Up to where positions of the epoch that the request named still hold.
+  /// `null` when the bridge does not know.
+  final int? kept;
 }
 
 /// One page of a conversation.
@@ -79,7 +84,9 @@ final class AcpHistoryPage {
     required this.first,
     required this.timeline,
     required this.size,
+    this.complete = false,
     this.stale = false,
+    this.children = const {},
   });
 
   /// The epoch its positions belong to.
@@ -95,8 +102,11 @@ final class AcpHistoryPage {
   /// Where what follows the page starts.
   final int to;
 
-  /// Whether nothing comes before the page.
+  /// Whether the bridge has nothing before the page.
   final bool first;
+
+  /// Whether the bridge has the conversation from its first message.
+  final bool complete;
 
   /// The messages and tool calls, numbered below those of any live timeline
   /// and in the order of their positions.
@@ -104,6 +114,10 @@ final class AcpHistoryPage {
 
   /// About how much memory the page takes, in bytes.
   final int size;
+
+  /// All subagents of the conversation, also those that started before the
+  /// page. Only a page with what a rewind left has them.
+  final Set<String> children;
 
   /// Whether there was nothing where the page was asked for.
   bool get isEmpty => from == to;
@@ -203,11 +217,15 @@ Future<AcpHistoryIndex> readAcpHistoryIndex(String body) async =>
     : await compute(_readIndex, body);
 
 /// Reads the answer to a request for a page of [sessionId].
+///
+/// The entries of the page are numbered by their positions, below those of any
+/// live timeline. With [firstOrder] they are numbered from there on instead.
 Future<AcpHistoryPage> readAcpHistoryPage(
   String body, {
   required String sessionId,
+  int? firstOrder,
 }) async {
-  final input = (body: body, sessionId: sessionId);
+  final input = (body: body, sessionId: sessionId, firstOrder: firstOrder);
   return body.length < _workerBodyLength
       ? _readPage(input)
       : await compute(_readPage, input);
@@ -222,6 +240,7 @@ AcpHistoryIndex _readIndex(String body) {
     anchor: anchor,
     // The bridge leaves out a position that is zero.
     anchorStart: anchor == null ? null : _position(answer['anchorStart']) ?? 0,
+    kept: _position(answer['kept']),
     prompts: List.unmodifiable([
       if (answer['prompts'] case final List<Object?> prompts)
         for (final prompt in prompts)
@@ -247,12 +266,14 @@ const _ordersPerPosition = 1024;
 /// Below the orders of all pages.
 const _firstPageOrder = -(1 << 50);
 
-AcpHistoryPage _readPage(({String body, String sessionId}) input) {
+AcpHistoryPage _readPage(
+  ({String body, String sessionId, int? firstOrder}) input,
+) {
   final answer = _unpack(input.body);
   final from = _position(answer['from']) ?? 0;
   final timeline = AcpTimelineBuilder(
     recordTimestamps: false,
-    firstOrder: _firstPageOrder + from * _ordersPerPosition,
+    firstOrder: input.firstOrder ?? _firstPageOrder + from * _ordersPerPosition,
   );
   final frames = [
     if (answer['frames'] case final List<Object?> frames)
@@ -286,8 +307,14 @@ AcpHistoryPage _readPage(({String body, String sessionId}) input) {
     from: from,
     to: _position(answer['to']) ?? from,
     first: answer['first'] == true,
+    complete: answer['complete'] == true,
     timeline: snapshot,
     size: approximateTimelineBytes(snapshot),
+    children: {
+      if (answer['children'] case final List<Object?> children)
+        for (final child in children)
+          if (child is String && child.isNotEmpty) child,
+    },
   );
 }
 

@@ -16,15 +16,18 @@ import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/background_ssh_service.dart';
+import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/screens/home_screen.dart';
+import 'package:monkeyssh/presentation/screens/settings/settings_components.dart';
 import 'package:monkeyssh/presentation/screens/settings_screen.dart';
 
 import '../test/helpers/mocks.dart';
 import '../test/support/settings_import_test_helpers.dart';
+import 'helpers/live_ssh_terminal_helpers.dart';
 
 const _backgroundSshChannel = MethodChannel(
   'xyz.depollsoft.monkeyssh/ssh_service',
@@ -53,6 +56,8 @@ class _FakeActiveSessionsSshService extends SshService {
     final clientDoneCompleter = Completer<void>();
     _clientDoneCompleters[connectionId] = clientDoneCompleter;
     when(() => client.done).thenAnswer((_) => clientDoneCompleter.future);
+    // No server answers here, so the tmux check has nothing to ask.
+    when(() => client.isClosed).thenReturn(true);
     final session = SshSession(
       connectionId: connectionId,
       hostId: hostId,
@@ -172,6 +177,9 @@ void main() {
           authStateProvider.overrideWith(MockAuthStateNotifier.new),
           sshServiceProvider.overrideWithValue(fakeSshService),
           secureTransferServiceProvider.overrideWithValue(transferService),
+          monetizationServiceProvider.overrideWithValue(
+            buildProMonetizationService(),
+          ),
           themeModeNotifierProvider.overrideWith(StaticThemeModeNotifier.new),
           fontSizeNotifierProvider.overrideWith(StaticFontSizeNotifier.new),
           fontFamilyNotifierProvider.overrideWith(StaticFontFamilyNotifier.new),
@@ -206,20 +214,18 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(
-        find.text('Import migration package'),
-        300,
-        scrollable: find.byType(Scrollable).first,
-      );
-      await tester.tap(find.text('Import migration package'));
+      await tester.tap(find.byKey(SettingsCategory.transfer.hubKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Import app data'));
       await tester.pumpAndSettle();
 
       await tester.enterText(find.byType(TextField).last, '1234');
       await tester.tap(find.text('Continue'));
+      await pumpUntilFound(tester, find.text('Replace'));
       await tester.pumpAndSettle();
 
       await tester.tap(find.text('Replace'));
-      await tester.pumpAndSettle();
+      await pumpUntilFound(tester, find.text('Import completed'));
 
       await tester.pumpWidget(
         _buildScreen(container: container, child: const HomeScreen()),
@@ -231,7 +237,7 @@ void main() {
       await tester.tap(find.text('Connections'));
       await tester.pumpAndSettle();
 
-      expect(find.text('No active connections'), findsOneWidget);
+      expect(find.text('no active sessions'), findsOneWidget);
       expect(find.text('Host $originalHostId'), findsNothing);
     },
   );

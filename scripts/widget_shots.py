@@ -53,16 +53,16 @@ void main() => takeWidgetShots(
 '''
 
 
-def share_packages(root: Path, tree: Path) -> None:
-    """Spare the copy of main the work that this checkout has already done."""
-    lock = 'pubspec.lock'
-    if (root / lock).read_bytes().replace(b'\r', b'') == (tree / lock).read_bytes().replace(b'\r', b''):
-        shutil.copytree(root / '.dart_tool', tree / '.dart_tool',
-                        ignore=lambda _, names: [name for name in names if not name.startswith('package_')])
+def prepare_baseline(tree: Path) -> None:
+    # Let Flutter resolve local packages in this tree. A copied package_config
+    # can refer to the modified checkout even when the lockfiles match.
     # Pictures don't need the helper programs, but Flutter wants every asset folder to exist.
     for folder in re.findall(r'- (assets/monkeymux/bin/\S+)', (tree / 'pubspec.yaml').read_text(encoding='utf-8')):
         (tree / folder).mkdir(parents=True, exist_ok=True)
-    (tree / 'assets' / 'monkeymux' / 'manifest.json').write_text('{}')
+    manifest = tree / 'assets' / 'monkeymux' / 'manifest.json'
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text('{}')
+    prepare_checkout(tree)
 
 
 def take(tree: Path, scenes: Path, prefix: Path, args: argparse.Namespace) -> str:
@@ -112,8 +112,7 @@ def main() -> int:
         before = ''
         if not args.after_only:
             with clean_copy() as tree:
-                share_packages(root, tree)
-                prepare_checkout(tree)
+                prepare_baseline(tree)
                 (tree / scenes.parent).mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(root / scenes, tree / scenes)
                 shutil.copyfile(root / HELPER, tree / HELPER)

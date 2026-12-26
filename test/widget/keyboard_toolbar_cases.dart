@@ -2653,6 +2653,61 @@ void registerKeyboardToolbarTests() {
         });
       });
 
+      test('armed modifiers reach Home, End, Page Up and Page Down', () {
+        fakeAsync((async) {
+          final output = <String>[];
+          terminal.onOutput = output.add;
+          final controller = KeyboardToolbarController();
+          addTearDown(controller.dispose);
+          final dispatcher = TerminalToolbarDispatcher(
+            terminal: terminal,
+            controller: controller,
+            refocusTerminal: () {},
+            lightImpact: () async {},
+          );
+
+          void send(TerminalKey key, String sequence) {
+            controller.toggleCtrl();
+            dispatcher.sendNavigationKey(key, sequence);
+          }
+
+          send(TerminalKey.home, '\x1b[H');
+          send(TerminalKey.end, '\x1b[F');
+          send(TerminalKey.pageUp, '\x1b[5~');
+          send(TerminalKey.pageDown, '\x1b[6~');
+          async.flushMicrotasks();
+
+          expect(output, ['\x1b[1;5H', '\x1b[1;5F', '\x1b[5;5~', '\x1b[6;5~']);
+        });
+      });
+
+      test('navigation keys follow application cursor-key mode', () {
+        fakeAsync((async) {
+          final output = <String>[];
+          terminal
+            ..onOutput = output.add
+            ..write('\x1b[?1h');
+          final controller = KeyboardToolbarController();
+          addTearDown(controller.dispose);
+          final dispatcher = TerminalToolbarDispatcher(
+            terminal: terminal,
+            controller: controller,
+            refocusTerminal: () {},
+            lightImpact: () async {},
+          );
+
+          controller.toggleCtrl();
+          dispatcher
+            ..sendNavigationKey(TerminalKey.arrowUp, '\x1b[A')
+            ..sendNavigationKey(TerminalKey.arrowUp, '\x1b[A')
+            ..sendNavigationKey(TerminalKey.home, '\x1b[H')
+            ..sendNavigationKey(TerminalKey.pageUp, '\x1b[5~');
+          async.flushMicrotasks();
+
+          expect(output, ['\x1b[1;5A', '\x1bOA', '\x1bOH', '\x1b[5~']);
+        });
+      });
+
       for (final (name, key, mode, sequence, holdMs, cancel) in const [
         ('arrow keys repeat while held', 'Up', '', '\x1b[A', 160, false),
         (

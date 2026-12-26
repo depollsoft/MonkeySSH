@@ -272,6 +272,18 @@ class _LockScreenState extends ConsumerState<LockScreen> {
           icon: const Icon(Icons.fingerprint),
           label: const Text('Use biometrics'),
         ),
+        // With a PIN field on screen, the field shows the error.
+        if (_error case final error?
+            when _authMethod == AuthMethod.biometric) ...[
+          const SizedBox(height: 8),
+          Text(
+            error,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: colorScheme.error,
+            ),
+            textAlign: TextAlign.center,
+          ),
+        ],
       ],
 
       if (showAuthMethodError) ...[

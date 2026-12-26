@@ -89,6 +89,9 @@ def main() -> int:
         if names_checkout(word, root):
             parser.error(f'`{word}` names a path in this checkout, not in the copy of main. Give paths relative to the repository')
     with clean_copy(args.ref) as tree:
+        target = (tree / folder.relative_to(root)).resolve()
+        if not target.is_relative_to(tree.resolve()):
+            parser.error('the requested folder resolves outside the baseline checkout')
         if any('flutter' in word for word in words):
             prepare_checkout(tree)
         print(f'Running {shlex.join(args.command) or words[0]}', file=sys.stderr, flush=True)
@@ -98,7 +101,7 @@ def main() -> int:
             script = tree.parent / 'command.sh'
             script.write_bytes(f'{words[0]}\n'.replace('\r\n', '\n').encode('utf-8'))
             command = [bash(), script.as_posix()]
-        return subprocess.run(command, cwd=tree / folder.relative_to(root)).returncode
+        return subprocess.run(command, cwd=target).returncode
 
 
 if __name__ == '__main__':

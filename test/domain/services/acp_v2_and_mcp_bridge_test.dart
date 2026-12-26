@@ -1191,11 +1191,17 @@ void main() {
             ..restore(
               earlier.output,
               truncated: false,
+              strayBytes: earlier.strayBytes,
               pendingBytes: earlier.pendingBytes,
             )
             ..addBase64Chunk(base64Encode(stream.sublist(cut)))
             ..flush();
           expect(later.output, whole.output, reason: '$stream cut at $cut');
+          expect(
+            later.strayBytes,
+            stream.takeWhile((byte) => byte & 0xC0 == 0x80).take(3),
+            reason: '$stream cut at $cut',
+          );
         }
       }
     });
@@ -1211,6 +1217,17 @@ void main() {
         }
         expect(decoder.output, '🚀日本語');
         expect(decoder.truncated, isFalse);
+
+        // Those of a start that was dropped are gone with it.
+        final long = AcpV2TerminalDecoder(maxChars: 16)
+          ..addBase64Chunk(base64Encode([0x98, 0x80, 0x41]));
+        expect(long.strayBytes, [0x98, 0x80]);
+        long.addBase64Chunk(base64Encode(utf8.encode('b' * 14)));
+        expect(long.strayBytes, isEmpty);
+        long
+          ..replaceBase64Snapshot(base64Encode([0x80]))
+          ..replaceBase64Snapshot(base64Encode([0x41]));
+        expect(long.strayBytes, isEmpty);
 
         // Malformed base64 is safely ignored.
         decoder.addBase64Chunk('!!!not-valid-base64!!!');

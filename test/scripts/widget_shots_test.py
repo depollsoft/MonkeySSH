@@ -42,20 +42,13 @@ class WidgetShotsTest(unittest.TestCase):
         self.assertEqual([file.read_text() for file in seen['folder'].iterdir()], ['mine'])
         self.assertTrue((ROOT / shots.HELPER).is_file())
 
-    def test_packages_are_shared_only_when_the_lockfiles_match(self):
-        for same in (True, False):
-            with self.subTest(same=same):
-                here, there = self.tree / f'here-{same}', self.tree / f'there-{same}'
-                for tree in (here, there):
-                    tree.mkdir()
-                    (tree / 'pubspec.lock').write_text('one' if same or tree == here else 'two')
-                    (tree / 'pubspec.yaml').write_text('    - assets/monkeymux/bin/linux-amd64/\n')
-                (here / '.dart_tool' / 'build').mkdir(parents=True)
-                (here / '.dart_tool' / 'package_config.json').write_text('{}')
-                shots.share_packages(here, there)
-                self.assertEqual((there / '.dart_tool' / 'package_config.json').exists(), same)
-                self.assertFalse((there / '.dart_tool' / 'build').exists())
-                self.assertTrue((there / 'assets/monkeymux/bin/linux-amd64').is_dir())
+    def test_baseline_resolves_its_own_packages_without_building_helpers(self):
+        (self.tree / 'pubspec.yaml').write_text('    - assets/monkeymux/bin/linux-amd64/\n')
+        with mock.patch.object(shots, 'prepare_checkout') as prepare:
+            shots.prepare_baseline(self.tree)
+        prepare.assert_called_once_with(self.tree)
+        self.assertTrue((self.tree / 'assets/monkeymux/bin/linux-amd64').is_dir())
+        self.assertTrue((self.tree / 'assets/monkeymux/manifest.json').is_file())
 
 
 if __name__ == '__main__':

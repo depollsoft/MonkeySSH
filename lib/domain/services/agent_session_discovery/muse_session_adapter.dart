@@ -40,10 +40,7 @@ ToolSessionInfo? parseMuseSessionMetadata(String raw, {DateTime? modifiedAt}) {
       {
         'session_id': id,
         'workspace_root': cwd,
-        'title': summary?.substring(
-          0,
-          summary.length > 200 ? 200 : summary.length,
-        ),
+        'title': summary == null ? null : utf16Prefix(summary, 200),
         'updated_at_us': modifiedAt?.microsecondsSinceEpoch,
       },
     ]),

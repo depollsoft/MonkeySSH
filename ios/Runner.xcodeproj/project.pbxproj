@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		39B4E3C702B87C74D47F59C1 /* PushNotificationContextKeychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25EB4A49F611F536FDD2D327 /* PushNotificationContextKeychain.swift */; };
+		42A8F23E2F04CA228B929690 /* PushNotificationPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = F36DEBA9E700BD89E5FB9BAE /* PushNotificationPresentation.swift */; };
 		0BBA2D63F69B026808692429 /* ConnectionStatusAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = C26A805B242F5546A209DB80 /* ConnectionStatusAttributes.swift */; };
 		0D148A56B5D9DF36A2760A83 /* ConnectionStatusLiveActivityBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D2BCA6DCB8D9820FBD06A21 /* ConnectionStatusLiveActivityBundle.swift */; };
 		10F236A3A094B53411236F3F /* ConnectionStatusLiveActivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE6E480B21DAC7FC2B72ED72 /* ConnectionStatusLiveActivityManager.swift */; };
@@ -691,6 +693,8 @@
 				368C996A2EC5C1820960D9D8 /* ConnectionStatusAttributes.swift in Sources */,
 				0D148A56B5D9DF36A2760A83 /* ConnectionStatusLiveActivityBundle.swift in Sources */,
 				F8EA8191DE4116532C59A3CE /* ConnectionStatusLiveActivityWidget.swift in Sources */,
+				39B4E3C702B87C74D47F59C1 /* PushNotificationContextKeychain.swift in Sources */,
+				42A8F23E2F04CA228B929690 /* PushNotificationPresentation.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -797,6 +801,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				GENERATE_INFOPLIST_FILE = NO;
+				CODE_SIGN_ENTITLEMENTS = NotificationServiceExtension/NotificationServiceExtension.entitlements;
 				INFOPLIST_FILE = ConnectionStatusLiveActivityExtension/Info.plist;
 				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
 				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
@@ -807,6 +812,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh.private;
 				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.private.ConnectionStatusLiveActivity;
 				PRODUCT_NAME = ConnectionStatusLiveActivityExtension;
 				SKIP_INSTALL = YES;
@@ -882,6 +888,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				GENERATE_INFOPLIST_FILE = NO;
+				CODE_SIGN_ENTITLEMENTS = NotificationServiceExtension/NotificationServiceExtension.entitlements;
 				INFOPLIST_FILE = ConnectionStatusLiveActivityExtension/Info.plist;
 				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
 				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
@@ -892,6 +899,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh.private;
 				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.private.ConnectionStatusLiveActivity;
 				PRODUCT_NAME = ConnectionStatusLiveActivityExtension;
 				SDKROOT = iphoneos;
@@ -1021,6 +1029,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				GENERATE_INFOPLIST_FILE = NO;
+				CODE_SIGN_ENTITLEMENTS = NotificationServiceExtension/NotificationServiceExtension.entitlements;
 				INFOPLIST_FILE = ConnectionStatusLiveActivityExtension/Info.plist;
 				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
 				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
@@ -1031,6 +1040,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh;
 				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.ConnectionStatusLiveActivity;
 				PRODUCT_NAME = ConnectionStatusLiveActivityExtension;
 				SKIP_INSTALL = YES;
@@ -1277,6 +1287,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				GENERATE_INFOPLIST_FILE = NO;
+				CODE_SIGN_ENTITLEMENTS = NotificationServiceExtension/NotificationServiceExtension.entitlements;
 				INFOPLIST_FILE = ConnectionStatusLiveActivityExtension/Info.plist;
 				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
 				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
@@ -1287,6 +1298,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh;
 				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.ConnectionStatusLiveActivity;
 				PRODUCT_NAME = ConnectionStatusLiveActivityExtension;
 				SDKROOT = iphoneos;
@@ -1474,6 +1486,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				GENERATE_INFOPLIST_FILE = NO;
+				CODE_SIGN_ENTITLEMENTS = NotificationServiceExtension/NotificationServiceExtension.entitlements;
 				INFOPLIST_FILE = ConnectionStatusLiveActivityExtension/Info.plist;
 				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
 				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
@@ -1484,6 +1497,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh;
 				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.ConnectionStatusLiveActivity;
 				PRODUCT_NAME = ConnectionStatusLiveActivityExtension;
 				SDKROOT = iphoneos;
@@ -1533,6 +1547,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				GENERATE_INFOPLIST_FILE = NO;
+				CODE_SIGN_ENTITLEMENTS = NotificationServiceExtension/NotificationServiceExtension.entitlements;
 				INFOPLIST_FILE = ConnectionStatusLiveActivityExtension/Info.plist;
 				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
 				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
@@ -1543,6 +1558,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh;
 				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.ConnectionStatusLiveActivity;
 				PRODUCT_NAME = ConnectionStatusLiveActivityExtension;
 				SDKROOT = iphoneos;
@@ -1623,6 +1639,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				GENERATE_INFOPLIST_FILE = NO;
+				CODE_SIGN_ENTITLEMENTS = NotificationServiceExtension/NotificationServiceExtension.entitlements;
 				INFOPLIST_FILE = ConnectionStatusLiveActivityExtension/Info.plist;
 				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
 				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
@@ -1633,6 +1650,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh;
 				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.ConnectionStatusLiveActivity;
 				PRODUCT_NAME = ConnectionStatusLiveActivityExtension;
 				SDKROOT = iphoneos;
@@ -2040,6 +2058,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				GENERATE_INFOPLIST_FILE = NO;
+				CODE_SIGN_ENTITLEMENTS = NotificationServiceExtension/NotificationServiceExtension.entitlements;
 				INFOPLIST_FILE = ConnectionStatusLiveActivityExtension/Info.plist;
 				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
 				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
@@ -2050,6 +2069,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh;
 				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.ConnectionStatusLiveActivity;
 				PRODUCT_NAME = ConnectionStatusLiveActivityExtension;
 				SKIP_INSTALL = YES;
@@ -2319,6 +2339,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				GENERATE_INFOPLIST_FILE = NO;
+				CODE_SIGN_ENTITLEMENTS = NotificationServiceExtension/NotificationServiceExtension.entitlements;
 				INFOPLIST_FILE = ConnectionStatusLiveActivityExtension/Info.plist;
 				INFOPLIST_KEY_CFBundleShortVersionString = "$(MARKETING_VERSION)";
 				INFOPLIST_KEY_CFBundleVersion = "$(CURRENT_PROJECT_VERSION)";
@@ -2329,6 +2350,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = "$(FLUTTER_BUILD_NAME)";
+				MONKEYSSH_APP_BUNDLE_ID = xyz.depollsoft.monkeyssh.private;
 				PRODUCT_BUNDLE_IDENTIFIER = xyz.depollsoft.monkeyssh.private.ConnectionStatusLiveActivity;
 				PRODUCT_NAME = ConnectionStatusLiveActivityExtension;
 				SDKROOT = iphoneos;

@@ -343,6 +343,38 @@ void registerAcpElicitationQuestionsTests() {
       });
     });
 
+    test('a selection limit names one option in the singular', () {
+      String? error(Map<String, Object?> limits, List<String> picks) {
+        final draft = AcpElicitationDraft(
+          _form(
+            required: ['targets'],
+            {
+              'targets': {
+                'type': 'array',
+                'title': 'Targets',
+                'items': {
+                  'anyOf': [
+                    for (final value in ['iOS', 'Android', 'Linux'])
+                      {'const': value, 'title': value},
+                  ],
+                },
+                'default': picks,
+                ...limits,
+              },
+            },
+          ),
+        );
+        addTearDown(draft.release);
+        return draft.errors()['targets'];
+      }
+
+      const all = ['iOS', 'Android', 'Linux'];
+      expect(error({'minItems': 1}, []), 'Choose at least 1 option');
+      expect(error({'minItems': 2}, []), 'Choose at least 2 options');
+      expect(error({'maxItems': 1}, all), 'Choose up to 1 option');
+      expect(error({'maxItems': 2}, all), 'Choose up to 2 options');
+    });
+
     test('controllers outlive a release until the sheet lets go', () {
       final draft = AcpElicitationDraft(_claudeSingle())..hold();
       final controller = draft.controllerFor('question_0_custom');

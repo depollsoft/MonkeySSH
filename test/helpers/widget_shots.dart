@@ -32,6 +32,11 @@ void takeWidgetShots(
           ..physicalSize = size * ratio
           ..devicePixelRatio = ratio;
         addTearDown(tester.view.reset);
+        final dispatcher = tester.binding.platformDispatcher
+          ..platformBrightnessTestValue = theme.brightness;
+        addTearDown(dispatcher.clearPlatformBrightnessTestValue);
+        final shadows = debugDisableShadows;
+        addTearDown(() => debugDisableShadows = shadows);
         debugDisableShadows = false;
         final boundary = GlobalKey();
         final child = scene.value();
@@ -58,7 +63,7 @@ void takeWidgetShots(
               .writeAsBytes(png!.buffer.asUint8List());
         });
         await tester.pumpWidget(const SizedBox());
-        debugDisableShadows = true;
+        debugDisableShadows = shadows;
       });
     }
   }

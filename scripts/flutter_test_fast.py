@@ -4,6 +4,7 @@
     python3 scripts/flutter_test_fast.py test/widget/foo_test.dart --plain-name bar
 
 Takes the arguments of ``flutter test`` and runs the same tests in the same way.
+Outside a terminal the default reporter prints only failures and the final count.
 It saves time in two places:
 
   * ``flutter test`` starts its compiler from the kernel that the previous run
@@ -212,6 +213,13 @@ def get_packages(root: Path) -> None:
         )
         if done.returncode:
             print(done.stdout + done.stderr, file=sys.stderr)
+            raise SystemExit(done.returncode)
+
+
+def reporter_arguments(argv: list[str]) -> list[str]:
+    """Print only failures, so that nobody has to cut the output with a pipe."""
+    chosen = any(a in ('--reporter', '--machine', '-h', '--help') or a.startswith(('--reporter=', '-r')) for a in argv)
+    return [] if chosen or sys.stdout.isatty() else ['--reporter=failures-only']
 
 
 def main(argv: list[str]) -> int:
@@ -222,7 +230,7 @@ def main(argv: list[str]) -> int:
     root = find_repo_root(Path.cwd())
     flutter_root = Path(flutter).resolve().parents[1]
     command = direct_tool_command(Path(flutter)) or [flutter]
-    command.append('test')
+    command += ['test', *reporter_arguments(argv)]
     env = {**os.environ, 'FLUTTER_ROOT': str(flutter_root)}
     if '-h' in argv or '--help' in argv:
         return subprocess.run([*command, *argv], env=env).returncode

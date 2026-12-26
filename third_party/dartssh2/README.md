@@ -69,6 +69,24 @@ patch; that would need backpressure on the transport's socket writes.
   disconnect and burned `MaxSessions` slots (for example when Windows OpenSSH
   refused `AcceptEnv`).
 
+`lib/src/sftp/sftp_listing.dart` (new; `sftp_client.dart` and `ssh_client.dart`
+call it):
+
+- `listdir` and `listdirWithPageTimeout` keep 8 to 64 READDIR requests in
+  flight. Upstream waits a round trip for every 100 names. sshfs does the same
+  with up to 32, lftp with up to 16. `readdir` still asks for one chunk at a
+  time.
+- A server that fails, drops or answers such requests twice is asked again one
+  request at a time, and `SftpServerTraits` remembers that for every SFTP
+  client of the connection. A name that merely comes twice repeats only that
+  listing one by one, because a file may have been replaced meanwhile.
+- `listdirWithPageTimeout` stops once its `stillWanted` returns false, and
+  gives up after the server was silent for `pageTimeout`.
+- `SftpName.identity` tells names apart that differ only in bytes that aren't
+  valid UTF-8.
+- `package:clock` measures how long replies wait for each other, so that tests
+  can do so on a fake clock.
+
 When a channel open or request write throws, `SSHClient._openChannel` cancels
 its private waiter and `SSHChannelController._sendRequest` observes the reply
 it abandons while failing the queue. The caller receives the write error once.

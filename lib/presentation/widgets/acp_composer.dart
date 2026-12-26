@@ -989,12 +989,12 @@ class _AcpComposerState extends State<AcpComposer>
       case TerminalKey.arrowLeft:
         _controller.setText(
           _controller.text,
-          caret: (caret - 1).clamp(0, _controller.text.length),
+          caret: _caretBeside(caret, forward: false),
         );
       case TerminalKey.arrowRight:
         _controller.setText(
           _controller.text,
-          caret: (caret + 1).clamp(0, _controller.text.length),
+          caret: _caretBeside(caret, forward: true),
         );
       case TerminalKey.arrowUp || TerminalKey.pageUp || TerminalKey.home:
         _controller.setText(_controller.text, caret: 0);
@@ -1004,6 +1004,22 @@ class _AcpComposerState extends State<AcpComposer>
         return;
     }
     _focusNode.requestFocus();
+  }
+
+  /// The caret one whole character, such as an emoji, away from [caret].
+  int _caretBeside(int caret, {required bool forward}) {
+    // Covers the character around a caret that is inside one.
+    final range = CharacterRange.at(_controller.text, caret);
+    if (range.isEmpty) {
+      if (forward) {
+        range.moveNext();
+      } else {
+        range.moveBack();
+      }
+    }
+    return forward
+        ? _controller.text.length - range.stringAfterLength
+        : range.stringBeforeLength;
   }
 
   Future<void> _handleAddAction(_AcpAddAction action) async {

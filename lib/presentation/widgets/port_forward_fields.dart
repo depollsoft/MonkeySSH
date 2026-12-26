@@ -1,7 +1,22 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../data/database/database.dart';
 import '../../domain/models/port_forward_type.dart';
+
+/// Compact label for a rule's direction and endpoints, listener first, such
+/// as `R 127.0.0.1:9000 → localhost:3000`.
+String portForwardEndpointLabel(PortForward portForward) {
+  final local = '${portForward.localHost}:${portForward.localPort}';
+  final remote = '${portForward.remoteHost}:${portForward.remotePort}';
+  return switch (portForward.forwardType) {
+    dynamicPortForwardType =>
+      'D ${dynamicPortForwardListenerLabel(portForward.localPort)} · '
+          'SOCKS5 via host',
+    localPortForwardType => 'L $local → $remote',
+    _ => 'R $remote → $local',
+  };
+}
 
 /// Confirms exposing a listener beyond its loopback interface.
 Future<bool> confirmPortForwardExposure({
@@ -223,7 +238,7 @@ class PortForwardEndpointFields extends StatelessWidget {
               ),
               textInputAction: compact ? null : TextInputAction.next,
               validator: (value) =>
-                  value == null || value.isEmpty ? 'Required' : null,
+                  value == null || value.trim().isEmpty ? 'Required' : null,
             ),
           ),
           SizedBox(width: compact ? 12 : 16),

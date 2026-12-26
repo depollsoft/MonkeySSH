@@ -665,7 +665,6 @@ const _knownUnsupportedKeywords = <String>{
   'exitonforwardfailure',
   'fingerprinthash',
   'forkafterauthentication',
-  'forwardagent',
   'forwardx11',
   'forwardx11timeout',
   'forwardx11trusted',
@@ -1070,7 +1069,14 @@ SshConfigDocument parseSshConfig(String text) {
           lineNumber,
           keywordAsWritten,
           SshConfigSkipKind.unsupported,
-          'Dynamic (SOCKS) forwarding isn’t supported.',
+          'SOCKS forwards aren’t imported. Add this one in Port Forwards.',
+        );
+      case 'forwardagent':
+        skip(
+          lineNumber,
+          keywordAsWritten,
+          SshConfigSkipKind.unsupported,
+          'Not imported. Set Forward SSH agent in the host’s settings.',
         );
       default:
         skip(

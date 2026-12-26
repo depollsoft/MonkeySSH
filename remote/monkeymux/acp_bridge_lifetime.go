@@ -132,6 +132,17 @@ func probeAcpBridgeLifetime(socket string) acpBridgeLifetime {
 	return acpBridgeLifetimeFree
 }
 
+// acpBridgeConfirmedGone reports whether err, from a request to bridge id,
+// means that the bridge has ended rather than that it did not answer in time.
+func acpBridgeConfirmedGone(id string, err error) bool {
+	socket, pathErr := acpSocketPath(id)
+	if pathErr != nil || !acpBridgeSocketGone(socket, err) {
+		return false
+	}
+	lifetime := probeAcpBridgeLifetime(socket)
+	return lifetime == acpBridgeLifetimeFree || lifetime == acpBridgeLifetimeAbsent
+}
+
 // removeAcpBridgeResidue deletes the socket, lifetime file, and browser shim
 // directory a bridge that is known to have exited left behind.
 func removeAcpBridgeResidue(socket string) {

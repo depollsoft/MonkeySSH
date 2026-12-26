@@ -55,3 +55,12 @@ updates:
     labels:
       - "go"
     multi-ecosystem-group: "all-dependencies"
+
+  # Push Cloud Functions
+  - package-ecosystem: "npm"
+    directory: "/functions"
+    patterns:
+      - "*"
+    labels:
+      - "javascript"
+    multi-ecosystem-group: "all-dependencies"

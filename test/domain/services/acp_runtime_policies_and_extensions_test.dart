@@ -34,6 +34,8 @@ import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 
+import '../../helpers/uncaught_errors.dart';
+
 Future<void> _settle([int rounds = 6]) async {
   for (var i = 0; i < rounds; i++) {
     await Future<void>.delayed(Duration.zero);
@@ -2191,13 +2193,15 @@ void main() {
       activeServer.emitNotification('_session/retrying', {
         'sessionId': 'sess-1',
         'category': 'rate_limited',
-        'detail': 'SECRET_TOKEN_123 retry in 5s',
+        'detail':
+            '${'SECRET_TOKEN_123 retry in 5s'.padRight(238, '.')}😀 and more',
       });
       await _settle();
       final notice = manager.state.byKeyValue(key.value)!.notice;
       expect(notice, isNotNull);
       expect(notice!.severity, 'warning');
       expect(notice.title, contains('Rate limited'));
+      expect(notice.description, endsWith('.…'));
       expect(
         diagnostics.entries.any(
           (e) => e.fields.values.any((v) => '$v'.contains('SECRET_TOKEN_123')),
@@ -2677,8 +2681,7 @@ void main() {
     });
 
     test('Review fixes — v2 unrelated idle guard, early error without uncaught zone error, messageId correlation, and scoped unprompted cancel', () async {
-      final uncaughtErrors = <Object>[];
-      await runZonedGuarded(() async {
+      final uncaughtErrors = await collectUncaughtErrors(() async {
         late _ScriptedAcpServer serverRef;
         Object? pendingPromptId;
         var promptCallCount = 0;
@@ -2917,7 +2920,7 @@ void main() {
         );
 
         await manager.dispose();
-      }, (error, _) => uncaughtErrors.add(error));
+      });
       expect(uncaughtErrors, isEmpty);
     });
 

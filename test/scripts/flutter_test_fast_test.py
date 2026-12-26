@@ -208,6 +208,22 @@ class PrepareCheckoutTest(unittest.TestCase):
         self.assertEqual(commands[0][1:], ['scripts/build_monkeymux_assets.sh'])
         self.assertEqual(commands[1][1:], ['pub', 'get'])
 
+    def test_prints_only_failures_unless_asked_or_in_a_terminal(self):
+        quiet = ['--reporter=failures-only']
+        with mock.patch.object(fast.sys, 'stdout') as stdout:
+            stdout.isatty.return_value = False
+            self.assertEqual(fast.reporter_arguments(['test/a_test.dart']), quiet)
+            for chosen in ('--reporter=json', '-r', '-rexpanded', '--machine'):
+                self.assertEqual(fast.reporter_arguments([chosen]), [])
+            stdout.isatty.return_value = True
+            self.assertEqual(fast.reporter_arguments(['test/a_test.dart']), [])
+
+    def test_failed_package_resolution_stops_the_check(self):
+        with mock.patch.object(fast.subprocess, 'run', return_value=subprocess.CompletedProcess([], 4, '', 'failed')):
+            with self.assertRaises(SystemExit) as error:
+                fast.get_packages(self.root)
+        self.assertEqual(error.exception.code, 4)
+
     def test_prepares_only_what_the_arguments_need(self):
         for args, scripts, packages in (['a_test.dart'], 1, 1), (['--no-test-assets'], 0, 1), (['--help'], 0, 0):
             with (
@@ -220,7 +236,7 @@ class PrepareCheckoutTest(unittest.TestCase):
                 commands = [call.args[0][1:] for call in run.call_args_list]
                 self.assertEqual(commands.count(['scripts/build_monkeymux_assets.sh']), scripts)
                 self.assertEqual(commands.count(['pub', 'get']), packages)
-                self.assertEqual(commands[-1], ['test', *args])
+                self.assertEqual(commands[-1], ['test', *fast.reporter_arguments(args), *args])
 
     def test_does_nothing_once_both_are_there(self):
         write(self.root / 'assets' / 'monkeymux' / 'manifest.json', '{}', 10)

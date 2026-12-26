@@ -18,14 +18,15 @@ def fetch_commits(repo, pr, token, urlopen=urllib.request.urlopen):
     headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'}
     commits = []
     page = 1
-    while len(commits) < MAX_COMMITS:
+    # GitHub lists the oldest commit first, so the newest are on the last page.
+    while True:
         url = f'https://api.github.com/repos/{repo}/pulls/{pr}/commits?per_page=100&page={page}'
         data = json.loads(urlopen(urllib.request.Request(url, headers=headers)).read())
         commits.extend(data)
         if len(data) < 100:
             break
         page += 1
-    return commits[:MAX_COMMITS]
+    return commits[-MAX_COMMITS:]
 
 
 def env_block(commits, delimiter=None):
