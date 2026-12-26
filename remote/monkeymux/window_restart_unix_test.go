@@ -862,12 +862,13 @@ func TestRestartRejectedAfterDeferredExitClosesSoleWindow(t *testing.T) {
 	enrichRestoreForRestart = func(restore *serverRestore) {
 		// Kill the sole window's process during resume discovery so
 		// markWindowClosed observes window.restarting == true and defers close
-		// via exitedDuringRestart.
+		// via exitedDuringRestart. Use SIGKILL rather than SIGHUP because test
+		// runners launched under nohup/background shells ignore SIGHUP.
 		server.mu.Lock()
 		proc := win.proc
 		server.mu.Unlock()
 		if proc != nil {
-			proc.Hangup()
+			proc.Kill()
 		}
 		waitUntil(t, 3*time.Second, 10*time.Millisecond, func() bool {
 			server.mu.Lock()
