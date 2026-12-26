@@ -10,8 +10,9 @@ import 'package:material_ui/material_ui.dart';
 ///
 /// [MarkdownBody] replaces every text it shows each time its source changes.
 /// This keeps both the parsed Markdown blocks and their widgets for finalized
-/// top-level prefixes, so a word that streams in only parses and rebuilds the
-/// trailing open block instead of re-parsing the full message.
+/// top-level prefixes, so a word that streams in only parses the trailing open
+/// block instead of re-parsing the full message. Within that block, it keeps
+/// the widgets of the list items and table rows that did not change.
 class AcpMarkdownBody extends MarkdownBody {
   /// Creates a Markdown body.
   const AcpMarkdownBody({
@@ -284,12 +285,12 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
   String _finalizedPrefix = '';
   final _finalizedBlocks = <_Block>[];
   final _trailingBlocks = <_Block>[];
-  late MarkdownStyleSheet _styleSheet;
+
+  /// Holds the widgets of every block that is kept, so a new one replaces them
+  /// all.
+  late MarkdownBuilder _builder;
   late Widget _spacer;
   List<Widget> _children = const [];
-
-  /// Collects the recognizers of the block that is being built.
-  var _recognizers = <GestureRecognizer>[];
 
   @override
   void didChangeDependencies() {
@@ -314,18 +315,14 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
     super.dispose();
   }
 
-  void _dropBlocksFrom(List<_Block> target, int start) {
-    for (final block in target.skip(start)) {
+  void _dropAllBlocks() {
+    for (final block in [..._finalizedBlocks, ..._trailingBlocks]) {
       for (final recognizer in block.recognizers) {
         recognizer.dispose();
       }
     }
-    target.length = start;
-  }
-
-  void _dropAllBlocks() {
-    _dropBlocksFrom(_finalizedBlocks, 0);
-    _dropBlocksFrom(_trailingBlocks, 0);
+    _finalizedBlocks.clear();
+    _trailingBlocks.clear();
     _finalizedPrefix = '';
   }
 
@@ -349,31 +346,34 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
     return blocks;
   }
 
-  MarkdownBuilder _createBuilder() => MarkdownBuilder(
-    delegate: this,
-    selectable: widget.selectable,
-    styleSheet: _styleSheet,
-    imageDirectory: widget.imageDirectory,
-    imageBuilder: widget.imageBuilder,
-    checkboxBuilder: widget.checkboxBuilder,
-    bulletBuilder: widget.bulletBuilder,
-    builders: widget.builders,
-    paddingBuilders: widget.paddingBuilders,
-    fitContent: widget.fitContent,
-    listItemCrossAxisAlignment: widget.listItemCrossAxisAlignment,
-    onSelectionChanged: widget.onSelectionChanged,
-    onTapText: widget.onTapText,
-    contextMenuBuilder: widget.contextMenuBuilder,
-    softLineBreak: widget.softLineBreak,
-  );
+  MarkdownBuilder _createBuilder(MarkdownStyleSheet styleSheet) =>
+      MarkdownBuilder(
+        delegate: this,
+        selectable: widget.selectable,
+        styleSheet: styleSheet,
+        imageDirectory: widget.imageDirectory,
+        imageBuilder: widget.imageBuilder,
+        checkboxBuilder: widget.checkboxBuilder,
+        bulletBuilder: widget.bulletBuilder,
+        builders: widget.builders,
+        paddingBuilders: widget.paddingBuilders,
+        fitContent: widget.fitContent,
+        listItemCrossAxisAlignment: widget.listItemCrossAxisAlignment,
+        onSelectionChanged: widget.onSelectionChanged,
+        onTapText: widget.onTapText,
+        contextMenuBuilder: widget.contextMenuBuilder,
+        softLineBreak: widget.softLineBreak,
+        reusesBlocks: true,
+      );
 
   void _update({required bool keepsBlocks}) {
     if (!keepsBlocks) {
-      _styleSheet = MarkdownStyleSheet.fromTheme(Theme.of(context))
+      final styleSheet = MarkdownStyleSheet.fromTheme(Theme.of(context))
           .copyWith(textScaler: MediaQuery.textScalerOf(context))
           .merge(widget.styleSheet);
-      _spacer = SizedBox(height: _styleSheet.blockSpacing);
       _dropAllBlocks();
+      _builder = _createBuilder(styleSheet);
+      _spacer = SizedBox(height: styleSheet.blockSpacing);
     }
 
     final data = widget.data;
@@ -393,68 +393,41 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
         ? data
         : data.substring(_finalizedPrefix.length);
     final newlyFinalizedLength = findFinalizedMarkdownPrefixLength(suffix);
-    final builder = _createBuilder();
-
+    final finalized = _parseTopLevelBlocks(
+      suffix.substring(0, newlyFinalizedLength),
+    );
+    final trailing = _parseTopLevelBlocks(
+      suffix.substring(newlyFinalizedLength),
+    );
     if (newlyFinalizedLength > 0) {
-      final newlyFinalizedSlice = suffix.substring(0, newlyFinalizedLength);
-      final parsedFinalized = _parseTopLevelBlocks(newlyFinalizedSlice);
-      // Reuse any leading trailing-block widgets whose AST already matches
-      // before freezing them into [_finalizedBlocks].
-      var reused = 0;
-      if (keepsBlocks) {
-        while (reused < _trailingBlocks.length &&
-            reused < parsedFinalized.length &&
-            _areSameNodes(
-              _trailingBlocks[reused].nodes,
-              parsedFinalized[reused],
-            )) {
-          _finalizedBlocks.add(_trailingBlocks[reused]);
-          reused++;
-        }
-      }
-      // Drop remaining stale trailing blocks before building newly finalized
-      // blocks and the new trailing open slice.
-      _dropBlocksFrom(_trailingBlocks, reused);
-      _trailingBlocks.clear();
-      for (final nodes in parsedFinalized.skip(reused)) {
-        _recognizers = [];
-        final children = builder.build(nodes);
-        _finalizedBlocks.add((
-          nodes: nodes,
-          children: children,
-          recognizers: _recognizers,
-        ));
-      }
       _finalizedPrefix = data.substring(
         0,
         _finalizedPrefix.length + newlyFinalizedLength,
       );
     }
 
-    final trailingSlice = _finalizedPrefix.isEmpty
-        ? data
-        : data.substring(_finalizedPrefix.length);
-    final trailingParsed = _parseTopLevelBlocks(trailingSlice);
-    var keptTrailing = 0;
-    if (keepsBlocks) {
-      while (keptTrailing < _trailingBlocks.length &&
-          keptTrailing < trailingParsed.length &&
-          _areSameNodes(
-            _trailingBlocks[keptTrailing].nodes,
-            trailingParsed[keptTrailing],
-          )) {
-        keptTrailing++;
+    final old = [..._trailingBlocks];
+    _trailingBlocks.clear();
+    final usedRecognizers = Set<GestureRecognizer>.identity();
+    for (final (index, nodes) in finalized.followedBy(trailing).indexed) {
+      final _Block block;
+      if (index < old.length && _reuseNodes(old[index].nodes, nodes)) {
+        block = old[index];
+      } else {
+        final children = _builder.build(nodes);
+        block = (nodes: nodes, children: children, recognizers: _builder.links);
       }
+      (index < finalized.length ? _finalizedBlocks : _trailingBlocks).add(
+        block,
+      );
+      usedRecognizers.addAll(block.recognizers);
     }
-    _dropBlocksFrom(_trailingBlocks, keptTrailing);
-    for (final nodes in trailingParsed.skip(keptTrailing)) {
-      _recognizers = [];
-      final children = builder.build(nodes);
-      _trailingBlocks.add((
-        nodes: nodes,
-        children: children,
-        recognizers: _recognizers,
-      ));
+    // The items that a block keeps bring their links along from the block that
+    // it replaces.
+    for (final block in old) {
+      for (final recognizer in block.recognizers) {
+        if (!usedRecognizers.contains(recognizer)) recognizer.dispose();
+      }
     }
 
     _children = [];
@@ -471,12 +444,9 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
   }
 
   @override
-  GestureRecognizer createLink(String text, String? href, String title) {
-    final recognizer = TapGestureRecognizer()
-      ..onTap = () => widget.onTapLink?.call(text, href, title);
-    _recognizers.add(recognizer);
-    return recognizer;
-  }
+  GestureRecognizer createLink(String text, String? href, String title) =>
+      TapGestureRecognizer()
+        ..onTap = () => widget.onTapLink?.call(text, href, title);
 
   @override
   TextSpan formatText(MarkdownStyleSheet styleSheet, String code) => TextSpan(
@@ -488,27 +458,29 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
   Widget build(BuildContext context) => widget._arrange(context, _children);
 }
 
-bool _isSameNode(md.Node a, md.Node b) {
-  if (identical(a, b)) return true;
-  if (a is md.Element && b is md.Element) {
-    return a.tag == b.tag &&
-        mapEquals(a.attributes, b.attributes) &&
-        _areSameNodes(a.children, b.children);
+/// Whether [next] shows the same as [old].
+///
+/// Puts each node of [old] that [next] repeats in the same place back into
+/// [next], because [MarkdownBuilder] finds the widgets of an element by its
+/// identity.
+bool _reuseNodes(List<md.Node>? old, List<md.Node>? next) {
+  if (old == null || next == null) return old == next;
+  var same = old.length == next.length;
+  for (var i = 0; i < old.length && i < next.length; i++) {
+    if (_reuseNode(old[i], next[i])) {
+      next[i] = old[i];
+    } else {
+      same = false;
+    }
   }
-  return a is md.Text && b is md.Text && a.text == b.text;
+  return same;
 }
 
-/// Whether [nodes] show nothing. [MarkdownBuilder] adds an empty text to an
-/// empty table cell or list item.
-bool _isBlank(List<md.Node>? nodes) =>
-    nodes == null ||
-    nodes.every((node) => node is md.Text && node.text.isEmpty);
-
-bool _areSameNodes(List<md.Node>? a, List<md.Node>? b) {
-  if (_isBlank(a) && _isBlank(b)) return true;
-  if (a == null || b == null || a.length != b.length) return a == b;
-  for (var i = 0; i < a.length; i++) {
-    if (!_isSameNode(a[i], b[i])) return false;
+bool _reuseNode(md.Node old, md.Node next) {
+  if (old is md.Element && next is md.Element) {
+    return old.tag == next.tag &&
+        mapEquals(old.attributes, next.attributes) &&
+        _reuseNodes(old.children, next.children);
   }
-  return true;
+  return old is md.Text && next is md.Text && old.text == next.text;
 }

@@ -7,7 +7,9 @@ are kept; the upstream tests, example app and screenshots live in the upstream
 repository. `analysis_options.yaml` is ours and only sets the formatter's page
 width; with it, `dart format` changes nothing.
 
-## Patch
+## Patches
+
+### Material imports
 
 Flutter 3.50 deprecates `package:flutter/material.dart` and
 `package:flutter/cupertino.dart` in favour of the `material_ui` and
@@ -17,7 +19,7 @@ classes from the SDK's. Upstream 1.0.12 still imports the SDK libraries, so
 inside the app it could not take the app's `ThemeData`, and its selectable
 text looked up an SDK `Theme` that is not there.
 
-The patch changes no code, only where the same names come from:
+This patch changes no code, only where the same names come from:
 
 - `lib/src/*.dart`: `package:flutter/material.dart` becomes
   `package:material_ui/material_ui.dart`, and `package:flutter/cupertino.dart`
@@ -25,5 +27,22 @@ The patch changes no code, only where the same names come from:
 - `pubspec.yaml`: adds those two dependencies and drops the dev dependencies
   and screenshot entries that belong to the files not kept.
 
+### Reused blocks
+
+`MarkdownBuilder` in `lib/src/builder.dart` takes `reusesBlocks` (off by
+default, and off in upstream's own widgets). A builder with it returns the same
+widget again for an element that an earlier `build` was given in the same
+place, so that `AcpMarkdownBody` rebuilds only the last item of a list or table
+that streams in. `links` lists the link recognizers in what `build` returned.
+For this, the builder no longer adds an empty text to a blank table cell or
+list item of the document it was given.
+
+### Block tags
+
+`_kBlockTags` in `lib/src/builder.dart` is a set. Upstream's list grows with
+every `build` that has a block builder.
+
+## Going back to upstream
+
 Replace this directory with the published package once upstream moves to
-`material_ui`.
+`material_ui`, and carry the last two patches over.
