@@ -22,10 +22,8 @@ import '../../helpers/mocks.dart';
 import '../../helpers/test_directory.dart';
 import '../../helpers/test_fixtures.dart';
 
-class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
-
 /// A session in a MonkeyMux [workspace] with an agent tool cache of its own.
-({SshSession session, _MockMonkeyMuxService monkeyMux, TmuxService service})
+({SshSession session, MockMonkeyMuxService monkeyMux, TmuxService service})
 _monkeyMuxHost(
   int connectionId, {
   String workspace = 'work',
@@ -39,7 +37,7 @@ _monkeyMuxHost(
   final session = testSshSession(client, connectionId: connectionId)
     ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
     ..remoteMuxSessionName = workspace;
-  final monkeyMux = _MockMonkeyMuxService();
+  final monkeyMux = MockMonkeyMuxService();
   final service = TmuxService(monkeyMux: monkeyMux);
   addTearDown(() => service.clearCache(connectionId));
   return (session: session, monkeyMux: monkeyMux, service: service);

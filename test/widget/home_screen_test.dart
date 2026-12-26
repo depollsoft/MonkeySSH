@@ -287,7 +287,7 @@ Snippet _buildSnippet({
 /// A connected workspace and the services its badge on the home screen reads.
 typedef _WorkspaceBadge = ({
   SshSession session,
-  _MutableActiveSessionsNotifier sessions,
+  MutableActiveSessionsNotifier sessions,
   MockTmuxService tmux,
   MockMonkeyMuxService monkeyMux,
 });
@@ -301,14 +301,11 @@ typedef _DuoPose = ({
   List<DisplayFeature> features,
 });
 
-typedef _MutableActiveSessionsNotifier = MutableActiveSessionsNotifier;
-const _buildActiveConnection = buildActiveConnection;
-
 SshSession _badgeSession({int hostId = 1}) => SshSession(
   connectionId: 7,
   hostId: hostId,
   client: MockSshClient(),
-  config: _buildActiveConnection(connectionId: 7, hostId: hostId).config,
+  config: buildActiveConnection(connectionId: 7, hostId: hostId).config,
 );
 
 TerminalPreviewSnapshot _buildStyledPreviewSnapshot() {
@@ -1623,7 +1620,7 @@ void main() {
     /// opens as a page that adds its route to [openedRoutes].
     Future<GoRouter> pumpHomeWithTerminalRoute(
       WidgetTester tester,
-      _MutableActiveSessionsNotifier sessions,
+      MutableActiveSessionsNotifier sessions,
       List<String> openedRoutes, {
       HomeScreenTab initialTab = HomeScreenTab.connections,
     }) async {
@@ -1680,9 +1677,9 @@ void main() {
       tester,
     ) async {
       final openedRoutes = <String>[];
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             state: SshConnectionState.connecting,
@@ -1714,9 +1711,9 @@ void main() {
       tester,
     ) async {
       final openedRoutes = <String>[];
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             state: SshConnectionState.connecting,
@@ -1753,9 +1750,9 @@ void main() {
 
     testWidgets('connections preview tap opens terminal route', (tester) async {
       final openedRoutes = <String>[];
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             state: SshConnectionState.connecting,
@@ -1777,7 +1774,7 @@ void main() {
       void count() => changes++;
       previewed.addListener(count);
       sessionsNotifier.updatePreviewOnly(
-        _buildActiveConnection(
+        buildActiveConnection(
           connectionId: 7,
           hostId: 1,
           state: SshConnectionState.connecting,
@@ -1815,14 +1812,14 @@ void main() {
       tester,
     ) async {
       final openedRoutes = <String>[];
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             state: SshConnectionState.connecting,
           ),
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 8,
             hostId: 1,
             state: SshConnectionState.connecting,
@@ -1864,9 +1861,9 @@ void main() {
       'terminal route return clears the app theme override immediately',
       (tester) async {
         final db = openTestDatabase();
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 7,
               hostId: 1,
               state: SshConnectionState.connecting,
@@ -1948,9 +1945,9 @@ void main() {
 
     testWidgets('hosts preview tap opens terminal route', (tester) async {
       final openedRoutes = <String>[];
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             state: SshConnectionState.connecting,
@@ -1984,10 +1981,10 @@ void main() {
       final db = openTestDatabase();
       final hosts = StreamController<List<Host>>();
       addTearDown(hosts.close);
-      final sessions = _MutableActiveSessionsNotifier(
+      final sessions = MutableActiveSessionsNotifier(
         initialConnections: [
           for (var id = 1; id <= 2; id++)
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: id,
               hostId: 1,
               state: SshConnectionState.connecting,
@@ -2032,16 +2029,16 @@ void main() {
       (tester) async {
         final db = openTestDatabase();
         final host = _buildHost(id: 1, label: 'Alpha', sortOrder: 0);
-        final sessions = _MutableActiveSessionsNotifier(
+        final sessions = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 1,
               hostId: 1,
               state: SshConnectionState.connected,
               preview: 'initial output line',
               windowTitle: 'Initial Title',
             ),
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 2,
               hostId: 1,
               state: SshConnectionState.connected,
@@ -2102,7 +2099,7 @@ void main() {
 
         // Simulate a decoupled live preview tick (bumps preview revision only).
         sessions.updatePreviewOnly(
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 1,
             hostId: 1,
             state: SshConnectionState.connected,
@@ -2142,10 +2139,10 @@ void main() {
         await tester.binding.setSurfaceSize(const Size(400, 500));
         addTearDown(() => tester.binding.setSurfaceSize(null));
         final openedRoutes = <String>[];
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
             for (var id = 1; id <= 12; id++)
-              _buildActiveConnection(
+              buildActiveConnection(
                 connectionId: id,
                 hostId: 1,
                 state: SshConnectionState.connecting,
@@ -2221,8 +2218,8 @@ void main() {
     addTearDown(hostsController.close);
 
     final session = _badgeSession();
-    final sessionsNotifier = _MutableActiveSessionsNotifier(
-      initialConnections: [_buildActiveConnection(connectionId: 7, hostId: 1)],
+    final sessionsNotifier = MutableActiveSessionsNotifier(
+      initialConnections: [buildActiveConnection(connectionId: 7, hostId: 1)],
       initialSessions: [session],
     );
 
@@ -2282,9 +2279,9 @@ void main() {
       final session = _badgeSession()
         ..remoteMuxBackend = backend
         ..remoteMuxSessionName = 'work';
-      final sessions = _MutableActiveSessionsNotifier(
+      final sessions = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             remoteMuxBackend: backend,
@@ -2353,9 +2350,9 @@ void main() {
         final tmux = MockTmuxService();
         final monkeyMux = _homeMonkeyMuxService();
         final session = _badgeSession();
-        final sessions = _MutableActiveSessionsNotifier(
+        final sessions = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(connectionId: 7, hostId: 1),
+            buildActiveConnection(connectionId: 7, hostId: 1),
           ],
           initialSessions: [session],
         );
@@ -2404,7 +2401,7 @@ void main() {
 
         for (var update = 0; update < 5; update++) {
           sessions.setActiveConnections([
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 7,
               hostId: 1,
               preview: 'output $update',
@@ -2484,9 +2481,9 @@ void main() {
 
         var presetLoadStarted = false;
         final session = _badgeSession();
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(connectionId: 7, hostId: 1),
+            buildActiveConnection(connectionId: 7, hostId: 1),
           ],
           initialSessions: [session],
         );
@@ -2583,9 +2580,9 @@ void main() {
     final session = _badgeSession()
       ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
       ..remoteMuxSessionName = 'workspace';
-    final sessions = _MutableActiveSessionsNotifier(
+    final sessions = MutableActiveSessionsNotifier(
       initialConnections: [
-        _buildActiveConnection(
+        buildActiveConnection(
           connectionId: 7,
           hostId: 1,
           remoteMuxBackend: RemoteMuxBackend.monkeyMux,
@@ -2660,9 +2657,9 @@ void main() {
       ..remoteMuxSessionName = name;
     return (
       session: session,
-      sessions: _MutableActiveSessionsNotifier(
+      sessions: MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             remoteMuxBackend: backend,
@@ -2913,10 +2910,8 @@ void main() {
       var oldSubscriptionCancellationStarted = false;
       var currentSessionName = 'old-session';
       final session = _badgeSession();
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(connectionId: 7, hostId: 1),
-        ],
+      final sessionsNotifier = MutableActiveSessionsNotifier(
+        initialConnections: [buildActiveConnection(connectionId: 7, hostId: 1)],
         initialSessions: [session],
       );
       when(() => tmuxService.currentSessionName(session))
@@ -3162,9 +3157,9 @@ void main() {
 
       const sessionName = 'work';
       final session = _badgeSession();
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 7,
             hostId: 1,
             preview: 'ready',
@@ -3228,10 +3223,8 @@ void main() {
 
       final delayedWindows = Completer<List<TmuxWindow>>();
       final session = _badgeSession();
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
-        initialConnections: [
-          _buildActiveConnection(connectionId: 7, hostId: 1),
-        ],
+      final sessionsNotifier = MutableActiveSessionsNotifier(
+        initialConnections: [buildActiveConnection(connectionId: 7, hostId: 1)],
         initialSessions: [session],
       );
 
@@ -3302,8 +3295,8 @@ void main() {
     addTearDown(hostsController.close);
 
     final session = _badgeSession();
-    final sessionsNotifier = _MutableActiveSessionsNotifier(
-      initialConnections: [_buildActiveConnection(connectionId: 7, hostId: 1)],
+    final sessionsNotifier = MutableActiveSessionsNotifier(
+      initialConnections: [buildActiveConnection(connectionId: 7, hostId: 1)],
       initialSessions: [session],
     );
 
@@ -3393,9 +3386,9 @@ void main() {
         tmuxSessionName: 'work',
       );
       final session = _badgeSession(hostId: host.id);
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(connectionId: 7, hostId: host.id),
+          buildActiveConnection(connectionId: 7, hostId: host.id),
         ],
         initialSessions: [session],
       );
@@ -3549,11 +3542,11 @@ void main() {
       connectionId: 7,
       hostId: host.id,
       client: client,
-      config: _buildActiveConnection(connectionId: 7, hostId: host.id).config,
+      config: buildActiveConnection(connectionId: 7, hostId: host.id).config,
     );
-    final sessionsNotifier = _MutableActiveSessionsNotifier(
+    final sessionsNotifier = MutableActiveSessionsNotifier(
       initialConnections: [
-        _buildActiveConnection(connectionId: 7, hostId: host.id),
+        buildActiveConnection(connectionId: 7, hostId: host.id),
       ],
       initialSessions: [session],
     );
@@ -3697,11 +3690,11 @@ void main() {
         connectionId: 9,
         hostId: host.id,
         client: MockSshClient(),
-        config: _buildActiveConnection(connectionId: 9, hostId: host.id).config,
+        config: buildActiveConnection(connectionId: 9, hostId: host.id).config,
       );
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(connectionId: 9, hostId: host.id),
+          buildActiveConnection(connectionId: 9, hostId: host.id),
         ],
         initialSessions: [session],
       );
@@ -3858,16 +3851,16 @@ void main() {
               connectionId: 10,
               hostId: host.id,
               client: MockSshClient(),
-              config: _buildActiveConnection(
+              config: buildActiveConnection(
                 connectionId: 10,
                 hostId: host.id,
               ).config,
             )
             ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
             ..remoteMuxSessionName = 'work';
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(connectionId: 10, hostId: host.id),
+          buildActiveConnection(connectionId: 10, hostId: host.id),
         ],
         initialSessions: [session],
       );
@@ -4019,7 +4012,7 @@ void main() {
               connectionId: 10,
               hostId: host.id,
               client: MockSshClient(),
-              config: _buildActiveConnection(
+              config: buildActiveConnection(
                 connectionId: 10,
                 hostId: host.id,
               ).config,
@@ -4029,9 +4022,9 @@ void main() {
             ..activeNativeAcpSessionKey = nativeKey
             ..hasExplicitTerminalSelection = false
             ..setTerminalParsingPaused(paused: initiallyPaused);
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [
-          _buildActiveConnection(connectionId: 10, hostId: host.id),
+          buildActiveConnection(connectionId: 10, hostId: host.id),
         ],
         initialSessions: [session],
       );
@@ -4246,9 +4239,9 @@ void main() {
     tester,
   ) async {
     final db = openTestDatabase();
-    final sessionsNotifier = _MutableActiveSessionsNotifier(
+    final sessionsNotifier = MutableActiveSessionsNotifier(
       initialConnections: [
-        _buildActiveConnection(
+        buildActiveConnection(
           connectionId: 7,
           hostId: 1,
           state: SshConnectionState.connecting,
@@ -4287,14 +4280,14 @@ void main() {
       tester,
     ) async {
       final db = openTestDatabase();
-      final connectionA = _buildActiveConnection(
+      final connectionA = buildActiveConnection(
         connectionId: 1,
         hostId: 1,
         preview: 'A unchanged',
       );
       ActiveConnection connectionB(String preview) =>
-          _buildActiveConnection(connectionId: 2, hostId: 2, preview: preview);
-      final sessions = _MutableActiveSessionsNotifier(
+          buildActiveConnection(connectionId: 2, hostId: 2, preview: preview);
+      final sessions = MutableActiveSessionsNotifier(
         initialConnections: [connectionA, connectionB('B before')],
       );
       await tester.pumpWidget(
@@ -4356,17 +4349,17 @@ void main() {
       tester,
     ) async {
       final db = openTestDatabase();
-      final first = _buildActiveConnection(
+      final first = buildActiveConnection(
         connectionId: 1,
         hostId: 1,
         preview: 'one',
       );
-      final second = _buildActiveConnection(
+      final second = buildActiveConnection(
         connectionId: 2,
         hostId: 2,
         preview: 'two',
       );
-      final sessionsNotifier = _MutableActiveSessionsNotifier(
+      final sessionsNotifier = MutableActiveSessionsNotifier(
         initialConnections: [first, second],
       );
       await tester.pumpWidget(
@@ -4412,7 +4405,7 @@ void main() {
       expect(beta.read(), same(betaRow));
 
       sessionsNotifier.setActiveConnections([
-        _buildActiveConnection(connectionId: 1, hostId: 1, preview: 'one!'),
+        buildActiveConnection(connectionId: 1, hostId: 1, preview: 'one!'),
         second,
       ]);
       expect(alpha.read().previewEntries.single.body, 'one!');
@@ -4424,9 +4417,9 @@ void main() {
       (tester) async {
         final db = openTestDatabase();
 
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 1,
               hostId: 1,
               state: SshConnectionState.connected,
@@ -4455,12 +4448,12 @@ void main() {
 
         // Add a connection for host 2. Host 1's badge must still be present.
         sessionsNotifier.setActiveConnections([
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 1,
             hostId: 1,
             state: SshConnectionState.connected,
           ),
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 2,
             hostId: 2,
             state: SshConnectionState.connected,
@@ -4481,16 +4474,16 @@ void main() {
 
         // Both connections still carry stale themes from the opposite mode,
         // as happens after switching appearance without re-entering them.
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 1,
               hostId: 1,
               preview: 'ready',
               previewSnapshot: _buildStyledPreviewSnapshot(),
               terminalTheme: TerminalThemes.defaultLightTheme,
             ),
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 2,
               hostId: 1,
               preview: 'native output',
@@ -4630,14 +4623,14 @@ void main() {
         // 3. Connections tab: dark mode, then switch back to light mode even
         // when connections carry a stale dark theme.
         sessionsNotifier.setActiveConnections([
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 1,
             hostId: 1,
             preview: 'ready',
             previewSnapshot: _buildStyledPreviewSnapshot(),
             terminalTheme: TerminalThemes.defaultDarkTheme,
           ),
-          _buildActiveConnection(
+          buildActiveConnection(
             connectionId: 2,
             hostId: 1,
             preview: 'native output',
@@ -4706,15 +4699,15 @@ void main() {
         final oscOverrides = TerminalOscColorOverrides()
           ..handle('11', const ['#223344']);
 
-        final sessionsNotifier = _MutableActiveSessionsNotifier(
+        final sessionsNotifier = MutableActiveSessionsNotifier(
           initialConnections: [
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 1,
               hostId: 1,
               preview: 'plain terminal',
               terminalTheme: TerminalThemes.defaultLightTheme,
             ),
-            _buildActiveConnection(
+            buildActiveConnection(
               connectionId: 2,
               hostId: 1,
               preview: 'osc terminal',

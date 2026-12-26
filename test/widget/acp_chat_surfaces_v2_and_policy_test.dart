@@ -33,14 +33,13 @@ import 'package:monkeyssh/presentation/widgets/acp_connection_support.dart';
 import 'package:monkeyssh/presentation/widgets/acp_elicitation_form_sheet.dart';
 import 'package:monkeyssh/presentation/widgets/acp_permission_surface.dart';
 
+import '../helpers/mocks.dart';
 import '../helpers/platform_channel_recorder.dart';
 import '../helpers/tooltip_finder.dart';
 import '../support/acp_elicitation_forms.dart';
 import '../support/fake_acp_session_manager.dart';
 import '../support/handoff_agents.dart';
 import '../support/memory_settings_service.dart';
-
-class _MockSshService extends Mock implements SshService {}
 
 class _MockLaunchPreferences extends Mock
     implements HostCliLaunchPreferencesService {}
@@ -86,7 +85,7 @@ Widget _wrapChat(
   bool embedded = false,
   ValueChanged<AcpSessionKey>? onSessionChanged,
 }) {
-  final ssh = _MockSshService();
+  final ssh = MockSshService();
   when(() => ssh.getSessionsForHost(any())).thenReturn(const <SshSession>[]);
   final launchPreferences = _MockLaunchPreferences();
   when(() => launchPreferences.getPreferencesForHost(any()))

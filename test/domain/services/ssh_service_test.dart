@@ -482,15 +482,10 @@ class _RecordingSessionTelemetry extends TelemetryService {
   }
 }
 
-class _MockSshService extends Mock implements SshService {}
-
 class _MockRemoteForward extends Mock implements SSHRemoteForward {}
 
-class _MockPortForwardRepository extends Mock
-    implements PortForwardRepository {}
-
-_MockPortForwardRepository _emptyPortForwardRepository() {
-  final repository = _MockPortForwardRepository();
+MockPortForwardRepository _emptyPortForwardRepository() {
+  final repository = MockPortForwardRepository();
   when(() => repository.getByHostId(any())).thenAnswer((_) async => []);
   return repository;
 }
@@ -4857,7 +4852,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     (ActiveSessionsNotifier, TelemetryService) notifierConnecting(
       Future<SshConnectionResult> Function() connect,
     ) {
-      final sshService = _MockSshService();
+      final sshService = MockSshService();
       final telemetry = _MockTelemetryService();
       when(() => sshService.sessions).thenReturn({});
       when(() => sshService.allSessions).thenReturn(const []);
@@ -6293,7 +6288,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         hostId: 42,
         client: MockSshClient(),
       );
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       when(() => portForwardRepository.getByHostId(42)).thenAnswer(
         (_) async => [
           PortForward(
@@ -9794,11 +9789,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
     });
 
     test('connect fails if host key changes after trust prompt', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
+      final db = openTestDatabase();
       final knownHostsRepository = KnownHostsRepository(db);
-      final probeHostKeyBytes = _ed25519HostKeyBlob([1, 2, 3]);
-      final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
+      final probeHostKeyBytes = ed25519HostKeyBlob([1, 2, 3]);
+      final changedHostKeyBytes = ed25519HostKeyBlob([7, 8, 9]);
       final sockets = [
         _FakeHostKeySocket(probeHostKeyBytes),
         _FakeHostKeySocket(changedHostKeyBytes),

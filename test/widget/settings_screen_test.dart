@@ -43,6 +43,7 @@ import 'package:monkeyssh/presentation/screens/settings/settings_selection.dart'
 import 'package:monkeyssh/presentation/screens/settings_screen.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
+import '../helpers/mocks.dart';
 import '../helpers/recording_url_launcher.dart';
 import '../helpers/tap_visible.dart';
 import '../helpers/view_size.dart';
@@ -122,12 +123,7 @@ class _ThrowingChangePinAuthService extends FakeAuthService {
   }
 }
 
-class _MockMonetizationService extends Mock implements MonetizationService {}
-
 class _NearbyNetwork extends Mock implements NearbyNetwork {}
-
-class _MockSecureTransferService extends Mock
-    implements SecureTransferService {}
 
 class _FixedAuthStateNotifier extends AuthStateNotifier {
   _FixedAuthStateNotifier(this._value);
@@ -157,7 +153,7 @@ Future<void> _pumpSettingsScreen(
             ? const MonetizationEntitlements.pro()
             : const MonetizationEntitlements.free(),
       );
-  final billing = _MockMonetizationService();
+  final billing = MockMonetizationService();
   when(() => billing.currentState).thenReturn(access);
   when(billing.refreshCatalog).thenAnswer((_) async {});
   when(() => billing.canUseFeature(MonetizationFeature.agentManagement))
@@ -2546,7 +2542,7 @@ void main() {
         const message =
             'Cannot export: re-enter the password for host "Alpha" '
             'and the private key for SSH key "Alpha key".';
-        final transferService = _MockSecureTransferService();
+        final transferService = MockSecureTransferService();
         when(
           () => transferService.createFullMigrationPayload(
             transferPassphrase: 'transfer-passphrase',

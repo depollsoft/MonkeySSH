@@ -18,9 +18,6 @@ import '../helpers/mocks.dart';
 import '../helpers/terminal_session_fixture.dart';
 import '../helpers/test_fixtures.dart' show testPortForward;
 
-class _MockPortForwardRepository extends Mock
-    implements PortForwardRepository {}
-
 class _RecordingSshSession extends SshSession {
   _RecordingSshSession({
     required super.connectionId,
@@ -82,7 +79,7 @@ void main() {
       '${hostFails ? 'host ' : ''}edit load ${fails ? 'failure' : 'missing record'} leaves loading',
       (tester) async {
         final hosts = MockHostRepository();
-        final forwards = _MockPortForwardRepository();
+        final forwards = MockPortForwardRepository();
         when(hosts.getAll).thenAnswer((_) async {
           if (hostFails) throw Exception('read failed');
           return [_host()];
@@ -124,7 +121,7 @@ void main() {
     tester,
   ) async {
     final hosts = MockHostRepository();
-    final forwards = _MockPortForwardRepository();
+    final forwards = MockPortForwardRepository();
     var attempts = 0;
     when(hosts.getAll).thenAnswer((_) async => [_host()]);
     when(() => forwards.getById(999)).thenAnswer((_) async {
@@ -179,7 +176,7 @@ void main() {
       'persists a new rule when live activation succeeds: $startSucceeds',
       (tester) async {
         final hostRepository = MockHostRepository();
-        final portForwardRepository = _MockPortForwardRepository();
+        final portForwardRepository = MockPortForwardRepository();
         final session = _RecordingSshSession(
           connectionId: 7,
           startSucceeds: startSucceeds,
@@ -281,7 +278,7 @@ void main() {
     tester,
   ) async {
     final hostRepository = MockHostRepository();
-    final portForwardRepository = _MockPortForwardRepository();
+    final portForwardRepository = MockPortForwardRepository();
     String? savedMessage;
     when(() => portForwardRepository.insert(any())).thenAnswer((_) async => 12);
     await tester.pumpWidget(
@@ -386,7 +383,7 @@ void main() {
         remotePort: 3000,
       );
       registerFallbackValue(existing);
-      final portForwardRepository = _MockPortForwardRepository();
+      final portForwardRepository = MockPortForwardRepository();
       when(() => portForwardRepository.getById(4)).thenAnswer(
         (_) async => existing.copyWith(
           forwardType: 'dynamic',

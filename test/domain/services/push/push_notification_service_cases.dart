@@ -35,6 +35,7 @@ import 'package:monkeyssh/domain/services/telemetry_service.dart';
 
 import '../../../helpers/fake_ssh_service.dart';
 import '../../../helpers/memory_push_context_store.dart';
+import '../../../helpers/mocks.dart';
 import '../../../helpers/recording_diagnostics_logger.dart';
 import '../../../helpers/telemetry_test_fakes.dart';
 
@@ -158,8 +159,6 @@ class _MemorySecretStore implements PushSecretStore {
   @override
   Future<void> write(String key, String value) async => values[key] = value;
 }
-
-class _MockHostRepository extends Mock implements HostRepository {}
 
 class _MockKeyRepository extends Mock implements KeyRepository {}
 
@@ -4505,7 +4504,7 @@ void registerDomainServicesPushPushNotificationServiceTests() {
             .setMockMethodCallHandler(backgroundChannel, null),
       );
 
-      final hostRepo = _MockHostRepository();
+      final hostRepo = MockHostRepository();
       final keyRepo = _MockKeyRepository();
       final knownHostsRepo = _MockKnownHostsRepository();
       when(() => hostRepo.getById(any())).thenAnswer((_) async => null);

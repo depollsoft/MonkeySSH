@@ -9,7 +9,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:monkeyssh/domain/models/remote_multiplexer.dart';
 import 'package:monkeyssh/domain/models/terminal_backend.dart';
-import 'package:monkeyssh/domain/services/monkeymux_service.dart';
 import 'package:monkeyssh/domain/services/shell_completion_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -21,8 +20,6 @@ import '../../helpers/powershell_test_helpers.dart';
 import '../../helpers/test_fixtures.dart';
 
 class _MockByteSink extends Mock implements StreamSink<Uint8List> {}
-
-class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
 const _gitArgument = ShellCompletionInvocation(
   commandLine: 'git c',
@@ -1371,7 +1368,7 @@ void registerDomainServicesShellCompletionServiceTests() {
       final session = testSshSession(client, connectionId: 771, hostId: 77)
         ..remoteMuxBackend = RemoteMuxBackend.monkeyMux
         ..remoteMuxSessionName = 'main';
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       when(() => monkeyMux.supportsWindowsRawRunCommand(session, 'main'))
           .thenAnswer((_) async => true);
       final capturedCommands = <String>[];
@@ -1432,7 +1429,7 @@ void registerDomainServicesShellCompletionServiceTests() {
     // command is found over SSH exec.
     Future<SshSession> expectCompletesOverSshExec(
       ShellCompletionService service,
-      _MockMonkeyMuxService monkeyMux, {
+      MockMonkeyMuxService monkeyMux, {
       required Future<bool> Function() supportsRawCommands,
     }) async {
       final client = MockSshClient();
@@ -1487,7 +1484,7 @@ void registerDomainServicesShellCompletionServiceTests() {
     }
 
     test('falls back to SSH exec for quoted Windows completions on older MonkeyMux helpers', () async {
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       final service = ShellCompletionService(monkeyMux: monkeyMux);
       final session = await expectCompletesOverSshExec(
         service,
@@ -1508,7 +1505,7 @@ void registerDomainServicesShellCompletionServiceTests() {
     });
 
     test('bounds MonkeyMux capability lookup so a stalled channel falls back to SSH exec', () async {
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       await expectCompletesOverSshExec(
         ShellCompletionService(
           monkeyMux: monkeyMux,

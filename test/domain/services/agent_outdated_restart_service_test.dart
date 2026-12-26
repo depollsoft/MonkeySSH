@@ -40,17 +40,13 @@ import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart';
 import '../../helpers/test_directory.dart';
 
-class _MockExecSession extends Mock implements SSHSession {}
-
 class _MockDiscovery extends Mock implements AgentSessionDiscoveryService {}
-
-class _MockMonkeyMuxService extends Mock implements MonkeyMuxService {}
 
 class _MockMonkeyMuxInstaller extends Mock
     implements MonkeyMuxInstallerService {}
 
 SSHSession _execOutput(String output, {int exitCode = 0}) {
-  final exec = _MockExecSession();
+  final exec = MockSSHSession();
   when(() => exec.channel).thenReturn(MockUnderlyingSshChannel());
   when(() => exec.stdout).thenAnswer(
     (_) => Stream<Uint8List>.value(Uint8List.fromList(utf8.encode(output))),
@@ -2011,7 +2007,7 @@ void main() {
 
   group('MonkeyMuxAcpBridgeConnector.acquireLegacyRestartWorkspaceGuard', () {
     test('creates a temporary window, closes it on success or non-sole failure, and preserves it when sole window on failure', () async {
-      final monkeyMux = _MockMonkeyMuxService();
+      final monkeyMux = MockMonkeyMuxService();
       final bridgeService = MonkeyMuxAcpBridgeService(
         installer: _MockMonkeyMuxInstaller(),
         monkeyMuxService: monkeyMux,

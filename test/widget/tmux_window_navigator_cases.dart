@@ -1209,14 +1209,14 @@ void registerTmuxWindowNavigatorTests() {
 
     group('shared recent sessions', () {
       late _MockAgentSessionDiscoveryService discovery;
-      late _MockTmuxService defaultTmux;
+      late MockTmuxService defaultTmux;
       late SshSession session;
       late AppDatabase db;
       setUpAll(() => registerFallbackValue(_navigatorSession()));
       setUp(() {
         db = openTestDatabase();
         discovery = _MockAgentSessionDiscoveryService();
-        defaultTmux = _MockTmuxService();
+        defaultTmux = MockTmuxService();
         session = _navigatorSession();
         when(
           () => _discoverAnySessions(
@@ -1455,7 +1455,7 @@ void registerTmuxWindowNavigatorTests() {
               connectionId: 22,
               remoteVersion: 'SSH-2.0-OpenSSH_for_Windows_9.5',
             );
-            final tmux = _MockTmuxService();
+            final tmux = MockTmuxService();
             when(() => tmux.detectInstalledAgentTools(session)).thenAnswer(
               (_) async => const <AgentLaunchTool>{AgentLaunchTool.openCode},
             );
@@ -1648,7 +1648,7 @@ void registerTmuxWindowNavigatorTests() {
         testWidgets(
           'shows only installed resumable agents and probes only them inBar=$inBar',
           (tester) async {
-            final tmux = _MockTmuxService();
+            final tmux = MockTmuxService();
             when(() => tmux.detectInstalledAgentTools(session)).thenAnswer(
               (_) async => const <AgentLaunchTool>{
                 AgentLaunchTool.claudeCode,
@@ -1712,7 +1712,7 @@ void registerTmuxWindowNavigatorTests() {
           'waits for installed-tool detection and shows empty state when none are resumable inBar=$inBar',
           (tester) async {
             final completer = Completer<Set<AgentLaunchTool>>();
-            final tmux = _MockTmuxService();
+            final tmux = MockTmuxService();
             when(() => tmux.detectInstalledAgentTools(session))
                 .thenAnswer((_) => completer.future);
 
@@ -1748,7 +1748,7 @@ void registerTmuxWindowNavigatorTests() {
           'retries installed-tool detection after failure, refreshes without invalidating cache, and updates via listenable inBar=$inBar',
           (tester) async {
             var refreshAttempt = 0;
-            final tmux = _MockTmuxService();
+            final tmux = MockTmuxService();
             final toolsNotifier = ValueNotifier<Set<AgentLaunchTool>?>(null);
             addTearDown(toolsNotifier.dispose);
             when(() => tmux.installedAgentToolsListenable(session.connectionId))
@@ -1841,7 +1841,7 @@ void registerTmuxWindowNavigatorTests() {
         testWidgets(
           'retains live MonkeyMux resumable window and offers retry when tool detection fails inBar=$inBar',
           (tester) async {
-            final tmux = _MockTmuxService();
+            final tmux = MockTmuxService();
             when(() => tmux.detectInstalledAgentTools(session))
                 .thenAnswer((_) async => throw StateError('probe failed'));
             when(() => tmux.refreshInstalledAgentTools(session)).thenAnswer(
@@ -2317,7 +2317,7 @@ void registerTmuxWindowNavigatorTests() {
     });
 
     group('tmux navigator UI', () {
-      late _MockTmuxService tmuxService;
+      late MockTmuxService tmuxService;
       late _MockAgentLaunchPresetService presetService;
       late _MockAgentSessionDiscoveryService discoveryService;
       late SshSession session;
@@ -2398,7 +2398,7 @@ void registerTmuxWindowNavigatorTests() {
       }
 
       setUp(() {
-        tmuxService = _MockTmuxService();
+        tmuxService = MockTmuxService();
         presetService = _MockAgentLaunchPresetService();
         discoveryService = _MockAgentSessionDiscoveryService();
         session = _navigatorSession();
@@ -4543,7 +4543,7 @@ void registerTmuxWindowNavigatorTests() {
                   ? 'SSH-2.0-OpenSSH_for_Windows_9.5'
                   : 'SSH-2.0-OpenSSH_9.6',
             );
-            final mockTmux = _MockTmuxService();
+            final mockTmux = MockTmuxService();
             when(() => mockTmux.detectInstalledAgentTools(testSession))
                 .thenAnswer((_) async => {tool});
             when(() => mockTmux.resolveAgentToolExecutable(testSession, tool))
@@ -5648,8 +5648,6 @@ void registerTmuxWindowNavigatorTests() {
     });
   });
 }
-
-class _MockTmuxService extends Mock implements TmuxService {}
 
 class _MockAgentLaunchPresetService extends Mock
     implements AgentLaunchPresetService {}

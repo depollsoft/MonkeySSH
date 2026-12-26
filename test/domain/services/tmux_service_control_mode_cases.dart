@@ -15,6 +15,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 
 import '../../helpers/mock_ssh_exec_session.dart';
+import '../../helpers/mocks.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/wait_until.dart';
 
@@ -3327,8 +3328,6 @@ class _MockSshClient extends Mock implements SSHClient {
   bool get isClosed => false;
 }
 
-class _MockExecSession extends Mock implements SSHSession {}
-
 class _MockByteSink extends Mock implements StreamSink<Uint8List> {}
 
 const _execDoneMarker = '__flutty_tmux_exec_done__';
@@ -3390,7 +3389,7 @@ SSHSession _buildOpenExecSession({
   String stderr = '',
   Future<void>? done,
 }) {
-  final session = _MockExecSession();
+  final session = MockSSHSession();
   final doneFuture = done ?? Completer<void>().future;
   when(() => session.stdout).thenAnswer((_) => _openUtf8Stream(stdout));
   when(() => session.stderr).thenAnswer((_) => _openUtf8Stream(stderr));
@@ -3400,7 +3399,7 @@ SSHSession _buildOpenExecSession({
 }
 
 SSHSession _buildClosedExecSession({String stdout = '', String stderr = ''}) {
-  final session = _MockExecSession();
+  final session = MockSSHSession();
   when(() => session.stdout).thenAnswer((_) => _closedUtf8Stream(stdout));
   when(() => session.stderr).thenAnswer((_) => _closedUtf8Stream(stderr));
   when(() => session.done).thenAnswer((_) => Future<void>.value());
@@ -3432,7 +3431,7 @@ SSHSession _buildInteractiveExecSession({
 }) {
   // Deliver the attach block as soon as the observer listens, like tmux does.
   stdoutController.add(_utf8Bytes(_tmuxControlAttachBlock));
-  final session = _MockExecSession();
+  final session = MockSSHSession();
   final doneFuture = done ?? Completer<void>().future;
   final stdinSink = _MockByteSink();
   when(stdinSink.close).thenAnswer((_) => stdinClose ?? Future<void>.value());

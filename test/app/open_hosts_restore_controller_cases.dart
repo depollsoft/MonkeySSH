@@ -31,7 +31,6 @@ typedef _Harness = ({
   OpenHostsRestoreController controller,
 });
 
-
 class _ConnectCall {
   _ConnectCall({
     required this.hostId,

@@ -4567,9 +4567,9 @@ touch "$HOME/installed"
       reconnectBackoff: const [Duration(milliseconds: 20)],
     );
     addTearDown(transport.close);
-    await _waitUntil(() => transport.isConnected);
+    await waitUntil(() => transport.isConnected);
     await channels.single.remoteClose();
-    await _waitUntil(() => !transport.isConnected);
+    await waitUntil(() => !transport.isConnected);
 
     await transport.write(
       utf8.encode(
@@ -4581,7 +4581,7 @@ touch "$HOME/installed"
         .map(_decodeFrame)
         .where((message) => message['type'] == 'input')
         .toList();
-    await _waitUntil(
+    await waitUntil(
       () => channels.length == 2 && inputs(channels[1]).isNotEmpty,
     );
     expect(transport.isConnected, isTrue);
