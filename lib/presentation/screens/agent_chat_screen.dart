@@ -1835,6 +1835,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         return;
       }
       final position = _scroll.position;
+      // The transcript may be sliding there, and stays at the end after that.
+      if (position.isScrollingNotifier.value) return;
       if ((position.pixels - position.maxScrollExtent).abs() > 0.5) {
         _scroll.jumpTo(position.maxScrollExtent);
       }

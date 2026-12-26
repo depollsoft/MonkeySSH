@@ -15,6 +15,9 @@ import 'package:flutter/widgets.dart';
 /// was already at the end, the offset moves with [ScrollMetrics.maxScrollExtent]
 /// during layout so appended output lands in place on the same frame.
 ///
+/// A jump that went past the ends, because it went by an estimate of a lazy
+/// list, comes back within them in the same layout.
+///
 /// The parent physics decide instead when [anchorsEnd] returns false (for
 /// resizes), while a drag, fling or animation is moving the position, and when
 /// it is out of range (overscrolled, or springing back).
@@ -131,6 +134,13 @@ class ViewportEndAnchoredScrollPhysics extends ScrollPhysics {
     }
     final lost = viewportLost + insetDelta;
     if (!viewportResized && insetDelta.abs() <= precisionErrorTolerance) {
+      if (oldPosition.pixels != newPosition.pixels) {
+        return clampDouble(
+          newPosition.pixels,
+          newPosition.minScrollExtent,
+          newPosition.maxScrollExtent,
+        );
+      }
       return super.adjustPositionForNewDimensions(
         oldPosition: oldPosition,
         newPosition: newPosition,

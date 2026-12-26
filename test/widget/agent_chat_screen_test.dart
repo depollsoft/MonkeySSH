@@ -7132,6 +7132,41 @@ void registerAgentChatScreenTests({required int slice}) {
       expect(promptRailStops(tester).count, 12);
     });
 
+    testWidgets('a rewind on another device leaves a jump its prompt', (
+      tester,
+    ) async {
+      for (final wait in [0, 20, 90]) {
+        start();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
+        await tester.pumpAndSettle();
+        // One that has to be loaded, and back from there.
+        for (final (stop, left) in [(20, 80), (70, 75), (30, 60)]) {
+          selectStop(tester, stop);
+          await tester.pump(Duration(milliseconds: wait));
+          await tester.runAsync(() => host.rewindLive(live, turns: left));
+          manager.emit(state());
+          await tester.pumpAndSettle();
+          expect(chatRowsOnScreen(tester).values.first, closeTo(0, 0.5));
+          expect(
+            tester.getTopLeft(row('Prompt $stop')).dy -
+                tester.getTopLeft(find.byType(AcpMessageThread)).dy,
+            inInclusiveRange(0, 30),
+          );
+          expect(promptRailStops(tester), (count: left, current: stop));
+        }
+        // It takes the prompt itself, and the chat goes to its end.
+        selectStop(tester, 55);
+        await tester.pump(Duration(milliseconds: wait));
+        await tester.runAsync(() => host.rewindLive(live, turns: 40));
+        manager.emit(state());
+        await tester.pumpAndSettle();
+        expect(row('Prompt 55'), findsNothing);
+        expect(row('Answer 39').hitTestable(), findsOneWidget);
+        expect(promptRailStops(tester).count, 40);
+      }
+    });
+
     testWidgets('edits and forks from an old message', (tester) async {
       start(hasCursors: true);
       await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
