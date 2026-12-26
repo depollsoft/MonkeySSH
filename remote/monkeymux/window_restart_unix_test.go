@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1046,9 +1047,17 @@ func TestReplaceAcpBridgeWindowCrossProviderKeepsSlotUpdatesNameAndDoesNotLeakSe
 		nativeAcpWindowArguments = origArgs
 	})
 
-	var events []string
+	var (
+		eventsMu sync.Mutex
+		events   []string
+	)
+	recordEvent := func(event string) {
+		eventsMu.Lock()
+		events = append(events, event)
+		eventsMu.Unlock()
+	}
 	stopNativeAcpBridgeForWindow = func(id string) error {
-		events = append(events, "stop:"+id)
+		recordEvent("stop:" + id)
 		return nil
 	}
 	nativeAcpWindowArguments = func(string) ([]string, error) {
@@ -1071,7 +1080,7 @@ func TestReplaceAcpBridgeWindowCrossProviderKeepsSlotUpdatesNameAndDoesNotLeakSe
 	) (*acpBridge, error) {
 		id := nextIDs[startIdx]
 		startIdx++
-		events = append(events, "start:"+id)
+		recordEvent("start:" + id)
 		b := &acpBridge{id: id, providerID: providerID}
 		if configure != nil {
 			configure(b)
@@ -1134,8 +1143,11 @@ func TestReplaceAcpBridgeWindowCrossProviderKeepsSlotUpdatesNameAndDoesNotLeakSe
 		t.Fatalf("handoff default-named window: handled=%v err=%v", handled, err)
 	}
 	// New bridge must start before stopping the outgoing bridge on handoff.
-	if got, want := events, []string{"start:" + nextIDs[0], "stop:" + bridgeA}; !slices.Equal(got, want) {
-		t.Fatalf("events = %v, want %v", got, want)
+	eventsMu.Lock()
+	gotEvents := slices.Clone(events)
+	eventsMu.Unlock()
+	if want := []string{"start:" + nextIDs[0], "stop:" + bridgeA}; !slices.Equal(gotEvents, want) {
+		t.Fatalf("events = %v, want %v", gotEvents, want)
 	}
 	if len(configuredSessionIDs) != 0 {
 		t.Fatalf("cross-provider handoff leaked openSessionIDs: %v", configuredSessionIDs)
