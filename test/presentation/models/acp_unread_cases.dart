@@ -485,6 +485,59 @@ void registerAcpUnreadTests() {
       expect(_unread(marker, builder.snapshot()), isNotNull);
     });
 
+    test('an answer can position a newly active summary without counting as unread', () {
+      final group = d.acpChildGroup('worker');
+      final marker = AcpLastSeenMarker.of(_timeline(seen, source: source));
+      final answered = [
+        ...seen,
+        d.AcpQuestionResponseEntry(
+          order: 2,
+          sentAt: DateTime(2026),
+          answers: const [(question: 'Where?', answer: 'Here', note: null)],
+          parentToolCallId: group,
+        ),
+      ];
+      expect(_unread(marker, _timeline(answered, source: source)), isNull);
+      final timeline = _timeline([
+        ...answered,
+        _agent(3, 'Understood', parent: group),
+        _agent(4, 'Reply'),
+      ], source: source);
+      expect(_unread(marker, timeline)!.dividerEntryIndex, 2);
+    });
+
+    test('the divider follows a subagent when history restores its launch', () {
+      final marker = AcpLastSeenMarker.of(_timeline(seen, source: source));
+      final tail = [
+        ...seen,
+        _agent(4, 'Child', parent: 'worker'),
+        _agent(5, 'Reply'),
+      ];
+      final timeline = _timeline(tail, source: source);
+      final state = _unread(marker, timeline)!;
+      final live = mapAcpSessionTimeline(fakeAcpSession(timeline: timeline));
+      expect(state.dividerEntryIndex, 2);
+      for (final nested in [false, true]) {
+        final shown = mapAcpSessionTimeline(
+          fakeAcpSession(
+            timeline: _timeline([
+              _user(-3, 'Earlier'),
+              if (nested) _tool(-2, 'outer', subagent: true),
+              _tool(
+                -1,
+                'worker',
+                parent: nested ? 'outer' : null,
+                subagent: true,
+              ),
+              ...tail,
+            ], source: source),
+          ),
+        );
+        expect(state.dividerIndexIn(live, shown), 1);
+      }
+      expect(state.dividerIndexIn(live, const []), isNull);
+    });
+
     test('new work in a previously read subagent yields to a new reply', () {
       final group = d.acpChildGroup('worker');
       final before = [

@@ -501,6 +501,32 @@ final class AcpUnreadState {
   /// no row to mark.
   final int? dividerEntryIndex;
 
+  /// Locates the live divider in a view that may include earlier pages.
+  /// Restoring a launch can rename a summary or nest it under its parent.
+  int? dividerIndexIn(
+    List<AcpTimelineEntry>? live,
+    List<AcpTimelineEntry> shown,
+  ) {
+    final index = dividerEntryIndex;
+    if (index == null || identical(live, shown)) return index;
+    final target = live?.elementAtOrNull(index);
+    if (target == null) return null;
+    final match = shown.indexWhere((entry) => entry.id == target.id);
+    if (match >= 0) return match;
+    if (target is AcpSubagentTranscriptEntry) {
+      for (final (i, entry) in shown.indexed) {
+        if (entry is! AcpSubagentTranscriptEntry) continue;
+        if (entry.launchToolCallId == target.launchToolCallId ||
+            acpSubagents(entry.entries).any(
+              (child) => child.launchToolCallId == target.launchToolCallId,
+            )) {
+          return i;
+        }
+      }
+    }
+    return null;
+  }
+
   /// Whether the last seen entry is no longer loaded, so the divider marks
   /// the start of the loaded history rather than where the user left off.
   final bool earlierHistoryUnavailable;
@@ -586,20 +612,24 @@ AcpUnreadState? computeAcpUnreadState({
   }
 
   final newIds = <String>{};
-  final continuedIds = <String>{};
+  final newPositions = <String>{};
   final finishedIds = <String>{};
   for (final entry in domainEntries) {
-    // Filter our own answers before grouping, including nested replies.
-    if (entry is d.AcpQuestionResponseEntry) continue;
+    // Our own answers can position a subagent summary, but only incoming
+    // activity should mark that summary unread.
+    if (entry.order > anchor) {
+      final id = acpPresentationEntryId(entry);
+      newPositions.add(id);
+      if (entry is! d.AcpQuestionResponseEntry) newIds.add(id);
+      continue;
+    }
     // A message that kept streaming is unread from its start. In a rebuilt
     // timeline only the relocated last seen entry can be compared.
     final seenOrder = sameSource
         ? entry.order
         : (entry.order == anchor ? marker.order : null);
-    if (entry.order > anchor || _bodyChanged(marker, seenOrder, entry)) {
-      final id = acpPresentationEntryId(entry);
-      newIds.add(id);
-      if (entry.order <= anchor) continuedIds.add(id);
+    if (_bodyChanged(marker, seenOrder, entry)) {
+      newIds.add(acpPresentationEntryId(entry));
     } else if (entry case d.AcpToolCallEntry(:final toolCallId, :final status)
         when _isTerminal(status) &&
             marker.runningToolIds.contains(toolCallId)) {
@@ -620,8 +650,7 @@ AcpUnreadState? computeAcpUnreadState({
       // the reader left. Prefer a new top-level row, even if the summary's
       // first message kept streaming while the reader was away.
       if (entry is AcpSubagentTranscriptEntry &&
-          (!newIds.contains(entry.anchorEntryId) ||
-              continuedIds.contains(entry.anchorEntryId))) {
+          !newPositions.contains(entry.anchorEntryId)) {
         firstUpdatedSubagent ??= index;
       } else {
         firstNew ??= index;
