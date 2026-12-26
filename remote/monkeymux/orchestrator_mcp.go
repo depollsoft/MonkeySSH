@@ -1181,7 +1181,7 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 		Title: "Report this conversation's task status",
 		Description: "Share your own taskStatus in the window list. Use in_progress while working, watching while monitoring checks, review or merge, and needs_input when the user must act. " +
 			"Use settled only as your last tool call when the entire assignment is complete, you verified the merge landed, and neither you nor the user has any follow-up. " +
-			"An idle turn, open PR or queued merge never qualifies. Settled windows fold away and close after three days unless work resumes.",
+			"An idle turn, open PR or queued merge never qualifies. Inbox view folds settled windows. Eligible windows close after three days unless work resumes.",
 		InputSchema: orchestratorObjectSchema([]string{"status"}, map[string]any{
 			"status":       map[string]any{"type": "string", "enum": []string{"in_progress", "watching", "needs_input", "settled"}},
 			"complete":     map[string]any{"type": "boolean", "description": "Required true for settled. All requested work and verification are complete."},

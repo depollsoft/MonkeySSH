@@ -2588,7 +2588,7 @@ class MuxWindowProjection {
     required Widget Function(TmuxWindow) windowRow,
     required Widget Function(AcpSessionState) sessionRow,
   }) {
-    if (arranging) {
+    if (arranging || !inboxView) {
       return (
         windows: windows,
         sessions: orphanSessions,

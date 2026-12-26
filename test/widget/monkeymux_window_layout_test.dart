@@ -389,6 +389,17 @@ void main() {
         kind: TerminalProgramBlockedKind.permission,
       ),
     );
+    test('regular view keeps every window on the compact rail', () {
+      final regular = MuxInbox<TmuxWindow>(enabled: false);
+      for (final window in [active, watching, settled, running, blocked]) {
+        expect(
+          regular.keep(window, window: window, selected: window.isActive),
+          isTrue,
+        );
+      }
+      expect(regular.foldedCount, 0);
+    });
+
     test('native turns leave Working on a decision, failure or completion', () {
       final session = AcpSessionState(
         key: AcpSessionKey.of(
@@ -440,6 +451,13 @@ void main() {
           backend: RemoteMuxBackend.monkeyMux,
           onResult: (action) => result = action,
         );
+        expect(find.text('Settled'), findsNothing);
+        expect(
+          tester.getTopLeft(find.text('Earlier')).dy,
+          lessThan(tester.getTopLeft(find.text('Merged fix')).dy),
+        );
+        await tester.tap(findTooltip('Inbox view'));
+        await tester.pumpAndSettle();
         expect(find.text('Earlier'), findsNothing);
         await tester.tap(find.text('Settled'));
         await tester.pumpAndSettle();
@@ -479,15 +497,17 @@ void main() {
               initiallyExpanded: true,
             );
           }
-          expect(find.text('Merged fix'), findsNothing);
+          expect(find.text('Merged fix'), findsOneWidget);
           expect(find.text('Watch CI'), findsOneWidget);
           expect(find.text('Working'), findsNothing);
+          expect(find.text('Settled'), findsNothing);
+          await tester.tap(findTooltip('Inbox view'));
+          await tester.pumpAndSettle();
+          expect(find.text('Merged fix'), findsNothing);
           await tester.tap(find.text('Settled'));
           await tester.pumpAndSettle();
           expect(find.text('Merged fix'), findsOneWidget);
           await tester.tap(find.text('Settled'));
-          await tester.pumpAndSettle();
-          await tester.tap(findTooltip('Inbox view'));
           await tester.pumpAndSettle();
           expect(find.text('Watch CI'), findsNothing);
           expect(find.text('Tests'), findsNothing);
@@ -527,6 +547,10 @@ void main() {
           await tester.pumpAndSettle();
           expect(find.text('Working'), findsNothing);
           expect(find.text('Watch CI'), findsOneWidget);
+          mux.emitWindows([active, watching, settled]);
+          await tester.pumpAndSettle();
+          expect(find.text('Merged fix'), findsOneWidget);
+          expect(find.text('Settled'), findsNothing);
         },
       );
     }

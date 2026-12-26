@@ -792,11 +792,13 @@ Tools exposed by `monkeymux mcp`:
   notification to registered MonkeySSH devices, respecting per-device
   preferences, attendance suppression, and rate budgets).
 
-MonkeySSH folds **Settled** windows into a counted section, newest first.
-Use the inbox icon in a window list to switch on **Inbox view** for this
-device. It also folds background work into **Working**. A request, error,
-or new input brings a conversation back into view. Reading a chat leaves
-it settled. Arrange shows the underlying window order.
+The regular window list shows every open window in workspace order.
+Task reports change the badges without moving the rows. Use the inbox
+icon to turn on **Inbox view** for this device. It folds background work
+into **Working** and completed conversations into **Settled**, newest
+first. A request, error or new input brings a conversation back into
+view. Reading a chat leaves it settled. Arrange always shows the full
+window list.
 
 MonkeyMux checks hourly for windows settled for at least 72 hours. It
 closes eligible windows through the normal close path, leaving the agent's

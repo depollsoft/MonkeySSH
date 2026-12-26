@@ -42,7 +42,7 @@ bool _needsAttention(
 /// Partitions a list for display without changing server order, numbering,
 /// pinning, keyboard shortcuts or which sessions are already open.
 class MuxInbox<T> {
-  /// Settled is available in both views. Only Inbox folds working sessions.
+  /// Only Inbox view groups working and settled conversations.
   MuxInbox({required this.enabled});
 
   /// Whether to fold unattended work.
@@ -60,8 +60,8 @@ class MuxInbox<T> {
     MonkeyMuxAcpBridgeMetadata? bridge,
     AttentionReason? reason,
   }) {
+    if (!enabled) return true;
     final report = window?.taskStatus;
-    if (!enabled && report != MuxTaskStatus.settled) return true;
     if (report == MuxTaskStatus.needsInput ||
         _needsAttention(window, session, reason)) {
       return true;
