@@ -146,6 +146,48 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       },
     );
 
+    test('the paragraph before a wrapped header is not repeated', () {
+      const header = 'docs](a.md) | Result\n|---|---|\n';
+      final source = '[the\n$header${'| a | b |\n' * 15}';
+      final chunks = splitAcpMarkdownForVirtualization(source, targetChars: 64);
+      expect(chunks.first, startsWith('[the\n$header'));
+      expect(chunks.skip(1), everyElement(startsWith(header)));
+      expect(chunks.skip(1).join(), isNot(contains('[the')));
+    });
+
+    test(
+      'a mismatched heading stops the previous table before its divider',
+      () {
+        const header = '| A | B |\n|---|---|\n';
+        const next = '| x | y | z |\n|---|---|\n';
+        final start = '$header${'| a | b |\n' * 7}';
+        final source = '$start$next${'| p | q | r |\n' * 15}';
+        final split = splitAcpMarkdownForVirtualizationIncremental(
+          source,
+          targetChars: 64,
+        );
+        for (final (i, chunk) in split.chunks.indexed) {
+          if (split.sourceStarts[i] >= start.length) {
+            expect(chunk, isNot(contains(header)));
+          }
+        }
+        expect(split.chunks.join(), contains(next));
+      },
+    );
+
+    test('moving a long fence keeps the preceding repeated heading', () {
+      const header = '| A | B |\n|---|---|\n';
+      final source = '$header${'| a | b |\n' * 7}~~~text\n${'x' * 40}\n~~~';
+      final split = splitAcpMarkdownForVirtualizationIncremental(
+        source,
+        targetChars: 64,
+      );
+      final tables = split.chunks.where((c) => c.contains('| a | b |'));
+      expect(tables, hasLength(2));
+      expect(tables, everyElement(startsWith(header)));
+      expect(split.chunks.last, startsWith('~~~text'));
+    });
+
     test('bounds long prose without dropping or reordering content', () {
       final source = List.generate(
         1200,

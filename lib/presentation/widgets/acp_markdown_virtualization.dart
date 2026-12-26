@@ -403,32 +403,39 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
   );
 }
 
-/// A table can start with or without outer pipes. Only the Markdown parser
-/// knows whether the number of unescaped columns agrees with the divider.
-String? _tableOpening(String source, String line, int next, int budget) {
-  if (next >= source.length || line.length >= budget || line.trim().isEmpty) {
-    return null;
-  }
+/// Look ahead as the Markdown table syntax does. Even a heading whose
+/// column count is wrong ends the preceding table when a divider follows.
+String? _tableDividerAfter(String source, int next) {
+  if (next >= source.length) return null;
   final end = source.indexOf('\n', next);
-  final after = end < 0 ? source.length : end + 1;
-  if (line.length + after - next > budget) return null;
-  final divider = source.substring(next, after);
+  final divider = source.substring(next, end < 0 ? null : end + 1);
   if (!divider.contains('|') ||
       !divider.contains('-') ||
       !_tableDivider.hasMatch(divider)) {
     return null;
   }
-  final nodes = md.Document(extensionSet: md.ExtensionSet.gitHubFlavored)
-      .parseLines([line.trimRight(), divider.trimRight()]);
-  if (nodes.length != 1 ||
-      nodes.single is! md.Element ||
-      (nodes.single as md.Element).tag != 'table') {
-    return null;
-  }
-  return '$line$divider';
+  final parser = md.BlockParser([
+    md.Line(''),
+    md.Line(divider.trimRight()),
+  ], md.Document(extensionSet: md.ExtensionSet.gitHubFlavored));
+  return const md.TableSyntax().canParse(parser) ? divider : null;
 }
 
 final _tableDivider = RegExp(r'^[ |:\t\r\n-]+$');
+
+/// A logical line can include earlier physical lines of a wrapped link.
+/// Only its last physical line can supply the column labels.
+String? _tableHeading(String line, String divider) {
+  final start = line.lastIndexOf('\n', line.length - 2) + 1;
+  final heading = line.substring(start);
+  final nodes = md.Document(extensionSet: md.ExtensionSet.gitHubFlavored)
+      .parseLines([heading.trimRight(), divider.trimRight()]);
+  return nodes.length == 1 &&
+          nodes.single is md.Element &&
+          (nodes.single as md.Element).tag == 'table'
+      ? heading
+      : null;
+}
 
 bool _endsTable(String line) {
   if (line.startsWith('|')) return false;
@@ -532,8 +539,13 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     final nextFence = acpMarkdownFenceAfterLine(originalLine, fenceMarker);
     if (nextFence != fenceMarker) {
       tableHeader = null;
+      // Relocating a fence later uses the raw source, which omits an
+      // earlier table's synthetic header. Finish that segment first.
+      final syntheticPrefix =
+          currentStart != null && current.length > consumed - currentStart!;
       if (nextFence != null &&
-          current.length + originalLine.length > targetChars) {
+          (syntheticPrefix ||
+              current.length + originalLine.length > targetChars)) {
         flush();
       }
       if (nextFence != null) {
@@ -554,20 +566,23 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     }
     var oversizedTableRow = false;
     if (fenceMarker == null) {
-      final header = _tableOpening(
-        normalizedSource,
-        originalLine,
-        pos,
-        targetChars,
-      );
-      if (header != null) {
-        // Keep both opening lines together, even at an exact chunk boundary.
+      final divider = _tableDividerAfter(normalizedSource, pos);
+      if (divider != null) {
+        final wasTable = tableHeader != null;
         tableHeader = null;
-        if (current.length + header.length > targetChars) flush();
-        writeSource(header);
-        pos = consumed;
-        tableHeader = header;
-        continue;
+        if (wasTable) flush();
+        final pairLength = originalLine.length + divider.length;
+        if (pairLength <= targetChars && originalLine.trim().isNotEmpty) {
+          final heading = _tableHeading(originalLine, divider);
+          if (heading != null) {
+            if (current.length + pairLength > targetChars) flush();
+            writeSource(originalLine);
+            writeSource(divider);
+            pos = consumed;
+            tableHeader = '$heading$divider';
+            continue;
+          }
+        }
       }
       final active = tableHeader;
       if (active != null) {
