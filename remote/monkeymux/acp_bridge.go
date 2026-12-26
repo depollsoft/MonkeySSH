@@ -128,6 +128,7 @@ type acpWireMessage struct {
 	CanSend           bool            `json:"canSend,omitempty"`
 	Error             string          `json:"error,omitempty"`
 	Command           string          `json:"command,omitempty"`
+	UntilEnded        bool            `json:"untilEnded,omitempty"` // a status request to answer when the chat ends
 	Bridge            *acpBridgeInfo  `json:"bridge,omitempty"`
 	Bridges           []acpBridgeInfo `json:"bridges,omitempty"`
 	childAnnouncement bool            // marks a replay copy after its latest workspace snapshot is sent
@@ -190,9 +191,12 @@ type acpWireMessage struct {
 // acpBridgeInfo contains only bounded bridge/session metadata. It excludes the
 // launch command, stderr, prompts, responses, and all other ACP payloads.
 type acpBridgeInfo struct {
-	ID         string `json:"id"`
-	ProviderID string `json:"providerId,omitempty"`
-	SessionID  string `json:"sessionId,omitempty"`
+	// DrainingExit keeps a new watcher or an expiring hold from retiring the
+	// window early without hiding the provider's actual state from clients.
+	DrainingExit bool   `json:"drainingExit,omitempty"`
+	ID           string `json:"id"`
+	ProviderID   string `json:"providerId,omitempty"`
+	SessionID    string `json:"sessionId,omitempty"`
 	// OpenSessionIDs lists the sessions the agent has open beside SessionID:
 	// the one the bridge was started to load, until it is, and those its
 	// clients show. HandoffChild marks the bridge of an agent another agent
@@ -536,6 +540,8 @@ type acpBridge struct {
 	stopOnce                    sync.Once
 	done                        chan struct{}
 	servedDone                  chan struct{}
+	ended                       chan struct{} // guarded by mu; see endLocked
+	exitDrain                   *acpExitDrain // guarded by mu
 	servedDoneOnce              sync.Once
 }
 
@@ -762,7 +768,7 @@ func acpWaitCommand(args []string) {
 	id := args[0]
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	if err := waitForAcpBridge(id, acpBridgeStatus, ticker.C, os.Stdout); err != nil {
+	if err := waitForAcpBridge(id, acpWaitStatus(), ticker.C, os.Stdout); err != nil {
 		fatal(err)
 	}
 }
@@ -780,8 +786,7 @@ func waitForAcpBridge(id string, status func(string) (acpBridgeInfo, error), tic
 				fmt.Fprint(output, "The agent keeps running when this terminal disconnects.\r\n")
 				introduced = true
 			}
-			switch info.State {
-			case "exited", "stopped", "protocol_error":
+			if acpStateEnded(info.State) && !info.DrainingExit {
 				return nil
 			}
 		} else if isStaleUnixSocketError(err) {
@@ -1778,8 +1783,9 @@ func (b *acpBridge) waitForProvider() {
 		exitCode = exitErr.ExitCode()
 	}
 	b.mu.Lock()
+	var drain *acpExitDrain
 	if b.state != "stopped" {
-		b.state = "exited"
+		drain = b.startDrainLocked("exited")
 		b.lastActivity = time.Now()
 	}
 	b.pendingRequests = map[string]struct{}{}
@@ -1804,6 +1810,7 @@ func (b *acpBridge) waitForProvider() {
 	b.releaseAllPendingReplayLocked()
 	b.mu.Unlock()
 	b.publish("state", nil, "exited", &exitCode)
+	b.finishDrain("exited", drain)
 }
 
 func (b *acpBridge) awaitProviderReapReady() {
@@ -3563,6 +3570,9 @@ func (b *acpBridge) publishRouted(
 		State:             state,
 		ExitCode:          exitCode,
 	}
+	if d := b.exitDrain; d != nil && eventType == "state" && state == b.state {
+		d.sequence = message.Sequence
+	}
 	b.appendReplayLocked(message, pendingID, route)
 	if isStateUpdate && !b.childInLoadLocked(stateUpdate.SessionID) {
 		if !b.childSessionLocked(stateUpdate.SessionID) {
@@ -3719,12 +3729,14 @@ func tryEnqueueAcpClient(client *acpBridgeClient, message acpWireMessage) bool {
 
 func (b *acpBridge) failProviderProtocol() {
 	b.mu.Lock()
+	var drain *acpExitDrain
 	if b.state == "running" {
-		b.state = "protocol_error"
+		drain = b.startDrainLocked("protocol_error")
 		b.lastActivity = time.Now()
 	}
 	b.mu.Unlock()
 	b.publish("state", nil, "protocol_error", nil)
+	b.finishDrain("protocol_error", drain)
 	b.closeProviderInput()
 	b.stopProviderProcess()
 }
@@ -3865,6 +3877,9 @@ func (b *acpBridge) handleConnection(conn net.Conn) {
 func (b *acpBridge) handleCommand(conn net.Conn, message acpWireMessage) {
 	switch message.Command {
 	case "status":
+		if message.UntilEnded {
+			b.waitEnded(conn, acpStatusHold)
+		}
 		info := b.snapshot()
 		_ = writeAcpWireFrame(conn, acpWireMessage{
 			Version: acpBridgeProtocolVersion,
@@ -4856,6 +4871,12 @@ func (b *acpBridge) recordAck(clientID string, sequence uint64) {
 		b.lastActivity = time.Now()
 		if sequence > client.ackedSequence {
 			client.ackedSequence = sequence
+			if d := b.exitDrain; d != nil && d.sequence != 0 && sequence >= d.sequence {
+				select {
+				case d.wake <- struct{}{}:
+				default:
+				}
+			}
 			b.trimAckedReplayLocked()
 		}
 	}
@@ -4943,6 +4964,7 @@ func (b *acpBridge) snapshotLocked() acpBridgeInfo {
 		Provider:        b.provider,
 		CommandHash:     b.commandHash,
 		State:           b.state,
+		DrainingExit:    b.exitDrain != nil,
 		ClientCount:     len(b.clients),
 		PendingRequest:  len(b.pendingRequests),
 		InFlightTurn:    len(b.inFlightTurns) + len(b.push.activeTurns),
@@ -5061,7 +5083,7 @@ func (b *acpBridge) handleStopIfIdleCommand(conn net.Conn, requestedSessionID st
 	// client or orchestrator prompt can queue new provider input between the
 	// idle check and shutdown.
 	b.snapshotStoppingSessionsLocked()
-	b.state = "stopped"
+	b.endLocked("stopped")
 	b.lastActivity = time.Now()
 	stdin := b.stdin
 	b.stdin = nil
@@ -5088,7 +5110,7 @@ func (b *acpBridge) claimUnattachedStop() bool {
 		return false
 	}
 	b.snapshotStoppingSessionsLocked()
-	b.state = "stopped"
+	b.endLocked("stopped")
 	return true
 }
 
@@ -5113,7 +5135,7 @@ func (b *acpBridge) beginStop() {
 	b.beginStopOnce.Do(func() {
 		b.mu.Lock()
 		b.snapshotStoppingSessionsLocked()
-		b.state = "stopped"
+		b.endLocked("stopped")
 		b.lastActivity = time.Now()
 		clients := make([]*acpBridgeClient, 0, len(b.clients))
 		for _, client := range b.clients {
@@ -5252,13 +5274,18 @@ func acpBridgeStatusFromConn(conn net.Conn) (acpBridgeInfo, error) {
 }
 
 func acpBridgeStatusFromConnWithTimeout(conn net.Conn, timeout time.Duration) (acpBridgeInfo, error) {
+	return acpBridgeRequestStatus(conn, timeout, false)
+}
+
+func acpBridgeRequestStatus(conn net.Conn, timeout time.Duration, untilEnded bool) (acpBridgeInfo, error) {
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return acpBridgeInfo{}, err
 	}
 	if err := writeAcpWireFrame(conn, acpWireMessage{
-		Version: acpBridgeProtocolVersion,
-		Type:    "command",
-		Command: "status",
+		Version:    acpBridgeProtocolVersion,
+		Type:       "command",
+		Command:    "status",
+		UntilEnded: untilEnded,
 	}); err != nil {
 		return acpBridgeInfo{}, err
 	}
