@@ -11,6 +11,7 @@ import 'package:pointycastle/export.dart' as pc;
 import '../../data/database/database.dart';
 import 'diagnostics_log_service.dart';
 import 'ssh_wire.dart';
+import 'user_engagement.dart';
 
 /// One key the forwarded agent offers to a host.
 ///
@@ -181,6 +182,15 @@ typedef SshAgentForwardingResolver = Future<SshAgentForwarding?> Function(
   Host host,
 );
 
+/// Reads an SSH client's keepalive interval before each probe: [interval], and
+/// twice that while the app is off screen.
+Duration Function()? sshKeepAliveIntervalNow(Duration? interval) =>
+    interval == null
+    ? null
+    : () => UserEngagementMonitor.instance.level.value == UserEngagement.away
+          ? interval * 2
+          : interval;
+
 /// Default [SshAgentForwardingClientFactory].
 ///
 /// The vendored dartssh2 sends the agent request without waiting for a reply,
@@ -204,6 +214,7 @@ SSHClient createAgentForwardingSshClient(
   onUserInfoRequest: onUserInfoRequest,
   identities: identities,
   keepAliveInterval: keepAliveInterval,
+  currentKeepAliveInterval: sshKeepAliveIntervalNow(keepAliveInterval),
   agentHandler: agentHandler,
   pipelineChannelRequests: true,
 );

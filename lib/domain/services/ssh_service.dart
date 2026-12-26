@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:clock/clock.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 // SSHSession.channel returns this type, but the dartssh2 barrel omits it.
@@ -2158,6 +2159,7 @@ class SshService {
     String? password,
     int? keyId,
     int? jumpHostId,
+    String? skipJumpHostOnSsids,
     int? fromHostId,
   }) async {
     final effectivePassword = (password == null || password.isEmpty)
@@ -2186,7 +2188,7 @@ class SshService {
         : await _resolveJumpHostChain(
             fromHostId: fromHostId,
             jumpHostId: jumpHostId,
-            skipJumpHostOnSsids: null,
+            skipJumpHostOnSsids: skipJumpHostOnSsids,
             context: _JumpChainContext(
               originHostId: fromHostId ?? jumpHostId,
               loadAutoKeys: loadAutoKeys,
@@ -3525,12 +3527,7 @@ class SshService {
     onUserInfoRequest: onUserInfoRequest,
     identities: identities,
     keepAliveInterval: keepAliveInterval,
-    currentKeepAliveInterval: keepAliveInterval == null
-        ? null
-        : () =>
-              UserEngagementMonitor.instance.level.value == UserEngagement.away
-              ? keepAliveInterval * 2
-              : keepAliveInterval,
+    currentKeepAliveInterval: sshKeepAliveIntervalNow(keepAliveInterval),
     pipelineChannelRequests: true,
   );
 
@@ -5372,15 +5369,16 @@ class SshSession {
     if (sanitizedTitle == _windowTitle) {
       return;
     }
+    final hadTitle = _windowTitle != null;
     _windowTitle = sanitizedTitle;
-    DiagnosticsLogService.instance.debug(
-      'ssh.metadata',
-      'window_title_changed',
-      fields: {
-        'connectionId': connectionId,
-        'hasTitle': sanitizedTitle != null,
-      },
-    );
+    _runtime._recordWindowTitleChange();
+    if (hadTitle != (sanitizedTitle != null)) {
+      DiagnosticsLogService.instance.debug(
+        'ssh.metadata',
+        'window_title_changed',
+        fields: {'connectionId': connectionId, 'hasTitle': !hadTitle},
+      );
+    }
     _notifyMetadataChanged(titleOnly: true);
   }
 
@@ -5389,15 +5387,15 @@ class SshSession {
     if (sanitizedIconName == _iconName) {
       return;
     }
+    final hadIcon = _iconName != null;
     _iconName = sanitizedIconName;
-    DiagnosticsLogService.instance.debug(
-      'ssh.metadata',
-      'icon_name_changed',
-      fields: {
-        'connectionId': connectionId,
-        'hasIcon': sanitizedIconName != null,
-      },
-    );
+    if (hadIcon != (sanitizedIconName != null)) {
+      DiagnosticsLogService.instance.debug(
+        'ssh.metadata',
+        'icon_name_changed',
+        fields: {'connectionId': connectionId, 'hasIcon': !hadIcon},
+      );
+    }
     _notifyMetadataChanged(titleOnly: true);
   }
 
@@ -6446,18 +6444,22 @@ class SshSession {
 
   /// Opens one long-lived remote watcher that emits changed listener snapshots.
   @visibleForTesting
-  Future<bool> startAutomaticPortForwardWatcher({
-    required int generation,
-  }) async {
+  Future<bool> startAutomaticPortForwardWatcher({required int generation}) =>
+      _startAutomaticPortForwardWatcher(generation, clock.stopwatch()..start());
+
+  /// One deadline, measured by [startup], covers every channel open and the
+  /// first snapshot, so a server that never answers the open and process roots
+  /// that keep changing still let the fallback start.
+  Future<bool> _startAutomaticPortForwardWatcher(
+    int generation,
+    Stopwatch startup,
+  ) async {
     final command = buildAutomaticPortForwardWatcherCommand();
-    // One deadline covers the channel open and the first snapshot, so a
-    // server that never answers the open still lets the fallback start.
-    final startup = Stopwatch()..start();
     final SSHSession watcher;
     try {
       final opening = openSshExec(
         execute(command),
-        _automaticPortWatcherStartTimeout,
+        _automaticPortWatcherStartTimeout - startup.elapsed,
       );
       final opened = await Future.any<SSHSession?>([
         opening,
@@ -6485,6 +6487,13 @@ class SshSession {
     if (_isClosing || generation != _automaticPortForwardGeneration) {
       await _closeAutomaticPortForwardWatcherSession(watcher);
       return false;
+    }
+    if (command != buildAutomaticPortForwardWatcherCommand()) {
+      // The process roots changed while the channel opened. This watcher would
+      // classify every listener by the old ones, so replace it before it
+      // reports. The setter cannot: it sees no watcher to restart yet.
+      await _closeAutomaticPortForwardWatcherSession(watcher);
+      return _startAutomaticPortForwardWatcher(generation, startup);
     }
 
     final ready = Completer<bool>();
@@ -8826,6 +8835,25 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     _connectionCancellationTokens
         .putIfAbsent(hostId, () => <SshConnectionCancellationToken>{})
         .add(cancellationToken);
+    unawaited(
+      cancellationToken.cancelled.then((_) {
+        final pending = _connectionCancellationTokens[hostId];
+        if (!ref.mounted || !(pending?.contains(cancellationToken) ?? false)) {
+          return;
+        }
+        final attempt = _connectionAttempts[hostId];
+        if (attempt == null || attempt.cancelRequested) return;
+        _updateConnectionAttempt(
+          hostId,
+          ConnectionProgressUpdate(
+            state: attempt.state,
+            message: 'Cancelling connection…',
+          ),
+          owner: cancellationToken,
+          cancelRequested: true,
+        );
+      }),
+    );
 
     final SshConnectionResult result;
     try {
@@ -8880,10 +8908,45 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     required SshConnectionCancellationToken cancellationToken,
   }) async {
     final telemetry = ref.read(telemetryServiceProvider);
+    // This lookup can outlive the dialog that started the connection.
+    // Give the cancellation listener an attempt to update before awaiting it.
+    final cancelling = cancellationToken.isCancelled;
+    _updateConnectionAttempt(
+      hostId,
+      ConnectionProgressUpdate(
+        state: SshConnectionState.connecting,
+        message: cancelling
+            ? 'Cancelling connection…'
+            : 'Preparing connection…',
+      ),
+      owner: cancellationToken,
+      resetLog: true,
+      cancelRequested: cancelling,
+    );
     final host = await _telemetryHostForConnection(hostId);
+    if (cancellationToken.isCancelled) {
+      _updateConnectionAttempt(
+        hostId,
+        const ConnectionProgressUpdate(
+          state: SshConnectionState.error,
+          message: 'Connection cancelled',
+        ),
+        owner: cancellationToken,
+        cancelled: true,
+      );
+      return const SshConnectionResult.userCancelled();
+    }
     if (!forceNew) {
       final existingConnectionId = getPreferredConnectionForHost(hostId);
       if (existingConnectionId != null) {
+        // A reused session has no new handshake to settle the preparing state.
+        if (identical(
+          _progressOwners[hostId],
+          cancellationToken._progressKey,
+        )) {
+          _connectionAttempts.remove(hostId);
+          state = {...state};
+        }
         DiagnosticsLogService.instance.info(
           'ssh.active',
           'reuse_connection',
@@ -8911,16 +8974,6 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
         authMethod: _telemetryAuthMethodFromHost(host),
         usesJumpHost: host?.jumpHostId != null,
       ),
-    );
-    _updateConnectionAttempt(
-      hostId,
-      const ConnectionProgressUpdate(
-        state: SshConnectionState.connecting,
-        message: 'Preparing connection…',
-      ),
-      owner: cancellationToken,
-      resetLog: true,
-      cancelRequested: false,
     );
 
     final result = await _sshService.connectToHost(
@@ -10664,6 +10717,16 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     }
   }
 
+  var _backgroundWork = (working: 0, waiting: 0);
+
+  /// Keep ordinary SSH lifecycle updates and changes in agent work on the
+  /// same queue so a late update cannot restart a stopped service.
+  Future<void> updateBackgroundWork(({int working, int waiting}) counts) async {
+    if (_backgroundWork == counts) return;
+    _backgroundWork = counts;
+    await _queueBackgroundStatusSync();
+  }
+
   Future<void> _syncBackgroundStatus() async {
     final connections = getActiveConnections();
     if (connections.isEmpty) {
@@ -10678,6 +10741,8 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     await BackgroundSshService.updateStatus(
       connectionCount: connections.length,
       connectedCount: connectedCount,
+      workingCount: _backgroundWork.working,
+      waitingCount: _backgroundWork.waiting,
     );
   }
 

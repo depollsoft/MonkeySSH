@@ -15,16 +15,18 @@ CREATE_SUSPENDED = 0x4
 class Programs:
     """The agent of one box and all programs under it.
 
-    On Windows they share a job object, which also ends them when the harness itself is stopped. Elsewhere they are found
-    by the box's variable in their environment."""
+    On Windows they share a job object, which also ends them when the harness itself is stopped. On POSIX each launch has its own
+    process group."""
 
     def __init__(self, box: Path) -> None:
-        self._mark = f'AGENT_EVAL_BOX={box}'
+        self._groups: set[int] = set()
         self._job = _new_job() if WINDOWS else None
 
     def start(self, args: list[str], **options: object) -> subprocess.Popen:
         if not WINDOWS:
-            return subprocess.Popen(args, **options)
+            process = subprocess.Popen(args, start_new_session=True, **options)
+            self._groups.add(process.pid)
+            return process
         # Only what is started from inside the job belongs to it, so the program may not run before it is there.
         process = subprocess.Popen(args, creationflags=CREATE_SUSPENDED, **options)
         handle = ctypes.c_void_p(int(process._handle))
@@ -37,17 +39,18 @@ class Programs:
         if WINDOWS:
             _kernel().TerminateJobObject(ctypes.c_void_p(self._job), 1)
             return
-        for _ in range(5):  # One that is just starting another can be a step ahead.
-            left = [int(line.split(None, 1)[0]) for line in subprocess.run(
-                ['ps', 'axeww', '-o', 'pid=,command='], capture_output=True, text=True, errors='replace', check=False,
-            ).stdout.splitlines() if f'{line} '.count(f' {self._mark} ')]
-            for pid in left:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            if not left:
-                break
+        for group in self._groups.copy():
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self._groups.discard(group)
+
+    def close(self) -> None:
+        self.stop()
+        if WINDOWS and self._job:
+            _kernel().CloseHandle(ctypes.c_void_p(self._job))
+            self._job = None
 
 
 def _kernel() -> ctypes.CDLL:

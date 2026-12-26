@@ -178,4 +178,3 @@ def images(session: Session, box: Box) -> list[Path]:
 
 def mentions(session: Session, *patterns: str) -> bool:
     return all(re.search(pattern, session.final, re.I) for pattern in patterns)
-

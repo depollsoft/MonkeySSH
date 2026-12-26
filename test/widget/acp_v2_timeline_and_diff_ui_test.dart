@@ -58,6 +58,25 @@ void main() {
   setUp(() => FluttyTheme.debugUseSystemFonts = true);
   tearDown(() => FluttyTheme.debugUseSystemFonts = false);
 
+  test('keeps a plan whose file link is not valid UTF-8', () {
+    final builder = d.AcpTimelineBuilder(recordTimestamps: false)
+      ..apply(
+        d.AcpSessionUpdate.fromJson({
+          'sessionUpdate': 'plan_update',
+          'plan': {
+            'type': 'file',
+            'planId': 'plan-1',
+            'uri': 'file:///tmp/caf%E9.md',
+          },
+        }),
+      );
+
+    final entries = mapAcpSessionTimeline(_sessionState(builder.snapshot()));
+    final plan = (entries.single as AcpPlanEntry).plan;
+    expect(plan.uri, 'file:///tmp/caf%E9.md');
+    expect(plan.path, isNull);
+  });
+
   group('ACP v2 diffs', () {
     testWidgets(
       'maps and renders git_patch with absolute paths without a/ b/ assumptions',
@@ -249,6 +268,54 @@ void main() {
         expect(call.diffs[2].changes.single.fileType, 'binary');
       },
     );
+
+    test('matches a file with spaces in its name to its change', () {
+      final builder = d.AcpTimelineBuilder(recordTimestamps: false)
+        ..apply(
+          d.AcpSessionUpdate.fromJson({
+            'sessionUpdate': 'tool_call_update',
+            'toolCallId': 'call-spaces',
+            'title': 'Edit files',
+            'kind': 'edit',
+            'status': 'completed',
+            'content': [
+              {
+                'type': 'diff',
+                'changes': [
+                  {'operation': 'modify', 'path': '/repo/a.dart'},
+                  {'operation': 'modify', 'path': '/repo/my file.txt'},
+                ],
+                'patch': {
+                  'format': 'git_patch',
+                  'text':
+                      'diff --git a/a.dart b/a.dart\n'
+                      '--- a/a.dart\n'
+                      '+++ b/a.dart\n'
+                      '@@ -1 +1 @@\n'
+                      '-oldA\n'
+                      '+newA\n'
+                      'diff --git a/my file.txt b/my file.txt\n'
+                      '--- a/my file.txt\t\n'
+                      '+++ b/my file.txt\t\n'
+                      '@@ -1 +1 @@\n'
+                      '-oldB\n'
+                      '+newB',
+                },
+              },
+            ],
+          }),
+        );
+
+      final call =
+          (mapAcpSessionTimeline(_sessionState(builder.snapshot())).single
+                  as AcpToolCallEntry)
+              .toolCall;
+      expect(call.diffs.map((diff) => diff.path), [
+        '/repo/a.dart',
+        '/repo/my file.txt',
+      ]);
+      expect(call.diffs.last.changes.single.operation, 'modify');
+    });
 
     testWidgets(
       'renders patchless single move, binary delete, and multi-change summaries',

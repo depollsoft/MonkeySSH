@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -62,24 +63,32 @@ def tree_commit(ref: str) -> str:
         tree = run(['git', 'write-tree'], cwd=REPO, env=env).strip()
     if tree == run(['git', 'rev-parse', 'HEAD^{tree}'], cwd=REPO).strip():
         return tree_commit('HEAD')
-    return run(['git', 'commit-tree', tree, '-p', 'HEAD', '-m', 'chore: working tree'], cwd=REPO).strip()
+    # A second invocation in an unchanged dirty tree must select the same snapshot.
+    stamp = run(['git', 'log', '-1', '--format=%cI'], cwd=REPO).strip()
+    env = {**os.environ, **identity(), 'GIT_AUTHOR_DATE': stamp, 'GIT_COMMITTER_DATE': stamp}
+    return run(['git', 'commit-tree', tree, '-p', 'HEAD', '-m', 'chore: working tree'], cwd=REPO, env=env).strip()
 
 
 def seed_origin(root: Path, ref: str) -> Path:
     """Makes the bare repo that boxes clone as `origin`, once per commit. This harness is left out of it."""
     commit = tree_commit(ref)
-    seed = root / 'seed' / commit[:12]
+    seed = root / 'seed' / commit
+    if (seed / 'ready').exists() and (seed / 'ready').read_text() != commit:
+        raise RuntimeError('Seed does not match its commit')
     if not (seed / 'ready').exists():
         seed.parent.mkdir(parents=True, exist_ok=True)
         # Built aside and moved into place, because another harness may want the same commit.
         building = Path(tempfile.mkdtemp(dir=seed.parent))
-        _fill_seed(building, commit)
         try:
-            building.rename(seed)
-        except OSError:
-            if not (seed / 'ready').exists():
-                raise
-            remove(building)
+            _fill_seed(building, commit)
+            try:
+                building.rename(seed)
+            except OSError:
+                if not (seed / 'ready').exists() or (seed / 'ready').read_text() != commit:
+                    raise
+        finally:
+            if building.exists():
+                remove(building)
     return seed / 'origin.git'
 
 
@@ -212,7 +221,8 @@ class Box:
     def _env(self) -> dict[str, str]:
         env = {
             key: value for key, value in os.environ.items()
-            if not key.upper().startswith(('CLAUDE', 'ANTHROPIC', 'GH_', 'GITHUB_', 'GIT_', 'MONKEYMUX', 'SSH_', 'AI_AGENT'))
+            if not key.upper().startswith(('CLAUDE', 'ANTHROPIC', 'GH_', 'GITHUB_', 'GIT_', 'MONKEYMUX', 'SSH_',
+                                            'AI_AGENT', 'CODEX_', 'OPENAI_', 'ZDOTDIR', 'BASH_ENV'))
         }
         path_key = next((key for key in env if key.upper() == 'PATH'), 'PATH')
         kept = [
@@ -220,8 +230,7 @@ class Box:
             if part and not any(word in part.lower() for word in BLOCKED_PATH_PARTS)
         ]
         env[path_key] = os.pathsep.join([str(self.bin), *dict.fromkeys(kept)])
-        if WINDOWS:  # Elsewhere Claude Code itself needs the real one, so only env.sh sets it.
-            env['HOME'] = str(self.home)
+        env['HOME'] = str(self.home)
         env.update(
             TMP=str(self.tmp), TEMP=str(self.tmp), TMPDIR=str(self.tmp),
             GIT_CONFIG_GLOBAL=str(self.home / 'gitconfig'), GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0',
@@ -234,7 +243,7 @@ class Box:
             # Its daemon keeps 2 GB for as long as the box is in use, and many boxes run at once.
             DART_ANALYZE_DAEMON='0',
             # Read by every non-interactive bash, so by the Bash tool but not by Claude Code itself.
-            BASH_ENV=(self.bin / 'env.sh').as_posix(),
+            BASH_ENV=(self.bin / 'env.sh').as_posix(), ZDOTDIR=self.home.as_posix(),
         )
         return env
 
@@ -246,11 +255,16 @@ class Box:
             # Package downloads, and the SQLite library that Flutter's build fetches from a GitHub release.
             'export NO_PROXY=pub.dev,storage.googleapis.com,github.com,githubusercontent.com,localhost,127.0.0.1\n'
             'export no_proxy=$NO_PROXY\n'
-            f'export HOME="{self.home.as_posix()}"\n'
+            f'export HOME={shlex.quote(self.home.as_posix())}\n'
+            f'export PATH={shlex.quote(self.bin.as_posix())}:"$PATH"\n'
             # Python and Node look here for the home folder.
             + (f"export USERPROFILE='{self.home}'\n" if WINDOWS else ''),
             newline='\n',
         )
+        if not WINDOWS:
+            # zsh ignores BASH_ENV. Login shells can also replace PATH in /etc/zprofile.
+            for startup in ('.zshenv', '.zprofile', '.zlogin'):
+                (self.home / startup).write_text('source "$BASH_ENV"\n', encoding='utf-8')
         for name in ('gh', *BLOCKED_PROGRAMS):
             script = (HERE / 'shims' / ('gh.py' if name == 'gh' else 'blocked.py')).as_posix()
             arg = '' if name == 'gh' else f' {name}'

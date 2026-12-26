@@ -18,7 +18,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import box as boxes  # noqa: E402
 from case import Case, Check  # noqa: E402
-from programs import Programs  # noqa: E402
 import session as sessions  # noqa: E402
 import slots  # noqa: E402
 
@@ -48,7 +47,6 @@ def run_one(case: Case, rep: int, seed: Path, out: Path, args: argparse.Namespac
             return done
     try:
         if folder.exists():  # Stopped half-way, or a harness error.
-            Programs(folder).stop()
             boxes.remove(folder)
         box = boxes.Box(folder, seed, Path(args.user_config).expanduser(), tuple(args.user_skill))
         case.setup(box)
@@ -56,17 +54,22 @@ def run_one(case: Case, rep: int, seed: Path, out: Path, args: argparse.Namespac
         if args.setup_only:
             return {**result, 'score': 0, 'passed': False, 'checks': [], 'box': str(folder)}
         run = sessions.run(
-            box, case.prompt.strip(), model=args.model, effort=args.effort, timeout=case.timeout, budget=case.budget,
+            box, case.prompt.strip(), agent=args.agent, model=args.model, effort=args.effort, timeout=case.timeout, budget=case.budget,
             system_prompt=args.system_prompt, cwd=folder / case.cwd if case.cwd else None)
         result.update(grade(case, box, run))
     except Exception:  # A broken case must not stop the others, and must not look like a failing agent.
         result.update(error=traceback.format_exc(), score=None, passed=None, checks=[])
+    folder.mkdir(parents=True, exist_ok=True)
     (folder / 'result.json').write_text(json.dumps(result, indent=1), encoding='utf-8')
     return result
 
 
 def grade(case: Case, box: boxes.Box, run: sessions.Session) -> dict:
+    if run.stopped or not run.final.strip():
+        raise RuntimeError(f'Incomplete agent session ({run.stopped or "missing final response"})')
     checks: list[Check] = case.grade(box, run)
+    if not any(check.must for check in checks):
+        raise RuntimeError(f'{case.id} has no required checks')
     total = sum(check.weight for check in checks)
     return {
         'score': sum(check.weight for check in checks if check.ok) / total,
@@ -81,8 +84,9 @@ def fingerprint(args: argparse.Namespace) -> str:
     """Changes with the contents of the system prompt and of the user's skills, which no commit records."""
     skills = [Path(args.user_config).expanduser() / 'skills' / name for name in args.user_skill]
     files = [args.system_prompt] if args.system_prompt else []
+    files += [file for file in sorted(boxes.HERE.rglob('*.py')) if file.is_file()]
     files += [file for skill in skills for file in sorted(skill.rglob('*')) if file.is_file()]
-    return hashlib.sha256(b'\0'.join(file.name.encode() + b'\0' + file.read_bytes() for file in files)).hexdigest()[:16]
+    return hashlib.sha256(b'\0'.join(file.as_posix().encode() + b'\0' + file.read_bytes() for file in files)).hexdigest()[:16]
 
 
 def keep_apart(file: Path, config: dict) -> None:
@@ -90,8 +94,8 @@ def keep_apart(file: Path, config: dict) -> None:
     config = json.loads(json.dumps(config, default=str))
     if file.exists():
         old = json.loads(file.read_text(encoding='utf-8'))
-        for key in ('commit', 'model', 'effort', 'system_prompt', 'user_config', 'user_skill', 'texts'):
-            if old.get(key) != config[key]:
+        for key in ('commit', 'agent', 'model', 'effort', 'system_prompt', 'user_config', 'user_skill', 'texts'):
+            if old.get(key) != config.get(key):
                 raise SystemExit(f'{file.parent.name} holds runs with {key} {old.get(key)}, not {config[key]}. Use another --name.')
     # Two harnesses may add runs to one name at the same time.
     part = file.with_name(f'{file.name}.{os.getpid()}')
@@ -104,6 +108,8 @@ def regrade(out: Path, args: argparse.Namespace) -> list[dict]:
     def work(job: tuple[Case, Path]) -> dict:
         case, folder = job
         old = json.loads((folder / 'result.json').read_text(encoding='utf-8'))
+        if old.get('error'):
+            return old
         run = sessions.read(folder / 'log' / 'transcript.jsonl')
         run.seconds, run.stopped = old.get('seconds', 0), old.get('stopped') or run.stopped
         new = {**old, **grade(case, boxes.open_box(folder), run)}
@@ -159,7 +165,8 @@ def main() -> None:
     parser.add_argument('-n', '--reps', type=int, default=1)
     parser.add_argument('-j', '--jobs', type=int, default=3)
     parser.add_argument('--heavy', type=int, default=2, help='how many tests or builds run at once, over all runs')
-    parser.add_argument('--model', default='opus')
+    parser.add_argument('--agent', choices=('claude', 'codex'), default='claude')
+    parser.add_argument('--model', help='Claude defaults to opus. Codex uses the CLI default.')
     parser.add_argument('--effort', default='high')
     parser.add_argument('--system-prompt', type=Path, help='file appended to the system prompt')
     parser.add_argument('--user-config', default='~/.claude', help='where --user-skill copies skills from')
@@ -169,9 +176,17 @@ def main() -> None:
     parser.add_argument('--regrade', metavar='NAME', help='grade the runs with this name again')
     parser.add_argument('--report', metavar='NAME', nargs='+', help='print the table for finished runs')
     args = parser.parse_args()
+    if min(args.reps, args.jobs, args.heavy) < 1:
+        parser.error('repetitions, jobs and heavy job limit must all be positive')
+    args.model = args.model or ('opus' if args.agent == 'claude' else '')
+    if args.agent == 'codex' and (args.system_prompt or args.user_skill):
+        parser.error('--system-prompt and --user-skill are Claude-only options')
+    for name in (args.name, args.regrade, *(args.report or []), *args.user_skill):
+        if name is not None and (not name or name in ('.', '..') or Path(name).name != name):
+            parser.error('run and skill names must be single directory names')
     sys.stdout.reconfigure(encoding='utf-8')
     slots.COUNT = args.heavy
-    root = boxes.default_root()
+    root = boxes.default_root().resolve()
     if args.report:
         for out in (root / 'r' / name for name in args.report):
             print(f'\n{out.name}')
@@ -183,7 +198,8 @@ def main() -> None:
     seed = boxes.seed_origin(root, args.ref)
     out = root / 'r' / (args.name or time.strftime('%m%d-%H%M%S'))
     out.mkdir(parents=True, exist_ok=True)
-    keep_apart(out / 'run.json', {**vars(args), 'commit': (seed.parent / 'ready').read_text(), 'texts': fingerprint(args)})
+    with slots.only_one(out / 'config.lock'):
+        keep_apart(out / 'run.json', {**vars(args), 'commit': (seed.parent / 'ready').read_text(), 'texts': fingerprint(args)})
     cases = load_cases(args.case, args.split, args.user_skill)
     # Repetitions are spread out, so that a slow spell on the machine doesn't fall on one case.
     jobs = [(case, rep) for rep in range(1, args.reps + 1) for case in cases]

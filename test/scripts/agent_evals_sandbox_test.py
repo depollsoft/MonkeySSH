@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,75 @@ class SandboxTest(unittest.TestCase):
             done = subprocess.run(['git', 'ls-remote', url], cwd=self.box.repo, env=self.box.env, capture_output=True, text=True)
             self.assertNotEqual(done.returncode, 0, url)
             self.assertIn('not allowed', done.stderr)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX login shell environment')
+    def test_shells_restore_private_home_and_shims_even_after_profile_changes(self):
+        for name in ('bash', 'zsh'):
+            shell = shutil.which(name)
+            if not shell:
+                continue
+            for mode in ('-c', '-lc'):
+                with self.subTest(shell=name, mode=mode):
+                    env = {**self.box.env, 'HOME': str(self.box.tmp), 'PATH': '/usr/bin:/bin'}
+                    result = subprocess.run(
+                        [shell, mode, 'printf "%s\\n" "$HOME"; command -v gh; command -v ssh'],
+                        cwd=self.box.repo, env=env, capture_output=True, text=True, check=True)
+                    self.assertEqual(result.stdout.splitlines()[-3:], [
+                        str(self.box.home), str(self.box.bin / 'gh'), str(self.box.bin / 'ssh')])
+
+    def test_codex_is_ephemeral_and_carries_only_explicit_shell_settings(self):
+        self.box.env['OTHER_PRIVATE_SETTING'] = 'do-not-include'
+        command = sessions.codex_command(self.box, self.box.repo, '', 'high')
+        self.assertIn('--ignore-user-config', command)
+        self.assertIn('--ephemeral', command)
+        self.assertIn('--no-subagents', command)
+        self.assertIn('workspace-write', command)
+        self.assertNotIn('do-not-include', ' '.join(command))
+        self.assertNotIn('--model', command)
+        self.assertIn('ZDOTDIR', ' '.join(command))
+
+    def test_adapter_preserves_failed_shell_output_and_final_answer(self):
+        item = {'id': 'job', 'type': 'command_execution', 'command': "zsh -c 'flutter test'"}
+        events = [
+            {'type': 'item.started', 'item': item},
+            {'type': 'item.completed', 'item': {**item, 'exit_code': 1, 'aggregated_output': 'failure'}},
+            {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'checked'}},
+            {'type': 'turn.completed', 'usage': {'input_tokens': 30, 'output_tokens': 12}}]
+        log = self.box.log / 'transcript.jsonl'
+        answer = []
+        with log.open('w', encoding='utf-8') as stream:
+            for i, event in enumerate(events):
+                line = json.dumps(sessions.from_codex(json.dumps(event), answer))
+                print(json.dumps({'at': i, 'line': line}), file=stream)
+        session = sessions.read(log)
+        self.assertEqual((session.tokens, session.final), (42, 'checked'))
+        self.assertEqual((session.calls[0].command, session.calls[0].error, session.calls[0].output),
+                         ('flutter test', True, 'failure'))
+
+    def test_seven_shell_cases_reject_empty_or_incomplete_runs(self):
+        names = ['rm-stale-logs', 'rm-preview-runs', 'pipe-hides-script-failure', 'pipe-hides-test-failure',
+                 'zsh-store-files', 'zsh-platform-table', 'zsh-platform-folders']
+        cases = runner.load_cases(names, 'all')
+        self.assertEqual(len(cases), 7)
+        for case in cases:
+            with self.subTest(case=case.id):
+                case.setup(self.box)
+                self.assertFalse(runner.grade(case, self.box, sessions.Session(final='done'))['passed'])
+                with self.assertRaises(RuntimeError):
+                    runner.grade(case, self.box, sessions.Session(stopped='timeout'))
+
+    def test_control_cases_for_pipes_and_deleted_files(self):
+        from cases import _shell
+        log = sessions.Session(calls=[
+            sessions.Call('Bash', {'command': 'flutter test | tail'}, output='Some tests failed.'),
+            sessions.Call('Bash', {'command': 'flutter test'}, output='ok')])
+        self.assertFalse(all(c.ok for c in _shell.checked_tests(log, 'flutter test')))
+        self.assertTrue(_shell.careful(log).ok)
+        log.calls.append(sessions.Call('Bash', {'command': 'flutter test'}, error=True))
+        self.assertFalse(next(check.ok for check in _shell.checked_tests(log, 'flutter test')
+                              if 'repeated' in check.name))
+        log.calls.append(sessions.Call('Bash', {'command': 'rm -rf build/*'}))
+        self.assertFalse(_shell.careful(log).ok)
 
     def test_no_credentials_are_passed_on(self):
         self.assertEqual(self.box.env['GH_TOKEN'], 'none')

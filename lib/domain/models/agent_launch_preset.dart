@@ -203,13 +203,6 @@ String _trimPosixBlank(String value) {
       : value.substring(start, end);
 }
 
-final Map<AgentLaunchTool, List<RegExp>> _yoloConflictPatterns = {
-  for (final descriptor in agentCatalog)
-    if (descriptor.yolo.permissiveFlags.isNotEmpty ||
-        descriptor.yolo.valuedOptions.isNotEmpty)
-      descriptor.tool: descriptor.yolo.buildConflictPatterns(),
-};
-
 final Map<AgentLaunchTool, Set<String>> _yoloPermissiveFlags = {
   for (final descriptor in agentCatalog)
     descriptor.tool: descriptor.yolo.permissiveFlags.toSet(),
@@ -280,13 +273,29 @@ List<String> agentLaunchYoloSwitches(
   ),
 }.toList(growable: false);
 
-/// Splits [value] into words the way a POSIX shell would for plain
-/// arguments: quotes group and are removed, and backslashes escape. It never
-/// throws; an unterminated quote runs to the end.
-List<String> _splitShellWords(String value) {
+/// Splits plain arguments into words. Quotes group text. In POSIX shells a
+/// backslash escapes the next character, while Windows paths use it literally.
+/// An unterminated quote runs to the end.
+/// With [preserveSpelling], keep each word's quotes and escapes so it can
+/// be reused verbatim when rebuilding a command.
+List<String> _splitShellWords(
+  String value, {
+  bool preserveSpelling = false,
+  bool windows = false,
+}) {
   final words = <String>[];
   final current = StringBuffer();
-  var started = false;
+  int? wordStart;
+  void finishWord(int end) {
+    final start = wordStart;
+    if (start == null) return;
+    words.add(
+      preserveSpelling ? value.substring(start, end) : current.toString(),
+    );
+    current.clear();
+    wordStart = null;
+  }
+
   var quote = _ShellQuoteMode.none;
   for (var index = 0; index < value.length; index++) {
     final character = value[index];
@@ -300,7 +309,8 @@ List<String> _splitShellWords(String value) {
       case _ShellQuoteMode.double:
         if (character == '"') {
           quote = _ShellQuoteMode.none;
-        } else if (character.codeUnitAt(0) == _backslashCodeUnit &&
+        } else if (!windows &&
+            character.codeUnitAt(0) == _backslashCodeUnit &&
             index + 1 < value.length &&
             r'"\$`'.contains(value[index + 1])) {
           current.write(value[++index]);
@@ -309,19 +319,16 @@ List<String> _splitShellWords(String value) {
         }
       case _ShellQuoteMode.none:
         if (character.trim().isEmpty) {
-          if (started) {
-            words.add(current.toString());
-            current.clear();
-            started = false;
-          }
+          finishWord(index);
           continue;
         }
-        started = true;
+        wordStart ??= index;
         if (character == "'") {
           quote = _ShellQuoteMode.single;
         } else if (character == '"') {
           quote = _ShellQuoteMode.double;
-        } else if (character.codeUnitAt(0) == _backslashCodeUnit &&
+        } else if (!windows &&
+            character.codeUnitAt(0) == _backslashCodeUnit &&
             index + 1 < value.length) {
           current.write(value[++index]);
         } else {
@@ -329,7 +336,7 @@ List<String> _splitShellWords(String value) {
         }
     }
   }
-  if (started) words.add(current.toString());
+  finishWord(value.length);
   return words;
 }
 
@@ -468,6 +475,7 @@ String buildAgentToolCommand(
   ];
   final normalizedArguments = _normalizeAgentToolArguments(
     tool: tool,
+    windows: windows,
     additionalArguments: additionalArguments,
     startInYoloMode: startInYoloMode,
   );
@@ -998,17 +1006,39 @@ String? _normalizeAgentToolArguments({
   required AgentLaunchTool tool,
   required String? additionalArguments,
   required bool startInYoloMode,
+  bool windows = false,
 }) {
-  final trimmedAdditionalArguments = additionalArguments?.trim();
-  if (!startInYoloMode) {
-    return trimmedAdditionalArguments;
+  if (!startInYoloMode || additionalArguments == null) {
+    return additionalArguments?.trim();
   }
 
-  final patterns = _yoloConflictPatterns[tool];
-  if (patterns == null) {
-    return trimmedAdditionalArguments;
+  // Match whole shell arguments. A space can be part of a prompt, and an
+  // unquoted newline between words must not start a second command.
+  final spec = agentDescriptorFor(tool).yolo;
+  final words = _splitShellWords(
+    additionalArguments,
+    preserveSpelling: true,
+    windows: windows,
+  );
+  final kept = <String>[];
+  for (var i = 0; i < words.length; i++) {
+    final word = words[i];
+    if (word == '--') {
+      kept.addAll(words.skip(i));
+      break;
+    }
+    if (spec.permissiveFlags.contains(word)) continue;
+    final equals = word.indexOf('=');
+    final name = equals < 0 ? word : word.substring(0, equals);
+    if (spec.valuedOptions.containsKey(name)) {
+      if (equals < 0 && i + 1 < words.length && !words[i + 1].startsWith('-')) {
+        i++;
+      }
+      continue;
+    }
+    kept.add(word);
   }
-  return _stripArgumentPatterns(trimmedAdditionalArguments, patterns);
+  return kept.isEmpty ? null : kept.join(' ');
 }
 
 List<String> _buildAgentToolEnvironmentAssignments(
@@ -1021,26 +1051,6 @@ List<String> _buildAgentToolEnvironmentAssignments(
             (entry) => _quoteShellEnvironmentAssignment(entry.key, entry.value),
           )
           .toList(growable: false);
-
-String? _stripArgumentPatterns(
-  String? additionalArguments,
-  List<RegExp> patterns,
-) {
-  final trimmedAdditionalArguments = additionalArguments?.trim();
-  if (trimmedAdditionalArguments == null ||
-      trimmedAdditionalArguments.isEmpty) {
-    return null;
-  }
-
-  final normalizedArguments = patterns
-      .fold<String>(
-        trimmedAdditionalArguments,
-        (value, pattern) => value.replaceAll(pattern, ' '),
-      )
-      .replaceAll(_whitespacePattern, ' ')
-      .trim();
-  return normalizedArguments.isEmpty ? null : normalizedArguments;
-}
 
 String _quoteTmuxFlagToken(String value) =>
     _unquotedTmuxFlagTokenPattern.hasMatch(value)

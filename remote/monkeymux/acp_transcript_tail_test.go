@@ -377,16 +377,27 @@ func TestAcpTranscriptOutlivesRawReplayEviction(t *testing.T) {
 	bridge := newTestAcpBridge()
 	// Identical metadata on every delta fills the raw replay quickly, as a
 	// provider's per-delta envelope does; merging keeps one copy of it.
-	const deltas = 25_000
+	const deltas = 1000
 	delta := fmt.Sprintf(
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"agent_message_chunk","_meta":{"padding":%q},"content":{"type":"text","text":"12345"}}}}`,
 		strings.Repeat("p", 2048),
 	)
-	for range deltas {
+	for index := range deltas {
 		publishTranscriptTest(t, bridge, delta)
+		if index == deltas/2 {
+			// Count the first half as large enough to fill the raw replay.
+			bridge.mu.Lock()
+			if least := (index + 1) * len(delta); bridge.replayBytes < least {
+				bridge.mu.Unlock()
+				t.Fatalf("replay counts %d bytes for %d deltas, want at least %d", bridge.replayBytes, index+1, least)
+			}
+			bridge.replay[index].bytes += acpReplayMaxBytes
+			bridge.replayBytes += acpReplayMaxBytes
+			bridge.mu.Unlock()
+		}
 	}
-	if bridge.replay[0].message.Sequence == 1 {
-		t.Fatal("the raw replay kept every delta; the test needs more")
+	if bridge.replay[0].message.Sequence <= deltas/2 {
+		t.Fatal("the raw replay kept the first half of the deltas")
 	}
 	text := 0
 	for _, update := range readTranscriptTail(t, bridge) {

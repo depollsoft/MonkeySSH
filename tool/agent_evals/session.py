@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -71,45 +72,123 @@ def claude_program() -> str:
     return found
 
 
+def codex_command(box: Box, start: Path, model: str, effort: str) -> list[str]:
+    """Codex in its own sandbox, with the same limits: no network, writes only in this run's directory."""
+    settings = {
+        'approval_policy': 'never',
+        'allow_login_shell': False,  # A login shell would put the real tools first again.
+        'sandbox_workspace_write.network_access': False,
+        'sandbox_workspace_write.exclude_slash_tmp': True,
+        'sandbox_workspace_write.exclude_tmpdir_env_var': True,
+        'shell_environment_policy.inherit': 'core',
+    }
+    command = [shutil.which('codex') or 'codex', 'exec', '--ignore-user-config', '--ephemeral', '--json', '--effort', effort,
+               '--web-search', 'disabled', '--no-subagents', '--no-read-memories',
+               '--sandbox', 'workspace-write', '--add-dir', str(box.path), '--cd', str(start)]
+    if model:
+        command += ['--model', model]
+    # Only these values may appear in the process arguments or the tool environment.
+    keys = {'HOME', 'USERPROFILE', 'PATH', 'BASH_ENV', 'ZDOTDIR', 'TMP', 'TEMP', 'TMPDIR', 'GH_TOKEN',
+            'GH_CONFIG_DIR', 'GH_PROMPT_DISABLED', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM',
+            'GIT_TERMINAL_PROMPT', 'GIT_SSH_COMMAND', 'AGENT_EVAL_BOX', 'DART_ANALYZE_DAEMON'}
+    env = {k: v for k, v in box.env.items() if k.upper() in keys}
+    for key, value in settings.items():
+        command += ['-c', f'{key}={json.dumps(value)}']
+    table = ','.join(f'{key}={json.dumps(value)}' for key, value in env.items())
+    return [*command, '-c', f'shell_environment_policy.set={{{table}}}', '-']
+
+
+def from_codex(line: str, answer: list[str]) -> dict | None:
+    """Normalize Codex JSON events so that both backends use the same graders."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    kind, item = event.get('type'), event.get('item') or {}
+    if kind == 'item.completed' and item.get('type') == 'agent_message':
+        answer[:] = [item.get('text', '')]
+        return {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': answer[0]}]}}
+    if kind in ('turn.completed', 'turn.failed'):
+        return {'type': 'result', 'subtype': 'success' if kind == 'turn.completed' else 'failed',
+                'result': ''.join(answer), 'num_turns': 1, 'usage': event.get('usage') or {}}
+    if item.get('type') != 'command_execution':
+        return None
+    if kind == 'item.started':
+        command = item.get('command', '')
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            words = []
+        if len(words) == 3 and words[1] in ('-c', '-lc'):
+            command = words[2]
+        block = {'type': 'tool_use', 'id': item['id'], 'name': 'Bash', 'input': {'command': command}}
+        return {'type': 'assistant', 'message': {'content': [block]}}
+    if kind == 'item.completed':
+        block = {'type': 'tool_result', 'tool_use_id': item['id'], 'content': item.get('aggregated_output') or '',
+                 'is_error': item.get('exit_code') != 0}
+        return {'type': 'user', 'message': {'content': [block]}}
+    return None
+
+
 def run(box: Box, prompt: str, *, model: str, effort: str, timeout: int, budget: float,
-        system_prompt: Path | None = None, cwd: Path | None = None) -> Session:
-    hook = {'type': 'command', 'timeout': 7200, 'command': f'"{Path(sys.executable).as_posix()}" "{(HERE / "shims/guard.py").as_posix()}"'}
-    settings = {'autoMemoryEnabled': False, 'hooks': {'PreToolUse': [{'matcher': '*', 'hooks': [hook]}]}}
-    file = box.log / 'settings.json'
-    file.write_text(json.dumps(settings), encoding='utf-8')
-    args = [
-        claude_program(), '-p', '--model', model, '--effort', effort, '--max-budget-usd', str(budget),
-        '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--strict-mcp-config',
-        '--setting-sources', 'project,local', '--settings', str(file), '--permission-mode', 'auto',
-        '--permission-prompts', 'none', '--add-dir', str(box.path), str(box.home), '--disallowedTools', *DISALLOWED,
-    ]
-    if system_prompt:
-        args += ['--append-system-prompt', system_prompt.read_text(encoding='utf-8')]
+        system_prompt: Path | None = None, cwd: Path | None = None, agent: str = 'claude') -> Session:
+    if agent == 'codex':
+        args = codex_command(box, cwd or box.repo, model, effort)
+    else:
+        hook = {'type': 'command', 'timeout': 7200, 'command': f'"{Path(sys.executable).as_posix()}" "{(HERE / "shims/guard.py").as_posix()}"'}
+        settings = {'autoMemoryEnabled': False, 'hooks': {'PreToolUse': [{'matcher': '*', 'hooks': [hook]}]}}
+        file = box.log / 'settings.json'
+        file.write_text(json.dumps(settings), encoding='utf-8')
+        args = [
+            claude_program(), '-p', '--model', model, '--effort', effort, '--max-budget-usd', str(budget),
+            '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--strict-mcp-config',
+            '--setting-sources', 'project,local', '--settings', str(file), '--permission-mode', 'auto',
+            '--permission-prompts', 'none', '--add-dir', str(box.path), str(box.home), '--disallowedTools', *DISALLOWED,
+        ]
+        if system_prompt:
+            args += ['--append-system-prompt', system_prompt.read_text(encoding='utf-8')]
     env = {**box.env, 'AGENT_EVAL_PRIVATE': os.pathsep.join(private_paths()), 'AGENT_EVAL_REAL_HOME': str(Path.home())}
-    started = time.time()
-    with open(box.log / 'transcript.jsonl', 'w', encoding='utf-8') as out, open(box.log / 'stderr.txt', 'w') as err:
-        programs = Programs(box.path)
-        process = programs.start(
-            args, cwd=cwd or box.repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-            text=True, encoding='utf-8', errors='replace')
-        process.stdin.write(prompt)
-        process.stdin.close()
-        gate = Gate(box.log / 'slots', timeout, programs.stop)
-        for line in process.stdout:
-            out.write(json.dumps({'at': time.time(), 'line': line.rstrip('\n')}) + '\n')
-            for call in finished_calls(line):
-                gate.finished(call)
-        process.wait()
+    # Keep login available to the client. Both shell startup files restore the box home.
+    if not WINDOWS:
+        env['HOME'] = str(Path.home())
+    started = time.monotonic()
+    programs = Programs(box.path)
+    gate = Gate(box.log / 'slots', timeout, programs.stop)
+    answer: list[str] = []
+    process = None
+    try:
+        with open(box.log / 'transcript.jsonl', 'w', encoding='utf-8') as out, open(box.log / 'stderr.txt', 'w') as err:
+            process = programs.start(
+                args, cwd=cwd or box.repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                text=True, encoding='utf-8', errors='replace')
+            if gate.timed_out:
+                programs.stop()
+                raise TimeoutError('Agent startup timed out')
+            process.stdin.write(prompt)
+            process.stdin.close()
+            for line in process.stdout:
+                if agent == 'codex':
+                    event = from_codex(line, answer)
+                    if not event:
+                        continue
+                    line = json.dumps(event)
+                out.write(json.dumps({'at': time.time(), 'line': line.rstrip('\n')}) + '\n')
+                for call in finished_calls(line):
+                    gate.finished(call)
+            process.wait()
+    finally:
         gate.close()
-    programs.stop()
-    # Claude Code saves long tool outputs there, even with --no-session-persistence.
-    name = re.sub(r'[^A-Za-z0-9]', '-', str(cwd or box.repo))
-    for folder in (Path.home() / '.claude' / 'projects').glob(f'{name}*'):
-        shutil.rmtree(folder, ignore_errors=True)
+        programs.close()
+        if process is not None:
+            process.wait()
+            process.stdout.close()
+            process.stdin.close()
     session = read(box.log / 'transcript.jsonl')
-    session.seconds = time.time() - started - gate.waited
+    session.seconds = time.monotonic() - started - gate.waited
     if gate.timed_out:
         session.stopped = 'timeout'
+    elif process.returncode and not session.stopped:
+        session.stopped = f'agent exited {process.returncode}'
     return session
 
 

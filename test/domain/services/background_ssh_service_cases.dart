@@ -82,6 +82,57 @@ void registerDomainServicesBackgroundSshServiceTests() {
         },
       );
 
+      test('activity tokens are forwarded only while opted in', () async {
+        BackgroundSshService.debugIsSupportedPlatformOverride = true;
+        final received = <String?>[];
+        Future<void> token(String? value) => TestDefaultBinaryMessengerBinding
+            .instance
+            .defaultBinaryMessenger
+            .handlePlatformMessage(
+              _backgroundSshChannel.name,
+              const StandardMethodCodec().encodeMethodCall(
+                MethodCall('onLiveActivityToken', value),
+              ),
+              (_) {},
+            );
+        await BackgroundSshService.setLiveActivityPush(received.add);
+        await token('first');
+        await token(null);
+        await BackgroundSshService.setLiveActivityPush(null);
+        await token('late');
+        expect(received, ['first', null]);
+        expect(methodCalls.map((call) => call.arguments), [
+          {'enabled': true},
+          {'enabled': false},
+        ]);
+      });
+
+      test(
+        'work counts are included and then clear on an idle update',
+        () async {
+          BackgroundSshService.debugIsSupportedPlatformOverride = true;
+          await BackgroundSshService.updateStatus(
+            connectionCount: 2,
+            connectedCount: 1,
+            workingCount: 4,
+            waitingCount: 2,
+          );
+          await BackgroundSshService.updateStatus(
+            connectionCount: 2,
+            connectedCount: 1,
+          );
+          expect(methodCalls.map((call) => call.arguments), [
+            {
+              'connectionCount': 2,
+              'connectedCount': 1,
+              'workingCount': 4,
+              'waitingCount': 2,
+            },
+            {'connectionCount': 2, 'connectedCount': 1},
+          ]);
+        },
+      );
+
       test('Android hears back once the connections are checked', () async {
         final checking = Completer<void>();
         final remove = BackgroundSshService.setConnectionCheck(

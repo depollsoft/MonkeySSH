@@ -614,6 +614,28 @@ void main() {
     expect(calls.opened.single, Uri.parse(url));
   });
 
+  testWidgets('link consent actions stay on screen with large text', (
+    tester,
+  ) async {
+    tester.view
+      ..physicalSize = const Size(390, 844)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      _host(_Calls(), items: [_url('https://auth.example.com/x')]),
+    );
+    await tester.tap(find.text('Review link'));
+    await tester.pumpAndSettle();
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    final open = tester.getRect(
+      find.widgetWithText(FilledButton, 'Open in browser'),
+    );
+    expect(open.right, lessThanOrEqualTo(390));
+  });
+
   testWidgets('non-web URLs can only be declined', (tester) async {
     final calls = _Calls();
     await tester.pumpWidget(_host(calls, items: [_url('javascript:alert(1)')]));

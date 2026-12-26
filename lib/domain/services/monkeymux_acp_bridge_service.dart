@@ -99,6 +99,12 @@ const _helperTimeout = Duration(seconds: 15);
 const _defaultLegacyStopWaitTimeout = Duration(seconds: 5);
 const _defaultLegacyStopWaitPollInterval = Duration(milliseconds: 100);
 const _acpBridgeStopTimeoutMessage = 'ACP bridge did not stop';
+
+/// How the error starts with which a bridge refuses a hello when it could not
+/// save the workspace orchestrator policy the hello carried. A reason that
+/// names a path on the host follows, so it is never logged.
+const _acpBridgePolicyNotSavedMessage =
+    'failed to update orchestrator MCP policy';
 const _wireInputByteBudget = 32 * 1024;
 const _wireInputTimeBudget = Duration(milliseconds: 4);
 
@@ -2236,6 +2242,8 @@ final class MonkeyMuxAcpTransport
   // its reply arrives. A later reconnect must not silently take back a lease
   // another device deliberately took meanwhile.
   bool _takeOverRequested;
+  // Whether the last hello asked to take over.
+  var _helloTookOver = false;
   bool _heldWriterLease;
   EngagementTimer? _heartbeatTimer;
   // Both input views share one single-subscription buffer. Outputs received
@@ -2540,6 +2548,11 @@ final class MonkeyMuxAcpTransport
   /// [requestHistory] brings any part of a conversation.
   bool get pagesHistory => _bridgePagesHistory;
   var _bridgePagesHistory = false;
+
+  /// Whether the bridge's last hello advertised `history_rewinds`, so that
+  /// [requestHistory] brings what a rewind left.
+  bool get sendsRewoundHistory => _bridgeSendsRewoundHistory;
+  var _bridgeSendsRewoundHistory = false;
 
   final _historyRequests = <int, Completer<String>>{};
   var _lastHistoryRef = 0;
@@ -2938,6 +2951,7 @@ final class MonkeyMuxAcpTransport
       _declaredSessions = null;
       // The bridge may act on this hello even if its reply is lost, so a
       // reconnect asks again only through a deliberate take over.
+      _helloTookOver = _takeOverRequested;
       _takeOverRequested = false;
       _diagnostics.debug(
         'acp.transport',
@@ -3699,6 +3713,10 @@ final class MonkeyMuxAcpTransport
     _bridgePagesHistory =
         capabilities is List &&
         capabilities.contains(monkeyMuxAcpHistoryPagesCapability);
+    _bridgeSendsRewoundHistory =
+        _bridgePagesHistory &&
+        capabilities is List &&
+        capabilities.contains(monkeyMuxAcpHistoryRewindsCapability);
     _agentSessions = switch (message['openSessions']) {
       final List<Object?> sessions => sessions.whereType<String>().toSet(),
       _ => const {},
@@ -3818,17 +3836,19 @@ final class MonkeyMuxAcpTransport
     _replayWindowHighWaterSequence = null;
     if (metadata.state == MonkeyMuxAcpProviderState.exited ||
         metadata.state == MonkeyMuxAcpProviderState.stopped) {
-      _emitState(
-        MonkeyMuxAcpTransportStatus.providerExited,
-        providerState: metadata.state,
-      );
-      _failTerminal(
-        const MonkeyMuxAcpBridgeException(
-          MonkeyMuxAcpBridgeErrorKind.providerExited,
-          'The remote ACP provider exited.',
-        ),
-        emitFailedState: false,
-      );
+      // Never write queued prompts to a finished provider. A late attach
+      // can still have a final reply followed by its sequenced exit, or a
+      // pending-only snapshot that ends with replay_end instead.
+      if (metadata.drainingExit &&
+          (pendingOnly || metadata.nextSequence > _lastDeliveredSequence)) {
+        _handshakeTimer = Timer(_handshakeTimeout, () {
+          if (_connected && !_terminalFailure && !_closed) {
+            _finishExitedHandshake(metadata.state);
+          }
+        });
+        return;
+      }
+      _finishExitedHandshake(metadata.state);
       return;
     }
     _emitState(
@@ -3842,6 +3862,20 @@ final class MonkeyMuxAcpTransport
     // changed since.
     if (_helloSessions.isNotEmpty) _declaredSessions = _helloSessions;
     _declareOpenSessions();
+  }
+
+  void _finishExitedHandshake(MonkeyMuxAcpProviderState state) {
+    _emitState(
+      MonkeyMuxAcpTransportStatus.providerExited,
+      providerState: state,
+    );
+    _failTerminal(
+      const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.providerExited,
+        'The remote ACP provider exited.',
+      ),
+      emitFailedState: false,
+    );
   }
 
   void _finishDirectReplayIfComplete() {
@@ -3905,6 +3939,10 @@ final class MonkeyMuxAcpTransport
     }
     if (message['earlierSessions'] case final List<Object?> sessions) {
       _earlierSessions = sessions.whereType<String>().toSet();
+    }
+    if (_handshakeMetadata?.drainingExit ?? false) {
+      _finishExitedHandshake(MonkeyMuxAcpProviderState.exited);
+      return;
     }
     _markReplayComplete();
     _flushPendingInput();
@@ -4403,6 +4441,32 @@ final class MonkeyMuxAcpTransport
 
   void _handleBridgeError(Map<String, Object?> message) {
     final errorText = message['error'];
+    if (!_connected &&
+        errorText is String &&
+        errorText.startsWith(_acpBridgePolicyNotSavedMessage)) {
+      // The bridges of a workspace share one policy file, and on Windows those
+      // before 0.1.351 fail to save it when several do so at once, as on a
+      // reconnect. The bridge refused before it moved the lease, so the next
+      // hello asks for the same.
+      _takeOverRequested = _helloTookOver;
+      _diagnostics.warning(
+        'acp.transport',
+        'attach_refused',
+        fields: {
+          'providerHash': _providerHash,
+          'bridgeId': _bridgeId,
+          'reason': 'policyNotSaved',
+        },
+      );
+      _handleChannelLoss(
+        _generation,
+        const MonkeyMuxAcpBridgeException(
+          MonkeyMuxAcpBridgeErrorKind.helperProcess,
+          'The bridge could not save the workspace access setting.',
+        ),
+      );
+      return;
+    }
     if (errorText is! String || errorText.length > 256) {
       _failTerminal(
         const MonkeyMuxAcpBridgeException(
@@ -4579,7 +4643,8 @@ final class MonkeyMuxAcpTransport
   }
 
   void _flushPendingInput() {
-    if (_directReplayInProgress ||
+    if ((_handshakeMetadata?.drainingExit ?? false) ||
+        _directReplayInProgress ||
         !_connected ||
         _channel == null ||
         _closed ||
@@ -5135,6 +5200,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     inFlightSessionRefs: _readSessionRefs(map['inFlightSessionRefs']),
     openSessionIds: _readOpenSessionIds(map['openSessionIds']),
     recoveryPending: map['recoveryPending'] == true,
+    drainingExit: map['drainingExit'] == true && stateValue == 'exited',
     activeSubagentCount: _readNonNegativeInt(map['activeSubagentCount']) ?? 0,
     lastActivity: DateTime.fromMillisecondsSinceEpoch(
       lastActivity * 1000,

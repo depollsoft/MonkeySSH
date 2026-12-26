@@ -42,6 +42,9 @@ void registerWidgetAcpTerminalOutputTests() {
       expect(acpPlainTerminalText('ab\x08c'), 'ac');
       expect(acpPlainTerminalText('12345\x1B[3Gx'), '12x45');
       expect(acpPlainTerminalText('😀😀\rA'), 'A😀');
+      // `tput sgr0`, then `tput sc` and `tput rc`.
+      expect(acpPlainTerminalText('\x1B[1mhi\x1B(B\x1B[m x'), 'hi x');
+      expect(acpPlainTerminalText('\x1B7ab\x1B8'), 'ab');
     });
 
     testWidgets('shows live output and exit status for an embedded terminal', (
