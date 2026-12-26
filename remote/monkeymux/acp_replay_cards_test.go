@@ -178,6 +178,7 @@ func TestAcpCardCopiesBetweenOtherOutput(t *testing.T) {
 		"another call's status":             historyTestUpdate("root", "tool_call_update", `"toolCallId":"read","status":"completed"`),
 		"another call's card":               testCard("root", "read", 1, 3000),
 		"a file request":                    testReadRequest,
+		"an escaped control character":      `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\u001b[1m"}}}}`,
 		"the card of another session":       testCard("other", "flow", 1, 3000),
 		"a message that names a toolCallId": historyTestText("agent_message_chunk", "m", `{"toolCallId":"flow"}`),
 	} {
@@ -230,6 +231,8 @@ func TestAcpCardCopiesAroundAnotherUpdateStayWhole(t *testing.T) {
 		"cursor at the call": frame(rewindTestCursor("c", `{"type":"tool_call","toolCallId":"flow","position":"after"}`)),
 		"rewind":             frame(rewindTestRewound("c")),
 		"permission request": frame(`{"jsonrpc":"2.0","id":"ask","method":"session/request_permission","params":{"sessionId":"root","toolCall":{"toolCallId":"flow"},"options":[]}}`),
+		"escaped status":     frame(historyTestUpdate("root", "tool_call_update", `"toolCall\u0049d":"flow","status":"completed"`)),
+		"escaped request":    frame(`{"jsonrpc":"2.0","id":"ask","method":"session/request_permission","params":{"sessionId":"root","toolCall":{"\u0074oolCallId":"flow"},"options":[]}}`),
 		"status in a card":   changed(`"title"`, `"status":"completed","title"`),
 		"_meta in a card":    changed(`"title"`, `"_meta":{},"title"`),
 		"null field":         changed(`"title"`, `"status":null,"title"`),

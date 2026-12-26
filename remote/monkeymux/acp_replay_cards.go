@@ -23,6 +23,14 @@ const (
 	acpCardRunsMax = 64
 )
 
+// acpToolCallIDSpellings are byte strings of which every frame with a toolCallId
+// field contains at least one: the plain name, or the start of an escaped ASCII
+// letter, such as \u0049 for I. Encoders escape control characters, but not
+// letters, so few other frames contain any.
+var acpToolCallIDSpellings = [][]byte{
+	[]byte(`"toolCallId"`), []byte(`\u004`), []byte(`\u005`), []byte(`\u006`), []byte(`\u007`),
+}
+
 type acpCardCall struct {
 	sessionID  string
 	toolCallID string
@@ -137,7 +145,9 @@ func (b *acpBridge) endCardRunsLocked(data json.RawMessage, kind string) {
 		clear(b.cardRuns)
 		return
 	}
-	if !bytes.Contains(data, []byte(`"toolCallId"`)) {
+	if !slices.ContainsFunc(acpToolCallIDSpellings, func(spelling []byte) bool {
+		return bytes.Contains(data, spelling)
+	}) {
 		return
 	}
 	var frame struct {
