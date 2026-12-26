@@ -635,6 +635,14 @@ void registerDomainModelsAgentLaunchPresetTests() {
         'yolo mode normalizes separators but preserves quoted and escaped text',
         () {
           for (final (args, expected) in [
+            (
+              r'--prompt explain\ --permission-mode plan --verbose',
+              r'--prompt explain\ --permission-mode plan --verbose',
+            ),
+            (r'--permission-mode ask\ first --verbose', '--verbose'),
+            ('--permission-mode --verbose', '--verbose'),
+            ('--permission-mode="ask first" --verbose', '--verbose'),
+            ('-- --permission-mode plan', '-- --permission-mode plan'),
             ('--model test\n--verbose', '--model test --verbose'),
             (
               '--model test\r\n\t--permission-mode plan  --verbose',

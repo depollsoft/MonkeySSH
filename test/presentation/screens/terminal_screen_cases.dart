@@ -33270,102 +33270,115 @@ void registerTerminalScreenTests({
         );
       }
 
-      for (final initiallyMissing in [false, true]) {
-        testWidgets(
-          initiallyMissing
-              ? 'a direct tap retries a file created after a missing path check'
-              : 'mobile path underline taps open SFTP while system selection is enabled',
-          (tester) async {
-            const remotePath = '/var/log/app.log';
-            final sftp = _MockSftpClient();
-            final openedPaths = <String>[];
+      for (final (description, initiallyMissing, parentExists) in [
+        (
+          'mobile path underline taps open SFTP while system selection is enabled',
+          false,
+          false,
+        ),
+        (
+          'a direct tap retries a file created after a missing path check',
+          true,
+          false,
+        ),
+        (
+          'a direct tap retries a file when only its parent was cached',
+          true,
+          true,
+        ),
+      ]) {
+        testWidgets(description, (tester) async {
+          const remotePath = '/var/log/app.log';
+          final sftp = _MockSftpClient();
+          final openedPaths = <String>[];
 
-            when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
-            var exists = !initiallyMissing;
-            when(() => sftp.stat(any())).thenAnswer((invocation) async {
-              if (exists &&
-                  invocation.positionalArguments.single == remotePath) {
-                return SftpFileAttrs();
-              }
-              // ignore: only_throw_errors
-              throw SftpStatusError(SftpStatusCode.noSuchFile, 'missing');
-            });
-
-            final router = GoRouter(
-              initialLocation:
-                  '/terminal/${host.id}?connectionId=${session.connectionId}',
-              routes: [
-                GoRoute(
-                  path: '/terminal/:hostId',
-                  name: Routes.terminal,
-                  builder: (context, state) => TerminalScreen(
-                    hostId: host.id,
-                    connectionId: session.connectionId,
-                  ),
-                ),
-                GoRoute(
-                  path: '/sftp/:hostId',
-                  name: Routes.sftp,
-                  builder: (context, state) {
-                    openedPaths.add(state.uri.queryParameters['path'] ?? '');
-                    return const Scaffold(body: Text('SFTP opened'));
-                  },
-                ),
-              ],
-            );
-            addTearDown(router.dispose);
-
-            await tester.pumpWidget(
-              buildScreen(child: MaterialApp.router(routerConfig: router)),
-            );
-            await tester.pump();
-            await tester.pump();
-
-            session.terminal!.write('open $remotePath');
-            await _settle(tester);
-
-            final terminalView = tester.widget<MonkeyTerminalView>(
-              find.byType(MonkeyTerminalView),
-            );
-            expect(
-              terminalView.inlineUnderlines,
-              hasLength(initiallyMissing ? 0 : 1),
-            );
-            verify(() => sftp.stat(remotePath)).called(1);
-            exists = true;
-            expect(find.byType(SelectionArea), findsOneWidget);
-
-            final terminalState = tester.state<MonkeyTerminalViewState>(
-              find.byType(MonkeyTerminalView),
-            );
-            final cell = initiallyMissing
-                ? const CellOffset(7, 0)
-                : CellOffset(
-                    terminalView.inlineUnderlines.single.startColumn,
-                    terminalView.inlineUnderlines.single.row,
-                  );
-            final tapPosition = terminalState.renderTerminal.localToGlobal(
-              terminalState.renderTerminal.getOffset(cell) +
-                  terminalState.renderTerminal.cellSize.center(Offset.zero),
-            );
-
-            final cancelledTap = await tester.startGesture(tapPosition);
-            await cancelledTap.cancel();
-            await _settle(tester);
-            expect(openedPaths, isEmpty);
-
-            await tester.tapAt(tapPosition);
-            await _settle(tester);
-
-            expect(openedPaths, [remotePath]);
-            if (initiallyMissing) {
-              verify(() => sftp.stat(remotePath)).called(1);
-            } else {
-              verifyNever(() => sftp.stat(remotePath));
+          when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+          var exists = !initiallyMissing;
+          when(() => sftp.stat(any())).thenAnswer((invocation) async {
+            final path = invocation.positionalArguments.single;
+            if (parentExists && path == '/var/log') {
+              return SftpFileAttrs(mode: const SftpFileMode.value(1 << 14));
             }
-          },
-          variant: TargetPlatformVariant.only(TargetPlatform.android),
-        );
+            if (exists && path == remotePath) {
+              return SftpFileAttrs();
+            }
+            // ignore: only_throw_errors
+            throw SftpStatusError(SftpStatusCode.noSuchFile, 'missing');
+          });
+
+          final router = GoRouter(
+            initialLocation:
+                '/terminal/${host.id}?connectionId=${session.connectionId}',
+            routes: [
+              GoRoute(
+                path: '/terminal/:hostId',
+                name: Routes.terminal,
+                builder: (context, state) => TerminalScreen(
+                  hostId: host.id,
+                  connectionId: session.connectionId,
+                ),
+              ),
+              GoRoute(
+                path: '/sftp/:hostId',
+                name: Routes.sftp,
+                builder: (context, state) {
+                  openedPaths.add(state.uri.queryParameters['path'] ?? '');
+                  return const Scaffold(body: Text('SFTP opened'));
+                },
+              ),
+            ],
+          );
+          addTearDown(router.dispose);
+
+          await tester.pumpWidget(
+            buildScreen(child: MaterialApp.router(routerConfig: router)),
+          );
+          await tester.pump();
+          await tester.pump();
+
+          session.terminal!.write('open $remotePath');
+          await _settle(tester);
+
+          final terminalView = tester.widget<MonkeyTerminalView>(
+            find.byType(MonkeyTerminalView),
+          );
+          expect(
+            terminalView.inlineUnderlines,
+            hasLength(initiallyMissing && !parentExists ? 0 : 1),
+          );
+          verify(() => sftp.stat(remotePath)).called(1);
+          exists = true;
+          expect(find.byType(SelectionArea), findsOneWidget);
+
+          final terminalState = tester.state<MonkeyTerminalViewState>(
+            find.byType(MonkeyTerminalView),
+          );
+          final cell = initiallyMissing
+              ? CellOffset(parentExists ? 18 : 7, 0)
+              : CellOffset(
+                  terminalView.inlineUnderlines.single.startColumn,
+                  terminalView.inlineUnderlines.single.row,
+                );
+          final tapPosition = terminalState.renderTerminal.localToGlobal(
+            terminalState.renderTerminal.getOffset(cell) +
+                terminalState.renderTerminal.cellSize.center(Offset.zero),
+          );
+
+          final cancelledTap = await tester.startGesture(tapPosition);
+          await cancelledTap.cancel();
+          await _settle(tester);
+          expect(openedPaths, isEmpty);
+
+          await tester.tapAt(tapPosition);
+          await _settle(tester);
+
+          expect(openedPaths, [remotePath]);
+          if (initiallyMissing) {
+            verify(() => sftp.stat(remotePath)).called(1);
+          } else {
+            verifyNever(() => sftp.stat(remotePath));
+          }
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
       }
 
       testWidgets(
