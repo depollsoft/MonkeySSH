@@ -832,13 +832,12 @@ class _RestoreAttempt implements SshConnectionPacer {
   String? _server;
 
   @override
-  Future<void> beforeSocket(String? server) async {
-    // A second try gives up its first login. A tunnel follows a finished one.
+  Future<void> beforeSocket(String server) async {
+    // The last login is over: a jump host's succeeded, or this is a second try.
     _server = null;
     bool isServerFull() =>
-        server != null &&
         _queue._count((attempt) => attempt._server == server) >=
-            _maxStartupLoginsPerServer;
+        _maxStartupLoginsPerServer;
     if (isServerFull()) {
       _enter(_RestorePhase.stalled);
       do {

@@ -1616,11 +1616,9 @@ typedef SshSocketConnector = Future<SSHSocket> Function(
 ///
 /// The futures it returns must not fail.
 abstract interface class SshConnectionPacer {
-  /// Completes when the attempt may open its next socket.
-  ///
-  /// [server] is the address it signs in to on that socket, or null for a
-  /// tunnel through a jump host that it has signed in to.
-  Future<void> beforeSocket(String? server);
+  /// Completes when the attempt may open its next socket, or a tunnel through
+  /// a jump host it has signed in to. [server] is the address at the other end.
+  Future<void> beforeSocket(String server);
 
   /// Completes when the handshake may start on the socket that [opening]
   /// opens. When [opening] fails there is no handshake.
@@ -2656,11 +2654,8 @@ class SshService {
       Future<SSHSocket> openEndpointSocket({Duration? timeout}) {
         final pacer = cancellationToken?.pacer;
         if (pacer == null) return openSocket(timeout: timeout);
-        final server = jumpClient == null
-            ? '${config.hostname}:${config.port}'
-            : null;
         return () async {
-          await guard(pacer.beforeSocket(server));
+          await guard(pacer.beforeSocket('${config.hostname}:${config.port}'));
           final opening = openSocket(timeout: timeout);
           final ready = pacer.beforeHandshake(opening);
           final socket = await opening;

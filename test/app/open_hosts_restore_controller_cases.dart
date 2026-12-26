@@ -1399,28 +1399,28 @@ void registerOpenHostsRestoreControllerTests() {
         );
       });
 
-      test('signs in at most eight times at once to the same first server', () {
+      test('signs in at most eight times at once to the same server', () {
         const outer = 'outer.example.com';
+        const inner = 'inner1.example.com';
+        _ServerBehavior opensAfter(int seconds) => (
+          opensAfter: Duration(seconds: seconds),
+          handshake: const Duration(milliseconds: 250),
+        );
         restoring(
           (lab) {
             final outerId = lab
-                .addHost(
-                  'outer',
-                  server: (
-                    opensAfter: const Duration(seconds: 10),
-                    handshake: const Duration(milliseconds: 250),
-                  ),
-                  password: 'secret',
-                )
+                .addHost('outer', server: opensAfter(10), password: 'secret')
                 .id;
             lab.drops[outer] = 8;
-            final inner = [
+            final [inner1, inner2] = [
               for (final name in ['inner1', 'inner2'])
-                lab.addHost(name, jumpHostId: outerId).id,
+                lab
+                    .addHost(name, server: opensAfter(25), jumpHostId: outerId)
+                    .id,
             ];
             return [
               for (var i = 0; i < 15; i++)
-                lab.addHost('behind$i', jumpHostId: inner[i % 2]),
+                lab.addHost('behind$i', jumpHostId: i < 2 ? inner2 : inner1),
               lab.addHost('reachable'),
             ];
           },
@@ -1434,6 +1434,7 @@ void registerOpenHostsRestoreControllerTests() {
             lab.async.elapse(const Duration(minutes: 3));
             expect(lab.drops[outer], 0);
             expect(lab.mostLogins[outer], 8);
+            expect(lab.mostLogins[inner], 8);
             expect(
               lab.connected.keys,
               containsAll([for (final host in hosts) host.hostname]),
