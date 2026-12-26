@@ -35,25 +35,34 @@ Future<_Calls> _pumpDocument(
   bool withLoader = true,
   ScrollController? scrollController,
   MarkdownDocumentController? controller,
+  EdgeInsets mediaPadding = EdgeInsets.zero,
+  TargetPlatform? platform,
 }) async {
   final calls = _Calls();
   await tester.pumpWidget(
     MaterialApp(
-      home: Scaffold(
-        body: MarkdownDocumentView(
-          data: data,
-          documentPath: _documentPath,
-          scrollController: scrollController,
-          controller: controller,
-          onOpenLink: calls.links.add,
-          onOpenImage: calls.openedImages.add,
-          onMissingAnchor: calls.missingAnchors.add,
-          loadImage: withLoader
-              ? (source) {
-                  calls.loads.add(source);
-                  return loadImage?.call(source) ?? Future.value();
-                }
-              : null,
+      theme: platform == null ? null : ThemeData(platform: platform),
+      home: MediaQuery(
+        data: MediaQueryData(
+          size: tester.view.physicalSize / tester.view.devicePixelRatio,
+          padding: mediaPadding,
+        ),
+        child: Scaffold(
+          body: MarkdownDocumentView(
+            data: data,
+            documentPath: _documentPath,
+            scrollController: scrollController,
+            controller: controller,
+            onOpenLink: calls.links.add,
+            onOpenImage: calls.openedImages.add,
+            onMissingAnchor: calls.missingAnchors.add,
+            loadImage: withLoader
+                ? (source) {
+                    calls.loads.add(source);
+                    return loadImage?.call(source) ?? Future.value();
+                  }
+                : null,
+          ),
         ),
       ),
     ),
@@ -613,6 +622,126 @@ void main() {
         expect(find.text('Offline diagram'), findsOneWidget);
         expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
       });
+    });
+
+    group('tables', () {
+      const recommendationTable = '''
+| PR | Head | CI | Files | Recommendation |
+| --- | --- | --- | --- | --- |
+| #1342 | `44414faeb` | Pass | — | Check both upload folders together. Keep the case-only rename recovery and the linked-folder fix in place. |
+| #1347 | `d85b6fbca` | Pass | — | Open Files with one fewer round trip. |
+''';
+
+      testWidgets(
+        'wraps long prose cells to fit the reading column without horizontal scrolling',
+        (tester) async {
+          await _pumpDocument(tester, recommendationTable);
+
+          final tableRect = tester.getRect(find.byType(Table));
+          expect(
+            tableRect.width,
+            lessThanOrEqualTo(markdownDocumentMaxColumnWidth),
+          );
+
+          final horizontalScrollable = find.byWidgetPredicate(
+            (widget) =>
+                widget is SingleChildScrollView &&
+                widget.scrollDirection == Axis.horizontal,
+          );
+          final scrollView = tester.widget<SingleChildScrollView>(
+            horizontalScrollable,
+          );
+          expect(scrollView.controller!.position.maxScrollExtent, 0);
+
+          final shortRowRect = tester.getRect(
+            find.text('Open Files with one fewer round trip.'),
+          );
+          final wrappedRowRect = tester.getRect(
+            find.textContaining('Check both upload folders together.'),
+          );
+          expect(wrappedRowRect.height, greaterThan(shortRowRect.height));
+
+          final prHeaderWidth = tester.getSize(find.text('PR')).width;
+          expect(wrappedRowRect.width, greaterThan(prHeaderWidth * 2));
+        },
+      );
+
+      testWidgets(
+        'scrolls genuinely wide tables horizontally and keeps the scrollbar at the bottom edge',
+        (tester) async {
+          const wideTable = '''
+| Col 1 | Col 2 | Col 3 | Col 4 | Col 5 | Col 6 | Col 7 | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| alpha-1 | beta-2 | gamma-3 | delta-4 | epsilon-5 | zeta-6 | eta-7 | A long note that still wraps inside a readable column instead of stretching across thousands of pixels on a single unwrapped line. |
+''';
+          await _pumpDocument(
+            tester,
+            wideTable,
+            mediaPadding: const EdgeInsets.fromLTRB(0, 0, 84, 34),
+            platform: TargetPlatform.iOS,
+          );
+
+          final horizontalScrollable = find.byWidgetPredicate(
+            (widget) =>
+                widget is SingleChildScrollView &&
+                widget.scrollDirection == Axis.horizontal,
+          );
+          final scrollView = tester.widget<SingleChildScrollView>(
+            horizontalScrollable,
+          );
+          final controller = scrollView.controller!;
+          expect(controller.position.maxScrollExtent, greaterThan(0));
+
+          // The prose column wraps instead of stretching to its single-line width,
+          // while staying wide enough to read comfortably.
+          final notesRect = tester.getRect(
+            find.textContaining('A long note that still wraps'),
+          );
+          expect(notesRect.width, greaterThanOrEqualTo(120));
+          expect(notesRect.width, lessThan(260));
+          expect(notesRect.height, greaterThan(40));
+
+          // Scroll so the Cupertino scrollbar fades in and updates its painter,
+          // then check that it does not inherit the outer 34 pt bottom
+          // safe-area inset.
+          controller.jumpTo(40);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 150));
+
+          final scrollbarFinder = find.byType(Scrollbar);
+          expect(scrollbarFinder, findsOneWidget);
+          expect(
+            MediaQuery.paddingOf(tester.element(scrollbarFinder)),
+            EdgeInsets.zero,
+          );
+
+          // The horizontal thumb must sit along the table's bottom edge rather
+          // than lifted up by the outer 34 pt bottom safe-area inset.
+          final tableHeight = tester.getSize(scrollbarFinder).height;
+          final customPaintFinder = find.descendant(
+            of: scrollbarFinder,
+            matching: find.byWidgetPredicate(
+              (widget) =>
+                  widget is CustomPaint &&
+                  widget.foregroundPainter is ScrollbarPainter,
+            ),
+          );
+          final customPaint = tester.widget<CustomPaint>(customPaintFinder);
+          final painter = customPaint.foregroundPainter! as ScrollbarPainter;
+          expect(painter.padding, EdgeInsets.zero);
+          expect(
+            customPaintFinder,
+            paints..something((methodName, arguments) {
+              if (methodName != #drawRRect) {
+                return false;
+              }
+              final rect = arguments.first as RRect;
+              return rect.bottom > tableHeight - 10 &&
+                  rect.bottom <= tableHeight;
+            }),
+          );
+        },
+      );
     });
   });
 

@@ -354,11 +354,28 @@ final class AcpSftpRemoteFileSystem implements AcpRemoteFileSystem {
         final current = await sftp.stat(path, followLink: false);
         if (current.mode?.type != SftpFileType.regularFile) rethrow;
         final asidePath = '$temporaryPath.orig';
-        await sftp.rename(path, asidePath);
+        // Never replace a competing writer's file during installation or
+        // rollback, even if the server advertises the overwrite extension.
+        const recovery = AcpClientCapabilityException(
+          'Could not confirm file replacement. Check the destination and '
+          'the hidden .orig backup in the same folder before retrying.',
+        );
         try {
-          await sftp.rename(temporaryPath, path);
+          await sftp.renameNoReplace(path, asidePath);
+        } on SftpStatusError {
+          rethrow;
         } on Object {
-          await sftp.rename(asidePath, path);
+          // The server may have moved the file before the connection broke.
+          throw recovery;
+        }
+        try {
+          await sftp.renameNoReplace(temporaryPath, path);
+        } on Object {
+          try {
+            await sftp.renameNoReplace(asidePath, path);
+          } on Object {
+            throw recovery;
+          }
           rethrow;
         }
         try {

@@ -1786,10 +1786,33 @@ List<AcpTimelineEntry> _nestSubagentEntries(
     );
   }
 
-  final result = [
+  final grouped = [
     for (final entry in topLevel) groupEntry(entry, 0, null, null),
   ];
-  for (final parent in childrenByParent.keys.toList(growable: false)) {
+  if (childrenByParent.isEmpty) return grouped;
+
+  // A nested launch may follow its output when history overlaps live
+  // updates. Group from the missing outer launches first, so the nested
+  // ones can claim all their output. Only cycles or the depth limit can
+  // leave groups for the second pass.
+  final nested = <String>{
+    for (final children in childrenByParent.values)
+      for (final child in children)
+        if (_groupId(child) case final id?
+            when childrenByParent.containsKey(id))
+          id,
+  };
+  // Map iteration follows the first appearance of each group in source.
+  final firstUpdates = {
+    for (final (index, group) in childrenByParent.entries.indexed)
+      group.key: (index: index, id: group.value.first.id),
+  };
+  final orphans = <String, AcpSubagentTranscriptEntry>{};
+  for (final parent in [
+    for (final id in childrenByParent.keys)
+      if (!nested.contains(id)) id,
+    ...nested,
+  ]) {
     final orphaned = childrenByParent.remove(parent);
     if (orphaned != null && orphaned.isNotEmpty) {
       final childId = d.acpChildSessionId(parent);
@@ -1826,31 +1849,48 @@ List<AcpTimelineEntry> _nestSubagentEntries(
         owner: null,
         entries: nestedEntries,
       );
-      result.add(
-        AcpSubagentTranscriptEntry(
-          id: 'subagent-orphan-$parent',
-          launchToolCallId: parent,
-          sessionId: childId,
-          toolActivity: liveActivity[parent],
-          agentLabel: runtime.agentLabel,
-          agentProviderId: runtime.agentProviderId,
-          modelLabel: runtime.modelLabel,
-          owner: label == null
-              ? null
-              : AcpStatusEntry(
-                  id: 'retained-$parent',
-                  message: label.name,
-                  subagentStatus: status,
-                  subagentDescription: label.role,
-                  detail: [status, label.role].nonNulls.join(' · '),
-                  stop: acpSubagentStop(child),
-                ),
-          entries: [?initialPrompt, ...nestedEntries],
-        ),
+      // A nested tool may be the earliest visible part of this group.
+      var first = firstUpdates.remove(parent)!;
+      for (final agent in acpSubagents(nestedEntries)) {
+        final group = agent.launchToolCallId;
+        if (childrenByParent.containsKey(group)) continue;
+        final update = firstUpdates.remove(group);
+        if (update != null && update.index < first.index) first = update;
+      }
+      orphans[first.id] = AcpSubagentTranscriptEntry(
+        id: 'subagent-orphan-$parent',
+        launchToolCallId: parent,
+        anchorEntryId: first.id,
+        sessionId: childId,
+        toolActivity: liveActivity[parent],
+        agentLabel: runtime.agentLabel,
+        agentProviderId: runtime.agentProviderId,
+        modelLabel: runtime.modelLabel,
+        owner: label == null
+            ? null
+            : AcpStatusEntry(
+                id: 'retained-$parent',
+                message: label.name,
+                subagentStatus: status,
+                subagentDescription: label.role,
+                detail: [status, label.role].nonNulls.join(' · '),
+                stop: acpSubagentStop(child),
+              ),
+        entries: [?initialPrompt, ...nestedEntries],
       );
     }
   }
-  return result;
+
+  // Each missing launch gets one row at its first remaining update,
+  // leaving newer replies at the bottom of the conversation.
+  var nextRoot = 0;
+  return [
+    for (final entry in source)
+      if (entry.parentToolCallId?.isNotEmpty != true)
+        grouped[nextRoot++]
+      else
+        ?orphans.remove(entry.id),
+  ];
 }
 
 /// Returns the [d.AcpTimelineEntry.order] of the message that should render as
@@ -2455,6 +2495,9 @@ AcpToolCallEntry _mapToolCall(
     );
     if (synthesized.isNotEmpty) diffs.addAll(synthesized);
   }
+  final textBeforeDiffs = textualDiffs.isEmpty
+      ? ''
+      : textBeforeAcpDiffs(selectedRawOutput!, textualDiffs);
   final rawOutput = textualDiffs.isEmpty ? selectedRawOutput : null;
   final presentationVisibleBlocks = textualDiffs.isEmpty
       ? rawVisibleOutputBlocks
@@ -2491,6 +2534,7 @@ AcpToolCallEntry _mapToolCall(
     selectedRawOutput: rawOutput,
     rawOutputIsStructured: textualDiffs.isEmpty && rawOutputIsStructured,
     diffs: diffs,
+    textBeforeDiffs: textBeforeDiffs,
     locations: mappedLocations,
     terminalIds: terminalIdList,
     displayTerminals: displayTerminalList,

@@ -30,7 +30,6 @@ final class AcpTimelineRecord {
     required this.childRuntimes,
     required this.evictedChildren,
     required this.terminals,
-    required this.terminalPendingBytes,
   });
 
   /// The conversation, in delivery order.
@@ -87,9 +86,6 @@ final class AcpTimelineRecord {
   /// See [AcpTimeline.terminals].
   final Map<String, AcpDisplayTerminal> terminals;
 
-  /// The start of a character each terminal's output ends in, if it does.
-  final Map<String, List<int>> terminalPendingBytes;
-
   /// Encodes this record.
   AcpJsonMap toJson() => <String, Object?>{
     'version': kAcpTimelineRecordVersion,
@@ -119,6 +115,7 @@ final class AcpTimelineRecord {
               'anchor': [anchor.type, anchor.entityId, anchor.position],
             if (cursor.canFork) 'fork': true,
             if (cursor.canRewind) 'rewind': true,
+            if (!cursor.hasCapabilities) 'unsaid': true,
           },
       ],
     if (childLabels.isNotEmpty)
@@ -149,13 +146,14 @@ final class AcpTimelineRecord {
             if (value.output.isNotEmpty) 'output': value.output,
             if (value.hasWholeOutput) 'whole': true,
             if (value.outputTruncated) 'truncated': true,
-            'pending': ?terminalPendingBytes[key],
+            if (value.strayBytes.isNotEmpty) 'stray': value.strayBytes,
+            if (value.pendingBytes.isNotEmpty) 'pending': value.pendingBytes,
             if (value.exitStatus case final exit?)
               'exit': _extended(exit, {
                 'exitCode': ?exit.exitCode,
                 'signal': ?exit.signal,
               }),
-            if (value.canCancel) 'canCancel': true,
+            if (value.hasCapabilities) 'canCancel': value.canCancel,
           },
       },
   };
@@ -198,11 +196,6 @@ extension AcpTimelineRecording on AcpTimelineBuilder {
       terminals: Map.unmodifiable({
         for (final MapEntry(:key, :value) in _terminals.entries)
           key: value.snapshot(),
-      }),
-      terminalPendingBytes: Map.unmodifiable({
-        for (final MapEntry(:key, :value) in _terminals.entries)
-          if (value.decoder.pendingBytes case final bytes when bytes.isNotEmpty)
-            key: bytes,
       }),
     );
   }
@@ -266,7 +259,7 @@ AcpTimelineBuilder acpTimelineBuilderFromRecord(
                   entityId: anchor[1] as String,
                   position: anchor[2] as String,
                 ),
-          hasCapabilities: true,
+          hasCapabilities: cursor['unsaid'] != true,
           canFork: cursor['fork'] == true,
           canRewind: cursor['rewind'] == true,
         ),
@@ -304,9 +297,12 @@ AcpTimelineBuilder acpTimelineBuilderFromRecord(
             : AcpDisplayTerminalExitStatus.fromJson(exit)
         ..hasWholeOutput = fields['whole'] == true
         ..canCancel = fields['canCancel'] == true
+        ..hasCapabilities = fields['canCancel'] != null
         ..decoder.restore(
           fields['output'] as String? ?? '',
           truncated: fields['truncated'] == true,
+          strayBytes: (fields['stray'] as List? ?? const <Object?>[])
+              .cast<int>(),
           pendingBytes: (fields['pending'] as List? ?? const <Object?>[])
               .cast<int>(),
         );
@@ -358,7 +354,7 @@ AcpJsonMap _entryToJson(AcpTimelineEntry entry) => switch (entry) {
       ],
     'rawInput': ?entry.rawInput,
     'rawOutput': ?entry.rawOutput,
-    if (entry.canCancel) 'canCancel': true,
+    if (entry.hasCapabilities) 'canCancel': entry.canCancel,
     'parent': ?entry.parentToolCallId,
     if (entry.isSubagent) 'subagent': true,
     if (entry.meta.isNotEmpty) 'meta': entry.meta,
@@ -438,6 +434,7 @@ AcpTimelineEntry _entryFromJson(AcpJsonMap json) {
         rawInput: json['rawInput'],
         rawOutput: json['rawOutput'],
         canCancel: json['canCancel'] == true,
+        hasCapabilities: json['canCancel'] != null,
         parentToolCallId: json['parent'] as String?,
         isSubagent: json['subagent'] == true,
         meta: json['meta'] as AcpJsonMap? ?? const <String, Object?>{},

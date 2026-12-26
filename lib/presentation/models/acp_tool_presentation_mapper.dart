@@ -507,7 +507,7 @@ List<AcpDiff> extractAcpDiffsFromText(String output) {
   // Split multiple consecutive `--- ... / +++ ...` file diffs when no
   // `diff --git` header is present.
   final fileHeaderStarts = RegExp(
-    r'^---\s+.+\n\+\+\+\s+.+$',
+    r'^---\s+.+\r?\n\+\+\+\s+.+$',
     multiLine: true,
   ).allMatches(output).map((match) => match.start).toList(growable: false);
   if (fileHeaderStarts.length > 1) {
@@ -527,6 +527,23 @@ List<AcpDiff> extractAcpDiffsFromText(String output) {
   final single = _singleUnifiedDiff(output);
   return single == null ? const <AcpDiff>[] : <AcpDiff>[single];
 }
+
+/// What [output] says before the first of [diffs], which
+/// [extractAcpDiffsFromText] found in it, or an empty string. A single unified
+/// diff holds the whole output, so nothing is before it.
+String textBeforeAcpDiffs(String output, List<AcpDiff> diffs) {
+  var start = output.indexOf(diffs.first.unifiedDiff);
+  if (start < 0) {
+    // A Codex patch is rewritten as unified diffs.
+    start = output.indexOf(_codexPatchStart);
+  }
+  return start <= 0 ? '' : output.substring(0, start).trimRight();
+}
+
+final _codexPatchStart = RegExp(
+  r'^\*\*\* (?:Begin Patch|(?:Update|Add|Delete) File:)',
+  multiLine: true,
+);
 
 AcpDiff? _singleUnifiedDiff(String section) {
   if (!RegExp(r'^@@\s', multiLine: true).hasMatch(section)) return null;
@@ -927,6 +944,7 @@ AcpToolPresentation? buildAcpToolPresentation({
   required List<AcpToolLocation> locations,
   required List<String> terminalIds,
   required int maxToolTextChars,
+  String textBeforeDiffs = '',
   List<AcpDisplayTerminal> displayTerminals = const [],
   Map<String, Object?>? rawOutputMap,
   String? promotedReason,
@@ -967,6 +985,7 @@ AcpToolPresentation? buildAcpToolPresentation({
       rawOutputMap: commandMetaMap,
       visibleOutputBlocks: visibleOutputBlocks,
       selectedRawOutput: selectedRawOutput,
+      textBeforeDiffs: textBeforeDiffs,
       terminalIds: terminalIds,
       primaryDisplayTerminal: displayTerminals.firstOrNull,
       maxToolTextChars: maxToolTextChars,
@@ -1001,6 +1020,7 @@ AcpToolPresentation? buildAcpToolPresentation({
         );
     return AcpEditToolPresentation(
       diffs: diffs,
+      textBeforeDiffs: textBeforeDiffs,
       addedLines: counts.added,
       removedLines: counts.removed,
       isNewFile: isNewFile,
@@ -1080,6 +1100,7 @@ AcpCommandToolPresentation _buildCommandPresentation({
   required Map<String, Object?>? rawOutputMap,
   required List<String> visibleOutputBlocks,
   required String? selectedRawOutput,
+  required String textBeforeDiffs,
   required List<String> terminalIds,
   required int maxToolTextChars,
   AcpDisplayTerminal? primaryDisplayTerminal,
@@ -1128,9 +1149,26 @@ AcpCommandToolPresentation _buildCommandPresentation({
       ? null
       : _boundText(visibleOutputBlocks.join('\n\n'), maxToolTextChars);
 
+  // Extracting diffs removes their leading text from the content blocks.
+  // A command can also report separate stdout, such as a completion message.
+  final preamble = textBeforeDiffs.isEmpty
+      ? ''
+      : AcpCommandToolPresentation.normalizeForComparison(textBeforeDiffs);
+  bool containsPreamble(String? text) =>
+      text != null &&
+      AcpCommandToolPresentation.normalizeForComparison(text)
+          .contains(preamble);
+
+  final showTextBeforeDiffs =
+      preamble.isNotEmpty &&
+      !containsPreamble(explicitStderr) &&
+      !containsPreamble(streamedOutput);
   final String? stdout;
   if (explicitStdout != null && explicitStdout.isNotEmpty) {
-    stdout = _boundText(explicitStdout, maxToolTextChars);
+    final output = _boundText(explicitStdout, maxToolTextChars);
+    stdout = showTextBeforeDiffs && !containsPreamble(output)
+        ? _boundText('$textBeforeDiffs\n$output', maxToolTextChars)
+        : output;
   } else if (contentText != null &&
       contentText.isNotEmpty &&
       contentText.trim() != streamedOutput?.trim()) {
@@ -1142,6 +1180,8 @@ AcpCommandToolPresentation _buildCommandPresentation({
       selectedRawOutput.isNotEmpty &&
       selectedRawOutput.trim() != streamedOutput?.trim()) {
     stdout = _boundText(selectedRawOutput, maxToolTextChars);
+  } else if (showTextBeforeDiffs) {
+    stdout = textBeforeDiffs;
   } else {
     stdout = null;
   }

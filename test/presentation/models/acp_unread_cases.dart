@@ -512,6 +512,93 @@ void registerAcpUnreadTests() {
       expect(_unread(marker, builder.snapshot()), isNotNull);
     });
 
+    test('an answer can position a newly active summary without counting as unread', () {
+      final group = d.acpChildGroup('worker');
+      final marker = AcpLastSeenMarker.of(_timeline(seen, source: source));
+      final answered = [
+        ...seen,
+        d.AcpQuestionResponseEntry(
+          order: 2,
+          sentAt: DateTime(2026),
+          answers: const [(question: 'Where?', answer: 'Here', note: null)],
+          parentToolCallId: group,
+        ),
+      ];
+      expect(_unread(marker, _timeline(answered, source: source)), isNull);
+      final timeline = _timeline([
+        ...answered,
+        _agent(3, 'Understood', parent: group),
+        _agent(4, 'Reply'),
+      ], source: source);
+      expect(_unread(marker, timeline)!.dividerEntryIndex, 2);
+    });
+
+    test('the divider follows a subagent when history restores its launch', () {
+      final marker = AcpLastSeenMarker.of(_timeline(seen, source: source));
+      final tail = [
+        ...seen,
+        _agent(4, 'Child', parent: 'worker'),
+        _agent(5, 'Reply'),
+      ];
+      final timeline = _timeline(tail, source: source);
+      final state = _unread(marker, timeline)!;
+      final live = mapAcpSessionTimeline(fakeAcpSession(timeline: timeline));
+      expect(state.dividerEntryIndex, 2);
+      for (final nested in [false, true]) {
+        final shown = mapAcpSessionTimeline(
+          fakeAcpSession(
+            timeline: _timeline([
+              _user(-3, 'Earlier'),
+              if (nested) _tool(-2, 'outer', subagent: true),
+              _tool(
+                -1,
+                'worker',
+                parent: nested ? 'outer' : null,
+                subagent: true,
+              ),
+              ...tail,
+            ], source: source),
+          ),
+        );
+        expect(state.dividerIndexIn(live, shown), 1);
+      }
+      expect(state.dividerIndexIn(live, const []), isNull);
+    });
+
+    test('new work in a previously read subagent yields to a new reply', () {
+      final group = d.acpChildGroup('worker');
+      final before = [
+        _agent(1, 'Earlier work', parent: group),
+        _agent(2, 'Last seen'),
+      ];
+      final marker = AcpLastSeenMarker.of(_timeline(before, source: source));
+      final continued = [...before, _tool(3, 'check', parent: group)];
+      final childOnly = _unread(marker, _timeline(continued, source: source))!;
+      expect(childOnly.dividerEntryIndex, 0);
+      final withReply = _unread(
+        marker,
+        _timeline([...continued, _agent(4, 'New reply')], source: source),
+      )!;
+      expect(withReply.dividerEntryIndex, 2);
+      expect(withReply.digest!.replies, 1);
+      expect(withReply.digest!.toolCallCount, 1);
+    });
+
+    test('a subagent summary is new only when its first update is new', () {
+      final group = d.acpChildGroup('worker');
+      final last = _agent(2, 'Last seen');
+      final marker = AcpLastSeenMarker.of(
+        _timeline([_agent(1, 'Start', parent: group), last], source: source),
+      );
+      final timeline = _timeline([
+        _agent(1, 'Start and finish', parent: group),
+        last,
+        _agent(3, 'First update', parent: d.acpChildGroup('another')),
+        _agent(4, 'New reply'),
+      ], source: source);
+      expect(_unread(marker, timeline)!.dividerEntryIndex, 2);
+    });
+
     test('counts nested subagent work and marks its block', () {
       final marker = AcpLastSeenMarker.of(
         _timeline([

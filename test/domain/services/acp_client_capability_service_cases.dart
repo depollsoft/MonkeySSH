@@ -2132,6 +2132,30 @@ void registerDomainServicesAcpClientCapabilityServiceTests() {
       },
     );
 
+    test(
+      'SFTP rollback preserves a competing write and points to the original',
+      () async {
+        const regularFile = SftpFileMode.value((1 << 15) | 0x1A4);
+        final sftp = _NoReplaceSftp(regularFile)..competingWriter = true;
+        await expectLater(
+          AcpSftpRemoteFileSystem(() async => sftp)
+              .write('/workspace/script', Uint8List.fromList([1])),
+          throwsA(
+            isA<AcpClientCapabilityException>().having(
+              (error) => error.message,
+              'recovery hint',
+              contains('.orig'),
+            ),
+          ),
+        );
+        expect(sftp.files['/workspace/script'], 'other');
+        final backup = sftp.files.keys.singleWhere(
+          (path) => path.endsWith('.orig'),
+        );
+        expect(sftp.files, {'/workspace/script': 'other', backup: 'old'});
+      },
+    );
+
     for (final before in ['a folder', 'a file']) {
       test('SFTP writes never move a folder aside that was $before', () async {
         const folder = SftpFileMode.value((1 << 14) | 0x1ED);
@@ -2362,7 +2386,7 @@ final class _ModePreservingSftp implements SftpClient {
   Future<SftpFile> open(
     String path, {
     SftpFileOpenMode mode = SftpFileOpenMode.read,
-  }) async => _ModePreservingFile();
+  }) async => _ModePreservingFile(this);
 
   @override
   Future<void> setStat(String path, SftpFileAttrs attrs) async {
@@ -2386,6 +2410,7 @@ final class _NoReplaceSftp extends _ModePreservingSftp {
   final files = <String, String>{'/workspace/script': 'old'};
   SftpFileMode? modeAfterUpload;
   bool refusesNew = false;
+  bool competingWriter = false;
   int renames = 0;
 
   @override
@@ -2404,8 +2429,13 @@ final class _NoReplaceSftp extends _ModePreservingSftp {
   }
 
   @override
+  Future<void> renameNoReplace(String oldPath, String newPath) =>
+      rename(oldPath, newPath);
+
+  @override
   Future<void> rename(String oldPath, String newPath) async {
     renames++;
+    if (competingWriter && renames == 3) files[newPath] = 'other';
     if (files.containsKey(newPath) || (refusesNew && files[oldPath] == 'new')) {
       // ignore: only_throw_errors
       throw SftpStatusError(SftpStatusCode.failure, 'Failure');
@@ -2418,10 +2448,18 @@ final class _NoReplaceSftp extends _ModePreservingSftp {
 }
 
 final class _ModePreservingFile implements SftpFile {
+  _ModePreservingFile(this._sftp);
+
+  final _ModePreservingSftp _sftp;
   var _closed = false;
 
   @override
   bool get isClosed => _closed;
+
+  @override
+  Future<void> setStat(SftpFileAttrs attrs) async {
+    _sftp.appliedModes.add(attrs.mode);
+  }
 
   @override
   Future<void> close() async {

@@ -21,6 +21,7 @@ import 'package:monkeyssh/domain/models/acp_active_model.dart';
 import 'package:monkeyssh/domain/models/acp_attachment.dart';
 import 'package:monkeyssh/domain/models/acp_authentication.dart';
 import 'package:monkeyssh/domain/models/acp_background_work.dart';
+import 'package:monkeyssh/domain/models/acp_composer_draft.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
 import 'package:monkeyssh/domain/models/acp_elicitation.dart';
 import 'package:monkeyssh/domain/models/acp_handoff.dart';
@@ -44,6 +45,7 @@ import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
 import 'package:monkeyssh/domain/models/terminal_theme.dart';
 import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/services/acp_client.dart';
+import 'package:monkeyssh/domain/services/acp_composer_draft_store.dart';
 import 'package:monkeyssh/domain/services/acp_concurrency_policy.dart';
 import 'package:monkeyssh/domain/services/acp_handoff_service.dart';
 import 'package:monkeyssh/domain/services/acp_json_rpc_connection.dart';
@@ -484,8 +486,8 @@ class _HandoffManager extends FakeAcpSessionManager {
   final Completer<void>? startGate;
 
   @override
-  Future<AcpSessionLaunchResult> startNewSession({
-    required int hostId,
+  Future<AcpSessionLaunchResult> handOffSession(
+    AcpSessionKey key, {
     required String providerId,
     required String cwd,
     MonkeyMuxInstallConfirmation? confirmInstall,
@@ -494,11 +496,9 @@ class _HandoffManager extends FakeAcpSessionManager {
     String? providerLabelOverride,
     bool autoApprovePermissions = false,
     AcpPermissionPolicy? permissionPolicy,
-    List<AcpSessionKey> replace = const <AcpSessionKey>[],
     AcpSessionWorkspaceOptions? workspace,
     AcpPendingHandoffContext? pendingHandoffContext,
     ValueChanged<AcpSessionKey>? onSessionPublished,
-    bool Function()? stillWanted,
   }) async {
     if (startStarted case final started? when !started.isCompleted) {
       started.complete();
@@ -506,8 +506,8 @@ class _HandoffManager extends FakeAcpSessionManager {
     if (startGate case final gate?) {
       await gate.future;
     }
-    return super.startNewSession(
-      hostId: hostId,
+    return super.handOffSession(
+      key,
       providerId: providerId,
       cwd: cwd,
       confirmInstall: confirmInstall,
@@ -516,11 +516,9 @@ class _HandoffManager extends FakeAcpSessionManager {
       providerLabelOverride: providerLabelOverride,
       autoApprovePermissions: autoApprovePermissions,
       permissionPolicy: permissionPolicy,
-      replace: replace,
       workspace: workspace,
       pendingHandoffContext: pendingHandoffContext,
       onSessionPublished: onSessionPublished,
-      stillWanted: stillWanted,
     );
   }
 }
@@ -3137,7 +3135,7 @@ void registerAgentChatScreenTests({required int slice}) {
       acpSessionId: 'codex-session-1',
     );
     // The first try fails and leaves this chat as it is.
-    manager.startNewSessionResults.addAll([
+    manager.handOffResults.addAll([
       AcpSessionLaunchFailed(
         key,
         const AcpSessionError(
@@ -3148,12 +3146,14 @@ void registerAgentChatScreenTests({required int slice}) {
       AcpSessionLaunchStarted(switched),
     ]);
     final opened = <AcpSessionKey>[];
+    final rekeyed = <(AcpSessionKey, AcpSessionKey)>[];
     await tester.pumpWidget(
       _wrap(
         manager,
         routeKey: key,
         embedded: true,
         onSessionChanged: opened.add,
+        onSessionRekeyed: (from, to) => rekeyed.add((from, to)),
         overrides: _handoffOverrides(
           manager,
           agents,
@@ -3194,7 +3194,7 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.tap(find.text('Codex'));
     await tester.pumpAndSettle();
     expect(find.text('Codex could not start right now.'), findsOneWidget);
-    expect(manager.stopped, isEmpty);
+    expect(rekeyed, isEmpty);
     expect(opened, isEmpty);
     // The notice lies over the composer until it goes.
     tester
@@ -3206,23 +3206,203 @@ void registerAgentChatScreenTests({required int slice}) {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Codex'));
     await tester.pumpAndSettle();
-    // Switching starts the target agent's real native session directly with
-    // carried conversation context, then stops the outgoing session.
-    expect(manager.starts.last.providerId, AcpBuiltinProviderIds.codex);
-    expect(manager.startLaunchOverrides.last, codexLaunch);
-    expect(manager.startReplaceLists.last, isEmpty);
+    // Switching hands off in place with carried conversation context, keeping
+    // the chat in the same window via onSessionRekeyed.
+    expect(manager.handedOffSessions.last.key, key);
     expect(
-      manager.startPendingHandoffContexts.last?.sourceAgentLabel,
+      manager.handedOffSessions.last.providerId,
+      AcpBuiltinProviderIds.codex,
+    );
+    expect(manager.handOffLaunchOverrides.last, codexLaunch);
+    expect(
+      manager.handOffPendingContexts.last?.sourceAgentLabel,
       'Copilot CLI',
     );
     expect(
-      manager.startPendingHandoffContexts.last?.note,
+      manager.handOffPendingContexts.last?.note,
       contains('What we said so far'),
     );
     expect(manager.configOptionSets, isEmpty);
-    expect(manager.stopped, [key.value]);
-    expect(opened, [switched]);
+    expect(rekeyed, [(key, switched)]);
+    expect(opened, isEmpty);
   });
+
+  testWidgets(
+    'handing off an embedded native chat stays in the same window and keeps '
+    'draft text without duplicating it',
+    (tester) async {
+      final database = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(database.close);
+      final settings = SettingsService(database);
+      final draftStore = AcpComposerDraftStore(settings);
+      final oldKey = fakeAcpKey();
+      final provisionalKey = fakeAcpKey(
+        providerId: AcpBuiltinProviderIds.codex,
+        bridgeId: 'bridge-2',
+        acpSessionId: '',
+      );
+      final finalKey = fakeAcpKey(
+        providerId: AcpBuiltinProviderIds.codex,
+        bridgeId: 'bridge-2',
+        acpSessionId: 'codex-session-1',
+      );
+      final handoffGate = Completer<void>();
+      final manager =
+          _HandoffManager(
+              sessions: [
+                fakeAcpSession(
+                  key: oldKey,
+                  timeline: fakeAcpTimeline('Work so far'),
+                  configOptions: const [
+                    AcpSelectConfigOption(
+                      id: 'model',
+                      name: 'Model',
+                      currentValue: 'sonnet',
+                      category: 'model',
+                      options: [
+                        AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+                      ],
+                    ),
+                  ],
+                ),
+              ],
+            )
+            ..handOffPublishedState = fakeAcpSession(
+              key: provisionalKey,
+              providerLabel: 'Codex',
+              status: AcpConnectionStatus.connecting,
+            )
+            ..handOffGate = handoffGate
+            ..handOffSessionState = fakeAcpSession(
+              key: finalKey,
+              providerLabel: 'Codex',
+            );
+      addTearDown(manager.dispose);
+
+      final opened = <AcpSessionKey>[];
+      final rekeyed = <(AcpSessionKey, AcpSessionKey)>[];
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: oldKey,
+          embedded: true,
+          onSessionChanged: opened.add,
+          onSessionRekeyed: (from, to) => rekeyed.add((from, to)),
+          overrides: [
+            ..._handoffOverrides(manager, _handoffAgents, settings: settings),
+            acpComposerDraftStoreProvider.overrideWithValue(draftStore),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await _openComposer(tester);
+      final field = find.descendant(
+        of: find.byType(AcpComposer),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(field, 'Keep this draft across handoff');
+      await tester.pump();
+
+      await tester.tap(findTooltip('Change model'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Codex'));
+      await tester.pump();
+
+      // Rekeyed in place on provisional publish while preserving the draft.
+      expect(rekeyed, [(oldKey, provisionalKey)]);
+      expect(opened, isEmpty);
+      final composer = tester
+          .widget<AcpComposer>(find.byType(AcpComposer))
+          .controller;
+      expect(composer.text, 'Keep this draft across handoff');
+      expect(composer.sessionKey, provisionalKey);
+
+      handoffGate.complete();
+      await tester.pumpAndSettle();
+
+      expect(rekeyed, [(oldKey, provisionalKey), (provisionalKey, finalKey)]);
+      expect(opened, isEmpty);
+      expect(composer.sessionKey, finalKey);
+      expect(composer.text, 'Keep this draft across handoff');
+      expect(
+        draftStore.peek(AcpComposerDraftIdentity.of(finalKey))?.draft.text,
+        'Keep this draft across handoff',
+      );
+      expect(
+        (await draftStore.open(AcpComposerDraftIdentity.of(oldKey)))
+            .draft
+            .isEmpty,
+        isTrue,
+      );
+    },
+  );
+
+  testWidgets(
+    'handing off a standalone native chat keeps the view mounted and preserves '
+    'draft text',
+    (tester) async {
+      final oldKey = fakeAcpKey();
+      final finalKey = fakeAcpKey(
+        providerId: AcpBuiltinProviderIds.codex,
+        bridgeId: 'bridge-2',
+        acpSessionId: 'codex-session-1',
+      );
+      final manager =
+          _HandoffManager(
+              sessions: [
+                fakeAcpSession(
+                  key: oldKey,
+                  timeline: fakeAcpTimeline('Work so far'),
+                  configOptions: const [
+                    AcpSelectConfigOption(
+                      id: 'model',
+                      name: 'Model',
+                      currentValue: 'sonnet',
+                      category: 'model',
+                      options: [
+                        AcpConfigValue(value: 'sonnet', name: 'Sonnet'),
+                      ],
+                    ),
+                  ],
+                ),
+              ],
+            )
+            ..handOffSessionState = fakeAcpSession(
+              key: finalKey,
+              providerLabel: 'Codex',
+            );
+      addTearDown(manager.dispose);
+
+      await tester.pumpWidget(
+        _wrap(
+          manager,
+          routeKey: oldKey,
+          overrides: _handoffOverrides(manager, _handoffAgents),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await _openComposer(tester);
+      final field = find.descendant(
+        of: find.byType(AcpComposer),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(field, 'Standalone draft text');
+      await tester.pump();
+
+      await tester.tap(findTooltip('Change model'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Codex'));
+      await tester.pumpAndSettle();
+
+      final composer = tester
+          .widget<AcpComposer>(find.byType(AcpComposer))
+          .controller;
+      expect(composer.sessionKey, finalKey);
+      expect(composer.text, 'Standalone draft text');
+    },
+  );
 
   testWidgets(
     'a chat with pending handoff context shows a dismissible banner',
@@ -3402,12 +3582,12 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pumpAndSettle();
 
       expect(
-        manager.starts.single.providerId,
+        manager.handedOffSessions.single.providerId,
         AcpBuiltinProviderIds.copilotCli,
       );
-      expect(manager.startLaunchOverrides.single, copilotAsk);
+      expect(manager.handOffLaunchOverrides.single, copilotAsk);
       expect(
-        manager.startLaunchOverrides.single!.arguments,
+        manager.handOffLaunchOverrides.single!.arguments,
         isNot(contains('--yolo')),
       );
     },
@@ -6922,11 +7102,22 @@ void registerAgentChatScreenTests({required int slice}) {
     late _PagingAcpSessionManager manager;
 
     AcpSessionManagerState state() => AcpSessionManagerState(
-      sessions: [FakeHistoryHost.session(live.snapshot())],
+      sessions: [
+        FakeHistoryHost.session(
+          live.snapshot(),
+          initialization: AcpInitializeResult(
+            protocolVersion: 1,
+            agentCapabilities: fakeAcpForkCapabilities(),
+          ),
+        ),
+      ],
     );
 
-    void start({void Function(FakeHistoryHost host)? earlier}) {
-      host = FakeHistoryHost(turns: 12);
+    void start({
+      void Function(FakeHistoryHost host)? earlier,
+      bool hasCursors = false,
+    }) {
+      host = FakeHistoryHost(turns: 12, hasCursors: hasCursors);
       earlier?.call(host);
       for (var turn = 12; turn < 90; turn++) {
         host.addTurn();
@@ -7043,6 +7234,139 @@ void registerAgentChatScreenTests({required int slice}) {
       await show(others);
       expect(row('Answer 89').hitTestable(), findsOneWidget);
       expect(chatOffersLatest(tester), isFalse);
+    });
+
+    testWidgets('keeps the place of every chat', (tester) async {
+      start();
+      final session = manager.state.sessions.single;
+      final keys = [
+        for (var chat = 0; chat < 6; chat++)
+          AcpSessionKey.of(
+            hostId: 1,
+            providerId: 'claude',
+            bridgeId: 'bridge-$chat',
+            acpSessionId: FakeHistoryHost.sessionId,
+          ),
+      ];
+      manager.emit(
+        AcpSessionManagerState(
+          sessions: [for (final key in keys) session.copyWith(key: key)],
+        ),
+      );
+      final histories = AcpChatHistories(manager);
+      addTearDown(histories.dispose);
+      final left = <AcpSessionKey, AcpChatScrollState>{};
+      Future<void> show(AcpSessionKey key) async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpWidget(
+          _wrap(
+            manager,
+            routeKey: key,
+            embedded: true,
+            initialScrollState: left[key],
+            onScrollChanged: (key, state) => left[key] = state,
+            overrides: [acpChatHistoriesProvider.overrideWithValue(histories)],
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      final tops = <double>[];
+      for (final (chat, key) in keys.indexed) {
+        await show(key);
+        selectStop(tester, 20 + chat * 5);
+        await tester.pumpAndSettle();
+        // Not at the start of a page, nor of a row.
+        await tester.drag(find.byType(AcpMessageThread), const Offset(0, -90));
+        await tester.pumpAndSettle();
+        tops.add(tester.getTopLeft(row('Answer ${21 + chat * 5}')).dy);
+      }
+      for (final (chat, key) in keys.indexed) {
+        await show(key);
+        expect(
+          tester.getTopLeft(row('Answer ${21 + chat * 5}')).dy,
+          closeTo(tops[chat], 1),
+        );
+        expect(promptRailStops(tester).count, 90);
+      }
+    });
+
+    testWidgets('stays in place when another device goes back', (tester) async {
+      start();
+      await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
+      await tester.pumpAndSettle();
+      selectStop(tester, 20);
+      await tester.pumpAndSettle();
+      final top = tester.getTopLeft(row('Prompt 20')).dy;
+      await tester.runAsync(() => host.rewindLive(live, turns: 60));
+      manager.emit(state());
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(row('Prompt 20')).dy, top);
+      expect(promptRailStops(tester), (count: 60, current: 20));
+
+      // What it reads is gone after this one, and the end is there instead.
+      await tester.runAsync(() => host.rewindLive(live, turns: 12));
+      manager.emit(state());
+      await tester.pumpAndSettle();
+      expect(row('Answer 11').hitTestable(), findsOneWidget);
+      expect(row('Prompt 20'), findsNothing);
+      expect(promptRailStops(tester).count, 12);
+    });
+
+    testWidgets('edits and forks from an old message', (tester) async {
+      start(hasCursors: true);
+      await tester.pumpWidget(_wrap(manager, routeKey: FakeHistoryHost.key));
+      await tester.pumpAndSettle();
+      selectStop(tester, 20);
+      await tester.pumpAndSettle();
+      Future<void> openActions(String text) async {
+        final shown = tester.getRect(row(text));
+        double distance(Rect corner) =>
+            (corner.center.dy - shown.center.dy).abs();
+        final corner = find
+            .byKey(const ValueKey('acp-entry-corner'))
+            .evaluate()
+            .map((element) => tester.getRect(find.byWidget(element.widget)))
+            .reduce((a, b) => distance(a) < distance(b) ? a : b);
+        await tester.tapAt(corner.center);
+        await tester.pumpAndSettle();
+      }
+
+      await openActions('Answer 21');
+      await tester.tap(findTooltip('Fork after this message'));
+      await tester.pumpAndSettle();
+      expect(manager.forkCursorIds, [FakeHistoryHost.cursorOf(22)]);
+      expect(manager.pagedCursors.single?.canFork, isTrue);
+
+      await openActions('Prompt 21');
+      manager.onRewind = () async {
+        await host.rewindLive(live, turns: 21);
+        manager.emit(state());
+        return (error: null, mayHaveRemoved: true);
+      };
+      await tester.tap(findTooltip('Edit message'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Edit message'));
+      await tester.pumpAndSettle();
+      expect(manager.rewindCursorIds, [FakeHistoryHost.cursorOf(21)]);
+      expect(manager.pagedCursors.last?.canRewind, isTrue);
+      // The conversation ends before the message, which can be sent again.
+      expect(row('Answer 20').hitTestable(), findsOneWidget);
+      expect(row('Prompt 21'), findsNothing);
+      expect(chatOffersLatest(tester), isFalse);
+      expect(promptRailStops(tester).count, 21);
+      expect(
+        tester
+            .widget<TextField>(
+              find.descendant(
+                of: find.byType(AcpComposer),
+                matching: find.byType(TextField),
+              ),
+            )
+            .controller!
+            .text,
+        'Prompt 21',
+      );
     });
 
     testWidgets('opens a subagent with its earlier part and what it does now', (
@@ -8327,16 +8651,18 @@ void registerAgentChatScreenTests({required int slice}) {
         bridgeId: 'bridge-2',
         acpSessionId: 'codex-session-1',
       );
-      manager.startNewSessionResults.add(AcpSessionLaunchStarted(taken));
+      manager.handOffResults.add(AcpSessionLaunchStarted(taken));
       addTearDown(manager.dispose);
 
       final opened = <AcpSessionKey>[];
+      final rekeyed = <(AcpSessionKey, AcpSessionKey)>[];
       await tester.pumpWidget(
         _wrap(
           manager,
           routeKey: key,
           embedded: true,
           onSessionChanged: opened.add,
+          onSessionRekeyed: (from, to) => rekeyed.add((from, to)),
           attachmentActionsBuilder: (_, _) => AcpComposerAttachmentActions(
             pickFiles: (_) async => [
               AcpAttachmentCandidate.localFile(
@@ -8410,8 +8736,11 @@ void registerAgentChatScreenTests({required int slice}) {
       await tester.pumpAndSettle();
 
       expect(manager.sentPrompts, isEmpty);
-      expect(opened, [taken]);
-      expect(manager.stopped, [key.value]);
+      expect(rekeyed, [(key, taken)]);
+      expect(opened, isEmpty);
+      expect(composer.sessionKey, taken);
+      expect(composer.text, 'keep for handoff');
+      expect(composer.attachments, hasLength(1));
     },
   );
 

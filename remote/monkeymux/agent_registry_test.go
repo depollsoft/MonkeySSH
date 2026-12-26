@@ -1266,3 +1266,12 @@ func TestAntigravityRestoreResolvesAlternateExecutableOnPath(t *testing.T) {
 		t.Fatalf("antigravity-only host restore command = %q, want antigravity without agy", opts.command)
 	}
 }
+
+func TestProgramsInDirectoriesWithSpacesKeepTheirName(t *testing.T) {
+	if got := firstShellWord(`'/opt/my tools/server' --port 1`); got != "server" {
+		t.Errorf("firstShellWord() = %q, want server", got)
+	}
+	if !commandLineRunsAgent([]string{"/opt/my tools/python3.12", "/opt/hermes"}, "hermes") {
+		t.Error("commandLineRunsAgent() = false for a runtime in a directory with a space")
+	}
+}

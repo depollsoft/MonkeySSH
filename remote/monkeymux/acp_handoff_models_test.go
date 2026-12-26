@@ -929,6 +929,35 @@ func TestHandoffTaskSendSwitchesOptionsAndKeepsSessionOnError(t *testing.T) {
 	if !strings.Contains(call2, `"configId":"mode"`) || !strings.Contains(call2, `"value":"code"`) {
 		t.Fatalf("task_send call2 = %s", call2)
 	}
+
+	// The next task starts with the agent's own defaults, not this task's.
+	text, isErr = rig.call("list_agents", `{"agent":"codex"}`)
+	if isErr || !strings.Contains(text, "gpt-5.4 [default]") || !strings.Contains(text, "plan [default]") {
+		t.Fatalf("list_agents = %q (err %v)", text, isErr)
+	}
+}
+
+func TestHandoffTaskSendSwitchesBackAModeTheAgentChanged(t *testing.T) {
+	child := newHandoffTestAgent(t, "Turn done.")
+	child.newSessionResult = `{"sessionId":"child-1","configOptions":[` +
+		`{"id":"mode","category":"mode","type":"select","currentValue":"plan","options":[{"value":"plan","name":"Plan"},{"value":"code","name":"Code"}]}` +
+		`]}`
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+	if text, isErr := rig.call("delegate_task", `{"agent":"codex","task":"Draft a plan","wait_seconds":10}`); isErr {
+		t.Fatal(text)
+	}
+	child.publish(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"child-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"code"}}}`)
+	if text, isErr := rig.call("task_send", `{"task_id":"t1","message":"Plan again","mode":"plan","wait_seconds":10}`); isErr {
+		t.Fatal(text)
+	}
+	select {
+	case call := <-child.modelCalls:
+		if !strings.Contains(call, `"configId":"mode"`) || !strings.Contains(call, `"value":"plan"`) {
+			t.Fatalf("mode call = %s", call)
+		}
+	default:
+		t.Fatal("the agent was left in the mode it had changed to")
+	}
 }
 
 func TestHandoffListAgentsLiveProbe(t *testing.T) {
@@ -1259,10 +1288,6 @@ func TestHandoffTurnTimeoutSeconds(t *testing.T) {
 	})
 
 	t.Run("timeout_seconds is not stretched by an active parent history load", func(t *testing.T) {
-		origLoadWait := acpHostLoadWait
-		acpHostLoadWait = 5 * time.Second
-		t.Cleanup(func() { acpHostLoadWait = origLoadWait })
-
 		child := newHandoffTestAgent(t, "Should not run.")
 		rig := newHandoffTestRig(t, handoffTestConfig, child)
 		// Simulate an active history load on the parent bridge.
