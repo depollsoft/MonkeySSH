@@ -126,6 +126,7 @@ import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interfac
 import 'package:xterm/xterm.dart';
 
 import '../../helpers/fake_wakelock_plus_platform.dart';
+import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart' show MockSSHSession;
 import '../../helpers/prompt_rail.dart';
 import '../../helpers/terminal_screen_mux_fixture.dart';
@@ -11722,6 +11723,144 @@ void registerTerminalScreenTests({
           TargetPlatform.iOS,
         }),
       );
+
+      for (final detectPorts in [true, false]) {
+        testWidgets(
+          'tmux window updates leave the port watcher of a split pane running, '
+          'detection: $detectPorts',
+          (tester) async {
+            final tmuxService = _MockTmuxService();
+            final windowEvents = StreamController<TmuxWindowChangeEvent>();
+            addTearDown(windowEvents.close);
+            var activePane = 100;
+            var panes = {100, 200};
+            var lookupFails = false;
+            var lookups = 0;
+            var activity = 0;
+            final watcherRoots = <String>[];
+            TmuxWindow window() => TmuxWindow(
+              index: 0,
+              id: '@0',
+              name: 'shell',
+              isActive: true,
+              panePid: activePane,
+              lastActivityEpochSeconds: activity,
+            );
+            Future<void> settle() async {
+              for (var i = 0; i < 6; i++) {
+                await tester.pump(const Duration(milliseconds: 50));
+              }
+            }
+
+            Future<void> updateWindow() async {
+              activity++;
+              windowEvents.add(TmuxWindowSnapshotEvent(window()));
+              await settle();
+            }
+
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: 'work',
+              remoteMuxBackend: RemoteMuxBackend.tmux,
+              autoForwardPorts: detectPorts,
+            );
+            stubTmuxWindows(tmuxService, 'work', [
+              window(),
+            ], events: windowEvents.stream);
+            when(() => tmuxService.foregroundSessionNameOrThrow(session))
+                .thenAnswer((_) async => 'work');
+            when(() => tmuxService.listPanePids(session, 'work'))
+                .thenAnswer((_) async {
+                  lookups++;
+                  await Future<void>.delayed(const Duration(milliseconds: 50));
+                  if (lookupFails) throw StateError('list-panes failed');
+                  return panes;
+                });
+            when(
+              () => sshClient.execute(
+                any(that: contains('root_pids=')),
+                pty: any(named: 'pty'),
+              ),
+            ).thenAnswer((invocation) async {
+              watcherRoots.add(
+                RegExp(r'''root_pids=['"]*([\d,]*)''')
+                    .firstMatch(invocation.positionalArguments.first as String)!
+                    .group(1)!,
+              );
+              final watcher = MockSessionWithChannel();
+              final done = Completer<void>();
+              when(() => watcher.stdout).thenAnswer(
+                (_) => Stream.multi(
+                  (stdout) => stdout
+                    // Otherwise cancelling completes outside fake time.
+                    ..onCancel = (() async {})
+                    ..add(
+                      utf8.encode(
+                        '__monkeyssh_port_snapshot_begin__\n'
+                        '__monkeyssh_port_snapshot_end__\n',
+                      ),
+                    ),
+                ),
+              );
+              when(() => watcher.stderr)
+                  .thenAnswer((_) => const Stream.empty());
+              when(() => watcher.done).thenAnswer((_) => done.future);
+              when(watcher.close).thenAnswer((_) => done.complete());
+              return watcher;
+            });
+
+            await pumpScreen(
+              tester,
+              tmuxService: tmuxService,
+              initialTmuxSessionName: 'work',
+            );
+            await settle();
+            if (!detectPorts) {
+              expect(session.automaticPortForwardProcessRoots, {100});
+              activePane = 200;
+              await updateWindow();
+              expect(session.automaticPortForwardProcessRoots, {200});
+              expect(lookups, 0);
+              return;
+            }
+
+            unawaited(
+              session.configureAutomaticPortForwarding(
+                enabled: true,
+                proxyHost: 'dev-box.localhost',
+              ),
+            );
+            await settle();
+            expect(watcherRoots, ['100,200']);
+
+            lookups = 0;
+            for (var i = 0; i < 20; i++) {
+              await updateWindow();
+            }
+            expect(watcherRoots, ['100,200']);
+            expect(lookups, 20);
+
+            // A pane split off in the background restarts the watcher once,
+            // and once more when it ends.
+            panes = {100, 200, 300};
+            await updateWindow();
+            await updateWindow();
+            panes = {100, 200};
+            await updateWindow();
+            await updateWindow();
+            expect(watcherRoots, ['100,200', '100,200,300', '100,200']);
+
+            lookupFails = true;
+            await updateWindow();
+            expect(watcherRoots, hasLength(3));
+            expect(session.automaticPortForwardProcessRoots, {100, 200});
+
+            unawaited(session.configureAutomaticPortForwarding(enabled: false));
+            await settle();
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
+        );
+      }
 
       testWidgets(
         'does not show a configured tmux bar before foreground confirmation',
