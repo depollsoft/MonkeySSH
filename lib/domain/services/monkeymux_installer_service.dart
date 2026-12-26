@@ -21,6 +21,7 @@ import 'windows_remote_powershell.dart';
 const monkeyMuxManifestAssetPath = 'assets/monkeymux/manifest.json';
 
 const _monkeyMuxInstallTimeout = Duration(seconds: 20);
+const _macLauncherCurrent = 'launcher-current';
 const _monkeyMuxExecMarker = '__monkeymux_exec_done__';
 
 // Match the release packager. A remote executable with a different checksum
@@ -493,8 +494,9 @@ class MonkeyMuxInstallerService {
       // Keep connection caches and deferred clients pinned to the selected
       // bytes. The host starts daemons via current under a shared lock.
       MonkeyMuxInstallation? selected;
+      var launcherCurrent = false;
       if (signedMac) {
-        selected = await _selectMacHelper(
+        final selection = await _selectMacHelper(
           session,
           homeDirectory,
           executablePath,
@@ -502,6 +504,8 @@ class MonkeyMuxInstallerService {
           manifest.version,
           priority,
         );
+        selected = selection?.installation;
+        launcherCurrent = selection?.launcherCurrent ?? false;
       }
       final reused = signedMac
           ? selected != null
@@ -681,7 +685,7 @@ class MonkeyMuxInstallerService {
           } else {
             installStage = 'finalize_upload';
             if (signedMac) {
-              selected = await _selectMacHelper(
+              final selection = await _selectMacHelper(
                 session,
                 homeDirectory,
                 temporaryExecutablePath,
@@ -691,6 +695,7 @@ class MonkeyMuxInstallerService {
                 install: true,
                 cancelled: approved == null ? null : revoked,
               );
+              selected = selection?.installation;
             } else {
               final temp = shellEscapePosixArg(temporaryExecutablePath);
               await _runRemoteCommand(
@@ -749,14 +754,25 @@ class MonkeyMuxInstallerService {
             version: manifest.version,
             installedDuringCall: !reused,
           );
-      await _ensureDirectCommandLauncherBestEffort(
+      // Attach runs the versioned helper, not the launcher, so a reused helper
+      // is ready now. A signed Mac helper still waits when its launcher needs
+      // work: mac-launcher then holds the install lock that attach asks for,
+      // and zsh retries a busy lock only once a second.
+      final background = reused && !signedMac;
+      final launcher = _ensureDirectCommandLauncherBestEffort(
         session,
         cancelled: approved == null ? null : revoked,
         homeDirectory: homeDirectory,
         executablePath: executablePath,
         installation: installation,
-        priority: priority,
+        launcherCurrent: launcherCurrent,
+        priority: background ? SshExecPriority.low : priority,
       );
+      if (background) {
+        unawaited(launcher);
+      } else {
+        await launcher;
+      }
       return installation;
     } finally {
       // A probe-only call on the same connection can finish while an approved
@@ -768,7 +784,8 @@ class MonkeyMuxInstallerService {
     }
   }
 
-  Future<MonkeyMuxInstallation?> _selectMacHelper(
+  Future<({MonkeyMuxInstallation installation, bool launcherCurrent})?>
+  _selectMacHelper(
     SshSession session,
     String home,
     String executable,
@@ -780,6 +797,9 @@ class MonkeyMuxInstallerService {
   }) async {
     final path = shellEscapePosixArg(executable);
     final digest = shellEscapePosixArg(entry.sha256);
+    final launcher = shellEscapePosixArg(
+      joinRemotePath(home, '.local/bin/monkeymux'),
+    );
     // Protocol 1 covers today's CLI, control messages and ACP bridge. The
     // helper can select a newer release only if it supports this protocol.
     final request = '${shellEscapePosixArg(version)} $digest 1';
@@ -791,27 +811,36 @@ class MonkeyMuxInstallerService {
                 '$_verifyMacHelper $path && $path mac-install $request'
           : 'if [ -f $path ] && [ -x $path ] && [ ! -L $path ] && '
                 '$_verifyMacHelper $path 2>/dev/null; then '
-                '$path mac-select $request; else echo missing; fi',
+                '$path mac-select $request && '
+                '{ [ "\$(/usr/bin/readlink $launcher 2>/dev/null)" != $path ] '
+                '|| echo $_macLauncherCurrent; }; else echo missing; fi',
       priority: priority,
       cancelled: cancelled,
     );
-    if (!install && output.trim() == 'missing') return null;
+    final lines = const LineSplitter().convert(output.trim());
+    final launcherCurrent = !install && lines.lastOrNull == _macLauncherCurrent;
+    if (launcherCurrent) lines.removeLast();
+    final selection = lines.join('\n').trim();
+    if (!install && selection == 'missing') return null;
     final match = RegExp(r'^(\d+\.\d+\.\d+) ([a-f0-9]{64})$')
-        .firstMatch(output.trim());
+        .firstMatch(selection);
     if (match == null) {
       throw const MonkeyMuxInstallException(
         'Invalid signed MonkeyMux selection.',
       );
     }
     final selectedVersion = match[1]!;
-    return MonkeyMuxInstallation(
-      executablePath: joinRemotePath(
-        home,
-        '.monkeyssh/bin/monkeymux/signed-$selectedVersion-${match[2]}/${entry.platform}/monkeymux',
+    return (
+      installation: MonkeyMuxInstallation(
+        executablePath: joinRemotePath(
+          home,
+          '.monkeyssh/bin/monkeymux/signed-$selectedVersion-${match[2]}/${entry.platform}/monkeymux',
+        ),
+        platform: entry.platform,
+        version: selectedVersion,
+        installedDuringCall: install,
       ),
-      platform: entry.platform,
-      version: selectedVersion,
-      installedDuringCall: install,
+      launcherCurrent: launcherCurrent,
     );
   }
 
@@ -820,6 +849,7 @@ class MonkeyMuxInstallerService {
     required String homeDirectory,
     required String executablePath,
     required MonkeyMuxInstallation installation,
+    required bool launcherCurrent,
     required SshExecPriority priority,
     required bool Function()? cancelled,
   }) async {
@@ -829,6 +859,7 @@ class MonkeyMuxInstallerService {
         homeDirectory: homeDirectory,
         executablePath: executablePath,
         installation: installation,
+        launcherCurrent: launcherCurrent,
         priority: priority,
         cancelled: cancelled,
       );
@@ -893,6 +924,7 @@ class MonkeyMuxInstallerService {
     required String homeDirectory,
     required String executablePath,
     required MonkeyMuxInstallation installation,
+    required bool launcherCurrent,
     required SshExecPriority priority,
     required bool Function()? cancelled,
   }) async {
@@ -986,13 +1018,16 @@ class MonkeyMuxInstallerService {
       );
     } else if (platform.startsWith('darwin-')) {
       // Run the verified, pinned build. Preview and signed installs must
-      // decide which link to publish under the host's promotion lock.
-      await _runRemoteCommand(
-        session,
-        '${shellEscapePosixArg(installation.executablePath)} mac-launcher',
-        priority: priority,
-        cancelled: cancelled,
-      );
+      // decide which link to publish under the host's promotion lock. A link
+      // that already names current leaves mac-launcher nothing to do.
+      if (!launcherCurrent) {
+        await _runRemoteCommand(
+          session,
+          '${shellEscapePosixArg(installation.executablePath)} mac-launcher',
+          priority: priority,
+          cancelled: cancelled,
+        );
+      }
     } else {
       final managedPrefix = joinRemotePath(
         homeDirectory,

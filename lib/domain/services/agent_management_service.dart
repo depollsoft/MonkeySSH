@@ -2666,7 +2666,10 @@ class AgentManagementService {
 
   static String? _cachedUsageProbeSource;
   static String? _cachedUsageProbeSha256;
-  static final Map<int, String> _remoteCachedUsageProbeSha = <int, String>{};
+
+  // What each connection has learned about the probe copy in the host's cache.
+  // Unset means that an earlier connection may have left one, so it is tried.
+  final _usageProbeCopies = Expando<_UsageProbeCopy>();
 
   Future<({String source, String sha256Hex})> _loadUsageProbeBundle() async {
     final cachedSource = _cachedUsageProbeSource;
@@ -2819,12 +2822,12 @@ class AgentManagementService {
       final pendingVersions = <String, String>{
         for (final id in pending.keys) id: ?selectedVersions[id],
       };
-      final cachedOnRemote =
+      final tryHostCopy =
           !session.remoteIsWindows &&
-          _remoteCachedUsageProbeSha[session.connectionId] == sha256Hex;
+          _usageProbeCopies[session] != _UsageProbeCopy.unusable;
       final command = session.remoteIsWindows
           ? buildWindowsAgentUsageCommand(pending, versions: pendingVersions)
-          : cachedOnRemote
+          : tryHostCopy
           ? _buildCachedPosixUsageCommand(
               sha256Hex: sha256Hex,
               agents: pending,
@@ -2915,9 +2918,12 @@ class AgentManagementService {
         stdoutOnlyOutput: true,
         onStdoutChunk: handleStdoutChunk,
       );
-      if (cachedOnRemote &&
+      if (tryHostCopy &&
           response.output.contains(posixAgentUsageCacheMissMarker)) {
-        _remoteCachedUsageProbeSha.remove(session.connectionId);
+        // Missing straight after an upload: this host cannot keep a copy, for
+        // example because its home is read-only. Stop asking for one.
+        final unusable = _usageProbeCopies[session] == _UsageProbeCopy.uploaded;
+        if (unusable) _usageProbeCopies[session] = _UsageProbeCopy.unusable;
         if (!shouldContinue()) throw const _UsageReadCancelled();
         lineBuffer.clear();
         discardingOversizedLine = false;
@@ -2936,13 +2942,13 @@ class AgentManagementService {
           stdoutOnlyOutput: true,
           onStdoutChunk: handleStdoutChunk,
         );
-      }
-      if (!session.remoteIsWindows &&
-          response.output.contains('__monkeyssh_usage__=')) {
-        if (_remoteCachedUsageProbeSha.length >= 64) {
-          _remoteCachedUsageProbeSha.clear();
+        if (!unusable && response.output.contains('__monkeyssh_usage__=')) {
+          _usageProbeCopies[session] = _UsageProbeCopy.uploaded;
         }
-        _remoteCachedUsageProbeSha[session.connectionId] = sha256Hex;
+      } else if (tryHostCopy &&
+          response.output.contains('__monkeyssh_usage__=')) {
+        // The copy works. If it disappears later, upload it again.
+        _usageProbeCopies[session] = null;
       }
       final rawValues = parseAgentUsageOutput(
         response.output,
@@ -3718,6 +3724,14 @@ String _probeFailureMessage(Object error) => error is TimeoutException
 
 class _UsageReadCancelled implements Exception {
   const _UsageReadCancelled();
+}
+
+enum _UsageProbeCopy {
+  /// Uploaded on this connection and not read back yet.
+  uploaded,
+
+  /// Missing after an upload, so every read on this connection uploads.
+  unusable,
 }
 
 /// Parsed executable and version output for one runtime probe.

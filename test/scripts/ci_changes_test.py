@@ -435,11 +435,13 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(keyed['swiftpm']['with']['restore-keys'], 'spm-${{ runner.os }}-')
         self.assertEqual(save[-1]['with']['key'], spm_key)
         self.assertEqual(restore[1]['run'], 'rm -rf ~/Library/Caches/org.swift.swiftpm/manifests')
-        for step_id in ['toolchain', 'workspace', 'compilation']:
-            self.assertEqual(
-                keyed[step_id]['if'],
-                "inputs.phase == 'build' && inputs.restore-build == 'true'",
-            )
+        build_phase = "inputs.phase == 'build' && inputs.restore-build == 'true'"
+        for step_id in ['toolchain', 'workspace']:
+            self.assertEqual(keyed[step_id]['if'], build_phase)
+        self.assertEqual(
+            keyed['compilation']['if'],
+            build_phase + " && inputs.restore-compilation == 'true'",
+        )
         for kind in ['compilation', 'workspace']:
             step = next(step for step in save if step.get('with', {}).get('key') == '${{ inputs.' + kind + '-key }}')
             self.assertEqual(step['if'], "steps.sizes.outputs." + kind + " == 'true' && inputs." + kind + "-hit != 'true'")
@@ -494,6 +496,20 @@ class WorkflowContractsTest(unittest.TestCase):
                 self.assertEqual(ruby_step['if'], "inputs.deploy-ios-to != 'none'")
                 self.assertFalse(any(step.get('with', {}).get('phase') == 'swiftpm' and
                                      step.get('uses') == '$/.github/actions/apple-cache-save' for step in steps))
+        # A macOS deploy starts from the resolved packages that main saved, and
+        # saves nothing back.
+        macos_deploy = self.workflows['build-deploy.yml']['jobs']['build-macos']['steps']
+        restore_step, save_step = [
+            step for step in macos_deploy if step.get('with', {}).get('phase') == 'build']
+        self.assertNotIn('restore-build', restore_step['with'])
+        self.assertEqual(
+            restore_step['with']['restore-compilation'],
+            "${{ inputs.deploy-macos-to == 'none' }}",
+        )
+        self.assertEqual(
+            save_step['if'],
+            "inputs.deploy-macos-to == 'none' && steps.apple-cache.outcome == 'success'",
+        )
         # CI Build macOS is single-arch arm64 only.
         macos_steps = self.workflows['ci.yml']['jobs']['build-macos']['steps']
         macos_setup = next(s for s in macos_steps if s.get('uses') == '$/.github/actions/flutter-setup')
@@ -788,14 +804,6 @@ class WorkflowContractsTest(unittest.TestCase):
             self.assertNotIn("needs.monkeymux-assets.result == 'skipped'", jobs[name]['if'])
         for name in ['changes', 'monkeymux-assets', 'tooling']:
             self.assertEqual(jobs[name]['runs-on'], 'ubuntu-latest')
-        # Build Android caches the Android NDK in background alongside CMake.
-        android_steps = jobs['build-android']['steps']
-        ndk_restore = next(s for s in android_steps if s.get('id') == 'android-ndk-cache')
-        self.assertTrue(ndk_restore['background'])
-        self.assertIn('android-ndk-v1-', ndk_restore['with']['key'])
-        ndk_save = next(s for s in android_steps if s.get('name') == 'Save Android NDK cache')
-        self.assertIn("github.event_name != 'merge_group'", ndk_save['if'])
-        self.assertIn("steps.android-sdk-tools.outputs.ndk-installed == 'true'", ndk_save['if'])
         # Linux test shards install zsh in background so /bin/zsh tests execute.
         test_steps = jobs['test']['steps']
         zsh_step = next(s for s in test_steps if s.get('id') == 'install-zsh')
@@ -908,7 +916,10 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(jobs['build-linux']['runs-on'], 'ubicloud-standard-4')
         self.assertEqual(jobs['build-android']['runs-on'], 'ubicloud-standard-8')
         gradle = next(s for s in jobs['build-android']['steps'] if s.get('id') == 'gradle-setup')
-        self.assertIn("github.event_name == 'merge_group'", gradle['with']['cache-read-only'])
+        self.assertIs(gradle['with']['cache-read-only'], True)
+        deploy_gradle = next(s for s in self.workflows['build-deploy.yml']['jobs']['build-android']['steps']
+                             if s.get('uses', '').startswith('gradle/actions/setup-gradle@'))
+        self.assertEqual(deploy_gradle['with']['cache-read-only'], "${{ github.event_name == 'pull_request' }}")
         # Release platform builds must NOT pass --no-pub: Flutter skips
         # regeneratePlatformSpecificTooling(releaseMode: true) when --no-pub is
         # set, leaving dev-only plugins (e.g. integration_test) in generated
@@ -942,30 +953,35 @@ class WorkflowContractsTest(unittest.TestCase):
         ])
 
     def test_go_suite_runs_every_test_in_exactly_one_linux_shard(self):
-        import ci_go_test_shard as sharder
+        import go_test_parallel as runner
         job = self.workflows['ci.yml']['jobs']['go-test']
         entries = job['strategy']['matrix']['include']
-        linux = [entry for entry in entries if 'shard' in entry]
-        self.assertEqual([entry['shard'] for entry in linux], list(range(len(linux))))
-        self.assertTrue(all(entry['os'].startswith('ubicloud-') for entry in linux))
-        # A missing matrix value equals 0 in an `if:`, so the Linux-only checks
-        # hang on a flag that Windows lacks, not on the shard number.
-        self.assertEqual([entry.get('checks') for entry in linux], [True] + [None] * (len(linux) - 1))
-        self.assertEqual([entry for entry in entries if 'shard' not in entry],
-                         [{'name': 'windows', 'os': 'windows-2025'}])
+        linux = [entry for entry in entries if entry['os'] == 'ubicloud-standard-4']
+        self.assertEqual([entry['part'] for entry in linux],
+                         [f'{index}/{len(linux)}' for index in range(1, len(linux) + 1)])
+        self.assertEqual([entry for entry in entries if entry not in linux], [
+            {'name': 'linux vet', 'os': 'ubuntu-latest'},
+            {'name': 'windows', 'os': 'windows-2025', 'part': '1/1'},
+        ])
         steps = {step.get('name'): step for step in job['steps']}
-        self.assertEqual(steps['Check formatting']['if'], 'matrix.checks')
-        self.assertEqual(steps['Vet other platforms']['if'], 'matrix.checks')
-        self.assertEqual(steps['Vet']['if'], "matrix.checks || runner.os == 'Windows'")
-        self.assertIn(f'ci_go_test_shard.py --total-shards {len(linux)} ', steps['Test']['run'])
-        self.assertNotIn('if', steps['Test'])
-        self.assertTrue(changes.classify(['scripts/ci_go_test_shard.py'])['go'])
+        self.assertEqual(steps['Check formatting']['if'], '!matrix.part')
+        self.assertEqual(steps['Vet other platforms']['if'], '!matrix.part')
+        self.assertEqual(steps['Vet']['if'], "!matrix.part || runner.os == 'Windows'")
+        self.assertEqual(steps['Test']['if'], 'matrix.part')
+        self.assertIn('go_test_parallel.py --race ', steps['Test']['run'])
+        self.assertEqual(steps['Test']['run'].count('--part "$PART"'), 2)
+        self.assertTrue(changes.classify(['scripts/go_test_parallel.py'])['go'])
+        # The script tests one package. A second one would need it to test more.
+        packages = {path.parent for path in runner.PACKAGE_DIR.rglob('*.go')}
+        self.assertEqual(packages, {runner.PACKAGE_DIR})
 
-        listing = 'TestA\nTestB\nExampleC\nFuzzD\nTestE\nok  \texample.com/pkg\t0.1s\n?   \texample.com/x\t[no test files]\n'
-        names = sharder.parse_names(listing)
-        self.assertEqual(names, ['TestA', 'TestB', 'ExampleC', 'FuzzD', 'TestE'])
-        shards = [sharder.select_shard(names, 4, index) for index in range(4)]
-        self.assertEqual(sorted(name for shard in shards for name in shard), sorted(names))
+        names = ['TestA', 'TestB', 'ExampleC', 'FuzzD', 'TestE']
+        parts = [runner.select_part(names, f'{index}/4') for index in range(1, 5)]
+        self.assertEqual(sorted(name for part in parts for name in part), sorted(names))
+        self.assertEqual(runner.select_part(names, '1/1'), names)
+        for invalid in ['0/4', '5/4', '1', 'a/b', '1/2/3']:
+            with self.assertRaises(ValueError):
+                runner.select_part(names, invalid)
 
     def test_flutter_setup_is_shared_and_pins_the_action(self):
         action = json.loads(subprocess.check_output(
