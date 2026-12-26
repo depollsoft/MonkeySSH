@@ -228,11 +228,19 @@ class Box:
         )
 
     def _env(self) -> dict[str, str]:
-        env = {
-            key: value for key, value in os.environ.items()
-            if not key.upper().startswith(('CLAUDE', 'ANTHROPIC', 'GH_', 'GITHUB_', 'GIT_', 'MONKEYMUX', 'SSH_',
-                                            'AI_AGENT', 'CODEX_', 'OPENAI_', 'ZDOTDIR', 'BASH_ENV'))
+        # Never inherit arbitrary user variables. In particular an eval can
+        # print its environment in a recorded tool call.
+        allowed = {
+            'PATH', 'PATHEXT', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'OS',
+            'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'PROGRAMDATA',
+            'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'SHELL', 'TERM',
+            'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'JAVA_HOME', 'ANDROID_HOME',
+            'ANDROID_SDK_ROOT', 'FLUTTER_ROOT', 'GOROOT', 'DEVELOPER_DIR', 'SDKROOT',
         }
+        env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+        if WINDOWS:
+            env.update(USERPROFILE=str(self.home), APPDATA=str(self.home / 'AppData/Roaming'),
+                       LOCALAPPDATA=str(self.home / 'AppData/Local'))
         path_key = next((key for key in env if key.upper() == 'PATH'), 'PATH')
         kept = [
             part for part in env.get(path_key, '').split(os.pathsep)

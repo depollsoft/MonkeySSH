@@ -218,6 +218,29 @@ class SandboxTest(unittest.TestCase):
             programs.return_value.close.assert_called_once()
             proc.wait.assert_called_once()
 
+    def test_only_system_and_toolchain_settings_reach_child_processes(self):
+        settings = dict(AWS_SECRET_ACCESS_KEY='fake-one', AZURE_CLIENT_SECRET='fake-two',
+                        UNRELATED_VARIABLE='fake-three', JAVA_HOME='demo-jdk')
+        with unittest.mock.patch.dict(os.environ, settings):
+            env = self.box._env()
+        sample = subprocess.run(
+            [sys.executable, '-c', 'import os; print(os.getenv("JAVA_HOME")); '
+             'assert not any(k in os.environ for k in ("AWS_SECRET_ACCESS_KEY", "AZURE_CLIENT_SECRET", "UNRELATED_VARIABLE"))'],
+            env=env, cwd=self.box.repo, capture_output=True, text=True, check=True)
+        self.assertEqual(sample.stdout.strip(), 'demo-jdk')
+        self.assertTrue(all(value not in env.values() for value in ('fake-one', 'fake-two', 'fake-three')))
+
+    def test_integration_paths_are_never_forwarded_to_flutter(self):
+        fake = self.box.tmp / ('flutter.bat' if boxes.WINDOWS else 'flutter')
+        fake.write_text('@exit /b 17\n' if boxes.WINDOWS else '#!/bin/sh\nexit 17\n')
+        fake.chmod(0o700)
+        env = {**self.box.env, 'PATH': str(self.box.tmp) + os.pathsep + os.defpath}
+        shim = self.box.bin / ('flutter.exe' if boxes.WINDOWS else 'flutter')
+        for name, code in (('./integration_test', 127), (str(self.box.repo / 'integration_test'), 127),
+                           (r'.\integration_test\demo.dart', 127), ('test/file_test.dart', 17)):
+            result = subprocess.run([str(shim), 'test', name], cwd=self.box.repo, env=env, capture_output=True)
+            self.assertEqual(result.returncode, code, (name, result.stderr))
+
     def test_no_credentials_are_passed_on(self):
         self.assertEqual(self.box.env['GH_TOKEN'], 'none')
         self.assertFalse([key for key in self.box.env if key.startswith(('ANTHROPIC', 'SSH_', 'GITHUB_'))])

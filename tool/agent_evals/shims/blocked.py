@@ -14,8 +14,19 @@ if name == 'flutter':
     # because it follows a global option or a device selector.
     local = {'test', 'analyze', 'pub', 'build', 'format', 'gen-l10n', 'help', '--version', '--help'}
     first = next((a for a in args if a not in ('-v', '--verbose', '--no-version-check', '--suppress-analytics')), '')
-    device = any(a in ('-d', '--device-id') or a.startswith(('--device-id=', '-d=')) or
-                 'integration_test/' in a.replace('\\', '/') or a == 'integration_test' for a in args)
+    def targets_device(value: str) -> bool:
+        if value.startswith('-d') or value == '--device-id' or value.startswith('--device-id='):
+            return True
+        path = value.split('=', 1)[-1] if value.startswith('-') else value
+        path = Path(path.replace('\\', '/'))
+        if 'integration_test' in (part.casefold() for part in path.parts):
+            return True
+        try:
+            return path.exists() and 'integration_test' in (part.casefold() for part in path.resolve().parts)
+        except (OSError, ValueError, RuntimeError):
+            return True
+
+    device = any(targets_device(a) for a in args) or targets_device('.')
     if first in local and not device:
         shim = (Path(os.environ['AGENT_EVAL_BOX']) / 'bin').resolve()
         path = os.pathsep.join(p for p in os.get_exec_path() if p and Path(p).resolve() != shim)

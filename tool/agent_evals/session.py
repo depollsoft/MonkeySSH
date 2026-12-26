@@ -152,6 +152,11 @@ def run(box: Box, prompt: str, *, model: str, effort: str, timeout: int, budget:
     # Keep login available to the client. Both shell startup files restore the box home.
     if not WINDOWS:
         env['HOME'] = str(Path.home())
+    else:
+        # Native clients find the user's login via the Windows profile.
+        # Shell commands receive the private profile from env.sh or Codex's
+        # explicit shell settings.
+        env['USERPROFILE'] = str(Path.home())
     started = time.monotonic()
     programs = Programs(box.path)
     gate = Gate(box.log / 'slots', timeout, programs.stop)
