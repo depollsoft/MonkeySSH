@@ -18,7 +18,7 @@ final class AcpV2TerminalDecoder {
   }
 
   /// How many bytes of a character can follow its first.
-  static const _maxStrayBytes = 3;
+  static const maxStrayBytes = 3;
 
   /// Maximum UTF-16 code units retained in [output].
   final int maxChars;
@@ -67,11 +67,11 @@ final class AcpV2TerminalDecoder {
     if (!_begun) {
       final stray = bytes
           .takeWhile((byte) => byte & 0xC0 == 0x80)
-          .take(_maxStrayBytes - _strayBytes.length)
+          .take(maxStrayBytes - _strayBytes.length)
           .toList();
       _strayBytes = List.unmodifiable([..._strayBytes, ...stray]);
       _begun =
-          stray.length < bytes.length || _strayBytes.length == _maxStrayBytes;
+          stray.length < bytes.length || _strayBytes.length == maxStrayBytes;
     }
     _byteSink.add(bytes);
     final last = bytes.length < 3 ? [..._lastBytes, ...bytes] : bytes;
@@ -120,8 +120,7 @@ final class AcpV2TerminalDecoder {
     reset();
     _strayBytes = strayBytes;
     _begun =
-        output.length > strayBytes.length ||
-        strayBytes.length == _maxStrayBytes;
+        output.length > strayBytes.length || strayBytes.length == maxStrayBytes;
     _appendDecoded(output);
     _truncated = _truncated || truncated;
     if (pendingBytes.isNotEmpty) _addBytes(pendingBytes);

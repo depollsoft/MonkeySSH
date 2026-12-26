@@ -3842,9 +3842,11 @@ void registerDomainModelsAcpTimelineTests() {
       }
 
       group('has every character of a terminal', () {
-        // Characters of one to four bytes, none of them twice in a row.
+        // Characters of one to four bytes, none of them twice in a row. One is
+        // what a broken character reads as.
         const text =
-            'ab\u20AC \u{1F600}\u00E9 c\u2500d, some more \u{1F680}, then on.';
+            'ab\u20AC \u{1F600}\u00E9 c\u2500\uFFFDd, some more \u{1F680}, '
+            'then on.';
         final bytes = utf8.encode(text);
 
         AcpDisplayTerminal terminalOf(Iterable<List<int>> chunks) {
@@ -3879,25 +3881,56 @@ void registerDomainModelsAcpTimelineTests() {
         });
 
         test('when each part has only a few bytes', () {
+          // Each character once: one of them says little of a repeat.
+          const text = 'a\u20ACb\u{1F600}\uFFFD\u00E9\u2500c\u{1F680}d';
+          final bytes = utf8.encode(text);
           for (final size in [1, 2, 3]) {
-            final joined = [
+            final parts = [
               for (var start = 0; start < bytes.length; start += size)
                 terminalOf([bytes.skip(start).take(size).toList()]),
-            ].reduce((here, later) => here.continuedBy(later));
-            expect(joined.output, text, reason: 'parts of $size');
+            ];
+            for (final joined in [
+              parts.reduce((here, later) => here.continuedBy(later)),
+              parts.reversed.reduce((later, here) => here.continuedBy(later)),
+            ]) {
+              expect(joined.output, text, reason: 'parts of $size');
+              expect(joined.pendingBytes, isEmpty);
+              expect(joined.strayBytes, isEmpty);
+            }
           }
         });
 
+        test('and has no more stray bytes than one can', () {
+          final part = terminalOf([
+            [0x80, 0x80],
+          ]);
+          final joined = part.continuedBy(part);
+          expect(joined.strayBytes, [0x80, 0x80, 0x80]);
+          expect(joined.output, '\uFFFD' * 4);
+          // Another character began in between.
+          expect(
+            terminalOf([
+              [0x80, 0xF0],
+            ]).continuedBy(part).strayBytes,
+            [0x80],
+          );
+        });
+
         test('once, when both parts have some of it', () {
-          for (var from = 1; from < 12; from++) {
-            final later = terminalOf([bytes.sublist(from)]);
-            // Also up to the inside of the last long character.
-            for (var to = bytes.length - 14; to <= bytes.length; to++) {
-              expect(
-                terminalOf([bytes.sublist(0, to)]).continuedBy(later).output,
-                text,
-                reason: 'to $to and from $from',
-              );
+          for (var from = 0; from < 12; from++) {
+            for (var laterFrom = 0; laterFrom < 12; laterFrom++) {
+              final later = terminalOf([bytes.sublist(laterFrom)]);
+              final all = from < laterFrom
+                  ? terminalOf([bytes.sublist(from)])
+                  : later;
+              // Also up to the inside of the last long character.
+              for (var to = bytes.length - 14; to <= bytes.length; to++) {
+                expect(
+                  terminalOf([bytes.sublist(from, to)]).continuedBy(later),
+                  all,
+                  reason: '$from to $to and from $laterFrom',
+                );
+              }
             }
           }
         });
@@ -3934,6 +3967,18 @@ void registerDomainModelsAcpTimelineTests() {
           );
           expect(joined.outputTruncated, isTrue);
           expect(joined.strayBytes, isEmpty);
+          // Also when only the later part was too long, and the other has
+          // nothing to show.
+          expect(
+            terminalOf([
+              [0xF0],
+            ]).continuedBy(terminalOf([utf8.encode('x' * 70000)])),
+            isA<AcpDisplayTerminal>().having(
+              (terminal) => terminal.outputTruncated,
+              'outputTruncated',
+              isTrue,
+            ),
+          );
         });
 
         test('and shows what is left of one whose start is not here', () {

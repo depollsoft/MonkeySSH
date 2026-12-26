@@ -1530,7 +1530,7 @@ final class AcpDisplayTerminal {
   /// This terminal as it went on in [later], the same one from another
   /// timeline, which can have begun after the first updates.
   AcpDisplayTerminal continuedBy(AcpDisplayTerminal later) {
-    final (joined, :isLater, :pending) = _joinedOutput(later);
+    final (joined, :isLater, :stray, :pending) = _joinedOutput(later);
     final kept = _tailSubstring(joined, kAcpToolStreamedOutputMaxChars);
     final granting = later.hasCapabilities ? later : this;
     return AcpDisplayTerminal(
@@ -1539,11 +1539,7 @@ final class AcpDisplayTerminal {
       cwd: later.cwd ?? cwd,
       size: later.size ?? size,
       output: kept,
-      strayBytes: kept.length < joined.length
-          ? const []
-          : isLater
-          ? later.strayBytes
-          : strayBytes,
+      strayBytes: kept.length < joined.length ? const [] : stray,
       pendingBytes: pending,
       hasWholeOutput: later.hasWholeOutput || hasWholeOutput,
       outputTruncated:
@@ -1556,32 +1552,47 @@ final class AcpDisplayTerminal {
   }
 
   /// The output of this terminal and of [later], whether that is all from
-  /// [later], and what the result has of an unfinished character.
-  (String, {bool isLater, List<int> pending}) _joinedOutput(
+  /// [later], and the [strayBytes] and [pendingBytes] of the result.
+  (String, {bool isLater, List<int> stray, List<int> pending}) _joinedOutput(
     AcpDisplayTerminal later,
   ) {
     if (later.hasWholeOutput) {
-      return (later.output, isLater: true, pending: later.pendingBytes);
+      return (
+        later.output,
+        isLater: true,
+        stray: later.strayBytes,
+        pending: later.pendingBytes,
+      );
     }
+    // What the stray bytes read as says nothing of a repeat.
+    final whole = output.substring(strayBytes.length);
     final since = later.output.substring(later.strayBytes.length);
-    final repeated = _repeatedLength(output, since);
-    if ((repeated ?? output.length) < _certainRepeat &&
+    final isStray = whole.isEmpty && strayBytes.isNotEmpty;
+    final repeated = isStray
+        ? 0
+        : strayBytes.length > later.strayBytes.length && since.startsWith(whole)
+        // Both start in one character, and this has more of it.
+        ? whole.length
+        : _repeatedLength(whole, since);
+    if ((repeated ?? whole.length) < _certainRepeat &&
         pendingBytes.isNotEmpty &&
         later.strayBytes.isNotEmpty) {
       // One character can have been cut in two here.
+      final cut = [...pendingBytes, ...later.strayBytes];
       final between = AcpV2TerminalDecoder()
-        ..restore(
-          '',
-          truncated: false,
-          pendingBytes: [...pendingBytes, ...later.strayBytes],
-        );
+        ..restore('', truncated: false, pendingBytes: cut);
       final goesOn = since.isNotEmpty || later.pendingBytes.isNotEmpty;
+      // U+FFFD can also be the character that was cut.
       if (between.output.isEmpty
           ? !goesOn
-          : !between.output.contains('\uFFFD')) {
+          : const ListEquality<int>().equals(
+              utf8.encode(between.output),
+              cut,
+            )) {
         return (
           '$output${between.output}$since',
           isLater: false,
+          stray: strayBytes,
           pending: goesOn ? later.pendingBytes : between.pendingBytes,
         );
       }
@@ -1593,6 +1604,14 @@ final class AcpDisplayTerminal {
         _ => '$output${since.substring(repeated)}',
       },
       isLater: repeated == null,
+      stray: repeated == null
+          ? later.strayBytes
+          : isStray && pendingBytes.isEmpty
+          ? [
+              ...strayBytes,
+              ...later.strayBytes,
+            ].take(AcpV2TerminalDecoder.maxStrayBytes).toList()
+          : strayBytes,
       pending: later.output.isEmpty && later.pendingBytes.isEmpty
           ? pendingBytes
           : later.pendingBytes,
