@@ -21,20 +21,27 @@ type mcpStdioServerConfig struct {
 	tools        any
 	validTool    func(string) bool
 	call         func(ctx context.Context, callID, tool string, args json.RawMessage) (text string, isError bool)
+	// callConfirm, when set, runs in place of call and receives emit, which
+	// atomically checks cancellation and writes the JSON-RPC response once.
+	callConfirm func(ctx context.Context, callID, tool string, args json.RawMessage, emit func(text string, isError bool) bool) (text string, isError bool)
 }
 
 // runMcpStdioServer speaks MCP over newline-delimited JSON-RPC until its input
 // closes. Tool calls run concurrently and respect notifications/cancelled.
 func runMcpStdioServer(in io.Reader, out io.Writer, cfg mcpStdioServerConfig) error {
 	var writeMu sync.Mutex
-	write := func(id json.RawMessage, key string, value any) {
+	writeErr := func(id json.RawMessage, key string, value any) error {
 		data, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, key: value})
 		if err != nil {
-			return
+			return err
 		}
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		_, _ = out.Write(append(data, '\n'))
+		_, err = out.Write(append(data, '\n'))
+		return err
+	}
+	write := func(id json.RawMessage, key string, value any) {
+		_ = writeErr(id, key, value)
 	}
 	fail := func(id json.RawMessage, code int, message string) {
 		write(id, "error", map[string]any{"code": code, "message": message})
@@ -44,8 +51,12 @@ func runMcpStdioServer(in io.Reader, out io.Writer, cfg mcpStdioServerConfig) er
 	var callsMu sync.Mutex
 	calls := map[string]context.CancelFunc{}
 	var running sync.WaitGroup
-	defer running.Wait()
-	defer cancelAll()
+	defer func() {
+		callsMu.Lock()
+		cancelAll()
+		callsMu.Unlock()
+		running.Wait()
+	}()
 
 	reader := bufio.NewReaderSize(in, 64*1024)
 	for {
@@ -121,20 +132,43 @@ func runMcpStdioServer(in io.Reader, out io.Writer, cfg mcpStdioServerConfig) er
 			running.Add(1)
 			go func() {
 				defer running.Done()
-				text, isError := cfg.call(callCtx, key, params.Name, params.Arguments)
-				cancelled := callCtx.Err() != nil
+				var emitOnce sync.Once
+				emitted := false
+				emit := func(text string, isError bool) bool {
+					wrote := false
+					emitOnce.Do(func() {
+						emitted = true
+						callsMu.Lock()
+						_, active := calls[key]
+						if active {
+							delete(calls, key)
+						}
+						cancelled := !active || callCtx.Err() != nil
+						callsMu.Unlock()
+						if cancelled {
+							return
+						}
+						wrote = writeErr(message.ID, "result", map[string]any{
+							"content": []map[string]any{{"type": "text", "text": text}},
+							"isError": isError,
+						}) == nil
+					})
+					return wrote
+				}
+				var text string
+				var isError bool
+				if cfg.callConfirm != nil {
+					text, isError = cfg.callConfirm(callCtx, key, params.Name, params.Arguments, emit)
+				} else {
+					text, isError = cfg.call(callCtx, key, params.Name, params.Arguments)
+				}
+				if !emitted {
+					emit(text, isError)
+				}
 				callsMu.Lock()
 				delete(calls, key)
 				callsMu.Unlock()
 				cancel()
-				if cancelled {
-					// The agent withdrew the request and expects no answer.
-					return
-				}
-				write(message.ID, "result", map[string]any{
-					"content": []map[string]any{{"type": "text", "text": text}},
-					"isError": isError,
-				})
 			}()
 		case "notifications/cancelled":
 			var params struct {
@@ -142,11 +176,12 @@ func runMcpStdioServer(in io.Reader, out io.Writer, cfg mcpStdioServerConfig) er
 			}
 			if json.Unmarshal(message.Params, &params) == nil {
 				callsMu.Lock()
-				cancel := calls[string(params.RequestID)]
-				callsMu.Unlock()
-				if cancel != nil {
+				key := string(params.RequestID)
+				if cancel := calls[key]; cancel != nil {
+					delete(calls, key)
 					cancel()
 				}
+				callsMu.Unlock()
 			}
 		default:
 			if hasID {

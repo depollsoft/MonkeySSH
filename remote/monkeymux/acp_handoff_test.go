@@ -96,8 +96,12 @@ func handoffTestServer(t *testing.T, sockPath string, scope string) (func(string
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = runHandoffMcpServer(inReader, outWriter, func(ctx context.Context, request handoffCallRequest) handoffCallOutcome {
-			return callHandoffBridge(ctx, sockPath, scope, request)
+		_ = runHandoffMcpServer(inReader, outWriter, func(
+			ctx context.Context,
+			request handoffCallRequest,
+			emit func(text string, isError bool) bool,
+		) handoffCallOutcome {
+			return callHandoffBridgeWithEmit(ctx, sockPath, scope, request, emit)
 		})
 		_ = outWriter.Close()
 	}()
@@ -1746,4 +1750,85 @@ func TestHandoffUnacknowledgedResultStillWakesTheCallingAgent(t *testing.T) {
 		t.Fatalf("wake = %q", wake)
 	}
 	rig.endParentTurn(id)
+}
+
+func TestHandoffMcpCancellationCoordinatesWithDeliveryAck(t *testing.T) {
+	t.Run("cancellation during post-ack completion wait cannot suppress emitted answer", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		releaseBridge := make(chan struct{})
+		state := rig.parent.ensureHandoffState()
+		state.mu.Lock()
+		state.afterResultWrite = func() { <-releaseBridge }
+		state.mu.Unlock()
+		t.Cleanup(func() {
+			select {
+			case <-releaseBridge:
+			default:
+				close(releaseBridge)
+			}
+		})
+
+		send, read := handoffTestServer(t, rig.sockPath, handoffTestScope)
+		send(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"x","wait_seconds":30}}}`)
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Emitted before ack."}
+
+		// The MCP server emits the JSON-RPC result before waiting for the
+		// bridge to finish recording delivery, so a late notifications/cancelled
+		// during that wait cannot drop the answer.
+		answer := read()
+		if !strings.Contains(string(answer["result"]), "Emitted before ack.") {
+			t.Fatalf("answer = %v", answer)
+		}
+		send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}`)
+		close(releaseBridge)
+
+		rig.noWake(150 * time.Millisecond)
+		if info := rig.parent.snapshot(); info.ActiveChildren != 0 {
+			t.Fatalf("active children = %d after acked MCP call", info.ActiveChildren)
+		}
+	})
+
+	t.Run("broken MCP stdout prevents ack and falls back to wake", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		inReader, inWriter := io.Pipe()
+		outReader, outWriter := io.Pipe()
+		// Close the read side of stdout so writing the MCP result fails.
+		_ = outReader.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = runHandoffMcpServer(inReader, outWriter, func(
+				ctx context.Context,
+				request handoffCallRequest,
+				emit func(text string, isError bool) bool,
+			) handoffCallOutcome {
+				return callHandoffBridgeWithEmit(ctx, rig.sockPath, handoffTestScope, request, emit)
+			})
+			_ = outWriter.Close()
+		}()
+		t.Cleanup(func() {
+			_ = inWriter.Close()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("handoff MCP server did not stop")
+			}
+		})
+
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"x","wait_seconds":30}}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Fallback after broken stdout."}
+
+		id, wake := rig.wake()
+		if !strings.Contains(wake, "Fallback after broken stdout.") {
+			t.Fatalf("wake = %q", wake)
+		}
+		rig.endParentTurn(id)
+	})
 }

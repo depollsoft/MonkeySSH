@@ -639,8 +639,8 @@ func handoffMcpCommand(args []string) {
 		!handoffScopePattern.MatchString(*scope) {
 		os.Exit(2)
 	}
-	call := func(ctx context.Context, request handoffCallRequest) handoffCallOutcome {
-		return callHandoffBridge(ctx, *socketPath, *scope, request)
+	call := func(ctx context.Context, request handoffCallRequest, emit func(text string, isError bool) bool) handoffCallOutcome {
+		return callHandoffBridgeWithEmit(ctx, *socketPath, *scope, request, emit)
 	}
 	if err := runHandoffMcpServer(os.Stdin, os.Stdout, call); err != nil {
 		os.Exit(1)
@@ -652,6 +652,16 @@ func callHandoffBridge(
 	socketPath string,
 	scope string,
 	request handoffCallRequest,
+) handoffCallOutcome {
+	return callHandoffBridgeWithEmit(ctx, socketPath, scope, request, nil)
+}
+
+func callHandoffBridgeWithEmit(
+	ctx context.Context,
+	socketPath string,
+	scope string,
+	request handoffCallRequest,
+	emit func(text string, isError bool) bool,
 ) handoffCallOutcome {
 	unreachable := handoffCallOutcome{Text: handoffUnreachableText, IsError: true}
 	conn, err := net.DialTimeout("unix", socketPath, handoffDialTimeout)
@@ -685,6 +695,11 @@ func callHandoffBridge(
 	}
 	if outcome.Ack {
 		if !stop() || ctx.Err() != nil {
+			return unreachable
+		}
+		// Emit the MCP response before acknowledging delivery so cancellation
+		// or a broken stdout pipe can never suppress an already-acked answer.
+		if emit != nil && !emit(outcome.Text, outcome.IsError) {
 			return unreachable
 		}
 		_ = conn.SetWriteDeadline(time.Now().Add(handoffAckTimeout))
@@ -897,7 +912,7 @@ var handoffMcpTools = []handoffMcpTool{
 func runHandoffMcpServer(
 	in io.Reader,
 	out io.Writer,
-	call func(context.Context, handoffCallRequest) handoffCallOutcome,
+	call func(context.Context, handoffCallRequest, func(text string, isError bool) bool) handoffCallOutcome,
 ) error {
 	return runMcpStdioServer(in, out, mcpStdioServerConfig{
 		serverName:   "monkeyssh",
@@ -910,12 +925,17 @@ func runHandoffMcpServer(
 				return tool.Name == name
 			})
 		},
-		call: func(ctx context.Context, callID, tool string, args json.RawMessage) (string, bool) {
+		callConfirm: func(
+			ctx context.Context,
+			callID, tool string,
+			args json.RawMessage,
+			emit func(text string, isError bool) bool,
+		) (string, bool) {
 			outcome := call(ctx, handoffCallRequest{
 				CallID:    callID,
 				Tool:      tool,
 				Arguments: args,
-			})
+			}, emit)
 			return outcome.Text, outcome.IsError
 		},
 	})
