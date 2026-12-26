@@ -130,8 +130,8 @@ class AcpCodeBlockSlice extends InheritedWidget {
       part != oldWidget.part || scroll != oldWidget.scroll;
 }
 
-typedef _Typography = (TextStyle, TextScaler);
-typedef _Measurement = ({_Typography typography, double width});
+typedef _WidthInputs = (TextStyle, TextScaler, Object?);
+typedef _Measurement = ({_WidthInputs inputs, double width});
 
 /// The horizontal pan and last measured width, without any mounted views.
 class AcpCodeBlockScrollState {
@@ -200,18 +200,15 @@ class AcpCodeBlockScrollGroup {
 
   // A short row must scroll as far as the widest row. Learn the width from
   // mounted slices only, without laying out the rest of the fence.
-  bool _measure(
-    ScrollMetricsNotification notification,
-    _Typography typography,
-  ) {
+  bool _measure(ScrollMetricsNotification notification, _WidthInputs inputs) {
     final metrics = notification.metrics;
     if (notification.depth == 0 &&
         metrics.axis == Axis.horizontal &&
         metrics.maxScrollExtent > 0) {
       final width = metrics.viewportDimension + metrics.maxScrollExtent;
       final old = _measurement.value;
-      if (old == null || old.typography != typography || width > old.width) {
-        _measurement.value = (typography: typography, width: width);
+      if (old == null || old.inputs != inputs || width > old.width) {
+        _measurement.value = (inputs: inputs, width: width);
       }
       // The narrower slices may have clamped to zero for the frame in
       // which we dropped the minimum. Restore the pan as they grow again.
@@ -441,7 +438,7 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
     }
   }
 
-  Widget _scrollableCode(TextStyle style) {
+  Widget _scrollableCode(TextStyle style, Object? sourceVersion) {
     final text = AcpPathText(
       text: widget.code,
       style: style,
@@ -450,7 +447,7 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
       deferPathDetection: widget.isStreaming,
     );
     final group = _scrollGroup;
-    final typography = (style, MediaQuery.textScalerOf(context));
+    final inputs = (style, MediaQuery.textScalerOf(context), sourceVersion);
     final view = SingleChildScrollView(
       controller: _horizontal,
       // Bouncing just the touched slice would pull the columns apart.
@@ -460,11 +457,11 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
           ? text
           : ValueListenableBuilder(
               valueListenable: group._measurement,
-              // Drop the old minimum before measuring smaller text. Otherwise
-              // the scroll metrics keep reporting the old, wider constraint.
+              // Remeasure without the old minimum when the text is replaced
+              // or its typography changes. It could now be narrower.
               builder: (context, size, child) => ConstrainedBox(
                 constraints: BoxConstraints(
-                  minWidth: size?.typography == typography ? size!.width : 0,
+                  minWidth: size?.inputs == inputs ? size!.width : 0,
                 ),
                 child: child,
               ),
@@ -478,7 +475,7 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
     return group == null
         ? view
         : NotificationListener<ScrollMetricsNotification>(
-            onNotification: (event) => group._measure(event, typography),
+            onNotification: (event) => group._measure(event, inputs),
             child: view,
           );
   }
@@ -537,7 +534,7 @@ class _AcpCodeBlockState extends State<AcpCodeBlock> {
               ),
               child: _HorizontalOverflowFade(
                 enabled: widget.fadeOverflow,
-                child: _scrollableCode(baseStyle),
+                child: _scrollableCode(baseStyle, part?.sourceVersion),
               ),
             ),
           ],

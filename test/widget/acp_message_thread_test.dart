@@ -2406,7 +2406,7 @@ void main() {
     (tester) async {
       final controller = ScrollController();
       addTearDown(controller.dispose);
-      final entries = [
+      var entries = [
         AcpAssistantMessageEntry(
           id: 'wide',
           markdown: '```text\n${'long row ' * 905}\n${'short\n' * 16}```',
@@ -2449,6 +2449,17 @@ void main() {
             .map((v) => v.controller!.offset),
         [200, 200],
       );
+
+      // The entry and opening fence stay in place, but the widest line is gone.
+      entries = [
+        AcpAssistantMessageEntry(
+          id: 'wide',
+          markdown: '```text\n${'short row\n' * 850}```',
+        ),
+        entries.last,
+      ];
+      await show(1);
+      expect(horizontal().position.maxScrollExtent, 0);
     },
   );
 

@@ -168,6 +168,7 @@ String _promptPreviewText(md.Node node) {
 /// piece shows the copy action. Resolve the complete code only on that tap.
 typedef AcpMarkdownFencePart = ({
   int sourceStart,
+  Object sourceVersion,
   bool first,
   bool last,
   String Function()? fullCode,
@@ -187,7 +188,9 @@ final class AcpMarkdownVirtualSplitState {
     required String? safeFenceMarker,
     required String? safeFenceOpening,
     required Map<int, int> continuations,
-  }) : _safeFenceMarker = safeFenceMarker,
+    required Object sourceVersion,
+  }) : _sourceVersion = sourceVersion,
+       _safeFenceMarker = safeFenceMarker,
        _safeFenceOpening = safeFenceOpening,
        _continuations = continuations;
 
@@ -212,6 +215,9 @@ final class AcpMarkdownVirtualSplitState {
   /// Character offset in [rawSource] where segment [safeChunkCount] begins.
   final int safeResumeOffset;
 
+  // Keep measurements through appends. Replacing text can remove the widest
+  // line even when the entry ID and fence offset do not change.
+  final Object _sourceVersion;
   final String? _safeFenceMarker;
   final String? _safeFenceOpening;
 
@@ -225,6 +231,7 @@ final class AcpMarkdownVirtualSplitState {
     if (first == index && last) return null;
     return (
       sourceStart: sourceStarts[first],
+      sourceVersion: _sourceVersion,
       first: first == index,
       last: last,
       fullCode: first == index ? () => _fullCode(first) : null,
@@ -322,14 +329,17 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
           previous.rawSource.length >= dataImageMarker.length - 1
       ? previous.rawSource.length - (dataImageMarker.length - 1)
       : 0;
-  final canResume =
+  final appending =
       previous != null &&
       previous.targetChars == targetChars &&
+      source.length >= previous.rawSource.length &&
+      source.startsWith(previous.rawSource);
+  final sourceVersion = appending ? previous._sourceVersion : Object();
+  final canResume =
+      appending &&
       !previous.hasDataImage &&
       previous.safeChunkCount > 0 &&
       previous.safeResumeOffset > 0 &&
-      source.length >= previous.rawSource.length &&
-      source.startsWith(previous.rawSource) &&
       source.indexOf(dataImageMarker, markerOverlapStart) < 0;
 
   if (!canResume) {
@@ -348,6 +358,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
         safeResumeOffset: 0,
         safeFenceMarker: null,
         safeFenceOpening: null,
+        sourceVersion: sourceVersion,
         continuations: const {},
       );
     }
@@ -361,6 +372,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
       startOffset: 0,
       initialFenceMarker: null,
       initialFenceOpening: null,
+      sourceVersion: sourceVersion,
       continuations: {},
     );
   }
@@ -380,6 +392,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
     startOffset: previous.safeResumeOffset,
     initialFenceMarker: previous._safeFenceMarker,
     initialFenceOpening: previous._safeFenceOpening,
+    sourceVersion: sourceVersion,
     continuations: {
       for (final entry in previous._continuations.entries)
         if (entry.key <= previous.safeChunkCount) entry.key: entry.value,
@@ -389,6 +402,7 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
 
 AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   required String rawSource,
+  required Object sourceVersion,
   required String normalizedSource,
   required int targetChars,
   required bool hasDataImage,
@@ -559,6 +573,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   flush(recordCheckpoint: false);
   return AcpMarkdownVirtualSplitState._(
     rawSource: rawSource,
+    sourceVersion: sourceVersion,
     targetChars: targetChars,
     hasDataImage: hasDataImage,
     chunks: List<String>.unmodifiable(chunks),
