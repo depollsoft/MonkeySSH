@@ -14,10 +14,11 @@ import 'display_fold.dart';
 /// Play, seek and full-screen controls for the video described by [value].
 ///
 /// It shows one [value]; the parent rebuilds it as playback moves on.
-class VideoPlaybackControls extends StatelessWidget {
+class VideoPlaybackControls extends StatefulWidget {
   /// Creates controls for [value].
   const VideoPlaybackControls({
     required this.value,
+    required this.wait,
     required this.onPlayPause,
     required this.onSeek,
     required this.onToggleFullScreen,
@@ -30,11 +31,17 @@ class VideoPlaybackControls extends StatelessWidget {
   /// The playback state to show.
   final VideoPlayerValue value;
 
+  /// What playback waits for. Android's player reports that it is not playing
+  /// while it waits for data, but the button must still say Pause.
+  final VideoWait wait;
+
   /// Called to pause a playing video or play a paused one.
   final VoidCallback onPlayPause;
 
-  /// Called with each position the seek bar is moved to.
-  final ValueChanged<Duration> onSeek;
+  /// Moves the video to a position on the seek bar. While one seek is under
+  /// way only the newest of the positions that follow is kept, because each
+  /// seek in a video that is still loading asks the host for another part.
+  final Future<void> Function(Duration position) onSeek;
 
   /// Called to enter full screen, or to leave it when [isFullScreen] is set.
   final VoidCallback onToggleFullScreen;
@@ -106,9 +113,56 @@ class VideoPlaybackControls extends StatelessWidget {
   }
 
   @override
+  State<VideoPlaybackControls> createState() => _VideoPlaybackControlsState();
+}
+
+class _VideoPlaybackControlsState extends State<VideoPlaybackControls> {
+  /// Where the seek bar was moved to, until the video has got there.
+  Duration? _target;
+  Duration? _next;
+  var _seeks = 0;
+  var _seeking = false;
+
+  Future<void> _seek(Duration position) async {
+    setState(() => _target = position);
+    _next = position;
+    if (!_seeking) await _seekToNewest();
+  }
+
+  /// Where the finger left the seek bar need not wait for a seek to a place it
+  /// passed on the way.
+  void _finishSeek() {
+    if (_next != null) unawaited(_seekToNewest());
+  }
+
+  Future<void> _seekToNewest() async {
+    final seek = ++_seeks;
+    _seeking = true;
+    try {
+      while (_next != null && mounted && seek == _seeks) {
+        final next = _next!;
+        _next = null;
+        try {
+          await widget.onSeek(next);
+        } on PlatformException {
+          // The video stays where it is; a broken player reports its own error.
+        }
+      }
+    } finally {
+      if (seek == _seeks) {
+        _seeking = false;
+        if (mounted) setState(() => _target = null);
+      }
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final value = widget.value;
+    final isFullScreen = widget.isFullScreen;
     final duration = value.duration;
-    final position = value.position > duration ? duration : value.position;
+    final wanted = _target ?? value.position;
+    final position = wanted > duration ? duration : wanted;
     final canSeek = duration.inMilliseconds > 0;
     final foreground = isFullScreen ? Colors.white : null;
     // A slider takes all the height it is offered, which on a full-screen
@@ -124,21 +178,25 @@ class VideoPlaybackControls extends StatelessWidget {
         max: canSeek ? duration.inMilliseconds.toDouble() : 1,
         activeColor: foreground,
         inactiveColor: foreground?.withAlpha(77),
-        onChangeStart: (_) => onSeekStart?.call(),
-        onChangeEnd: (_) => onSeekEnd?.call(),
+        onChangeStart: (_) => widget.onSeekStart?.call(),
+        onChangeEnd: (_) {
+          _finishSeek();
+          widget.onSeekEnd?.call();
+        },
         onChanged: canSeek
-            ? (value) => onSeek(Duration(milliseconds: value.round()))
+            ? (value) => unawaited(_seek(Duration(milliseconds: value.round())))
             : null,
       ),
     );
+    final isPlaying = value.isPlaying || widget.wait.playsOn;
     final playPause = IconButton.filled(
-      onPressed: onPlayPause,
+      onPressed: widget.onPlayPause,
       color: Theme.of(context).colorScheme.onPrimary,
-      icon: Icon(value.isPlaying ? Icons.pause : Icons.play_arrow),
-      tooltip: value.isPlaying ? 'Pause' : 'Play',
+      icon: Icon(isPlaying ? Icons.pause : Icons.play_arrow),
+      tooltip: isPlaying ? 'Pause' : 'Play',
     );
     final fullScreen = IconButton(
-      onPressed: onToggleFullScreen,
+      onPressed: widget.onToggleFullScreen,
       color: foreground,
       icon: Icon(isFullScreen ? Icons.fullscreen_exit : Icons.fullscreen),
       tooltip: isFullScreen ? 'Exit full screen' : 'Full screen',
@@ -150,15 +208,19 @@ class VideoPlaybackControls extends StatelessWidget {
       style: TextStyle(color: foreground),
       child: LayoutBuilder(
         builder: (context, constraints) =>
-            _fitsOneRow(context, constraints.maxWidth, duration)
+            VideoPlaybackControls._fitsOneRow(
+              context,
+              constraints.maxWidth,
+              duration,
+            )
             ? Row(
                 children: [
                   playPause,
-                  const SizedBox(width: _gap),
+                  const SizedBox(width: VideoPlaybackControls._gap),
                   Text(positionLabel),
                   Expanded(child: slider),
                   Text(durationLabel),
-                  const SizedBox(width: _trailingGap),
+                  const SizedBox(width: VideoPlaybackControls._trailingGap),
                   fullScreen,
                 ],
               )
@@ -169,9 +231,9 @@ class VideoPlaybackControls extends StatelessWidget {
                   Row(
                     children: [
                       playPause,
-                      const SizedBox(width: _gap),
+                      const SizedBox(width: VideoPlaybackControls._gap),
                       Expanded(child: Text('$positionLabel / $durationLabel')),
-                      const SizedBox(width: _trailingGap),
+                      const SizedBox(width: VideoPlaybackControls._trailingGap),
                       fullScreen,
                     ],
                   ),
@@ -180,6 +242,101 @@ class VideoPlaybackControls extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Why a video that should be playing stands still.
+enum VideoWait {
+  /// It does not wait: it plays, or it was paused.
+  none,
+
+  /// The player waits for the next part of the video.
+  buffering,
+
+  /// The player waits for a part that cannot arrive any more.
+  stalled,
+
+  /// Playback is held until a slow connection has brought enough to play the
+  /// rest without a stop.
+  loadingAhead;
+
+  /// Whether the player goes on by itself as soon as it has data, so that the
+  /// button to press is Pause.
+  bool get playsOn => this == buffering || this == stalled;
+}
+
+/// The video of [controller], with a spinner over it while playback waits for
+/// more of a video that is still loading.
+class VideoWithBuffering extends StatelessWidget {
+  /// Creates the video of [controller].
+  const VideoWithBuffering({
+    required this.controller,
+    required this.wait,
+    super.key,
+  });
+
+  /// The initialized controller of the video, owned by the caller.
+  final VideoPlayerController controller;
+
+  /// What playback waits for.
+  final ValueListenable<VideoWait> wait;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      VideoPlayer(controller),
+      ValueListenableBuilder<VideoWait>(
+        valueListenable: wait,
+        builder: (context, wait, _) => switch (wait) {
+          VideoWait.none || VideoWait.stalled => const SizedBox.shrink(),
+          VideoWait.buffering => const _BufferingIndicator(ahead: false),
+          VideoWait.loadingAhead => const _BufferingIndicator(ahead: true),
+        },
+      ),
+    ],
+  );
+}
+
+class _BufferingIndicator extends StatelessWidget {
+  const _BufferingIndicator({required this.ahead});
+
+  final bool ahead;
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    child: Center(
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const RepaintBoundary(
+              child: CircularProgressIndicator(
+                color: Colors.white,
+                semanticsLabel: 'Loading video',
+              ),
+            ),
+            if (ahead) ...[
+              const SizedBox(height: 12),
+              const DecoratedBox(
+                decoration: BoxDecoration(
+                  color: Colors.black87,
+                  borderRadius: BorderRadius.all(Radius.circular(8)),
+                ),
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  child: Text(
+                    'Slow connection. Loading more before playing on.',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    ),
+  );
 }
 
 String _formatVideoDuration(Duration duration) {
@@ -197,32 +354,51 @@ String _formatVideoDuration(Duration duration) {
 /// Playback carries on where it was, because the page shares the caller's
 /// controller and never disposes it. The system bars hide, a phone turns to
 /// landscape for a wide video, and the controls fade out while the video
-/// plays. Push it with [FullScreenVideoScreen.open].
+/// plays. Push it with [FullScreenVideoScreen.route].
 class FullScreenVideoScreen extends ConsumerStatefulWidget {
   /// Creates a full-screen page for [controller].
-  const FullScreenVideoScreen({required this.controller, super.key});
+  const FullScreenVideoScreen({
+    required this.controller,
+    required this.wait,
+    required this.onPlayPause,
+    required this.onSeek,
+    super.key,
+  });
 
-  /// Opens [controller]'s video full screen. Completes when the user leaves,
-  /// or when playback fails, so that the caller can show the error.
-  static Future<void> open(
-    BuildContext context, {
+  /// The page that shows [controller]'s video full screen. It ends when the
+  /// user leaves, or when playback fails, so that the caller can show the error.
+  static Route<void> route({
     required VideoPlayerController controller,
-  }) => Navigator.of(context).push<void>(
-    PageRouteBuilder<void>(
-      fullscreenDialog: true,
-      pageBuilder: (context, _, _) =>
-          FullScreenVideoScreen(controller: controller),
-      transitionDuration: _fadeDuration,
-      reverseTransitionDuration: _fadeDuration,
-      transitionsBuilder: (context, animation, _, child) =>
-          FadeTransition(opacity: animation, child: child),
+    required ValueListenable<VideoWait> wait,
+    required VoidCallback onPlayPause,
+    required Future<void> Function(Duration position) onSeek,
+  }) => PageRouteBuilder<void>(
+    fullscreenDialog: true,
+    pageBuilder: (context, _, _) => FullScreenVideoScreen(
+      controller: controller,
+      wait: wait,
+      onPlayPause: onPlayPause,
+      onSeek: onSeek,
     ),
+    transitionDuration: _fadeDuration,
+    reverseTransitionDuration: _fadeDuration,
+    transitionsBuilder: (context, animation, _, child) =>
+        FadeTransition(opacity: animation, child: child),
   );
 
   static const _fadeDuration = Duration(milliseconds: 200);
 
   /// The initialized controller of the video, owned by the caller.
   final VideoPlayerController controller;
+
+  /// What playback waits for.
+  final ValueListenable<VideoWait> wait;
+
+  /// Called to pause a playing video or play a paused one.
+  final VoidCallback onPlayPause;
+
+  /// Moves the video to a position.
+  final Future<void> Function(Duration position) onSeek;
 
   @override
   ConsumerState<FullScreenVideoScreen> createState() =>
@@ -257,10 +433,17 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen>
     // Shared with the terminal screens, which may want the display on too.
     _wakeLockService = ref.read(terminalWakeLockServiceProvider);
     _wakeLockOwnerId = _wakeLockService.createOwner();
-    _playing = widget.controller.value.isPlaying;
+    _playing = _isPlaying;
     widget.controller.addListener(_handleVideoValue);
+    widget.wait.addListener(_handleVideoValue);
     WidgetsBinding.instance.addObserver(this);
     _syncWakeLock();
+    if (widget.controller.value.hasError) {
+      // It failed before this page could listen.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _handleVideoValue();
+      });
+    }
     unawaited(
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
     );
@@ -289,6 +472,7 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen>
     _hideTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     widget.controller.removeListener(_handleVideoValue);
+    widget.wait.removeListener(_handleVideoValue);
     unawaited(_wakeLockService.releaseOwner(_wakeLockOwnerId));
     _focusNode.dispose();
     super.dispose();
@@ -350,6 +534,10 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen>
     _wakeLockService.setOwnerActive(_wakeLockOwnerId, active: _playing),
   );
 
+  /// A wait counts as playing, so that the display stays on until it ends.
+  bool get _isPlaying =>
+      widget.controller.value.isPlaying || widget.wait.value != VideoWait.none;
+
   void _handleVideoValue() {
     final value = widget.controller.value;
     if (value.hasError) {
@@ -359,17 +547,11 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen>
       }
       return;
     }
-    if (value.isPlaying == _playing) return;
-    _playing = value.isPlaying;
+    if (_isPlaying == _playing) return;
+    _playing = _isPlaying;
     _syncWakeLock();
     _showControls();
   }
-
-  void _togglePlayback() => unawaited(
-    widget.controller.value.isPlaying
-        ? widget.controller.pause()
-        : widget.controller.play(),
-  );
 
   void _exit() => unawaited(Navigator.of(context).maybePop());
 
@@ -410,7 +592,7 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen>
     _showControls();
     // With a button focused, Space presses that button.
     if (event.logicalKey == LogicalKeyboardKey.space && node.hasPrimaryFocus) {
-      _togglePlayback();
+      widget.onPlayPause();
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
@@ -500,7 +682,10 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen>
     child: Center(
       child: AspectRatio(
         aspectRatio: widget.controller.value.aspectRatio,
-        child: VideoPlayer(widget.controller),
+        child: VideoWithBuffering(
+          controller: widget.controller,
+          wait: widget.wait,
+        ),
       ),
     ),
   );
@@ -510,13 +695,14 @@ class _FullScreenVideoScreenState extends ConsumerState<FullScreenVideoScreen>
     minimum: const EdgeInsets.fromLTRB(16, 0, 16, 8),
     // The position moves several times a second; keep that to the controls.
     child: RepaintBoundary(
-      child: ValueListenableBuilder<VideoPlayerValue>(
-        valueListenable: widget.controller,
-        builder: (context, value, _) => VideoPlaybackControls(
-          value: value,
+      child: ListenableBuilder(
+        listenable: Listenable.merge([widget.controller, widget.wait]),
+        builder: (context, _) => VideoPlaybackControls(
+          value: widget.controller.value,
+          wait: widget.wait.value,
           isFullScreen: true,
-          onPlayPause: _togglePlayback,
-          onSeek: (position) => unawaited(widget.controller.seekTo(position)),
+          onPlayPause: widget.onPlayPause,
+          onSeek: widget.onSeek,
           onSeekStart: () => _setSeeking(seeking: true),
           onSeekEnd: () => _setSeeking(seeking: false),
           onToggleFullScreen: _exit,
