@@ -1282,10 +1282,15 @@ func (b *acpBridge) completeMcpUiSessionSetupLocked(
 		sessionID = requestedSessionID
 	}
 	if validAcpSessionID(sessionID) {
-		state.markSessionStaleLocked(sessionID)
+		// A client may have ended the session while the agent set it up. Then
+		// a later setup is the one that counts.
+		ended := b.endedSetups[requestID] == sessionID
+		if !ended {
+			state.markSessionStaleLocked(sessionID)
+		}
 		for _, entry := range pending.entries {
 			entry.setSessionID(sessionID)
-			entry.stale = false
+			entry.stale = ended
 		}
 	}
 	for _, entry := range pending.entries {
@@ -2766,15 +2771,18 @@ func runMcpStdioProxy(
 	go func() {
 		_ = cmd.Wait()
 		close(childDone)
-		// A process the child left behind may hold its stdout open. A slow agent
-		// is not a reason to close it, only a read that finds nothing.
+		// A process the child left behind may hold its stdout open. If that
+		// stays silent, the child's last output is through. If it goes on
+		// writing, the end has to come all the same, but later, because an
+		// agent can be slow to take that output.
+		drained := time.Now().Add(mcpProxyDrainTimeout)
 		for {
 			select {
 			case <-childStdoutDone:
 				return
 			case <-time.After(mcpProxyChildStopGrace):
 			}
-			if childOutput.waited() >= mcpProxyChildStopGrace {
+			if childOutput.waited() >= mcpProxyChildStopGrace || time.Now().After(drained) {
 				_ = childStdout.Close()
 				return
 			}
@@ -2980,14 +2988,8 @@ func runMcpStdioProxy(
 		<-childDone
 	}
 
-	// The agent gets the server's last output. A process the server left behind
-	// can go on writing to the same pipe, so that does not last for ever.
-	select {
-	case <-childStdoutDone:
-	case <-time.After(mcpProxyDrainTimeout):
-		_ = childStdout.Close()
-		<-childStdoutDone
-	}
+	// The agent gets the server's last output.
+	<-childStdoutDone
 	<-bridgeDone
 	return nil
 }
