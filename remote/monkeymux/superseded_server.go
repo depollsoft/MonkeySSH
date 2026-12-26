@@ -56,12 +56,13 @@ func (s *muxServer) startSupersededCheck() {
 	}()
 }
 
-// runSupersededChecks acts once the same newer server is seen on checks in a
-// row: the second stops this server's chat notifications, which the newer one
-// sends too, and later ones release the placeholders. A different newer server
-// starts over, because the one before it may have failed.
+// Two checks of the same newer server stop chat notifications. Later checks
+// release placeholders. If another upgrade changes the PID, confirm the new
+// owner again before cleanup, but leave notifications to it until no newer
+// server owns the workspace.
 func (s *muxServer) runSupersededChecks(ticks <-chan time.Time, newerServer func() int) {
 	last := 0
+	confirmed := false
 	for range ticks {
 		if s.isClosed() {
 			return
@@ -69,12 +70,18 @@ func (s *muxServer) runSupersededChecks(ticks <-chan time.Time, newerServer func
 		pid := newerServer()
 		if pid == 0 || pid != last {
 			last = pid
-			s.superseded.Store(false)
+			confirmed = false
+			if pid == 0 {
+				s.superseded.Store(false)
+			}
 			continue
 		}
-		if s.superseded.Swap(true) {
-			s.releaseForeignNativeWindows(hostedAcpBridgeIDs)
+		if !confirmed {
+			confirmed = true
+			s.superseded.Store(true)
+			continue
 		}
+		s.releaseForeignNativeWindows(hostedAcpBridgeIDs)
 	}
 }
 
