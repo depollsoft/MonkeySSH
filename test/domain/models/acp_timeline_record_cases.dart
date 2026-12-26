@@ -76,6 +76,7 @@ final _steps = <(String?, void Function(AcpTimelineBuilder, String?))>[
       _update('tool_call_update', {
         'toolCallId': 't1',
         'status': 'completed',
+        'capabilities': null,
         'content': [
           {'type': 'diff', 'path': '/a.dart', 'oldText': 'a', 'newText': 'b'},
           {
@@ -155,6 +156,7 @@ final _steps = <(String?, void Function(AcpTimelineBuilder, String?))>[
       _update('terminal_update', {
         'terminalId': 'v2',
         'exitStatus': {'exitCode': 0, 'signal': null},
+        'capabilities': null,
       }),
     ),
     (null, _update('plan', {'entries': <Object?>[]})),
@@ -170,6 +172,8 @@ final _steps = <(String?, void Function(AcpTimelineBuilder, String?))>[
         'capabilities': {'fork': <String, Object?>{}, 'rewind': true},
       }),
     ),
+    // It does not say what the cursor grants.
+    (null, _update('cursor_update', {'cursorId': 'unsaid'})),
   ])
     (child, (builder, child) => builder.apply(update, childSessionId: child)),
   (
@@ -237,6 +241,7 @@ List<Object?> _shown(AcpToolCallEntry tool) => [
   tool.rawInput,
   tool.rawOutput,
   tool.canCancel,
+  tool.hasCapabilities,
   tool.parentToolCallId,
   tool.isSubagent,
   tool.meta,

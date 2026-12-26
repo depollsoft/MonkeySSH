@@ -124,7 +124,13 @@ Map<String, List<AcpForkPoint>> acpForkPoints(d.AcpTimeline timeline) {
 /// for a slash command. One that only forks says nothing about prompts: agents
 /// put one after every reply. A message too large to be held in full is left
 /// out too: editing it would send it cut short.
-Map<String, String> acpRewindCursors(d.AcpTimeline timeline) {
+///
+/// [goesOn] says that [timeline] is a part of the conversation, which has more
+/// after it.
+Map<String, String> acpRewindCursors(
+  d.AcpTimeline timeline, {
+  bool goesOn = false,
+}) {
   final cursors = timeline.cursors;
   if (cursors.isEmpty) return const {};
   final entries = timeline.entries;
@@ -141,10 +147,10 @@ Map<String, String> acpRewindCursors(d.AcpTimeline timeline) {
     if (cut == null || cut >= entries.length) continue;
     final entry = entries[cut];
     if (!_isUserMessage(entry)) continue;
-    if ((entry as d.AcpMessageEntry).droppedSize > 0) continue;
+    if (!(entry as d.AcpMessageEntry).isInFull) continue;
     final id = acpPresentationEntryId(entry);
     if (anchor.isAfter) {
-      if (placement.sharesAnchor(cut)) continue;
+      if (placement.sharesAnchor(cut, goesOn: goesOn)) continue;
       (following[id] ??= {}).add(cursor.cursorId);
     } else {
       own[id] = cursor.cursorId;
