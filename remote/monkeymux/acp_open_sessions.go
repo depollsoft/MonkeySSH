@@ -61,8 +61,11 @@ func (b *acpBridge) finishSessionEndLocked(id string, succeeded bool) {
 	if sessionID, ok := b.endingSessions[id]; ok {
 		delete(b.endingSessions, id)
 		if succeeded {
+			_, reopened := b.openSessions[sessionID]
 			delete(b.openSessions, sessionID)
-			if b.mcpUi != nil {
+			// A setup answered in between has already given up the servers of
+			// the ended session, and the ones left are its own.
+			if b.mcpUi != nil && !reopened {
 				b.mcpUi.mu.Lock()
 				b.mcpUi.markSessionStaleLocked(sessionID)
 				b.mcpUi.mu.Unlock()
