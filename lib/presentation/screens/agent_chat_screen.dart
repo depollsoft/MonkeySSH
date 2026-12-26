@@ -13,7 +13,6 @@ library;
 
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
@@ -72,6 +71,7 @@ import '../controllers/acp_composer_controller.dart';
 import '../controllers/acp_composer_draft_persistence.dart';
 import '../controllers/acp_inline_terminal_controller.dart';
 import '../controllers/acp_open_chats.dart';
+import '../controllers/acp_remote_image_cache.dart';
 import '../controllers/acp_sftp_client_cache.dart';
 import '../controllers/acp_transcript_search_controller.dart';
 import '../controllers/acp_unread_tracker.dart';
@@ -474,6 +474,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   var _providerSignInRequested = false;
   final AcpTimelineMapperCache _timelineMapperCache = AcpTimelineMapperCache();
   final AcpSftpClientCache _sftpCache = AcpSftpClientCache();
+  final AcpRemoteImageCache _remoteImages = AcpRemoteImageCache();
   // Standalone chats own a focus controller for the focus-composer shortcut.
   final _ownComposerFocusController = AcpComposerFocusController();
   final _inlineTerminalToolbar = KeyboardToolbarController();
@@ -2166,31 +2167,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// so a hostile path can never force an unbounded read into memory.
   Future<Uint8List?> _readRemoteImageBytes(String path) async {
     final sftp = await _ensureSftpClient();
-    if (sftp == null) {
-      return null;
-    }
-    try {
-      final stat = await sftp.stat(path);
-      final size = stat.size;
-      if (size != null && size > kAcpMaxInlineImageBytes) {
-        return null;
-      }
-      final file = await sftp.open(path);
-      final builder = BytesBuilder(copy: false);
-      try {
-        await for (final chunk in file.read()) {
-          builder.add(chunk);
-          if (builder.length > kAcpMaxInlineImageBytes) {
-            return null;
-          }
-        }
-      } finally {
-        await file.close();
-      }
-      return builder.takeBytes();
-    } on Object {
-      return null;
-    }
+    if (sftp == null) return null;
+    return _remoteImages.read(sftp, path, maxBytes: kAcpMaxInlineImageBytes);
   }
 
   void _openImageViewer(ui.AcpImageContent image) {
