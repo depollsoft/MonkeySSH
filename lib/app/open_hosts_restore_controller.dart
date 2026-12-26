@@ -19,8 +19,16 @@ import '../presentation/providers/continue_session.dart' show canContinue;
 /// Maximum number of open hosts persisted for unexpected-close recovery.
 const maxPersistedOpenHosts = 16;
 
-/// Maximum number of startup auto-reconnect attempts run in parallel.
+/// Maximum number of startup auto-reconnect attempts that work in parallel.
 const _maxConcurrentStartupReconnects = 4;
+
+/// How long opening a socket counts as work. Hosts that nobody answers for
+/// would otherwise hold back the reachable ones until they time out.
+const _startupReconnectSocketAllowance = Duration(seconds: 1);
+
+/// Maximum number of startup auto-reconnect attempts that may be signing in to
+/// one server, stalled ones included. OpenSSH starts to refuse them at 10.
+const _maxStartupLoginsPerServer = 8;
 
 /// Coordinates persisting currently open hosts and reconnecting them on launch
 /// when the app closed without an explicit disconnect or app exit.
@@ -610,7 +618,7 @@ class OpenHostsRestoreController {
 
     final hostRepository = _ref.read(hostRepositoryProvider);
     final sessions = _ref.read(activeSessionsProvider.notifier);
-    final entriesToReconnect = <_StoredOpenHost>[];
+    final entriesToReconnect = <(_StoredOpenHost, Object firstServer)>[];
     for (final entry in stored) {
       if (!_isStartupRestoreActive(generation)) return;
       if (_supersededRestoreHostIds.contains(entry.hostId) ||
@@ -623,7 +631,7 @@ class OpenHostsRestoreController {
           computeOpenHostRestoreIdentity(host) != entry.identity) {
         continue;
       }
-      entriesToReconnect.add(entry);
+      entriesToReconnect.add((entry, host.jumpHostId ?? host.hostname));
     }
 
     if (entriesToReconnect.isEmpty || !_isStartupRestoreActive(generation)) {
@@ -643,33 +651,26 @@ class OpenHostsRestoreController {
       MonetizationFeature.hostSpecificThemes,
     );
 
-    var nextIndex = 0;
-    final workerCount =
-        entriesToReconnect.length < _maxConcurrentStartupReconnects
-        ? entriesToReconnect.length
-        : _maxConcurrentStartupReconnects;
-
-    Future<void> runWorker() async {
-      while (nextIndex < entriesToReconnect.length) {
-        if (!_isStartupRestoreActive(generation)) {
-          return;
-        }
-        final entry = entriesToReconnect[nextIndex++];
-        await _reconnectHost(
-          entry,
-          generation: generation,
-          useHostThemeOverrides: useHostThemeOverrides,
-        );
-      }
-    }
-
-    await Future.wait(List.generate(workerCount, (_) => runWorker()));
+    final pacer = _RestorePacer();
+    await Future.wait([
+      for (final (entry, firstServer) in entriesToReconnect)
+        pacer.run(
+          firstServer,
+          (paceHandshake) => _reconnectHost(
+            entry,
+            generation: generation,
+            useHostThemeOverrides: useHostThemeOverrides,
+            paceHandshake: paceHandshake,
+          ),
+        ),
+    ]);
   }
 
   Future<void> _reconnectHost(
     _StoredOpenHost entry, {
     required int generation,
     required bool useHostThemeOverrides,
+    required SshHandshakePacer paceHandshake,
   }) async {
     if (!_isStartupRestoreActive(generation)) return;
     final hostId = entry.hostId;
@@ -693,6 +694,7 @@ class OpenHostsRestoreController {
 
     final token = SshConnectionCancellationToken.forAutoRestore(
       expectedHostIdentity: entry.identity,
+      paceHandshake: paceHandshake,
     );
     final restore = _InFlightRestore(token: token);
     _inFlightRestores[hostId] = restore;
@@ -763,5 +765,100 @@ class OpenHostsRestoreController {
       if (result.length >= maxPersistedOpenHosts) break;
     }
     return result;
+  }
+}
+
+enum _RestorePhase {
+  /// Preparing, or opening a socket.
+  starting,
+
+  /// Has waited for its socket longer than [_startupReconnectSocketAllowance].
+  stalled,
+
+  /// Has a socket and waits to start the handshake on it.
+  waiting,
+  handshaking,
+}
+
+/// Lets [_maxConcurrentStartupReconnects] startup reconnects work at a time,
+/// in order.
+///
+/// A stalled attempt does not count. The handshakes, which cost CPU time, have
+/// the same limit of their own, so sockets that open late on a slow link do
+/// not all start one at once.
+class _RestorePacer {
+  /// The running attempts, in the order they started.
+  final _phases = <Object, _RestorePhase>{};
+
+  /// The first server of each attempt that has not signed in to it yet.
+  final _firstLogins = <Object, Object>{};
+  var _changed = Completer<void>();
+
+  /// Runs [reconnect] when it is its turn. It calls `paceHandshake` for each
+  /// socket, see [SshConnectionCancellationToken.paceHandshake]. The first of
+  /// them goes to [firstServer].
+  Future<void> run(
+    Object firstServer,
+    Future<void> Function(SshHandshakePacer paceHandshake) reconnect,
+  ) async {
+    final attempt = Object();
+    while (_count((phase) => phase != _RestorePhase.stalled) >=
+            _maxConcurrentStartupReconnects ||
+        _firstLogins.values.where((server) => server == firstServer).length >=
+            _maxStartupLoginsPerServer) {
+      await _changed.future;
+    }
+    _firstLogins[attempt] = firstServer;
+    _setPhase(attempt, _RestorePhase.starting);
+    try {
+      await reconnect((opening) => _paceHandshake(attempt, opening));
+    } finally {
+      _firstLogins.remove(attempt);
+      _setPhase(attempt, null);
+    }
+  }
+
+  Future<void> _paceHandshake(Object attempt, Future<void> opening) async {
+    // Behind a jump host, the tunnel opens after a first handshake.
+    if (_phases[attempt] == _RestorePhase.handshaking) {
+      _firstLogins.remove(attempt);
+    }
+    _setPhase(attempt, _RestorePhase.starting);
+    final allowance = Timer(
+      _startupReconnectSocketAllowance,
+      () => _setPhase(attempt, _RestorePhase.stalled),
+    );
+    try {
+      await opening;
+    } on Object {
+      return; // The attempt handles it.
+    } finally {
+      allowance.cancel();
+    }
+    _setPhase(attempt, _RestorePhase.waiting);
+    while (_count((phase) => phase == _RestorePhase.handshaking) >=
+            _maxConcurrentStartupReconnects ||
+        _phases.keys.firstWhere(
+              (other) => _phases[other] == _RestorePhase.waiting,
+            ) !=
+            attempt) {
+      await _changed.future;
+      if (!_phases.containsKey(attempt)) return; // Cancelled meanwhile.
+    }
+    _setPhase(attempt, _RestorePhase.handshaking);
+  }
+
+  int _count(bool Function(_RestorePhase phase) test) =>
+      _phases.values.where(test).length;
+
+  void _setPhase(Object attempt, _RestorePhase? phase) {
+    if (phase == null) {
+      _phases.remove(attempt);
+    } else {
+      _phases[attempt] = phase;
+    }
+    final changed = _changed;
+    _changed = Completer<void>();
+    changed.complete();
   }
 }
