@@ -35,7 +35,8 @@ class DistantSftpClient extends Fake implements SftpClient {
   /// the same file. Two paths with the same result are one file.
   String Function(String path)? fold;
 
-  /// Whether plain renames replace a file, as some servers have them do.
+  /// Whether plain renames replace a file, as some servers have them do. They
+  /// are all that is used on a host without posix-rename.
   bool plainRenameReplaces = false;
 
   /// Answers plain renames with this error when set.
@@ -130,9 +131,6 @@ class DistantSftpClient extends Fake implements SftpClient {
       _request(null, () => host.absolute(path));
 
   @override
-  Future<SftpHandsake> get handshake => host.handshake;
-
-  @override
   Future<SftpFileAttrs> stat(String path, {bool followLink = true}) =>
       _request(path, () => host.stat(_found(path), followLink: followLink));
 
@@ -152,18 +150,28 @@ class DistantSftpClient extends Fake implements SftpClient {
   Future<void> remove(String filename) =>
       _request(filename, () => host.remove(_found(filename)));
 
+  Future<void> _plainRename(String oldPath, String newPath) {
+    final (from, to) = (_found(oldPath), _found(newPath));
+    if (plainRenameReplaces && from != to && host.files.containsKey(from)) {
+      host.deleteFile(to);
+    }
+    return host.renameNoReplace(from, to);
+  }
+
   @override
-  Future<void> rename(String oldPath, String newPath) =>
-      _request(oldPath, () => host.rename(_found(oldPath), _found(newPath)));
+  Future<void> rename(String oldPath, String newPath) => _request(
+    oldPath,
+    () => host.posixRename
+        ? host.rename(_found(oldPath), _found(newPath))
+        : _plainRename(oldPath, newPath),
+  );
 
   @override
   Future<void> renameNoReplace(String oldPath, String newPath) =>
       _request(oldPath, () {
         // ignore: only_throw_errors, dartssh2 models protocol errors this way.
         if (plainRenameFailure case final failure?) throw failure;
-        return plainRenameReplaces
-            ? host.rename(_found(oldPath), _found(newPath))
-            : host.renameNoReplace(_found(oldPath), _found(newPath));
+        return _plainRename(oldPath, newPath);
       });
 
   @override

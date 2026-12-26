@@ -813,6 +813,23 @@ void registerPresentationScreensSftpBatchPoolTests() {
       expect(host.directories, {'/', '/home/demo', '/to'});
     });
 
+    test('a file that another program made meanwhile stays', () async {
+      final host = emptyHost();
+      host.afterWrite = (_) => host.files.putIfAbsent(
+        '/to/a.txt',
+        () => Uint8List.fromList('theirs'.codeUnits),
+      );
+      final report = await upload(DistantSftpClient(host), [
+        local('a.txt', 'ours'),
+        local('b.txt', 'b'),
+      ]);
+      expect(_results(report), [
+        'a.txt: failed A file with this name is already here',
+        'b.txt: done',
+      ]);
+      expect(contentOf(host), {'/to/a.txt': 'theirs', '/to/b.txt': 'b'});
+    });
+
     for (final posixRename in [true, false]) {
       test('a dropped connection leaves no half written file under its name '
           '(posix-rename: $posixRename)', () async {
@@ -820,7 +837,8 @@ void registerPresentationScreensSftpBatchPoolTests() {
         // Every other file is there already.
         bool existed(int index) => index.isOdd;
         var mostMissing = 0;
-        for (var dropAt = 1; dropAt < 200; dropAt += 3) {
+        // Without posix-rename, replacing a file takes a second try.
+        for (var dropAt = 1; dropAt < (posixRename ? 200 : 400); dropAt += 3) {
           final host = emptyHost()..posixRename = posixRename;
           for (var i = 0; i < 30; i++) {
             if (existed(i)) host.writeFile('/to/$i.bin', 'old'.codeUnits);
@@ -857,7 +875,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
         }
         // Without posix-rename the old file is set aside for a moment, as it
         // always was, but never more than one.
-        expect(mostMissing, posixRename ? 0 : 1);
+        expect(mostMissing, posixRename ? 0 : lessThanOrEqualTo(1));
       });
     }
 
@@ -994,6 +1012,10 @@ void registerPresentationScreensSftpBatchPoolTests() {
       ('LONGFI~1.TXT', 'longfilename.txt'),
       ('\uff11.txt', '1.txt'),
       ('stra\u00dfe', 'strasse'),
+      ('\u00e9t\u00e9.txt', 'E\u0301te\u0301.txt'),
+      ('\u039f\u03b4\u03cc\u03c2', '\u039f\u03b4\u1f79\u03c3'),
+      ('\u30ac', '\u30ab\u3099'),
+      ('\uf900', '\u8c48'),
     ]) {
       expect(
         mayBeSameFileName(first, second),
@@ -1009,6 +1031,12 @@ void registerPresentationScreensSftpBatchPoolTests() {
     for (final (first, second) in [
       ('a.txt', 'b.txt'),
       ('IMG_0001.JPG', 'IMG_0002.JPG'),
+      ('\u5199\u771f.jpg', '\u753b\u50cf.jpg'),
+      (
+        '\u041e\u0442\u0447\u0451\u0442.pdf',
+        '\u0414\u043e\u0433\u043e\u0432\u043e\u0440.pdf',
+      ),
+      ('\u00e9t\u00e9', '\u00eat\u00e9'),
       ('a b.txt', 'a_b.txt'),
       ('caf\u00e9 1.txt', 'cafe\u0301 2.txt'),
       ('\u5199\u771f 1.jpg', '\u5199\u771f 2.jpg'),

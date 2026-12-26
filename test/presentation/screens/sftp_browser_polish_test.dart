@@ -33,6 +33,7 @@ class _HostSftp extends Fake implements SftpClient {
 
   final Map<String, int> files;
   final Set<String> directories;
+  final links = <String>{};
   final failures = <String, Object>{};
   final removed = <String>[];
   final renamed = <(String, String)>[];
@@ -51,17 +52,16 @@ class _HostSftp extends Fake implements SftpClient {
       return SftpFileAttrs(mode: const SftpFileMode.value(0x41ED));
     }
     if (files[path] case final size?) {
-      return SftpFileAttrs(size: size, mode: const SftpFileMode.value(0x81A4));
+      return SftpFileAttrs(
+        size: size,
+        mode: SftpFileMode.value(links.contains(path) ? 0xA1FF : 0x81A4),
+      );
     }
     _missing();
   }
 
   @override
   Future<String> absolute(String path) async => _home;
-
-  @override
-  Future<SftpHandsake> get handshake async =>
-      SftpHandsake(3, {'posix-rename@openssh.com': '1'});
 
   /// Holds `stat` for a path until completed, to play a slow server.
   final statGates = <String, Completer<void>>{};
@@ -166,6 +166,7 @@ class _TransferService extends RemoteFileService {
     required String remotePath,
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
+    bool mayMoveAside = true,
     void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
@@ -785,6 +786,34 @@ void main() {
     expect(sftp.files.keys, ['$_home/other.txt']);
     expect(find.text('Upload cancelled'), findsOneWidget);
     expect(findTooltip('Add to folder'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('uploads through a link go one at a time', (tester) async {
+    _usePicker(
+      _Picker()
+        ..files = [
+          // The link itself on a host that ignores case.
+          AppPlatformFile(name: 'alias.txt', bytes: Uint8List.fromList([1])),
+          AppPlatformFile(name: 'target.txt', bytes: Uint8List.fromList([2])),
+        ],
+    );
+    final sftp = _HostSftp(files: {'$_home/Alias.txt': 1})
+      ..links.add('$_home/Alias.txt');
+    final transfers = _TransferService()..uploadGate = Completer<void>();
+    await _pumpBrowser(
+      tester,
+      _container(sftp, store: MemorySftpBrowserViewStore(), files: transfers),
+    );
+
+    await _tapUploadFiles(tester);
+    expect(transfers.uploads, ['$_home/alias.txt']);
+    transfers.uploadGate!.complete();
+    await tester.pumpAndSettle();
+    expect(transfers.completedUploads, [
+      '$_home/alias.txt',
+      '$_home/target.txt',
+    ]);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

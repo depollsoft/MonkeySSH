@@ -601,12 +601,9 @@ Future<SftpBatchReport> moveSftpFiles({
     progress: progress,
     width: sftpBatchWidth,
     // Two files that get one name both find it free if they ask at the same
-    // time, and one would replace the other. Files from one folder cannot, as
-    // long as the host tells upper and lower case apart in both folders.
+    // time, and one would replace the other.
     clash: (first, second) =>
-        parentSftpPath(first.remotePath) == parentSftpPath(second.remotePath)
-        ? first.displayName.toLowerCase() == second.displayName.toLowerCase()
-        : mayBeSameFileName(first.displayName, second.displayName),
+        mayBeSameFileName(first.displayName, second.displayName),
     run: (file, _) => move(file, (from, to) async {
       try {
         // Most servers refuse to replace a file this way, whatever they make
@@ -645,6 +642,8 @@ Future<SftpBatchReport> uploadSftpFiles({
   }
 
   final sizes = await Future.wait(files.map(sizeOf));
+  // Files whose name was free when their upload was first tried.
+  final wereNew = <int>{};
   Future<void> upload(
     PlatformFile file,
     int index, {
@@ -656,15 +655,17 @@ Future<SftpBatchReport> uploadSftpFiles({
     final existed = await RemoteFileService.exists(sftp, remotePath);
     progress.throwIfCancelled();
     if (existed) {
-      if (staged && !await _replacesAtOnce(sftp)) {
-        // The old file is set aside for a moment, and a connection lost right
-        // then leaves it there. By itself, that can only happen to one.
-        // ignore: only_throw_errors, dartssh2 models protocol errors this way.
-        throw SftpStatusError(SftpStatusCode.failure, 'Upload it by itself');
+      // Another program made this file since the first try.
+      if (wereNew.contains(index)) {
+        throw const SftpBatchItemFailure(
+          'A file with this name is already here',
+        );
       }
       // Once a replacement starts, finish publishing it before stopping the
       // batch. The service owns the staged file and its cleanup.
       progress.finishCurrentItem(index: index);
+    } else {
+      wereNew.add(index);
     }
     // A dropped connection leaves every new file that is under way half
     // written, so with several at once they only get their names when complete.
@@ -672,6 +673,7 @@ Future<SftpBatchReport> uploadSftpFiles({
         ? joinRemotePath(
             destination,
             '.monkeyssh-upload-'
+            '${math.Random.secure().nextInt(1 << 32).toRadixString(16)}'
             '${math.Random.secure().nextInt(1 << 32).toRadixString(16)}',
           )
         : null;
@@ -680,6 +682,8 @@ Future<SftpBatchReport> uploadSftpFiles({
         sftp: sftp,
         remotePath: stagedPath ?? remotePath,
         stream: file.readAsByteStream(),
+        // Of several files, only one at a time.
+        mayMoveAside: !(staged && existed),
         onProgress: (uploadedBytes) {
           // A file whose last byte is written is kept even when Cancel
           // arrives as it finishes.
@@ -722,10 +726,6 @@ Future<SftpBatchReport> uploadSftpFiles({
   );
 }
 
-/// Whether [SftpClient.rename] replaces a file in one step on this server.
-Future<bool> _replacesAtOnce(SftpClient sftp) async =>
-    (await sftp.handshake).extensions['posix-rename@openssh.com'] == '1';
-
 /// Whether some host may take [first] and [second] for the same file name.
 ///
 /// Many hosts ignore case. Some also ignore how an accented letter is encoded,
@@ -744,8 +744,14 @@ bool mayBeSameFileName(String first, String second) {
   return digits(first) == digits(second);
 }
 
-// Printable ASCII without `~`, and no dot or space at the end.
-final _plainFileName = RegExp(r'^[ -}]*[!-\-/-}]$');
+// Only characters that hosts can take for no other than their own capital or
+// small letter, and no dot or space at the end: ASCII without `~`, Latin and
+// Cyrillic letters, kana, and Chinese and Korean characters.
+final _plainFileName = RegExp(
+  r'^[ -}\u00C0-\u00DE\u00E0-\u012F\u0134-\u013E\u0141-\u0148\u014A-\u017E'
+  r'\u0400-\u045F\u3041-\u3096\u30A1-\u30FA\u30FC\u4E00-\u9FFF'
+  r'\uAC00-\uD7A3]*(?<![. ])$',
+);
 // A short name, or digits that may stand for others.
 final _unclearFileName = RegExp(r'~|(?![0-9])\p{N}', unicode: true);
 final _notDigits = RegExp('[^0-9]+');

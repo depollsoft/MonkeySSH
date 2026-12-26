@@ -3135,6 +3135,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     }
 
     final destinationDirectory = _currentPath;
+    final links = [
+      for (final entry in _files)
+        if (entry.attr.isSymbolicLink) entry.filename,
+    ];
     final telemetryService = ref.read(telemetryServiceProvider);
     final remoteFileService = ref.read(remoteFileServiceProvider);
     late final List<PlatformFile> result;
@@ -3203,10 +3207,6 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     _beginBatch(progress);
     final SftpBatchReport report;
     try {
-      final links = {
-        for (final entry in _files)
-          if (entry.attr.isSymbolicLink) entry.filename,
-      };
       report = await uploadSftpFiles(
         sftp: sftp,
         service: remoteFileService,
@@ -3214,7 +3214,12 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         destination: destinationDirectory,
         progress: progress,
         // Through a link, two of the names can lead to one file.
-        width: selectedFiles.any((file) => links.contains(file.name))
+        width:
+            links.any(
+              (link) => selectedFiles.any(
+                (file) => mayBeSameFileName(link, file.name),
+              ),
+            )
             ? 1
             : sftpBatchWidth,
       );
