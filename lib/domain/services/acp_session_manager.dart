@@ -13024,7 +13024,8 @@ class _SessionController {
       // intact when the handoff no longer owns this load.
       final revoked = abandoned() || cancelled?.call() == true;
       // Some agents acknowledge a turn before persisting its final message.
-      // Keep the live timeline if an automatic setup refresh is behind it.
+      // Guard only a refresh brought forward by a completion hint. The
+      // regular poll and an explicit history load can still fill gaps.
       final behind =
           !revoked &&
           loaded &&
@@ -19048,7 +19049,7 @@ class _SessionController {
     _hintedTurnChecks++;
     _detachedTurnStatusTimer?.cancel();
     _detachedTurnStatusTimer = null;
-    unawaited(_pollDetachedTurnStatus(generation));
+    unawaited(_pollDetachedTurnStatus(generation, fromHint: true));
     return true;
   }
 
@@ -19074,7 +19075,10 @@ class _SessionController {
     );
   }
 
-  Future<void> _pollDetachedTurnStatus(int generation) async {
+  Future<void> _pollDetachedTurnStatus(
+    int generation, {
+    bool fromHint = false,
+  }) async {
     if (_disposed ||
         generation != _detachedTurnMonitorGeneration ||
         !_holdsAttachment ||
@@ -19101,12 +19105,12 @@ class _SessionController {
       if (_detachedTurnRefreshesSetup && hold == null) {
         // The gap was found during this check, and the bridge may have been
         // handed a prompt since. Check again with prompts held here.
-        unawaited(_pollDetachedTurnStatus(generation));
+        unawaited(_pollDetachedTurnStatus(generation, fromHint: fromHint));
         return;
       }
       final init = attachment.initialization;
       if (init != null && _detachedTurnRefreshesSetup) {
-        await _refreshDetachedSetup(init);
+        await _refreshDetachedSetup(init, protectLiveReply: fromHint);
       }
       if (_disposed) return;
       if (generation != _detachedTurnMonitorGeneration) {
@@ -19164,7 +19168,10 @@ class _SessionController {
 
   /// Reads the session's setup again after a turn, with its history where
   /// that is still to load.
-  Future<void> _refreshDetachedSetup(AcpInitializeResult init) async {
+  Future<void> _refreshDetachedSetup(
+    AcpInitializeResult init, {
+    bool protectLiveReply = false,
+  }) async {
     final epoch = _listeningEpoch;
     // What ran as this chat attached has ended. Its last updates can still
     // wait to be shown together with others.
@@ -19174,7 +19181,7 @@ class _SessionController {
       await _establishSession(
         _key.acpSessionId,
         init,
-        protectLiveReply: true,
+        protectLiveReply: protectLiveReply,
         cancelled: () => epoch != _listeningEpoch,
       );
     } on Object catch (error) {
