@@ -564,6 +564,39 @@ void main() {
       );
     });
 
+    for (final running in [true, false]) {
+      testWidgets('honors changes to system bold text (running: $running)', (
+        tester,
+      ) async {
+        for (final bold in [false, true, false]) {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: FluttyTheme.dark,
+              home: MediaQuery(
+                data: MediaQueryData(boldText: bold),
+                child: Scaffold(
+                  body: AcpLiveTerminalPane(
+                    command: 'show',
+                    stdout: 'plain',
+                    stderr: 'error',
+                    running: running,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(_paragraphs(tester), hasLength(2));
+          for (final paragraph in _paragraphs(tester)) {
+            expect(
+              paragraph.spans!.single.style!.fontWeight,
+              bold ? FontWeight.bold : FluttyTheme.monoStyle.fontWeight,
+            );
+          }
+        }
+      });
+    }
+
     testWidgets('restyles both streams when the theme changes', (tester) async {
       for (final theme in [FluttyTheme.dark, FluttyTheme.light]) {
         await tester.pumpWidget(

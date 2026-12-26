@@ -417,6 +417,9 @@ class _AcpLiveTerminalPaneState extends State<AcpLiveTerminalPane> {
         : surfaces.header;
 
     final outputStyle = mono.copyWith(
+      fontWeight: MediaQuery.boldTextOf(context)
+          ? FontWeight.bold
+          : mono.fontWeight,
       fontSize: 11.5,
       height: 1.4,
       color: scheme.onSurface,
