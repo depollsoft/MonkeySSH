@@ -26,8 +26,6 @@ Future<TerminalInputHarness> pumpTerminalInputHarness(
   String Function()? resolveTextBeforeCursor,
   TerminalKeyModifierResolver? resolveTerminalKeyModifiers,
   VoidCallback? consumeTerminalKeyModifiers,
-  TerminalTextInputModifierApplier? applyTerminalTextInputModifiers,
-  ValueGetter<bool>? hasActiveToolbarModifier,
   TerminalTextInputHandlerController? controller,
 }) async {
   final terminalOutput = <String>[];
@@ -55,8 +53,6 @@ Future<TerminalInputHarness> pumpTerminalInputHarness(
       resolveTextBeforeCursor: resolveTextBeforeCursor,
       resolveTerminalKeyModifiers: resolveTerminalKeyModifiers,
       consumeTerminalKeyModifiers: consumeTerminalKeyModifiers,
-      applyTerminalTextInputModifiers: applyTerminalTextInputModifiers,
-      hasActiveToolbarModifier: hasActiveToolbarModifier,
       child: const SizedBox.expand(),
     ),
   );

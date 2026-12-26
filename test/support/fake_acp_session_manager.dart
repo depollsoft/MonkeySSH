@@ -99,9 +99,6 @@ class QueuedAcpSessionManager extends RecordingAcpSessionManager {
   final List<({String id, List<AcpContentBlock> content})> replacements =
       <({String id, List<AcpContentBlock> content})>[];
 
-  /// Optional error thrown synchronously by [replaceQueuedPrompt].
-  Object? throwOnReplace;
-
   @override
   Future<AcpPromptResult> prompt(
     AcpSessionKey key,
@@ -157,11 +154,6 @@ class QueuedAcpSessionManager extends RecordingAcpSessionManager {
   ) {
     final existing = queued[localMessageId];
     if (existing == null) return false;
-    final error = throwOnReplace;
-    if (error != null) {
-      // ignore: only_throw_errors
-      throw error;
-    }
     final snapshot = List<AcpContentBlock>.of(content);
     queued[localMessageId] = (content: snapshot, completer: existing.completer);
     replacements.add((id: localMessageId, content: snapshot));
@@ -203,7 +195,6 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<String> archived = <String>[];
   final List<(String, String)> archivedRemote = <(String, String)>[];
   final List<(String, String)> unarchivedRemote = <(String, String)>[];
-  AcpSessionError? archiveRemoteError;
   AcpSessionError? unarchiveRemoteError;
   final List<String> selected = <String>[];
   final Map<String, AcpSessionKey> sessionKeySuccessors =
@@ -308,8 +299,6 @@ class FakeAcpSessionManager extends AcpSessionManager {
   final List<bool> startAutoApprovePermissions = <bool>[];
   final List<AcpPermissionPolicy> startPermissionPolicies =
       <AcpPermissionPolicy>[];
-  final List<AcpPermissionPolicy> reconnectPermissionPolicies =
-      <AcpPermissionPolicy>[];
   final List<AcpSessionWorkspaceOptions?> startWorkspaces =
       <AcpSessionWorkspaceOptions?>[];
   final List<AcpSessionWorkspaceOptions?> reconnectWorkspaces =
@@ -341,7 +330,6 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// exhausted, a safe failure is returned.
   final List<AcpSessionLaunchResult> forkResults = <AcpSessionLaunchResult>[];
   int forkCount = 0;
-  final List<List<AcpSessionKey>> forkReplaceKeys = <List<AcpSessionKey>>[];
 
   /// Cursor of each fork request, `null` for a whole-session fork.
   final List<String?> forkCursorIds = <String?>[];
@@ -402,9 +390,6 @@ class FakeAcpSessionManager extends AcpSessionManager {
 
   final List<(String, Object)> configOptionSets = <(String, Object)>[];
 
-  /// When set, [setConfigOption] throws this error.
-  Exception? setConfigOptionError;
-
   /// Prompts sent with [prompt], in call order.
   final List<List<AcpContentBlock>> sentPrompts = <List<AcpContentBlock>>[];
 
@@ -463,10 +448,6 @@ class FakeAcpSessionManager extends AcpSessionManager {
       <AcpPermissionPolicy>[];
   final List<String> modeSets = <String>[];
   final List<String> modelSets = <String>[];
-  final List<(AcpSessionKey, String)> cancelledToolCalls =
-      <(AcpSessionKey, String)>[];
-  final List<(AcpSessionKey, String)> cancelledTerminals =
-      <(AcpSessionKey, String)>[];
 
   void emit(AcpSessionManagerState state) {
     _leases.removeWhere((key, _) => state.byKeyValue(key)?.isLive != true);
@@ -581,13 +562,6 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// Optional gate delaying completion of [restartSession].
   Completer<void>? restartSessionGate;
 
-  /// Bridges reported as shared by [isBridgeShared].
-  final Set<String> sharedBridgeIds = <String>{};
-
-  @override
-  bool isBridgeShared(AcpSessionKey key) =>
-      sharedBridgeIds.contains(key.bridgeId);
-
   @override
   Future<AcpSessionLaunchResult> restartSession(
     AcpSessionKey key, {
@@ -633,16 +607,12 @@ class FakeAcpSessionManager extends AcpSessionManager {
     _stops.add(key);
   }
 
-  /// Reasons passed to [detachSession], in call order.
-  final List<AcpDetachReason> detachReasons = <AcpDetachReason>[];
-
   @override
   Future<void> detachSession(
     AcpSessionKey key, {
     AcpDetachReason reason = AcpDetachReason.user,
   }) async {
     detached.add(key.value);
-    detachReasons.add(reason);
   }
 
   @override
@@ -662,7 +632,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
     Duration timeout = const Duration(seconds: 10),
   }) async {
     archivedRemote.add((key.value, acpSessionId));
-    return archiveRemoteError;
+    return null;
   }
 
   @override
@@ -826,7 +796,6 @@ class FakeAcpSessionManager extends AcpSessionManager {
     forkCount++;
     forkCursorIds.add(cursorId);
     pagedCursors.add(paged);
-    forkReplaceKeys.add(List<AcpSessionKey>.unmodifiable(replace));
     stopped.addAll(replace.map((key) => key.value));
     if (forkResults.isNotEmpty) {
       return forkResults.removeAt(0);
@@ -932,12 +901,6 @@ class FakeAcpSessionManager extends AcpSessionManager {
     ValueChanged<AcpSessionKey>? onSessionPublished,
     bool Function()? stillWanted,
   }) async {
-    reconnectPermissionPolicies.add(
-      permissionPolicy ??
-          (autoApprovePermissions
-              ? AcpPermissionPolicy.yolo
-              : AcpPermissionPolicy.ask),
-    );
     reconnectStillWanted.add(stillWanted);
     reconnectTakeOvers.add(takeOver);
     reconnectWorkspaces.add(workspace);
@@ -975,7 +938,6 @@ class FakeAcpSessionManager extends AcpSessionManager {
     required Object value,
   }) async {
     configOptionSets.add((configId, value));
-    if (setConfigOptionError case final error?) throw error;
   }
 
   @override
@@ -1142,14 +1104,10 @@ class FakeAcpSessionManager extends AcpSessionManager {
   );
 
   @override
-  Future<void> cancelToolCall(AcpSessionKey key, String toolCallId) async {
-    cancelledToolCalls.add((key, toolCallId));
-  }
+  Future<void> cancelToolCall(AcpSessionKey key, String toolCallId) async {}
 
   @override
-  Future<void> cancelTerminal(AcpSessionKey key, String terminalId) async {
-    cancelledTerminals.add((key, terminalId));
-  }
+  Future<void> cancelTerminal(AcpSessionKey key, String terminalId) async {}
 
   @override
   Future<void> setMode(AcpSessionKey key, String modeId) async {
@@ -1191,9 +1149,6 @@ class FakeAcpSessionManager extends AcpSessionManager {
     stoppedUnusedBridges.add(key.value);
   }
 
-  /// Sessions restarted through [restartAfterSignIn].
-  final List<String> restartedAfterSignIn = <String>[];
-
   /// Detailed calls made to [restartAfterSignIn], including [requireRestart].
   final List<({String key, bool requireRestart})> restartAfterSignInCalls = [];
 
@@ -1209,7 +1164,6 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpSessionKey key, {
     bool requireRestart = false,
   }) async {
-    restartedAfterSignIn.add(key.value);
     restartAfterSignInCalls.add((
       key: key.value,
       requireRestart: requireRestart,
@@ -1231,17 +1185,12 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// is null.
   AcpAuthStatus? refreshAuthResult;
 
-  /// Optional gate holding [refreshAuthStatus] until completed.
-  Completer<void>? refreshAuthGate;
-
   @override
   Future<AcpAuthStatus?> refreshAuthStatus(
     AcpSessionKey key, {
     Duration? waitForChange,
   }) async {
     refreshedAuthKeys.add(key.value);
-    final gate = refreshAuthGate;
-    if (gate != null) await gate.future;
     final handler = onRefreshAuthStatus;
     if (handler != null) return handler(key);
     return refreshAuthResult;

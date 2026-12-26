@@ -10,12 +10,6 @@ class FakeAgentWorktreeService extends AgentWorktreeService {
     this.planError,
     this.addError,
     this.removeError,
-    this.statusResult = const AgentWorktreeStatus(
-      exists: true,
-      changedFiles: 0,
-      ignoredEntries: 0,
-      branchHasNewCommits: false,
-    ),
   });
 
   /// Folder every planned worktree uses.
@@ -32,9 +26,6 @@ class FakeAgentWorktreeService extends AgentWorktreeService {
 
   /// Thrown by [remove] when set.
   AgentWorktreeException? removeError;
-
-  /// Returned by [status].
-  AgentWorktreeStatus statusResult;
 
   /// Answers [tmuxSessionDirectories]: the pane directories, or null for no
   /// session. Each call takes the next answer, repeating the last one.
@@ -105,7 +96,12 @@ class FakeAgentWorktreeService extends AgentWorktreeService {
   Future<AgentWorktreeStatus> status(
     AgentWorktreeShell shell,
     AgentWorktreeRecord record,
-  ) async => statusResult;
+  ) async => const AgentWorktreeStatus(
+    exists: true,
+    changedFiles: 0,
+    ignoredEntries: 0,
+    branchHasNewCommits: false,
+  );
 
   @override
   Future<AgentWorktreeRemoval> remove(

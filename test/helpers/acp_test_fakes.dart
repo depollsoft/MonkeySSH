@@ -36,8 +36,6 @@ MonkeyMuxAcpBridgeMetadata fakeAcpBridgeMetadata(
   String? sessionTitle,
   String? cwd,
   String provider = 'Copilot CLI',
-  String commandHash = 'hash',
-  MonkeyMuxAcpProviderState state = MonkeyMuxAcpProviderState.running,
   int clientCount = 0,
   int pendingRequestCount = 0,
   int inFlightTurnCount = 0,
@@ -52,8 +50,8 @@ MonkeyMuxAcpBridgeMetadata fakeAcpBridgeMetadata(
   sessionTitle: sessionTitle,
   cwd: cwd,
   provider: provider,
-  commandHash: commandHash,
-  state: state,
+  commandHash: 'hash',
+  state: MonkeyMuxAcpProviderState.running,
   clientCount: clientCount,
   pendingRequestCount: pendingRequestCount,
   inFlightTurnCount: inFlightTurnCount,
@@ -408,9 +406,7 @@ class FakeAcpTransport implements AcpTransport {
   Future<void> close() async {
     if (closed) return;
     closed = true;
-    if (!closedSignal.isCompleted) {
-      closedSignal.complete();
-    }
+    closedSignal.complete();
     await _incoming.close();
   }
 }
@@ -522,10 +518,6 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   /// from them.
   bool sharesQueue = false;
 
-  /// Whether a change to a bridge's queue is written. Off, the connection
-  /// is down and the change is the client's to send again.
-  bool writesQueueOps = true;
-
   /// Called with each change to a bridge's queue as it is written.
   void Function(String bridgeId, Map<String, Object?> op)? onQueueOp;
 
@@ -535,9 +527,6 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
   final Map<String, bool> isTransportConnectedByBridge = <String, bool>{};
   final List<({String bridgeId, bool resetAttempts})> reconnectNowCalls = [];
   bool reconnectNowResult = true;
-
-  /// Optional completers gating [AcpBridgeSession.close] per bridge ID.
-  final Map<String, Completer<void>> closeGates = <String, Completer<void>>{};
 
   /// Number of [bridgeStatus] calls.
   int statusCount = 0;
@@ -651,7 +640,6 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
       lastDeliveredSequence: () => deliveredSequences[bridgeId] ?? 0,
       sharesQueue: () => sharesQueue,
       sendQueueOp: (op) {
-        if (!writesQueueOps) return false;
         queueOps.putIfAbsent(bridgeId, () => []).add(op);
         onQueueOp?.call(bridgeId, op);
         return true;
@@ -671,8 +659,6 @@ class FakeAcpBridgeConnector implements AcpBridgeConnector {
       },
       beginHistoryLoad: beginHistoryLoad,
       onClose: () async {
-        final gate = closeGates[bridgeId];
-        if (gate != null) await gate.future;
         await client.close();
         await states.close();
         await errors.close();

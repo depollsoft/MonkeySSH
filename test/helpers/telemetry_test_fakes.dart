@@ -3,19 +3,15 @@ import 'package:monkeyssh/domain/services/telemetry_service.dart';
 
 /// Recorded analytics event from [FakeTelemetryAnalyticsClient].
 class RecordedTelemetryEvent {
-  /// Creates a recorded analytics event.
   const RecordedTelemetryEvent({required this.name, required this.parameters});
 
-  /// Event name.
   final String name;
 
-  /// Event parameter map.
   final Map<String, Object> parameters;
 }
 
 /// Recorded error from [FakeTelemetryCrashReporter].
 class RecordedTelemetryError {
-  /// Creates a recorded crash-reporter error.
   const RecordedTelemetryError({
     required this.error,
     required this.stackTrace,
@@ -23,13 +19,10 @@ class RecordedTelemetryError {
     required this.keys,
   });
 
-  /// Recorded error object.
   final Object error;
 
-  /// Recorded stack trace.
   final StackTrace stackTrace;
 
-  /// Whether the error was reported as fatal.
   final bool fatal;
 
   /// Snapshot of custom keys set when the error was recorded.
@@ -41,16 +34,13 @@ class RecordedTelemetryError {
 
 /// Recording in-memory [TelemetryAnalyticsClient] for tests.
 class FakeTelemetryAnalyticsClient implements TelemetryAnalyticsClient {
-  /// Logged analytics events in order.
   final List<RecordedTelemetryEvent> events = <RecordedTelemetryEvent>[];
 
-  /// History of [setCollectionEnabled] updates.
   final List<bool> collectionUpdates = <bool>[];
 
   /// Most recent collection state, if updated.
   bool? collectionEnabled;
 
-  /// Number of [resetAnalyticsData] calls.
   int resetCount = 0;
 
   @override
@@ -75,11 +65,9 @@ class FakeTelemetryAnalyticsClient implements TelemetryAnalyticsClient {
 
 /// Recording in-memory [TelemetryCrashReporter] for tests.
 class FakeTelemetryCrashReporter implements TelemetryCrashReporter {
-  /// Errors passed to [recordError].
   final List<RecordedTelemetryError> recordedErrors =
       <RecordedTelemetryError>[];
 
-  /// Flutter errors passed to [recordFlutterError].
   final List<FlutterErrorDetails> recordedFlutterErrors =
       <FlutterErrorDetails>[];
 
@@ -89,7 +77,6 @@ class FakeTelemetryCrashReporter implements TelemetryCrashReporter {
   /// Most recent collection state, if updated.
   bool? collectionEnabled;
 
-  /// Number of [deleteUnsentReports] calls.
   int deleteUnsentReportsCount = 0;
 
   @override

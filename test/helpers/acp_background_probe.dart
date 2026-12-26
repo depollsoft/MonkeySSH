@@ -38,9 +38,7 @@ Map<String, Object?> probeTool(
 List<Map<String, Object?>> probeBackgroundBash({
   String id = 'toolu_bg',
   String taskId = 'bk1',
-  String outputPath = probeOutputPath,
   String command = 'sleep 20; echo done',
-  String? description = 'Sleep 20s then print a marker',
 }) => [
   {
     'sessionUpdate': 'tool_call',
@@ -75,7 +73,7 @@ List<Map<String, Object?>> probeBackgroundBash({
     'toolCallId': id,
     'rawInput': {
       'command': command,
-      'description': ?description,
+      'description': 'Sleep 20s then print a marker',
       'run_in_background': true,
     },
   },
@@ -101,7 +99,7 @@ List<Map<String, Object?>> probeBackgroundBash({
         'terminal_id': id,
         'data':
             'Command running in background with ID: $taskId. Output is '
-            'being written to: $outputPath. You will be notified when it '
+            'being written to: $probeOutputPath. You will be notified when it '
             'completes. To check interim output, use Read on that file path.',
       },
     },
@@ -203,8 +201,6 @@ List<Map<String, Object?>> probeDisplayTerminalExit({String id = 'toolu_bg'}) =>
 List<Map<String, Object?>> probeMonitor({
   String id = 'toolu_mon',
   String taskId = 'mt1',
-  String description = 'probe ticks',
-  int timeoutMs = 60000,
   bool structured = true,
 }) => [
   {
@@ -227,8 +223,8 @@ List<Map<String, Object?>> probeMonitor({
     },
     'toolCallId': id,
     'rawInput': {
-      'description': description,
-      'timeout_ms': timeoutMs,
+      'description': 'probe ticks',
+      'timeout_ms': 60000,
       'command': r'for i in 1 2 3; do echo tick-$i; sleep 6; done',
     },
   },
@@ -239,7 +235,7 @@ List<Map<String, Object?>> probeMonitor({
         'claudeCode': {
           'toolResponse': {
             'taskId': taskId,
-            'timeoutMs': timeoutMs,
+            'timeoutMs': 60000,
             'persistent': false,
           },
           'toolName': 'Monitor',

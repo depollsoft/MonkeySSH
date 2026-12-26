@@ -20,7 +20,6 @@ class FakeGitWorkingTreeService extends GitWorkingTreeService {
   final Map<String, GitLineCounts> untrackedCounts;
   final statusDirectories = <String>[];
   final diffRequests = <String>[];
-  Completer<void>? untrackedGate;
 
   /// When set, [loadDiff] waits for it before answering.
   Completer<void>? diffGate;
@@ -43,10 +42,7 @@ class FakeGitWorkingTreeService extends GitWorkingTreeService {
   Future<Map<String, GitLineCounts>> loadUntrackedCounts(
     String repositoryRoot,
     List<String> paths,
-  ) async {
-    await untrackedGate?.future;
-    return untrackedCounts;
-  }
+  ) async => untrackedCounts;
 
   @override
   Future<GitFileDiff> loadDiff(
