@@ -1378,16 +1378,6 @@ func TestOrchestratorWaitForWindowsSessionExitReturnsClosed(t *testing.T) {
 		t.Fatalf("createWindow: %v", err)
 	}
 
-	// Simulate a home session that stays alive while watching ephemeral-worker.
-	homeServer, homeSocket := startOrchestratorTestServer(t, "home-orch")
-	homeWin, err := homeServer.createWindow(createWindowOptions{
-		name: "controller",
-		args: []string{"/bin/sh", "-c", "sleep 30"},
-	})
-	if err != nil {
-		t.Fatalf("create home window: %v", err)
-	}
-
 	// Close the watched server's socket once its only window closes (mimicking
 	// real MonkeyMux idle shutdown on last-window exit).
 	go func() {
@@ -1414,8 +1404,6 @@ func TestOrchestratorWaitForWindowsSessionExitReturnsClosed(t *testing.T) {
 	if len(res.Windows) != 1 || !res.Windows[0].Matched || res.Windows[0].Reason != "closed" {
 		t.Fatalf("unexpected wait result on session exit: %+v", res)
 	}
-	_ = homeSocket
-	_ = homeWin
 }
 
 func TestOrchestratorWaitForWindowsRespectsTimeoutBudget(t *testing.T) {
@@ -2462,7 +2450,6 @@ func TestOrchestratorNotifyUserBoundedParallelAndDeadline(t *testing.T) {
 func TestOrchestratorReviewFixesPolicyPersistenceQueueOrderAndRestore(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 
-	// Thread 1: set_orchestrator_mcp propagates policy write failure and fails closed.
 	t.Run("policy_write_failure_propagates_and_fails_closed", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("cannot test unwritable directory as root")
@@ -2520,8 +2507,7 @@ func TestOrchestratorReviewFixesPolicyPersistenceQueueOrderAndRestore(t *testing
 		}
 	})
 
-	// Thread 2: queued orchestrator terminal prompts recheck policy before payload
-	// and before delayed submit, while ordinary user input stays unaffected.
+	// Ordinary user input stays unaffected.
 	t.Run("queued_orchestrator_input_rechecks_policy_before_submit", func(t *testing.T) {
 		server, _ := startOrchestratorTestServer(t, "orch-q")
 		if err := server.setOrchestratorMcpEnabled(true); err != nil {
@@ -2590,8 +2576,7 @@ func TestOrchestratorReviewFixesPolicyPersistenceQueueOrderAndRestore(t *testing
 		}
 	})
 
-	// Thread 3: start_acp_bridge applies orchestratorMcp synchronously so a
-	// subsequent set_orchestrator_mcp(false) on the same control connection wins.
+	// A later set_orchestrator_mcp(false) on the same control connection wins.
 	t.Run("start_acp_bridge_applies_policy_synchronously", func(t *testing.T) {
 		server, _ := startOrchestratorTestServer(t, "orch-sync")
 		conn, enc, dec, _, err := dialControlClient("orch-sync")
@@ -2644,8 +2629,7 @@ func TestOrchestratorReviewFixesPolicyPersistenceQueueOrderAndRestore(t *testing
 		}
 	})
 
-	// Thread 7: per-window orchestrator_mcp=false opt-out persists in restore
-	// metadata and survives both standard and ProgramResume restoration.
+	// Both standard and ProgramResume restoration keep it.
 	t.Run("restore_preserves_window_orchestrator_opt_out", func(t *testing.T) {
 		server, _ := startOrchestratorTestServer(t, "orch-rest")
 		off := false
@@ -2745,8 +2729,6 @@ func TestOrchestratorNotifyUserDeduplicatesAfterPreferenceFilter(t *testing.T) {
 }
 
 func TestOrchestratorAcpBridgeLeaseProbePolicyFailAndForkWatchScope(t *testing.T) {
-	// Threads 5 & 6: rejected lease probe must not change policy; failed policy
-	// persistence on attach must fail handshake and fail closed.
 	t.Run("rejected_lease_probe_and_failed_policy_write", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("cannot test unwritable directory as root")
@@ -2861,8 +2843,7 @@ func TestOrchestratorAcpBridgeLeaseProbePolicyFailAndForkWatchScope(t *testing.T
 		}
 	})
 
-	// Thread 8: session-scoped orchestrator watches wake the originating session
-	// after a fork and isolate list/cancel across sessions.
+	// Listing and cancelling stay within one session.
 	t.Run("watch_wakes_originating_session_after_fork", func(t *testing.T) {
 		t.Setenv("SHELL", "/bin/sh")
 		server, sock := startOrchestratorTestServer(t, "orch-fork-watch")
@@ -3040,8 +3021,6 @@ done
 		}
 	})
 
-	// Thread 10 (Go CLI): setHostOrchestratorMcpPolicy updates policy file, live
-	// MonkeyMux servers, and live ACP bridges without requiring an attached workspace.
 	t.Run("set_host_orchestrator_policy_updates_file_server_and_bridge", func(t *testing.T) {
 		t.Setenv("SHELL", "/bin/sh")
 		server, sock := startOrchestratorTestServer(t, "orch-cli-sync")

@@ -641,7 +641,7 @@ func TestVTScreenRenderRoundTrip(t *testing.T) {
 		{"ink main with scrollback", func() *terminalScreen {
 			s := newTerminalScreen(69, 30)
 			for i := 0; i < 80; i++ {
-				s.writeFormatted("\x1b[3%dmstatic transcript line %d\x1b[0m\r\n", i%8, i)
+				s.Write([]byte(fmt.Sprintf("\x1b[3%dmstatic transcript line %d\x1b[0m\r\n", i%8, i)))
 			}
 			for _, frame := range inkLikeFrames(69, 30, false) {
 				s.Write(frame)
@@ -684,16 +684,6 @@ func TestVTScreenRenderRoundTrip(t *testing.T) {
 			vtRoundTrip(t, tc.build())
 		})
 	}
-}
-
-// Write implements io.Writer for test convenience.
-func (s *terminalScreen) WriteString(text string) (int, error) {
-	s.Write([]byte(text))
-	return len(text), nil
-}
-
-func (s *terminalScreen) writeFormatted(format string, args ...any) {
-	s.Write([]byte(fmt.Sprintf(format, args...)))
 }
 
 func TestVTScreenRenderFrameIsSelfContained(t *testing.T) {

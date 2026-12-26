@@ -123,20 +123,6 @@ func ackShared(t *testing.T, bridge *acpBridge, conn net.Conn, token string, seq
 	})
 }
 
-// sharedTestClient returns the attached client of the app process with token.
-func sharedTestClient(t *testing.T, bridge *acpBridge, token string) *acpBridgeClient {
-	t.Helper()
-	bridge.mu.Lock()
-	defer bridge.mu.Unlock()
-	for _, client := range bridge.clients {
-		if client.token == token {
-			return client
-		}
-	}
-	t.Fatalf("no client attached with token %s", token)
-	return nil
-}
-
 func waitForSharedClients(t *testing.T, bridge *acpBridge, want int) {
 	t.Helper()
 	waitUntil(t, time.Second, time.Millisecond, func() bool {
@@ -1152,8 +1138,6 @@ func TestAcpSharedAttachForgetsAPromptTheProviderDidNotGet(t *testing.T) {
 }
 
 const testCommandRequest = `{"jsonrpc":"2.0","id":"term-1","method":"terminal/create","params":{"sessionId":"s","command":"make"}}`
-
-const testSessionCancel = `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}`
 
 const (
 	testForkPrompt = `{"jsonrpc":"2.0","id":"prompt-fork","method":"session/prompt","params":{"sessionId":"fork","prompt":[{"type":"text","text":"in the fork"}]}}`

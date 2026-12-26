@@ -95,16 +95,6 @@ func TestWrapSynchronizedTerminalOutputKeepsReplayClearInsideTransaction(t *test
 	}
 }
 
-// synchronizedTerminalOutputAfterPrefixForTest is the resume write for a
-// reattach replay (prefix) followed by a buffered redraw: both sit inside one
-// 9002 transaction so the replay's clear never paints on its own.
-func synchronizedTerminalOutputAfterPrefixForTest(
-	prefix string,
-	data string,
-) string {
-	return synchronizedTerminalOutputForTest(prefix + data)
-}
-
 func openTestPty(t *testing.T) muxPty {
 	t.Helper()
 	ptmx, tty, err := pty.Open()
@@ -4667,10 +4657,7 @@ func TestSelectWindowUsesForegroundRedrawReplayForAgentWindows(t *testing.T) {
 	server.mu.Unlock()
 	server.resumePausedAttachForwarding("@2", generation)
 
-	want := synchronizedTerminalOutputAfterPrefixForTest(
-		wantReplay,
-		"\x1b[H\x1b[2Jsettled tui screen",
-	)
+	want := synchronizedTerminalOutputForTest(wantReplay + "\x1b[H\x1b[2Jsettled tui screen")
 	waitForRecordedOutput(t, attach, want)
 	if strings.Contains(attach.String(), "stale tui screen") {
 		t.Fatalf("settled foreground replay retained stale TUI history: %q", attach.String())
@@ -6291,10 +6278,7 @@ func TestRedrawResizePreservesPendingReplay(t *testing.T) {
 
 	wantReplay := replayPrefixForTest(window) +
 		replayPostHistorySuffixForTest(true)
-	want := synchronizedTerminalOutputAfterPrefixForTest(
-		wantReplay,
-		"\x1b[H\x1b[2Jsettled redraw",
-	)
+	want := synchronizedTerminalOutputForTest(wantReplay + "\x1b[H\x1b[2Jsettled redraw")
 	waitForRecordedOutput(t, conn, want)
 	if strings.Contains(conn.String(), "stale tui screen") ||
 		strings.Contains(conn.String(), "first redraw") {

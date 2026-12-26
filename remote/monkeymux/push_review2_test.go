@@ -13,8 +13,6 @@ import (
 	"time"
 )
 
-// Regression tests for the round-2 review of PR #965.
-
 const pushTestBridgeID = "0123456789abcdef0123456789abcdef"
 
 func (h *pushTestHarness) presenceReport(t *testing.T, device pushTestDevice, clientID string, report pushControlRequest) {

@@ -12,8 +12,6 @@ import (
 	"time"
 )
 
-// Regression tests for the round-1 review of PR #965.
-
 func (h *pushTestHarness) presenceLocal(t *testing.T, device pushTestDevice, clientID string) {
 	t.Helper()
 	h.presenceReport(t, device, clientID, pushControlRequest{

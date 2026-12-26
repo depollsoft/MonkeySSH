@@ -154,7 +154,6 @@ func runProgramResumeEmitter(args []string) {
 				emit(fmt.Sprintf("pid=%d:time=%d:clear=1", os.Getpid(), time.Now().Unix()), token)
 			}
 			if line == "quit" {
-				record(emitterRecord{Event: "quit"})
 				return
 			}
 		}

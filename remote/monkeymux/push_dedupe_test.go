@@ -31,11 +31,6 @@ func (h *pushTestHarness) releaseHeld() time.Duration {
 	return next
 }
 
-// releaseHeldNoWait releases the held alerts that are due, from inside a post.
-func (h *pushTestHarness) releaseHeldNoWait() {
-	h.server.releaseHeldPushAlertsAt(false)
-}
-
 func TestPushAlertLongAfterAFinishedTurnIsPushed(t *testing.T) {
 	h := newPushTestHarness(t)
 	h.registerEvents(t, newPushTestDevice(t, 1), nil)
@@ -102,8 +97,6 @@ func TestPushAlertAfterTheProgramLeftIsPushed(t *testing.T) {
 	}
 }
 
-// Alerts still held when the server closes were taken in before its end and
-// are sent before close returns, so the process cannot exit first.
 // A turn that finished and then asks for approval rings for the approval: a
 // device that turned approvals off gets that bell rather than have it taken
 // for the finished turn's.
@@ -122,6 +115,8 @@ func TestPushAlertForANewRequestIsNotTakenForTheFinishedTurn(t *testing.T) {
 	}
 }
 
+// Alerts still held when the server closes were taken in before its end and
+// are sent before close returns, so the process cannot exit first.
 func TestPushHeldAlertsAreSentBeforeTheServerCloses(t *testing.T) {
 	h := newPushTestHarness(t)
 	h.registerEvents(t, newPushTestDevice(t, 1), nil)
@@ -337,7 +332,8 @@ func TestPushHeldAlertGivesWayToAStatusStillOnItsWay(t *testing.T) {
 	h.notifier.sleep = func(time.Duration) {
 		// The bell's hold passes while the approval waits to retry.
 		h.clock.now = h.clock.now.Add(pushAlertHold)
-		h.releaseHeldNoWait()
+		// releaseHeld would wait for the post this runs in.
+		h.server.releaseHeldPushAlertsAt(false)
 	}
 	h.writeStatus("@2", "state=blocked:app=claude-code:kind=permission")
 	h.clock.now = h.clock.now.Add(time.Second)

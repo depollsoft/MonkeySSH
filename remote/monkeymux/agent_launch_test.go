@@ -19,8 +19,6 @@ import (
 	"time"
 )
 
-// Pane restore tests launch os.Executable(), which is this test binary. Dispatch
-// the wrapper just as main does instead of recursively running the test suite.
 // programResumeTestEmitter runs the OSC 7577 emitter that the resume tests
 // start in real windows. Only the platforms with those tests set it.
 var programResumeTestEmitter func(args []string)
@@ -36,6 +34,7 @@ func TestMain(m *testing.M) {
 		main()
 		os.Exit(0)
 	}
+	// Pane restore tests launch this binary; without this it would run the suite.
 	if len(os.Args) > 1 && os.Args[1] == "agent-launch" {
 		runAgentLaunchWrapper(os.Args[2:])
 		os.Exit(0)

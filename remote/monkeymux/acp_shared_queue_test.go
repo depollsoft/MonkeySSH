@@ -75,7 +75,8 @@ type testQueueNotice struct {
 }
 
 // attachQueueClient attaches a sharing client that queues in the bridge,
-// with sessions open, and reads its hello and the queue of each session.
+// with sessions open, and reads its hello. The queue of each session follows,
+// for expectQueue to read.
 func attachQueueClient(
 	t *testing.T,
 	bridge *acpBridge,

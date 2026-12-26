@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -49,15 +48,10 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 
 	blockStarted := make(chan struct{})
 	blockCancelled := make(chan struct{})
-	var callsMu sync.Mutex
-	seenTools := []string{}
 
 	done := make(chan error, 1)
 	go func() {
 		done <- runOrchestratorMcpServer(inReader, outWriter, func(ctx context.Context, tool string, args json.RawMessage) orchestratorToolOutcome {
-			callsMu.Lock()
-			seenTools = append(seenTools, tool)
-			callsMu.Unlock()
 			if tool == "wait_for_windows" {
 				close(blockStarted)
 				<-ctx.Done()
