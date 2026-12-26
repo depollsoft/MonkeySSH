@@ -67,6 +67,7 @@ class PreviewController extends Fake
   final requests = <Uri>[];
   JavaScriptMode? mode;
   int reloads = 0;
+  void Function(PlatformWebViewPermissionRequest request)? onPermissionRequest;
 
   @override
   Future<void> setJavaScriptMode(JavaScriptMode mode) async => this.mode = mode;
@@ -75,6 +76,16 @@ class PreviewController extends Fake
   Future<void> loadRequest(LoadRequestParams params) async {
     requests.add(params.uri);
     delegate.finished(params.uri.toString());
+  }
+
+  @override
+  Future<String?> getTitle() async => null;
+
+  @override
+  Future<void> setOnPlatformPermissionRequest(
+    void Function(PlatformWebViewPermissionRequest request) onPermissionRequest,
+  ) async {
+    this.onPermissionRequest = onPermissionRequest;
   }
 
   @override
