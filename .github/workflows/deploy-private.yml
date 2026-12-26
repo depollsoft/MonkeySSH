@@ -55,6 +55,9 @@ on:
 
 concurrency:
   group: deploy-private
+  # Both workflows need this: with the default, a new run of either one cancels
+  # whichever run is waiting, such as a /deploy that nothing starts again.
+  queue: max
   cancel-in-progress: false
 
 permissions:
