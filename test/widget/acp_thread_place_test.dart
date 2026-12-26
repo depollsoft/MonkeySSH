@@ -93,6 +93,29 @@ void main() {
     }
   }
 
+  testWidgets('a chat that has grown at both ends opens where it was left', (
+    tester,
+  ) async {
+    final entries = generatedChat(math.Random(2), turns: 60);
+    int prompt(int turn) =>
+        entries.indexWhere((entry) => entry.id == 'prompt-$turn');
+    place = null;
+    await open(tester, entries.sublist(prompt(20), prompt(40)));
+    final position = controller.position;
+    position.jumpTo((position.minScrollExtent + position.maxScrollExtent) / 2);
+    await tester.pumpAndSettle();
+    final left = chatRowsOnScreen(tester);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    final built = await countRowsBuilt(() => open(tester, entries));
+    final found = chatRowsOnScreen(tester);
+    expect(found.keys, left.keys);
+    for (final MapEntry(key: row, value: top) in left.entries) {
+      expect(found[row], closeTo(top, 0.5), reason: row);
+    }
+    expect(built, lessThan(40));
+  });
+
   testWidgets('a chat left at a row that is gone opens at the newest', (
     tester,
   ) async {
