@@ -738,7 +738,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
     Map<String, String> contentOf(InMemorySftpClient host) =>
         host.files.map((path, content) => MapEntry(path, utf8.decode(content)));
 
-    test('waits for seven round trips per sixteen files', () {
+    test('waits for five round trips per sixteen files', () {
       Duration timeFor({required int width}) {
         final host = emptyHost();
         final sftp = DistantSftpClient(
@@ -758,8 +758,8 @@ void registerPresentationScreensSftpBatchPoolTests() {
         return took;
       }
 
-      expect(timeFor(width: 1), const Duration(milliseconds: 100 * 6 * 100));
-      expect(timeFor(width: 16), const Duration(milliseconds: 100 * 7 * 7));
+      expect(timeFor(width: 1), const Duration(milliseconds: 100 * 5 * 100));
+      expect(timeFor(width: 16), const Duration(milliseconds: 100 * 5 * 7));
     });
 
     test('the last of several files with one name stays', () async {

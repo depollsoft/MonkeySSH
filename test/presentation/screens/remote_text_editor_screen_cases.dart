@@ -845,6 +845,48 @@ void registerPresentationScreensRemoteTextEditorScreenTests() {
         expect(findTooltip('Disable line wrap'), findsOneWidget);
       });
 
+      testWidgets('keeps undo history and place when toggling line wrap', (
+        tester,
+      ) async {
+        final original = List.generate(200, (line) => 'line $line').join('\n');
+        final controller = TextEditingController(text: original);
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData(platform: TargetPlatform.macOS),
+            home: buildRemoteTextEditorScreenForTesting(
+              onSave: (_) async {},
+              fileName: 'notes.txt',
+              controller: controller,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        ScrollController scroll() => tester
+            .widget<EditableText>(find.byType(EditableText))
+            .scrollController!;
+        // The history records at most one step per half second.
+        await tester.pump(const Duration(seconds: 1));
+        await tester.enterText(find.byType(EditableText), '$original\nedited');
+        await tester.pump(const Duration(seconds: 1));
+        scroll().jumpTo(1000);
+        await tester.pumpAndSettle();
+
+        await tester.tap(findTooltip('Enable line wrap'));
+        await tester.pumpAndSettle();
+
+        expect(scroll().offset, 1000);
+        tester
+            .state<UndoHistoryState<TextEditingValue>>(
+              find.byType(UndoHistory<TextEditingValue>),
+            )
+            .undo();
+        await tester.pump();
+        expect(controller.text, original);
+      });
+
       testWidgets('hides zoom buttons on touch-first platforms', (
         tester,
       ) async {

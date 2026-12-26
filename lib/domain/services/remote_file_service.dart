@@ -678,6 +678,55 @@ class RemoteFileService {
     }
   }
 
+  /// Ensures the upload folder [directory] and its [parent] exist, both with
+  /// [mode] when one is given, before anything is written to them.
+  ///
+  /// Folders that exist are checked in one round trip and restricted in
+  /// another. Anything else takes [ensureDirectoryExists] for each in turn.
+  Future<void> ensureUploadDirectories(
+    SftpClient sftp, {
+    required String parent,
+    required String directory,
+    SftpFileMode? mode,
+  }) async {
+    if (await _restrictTogether(sftp, parent, directory, mode)) return;
+    await ensureDirectoryExists(sftp, parent, mode: mode);
+    await ensureDirectoryExists(sftp, directory, mode: mode);
+  }
+
+  /// Restricts [parent] and [directory] together if both are folders, or
+  /// returns false when they must be handled in order.
+  ///
+  /// Whoever else can write to [parent], its owner included, could swap
+  /// [directory] between its check and its restriction. [parent] must
+  /// therefore be private already: then only its owner (or root) can enter
+  /// it, so the check of [directory] succeeds only for a [parent] of our own.
+  Future<bool> _restrictTogether(
+    SftpClient sftp,
+    String parent,
+    String directory,
+    SftpFileMode? mode,
+  ) async {
+    try {
+      final [parentStat, directoryStat] = await Future.wait([
+        sftp.stat(parent),
+        sftp.stat(directory),
+      ]);
+      if (!parentStat.isDirectory || !directoryStat.isDirectory) return false;
+      if (mode == null) return true;
+      const groupAndOther = 0x3F;
+      if (parentStat.mode!.value & groupAndOther != 0) return false;
+      await Future.wait([
+        sftp.setStat(parent, SftpFileAttrs(mode: mode)),
+        sftp.setStat(directory, SftpFileAttrs(mode: mode)),
+      ]);
+      return true;
+    } on SftpStatusError {
+      // A folder is missing, was removed in between, or refuses the change.
+      return false;
+    }
+  }
+
   /// Downloads a remote file to a local path.
   ///
   /// Progress reports bytes written to disk. The caller owns partial-file
@@ -761,12 +810,17 @@ class RemoteFileService {
   /// Servers that refuse to rename over a file have the old one set aside for
   /// a moment, and a connection lost right then leaves it there. Without
   /// [mayMoveAside] the upload fails instead, with the old file untouched.
+  ///
+  /// [expectNew] saves the check for an existing file by trying to create
+  /// [remotePath] first. The result is the same when something is there, but
+  /// takes one more request, so set it only for names the app made up.
   Future<void> uploadStream({
     required SftpClient sftp,
     required String remotePath,
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
     bool mayMoveAside = true,
+    bool expectNew = false,
     void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) => _replaceFile(
@@ -775,15 +829,62 @@ class RemoteFileService {
     stream: stream,
     applyPrivateMode: applyPrivateMode,
     mayMoveAside: mayMoveAside,
+    expectNew: expectNew,
     beforeWrite: beforeWrite,
     onProgress: onProgress,
   );
 
+  /// Writes [stream] to a [file] this upload just created at [path], and
+  /// removes it again if that fails.
+  Future<void> _writeNewFile(
+    SftpClient sftp,
+    SftpFile file,
+    String path,
+    Stream<List<int>> stream,
+    FutureOr<void> Function(int uploadedBytes)? onProgress, {
+    required bool applyPrivateMode,
+    void Function()? beforeWrite,
+  }) async {
+    // Sent on the handle ahead of the content, so that it costs no round trip
+    // of its own. A failed write leaves it unanswered.
+    final restricting = applyPrivateMode ? _restrictOpenFile(file) : null;
+    restricting?.ignore();
+    try {
+      await _writeAndClose(
+        file,
+        stream,
+        onProgress,
+        beforeWrite: beforeWrite,
+        beforeClose: restricting,
+      );
+      if (restricting != null && !await restricting) {
+        await sftp.setStat(path, SftpFileAttrs(mode: remoteUploadFileMode));
+      }
+    } on Object {
+      await _cleanUpQuietly(sftp.remove(path));
+      rethrow;
+    }
+  }
+
+  /// Makes [file] private, or returns false if the server refuses to do that
+  /// on an open file.
+  Future<bool> _restrictOpenFile(SftpFile file) async {
+    try {
+      await file.setStat(SftpFileAttrs(mode: remoteUploadFileMode));
+      return true;
+    } on SftpStatusError {
+      return false;
+    }
+  }
+
+  /// Closes [remoteFile] once [stream] is written and [beforeClose], a request
+  /// already sent on it, is answered.
   Future<void> _writeAndClose(
     SftpFile remoteFile,
     Stream<List<int>> stream,
     FutureOr<void> Function(int uploadedBytes)? onProgress, {
     void Function()? beforeWrite,
+    Future<void>? beforeClose,
   }) async {
     try {
       await _writePipelined(
@@ -792,6 +893,7 @@ class RemoteFileService {
         onProgress,
         beforeWrite: beforeWrite,
       );
+      await beforeClose;
     } on Object catch (error, stackTrace) {
       try {
         final closeFuture = remoteFile.close();
@@ -1053,9 +1155,36 @@ class RemoteFileService {
     Future<void> Function()? beforeReplace,
     bool applyPrivateMode = false,
     bool mayMoveAside = true,
+    bool expectNew = false,
     void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {
+    Future<SftpFile> createFile(String path) => sftp.open(
+      path,
+      mode:
+          SftpFileOpenMode.write |
+          SftpFileOpenMode.create |
+          SftpFileOpenMode.exclusive,
+    );
+    Future<void> writeNewFile(SftpFile file, String path) => _writeNewFile(
+      sftp,
+      file,
+      path,
+      stream,
+      onProgress,
+      applyPrivateMode: applyPrivateMode,
+      beforeWrite: beforeWrite,
+    );
+    if (expectNew) {
+      SftpFile? file;
+      try {
+        file = await createFile(remotePath);
+      } on SftpStatusError {
+        // Servers report an existing entry as a generic failure, so find out
+        // below what is there and what error to give.
+      }
+      if (file != null) return writeNewFile(file, remotePath);
+    }
     var target = remotePath;
     SftpFileAttrs? original;
     try {
@@ -1081,28 +1210,7 @@ class RemoteFileService {
     final isNewFile = original == null;
     if (isNewFile && editorBytes == null) {
       // Exclusive creation protects a file that appears after the stat.
-      final file = await sftp.open(
-        target,
-        mode:
-            SftpFileOpenMode.write |
-            SftpFileOpenMode.create |
-            SftpFileOpenMode.exclusive,
-      );
-      try {
-        await _writeAndClose(
-          file,
-          stream,
-          onProgress,
-          beforeWrite: beforeWrite,
-        );
-        if (applyPrivateMode) {
-          await sftp.setStat(target, SftpFileAttrs(mode: remoteUploadFileMode));
-        }
-      } on Object {
-        await _cleanUpQuietly(sftp.remove(target));
-        rethrow;
-      }
-      return;
+      return writeNewFile(await createFile(target), target);
     }
     Future<void> writeInPlace() async {
       if (editorBytes == null) {
@@ -1496,6 +1604,7 @@ class RemoteFileService {
     required String remotePath,
     required Uint8List bytes,
     bool applyPrivateMode = true,
+    bool expectNew = false,
     void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) => uploadStream(
@@ -1504,6 +1613,7 @@ class RemoteFileService {
     remotePath: remotePath,
     stream: Stream<List<int>>.value(bytes),
     applyPrivateMode: applyPrivateMode,
+    expectNew: expectNew,
     onProgress: onProgress,
   );
 

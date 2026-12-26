@@ -684,6 +684,7 @@ Future<SftpBatchReport> uploadSftpFiles({
         stream: file.readAsByteStream(),
         // Of several files, only one at a time.
         mayMoveAside: !(staged && existed),
+        expectNew: stagedPath != null,
         onProgress: (uploadedBytes) {
           // A file whose last byte is written is kept even when Cancel
           // arrives as it finishes.

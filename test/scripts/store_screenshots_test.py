@@ -661,6 +661,11 @@ class DemoWorkspaceTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
+        # Deleting a run watches for late writes for ten seconds.
+        sleep = time.sleep
+        shorter = patch.object(workspace.time, 'sleep', side_effect=lambda seconds: sleep(min(seconds, 0.05)))
+        shorter.start()
+        self.addCleanup(shorter.stop)
 
     def test_missing_agents_stop_before_anything_starts(self):
         with patch.object(workspace.shutil, 'which', side_effect=lambda name: None if name == 'codex' else name), \

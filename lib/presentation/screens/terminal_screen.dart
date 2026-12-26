@@ -489,6 +489,13 @@ typedef _TerminalPathTapSnapshot = ({
   List<int> rowStarts,
   List<List<int>> columnOffsets,
 });
+
+/// Line snapshots and row ranges shared by the rows of one underline refresh.
+typedef _TerminalPathScan = ({
+  ({String text, List<int> columnOffsets}) Function(int lineIndex)
+  lineSnapshotAt,
+  TerminalPathRowRangeScan rowRanges,
+});
 typedef _TerminalPathSnapshotAnalysis = ({
   List<TerminalPathMatch> detectedPaths,
   NormalizedTerminalPathSnapshot normalizedSnapshot,
@@ -1664,9 +1671,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   bool get _isTerminalOutputFollowPaused =>
-      _terminalOutputPauseTouchPointers.isNotEmpty ||
-      (_isNativeSelectionMode && _readSystemSelectionPlainText() != null) ||
-      _hasActiveSystemSelection;
+      _terminalOutputPauseTouchPointers.isNotEmpty || _hasActiveSystemSelection;
 
   bool get _terminalLiveOutputAutoScrollEnabled =>
       _shouldFollowLiveOutput && !_isTerminalOutputFollowPaused;
@@ -2821,12 +2826,22 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         .whereType<int>()
         .where((pid) => pid > 0)
         .toSet();
+    // The roots only tell automatic forwarding which listeners are the
+    // user's, and window titles and activity change far more often than panes.
+    final queryAllPanes =
+        queryTmuxPanePids &&
+        sessionName != null &&
+        (_host?.autoForwardPorts ?? false);
     unawaited(
-      session.updateAutomaticPortForwardProcessRoots(
-        processRoots ?? const <int>{},
-      ),
+      session.updateAutomaticPortForwardProcessRoots({
+        // A tmux window names only its active pane, so a root missing here may
+        // belong to another pane. Only the query below can tell, and dropping
+        // the root now would restart the port watcher on every window update.
+        if (queryAllPanes) ...session.automaticPortForwardProcessRoots,
+        ...?processRoots,
+      }),
     );
-    if (queryTmuxPanePids && sessionName != null) {
+    if (queryAllPanes) {
       unawaited(
         _syncAllAutomaticPortForwardProcessRoots(
           session,
@@ -2844,9 +2859,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     required int generation,
     String? extraFlags,
   }) async {
-    // The roots only tell automatic forwarding which listeners are the
-    // user's, and window titles and activity change far more often than panes.
-    if (!(_host?.autoForwardPorts ?? false)) return;
     try {
       final panePids = await _tmuxService.listPanePids(
         session,
@@ -4012,6 +4024,9 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         return;
       }
 
+      // Output can push a selection out of the scrollback without a word from
+      // the controller, which would leave the view paused.
+      _syncTerminalLiveOutputAutoScroll();
       final position = _terminalScrollController.position;
       if (shouldFollowTerminalOutput(
         hasScrollClients: true,
@@ -4025,6 +4040,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     });
   }
 
+  bool _hadActiveSelection = false;
+
   void _onSelectionChanged() {
     if (!mounted) {
       return;
@@ -4032,7 +4049,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     final hasActiveSelection = _hasActiveSystemSelection;
     _syncTerminalLiveOutputAutoScroll();
-    setState(() {});
+    // Dragging a selection gets here for every cell it crosses. Outside the
+    // terminal view, which follows the controller itself, nothing on this
+    // screen shows how far a selection reaches.
+    if (!hasActiveSelection || !_hadActiveSelection) {
+      setState(() {});
+    }
+    _hadActiveSelection = hasActiveSelection;
     if (!hasActiveSelection &&
         _shouldFollowLiveOutput &&
         !_isTerminalOutputFollowPaused) {
@@ -15692,13 +15715,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Snippets',
           action: 'snippets',
         ),
-        if (_currentTerminalSelectionText() != null)
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.bookmark_add_outlined,
-            label: 'Create snippet',
-            action: 'create_snippet',
-          ),
+        // Built while the menu is open, so that a selection being dragged is
+        // not searched for text on every change.
+        ListenableBuilder(
+          listenable: _terminalController,
+          builder: (context, _) => _selectionHasText
+              ? _terminalOverflowMenuItem(
+                  context: context,
+                  icon: Icons.bookmark_add_outlined,
+                  label: 'Create snippet',
+                  action: 'create_snippet',
+                )
+              : const SizedBox.shrink(),
+        ),
         _terminalOverflowSubmenuButton(
           context: context,
           isMobile: isMobile,
@@ -17756,9 +17785,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       liveOutputAutoScrollListenable: _liveOutputAutoScrollNotifier,
       useSystemSelection: isMobile || _isNativeSelectionMode,
       systemSelectionContextMenuBuilder: _buildTerminalSelectionContextMenu,
-      onSystemSelectionChanged: _isNativeSelectionMode
-          ? (_) => _onSelectionChanged()
-          : null,
       focusNode: _terminalFocusNode,
       cursorFocusNode: isMobile ? _terminalFocusNode : null,
       theme: terminalTheme.toXtermTheme(),

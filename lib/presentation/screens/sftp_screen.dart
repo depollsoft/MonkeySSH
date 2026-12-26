@@ -77,6 +77,9 @@ const _videoPreviewCacheDirectoryName = 'monkeyssh-sftp-video-preview';
 const _videoPreviewProgressByteInterval = 512 * 1024;
 const _videoPreviewProgressInterval = Duration(milliseconds: 50);
 
+/// A lookup of [path] sent before the browser was ready to use it.
+typedef _EarlyStat = ({String path, Future<SftpFileAttrs> attrs});
+
 enum _LocalFileExport { cancelled, saved, shared }
 
 // Buffer small dart:io read chunks (typically 64 KiB) before crossing the
@@ -351,6 +354,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   final ScrollController _fileListScrollController = ScrollController();
   String _currentPath = '/';
   int _directoryRequest = 0;
+  int _entryTap = 0;
   final _folderRevision = ValueNotifier<int>(0);
   ({String path, Route<Object?> route})? _folderPreview;
   List<SftpName> _files = [];
@@ -602,9 +606,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         return;
       }
       pendingSftp = sftp;
-      final initialPath = await withSftpOperationTimeout(
+      final initialDirectory = withSftpOperationTimeout(
         remoteFileService.resolveInitialDirectory(sftp),
       );
+      final earlyStat = initial ? _statPendingAbsolutePath(sftp) : null;
+      final initialPath = await initialDirectory;
       if (!mounted) {
         return;
       }
@@ -617,7 +623,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       final requestedPath = _pendingInitialPath;
       if (requestedPath != null) {
         _pendingInitialPath = null;
-        await _openRequestedPath(requestedPath);
+        await _openRequestedPath(requestedPath, earlyStat: earlyStat);
         return;
       }
       final request = ++_directoryRequest;
@@ -642,6 +648,22 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
       _handleConnectFailure(e, pendingSftp, session);
     }
+  }
+
+  /// Looks up the pending path without waiting for the home directory, which
+  /// only `~` needs.
+  ///
+  /// Call this after asking for the home directory. OpenSSH up to 10.6 sends
+  /// that answer before it starts on the path, but later versions may hold it
+  /// until the path is looked up, so a hung mount can fail the connection.
+  /// Retry therefore asks one at a time, which names the path that hangs.
+  _EarlyStat? _statPendingAbsolutePath(SftpClient sftp) {
+    final path = normalizeSftpAbsolutePath(_pendingInitialPath);
+    if (path == null || path == '/') {
+      return null;
+    }
+    // Nothing awaits this if the connection fails or the path changes.
+    return (path: path, attrs: sftp.stat(path)..ignore());
   }
 
   Future<SftpClient> _openSftpClient(SshSession session) async {
@@ -817,7 +839,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     });
 
     try {
-      final items = await listSftpDirectoryWithProgressTimeout(_sftp!, path);
+      final items = await listSftpDirectoryWithProgressTimeout(
+        _sftp!,
+        path,
+        stillWanted: () => mounted && request == _directoryRequest,
+      );
       if (!mounted || request != _directoryRequest) {
         return false;
       }
@@ -1055,7 +1081,10 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     };
   }
 
-  Future<bool> _openRequestedPath(String requestedPath) async {
+  Future<bool> _openRequestedPath(
+    String requestedPath, {
+    _EarlyStat? earlyStat,
+  }) async {
     final request = ++_directoryRequest;
     final homeDirectory = await _resolveHomeDirectoryPath();
     if (!mounted || request != _directoryRequest) {
@@ -1073,8 +1102,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       return false;
     }
 
+    final pendingStat = earlyStat?.path == normalizedPath
+        ? earlyStat?.attrs
+        : null;
     if (widget.openInEditor && !_isSelectionMode) {
-      return _openRequestedPathInEditor(normalizedPath, request);
+      return _openRequestedPathInEditor(
+        normalizedPath,
+        request,
+        pendingStat: pendingStat,
+      );
     }
 
     if (normalizedPath == '/') {
@@ -1103,8 +1139,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     late final SftpFileAttrs requestedPathStat;
     try {
-      requestedPathStat = await sftp
-          .stat(normalizedPath)
+      requestedPathStat = await (pendingStat ?? sftp.stat(normalizedPath))
           .timeout(_requestedPathLookupTimeout);
     } on TimeoutException {
       if (!mounted || request != _directoryRequest) {
@@ -1255,8 +1290,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   Future<bool> _openRequestedPathInEditor(
     String normalizedPath,
-    int request,
-  ) async {
+    int request, {
+    Future<SftpFileAttrs>? pendingStat,
+  }) async {
     final sftp = _sftp;
     if (sftp == null) {
       _closeRequestedPathWithError('Could not open "$normalizedPath" in SFTP');
@@ -1279,9 +1315,9 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
     SftpFileAttrs? existingStat;
     try {
-      existingStat = await sftp
-          .stat(normalizedPath)
-          .timeout(_requestedPathLookupTimeout);
+      existingStat = await (pendingStat ?? sftp.stat(normalizedPath)).timeout(
+        _requestedPathLookupTimeout,
+      );
     } on TimeoutException {
       if (!mounted || request != _directoryRequest) {
         return false;
@@ -2247,6 +2283,46 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
 
   void _handleFileTap(SftpName file, {String? directory}) {
     _clearHighlightedFile();
+    _entryTap++;
+    // A batch selection takes the link itself. A file picker can open folders.
+    if (file.attr.isSymbolicLink && (_isSelectionMode || !_selectionActive)) {
+      unawaited(_openSymbolicLink(file, directory: directory ?? _currentPath));
+      return;
+    }
+    _openEntry(file, directory: directory);
+  }
+
+  /// Opens the folder a link points to; any other link opens as a file.
+  ///
+  /// Listings describe the link itself, not what it points to.
+  Future<void> _openSymbolicLink(
+    SftpName link, {
+    required String directory,
+  }) async {
+    final sftp = _sftp;
+    if (sftp == null) return;
+    final request = _directoryRequest;
+    final tap = _entryTap;
+    final path = joinRemotePath(directory, link.filename);
+    var isDirectory = false;
+    try {
+      isDirectory = (await withSftpOperationTimeout(sftp.stat(path)))
+          .isDirectory;
+    } on Object catch (error) {
+      if (error is! Exception && !isExpectedSshOperationError(error)) {
+        rethrow;
+      }
+      // Opening it as a file reports what is wrong with the link.
+    }
+    if (!mounted || request != _directoryRequest || tap != _entryTap) return;
+    if (isDirectory) {
+      await _navigateTo(path);
+    } else {
+      _openEntry(link, directory: directory);
+    }
+  }
+
+  void _openEntry(SftpName file, {String? directory}) {
     if (_selectionActive && !file.attr.isDirectory) {
       _toggleRemoteFileSelection(file);
       return;
@@ -2289,6 +2365,8 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       }
     }
 
+    // A link that is still being looked up must not change the folder now.
+    _entryTap++;
     _clearHighlightedFile();
     final previewKind = resolveSftpPreviewKind(
       isDirectory: file.attr.isDirectory,
@@ -2572,17 +2650,28 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         labelText: 'New name',
         confirmLabel: 'Rename',
         initialValue: file.filename,
+        validator: (name) => validateSftpRename(name, directory: _currentPath),
       ),
     );
 
-    if (newName != null && newName.isNotEmpty && _sftp != null) {
+    final sftp = _sftp;
+    if (newName != null && newName != file.filename && sftp != null) {
       try {
-        await _sftp!.rename(
-          joinRemotePath(_currentPath, file.filename),
-          joinRemotePath(_currentPath, newName),
-        );
+        if (!await _renameWithoutReplacing(sftp, file.filename, newName)) {
+          _showMessage('"$newName" already exists here');
+          return;
+        }
         await _loadDirectory(_currentPath);
         _showMessage('Renamed to "$newName"');
+      } on _SftpRenameStoppedHalfwayException catch (e) {
+        await _loadDirectory(_currentPath);
+        _showSftpFailureSnackBar(
+          message:
+              'Could not finish renaming "${file.filename}". '
+              'It is now called "${e.currentName}".',
+          eventName: 'rename_undo_failed',
+          error: e.cause,
+        );
       } on Object catch (e) {
         if (e is! Exception && !isExpectedSshOperationError(e)) {
           rethrow;
@@ -2594,6 +2683,47 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         );
       }
     }
+  }
+
+  /// Renames an item of the current folder. False when [to] is taken.
+  Future<bool> _renameWithoutReplacing(
+    SftpClient sftp,
+    String from,
+    String to,
+  ) async {
+    final directory = _currentPath;
+    final source = joinRemotePath(directory, from);
+    final target = joinRemotePath(directory, to);
+    final onlyCaseDiffers = from.toLowerCase() == to.toLowerCase();
+    // A host that ignores case finds the item itself under its new spelling, so
+    // the folder's listing has to tell. The rename alone would not do: servers
+    // let it replace a link that points nowhere.
+    final taken = onlyCaseDiffers
+        ? (await sftp.listdir(directory)).any((entry) => entry.filename == to)
+        : await RemoteFileService.exists(sftp, target);
+    if (taken) return false;
+    try {
+      await sftp.renameNoReplace(source, target);
+      return true;
+    } on SftpStatusError {
+      if (!onlyCaseDiffers) rethrow;
+    }
+    // Moved aside, the item no longer takes its own new name.
+    final suffix = math.Random().nextInt(1 << 32).toRadixString(16);
+    final asideName = 'renaming-$suffix';
+    final aside = joinRemotePath(directory, asideName);
+    await sftp.renameNoReplace(source, aside);
+    try {
+      await sftp.renameNoReplace(aside, target);
+    } on Object {
+      try {
+        await sftp.renameNoReplace(aside, source);
+      } on Object catch (error) {
+        throw _SftpRenameStoppedHalfwayException(asideName, error);
+      }
+      rethrow;
+    }
+    return true;
   }
 
   Future<void> _deleteFile(SftpName file) async {
@@ -3862,7 +3992,7 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
         rethrow;
       }
       _showSftpFailureSnackBar(
-        message: 'Could not save changes. Check permissions and try again.',
+        message: 'Could not open file. Check permissions and try again.',
         eventName: 'edit_failed',
         error: e,
       );
@@ -4104,6 +4234,16 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     );
     _showMessage(message);
   }
+}
+
+/// A rename that could be neither finished nor undone.
+class _SftpRenameStoppedHalfwayException implements Exception {
+  const _SftpRenameStoppedHalfwayException(this.currentName, this.cause);
+
+  /// The temporary name the item was left with.
+  final String currentName;
+
+  final Object cause;
 }
 
 class _SftpNameDialog extends StatefulWidget {
