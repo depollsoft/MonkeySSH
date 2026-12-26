@@ -330,86 +330,34 @@ func (p *codexLockedResumeTestPty) foregroundProcessGroup() int {
 
 func TestWatchCodexLockedResumePressesROnceLockReleases(t *testing.T) {
 	t.Parallel()
-	server := newMuxServer("codex-locked-resume")
-	pty := &codexLockedResumeTestPty{}
-	pty.foreground.Store(41)
-	window := &muxWindow{id: "@1", agentTool: "codex", pty: pty, lastActivity: time.Now()}
-	server.windows = []*muxWindow{window}
-	server.activeID = "@1"
-
-	var held atomic.Bool
-	held.Store(true)
-	var heldProbes atomic.Int32
-	lockHeld := func() bool {
-		if held.Load() {
-			heldProbes.Add(1)
-			return true
-		}
-		return false
-	}
-	policy := codexLockedResumePolicy{
-		poll:       5 * time.Millisecond,
-		promptWait: time.Minute,
-		settle:     50 * time.Millisecond,
-		limit:      time.Minute,
-		backoff:    time.Hour, // one press: the success path below needs no retry
-		maxPresses: 4,
-	}
-	done := make(chan struct{})
-	go func() {
-		server.watchCodexLockedResume(window, resumedIn41, lockHeld, policy)
-		close(done)
-	}()
-
-	server.handleWindowOutput("@1", []byte(codexLockedPromptFixture))
-	waitForCodexLockedResume(t, "held lock probes", func() bool { return heldProbes.Load() >= 3 })
-	if got := pty.String(); got != "" {
+	policy := defaultCodexLockedResumeTestPolicy()
+	policy.settle = 50 * time.Millisecond
+	h := startCodexLockedResumeTestWatch(t, "codex-locked-resume", 41, policy, nil, false)
+	waitForCodexLockedResume(t, "held lock probes", func() bool { return h.heldProbes.Load() >= 3 })
+	if got := h.pty.String(); got != "" {
 		t.Fatalf("pressed %q while the lock was held", got)
 	}
 
-	held.Store(false)
-	waitForCodexLockedResume(t, "R press", func() bool { return pty.String() == "r" })
+	h.held.Store(false)
+	waitForCodexLockedResume(t, "R press", func() bool { return h.pty.String() == "r" })
 
 	// Codex resumed: the prompt gives way to the session.
-	server.handleWindowOutput("@1", []byte("\x1b[2J\x1b[H› Ask Codex to do anything"))
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("watcher did not finish after the prompt cleared")
-	}
-	if got := pty.String(); got != "r" {
+	h.server.handleWindowOutput("@1", []byte("\x1b[2J\x1b[H› Ask Codex to do anything"))
+	h.waitDone(t, "watcher did not finish after the prompt cleared")
+	if got := h.pty.String(); got != "r" {
 		t.Fatalf("window input = %q, want one R press", got)
 	}
 }
 
 func TestWatchCodexLockedResumeStopsWithWindow(t *testing.T) {
 	t.Parallel()
-	server := newMuxServer("codex-locked-resume-close")
-	pty := &codexLockedResumeTestPty{}
-	pty.foreground.Store(41)
-	window := &muxWindow{id: "@1", agentTool: "codex", pty: pty, lastActivity: time.Now()}
-	server.windows = []*muxWindow{window}
-	server.activeID = "@1"
-	server.handleWindowOutput("@1", []byte(codexLockedPromptFixture))
-
-	var probes atomic.Int32
-	done := make(chan struct{})
-	go func() {
-		server.watchCodexLockedResume(window, resumedIn41, func() bool { probes.Add(1); return true },
-			codexLockedResumePolicy{poll: 5 * time.Millisecond, promptWait: time.Minute,
-				settle: time.Minute, limit: time.Minute, backoff: time.Second, maxPresses: 4})
-		close(done)
-	}()
-	waitForCodexLockedResume(t, "lock probe", func() bool { return probes.Load() > 0 })
-	server.mu.Lock()
-	window.closed = true
-	server.mu.Unlock()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("watcher outlived its window")
-	}
-	if got := pty.String(); strings.Contains(got, "r") {
+	h := startCodexLockedResumeTestWatch(t, "codex-locked-resume-close", 41, defaultCodexLockedResumeTestPolicy(), nil, false)
+	waitForCodexLockedResume(t, "lock probe", func() bool { return h.heldProbes.Load() > 0 })
+	h.server.mu.Lock()
+	h.window.closed = true
+	h.server.mu.Unlock()
+	h.waitDone(t, "watcher outlived its window")
+	if got := h.pty.String(); strings.Contains(got, "r") {
 		t.Fatalf("pressed %q for a held lock", got)
 	}
 }
@@ -419,34 +367,13 @@ func TestWatchCodexLockedResumeStopsWithWindow(t *testing.T) {
 // not press R into it.
 func TestWatchCodexLockedResumeStopsWhenProgramChanges(t *testing.T) {
 	t.Parallel()
-	server := newMuxServer("codex-locked-resume-switch")
-	pty := &codexLockedResumeTestPty{}
-	pty.foreground.Store(41)
-	window := &muxWindow{id: "@1", agentTool: "codex", pty: pty, lastActivity: time.Now()}
-	server.windows = []*muxWindow{window}
-	server.activeID = "@1"
-	server.handleWindowOutput("@1", []byte(codexLockedPromptFixture))
-
-	var held atomic.Bool
-	held.Store(true)
-	var probes atomic.Int32
-	done := make(chan struct{})
-	go func() {
-		server.watchCodexLockedResume(window, resumedIn41, func() bool { probes.Add(1); return held.Load() },
-			codexLockedResumePolicy{poll: 5 * time.Millisecond, promptWait: time.Minute,
-				settle: time.Minute, limit: time.Minute, backoff: time.Hour, maxPresses: 4})
-		close(done)
-	}()
-	waitForCodexLockedResume(t, "lock probe", func() bool { return probes.Load() > 0 })
-	pty.foreground.Store(42)
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("watcher kept watching the next program")
-	}
-	held.Store(false)
+	h := startCodexLockedResumeTestWatch(t, "codex-locked-resume-switch", 41, defaultCodexLockedResumeTestPolicy(), nil, false)
+	waitForCodexLockedResume(t, "lock probe", func() bool { return h.heldProbes.Load() > 0 })
+	h.pty.foreground.Store(42)
+	h.waitDone(t, "watcher kept watching the next program")
+	h.held.Store(false)
 	time.Sleep(20 * time.Millisecond)
-	if got := pty.String(); got != "" {
+	if got := h.pty.String(); got != "" {
 		t.Fatalf("pressed %q into the next program", got)
 	}
 }

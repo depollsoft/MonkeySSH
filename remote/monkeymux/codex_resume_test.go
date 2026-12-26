@@ -115,3 +115,50 @@ func TestCodexSessionLockProbeDoesNotCreateOrRemoveFiles(t *testing.T) {
 		t.Fatalf("probe modified lock: %q, %v", data, err)
 	}
 }
+
+// A lock the shared app-server would hold must read as held, block the resume
+// gate, and let it through once the lock is dropped.
+func TestCodexSessionGateWaitsForHeldFile(t *testing.T) {
+	for _, customHome := range []bool{false, true} {
+		t.Run(map[bool]string{false: "default-home", true: "custom-home"}[customHome], func(t *testing.T) {
+			home := t.TempDir()
+			setTestHomeDir(t, home)
+			t.Setenv("CODEX_HOME", "")
+			codexHome := filepath.Join(home, ".codex")
+			if customHome {
+				codexHome = filepath.Join(home, "custom")
+				t.Setenv("CODEX_HOME", codexHome)
+			}
+			path := codexSessionLockPath(codexHome, "session-id")
+			if path == "" {
+				t.Fatal("empty lock path")
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			unlock := lockCodexTestSession(t, file)
+			if !codexSessionLockHeld(path) {
+				t.Fatal("held lock reported free")
+			}
+
+			done := make(chan struct{})
+			go func() { waitForCodexSession("session-id"); close(done) }()
+			select {
+			case <-done:
+				t.Fatal("gate passed a held lock")
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			unlock()
+			awaitSignal(t, done, time.Second, "gate did not notice released lock")
+			if codexSessionLockHeld(path) {
+				t.Fatal("released lock reported held")
+			}
+		})
+	}
+}
