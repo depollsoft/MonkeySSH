@@ -483,14 +483,6 @@ class _ExtraKeysToggleKeycap extends StatelessWidget {
 
 const _terminalSftpPathPrefix = 'monkeyssh-sftp-path:';
 
-typedef _TerminalPathTapSnapshot = ({
-  String text,
-  int startRow,
-  List<int> rowStarts,
-  List<List<int>> columnOffsets,
-  bool cutStart,
-  bool cutEnd,
-});
 typedef _TerminalPathSnapshotAnalysis = ({
   List<TerminalPathMatch> detectedPaths,
   NormalizedTerminalPathSnapshot normalizedSnapshot,
@@ -1282,7 +1274,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   /// version of its whole text several times a second.
   static const _maxTerminalPathCacheCharacters = 256 * 1024;
 
-  /// Cache of [_TerminalPathTapSnapshot] objects keyed by the canonical start
+  /// Cache of [TerminalPathTapSnapshot] objects keyed by the canonical start
   /// row of each wrapped-line group and the rows read around it, and validated
   /// against per-row revisions.
   final TerminalScanCache<
@@ -1293,7 +1285,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       int signatureStartRow,
       int signatureEndRow,
       int rowSignature,
-      _TerminalPathTapSnapshot? snapshot,
+      TerminalPathTapSnapshot? snapshot,
     })
   >
   _terminalPathSnapshotCache = TerminalScanCache(

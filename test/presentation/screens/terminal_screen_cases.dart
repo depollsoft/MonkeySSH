@@ -32287,6 +32287,62 @@ void registerTerminalScreenTests({
           expect(targetAt(tester, cellOf(longer, offset: longerEnd)), isNull);
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+        testWidgets('opens no part of a path or link over many lines', (
+          tester,
+        ) async {
+          await pumpScreen(tester);
+          final terminal = session.terminal!;
+          final columns = terminal.viewWidth;
+          final shown = tester
+              .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
+              .renderTerminal
+              .shownRows!;
+          final shownCount = shown.last - shown.first + 1;
+
+          /// Writes [lines] with row [row] at the top of the screen.
+          Future<void> showFrom(int row, List<String> lines) async {
+            terminal
+              ..write('\x1b[2J\x1b[H')
+              ..eraseScrollbackOnly()
+              ..write(lines.join('\r\n'));
+            final missing = row + shownCount - terminal.buffer.height;
+            terminal.write('\r\n' * missing);
+            await _settle(tester);
+          }
+
+          await showFrom(195, [
+            for (var i = 0; i < 63; i++) '',
+            '│ https://example.com/oauth?state=seed00 │',
+            for (var i = 1; i < 100; i++)
+              '│ frag${i.toString().padLeft(3, '0')}abcdef │',
+            for (var i = 100; i < 140; i++) '│ /seg/part │',
+          ]);
+          // Too far from the start of the link to be joined with it.
+          expect(
+            targetAt(tester, const CellOffset(4, 202)),
+            '$_sftpPathTargetPrefix/seg/part',
+          );
+
+          // The start of the first path is read, and that of the second isn't.
+          for (final (rowsPerLine, isRead) in [(4, true), (12, false)]) {
+            final parts = [
+              '/root/base',
+              for (var i = 1; i < 79; i++) '/p$i/q',
+              '/file/end.dart',
+            ];
+            final width = rowsPerLine * columns - 4;
+            final row = 79 * rowsPerLine;
+            await showFrom(row - 3, [
+              for (final part in parts) '│ ${part.padRight(width)} │',
+            ]);
+            expect(terminal.buffer.lines[row].getText(0, 11), '│ /file/end');
+            expect(
+              targetAt(tester, CellOffset(4, row)),
+              isRead ? '$_sftpPathTargetPrefix${parts.join()}' : isNull,
+            );
+          }
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
         testWidgets('gives the command typed at the cursor whole', (
           tester,
         ) async {

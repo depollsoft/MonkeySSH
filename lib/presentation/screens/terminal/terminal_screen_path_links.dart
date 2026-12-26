@@ -193,7 +193,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   }
 
   String? _detectTerminalFilePathInSnapshotAtCell(
-    _TerminalPathTapSnapshot pathSnapshot,
+    TerminalPathTapSnapshot pathSnapshot,
     CellOffset offset,
   ) {
     final row = offset.y.clamp(0, _terminal.buffer.height - 1);
@@ -264,10 +264,11 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
 
   /// Reads the text that a path or link in [row] can span.
   ///
-  /// A soft-wrapped line can be as long as the scrollback, so this reads at
-  /// most [margin] rows and a few more either side of the shown ones. Every
-  /// shown row gets the same range, so they agree on what is in the line.
-  _TerminalPathTapSnapshot? _buildTerminalPathTapSnapshot(
+  /// A soft-wrapped line can be as long as the scrollback, so of the line in
+  /// [row] this reads at most [margin] rows and a few more either side of the
+  /// shown ones. Every shown row gets the same range, so they agree on what is
+  /// in the line. The start of a path over several lines can be further back.
+  TerminalPathTapSnapshot? _buildTerminalPathTapSnapshot(
     int row, {
     int margin = maxTerminalPathContinuationLines,
   }) {
@@ -331,7 +332,12 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
 
     final rowRange = resolveTerminalPathSnapshotRowRange(
       firstRow: scan.first,
-      lineCount: scan.last + 1,
+      firstContextRow: max(
+        0,
+        scan.first - resolveTerminalLineScanRows(buffer.viewWidth),
+      ),
+      lastRow: scan.last,
+      lineCount: buffer.height,
       row: row,
       isWrappedAt: (lineIndex) => buffer.lines[lineIndex].isWrapped,
       lineTextAt: lineTextAt,
@@ -341,41 +347,35 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
     final signatureStartRow = rowRange.signatureStartRow;
     final signatureEndRow = rowRange.signatureEndRow;
 
-    final builder = StringBuffer();
-    final rowStarts = <int>[];
-    final columnOffsets = <List<int>>[];
-    for (var lineIndex = startRow; lineIndex <= endRow; lineIndex++) {
-      rowStarts.add(builder.length);
-      final lineSnapshot = lineSnapshotAt(lineIndex);
-      builder.write(lineSnapshot.text);
-      columnOffsets.add(lineSnapshot.columnOffsets);
-      if (lineIndex < endRow && !buffer.lines[lineIndex + 1].isWrapped) {
-        builder.write('\n');
-      }
-    }
-
-    final snapshot = (
-      text: builder.toString(),
-      startRow: startRow,
-      rowStarts: rowStarts,
-      columnOffsets: columnOffsets,
-      cutStart: startRow == scan.first && startRow > 0,
-      cutEnd: endRow == scan.last && endRow + 1 < buffer.height,
-    );
-    _terminalPathSnapshotCache.add(cacheKey, (
+    final snapshot = buildTerminalPathTapSnapshot(
       startRow: startRow,
       endRow: endRow,
-      signatureStartRow: signatureStartRow,
-      signatureEndRow: signatureEndRow,
-      rowSignature: _terminalPathSnapshotRowSignature(
-        buffer,
-        signatureStartRow,
-        signatureEndRow,
-        startRow,
-        endRow,
+      cutStart: rowRange.cutStart,
+      cutEnd: rowRange.cutEnd,
+      isWrappedAt: (lineIndex) => buffer.lines[lineIndex].isWrapped,
+      lineSnapshotAt: lineSnapshotAt,
+    );
+    _terminalPathSnapshotCache.add(
+      cacheKey,
+      (
+        startRow: startRow,
+        endRow: endRow,
+        signatureStartRow: signatureStartRow,
+        signatureEndRow: signatureEndRow,
+        rowSignature: _terminalPathSnapshotRowSignature(
+          buffer,
+          signatureStartRow,
+          signatureEndRow,
+          startRow,
+          endRow,
+        ),
+        snapshot: snapshot,
       ),
-      snapshot: snapshot,
-    ), size: max(builder.length, columnOffsets.length * buffer.viewWidth));
+      size: max(
+        snapshot.text.length,
+        snapshot.columnOffsets.length * buffer.viewWidth,
+      ),
+    );
     return snapshot;
   }
 
@@ -1029,7 +1029,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   }
 
   _TerminalPathSnapshotAnalysis _analyzeTerminalPathSnapshot(
-    _TerminalPathTapSnapshot pathSnapshot,
+    TerminalPathTapSnapshot pathSnapshot,
   ) {
     final cacheKey = (
       pathSnapshot.text,
@@ -1077,7 +1077,7 @@ extension _TerminalScreenPathLinks on _TerminalScreenState {
   List<({String path, String text, int startColumn, int endColumn})>
   _resolveInteractiveTerminalPathSegmentsInSnapshotRow(
     int row, {
-    required _TerminalPathTapSnapshot pathSnapshot,
+    required TerminalPathTapSnapshot pathSnapshot,
     required _TerminalPathSnapshotAnalysis snapshotAnalysis,
   }) {
     final rowIndex = row - pathSnapshot.startRow;

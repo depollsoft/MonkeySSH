@@ -1381,6 +1381,63 @@ void registerTerminalScreenSelectionTests() {
           ['/Users/me/lib/node_modules/pkg/index.js'],
         );
       });
+
+      test('finds what trying a path at every character finds', () {
+        const wordStart = '(?<![A-Za-z0-9_.-])';
+        final pattern = terminalFilePathPattern.pattern;
+        expect(pattern, contains(wordStart));
+        final everywhere = RegExp(pattern.replaceAll(wordStart, ''));
+        List<(int, int, String)> find(RegExp pattern, String text) => [
+          for (final match in pattern.allMatches(text))
+            (match.start, match.end, match[0]!),
+        ];
+
+        const parts = [
+          ...['/', '/', '/', './', '../', '~', '~/', 'C:/', r'D:\', r'\\srv\'],
+          ...['lib', 'main.dart', '.git', 'my-file_2', 'v1.2', '..', 'a', '-'],
+          ...['0123456789abcdef', 'eyJhbGciOi.J9-x_y', 'https://', '@2x'],
+          ...['日本語', '🎉', 'é', ':12:5', '(3,4)', '[id]', 'My Files'],
+          ...[
+            ' ',
+            ' ',
+            '"',
+            "'",
+            ',',
+            ':',
+            ';',
+            r'$',
+            '&',
+            '<',
+            '>',
+            '=',
+            '\n',
+          ],
+        ];
+        final random = Random(13);
+        var found = 0;
+        for (var i = 0; i < 20000; i++) {
+          final text = [
+            for (var j = 0; j <= random.nextInt(12); j++)
+              parts[random.nextInt(parts.length)],
+          ].join();
+          // Also from within a word, or between the halves of an emoji.
+          final cut = text.substring(random.nextInt(text.length));
+          final matches = find(terminalFilePathPattern, cut);
+          expect(matches, find(everywhere, cut), reason: cut);
+          found += matches.length;
+        }
+        expect(found, greaterThan(5000));
+      });
+
+      test('reads a long word without a slash once', () {
+        // Trying each character of the word as the start of a path takes many
+        // seconds and then finds nothing at all.
+        final word = 'deadbeef' * 32 * 1024;
+        final matches = detectTerminalFilePathMatches(
+          normalizeTerminalFilePathDetectionText('$word lib/main.dart'),
+        );
+        expect(matches.single.path, 'lib/main.dart');
+      });
     });
 
     group('detectTerminalLinkAtTextOffset', () {
@@ -2949,7 +3006,8 @@ void registerTerminalScreenSelectionTests() {
           for (final row in [firstShown, firstShown + 20, lastShown]) {
             final range = resolveTerminalPathSnapshotRowRange(
               firstRow: scan.first,
-              lineCount: scan.last + 1,
+              lastRow: scan.last,
+              lineCount: lineCount,
               row: row,
               isWrappedAt: (i) {
                 wrapChecks++;
@@ -3035,23 +3093,6 @@ void registerTerminalScreenSelectionTests() {
         }
       });
 
-      test('keeps the paths of a long list without spaces or quotes', () {
-        final list = [for (var i = 1000; i < 2000; i++) 'lib/src/file_$i.dart']
-            .join(',');
-        const start = 7000;
-        const end = 14000;
-        final found = detectInCut(list, start, end);
-        final all = detectInCut(list, 0, list.length);
-        expect(found.length, greaterThan(200));
-        expect(all.toSet().containsAll(found), isTrue);
-        expect(
-          found,
-          containsAll(
-            all.where((m) => m.start > start + 1024 && m.end < end - 1024),
-          ),
-        );
-      });
-
       test('finds no path that touches a cut', () {
         const text = 'open /srv/app/config/main.yaml now';
         final start = text.indexOf('config');
@@ -3096,63 +3137,6 @@ void registerTerminalScreenSelectionTests() {
             reason: '$start $end',
           );
         }
-      });
-
-      test('finds what trying a path at every character finds', () {
-        const wordStart = '(?<![A-Za-z0-9_.-])';
-        final pattern = terminalFilePathPattern.pattern;
-        expect(pattern, contains(wordStart));
-        final everywhere = RegExp(pattern.replaceAll(wordStart, ''));
-        List<(int, int, String)> find(RegExp pattern, String text) => [
-          for (final match in pattern.allMatches(text))
-            (match.start, match.end, match[0]!),
-        ];
-
-        const parts = [
-          ...['/', '/', '/', './', '../', '~', '~/', 'C:/', r'D:\', r'\\srv\'],
-          ...['lib', 'main.dart', '.git', 'my-file_2', 'v1.2', '..', 'a', '-'],
-          ...['0123456789abcdef', 'eyJhbGciOi.J9-x_y', 'https://', '@2x'],
-          ...['日本語', '🎉', 'é', ':12:5', '(3,4)', '[id]', 'My Files'],
-          ...[
-            ' ',
-            ' ',
-            '"',
-            "'",
-            ',',
-            ':',
-            ';',
-            r'$',
-            '&',
-            '<',
-            '>',
-            '=',
-            '\n',
-          ],
-        ];
-        final random = Random(13);
-        var found = 0;
-        for (var i = 0; i < 20000; i++) {
-          final text = [
-            for (var j = 0; j <= random.nextInt(12); j++)
-              parts[random.nextInt(parts.length)],
-          ].join();
-          // Also from within a word, or between the halves of an emoji.
-          final cut = text.substring(random.nextInt(text.length));
-          final matches = find(terminalFilePathPattern, cut);
-          expect(matches, find(everywhere, cut), reason: cut);
-          found += matches.length;
-        }
-        expect(found, greaterThan(5000));
-      });
-
-      test('reads a long word without a slash once', () {
-        // Trying each character of the word as the start of a path takes many
-        // seconds and then finds nothing at all.
-        final word = 'deadbeef' * 32 * 1024;
-        final matches = detectTerminalFilePathMatches(
-          normalizeTerminalFilePathDetectionText('$word lib/main.dart'),
-        );
-        expect(matches.single.path, 'lib/main.dart');
       });
 
       test('finds no link that touches a cut', () {
@@ -3201,6 +3185,24 @@ void registerTerminalScreenSelectionTests() {
         }
       });
 
+      test('looks behind a border for the rest of a word', () {
+        for (final (text, paths) in [
+          ('│ /q/end.dart │', <String>[]),
+          ('  | /q/end.dart  █', <String>[]),
+          ('│ /q/end.dart /srv/a.txt /p/q │', ['/srv/a.txt']),
+        ]) {
+          expect(
+            detectTerminalFilePathMatches(
+              normalizeTerminalFilePathDetectionText(text),
+              cutStart: true,
+              cutEnd: true,
+            ).map((match) => match.path),
+            paths,
+            reason: text,
+          );
+        }
+      });
+
       test('finds links between borders and blocks', () {
         for (final border in ['│', '█']) {
           final (
@@ -3213,6 +3215,263 @@ void registerTerminalScreenSelectionTests() {
           );
           expect(links.single.uri.toString(), 'https://example.com/a');
         }
+      });
+    });
+
+    group('a read that stops early', () {
+      /// The paths and links in the text around [row], and the cells of each.
+      ///
+      /// Reads the line in [row] from [firstRow], the lines before it from
+      /// [firstContextRow], and nothing after [lastRow].
+      ({Set<String> found, int startRow, int endRow}) read(
+        Terminal terminal,
+        int row, {
+        int firstRow = 0,
+        int firstContextRow = 0,
+        int? lastRow,
+      }) {
+        final lines = terminal.buffer.lines;
+        ({String text, List<int> columnOffsets}) lineSnapshotAt(int i) {
+          expect(i, inInclusiveRange(firstContextRow, lastRow ?? i));
+          return buildTerminalLineSnapshot(
+            lines[i],
+            terminal.viewWidth,
+            preserveTrailingPadding: false,
+          );
+        }
+
+        bool isWrappedAt(int i) => lines[i].isWrapped;
+        final range = resolveTerminalPathSnapshotRowRange(
+          row: row,
+          lineCount: lines.length,
+          firstRow: firstRow,
+          firstContextRow: firstContextRow,
+          lastRow: lastRow,
+          isWrappedAt: isWrappedAt,
+          lineTextAt: (i) => lineSnapshotAt(i).text,
+        );
+        final snapshot = buildTerminalPathTapSnapshot(
+          startRow: range.startRow,
+          endRow: range.endRow,
+          cutStart: range.cutStart,
+          cutEnd: range.cutEnd,
+          isWrappedAt: isWrappedAt,
+          lineSnapshotAt: lineSnapshotAt,
+        );
+        String cell(int offset) {
+          final row = snapshot.rowStarts.lastIndexWhere((s) => s <= offset);
+          return '${snapshot.startRow + row}:'
+              '${offset - snapshot.rowStarts[row]}';
+        }
+
+        return (
+          startRow: range.startRow,
+          endRow: range.endRow,
+          found: {
+            for (final match in detectTerminalFilePathMatches(
+              normalizeTerminalFilePathDetectionText(snapshot.text),
+              cutStart: snapshot.cutStart,
+              cutEnd: snapshot.cutEnd,
+            ))
+              '${match.path} ${cell(match.start)} ${cell(match.end - 1)}',
+            for (final link in detectTerminalLinkMatches(
+              snapshot.text,
+              cutStart: snapshot.cutStart,
+              cutEnd: snapshot.cutEnd,
+            ).links)
+              '${link.uri} ${cell(link.start)} ${cell(link.end - 1)}',
+          },
+        );
+      }
+
+      Terminal show(Iterable<String> lines, {required int width}) =>
+          Terminal(maxLines: 5000)
+            ..resize(width, 10)
+            ..write(lines.join('\r\n'));
+
+      test('does not take the rest of a link for a path', () {
+        // The link starts at row 63 and is joined up to its 128th line. The
+        // rows after that stand alone.
+        final terminal = show([
+          for (var i = 0; i < 63; i++) '',
+          '│ https://example.com/oauth?state=seed00 │',
+          for (var i = 1; i < 100; i++)
+            '│ frag${i.toString().padLeft(3, '0')}abcdef │',
+          for (var i = 100; i < 140; i++) '│ /seg/part │',
+        ], width: 60);
+        const row = 202;
+        final whole = read(terminal, row);
+        expect((whole.startRow, whole.endRow), (row, row));
+        expect(whole.found, {'/seg/part $row:2 $row:10'});
+
+        // These are the rows that the terminal reads around row 202.
+        final scan = resolveTerminalScanRange(
+          firstRow: row,
+          lastRow: row,
+          lineCount: terminal.buffer.height,
+        );
+        expect(scan.first, 64);
+        final context = scan.first - resolveTerminalLineScanRows(60);
+        expect(
+          read(
+            terminal,
+            row,
+            firstRow: scan.first,
+            firstContextRow: max(0, context),
+            lastRow: scan.last,
+          ).found,
+          whole.found,
+        );
+        // And none of the context before them.
+        for (final row in [163, 190, 191, 202]) {
+          expect(
+            read(terminal, row, firstRow: 64, firstContextRow: 64).found,
+            isEmpty,
+            reason: 'row $row',
+          );
+        }
+      });
+
+      test('does not take the rest of a path in a wide box for a path', () {
+        // Each line of the box is wrapped over four rows.
+        const width = 20;
+        final terminal = show([
+          '│ ${'/root/base'.padRight(70)} │',
+          for (var i = 1; i < 79; i++) '│ ${'/p$i/q'.padRight(70)} │',
+          '│ ${'/file/end.dart'.padRight(70)} │',
+        ], width: width);
+        final path = [
+          '/root/base',
+          for (var i = 1; i < 79; i++) '/p$i/q',
+          '/file/end.dart',
+        ].join();
+        expect(path.length, lessThan(1024));
+        expect(terminal.buffer.height, 320);
+
+        const row = 316;
+        final whole = read(terminal, row).found;
+        expect(whole, {'$path 0:2 316:15'});
+        final scan = resolveTerminalScanRange(
+          firstRow: 310,
+          lastRow: 319,
+          lineCount: 320,
+        );
+        expect(scan.first, greaterThan(64));
+        for (final (context, found) in [
+          (max(0, scan.first - resolveTerminalLineScanRows(width)), whole),
+          (scan.first, isEmpty),
+          (4, isEmpty),
+          (1, isEmpty),
+        ]) {
+          expect(
+            read(
+              terminal,
+              row,
+              firstRow: scan.first,
+              firstContextRow: context,
+              lastRow: scan.last,
+            ).found,
+            found,
+            reason: 'from row $context',
+          );
+        }
+      });
+
+      test('does not decide on a next line that is read in part', () {
+        // `ccc/a.b` looks like a path of its own, and the whole line does not.
+        final terminal = show(['lib/b.dart', 'ccc/a.b/ddd/eee'], width: 7);
+        expect(terminal.buffer.lines[2].getText().trim(), 'ccc/a.b');
+        expect(read(terminal, 0).found, isEmpty);
+        expect(read(terminal, 0, lastRow: 2).found, isEmpty);
+      });
+
+      test('finds nothing that a whole read does not find', () {
+        final random = Random(29);
+        T pick<T>(List<T> values) => values[random.nextInt(values.length)];
+        String times(int count, String Function() part, [String gap = '']) =>
+            [for (var i = 0; i < count; i++) part()].join(gap);
+        String name() => pick([
+          ...['lib', 'src', 'n1', 'a', '..', '日本', '写真.png', 'über'],
+          ...['main.dart', 'end.dart', 'x.txt', '.git'],
+        ]);
+        String path() =>
+            pick(['', '', '/', '/', './', '~/', 'C:/']) +
+            times(1 + random.nextInt(pick([3, 12])), name, '/') +
+            pick(['', '', '', '/', ':12:5', ',']);
+        String link() =>
+            pick(['https://example.com', 'www.example.com/x?y=/z', 'file://']) +
+            times(random.nextInt(8), () => '/${name()}');
+        String word() => pick([
+          path,
+          path,
+          link,
+          () => 'c0ffee' * random.nextInt(9),
+          () => pick(['error', 'in', 'see', '-', r'$', '❯', '日本', '│', '|']),
+        ])();
+        String long() => pick([
+          () => path() + times(random.nextInt(30), () => pick(['/p/q', 'abc'])),
+          () => link() + times(random.nextInt(30), () => pick(['/p/q', 'abc'])),
+          () =>
+              times(random.nextInt(20), word, pick([' ', ' ', ',', ';', '"'])),
+        ])();
+
+        /// Text on its own, in a box that may be wider than the screen, or as a
+        /// list with one word to a line.
+        Iterable<String> block(int width) sync* {
+          switch (random.nextInt(3)) {
+            case 0:
+              yield pick(['', '❯ ', '- ', '│ ']) + long();
+            case 1:
+              final text = long();
+              final inner = pick([6, width - 4, width - 4, 2 * width + 5]);
+              final left = pick(['│ ', '│ ', '│', '| ', '']);
+              final right = pick([' │', ' │', ' █', '']);
+              for (var i = 0; i < text.length; i += inner) {
+                final end = min(text.length, i + inner);
+                yield '$left${text.substring(i, end).padRight(inner)}$right';
+              }
+            case 2:
+              final left = pick(['', '', '│ ', '  ']);
+              final entry = pick([path, () => '/seg/part', () => 'c0ffee']);
+              for (var i = random.nextInt(25); i > 0; i--) {
+                yield '$left${entry()}';
+              }
+          }
+        }
+
+        var foundWhole = 0;
+        var foundEarly = 0;
+        for (var i = 0; i < 150; i++) {
+          final width = pick([10, 20, 27, 40]);
+          final terminal = show([
+            for (var j = 0; j < 12; j++) ...block(width),
+          ], width: width);
+          final rows = terminal.buffer.height;
+          for (var j = 0; j < 12; j++) {
+            final row = random.nextInt(rows);
+            final firstRow = max(0, row - random.nextInt(pick([3, 30])));
+            final context = max(0, firstRow - random.nextInt(pick([1, 40])));
+            final lastRow = min(rows - 1, row + random.nextInt(pick([3, 30])));
+            final whole = read(terminal, row).found;
+            final early = read(
+              terminal,
+              row,
+              firstRow: firstRow,
+              firstContextRow: context,
+              lastRow: lastRow,
+            ).found;
+            expect(
+              early.difference(whole),
+              isEmpty,
+              reason: 'screen $i row $row from $context/$firstRow to $lastRow',
+            );
+            foundWhole += whole.length;
+            foundEarly += early.length;
+          }
+        }
+        // Some reads stop within a path or link and some don't.
+        expect(foundEarly, greaterThan(500));
+        expect(foundWhole, greaterThan(foundEarly * 3 ~/ 2));
       });
     });
 

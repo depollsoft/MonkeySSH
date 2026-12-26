@@ -2742,20 +2742,54 @@ bool _isSingleTokenTerminalContinuationFragment(String lineText) {
   return (groupStartIndex: groupStartIndex, accumulatedText: accumulatedText);
 }
 
+/// Whether [text] shows, without what comes before it, if the next line goes on
+/// with its last word.
+bool _hasCompleteTerminalContinuationContext(String text) {
+  final trimmed = _trimTerminalPathContinuationSuffix(text);
+  final lastWhitespace = trimmed.lastIndexOf(_singleWhitespacePattern);
+  return lastWhitespace > 0 &&
+      _terminalWordCharacterPattern.hasMatch(
+        trimmed.substring(0, lastWhitespace),
+      );
+}
+
+/// Whether the first word of [text], after any border, ends within it.
+bool _hasCompleteFirstTerminalWord(String text) =>
+    _trimTerminalPathContinuationPrefix(text)
+        .contains(_singleWhitespacePattern);
+
+/// The rows of a wrapped file-path or URL group, and the rows it depends on.
+///
+/// `cutStart` and `cutEnd` say that the first or last word may be only a part
+/// of a longer one, because the rest wasn't read.
+typedef TerminalPathSnapshotRowRange = ({
+  int startRow,
+  int endRow,
+  bool cutStart,
+  bool cutEnd,
+  int signatureStartRow,
+  int signatureEndRow,
+});
+
 /// Resolves the contiguous row range of the wrapped file-path or URL group
 /// containing [row], preserving accumulated logical-line context across
 /// multi-row hard wraps.
 ///
-/// Only rows from [firstRow] up to [lineCount] are read. A group that reaches
-/// either limit may go on past it.
-({int startRow, int endRow, int signatureStartRow, int signatureEndRow})
-resolveTerminalPathSnapshotRowRange({
+/// Of the line that holds [row], only rows from [firstRow] are read, and of the
+/// lines before it only those from [firstContextRow]. Nothing is read after
+/// [lastRow]. When that isn't enough to see where the group starts, the result
+/// is the line of [row] alone, with `cutStart`.
+TerminalPathSnapshotRowRange resolveTerminalPathSnapshotRowRange({
   required int lineCount,
   required int row,
   required bool Function(int lineIndex) isWrappedAt,
   required String Function(int lineIndex) lineTextAt,
   int firstRow = 0,
+  int? firstContextRow,
+  int? lastRow,
 }) {
+  final contextRow = min(firstRow, firstContextRow ?? firstRow);
+  final limitRow = min(lineCount - 1, lastRow ?? lineCount - 1);
   var signatureStartRow = row;
   var signatureEndRow = row;
   void recordInspectedRow(int lineIndex) {
@@ -2768,16 +2802,16 @@ resolveTerminalPathSnapshotRowRange({
   }
 
   final softLines = <int, ({int start, int end, String text})>{};
-  ({int start, int end, String text}) softLineAt(int lineIndex) {
+  ({int start, int end, String text}) softLineAt(int lineIndex, int limit) {
     var start = lineIndex;
     recordInspectedRow(start);
-    while (start > firstRow && isWrappedAt(start)) {
+    while (start > limit && isWrappedAt(start)) {
       start--;
       recordInspectedRow(start);
     }
     return softLines.putIfAbsent(start, () {
       var end = lineIndex;
-      while (end + 1 < lineCount) {
+      while (end < limitRow) {
         recordInspectedRow(end + 1);
         if (!isWrappedAt(end + 1)) {
           break;
@@ -2795,30 +2829,53 @@ resolveTerminalPathSnapshotRowRange({
     });
   }
 
-  final currentLine = softLineAt(row);
+  bool startsBefore(({int start, int end, String text}) line) =>
+      line.start > 0 && isWrappedAt(line.start);
+  bool goesOnAfter(({int start, int end, String text}) line) {
+    if (line.end < limitRow || limitRow + 1 >= lineCount) {
+      return false;
+    }
+    recordInspectedRow(limitRow + 1);
+    return isWrappedAt(limitRow + 1);
+  }
+
+  final currentLine = softLineAt(row, firstRow);
   // Candidate logical lines collected bottom-to-top from [currentLine] upward.
   // Walking back through directly-joining lines and single-token continuation
   // fragments first lets a single top-to-bottom pass locate the anchored group
   // in linear time without quadratic chain re-checks.
   final backwardLines = <({int start, int end, String text})>[currentLine];
+  var startIsKnown =
+      !goesOnAfter(currentLine) ||
+      _hasCompleteFirstTerminalWord(currentLine.text);
 
   bool extendBackwardTo(int maxLines) {
-    while (backwardLines.last.start > firstRow) {
+    while (startIsKnown && backwardLines.last.start > 0) {
       final cursor = backwardLines.last;
+      if (startsBefore(cursor)) {
+        startIsKnown = false;
+        return false;
+      }
       if (!_canBeTerminalPathContinuationNextLine(cursor.text)) {
         return false;
       }
       if (backwardLines.length >= maxLines) {
         return true;
       }
+      if (cursor.start <= contextRow) {
+        startIsKnown = false;
+        return false;
+      }
 
-      final previous = softLineAt(cursor.start - 1);
+      final previous = softLineAt(cursor.start - 1, contextRow);
       if (isTerminalPathContinuationAcrossLines(
             previousLineText: previous.text,
             nextLineText: cursor.text,
           ) ||
           (_isSingleTokenTerminalContinuationFragment(previous.text) &&
-              _canBeTerminalPathContinuationNextLine(previous.text))) {
+              _canBeTerminalPathContinuationNextLine(previous.text)) ||
+          (startsBefore(previous) &&
+              !_hasCompleteTerminalContinuationContext(previous.text))) {
         backwardLines.add(previous);
         continue;
       }
@@ -2827,7 +2884,35 @@ resolveTerminalPathSnapshotRowRange({
     return false;
   }
 
+  // The lines before [currentLine] may own its first word, and through that
+  // word also decide whether the next line goes on with the last one.
+  TerminalPathSnapshotRowRange currentLineWithUnreadStart() {
+    var cutEnd = currentLine.end + 1 < lineCount;
+    if (cutEnd && currentLine.end < limitRow) {
+      final nextLine = softLineAt(currentLine.end + 1, contextRow);
+      cutEnd =
+          !_hasCompleteTerminalContinuationContext(currentLine.text) ||
+          (goesOnAfter(nextLine) &&
+              !_hasCompleteFirstTerminalWord(nextLine.text)) ||
+          isTerminalPathContinuationAcrossLines(
+            previousLineText: currentLine.text,
+            nextLineText: nextLine.text,
+          );
+    }
+    return (
+      startRow: currentLine.start,
+      endRow: currentLine.end,
+      cutStart: true,
+      cutEnd: cutEnd,
+      signatureStartRow: signatureStartRow,
+      signatureEndRow: signatureEndRow,
+    );
+  }
+
   final hitBackwardCap = extendBackwardTo(maxTerminalPathContinuationLines);
+  if (!startIsKnown) {
+    return currentLineWithUnreadStart();
+  }
 
   var window = backwardLines.reversed.toList(growable: false);
   var (:groupStartIndex, :accumulatedText) = _resolveTerminalPathWindowGroup(
@@ -2843,6 +2928,9 @@ resolveTerminalPathSnapshotRowRange({
     // an unanchored suffix.
     final extraLinesNeeded = maxTerminalPathContinuationLines - groupStartIndex;
     extendBackwardTo(backwardLines.length + extraLinesNeeded);
+    if (!startIsKnown) {
+      return currentLineWithUnreadStart();
+    }
     if (backwardLines.length > window.length) {
       window = backwardLines.reversed.toList(growable: false);
       (:groupStartIndex, :accumulatedText) = _resolveTerminalPathWindowGroup(
@@ -2852,6 +2940,8 @@ resolveTerminalPathSnapshotRowRange({
         return (
           startRow: currentLine.start,
           endRow: currentLine.end,
+          cutStart: false,
+          cutEnd: goesOnAfter(currentLine),
           signatureStartRow: signatureStartRow,
           signatureEndRow: signatureEndRow,
         );
@@ -2863,9 +2953,20 @@ resolveTerminalPathSnapshotRowRange({
 
   var groupLineCount = window.length - groupStartIndex;
   var endRow = currentLine.end;
-  while (groupLineCount < maxTerminalPathContinuationLines &&
+  var cutEnd = goesOnAfter(currentLine);
+  while (!cutEnd &&
+      groupLineCount < maxTerminalPathContinuationLines &&
       endRow + 1 < lineCount) {
-    final nextLine = softLineAt(endRow + 1);
+    if (endRow == limitRow) {
+      cutEnd = true;
+      break;
+    }
+    final nextLine = softLineAt(endRow + 1, contextRow);
+    final nextLineGoesOn = goesOnAfter(nextLine);
+    if (nextLineGoesOn && !_hasCompleteFirstTerminalWord(nextLine.text)) {
+      cutEnd = true;
+      break;
+    }
     if (!isTerminalPathContinuationAcrossLines(
       previousLineText: accumulatedText,
       nextLineText: nextLine.text,
@@ -2878,13 +2979,61 @@ resolveTerminalPathSnapshotRowRange({
     );
     endRow = nextLine.end;
     groupLineCount++;
+    cutEnd = nextLineGoesOn;
   }
 
   return (
     startRow: startRow,
     endRow: endRow,
+    cutStart: false,
+    cutEnd: cutEnd,
     signatureStartRow: signatureStartRow,
     signatureEndRow: signatureEndRow,
+  );
+}
+
+/// Where each row of some terminal text starts in it, and each cell in its row.
+///
+/// `cutStart` and `cutEnd` say that the first or last word may be only a part
+/// of a longer one.
+typedef TerminalPathTapSnapshot = ({
+  String text,
+  int startRow,
+  List<int> rowStarts,
+  List<List<int>> columnOffsets,
+  bool cutStart,
+  bool cutEnd,
+});
+
+/// Joins rows [startRow] to [endRow] into the text to find paths or links in.
+TerminalPathTapSnapshot buildTerminalPathTapSnapshot({
+  required int startRow,
+  required int endRow,
+  required bool cutStart,
+  required bool cutEnd,
+  required bool Function(int lineIndex) isWrappedAt,
+  required ({String text, List<int> columnOffsets}) Function(int lineIndex)
+  lineSnapshotAt,
+}) {
+  final builder = StringBuffer();
+  final rowStarts = <int>[];
+  final columnOffsets = <List<int>>[];
+  for (var lineIndex = startRow; lineIndex <= endRow; lineIndex++) {
+    rowStarts.add(builder.length);
+    final lineSnapshot = lineSnapshotAt(lineIndex);
+    builder.write(lineSnapshot.text);
+    columnOffsets.add(lineSnapshot.columnOffsets);
+    if (lineIndex < endRow && !isWrappedAt(lineIndex + 1)) {
+      builder.write('\n');
+    }
+  }
+  return (
+    text: builder.toString(),
+    startRow: startRow,
+    rowStarts: rowStarts,
+    columnOffsets: columnOffsets,
+    cutStart: cutStart,
+    cutEnd: cutEnd,
   );
 }
 
@@ -3114,42 +3263,43 @@ NormalizedTerminalPathSnapshot normalizeTerminalFilePathDetectionText(
   );
 }
 
-/// The longest path that macOS opens, and far longer than those people use, so
-/// one that is further than this from a cut does not touch it.
-const _maxTerminalFilePathLength = 1024;
-
-/// Resolves which part of [text] holds only complete paths and links, when a
-/// longer text was cut at its start or its end.
+/// Resolves which part of [text] holds only complete paths, or complete
+/// [links], when its first or last word may be a part of a longer one.
 ///
-/// What touches a cut may be the rest or the beginning of something longer,
-/// and opening that would open something else. Paths and links both end at a
-/// space, quote or angle bracket, and [links] also at a border or block
-/// character. [maxLength] limits how far from the cut a text without those is
-/// given up.
+/// Opening a part of a path would open something else. A border or the padding
+/// inside it doesn't end such a word, since one can go on across it. After that
+/// only a character that no path, or no link, can contain ends it.
 ({int start, int end}) _resolveCompleteTerminalTextRange(
   String text, {
   required bool cutStart,
   required bool cutEnd,
-  int? maxLength,
   bool links = false,
 }) {
   bool isSeparator(int offset) => switch (text.codeUnitAt(offset)) {
-    0x22 || 0x27 || 0x3C || 0x3E => true,
+    0x22 || 0x27 || 0x3C || 0x3E => true, // " ' < >
+    0x23 || 0x24 || 0x26 || 0x3B || 0x7C => !links, // # $ & ; |
     >= 0x2500 && <= 0x259F => links,
     final codeUnit => _isWhitespaceCodePoint(codeUnit),
   };
 
   final length = text.length;
-  final limit = min(length, maxLength ?? length);
   var start = 0;
   if (cutStart) {
-    while (start < limit && !isSeparator(start)) {
+    while (start < length &&
+        _isTerminalPathContinuationDecorationCharacter(text[start])) {
+      start++;
+    }
+    while (start < length && !isSeparator(start)) {
       start++;
     }
   }
   var end = length;
   if (cutEnd) {
-    while (length - end < limit && !isSeparator(end - 1)) {
+    while (end > start &&
+        _isTerminalPathContinuationDecorationCharacter(text[end - 1])) {
+      end--;
+    }
+    while (end > start && !isSeparator(end - 1)) {
       end--;
     }
   }
@@ -3158,8 +3308,8 @@ const _maxTerminalFilePathLength = 1024;
 
 /// Detects path candidates with their original terminal-text ranges.
 ///
-/// [cutStart] and [cutEnd] say that the text goes on before or after what was
-/// read; paths that may go on with it are left out.
+/// [cutStart] and [cutEnd] say that the first or last word may be only a part
+/// of a longer one; paths in it are left out.
 List<TerminalPathMatch> detectTerminalFilePathMatches(
   NormalizedTerminalPathSnapshot normalizedText, {
   bool cutStart = false,
@@ -3170,7 +3320,6 @@ List<TerminalPathMatch> detectTerminalFilePathMatches(
     normalizedText.text,
     cutStart: cutStart,
     cutEnd: cutEnd,
-    maxLength: _maxTerminalFilePathLength,
   );
 
   for (final match in terminalFilePathPattern.allMatches(normalizedText.text)) {
@@ -3376,8 +3525,8 @@ typedef TerminalLinkMatches = ({
 /// decoration between fragments) is rejoined before matching — mirroring the
 /// cross-line reconstruction used for file paths.
 ///
-/// [cutStart] and [cutEnd] say that the text goes on before or after what was
-/// read; links that may go on with it are left out.
+/// [cutStart] and [cutEnd] say that the first or last word may be only a part
+/// of a longer one; links in it are left out.
 TerminalLinkMatches detectTerminalLinkMatches(
   String text, {
   bool cutStart = false,
