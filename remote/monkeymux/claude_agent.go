@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"iter"
 	"os"
 	"path/filepath"
 	"slices"
@@ -209,29 +210,27 @@ func claudeSessionMatchesWorkingDirectory(path string, workingDirectory string) 
 	if projectDir != "" && projectDir == claudeEncodedProjectDirName(workingDirectory) {
 		return true
 	}
-	recorded := claudeRecordedWorkingDirectories(path)
-	for _, dir := range recorded {
+	ranHere := false
+	for dir := range claudeRecordedWorkingDirectories(path) {
 		// The project directory encodes a directory this very session recorded,
 		// so the name is accounted for and names somewhere else: the session
-		// has moved on from workingDirectory.
+		// has moved on from workingDirectory. No other record changes that, so
+		// this ends the read. A record of workingDirectory must not: a later one
+		// can still show the move.
 		if projectDir != "" && claudeEncodedProjectDirName(dir) == projectDir {
 			return false
 		}
+		ranHere = ranHere || normalizedMetadataPath(dir) == workingDirectory
 	}
-	for _, dir := range recorded {
-		if normalizedMetadataPath(dir) == workingDirectory {
-			return true
-		}
-	}
-	return false
+	return ranHere
 }
 
-// claudeRecordedWorkingDirectories returns the distinct `cwd` values a session
+// claudeRecordedWorkingDirectories yields the distinct `cwd` values a session
 // file records, read from its first and last sessionFileScanChunkBytes. A
 // relocated session names its new directory from the move onwards, so the two
 // ends together cover both the directory the session opened in and the one it
 // is using now, however long the transcript in between grew.
-func claudeRecordedWorkingDirectories(path string) []string {
+func claudeRecordedWorkingDirectories(path string) iter.Seq[string] {
 	return jsonStringFieldValuesFromFileEnds(path, "cwd")
 }
 

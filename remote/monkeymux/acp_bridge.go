@@ -4160,11 +4160,11 @@ func (b *acpBridge) handleAttach(
 		// pending-only replay.
 		var wholeSessions, earlierSessions []string
 		if takesTranscript {
-			takes := acpWholeTail
+			tail := acpWholeTail
 			if slices.Contains(hello.Capabilities, acpHistoryPagesCapability) {
-				takes, earlierSessions = b.pagedTailLocked()
+				tail, earlierSessions = b.pagedTailLocked()
 			}
-			primed = b.appendTranscriptTailLocked(primed, takes)
+			primed = b.appendTranscriptTailLocked(primed, tail)
 			primed = b.appendLiveChildrenLocked(primed)
 			wholeSessions = slices.DeleteFunc(b.wholeSessionsLocked(), func(sessionID string) bool {
 				return slices.Contains(earlierSessions, sessionID) || b.hasSpilledLocked(sessionID)

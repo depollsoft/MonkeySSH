@@ -104,7 +104,7 @@ jobs:
   changes:
     name: Detect Changes
     if: github.event_name != 'pull_request' || github.event.label.name == 'ready-for-ci'
-    runs-on: ubicloud-standard-4
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read
@@ -125,8 +125,7 @@ jobs:
       macos_native: ${{ steps.filter.outputs.macos_native }}
       windows_native: ${{ steps.filter.outputs.windows_native }}
       monkeymux_fingerprint: ${{ steps.monkeymux-fingerprint.outputs.value }}
-      monkeymux_cached: ${{ steps.monkeymux-cache.outputs.cache-hit == 'true' }}
-      monkeymux_github_cached: ${{ steps.monkeymux-github-cache.outputs.hit == 'true' }}
+      monkeymux_cached: ${{ steps.monkeymux-cache.outputs.hit == 'true' }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -153,21 +152,12 @@ jobs:
           fingerprint="$(bash scripts/build_monkeymux_assets.sh --print-fingerprint)"
           echo "value=$fingerprint" >> "$GITHUB_OUTPUT"
 
+      # The payload lives in GitHub's Actions cache. Ubicloud runners have their
+      # own cache and take the artifact instead. Fail closed to miss on API
+      # errors so monkeymux-assets runs and uploads an artifact whenever the
+      # cache cannot be confirmed warm.
       - name: Check MonkeyMux cache
         id: monkeymux-cache
-        if: steps.monkeymux-fingerprint.outputs.value != ''
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: assets/monkeymux/
-          key: monkeymux-assets-v1-Linux-${{ steps.monkeymux-fingerprint.outputs.value }}
-          lookup-only: true
-
-      # ubuntu-latest jobs (check, test) read from GitHub's Actions cache, which
-      # is separate from Ubicloud's cache checked above. Fail closed to miss on
-      # API errors so monkeymux-assets runs and uploads an artifact whenever the
-      # GitHub cache cannot be confirmed warm.
-      - name: Check GitHub MonkeyMux cache
-        id: monkeymux-github-cache
         if: steps.monkeymux-fingerprint.outputs.value != ''
         env:
           GH_TOKEN: ${{ github.token }}
@@ -248,15 +238,13 @@ jobs:
           FLUTTER_VERSION: ${{ env.FLUTTER_VERSION }}
         run: python3 scripts/ci_cache_probe.py
 
-  # Generate the ignored helper payload once when missing from either cache
-  # backend (Ubicloud or GitHub) or when a GitHub-hosted consumer (Apple/Windows)
-  # needs the artifact. When already cached on both backends and only Linux jobs
-  # run (most PRs), this job is skipped and downstream jobs restore directly from
-  # their own backend's cache.
+  # Generate the ignored helper payload once when it is missing from GitHub's
+  # cache or when a job that takes the artifact needs it: Apple, Windows, and
+  # the Ubicloud runners of Android, Linux and Go, whose cache is separate. When
+  # it is cached and only the check and test jobs run (most PRs), this job is
+  # skipped and they restore the payload from the cache.
   #
-  # On push to main, this job remains the sole writer of the Ubicloud payload
-  # cache, and warm-linux-flutter mirrors the verified artifact into GitHub's
-  # cache when missing.
+  # On push to main, this job is the sole writer of the payload cache.
   monkeymux-assets:
     name: Build MonkeyMux Assets
     needs: [changes, cache-probe]
@@ -266,15 +254,14 @@ jobs:
       (needs.cache-probe.result == 'success' || needs.cache-probe.result == 'skipped') &&
       (needs.changes.outputs.run_check == 'true' || needs.changes.outputs.go == 'true') &&
       (needs.changes.outputs.monkeymux_cached != 'true' ||
-       needs.changes.outputs.monkeymux_github_cached != 'true' ||
        needs.changes.outputs.go == 'true' ||
+       ((github.event_name == 'merge_group' || github.event_name == 'pull_request') &&
+        (needs.changes.outputs.android == 'true' || needs.changes.outputs.linux == 'true')) ||
        (github.event_name == 'merge_group' && (needs.changes.outputs.ios == 'true' || needs.changes.outputs.macos == 'true' || needs.changes.outputs.windows == 'true')) ||
        (github.event_name == 'pull_request' && (needs.changes.outputs.ios_native == 'true' || needs.changes.outputs.macos_native == 'true' || needs.changes.outputs.windows_native == 'true')) ||
        (github.event_name == 'push' && ((needs.changes.outputs.deps == 'true' && (needs.changes.outputs.ios == 'true' || needs.changes.outputs.macos == 'true' || needs.changes.outputs.windows == 'true')) || needs.cache-probe.outputs.warm_ios == 'true' || needs.cache-probe.outputs.warm_macos == 'true' || needs.cache-probe.outputs.warm_windows_ccache == 'true')))
-    runs-on: ubicloud-standard-4
+    runs-on: ubuntu-latest
     timeout-minutes: 10
-    outputs:
-      cache_valid: ${{ steps.monkeymux-ready.outputs.ready }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -342,23 +329,21 @@ jobs:
           retention-days: 1
 
   # Warm GitHub's Actions cache on push to main for ubuntu-latest Flutter jobs
-  # (check + 16 test shards): seeds flutter-linux, flutter-pub-linux, and
-  # monkeymux-assets-v1-Linux-* when missing so PR and merge_group shards hit
-  # 100% on refs/heads/main without cold SDK downloads or serial asset builds.
+  # (check + 16 test shards): seeds flutter-linux and flutter-pub-linux when
+  # missing so PR and merge_group shards hit 100% on refs/heads/main without
+  # cold SDK downloads.
   warm-linux-flutter:
     name: Warm Linux Flutter Cache
-    needs: [changes, cache-probe, monkeymux-assets]
+    needs: [changes, cache-probe]
     if: >-
       !cancelled() &&
       needs.changes.result == 'success' &&
       (needs.cache-probe.result == 'success' || needs.cache-probe.result == 'skipped') &&
-      (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main' &&
       (needs.changes.outputs.run_check == 'true' || needs.changes.outputs.go == 'true') &&
       ((needs.changes.outputs.deps == 'true' && needs.changes.outputs.linux == 'true') ||
-       needs.cache-probe.outputs.warm_linux_flutter == 'true' ||
-       (needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success'))
+       needs.cache-probe.outputs.warm_linux_flutter == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -367,47 +352,8 @@ jobs:
           persist-credentials: false
 
       - uses: $/.github/actions/flutter-setup
-        if: (needs.changes.outputs.deps == 'true' && needs.changes.outputs.linux == 'true') || needs.cache-probe.outputs.warm_linux_flutter == 'true'
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
-
-      # Double-check GitHub's cache before saving so a transient API miss in
-      # changes's --check-key step never triggers a duplicate-key cache save.
-      - name: Check GitHub MonkeyMux cache before save
-        id: monkeymux-github-cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success'
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: assets/monkeymux/
-          key: monkeymux-assets-v1-Linux-${{ needs.changes.outputs.monkeymux_fingerprint }}
-          lookup-only: true
-
-      - name: Download MonkeyMux assets for GitHub cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success' && steps.monkeymux-github-cache.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: monkeymux-assets
-          path: assets/monkeymux/
-
-      - name: Verify MonkeyMux assets before GitHub cache save
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success' && steps.monkeymux-github-cache.outputs.cache-hit != 'true'
-        env:
-          EXPECTED_FINGERPRINT: ${{ needs.changes.outputs.monkeymux_fingerprint }}
-        run: |
-          set -euo pipefail
-          if [ ! -f assets/monkeymux/.build-inputs.sha256 ] ||
-             [ "$(cat assets/monkeymux/.build-inputs.sha256)" != "$EXPECTED_FINGERPRINT" ]; then
-            echo "::error::Downloaded MonkeyMux asset stamp did not match expected fingerprint."
-            exit 1
-          fi
-          python3 scripts/verify_monkeymux_assets.py assets/monkeymux "$(sh remote/monkeymux/monkeymux-version.sh)"
-
-      - name: Save MonkeyMux assets to GitHub cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.monkeymux_github_cached != 'true' && needs.monkeymux-assets.result == 'success' && steps.monkeymux-github-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: assets/monkeymux/
-          key: ${{ steps.monkeymux-github-cache.outputs.cache-primary-key }}
 
   # Formatting and analyzer checks for Flutter-relevant changes. Tests run in a
   # separate sharded matrix so the largest per-commit step can fan out.
@@ -459,7 +405,7 @@ jobs:
       (needs.changes.outputs.tooling == 'true' ||
        needs.changes.outputs.run_check == 'true') &&
       github.event_name != 'push'
-    runs-on: ubicloud-standard-4
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7.0.1
@@ -769,7 +715,7 @@ jobs:
       - name: Fetch MonkeyMux assets
         uses: $/.github/actions/fetch-monkeymux-assets
         with:
-          source: ${{ runner.os == 'Linux' && needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true' && 'cache' || 'artifact' }}
+          source: artifact
           fingerprint: ${{ needs.changes.outputs.monkeymux_fingerprint }}
 
       - uses: actions/setup-go@v7.1.0
@@ -882,7 +828,7 @@ jobs:
     if: >-
       !cancelled() &&
       needs.changes.result == 'success' &&
-      (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
+      needs.monkeymux-assets.result == 'success' &&
       needs.changes.outputs.android == 'true' &&
       github.event_name != 'push'
     runs-on: ubicloud-standard-8
@@ -938,7 +884,7 @@ jobs:
       - name: Fetch MonkeyMux assets
         uses: $/.github/actions/fetch-monkeymux-assets
         with:
-          source: ${{ (needs.monkeymux-assets.result == 'skipped' || (needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true')) && 'cache' || 'artifact' }}
+          source: artifact
           fingerprint: ${{ needs.changes.outputs.monkeymux_fingerprint }}
 
       - uses: $/.github/actions/flutter-setup
@@ -1121,6 +1067,7 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           sqlite-targets: ios-arm64
+          apple-only-sdk: 'true'
 
       - name: Wait for caches and the Swift test
         wait: [ios-notification-text-test, spm-cache, apple-cache]
@@ -1242,6 +1189,7 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           sqlite-targets: macos-arm64
+          apple-only-sdk: 'true'
 
       - name: Wait for caches
         wait: [spm-cache, apple-cache]
@@ -1537,7 +1485,7 @@ jobs:
     if: >-
       !cancelled() &&
       needs.changes.result == 'success' &&
-      (needs.monkeymux-assets.result == 'success' || needs.monkeymux-assets.result == 'skipped') &&
+      needs.monkeymux-assets.result == 'success' &&
       needs.changes.outputs.linux == 'true' &&
       github.event_name != 'push'
     runs-on: ubicloud-standard-4
@@ -1570,7 +1518,7 @@ jobs:
       - name: Fetch MonkeyMux assets
         uses: $/.github/actions/fetch-monkeymux-assets
         with:
-          source: ${{ (needs.monkeymux-assets.result == 'skipped' || (needs.changes.outputs.monkeymux_cached == 'true' && needs.monkeymux-assets.outputs.cache_valid == 'true')) && 'cache' || 'artifact' }}
+          source: artifact
           fingerprint: ${{ needs.changes.outputs.monkeymux_fingerprint }}
 
       - uses: $/.github/actions/flutter-setup
