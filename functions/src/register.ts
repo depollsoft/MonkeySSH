@@ -72,10 +72,8 @@ export function handleRegisterPushDevice(
     deps.log({ outcome: "malformed" });
     throw new RegisterError("invalid-argument", "Expected an object.");
   }
-  const { fid, token, platform, deviceId, appNotifications } = data as Record<
-    string,
-    unknown
-  >;
+  const { fid, token, platform, deviceId, appNotifications, liveActivityToken } =
+    data as Record<string, unknown>;
   const target = targetOf(fid, token);
   if (target === null) {
     deps.log({ outcome: "malformed" });
@@ -100,12 +98,22 @@ export function handleRegisterPushDevice(
   const resolvedDeviceId = isValidDeviceId(deviceId)
     ? deviceId
     : encodeBase64Url(random(16));
+  // An unusable activity token must never break ordinary registration.
+  // Bound the hex-encoded bytes so the sealed ticket fits the host request.
+  const activity =
+    platform === "ios" &&
+    "fid" in target &&
+    typeof liveActivityToken === "string" &&
+    /^(?:[0-9a-f]{2}){16,192}$/.test(liveActivityToken)
+      ? liveActivityToken
+      : undefined;
   const ticket = sealTicket(keys, {
     target,
     deviceId: resolvedDeviceId,
     issuedAt: deps.nowSeconds(),
     platform: platform as TicketPlatform,
     ...(appNotifications === true ? { appNotifications: true } : {}),
+    liveActivityToken: activity,
   });
   deps.log({
     outcome: "registered",

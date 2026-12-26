@@ -104,3 +104,75 @@ func TestAcpStatusHoldEndsWithoutAnEndedChat(t *testing.T) {
 		})
 	}
 }
+
+// A window watcher stops the bridge as soon as acp wait exits. The attached
+// client reads over a synchronous pipe so the final write cannot finish until
+// this test reads it.
+func TestAcpWaitDrainsFinalOutputBeforeWindowCleanup(t *testing.T) {
+	for _, stalled := range []bool{false, true} {
+		name := "reading"
+		if stalled {
+			name = "stalled"
+		}
+		t.Run(name, func(t *testing.T) {
+			bridge, stop := startTestAcpBridge(t, "read line")
+			defer stop()
+			client, reader := attachTestClient(t, bridge, acpWireMessage{})
+			readTestAcpFrame(t, reader, client) // hello
+
+			ticks := make(chan time.Time)
+			close(ticks)
+			done := make(chan error, 1)
+			go func() {
+				err := waitForAcpBridge(bridge.id, acpWaitStatus(), ticks, io.Discard)
+				bridge.beginStop()
+				done <- err
+			}()
+			waitUntil(t, 5*time.Second, 5*time.Millisecond, func() bool {
+				bridge.mu.Lock()
+				defer bridge.mu.Unlock()
+				return bridge.ended != nil
+			}, func() { t.Fatal("window watcher did not start waiting") })
+
+			const last = `{"jsonrpc":"2.0","method":"last"}`
+			if !bridge.publish("output", []byte(last), "", nil) {
+				t.Fatal("failed to publish final output")
+			}
+			bridge.closeProviderInput()
+			waitUntil(t, 5*time.Second, 5*time.Millisecond, func() bool {
+				bridge.mu.Lock()
+				defer bridge.mu.Unlock()
+				return acpStateEnded(bridge.state)
+			}, func() { t.Fatal("provider did not exit") })
+			select {
+			case err := <-done:
+				t.Fatalf("watcher stopped before the final write: %v", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+			info, err := acpBridgeStatus(bridge.id)
+			if err != nil || info.State != "exited" || !info.DrainingExit {
+				t.Fatalf("status during final write: state=%q draining=%t err=%v", info.State, info.DrainingExit, err)
+			}
+			timeout := 5 * time.Second
+			if !stalled {
+				frame := readTestAcpFrame(t, reader, client)
+				if frame.Type != "output" || string(frame.Data) != last {
+					t.Fatalf("unexpected final output: %+v", frame)
+				}
+				frame = readTestAcpFrame(t, reader, client)
+				if frame.Type != "state" || frame.State != "exited" {
+					t.Fatalf("missing exit: %+v", frame)
+				}
+				timeout = time.Second // A reader must not wait for the drain deadline.
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(timeout):
+				t.Fatal("window cleanup stalled")
+			}
+		})
+	}
+}
