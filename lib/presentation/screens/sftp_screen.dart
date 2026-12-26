@@ -817,7 +817,11 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
     });
 
     try {
-      final items = await listSftpDirectoryWithProgressTimeout(_sftp!, path);
+      final items = await listSftpDirectoryWithProgressTimeout(
+        _sftp!,
+        path,
+        stillWanted: () => mounted && request == _directoryRequest,
+      );
       if (!mounted || request != _directoryRequest) {
         return false;
       }

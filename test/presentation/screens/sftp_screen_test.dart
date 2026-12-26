@@ -41,6 +41,7 @@ import 'package:webview_flutter_platform_interface/webview_flutter_platform_inte
 
 import '../../helpers/mocks.dart';
 import '../../helpers/preview_webview.dart';
+import '../../helpers/sftp_folder_server.dart';
 import '../../helpers/test_fixtures.dart';
 import '../../helpers/tooltip_finder.dart';
 import '../../support/fake_acp_session_manager.dart';
@@ -801,6 +802,32 @@ void main() {
         verify(() => sftp.open('/home/demo/picture.png')).called(1);
       },
     );
+
+    testWidgets('closing the browser stops the listing it was waiting for', (
+      tester,
+    ) async {
+      final sshClient = ClosableMockSshClient();
+      final server = SftpFolderServer(sftpFolder(10000));
+      final session = _sftpSession(sshClient);
+      addTearDown(session.close);
+      when(sshClient.sftp).thenAnswer((_) async => server.sftp);
+
+      await tester.pumpWidget(
+        _buildSftpTestApp(
+          session: session,
+          child: const SftpScreen(hostId: 1, connectionId: 7),
+        ),
+      );
+      for (var i = 0; i < 50 && server.readdirs < 10; i++) {
+        await tester.pump(SftpFolderServer.roundTrip);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 5));
+
+      // The whole folder takes more than a hundred.
+      expect(server.readdirs, lessThan(50));
+      expect(server.closed, hasLength(server.opened));
+    });
 
     testWidgets('cancelling remote file picker returns null', (tester) async {
       final sshClient = ClosableMockSshClient();
