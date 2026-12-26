@@ -463,8 +463,16 @@ class _MarkdownHost {
       opened.add(path);
       return remote;
     });
-    when(() => remote.readBytes(length: any(named: 'length')))
-        .thenAnswer((_) async => data);
+    when(
+      () => remote.readBytes(
+        length: any(named: 'length'),
+        offset: any(named: 'offset'),
+      ),
+    ).thenAnswer((call) async {
+      final offset = call.namedArguments[#offset] as int? ?? 0;
+      final length = call.namedArguments[#length] as int? ?? data.length;
+      return Uint8List.fromList(data.skip(offset).take(length).toList());
+    });
     when(remote.stat).thenAnswer((_) async => _fileAttrs(size: data.length));
     when(remote.close).thenAnswer((_) async {});
     when(() => sftp.stat(path))
