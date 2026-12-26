@@ -1972,18 +1972,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
       if (!_isConnectingSession) {
         return const BrandListSkeleton();
       }
-      final isCancelling =
-          ref.watch(connectionAttemptProvider(widget.hostId))?.isCancelling ??
-          false;
       return Column(
         children: [
           const Expanded(child: BrandListSkeleton()),
           Padding(
             padding: const EdgeInsets.only(bottom: 12),
             child: TextButton.icon(
-              onPressed: isCancelling ? null : _cancelConnectionAttempt,
+              onPressed: _cancelConnectionAttempt,
               icon: const Icon(Icons.close),
-              label: Text(isCancelling ? 'Cancelling…' : 'Cancel connection'),
+              label: const Text('Cancel connection'),
             ),
           ),
         ],

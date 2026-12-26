@@ -100,7 +100,6 @@ class _Sessions extends TestActiveSessionsNotifier {
     );
   }
 
-  int hostCancellations = 0;
   int forwardingReleases = 0;
   final disconnected = <int>[];
   _Terminal? nextConnection;
@@ -110,12 +109,6 @@ class _Sessions extends TestActiveSessionsNotifier {
   SshSession? getSession(int id) => nextConnection?.connectionId == id
       ? nextConnection
       : super.getSession(id);
-
-  @override
-  bool cancelConnectionAttempt(int hostId) {
-    hostCancellations++;
-    return true;
-  }
 
   @override
   Future<void> releaseAutomaticForwardingHold(int hostId) async {
@@ -963,7 +956,6 @@ void main() {
     await tester.tap(find.text('Cancel'));
     sessions.probe!.complete();
     await tester.pumpAndSettle();
-    expect(sessions.hostCancellations, 0);
     expect(sessions.disconnected, isEmpty);
     expect(find.byType(TerminalScreen), findsNothing);
   });

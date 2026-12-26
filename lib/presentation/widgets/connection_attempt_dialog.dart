@@ -103,7 +103,7 @@ Future<SshConnectionResult> connectToHostWithProgressDialog(
       );
     }
     if (error is SshConnectionCancelledException ||
-        (expectedFailure && (progress()?.cancelRequested ?? false))) {
+        (expectedFailure && (progress()?.cancelled ?? false))) {
       result = const SshConnectionResult.userCancelled();
     } else {
       const message =
@@ -164,8 +164,6 @@ class _ConnectionAttemptDialog extends ConsumerWidget {
     final statusMessage = attempt?.latestMessage ?? 'Preparing connection…';
     final canClose = connectionState == SshConnectionState.error;
     final wasCancelled = attempt?.cancelled ?? false;
-    final isCancelling = attempt?.isCancelling ?? false;
-    final canCancel = !canClose && !isCancelling;
     void cancel() {
       token.cancel();
       if (ModalRoute.isCurrentOf(context) == true) {
@@ -175,7 +173,6 @@ class _ConnectionAttemptDialog extends ConsumerWidget {
 
     final title = switch (true) {
       _ when wasCancelled => 'Connection cancelled',
-      _ when isCancelling => 'Cancelling connection',
       _ when canClose => 'Connection failed',
       _ => 'Connecting to ${host.label}',
     };
@@ -183,7 +180,7 @@ class _ConnectionAttemptDialog extends ConsumerWidget {
     return PopScope(
       canPop: canClose,
       onPopInvokedWithResult: (didPop, _) {
-        if (didPop || !canCancel) {
+        if (didPop || canClose) {
           return;
         }
         cancel();
@@ -269,10 +266,7 @@ class _ConnectionAttemptDialog extends ConsumerWidget {
               child: const Text('Close'),
             )
           else
-            TextButton(
-              onPressed: canCancel ? cancel : null,
-              child: Text(isCancelling ? 'Cancelling…' : 'Cancel'),
-            ),
+            TextButton(onPressed: cancel, child: const Text('Cancel')),
         ],
       ),
     );

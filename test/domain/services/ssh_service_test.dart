@@ -6294,7 +6294,7 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       );
     });
 
-    test('cancelConnectionAttempt aborts an in-flight connect', () async {
+    test('cancelling the token aborts an in-flight connect', () async {
       final cancellableService = _CancellableConnectSshService();
       final hostRepository = MockHostRepository();
       when(() => hostRepository.getById(any())).thenAnswer((_) async => null);
@@ -6310,20 +6310,23 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       addTearDown(localContainer.dispose);
       final notifier = localContainer.read(activeSessionsProvider.notifier);
 
-      final pending = notifier.connect(42, forceNew: true);
+      final token = SshConnectionCancellationToken();
+      final pending = notifier.connect(
+        42,
+        cancellationToken: token,
+        forceNew: true,
+      );
       await cancellableService.connectStarted.future;
 
-      expect(notifier.cancelConnectionAttempt(42), isTrue);
-      expect(notifier.getConnectionAttempt(42)?.cancelRequested, isTrue);
-      expect(notifier.getConnectionAttempt(42)?.isCancelling, isTrue);
+      expect(notifier.getConnectionAttempt(42)?.isInProgress, isTrue);
+      token.cancel();
 
       final result = await pending;
 
       expect(result.cancelled, isTrue);
       expect(result.success, isFalse);
       expect(notifier.getConnectionAttempt(42)?.cancelled, isTrue);
-      expect(notifier.getConnectionAttempt(42)?.isCancelling, isFalse);
-      expect(cancellableService.receivedToken?.isCancelled, isTrue);
+      expect(cancellableService.receivedToken, same(token));
     });
 
     for (final demo in [false, true]) {
@@ -6412,54 +6415,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(notifier.getConnectionAttempt(42), same(progress));
       expect(progress?.isInProgress, isTrue);
       expect(service.receivedTokens.last.isCancelled, isFalse);
-      expect(notifier.cancelConnectionAttempt(42), isTrue);
+      service.receivedTokens.last.cancel();
       expect((await second).cancelled, isTrue);
     });
-
-    test('cancelConnectionAttempt is a no-op without an attempt', () async {
-      final notifier = container.read(activeSessionsProvider.notifier);
-
-      expect(notifier.cancelConnectionAttempt(99), isFalse);
-      expect(notifier.getConnectionAttempt(99), isNull);
-    });
-
-    test(
-      'cancelConnectionAttempt aborts every concurrent same-host attempt',
-      () async {
-        final cancellableService = _CancellableConnectSshService(
-          expectedAttempts: 2,
-        );
-        final hostRepository = MockHostRepository();
-        when(() => hostRepository.getById(any())).thenAnswer((_) async => null);
-        final localContainer = ProviderContainer(
-          overrides: [
-            sshServiceProvider.overrideWithValue(cancellableService),
-            hostRepositoryProvider.overrideWithValue(hostRepository),
-            portForwardRepositoryProvider.overrideWithValue(
-              _emptyPortForwardRepository(),
-            ),
-          ],
-        );
-        addTearDown(localContainer.dispose);
-        final notifier = localContainer.read(activeSessionsProvider.notifier);
-
-        final first = notifier.connect(42, forceNew: true);
-        final second = notifier.connect(42, forceNew: true);
-        await cancellableService.allAttemptsStarted.future;
-
-        expect(cancellableService.receivedTokens, hasLength(2));
-        expect(notifier.cancelConnectionAttempt(42), isTrue);
-
-        final results = await Future.wait([first, second]);
-
-        expect(results.every((result) => result.cancelled), isTrue);
-        expect(
-          cancellableService.receivedTokens.every((token) => token.isCancelled),
-          isTrue,
-          reason: 'both concurrent attempts must observe cancellation',
-        );
-      },
-    );
 
     test('honors cancellation that races a reused connection', () async {
       final localSshService = _FakeActiveSessionsSshService();
@@ -6482,8 +6440,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
       // A reusing attempt cancelled before it settles must not hand back the
       // live session, but must also leave that shared session connected.
-      final reusing = notifier.connect(42);
-      notifier.cancelConnectionAttempt(42);
+      final token = SshConnectionCancellationToken();
+      final reusing = notifier.connect(42, cancellationToken: token);
+      token.cancel();
       final result = await reusing;
 
       expect(result.cancelled, isTrue);

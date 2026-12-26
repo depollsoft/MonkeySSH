@@ -15698,7 +15698,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   Widget build(BuildContext context) {
     // Keep the mux bar and shortcuts out of reach until selection succeeds.
     if (_continuationTarget != null) {
-      return Scaffold(body: SafeArea(child: _connectionProgress(false)));
+      return Scaffold(body: SafeArea(child: _connectionProgress()));
     }
     return AppShortcutScope(
       handlers: _appShortcutHandlers(
@@ -17378,10 +17378,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     ],
   );
 
-  Widget _connectionProgress(
-    bool isCancellingConnection, {
-    bool resolvingWindow = false,
-  }) {
+  Widget _connectionProgress({bool resolvingWindow = false}) {
     final theme = Theme.of(context);
     return SafeArea(
       top: false,
@@ -17395,9 +17392,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ValueListenableBuilder<bool>(
               valueListenable: _creatingWorktree,
               builder: (context, creatingWorktree, _) => Text(
-                isCancellingConnection
-                    ? 'cancelling…'
-                    : creatingWorktree
+                creatingWorktree
                     ? AgentWorktreeCreatingIndicator.label
                     : _continuationTarget != null
                     ? 'resuming…'
@@ -17409,9 +17404,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
             ),
             const SizedBox(height: 16),
             TextButton.icon(
-              onPressed: isCancellingConnection || resolvingWindow
-                  ? null
-                  : _cancelConnectionAttempt,
+              onPressed: resolvingWindow ? null : _cancelConnectionAttempt,
               icon: const Icon(Icons.close),
               label: const Text('Cancel'),
             ),
@@ -17454,11 +17447,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
         hasOverlayMessage: overlayMessage != null,
         isMobile: isMobile,
       );
-      final isCancellingConnection = connectionAttempt?.isCancelling ?? false;
-      return _connectionProgress(
-        isCancellingConnection,
-        resolvingWindow: resolvingWindow,
-      );
+      return _connectionProgress(resolvingWindow: resolvingWindow);
     }
 
     if (overlayMessage != null && _connectionId == null) {
