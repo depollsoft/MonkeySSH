@@ -181,6 +181,12 @@ class AssessTest(unittest.TestCase):
         gate = dict(check('CI', hour=3), databaseId=4)
         self.assertEqual(self.assert_next(pull(checks=[fresh, old, failed_gate, gate]), False, 'CI passed').code, 0)
 
+    def test_queued_detect_changes_supersedes_old_failure_without_a_start_time(self):
+        fresh = dict(check('Detect Changes', 'QUEUED', None), startedAt=None, databaseId=4)
+        checks = [check('Detect Changes'), check('Tests', conclusion='FAILURE'),
+                  check('CI', conclusion='FAILURE'), fresh]
+        self.assert_next(pull(checks=checks), True, 'CI is running')
+
     def test_label_cleanup_does_not_fail_ci(self):
         label = check('Clear ready-for-ci label', conclusion='FAILURE')
         self.assert_next(pull(checks=[*passed(), label]), False, 'CI passed')

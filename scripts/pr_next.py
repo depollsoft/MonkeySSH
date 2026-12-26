@@ -148,6 +148,11 @@ def current_run(pr: dict) -> list[dict]:
         first = by_name.get('Detect Changes')
         if first and first['conclusion'] == 'SKIPPED':
             continue
+        if first and first['status'] != 'COMPLETED':
+            # Every other gating job depends on Detect Changes. Anything
+            # displayed alongside it at this point is from the old attempt.
+            real.append([first])
+            continue
         jobs = list(by_name.values())
         if first:
             jobs = [j for j in jobs if j['status'] != 'COMPLETED' or not j['startedAt'] or j['startedAt'] >= last_start([first])]
