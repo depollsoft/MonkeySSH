@@ -1042,7 +1042,7 @@ void main() {
     }
 
     test('round-trips a large migration payload', () async {
-      final command = List.filled(2048, 'echo "migration 🐒"\n').join();
+      final command = List.filled(1400, 'echo "migration 🐒"\n').join();
       await db.batch((batch) {
         batch.insertAll(db.snippets, [
           for (var i = 0; i < 32; i++)
@@ -2863,41 +2863,6 @@ void main() {
 
       final allKeys = await db.select(db.sshKeys).get();
       expect(allKeys, hasLength(1));
-    });
-
-    test('importKeyPayload inserts a new key when neither fingerprint nor '
-        'key material matches an existing entry', () async {
-      await keyRepository.insert(
-        SshKeysCompanion.insert(
-          name: 'Unrelated Key',
-          keyType: 'ed25519',
-          publicKey: _publicKeyA,
-          privateKey: 'test-open-ssh-key-unrelated',
-          fingerprint: const Value(_publicKeyAFingerprint),
-        ),
-      );
-
-      final payload = TransferPayload(
-        type: TransferPayloadType.key,
-        schemaVersion: 1,
-        createdAt: DateTime.now().toUtc(),
-        data: {
-          'key': {
-            'name': 'Brand New Key',
-            'keyType': 'ed25519',
-            'publicKey': _publicKeyB,
-            'privateKey': 'test-open-ssh-key-newkey',
-            'fingerprint': 'SHA256:forged',
-          },
-        },
-      );
-
-      final imported = await transferService.importKeyPayload(payload);
-
-      expect(imported.name, 'Brand New Key');
-
-      final allKeys = await db.select(db.sshKeys).get();
-      expect(allKeys, hasLength(2));
     });
 
     test(

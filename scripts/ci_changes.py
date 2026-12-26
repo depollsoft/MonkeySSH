@@ -228,6 +228,8 @@ def classify(paths):
             or path.endswith('.dart')
             or path in {
                 'analysis_options.yaml',
+                'scripts/ci_install_zsh.sh',
+                'scripts/ci_test_kernel.py',
                 'scripts/ci_test_shard.py',
                 'scripts/ci_test_timings.json',
                 '.github/actions/fetch-monkeymux-assets/action.yml',

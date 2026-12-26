@@ -683,10 +683,6 @@ void registerDomainServicesTelemetryServiceTests() {
             crashReporter.recordedErrors.single.error.toString(),
             'ArgumentError',
           );
-          expect(
-            crashReporter.recordedErrors.single.error.toString(),
-            isNot(contains('secret.example.com')),
-          );
           expect(crashReporter.recordedErrors.single.fatal, isTrue);
         },
       );

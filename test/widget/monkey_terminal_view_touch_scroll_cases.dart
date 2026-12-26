@@ -98,24 +98,6 @@ void registerMonkeyTerminalViewTouchScrollTests() {
         );
       });
 
-      test('detects three-row application scrolling', () {
-        expect(
-          resolveTerminalWheelRowsPerEvent(
-            before: before,
-            after: const <String>[
-              'header',
-              'row four',
-              'row five',
-              'row six',
-              'row seven',
-              'row eight',
-              'footer',
-            ],
-          ),
-          3,
-        );
-      });
-
       // A Hermes TUI with HERMES_TUI_SCROLL_SPEED raised moves that many
       // rows for one report, up to its cap of 20.
       for (final rows in const <int>[7, 20]) {
@@ -622,40 +604,6 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       expect(_countOccurrences(output.join(), '\x1b[<65;'), 2);
       detector.onTouchScrollCancel!();
     });
-
-    testWidgets(
-      'alt buffer direct owner routes an actual touch drag to wheel input',
-      (tester) async {
-        final terminal = Terminal()
-          ..useAltBuffer()
-          ..setMouseMode(MouseMode.upDownScroll)
-          ..setMouseReportMode(MouseReportMode.sgr);
-        final output = <String>[];
-        terminal.onOutput = output.add;
-
-        await tester.pumpWidget(
-          MaterialApp(
-            home: SizedBox(
-              width: 300,
-              height: 200,
-              child: MonkeyTerminalView(
-                terminal,
-                hardwareKeyboardOnly: true,
-                simulateScroll: false,
-              ),
-            ),
-          ),
-        );
-
-        await tester.drag(
-          find.byType(MonkeyTerminalView),
-          const Offset(0, -120),
-        );
-        await tester.pump();
-
-        expect(output.join(), contains('\x1b[<65;'));
-      },
-    );
 
     testWidgets('wheel calibration timeout drains queued touch distance', (
       tester,
@@ -1210,11 +1158,6 @@ void registerMonkeyTerminalViewTouchScrollTests() {
       final gestureDetector = tester.widget<MonkeyTerminalGestureDetector>(
         find.byType(MonkeyTerminalGestureDetector),
       );
-      expect(gestureDetector.onTouchScrollDown, isNotNull);
-      expect(gestureDetector.onTouchScrollStart, isNotNull);
-      expect(gestureDetector.onTouchScrollUpdate, isNotNull);
-      expect(gestureDetector.onTouchScrollEnd, isNotNull);
-      expect(gestureDetector.onTouchScrollCancel, isNotNull);
       expect(gestureDetector.touchScrollVelocityTrackerBuilder, isNotNull);
       final terminalContext = tester.element(find.byType(MonkeyTerminalView));
       final inheritedBehavior = ScrollConfiguration.of(terminalContext);

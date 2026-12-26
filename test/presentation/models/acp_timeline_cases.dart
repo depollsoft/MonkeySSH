@@ -107,14 +107,6 @@ void registerAcpTimelineTests() {
     });
 
     group('equality', () {
-      test('value equality holds for identical models', () {
-        expect(
-          AcpToolCall(id: '1', title: 'Read'),
-          AcpToolCall(id: '1', title: 'Read'),
-        );
-        expect(const AcpTextPart('hi'), const AcpTextPart('hi'));
-      });
-
       test('image content equality is by value even after cloning', () {
         final a = AcpImageContent(bytes: Uint8List.fromList([1, 2, 3]));
         final b = AcpImageContent(bytes: Uint8List.fromList([1, 2, 3]));

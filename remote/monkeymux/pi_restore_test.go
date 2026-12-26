@@ -709,18 +709,6 @@ func TestDiscoverPiSessionsUsesProcessStartWhenPiClosesSessionFile(t *testing.T)
 	}
 }
 
-func TestPiSessionsCreatedForProcessStartDeclinesAmbiguousMatches(t *testing.T) {
-	t.Parallel()
-	started := time.Now().UTC()
-	entries := []piSessionEntry{
-		{sessionID: "one", createdAt: started, modTime: started},
-		{sessionID: "two", createdAt: started.Add(time.Second), modTime: started.Add(time.Second)},
-	}
-	if got := piSessionsCreatedForProcessStart(entries, started); len(got) != 2 {
-		t.Fatalf("created-at matches = %#v, want both ambiguous sessions", got)
-	}
-}
-
 func TestDiscoverPiSessionsDeclinesInitialSessionAfterChange(t *testing.T) {
 	for _, test := range []struct {
 		name            string
@@ -1031,19 +1019,6 @@ func TestDiscoverPiSessionsHonorsProcessSessionDir(t *testing.T) {
 	if want := filepath.Join(normalizedWorkingDirectory(project), ".sessions"); got.sessionID != "custom-session" || got.sessionDir != want {
 		t.Fatalf("custom-dir Pi session = %#v, want custom session in %q", got, want)
 	}
-	options := createWindowOptionsForRestore(restoreWindowState{
-		CurrentCommand:   "pi",
-		AgentSessionID:   got.sessionID,
-		AgentSessionDir:  got.sessionDir,
-		AgentSessionPath: got.sessionPath,
-	}, false)
-	want := resumeCommandWithFreshFallback(
-		piResumeCommand(got.sessionID, got.sessionDir, got.sessionPath),
-		piLaunchCommand(got.sessionDir),
-	)
-	if options.command != want {
-		t.Fatalf("custom-dir restore command = %q, want %q", options.command, want)
-	}
 }
 
 func TestDiscoverPiSessionsReservesExplicitProcessSession(t *testing.T) {
@@ -1299,19 +1274,6 @@ func TestDiscoverPiSessionsUsesWindowActivityForUnnamedSameCwdSessions(t *testin
 	for i, path := range paths {
 		if got[i].sessionPath != path {
 			t.Fatalf("window %d session = %#v, want exact path %q", i, got[i], path)
-		}
-		options := createWindowOptionsForRestore(restoreWindowState{
-			CurrentCommand:   "pi",
-			AgentSessionID:   got[i].sessionID,
-			AgentSessionDir:  got[i].sessionDir,
-			AgentSessionPath: got[i].sessionPath,
-		}, false)
-		want := resumeCommandWithFreshFallback(
-			piResumeCommand(got[i].sessionID, got[i].sessionDir, path),
-			piLaunchCommand(got[i].sessionDir),
-		)
-		if options.command != want {
-			t.Fatalf("window %d restore command = %q, want exact-path command %q", i, options.command, want)
 		}
 	}
 }

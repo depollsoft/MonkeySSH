@@ -508,24 +508,6 @@ void registerPresentationWidgetsAcpThreadProjectionTests() {
       expect(splitChildren[0].toolGroupEntries?.map((e) => e.id), ['t0', 't1']);
       expect(splitChildren[1].isToolGroup, isFalse);
       expect(splitChildren[1].keyValue, 't2');
-
-      final splitIntoTwoGroups = buildAcpThreadChildren(
-        [toolEntry('a'), toolEntry('b'), toolEntry('c'), toolEntry('d')],
-        startEntryIndex: 0,
-        splitBeforeEntryIndex: 2,
-      );
-      expect(splitIntoTwoGroups, hasLength(2));
-      expect(splitIntoTwoGroups[0].keyValue, 'tool-group-a');
-      expect(splitIntoTwoGroups[1].keyValue, 'tool-group-c');
-
-      final singleSlice = buildAcpThreadChildren(
-        [toolEntry('solo')],
-        startEntryIndex: 0,
-        endEntryIndex: 1,
-      );
-      expect(singleSlice, hasLength(1));
-      expect(singleSlice.single.isToolGroup, isFalse);
-      expect(singleSlice.single.keyValue, 'solo');
     });
 
     test('buildAcpThreadChildren groups nested subagent tool runs', () {

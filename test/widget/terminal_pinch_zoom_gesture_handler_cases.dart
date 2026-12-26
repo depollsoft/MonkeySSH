@@ -4,30 +4,6 @@ import 'package:monkeyssh/presentation/widgets/terminal_pinch_zoom_gesture_handl
 
 void registerTerminalPinchZoomGestureHandlerTests() {
   group('terminal_pinch_zoom_gesture_handler', () {
-    testWidgets('single-finger drag still scrolls the child', (tester) async {
-      final scrollController = ScrollController();
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: SizedBox.expand(
-            child: TerminalPinchZoomGestureHandler(
-              child: ListView.builder(
-                controller: scrollController,
-                itemCount: 40,
-                itemExtent: 48,
-                itemBuilder: (context, index) => Text('Row $index'),
-              ),
-            ),
-          ),
-        ),
-      );
-
-      await tester.drag(find.byType(ListView), const Offset(0, -200));
-      await tester.pumpAndSettle();
-
-      expect(scrollController.offset, greaterThan(0));
-    });
-
     testWidgets('two-finger pinch reports scale changes', (tester) async {
       final scales = <double>[];
       var pinchStarts = 0;

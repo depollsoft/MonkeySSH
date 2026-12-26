@@ -28,14 +28,18 @@ final class _ProcessTransport implements AcpTransport {
   @override
   Stream<List<int>> get incoming => _incoming.stream;
 
+  Future<void> _written = Future.value();
+
   @override
-  Future<void> write(List<int> bytes) async {
+  Future<void> write(List<int> bytes) => _written = _written.then((_) {
     process.stdin.add(bytes);
-    await process.stdin.flush();
-  }
+    return process.stdin.flush();
+  });
 
   @override
   Future<void> close() async {
+    // Closing stdin during a flush throws, and the provider would never exit.
+    await _written;
     await process.stdin.close();
     if (await process.exitCode != 0) {
       throw StateError('Fake ACP provider exited unsuccessfully');

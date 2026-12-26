@@ -17,6 +17,12 @@ inputs:
     description: Persist the ~2.1 GB Flutter SDK archive between runs.
     required: false
     default: 'true'
+  apple-only-sdk:
+    description: >-
+      Cache an SDK without the Android and web engine files, for jobs that build
+      only for iOS or macOS. Halves the archive. Replaces the `cache` input.
+    required: false
+    default: 'false'
   pub-cache:
     description: Persist the ~32 MB pub package cache between runs.
     required: false
@@ -87,12 +93,40 @@ runs:
           cygpath -w "$shim_dir" >> "$GITHUB_PATH"
         fi
 
+    # flutter-action downloads the SDK only when this path has no `flutter`, so
+    # a restored SDK is used as it is. The path matches its default CACHE_PATH.
+    - name: Restore Apple-only Flutter SDK
+      id: apple-sdk
+      if: inputs.apple-only-sdk == 'true'
+      uses: actions/cache/restore@v6.1.0
+      with:
+        path: ${{ runner.tool_cache }}/flutter/stable-${{ inputs.flutter-version }}-arm64
+        key: flutter-apple-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.flutter-version }}
+
     - uses: subosito/flutter-action@v2.23.0
       with:
         flutter-version: ${{ inputs.flutter-version }}
         channel: 'stable'
-        cache: ${{ inputs.cache }}
+        cache: ${{ inputs.cache == 'true' && inputs.apple-only-sdk != 'true' }}
         pub-cache: ${{ inputs.pub-cache }}
+
+    # Runs before anything changes the SDK. Flutter fetches a missing engine
+    # directory again if a command ever needs it.
+    - name: Remove Android and web files from the Flutter SDK
+      if: inputs.apple-only-sdk == 'true' && steps.apple-sdk.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        cd "$FLUTTER_ROOT"
+        rm -rf bin/cache/artifacts/engine/android-* bin/cache/flutter_web_sdk .pub-preload-cache
+        du -sh .
+
+    # The merge queue's caches are thrown away with its ref.
+    - name: Save Apple-only Flutter SDK
+      if: inputs.apple-only-sdk == 'true' && steps.apple-sdk.outputs.cache-hit != 'true' && github.event_name != 'merge_group'
+      uses: actions/cache/save@v6.1.0
+      with:
+        path: ${{ runner.tool_cache }}/flutter/stable-${{ inputs.flutter-version }}-arm64
+        key: ${{ steps.apple-sdk.outputs.cache-primary-key }}
 
     - name: Install dependencies
       if: inputs.run-pub-get == 'true'

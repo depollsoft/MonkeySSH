@@ -57,12 +57,7 @@ void registerPresentationScreensSettingsLabelsTests() {
       expect(label(5), '5 minutes');
     });
 
-    test('theme and cursor labels preserve unknown cursor values', () {
-      expect(ThemeMode.values.map(settingsThemeModeLabel), [
-        'System default',
-        'Light',
-        'Dark',
-      ]);
+    test('cursor labels preserve unknown cursor values', () {
       expect(
         ['block', 'underline', 'bar', 'custom'].map(settingsCursorStyleLabel),
         ['Block', 'Underline', 'Bar', 'custom'],

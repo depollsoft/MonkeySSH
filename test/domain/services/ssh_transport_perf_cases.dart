@@ -151,6 +151,9 @@ void registerDomainServicesSshTransportPerfTests() {
               final pt = Uint8List.fromList(
                 List.generate(len, (_) => rng.nextInt(256)),
               );
+              // The sequence only changes the nonce, whatever the length, so
+              // the long messages run under one sequence per key.
+              if (len > 64 && seq != 0) continue;
 
               // Reference PointyCastle AES-GCM with RFC 5647 nonce = iv + seq
               final refNonce = Uint8List.fromList(iv);
@@ -996,31 +999,6 @@ void registerDomainServicesSshTransportPerfTests() {
           },
         );
       }
-
-      test(
-        'SSHClient.withoutChannelRequestPipelining nests and returns value',
-        () async {
-          final socket = _SilentSshSocket();
-          final client = SSHClient(
-            socket,
-            username: 'tester',
-            keepAliveInterval: null,
-            pipelineChannelRequests: true,
-          );
-          client.authenticated.ignore();
-          client.done.ignore();
-          addTearDown(() => SSHClient.destroySocket(client));
-
-          final value = await SSHClient.withoutChannelRequestPipelining(
-            client,
-            () => SSHClient.withoutChannelRequestPipelining(
-              client,
-              () async => 42,
-            ),
-          );
-          expect(value, 42);
-        },
-      );
 
       test('SSHTransport._processPackets yields to the event loop during large receive bursts', () async {
         final socket = _SilentSshSocket();

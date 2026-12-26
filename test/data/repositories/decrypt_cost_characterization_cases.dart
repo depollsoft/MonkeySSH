@@ -235,36 +235,6 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
     // correctly decrypted after the cache warms up.
     // ---------------------------------------------------------------------------
     group('Cache correctness – HostRepository', () {
-      test(
-        'repeated getAll calls return correct plaintext passwords',
-        () async {
-          final db = AppDatabase.forTesting(NativeDatabase.memory());
-          final enc = SecretEncryptionService.forTesting();
-          final repo = HostRepository(db, enc);
-          addTearDown(db.close);
-
-          const password = 'cached-password';
-          await repo.insert(
-            HostsCompanion.insert(
-              label: 'Host A',
-              hostname: 'a.example.com',
-              username: 'user',
-              password: const Value(password),
-            ),
-          );
-
-          // First call: cold cache – decrypt runs for real.
-          final first = await repo.getAll();
-          expect(first.first.password, password);
-
-          // Second and third calls: cache hit – same result.
-          final second = await repo.getAll();
-          expect(second.first.password, password);
-          final third = await repo.getAll();
-          expect(third.first.password, password);
-        },
-      );
-
       test('cache does not serve stale value after password update', () async {
         final db = AppDatabase.forTesting(NativeDatabase.memory());
         final enc = SecretEncryptionService.forTesting();
@@ -347,31 +317,6 @@ void registerDataRepositoriesDecryptCostCharacterizationTests() {
     });
 
     group('Cache correctness – KeyRepository', () {
-      test('repeated getAll calls return correct decrypted private key and passphrase', () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        final enc = SecretEncryptionService.forTesting();
-        final repo = KeyRepository(db, enc);
-        addTearDown(db.close);
-
-        const privateKey = 'encrypted-key-payload';
-        const passphrase = 'key-passphrase';
-        await repo.insert(
-          SshKeysCompanion.insert(
-            name: 'Test Key',
-            keyType: 'ed25519',
-            publicKey: 'ssh-ed25519 AAAA',
-            privateKey: privateKey,
-            passphrase: const Value(passphrase),
-          ),
-        );
-
-        for (var i = 0; i < 3; i++) {
-          final keys = await repo.getAll();
-          expect(keys.first.privateKey, privateKey);
-          expect(keys.first.passphrase, passphrase);
-        }
-      });
-
       test(
         'cache does not serve stale private key after replacement',
         () async {

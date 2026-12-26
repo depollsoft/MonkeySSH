@@ -1286,13 +1286,18 @@ void registerDomainServicesAcpSessionManagerSuggestionsCursorsTests() {
           'messageId': 'reply',
           'content': {'type': 'text', 'text': 'Looking now'},
         });
-      await _pump();
-
-      final messages = manager.state
+      Iterable<AcpMessageEntry> shown() => manager.state
           .byKeyValue(key.value)!
           .timeline
           .entries
           .whereType<AcpMessageEntry>();
+      // The reply is pushed last: once it shows, all three were applied.
+      for (var turn = 0; turn < 500; turn++) {
+        await _pump();
+        if (shown().any((entry) => entry.messageId == 'reply')) break;
+      }
+
+      final messages = shown();
       expect(messages.map((entry) => entry.messageId), ['codex-1', 'reply']);
       expect(
         (messages.first.content.single as AcpTextContent).text,

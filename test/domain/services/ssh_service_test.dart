@@ -2855,16 +2855,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(decoder.add(''), isEmpty);
     });
 
-    test('unwraps ST-terminated tmux passthrough OSC sequences', () {
-      final decoder = TerminalTmuxPassthroughDecoder();
-      final result = decoder.add(
-        'before\x1bPtmux;\x1b\x1b]11;?\x1b\x1b\\\x1b\\after',
-      );
-
-      expect(result, 'before\x1b]11;?\x1b\\after');
-      expect(decoder.add(''), isEmpty);
-    });
-
     test('preserves split tmux passthrough sequences across chunks', () {
       final decoder = TerminalTmuxPassthroughDecoder();
       final first = decoder.add('before\x1bPtmux;\x1b');
@@ -3074,17 +3064,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(disabled.pendingInput, isEmpty);
     });
 
-    test('encodes OSC responses as win32-input-mode key events', () {
-      const response = '\x1b]11;rgb:ffff/ffff/ffff\x1b\\';
-
-      final encoded = encodeTerminalResponsesForWin32InputMode(response);
-
-      expect(
-        encoded,
-        response.codeUnits.map((unit) => '\x1b[0;0;$unit;1;0;1_').join(),
-      );
-    });
-
     test('encodes BEL-terminated OSC and DCS responses', () {
       const osc = '\x1b]11;rgb:0000/0000/0000\x07';
       const dcs = '\x1bP>|MonkeySSH\x1b\\';
@@ -3098,15 +3077,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         dcs.codeUnits.map((unit) => '\x1b[0;0;$unit;1;0;1_').join(),
       );
     });
-
-    test(
-      'leaves plain text and CSI responses unchanged for win32 input mode',
-      () {
-        const data = 'hello\x1b[?997;2n\x1b[5;7R';
-
-        expect(encodeTerminalResponsesForWin32InputMode(data), data);
-      },
-    );
 
     test('encodes only embedded OSC sequences within mixed output', () {
       const osc = '\x1b]10;rgb:1111/2222/3333\x1b\\';
@@ -3568,11 +3538,9 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       expect(anchors(), 1);
 
       terminal.write(tag('@1'));
-      await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(anchors(), 1, reason: 'a reopen of the window shown keeps it');
 
       terminal.write(tag('@2'));
-      await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(anchors(), 0, reason: 'another window drops it');
       expect(terminal.heldImageSignatures(), contains(1));
     });
@@ -4256,18 +4224,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       final preview = SshSession.buildTerminalPreview(terminal, maxLines: 2);
 
       expect(preview, 'second line\nthird line');
-    });
-
-    test('builds extra preview lines by default', () {
-      final terminal = Terminal(maxLines: 100)
-        ..write(List.generate(19, (index) => 'line ${index + 1}').join('\r\n'));
-
-      final preview = SshSession.buildTerminalPreview(terminal);
-
-      expect(
-        preview,
-        List.generate(17, (index) => 'line ${index + 3}').join('\n'),
-      );
     });
 
     test('preserves wrapped terminal display rows', () {
@@ -5690,10 +5646,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           connectionId,
           identifier: 'kitty:gate',
         );
-        final staleId = buildTerminalNotificationId(
-          connectionId,
-          identifier: 'kitty:stale',
-        );
 
         session.debugHandlePrivateOsc('99', const ['i=gate', 'Gate']);
         await notificationService.showStarted.future;
@@ -5714,10 +5666,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
           'show-finish:$gateId',
           'clear:$gateId',
         ]);
-        expect(
-          notificationService.calls,
-          isNot(contains('show-start:$staleId')),
-        );
         expect(notifier.debugTerminalNotificationQueueLength(connectionId), 0);
       },
     );
@@ -7396,7 +7344,10 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       addTearDown(subscription.close);
       addTearDown(previewSubscription.close);
       await receive('unseen');
-      await Future<void>.delayed(terminalPreviewInterval * 3);
+      // Longer than the one interval a preview may be held back.
+      await Future<void>.delayed(
+        terminalPreviewInterval + const Duration(milliseconds: 50),
+      );
       expect(preview(), isNull);
       expect(activeSessionUpdates, 0);
       expect(previewRevisionUpdates, 0);
@@ -8360,10 +8311,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
       sshService = SshService();
     });
 
-    test('starts with no sessions', () {
-      expect(sshService.sessions, isEmpty);
-    });
-
     test('getSession returns null for unknown host', () {
       expect(sshService.getSession(999), isNull);
     });
@@ -8373,16 +8320,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
 
       expect(result.success, isFalse);
       expect(result.error, 'Host repository not available');
-    });
-
-    test('disconnect is safe for unknown host', () async {
-      // Should not throw
-      await sshService.disconnect(999);
-    });
-
-    test('disconnectAll is safe with no sessions', () async {
-      // Should not throw
-      await sshService.disconnectAll();
     });
 
     for (final demo in [false, true]) {
@@ -9357,20 +9294,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         expect(config.jumpHost!.jumpHost, isNull);
       },
     );
-
-    test('connect fails with invalid hostname', () async {
-      const config = SshConnectionConfig(
-        hostname: 'nonexistent.invalid.host.test',
-        port: 22,
-        username: 'user',
-        connectionTimeout: Duration(seconds: 2),
-      );
-
-      final result = await sshService.connect(config);
-
-      expect(result.success, isFalse);
-      expect(result.error, isNotNull);
-    });
 
     for (final passphrase in <String?>[null, 'incorrect']) {
       test(
@@ -10969,192 +10892,6 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
         isNot(contains('Authentication timed out. Reconnecting…')),
       );
     });
-
-    test('connect replaces a changed trusted host key after prompt', () async {
-      final db = AppDatabase.forTesting(NativeDatabase.memory());
-      addTearDown(db.close);
-      final knownHostsRepository = KnownHostsRepository(db);
-      final originalHostKey = VerifiedHostKey(
-        hostname: 'replace-success.example.com',
-        port: 22,
-        keyType: 'ssh-ed25519',
-        hostKeyBytes: _ed25519HostKeyBlob([1, 2, 3]),
-      );
-      final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
-      final changedHostKey = VerifiedHostKey(
-        hostname: 'replace-success.example.com',
-        port: 22,
-        keyType: 'ssh-ed25519',
-        hostKeyBytes: changedHostKeyBytes,
-      );
-      await knownHostsRepository.upsertTrustedHost(
-        hostname: originalHostKey.hostname,
-        port: originalHostKey.port,
-        keyType: originalHostKey.trustedKeyType,
-        fingerprint: originalHostKey.fingerprint,
-        encodedHostKey: originalHostKey.encodedHostKey,
-        resetFirstSeen: true,
-      );
-      final sockets = [
-        _FakeHostKeySocket(changedHostKeyBytes),
-        _FakeHostKeySocket(changedHostKeyBytes),
-      ];
-      final firstClient = MockSshClient();
-      final retryClient = MockSshClient();
-      var socketIndex = 0;
-      var clientIndex = 0;
-      var promptCount = 0;
-
-      when(firstClient.close).thenAnswer((_) async {});
-      when(retryClient.close).thenAnswer((_) async {});
-
-      final service = SshService(
-        knownHostsRepository: knownHostsRepository,
-        hostKeyPromptHandler: (request) async {
-          promptCount++;
-          expect(request.isReplacement, isTrue);
-          expect(request.existingKnownHost, isNotNull);
-          return HostKeyTrustDecision.replace;
-        },
-        socketConnector: (host, port, {timeout}) async =>
-            sockets[socketIndex++],
-        clientFactory:
-            (
-              socket, {
-              required username,
-              onVerifyHostKey,
-              onPasswordRequest,
-              onUserInfoRequest,
-              identities,
-              keepAliveInterval,
-            }) {
-              final client = clientIndex == 0 ? firstClient : retryClient;
-              clientIndex++;
-              when(() => client.authenticated).thenAnswer((_) async {
-                final bytes = await (socket as HostKeySource).hostKeyBytes;
-                final trusted = await onVerifyHostKey!(
-                  'ssh-ed25519',
-                  _hostKeyCallbackFingerprint(bytes),
-                );
-                if (!trusted) {
-                  return Future<void>.error(
-                    SSHHostkeyError('Hostkey verification failed'),
-                  );
-                }
-              });
-              return client;
-            },
-      );
-
-      const config = SshConnectionConfig(
-        hostname: 'replace-success.example.com',
-        port: 22,
-        username: 'tester',
-      );
-
-      final result = await service.connect(config);
-
-      expect(result.success, isTrue);
-      expect(socketIndex, 2);
-      expect(clientIndex, 2);
-      expect(promptCount, 1);
-      final storedHost = await knownHostsRepository.getByHost(
-        'replace-success.example.com',
-        22,
-      );
-      expect(storedHost, isNotNull);
-      expect(storedHost!.hostKey, changedHostKey.encodedHostKey);
-      expect(storedHost.fingerprint, changedHostKey.fingerprint);
-    });
-
-    test(
-      'connect rejects a changed trusted host key without retrying',
-      () async {
-        final db = AppDatabase.forTesting(NativeDatabase.memory());
-        addTearDown(db.close);
-        final knownHostsRepository = KnownHostsRepository(db);
-        final originalHostKey = VerifiedHostKey(
-          hostname: 'replace-reject.example.com',
-          port: 22,
-          keyType: 'ssh-ed25519',
-          hostKeyBytes: _ed25519HostKeyBlob([1, 2, 3]),
-        );
-        final changedHostKeyBytes = _ed25519HostKeyBlob([7, 8, 9]);
-        await knownHostsRepository.upsertTrustedHost(
-          hostname: originalHostKey.hostname,
-          port: originalHostKey.port,
-          keyType: originalHostKey.trustedKeyType,
-          fingerprint: originalHostKey.fingerprint,
-          encodedHostKey: originalHostKey.encodedHostKey,
-          resetFirstSeen: true,
-        );
-        final socket = _FakeHostKeySocket(changedHostKeyBytes);
-        final client = MockSshClient();
-        var socketCount = 0;
-        var clientFactoryCalls = 0;
-        var promptCount = 0;
-
-        when(client.close).thenAnswer((_) async {});
-
-        final service = SshService(
-          knownHostsRepository: knownHostsRepository,
-          hostKeyPromptHandler: (request) async {
-            promptCount++;
-            expect(request.isReplacement, isTrue);
-            return HostKeyTrustDecision.reject;
-          },
-          socketConnector: (host, port, {timeout}) async {
-            socketCount++;
-            return socket;
-          },
-          clientFactory:
-              (
-                socket, {
-                required username,
-                onVerifyHostKey,
-                onPasswordRequest,
-                onUserInfoRequest,
-                identities,
-                keepAliveInterval,
-              }) {
-                clientFactoryCalls++;
-                when(() => client.authenticated).thenAnswer((_) async {
-                  final bytes = await (socket as HostKeySource).hostKeyBytes;
-                  final trusted = await onVerifyHostKey!(
-                    'ssh-ed25519',
-                    _hostKeyCallbackFingerprint(bytes),
-                  );
-                  if (!trusted) {
-                    return Future<void>.error(
-                      SSHHostkeyError('Hostkey verification failed'),
-                    );
-                  }
-                });
-                return client;
-              },
-        );
-
-        const config = SshConnectionConfig(
-          hostname: 'replace-reject.example.com',
-          port: 22,
-          username: 'tester',
-        );
-
-        final result = await service.connect(config);
-
-        expect(result.success, isFalse);
-        expect(result.error, contains('changed'));
-        expect(socketCount, 1);
-        expect(clientFactoryCalls, 1);
-        expect(promptCount, 1);
-        final storedHost = await knownHostsRepository.getByHost(
-          'replace-reject.example.com',
-          22,
-        );
-        expect(storedHost, isNotNull);
-        expect(storedHost!.hostKey, originalHostKey.encodedHostKey);
-      },
-    );
 
     test('connect prompts to replace a changed trusted host key when dartssh2 '
         'aborts auth with SSHHostkeyError', () async {

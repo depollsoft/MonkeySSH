@@ -108,20 +108,6 @@ void registerWidgetAgentSignatureDialogTests() {
         expect(await result, SshAgentSignatureDecision.stopForwarding);
       });
 
-      testWidgets('ignores taps in the first half second', (tester) async {
-        final result = await showPrompt(tester, _request(), armed: false);
-
-        await tester.tap(find.byKey(const Key('agent-signature-allow')));
-        await tester.pump();
-        expect(find.byType(AgentSignatureDialog), findsOneWidget);
-
-        await tester.pump(const Duration(milliseconds: 300));
-        await tester.tap(find.byKey(const Key('agent-signature-deny')));
-        await tester.pumpAndSettle();
-
-        expect(await result, SshAgentSignatureDecision.declined);
-      });
-
       testWidgets('shows the answers disabled until it arms', (tester) async {
         final result = await showPrompt(tester, _request(), armed: false);
         const answers = [

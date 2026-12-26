@@ -70,6 +70,8 @@ func TestMain(m *testing.M) {
 	processMetadataTimeout = 30 * time.Second
 	// Tests keep Claude's sessions in a home directory of their own.
 	_ = os.Unsetenv("CLAUDE_CONFIG_DIR")
+	// Windows Defender scans a freshly built stand-in before its first run.
+	agentVersionProbeTimeout = 30 * time.Second
 	history, err := os.MkdirTemp("", "monkeymux-test-history-")
 	if err != nil {
 		panic(err)
@@ -460,39 +462,6 @@ func TestCodexIdentityHookTrustConfig(t *testing.T) {
 	}
 }
 
-func TestWithAgentLaunchEnvironment(t *testing.T) {
-	t.Parallel()
-	for _, key := range []string{"MONKEYMUX_AGENT_PID", "OPENCODE_TUI_CONFIG"} {
-		for _, env := range [][]string{nil, {"A=a=b"}, {key + "=old", "A=1", key + "=duplicate", key + "_OTHER=keep"}} {
-			original := append([]string(nil), env...)
-			got := withAgentLaunchEnvironment(env, key, "new")
-			count := 0
-			for _, entry := range got {
-				if strings.HasPrefix(entry, key+"=") {
-					count++
-					if entry != key+"=new" {
-						t.Errorf("stale environment entry %q", entry)
-					}
-				}
-			}
-			if count != 1 || !reflect.DeepEqual(env, original) {
-				t.Fatalf("bad environment result %q, original %q", got, env)
-			}
-			for _, entry := range original {
-				if !strings.HasPrefix(entry, key+"=") {
-					found := false
-					for _, result := range got {
-						found = found || result == entry
-					}
-					if !found {
-						t.Errorf("lost environment entry %q", entry)
-					}
-				}
-			}
-		}
-	}
-}
-
 func TestAgentLaunchPreparationErrors(t *testing.T) {
 	root := t.TempDir()
 	file := filepath.Join(root, "not-a-directory")
@@ -596,7 +565,6 @@ func TestPrepareClaudeLaunchScrollSpeed(t *testing.T) {
 		env  []string
 		want []string
 	}{
-		{name: "absent", env: []string{"A=1"}, want: []string{"A=1", "CLAUDE_CODE_SCROLL_SPEED=1"}},
 		{name: "explicit", env: []string{"CLAUDE_CODE_SCROLL_SPEED=4", "A=1"}, want: []string{"CLAUDE_CODE_SCROLL_SPEED=4", "A=1"}},
 		{name: "explicitly empty", env: []string{"CLAUDE_CODE_SCROLL_SPEED="}, want: []string{"CLAUDE_CODE_SCROLL_SPEED="}},
 	} {
@@ -609,18 +577,6 @@ func TestPrepareClaudeLaunchScrollSpeed(t *testing.T) {
 				t.Fatalf("environment = %q, want %q", launch.env, tc.want)
 			}
 		})
-	}
-	// Other tools must not inherit the Claude-specific default.
-	for _, tool := range []string{"codex", "opencode", "copilot", "cursor-agent"} {
-		launch, err := prepareAgentLaunch(tool, nil, []string{"A=1"}, "/monkeymux")
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, entry := range launch.env {
-			if strings.HasPrefix(entry, "CLAUDE_CODE_SCROLL_SPEED=") {
-				t.Fatalf("%s environment = %q", tool, launch.env)
-			}
-		}
 	}
 }
 

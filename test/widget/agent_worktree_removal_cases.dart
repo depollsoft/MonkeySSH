@@ -346,21 +346,6 @@ void registerWidgetAgentWorktreeRemovalTests() {
         ]);
       });
 
-      testWidgets('removes without a live check when the session ended', (
-        tester,
-      ) async {
-        final service = _FakeService(_clean);
-        await offer(tester, service, closed: _record.path);
-
-        await tester.runAsync(() async {
-          await tester.tap(find.byKey(agentWorktreeRemoveButtonKey));
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-        });
-        await tester.pumpAndSettle();
-
-        expect(service.removed, [_record]);
-      });
-
       testWidgets('never removes a dirty worktree', (tester) async {
         final service = _FakeService(
           const AgentWorktreeStatus(

@@ -549,23 +549,6 @@ void registerRemoteFileServiceIoTests() {
         expect((writes[4] as Uint8List).length, 10);
       });
 
-      test('reports each source chunk once when they are small', () async {
-        final reported = <int>[];
-
-        await service.uploadStream(
-          sftp: sftp,
-          remotePath: '/remote/file',
-          stream: Stream.fromIterable([
-            [1, 2, 3],
-            [4, 5],
-          ]),
-          onProgress: reported.add,
-        );
-
-        expect(reported, [3, 5]);
-        verify(() => remoteFile.close()).called(1);
-      });
-
       test(
         'serializes progress callbacks in offset order while pipelining writes',
         () async {

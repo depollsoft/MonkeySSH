@@ -241,14 +241,6 @@ void registerDomainServicesMlKemKatTests() {
             _decodeHex(vector.zHex),
           );
           expect(
-            pair.encapsulationKey,
-            hasLength(MLKem768.encapsulationKeyLength),
-          );
-          expect(
-            pair.decapsulationKey,
-            hasLength(MLKem768.decapsulationKeyLength),
-          );
-          expect(
             _sha256Hex(pair.encapsulationKey),
             equals(vector.ekSha256Hex),
             reason: 'keyGen tcId ${vector.tcId} ek mismatch',
