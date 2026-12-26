@@ -278,6 +278,27 @@ class _StreamingFakeConnector implements AcpBridgeConnector {
   }
 }
 
+/// A timer that goes off only when the test says so.
+class _HeldTimer implements Timer {
+  _HeldTimer(this._callback);
+
+  final void Function() _callback;
+
+  @override
+  bool isActive = true;
+
+  @override
+  int get tick => isActive ? 0 : 1;
+
+  @override
+  void cancel() => isActive = false;
+
+  void fire() {
+    isActive = false;
+    _callback();
+  }
+}
+
 void main() {
   late AppDatabase db;
   late SettingsService settings;
@@ -296,92 +317,110 @@ void main() {
   });
 
   test('coalesces rapid streaming content chunks into leading+trailing emissions and flushes immediately on turn end', () async {
-    var now = DateTime.utc(2026, 12, 23, 10);
-    final manager = AcpSessionManager(
-      connector: connector,
-      recentSessions: recents,
-      isProUnlocked: () => true,
-      clock: () => now,
-      streamCoalesceInterval: const Duration(milliseconds: 120),
+    // The test ends the coalescing window itself. A real one can run out
+    // between two chunks on a busy machine.
+    const window = Duration(hours: 1);
+    final windows = <_HeldTimer>[];
+    await runZoned(
+      () async {
+        final manager = AcpSessionManager(
+          connector: connector,
+          recentSessions: recents,
+          isProUnlocked: () => true,
+          streamCoalesceInterval: window,
+        );
+        addTearDown(manager.dispose);
+
+        final launch = await manager.startNewSession(
+          hostId: 1,
+          providerId: AcpBuiltinProviderIds.claudeAgent,
+          cwd: '/repo',
+        );
+        expect(launch, isA<AcpSessionLaunchStarted>());
+        final key = (launch as AcpSessionLaunchStarted).key;
+        final transport = connector.transports[key.bridgeId]!;
+        final sessionId = key.acpSessionId;
+
+        final promptFuture = manager.prompt(key, const [
+          AcpTextContent('hello'),
+        ]);
+        await pumpEventQueue();
+        expect(transport.pendingPromptId, isNotNull);
+
+        var emissions = 0;
+        final sub = manager.states.listen((_) => emissions++);
+        addTearDown(sub.cancel);
+        // Drain the initial snapshot yielded by `manager.states` on subscribe.
+        await pumpEventQueue();
+        emissions = 0;
+
+        // Emit the first chunk and drain microtasks so the leading-edge emission
+        // runs and arms the coalescing window.
+        transport.emitAgentChunk(sessionId, 't0 ');
+        await pumpEventQueue();
+        expect(emissions, 1);
+
+        // Emit 14 more chunks within the window across separate event turns.
+        for (var i = 1; i < 15; i++) {
+          transport.emitAgentChunk(sessionId, 't$i ');
+          await pumpEventQueue();
+        }
+
+        // Chunks 1..14 must stay coalesced on the trailing timer (still 1 emission).
+        expect(emissions, 1);
+
+        // The end of the window flushes all remaining chunks once.
+        windows.singleWhere((timer) => timer.isActive).fire();
+        await pumpEventQueue();
+        expect(emissions, 2);
+
+        final streamedText = manager.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpMessageEntry>()
+            .where((e) => e.role == AcpMessageRole.agent)
+            .single
+            .content
+            .whereType<AcpTextContent>()
+            .map((c) => c.text)
+            .join();
+        expect(streamedText, contains('t0 '));
+        expect(streamedText, contains('t14 '));
+
+        // Rapid trailing chunk followed immediately by turn completion flushes
+        // without waiting for the coalesce timer.
+        transport.emitAgentChunk(sessionId, 'first ');
+        await Future<void>.delayed(Duration.zero);
+        transport.emitAgentChunk(sessionId, 'final-token');
+        await Future<void>.delayed(Duration.zero);
+        transport.completePendingPrompt();
+        await promptFuture;
+
+        final finalText = manager.state
+            .byKeyValue(key.value)!
+            .timeline
+            .entries
+            .whereType<AcpMessageEntry>()
+            .where((e) => e.role == AcpMessageRole.agent)
+            .single
+            .content
+            .whereType<AcpTextContent>()
+            .map((c) => c.text)
+            .join();
+        expect(finalText, endsWith('final-token'));
+      },
+      zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, duration, callback) {
+          if (duration < window ~/ 2) {
+            return parent.createTimer(zone, duration, callback);
+          }
+          final timer = _HeldTimer(callback);
+          windows.add(timer);
+          return timer;
+        },
+      ),
     );
-    addTearDown(manager.dispose);
-
-    final launch = await manager.startNewSession(
-      hostId: 1,
-      providerId: AcpBuiltinProviderIds.claudeAgent,
-      cwd: '/repo',
-    );
-    expect(launch, isA<AcpSessionLaunchStarted>());
-    final key = (launch as AcpSessionLaunchStarted).key;
-    final transport = connector.transports[key.bridgeId]!;
-    final sessionId = key.acpSessionId;
-
-    final promptFuture = manager.prompt(key, const [AcpTextContent('hello')]);
-    await pumpEventQueue();
-    expect(transport.pendingPromptId, isNotNull);
-
-    var emissions = 0;
-    final sub = manager.states.listen((_) => emissions++);
-    addTearDown(sub.cancel);
-    // Drain the initial snapshot yielded by `manager.states` on subscribe.
-    await pumpEventQueue();
-    emissions = 0;
-
-    // Emit the first chunk and drain microtasks so the leading-edge emission
-    // runs and arms the 120 ms coalescing window.
-    transport.emitAgentChunk(sessionId, 't0 ');
-    await pumpEventQueue();
-    expect(emissions, 1);
-
-    // Emit 14 more chunks within the 120 ms window across separate event turns.
-    for (var i = 1; i < 15; i++) {
-      transport.emitAgentChunk(sessionId, 't$i ');
-      await pumpEventQueue();
-    }
-
-    // Chunks 1..14 must stay coalesced on the trailing timer (still 1 emission).
-    expect(emissions, 1);
-
-    // Advancing past the coalesce window flushes all remaining chunks once.
-    now = now.add(const Duration(milliseconds: 150));
-    await Future<void>.delayed(const Duration(milliseconds: 180));
-    expect(emissions, 2);
-
-    final streamedText = manager.state
-        .byKeyValue(key.value)!
-        .timeline
-        .entries
-        .whereType<AcpMessageEntry>()
-        .where((e) => e.role == AcpMessageRole.agent)
-        .single
-        .content
-        .whereType<AcpTextContent>()
-        .map((c) => c.text)
-        .join();
-    expect(streamedText, contains('t0 '));
-    expect(streamedText, contains('t14 '));
-
-    // Rapid trailing chunk followed immediately by turn completion flushes
-    // without waiting for the coalesce timer.
-    transport.emitAgentChunk(sessionId, 'first ');
-    await Future<void>.delayed(Duration.zero);
-    transport.emitAgentChunk(sessionId, 'final-token');
-    await Future<void>.delayed(Duration.zero);
-    transport.completePendingPrompt();
-    await promptFuture;
-
-    final finalText = manager.state
-        .byKeyValue(key.value)!
-        .timeline
-        .entries
-        .whereType<AcpMessageEntry>()
-        .where((e) => e.role == AcpMessageRole.agent)
-        .single
-        .content
-        .whereType<AcpTextContent>()
-        .map((c) => c.text)
-        .join();
-    expect(finalText, endsWith('final-token'));
   });
 
   test(

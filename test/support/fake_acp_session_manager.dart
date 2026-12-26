@@ -13,6 +13,7 @@ import 'package:monkeyssh/domain/models/acp_permission_policy.dart';
 import 'package:monkeyssh/domain/models/acp_protocol.dart';
 import 'package:monkeyssh/domain/models/acp_provider.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
+import 'package:monkeyssh/domain/models/acp_session_cursors.dart';
 import 'package:monkeyssh/domain/models/acp_session_keys.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/acp_session_workspace.dart';
@@ -350,6 +351,10 @@ class FakeAcpSessionManager extends AcpSessionManager {
   /// Cursor of each [rewindSession] request.
   final List<String> rewindCursorIds = <String>[];
 
+  /// The cursor that each request to fork or rewind had from the page of its
+  /// message.
+  final List<AcpSessionCursor?> pagedCursors = <AcpSessionCursor?>[];
+
   /// Answers [rewindSession]; success when null.
   Future<AcpRewindResult> Function()? onRewind;
 
@@ -624,6 +629,110 @@ class FakeAcpSessionManager extends AcpSessionManager {
   @override
   Stream<AcpSessionKey> get sessionStops => _stops.stream;
 
+  final _rekeys = StreamController<AcpSessionRekey>.broadcast();
+
+  @override
+  Stream<AcpSessionRekey> get sessionRekeys => _rekeys.stream;
+
+  /// Records of [handOffSession] calls, in order.
+  final List<({AcpSessionKey key, String providerId, String cwd})>
+  handedOffSessions = <({AcpSessionKey key, String providerId, String cwd})>[];
+
+  /// Launch command overrides passed to [handOffSession], in call order.
+  final List<AcpLaunchCommand?> handOffLaunchOverrides = <AcpLaunchCommand?>[];
+
+  /// Permission policies passed to [handOffSession], in call order.
+  final List<AcpPermissionPolicy> handOffPermissionPolicies =
+      <AcpPermissionPolicy>[];
+
+  /// Pending handoff contexts passed to [handOffSession], in call order.
+  final List<AcpPendingHandoffContext?> handOffPendingContexts =
+      <AcpPendingHandoffContext?>[];
+
+  /// Queued results returned by [handOffSession].
+  final List<AcpSessionLaunchResult> handOffResults =
+      <AcpSessionLaunchResult>[];
+
+  /// Optional provisional state published via `onSessionPublished` before
+  /// [handOffGate] completes.
+  AcpSessionState? handOffPublishedState;
+
+  /// Optional final state emitted when [handOffSession] succeeds.
+  AcpSessionState? handOffSessionState;
+
+  /// Optional gate delaying completion of [handOffSession].
+  Completer<void>? handOffGate;
+
+  @override
+  Future<AcpSessionLaunchResult> handOffSession(
+    AcpSessionKey key, {
+    required String providerId,
+    required String cwd,
+    MonkeyMuxInstallConfirmation? confirmInstall,
+    AcpAuthenticationChooser? chooseAuthentication,
+    AcpLaunchCommand? launchCommandOverride,
+    String? providerLabelOverride,
+    bool autoApprovePermissions = false,
+    AcpPermissionPolicy? permissionPolicy,
+    AcpSessionWorkspaceOptions? workspace,
+    AcpPendingHandoffContext? pendingHandoffContext,
+    ValueChanged<AcpSessionKey>? onSessionPublished,
+  }) async {
+    final resolvedPolicy =
+        permissionPolicy ??
+        (autoApprovePermissions
+            ? AcpPermissionPolicy.yolo
+            : AcpPermissionPolicy.ask);
+    handedOffSessions.add((key: key, providerId: providerId, cwd: cwd));
+    handOffLaunchOverrides.add(launchCommandOverride);
+    handOffPermissionPolicies.add(resolvedPolicy);
+    handOffPendingContexts.add(pendingHandoffContext);
+    await _askChooser(chooseAuthentication);
+    final remaining = _current.sessions
+        .where((session) => session.key != key)
+        .toList();
+    final published = handOffPublishedState;
+    if (published != null) {
+      emit(AcpSessionManagerState(sessions: [...remaining, published]));
+      _rekeys.add((from: key, to: published.key));
+      onSessionPublished?.call(published.key);
+    }
+    final gate = handOffGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    final result = handOffResults.isNotEmpty
+        ? handOffResults.removeAt(0)
+        : handOffSessionState != null
+        ? AcpSessionLaunchStarted(handOffSessionState!.key)
+        : startNewSessionResults.isNotEmpty
+        ? startNewSessionResults.removeAt(0)
+        : startNewSessionResult;
+    if (result case AcpSessionLaunchStarted(key: final nextKey)) {
+      final nextState =
+          handOffSessionState ??
+          fakeAcpSession(
+            key: nextKey,
+            providerLabel:
+                providerLabelOverride ??
+                acpBuiltinProviderForId(providerId)?.label ??
+                providerId,
+            cwd: cwd,
+          ).copyWith(
+            permissionPolicy: resolvedPolicy,
+            pendingHandoffContext: pendingHandoffContext,
+          );
+      emit(AcpSessionManagerState(sessions: [...remaining, nextState]));
+      if (published == null) {
+        _rekeys.add((from: key, to: nextKey));
+        onSessionPublished?.call(nextKey);
+      } else if (published.key != nextKey) {
+        _rekeys.add((from: published.key, to: nextKey));
+      }
+    }
+    return result;
+  }
+
   @override
   Future<void> stopSession(AcpSessionKey key) async {
     stopped.add(key.value);
@@ -805,9 +914,11 @@ class FakeAcpSessionManager extends AcpSessionManager {
   @override
   Future<AcpRewindResult> rewindSession(
     AcpSessionKey key,
-    String cursorId,
-  ) async {
+    String cursorId, {
+    AcpSessionCursor? paged,
+  }) async {
     rewindCursorIds.add(cursorId);
+    pagedCursors.add(paged);
     return await onRewind?.call() ?? (error: null, mayHaveRemoved: true);
   }
 
@@ -816,9 +927,11 @@ class FakeAcpSessionManager extends AcpSessionManager {
     AcpSessionKey key, {
     List<AcpSessionKey> replace = const <AcpSessionKey>[],
     String? cursorId,
+    AcpSessionCursor? paged,
   }) async {
     forkCount++;
     forkCursorIds.add(cursorId);
+    pagedCursors.add(paged);
     forkReplaceKeys.add(List<AcpSessionKey>.unmodifiable(replace));
     stopped.addAll(replace.map((key) => key.value));
     if (forkResults.isNotEmpty) {
@@ -1316,6 +1429,7 @@ class FakeAcpSessionManager extends AcpSessionManager {
   Future<void> dispose() async {
     await _emitter.close();
     await _stops.close();
+    await _rekeys.close();
   }
 }
 

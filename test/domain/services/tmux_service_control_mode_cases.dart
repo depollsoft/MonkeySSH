@@ -897,6 +897,32 @@ void registerDomainServicesTmuxServiceControlModeTests() {
         },
       );
 
+      test(
+        'a Windows refresh that times out keeps the agents found before',
+        () async {
+          final client = _MockSshClient();
+          when(() => client.remoteVersion)
+              .thenReturn('SSH-2.0-OpenSSH_for_Windows_9.5');
+          final session = _buildSession(client, connectionId: 69);
+          const service = TmuxService(
+            execOutputTimeout: Duration(milliseconds: 1),
+          );
+          _queueExec(client, [
+            _buildClosedExecSession(
+              stdout: 'C:/Users/demo/AppData/Roaming/npm/copilot.cmd\n',
+            ),
+            _buildOpenExecSession(),
+          ]);
+
+          const found = {AgentLaunchTool.copilotCli};
+          expect(await service.detectInstalledAgentTools(session), found);
+          expect(await service.refreshInstalledAgentTools(session), found);
+          expect(await service.detectInstalledAgentTools(session), found);
+          expect(service.installedAgentToolsListenable(69)!.value, found);
+          verify(() => client.execute(any(), pty: any(named: 'pty'))).called(2);
+        },
+      );
+
       test('detectInstalledAgentTools destroys hung Windows exec channel on timeout', () async {
         final client = _MockSshClient();
         when(() => client.remoteVersion)
