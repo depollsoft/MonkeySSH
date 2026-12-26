@@ -160,11 +160,7 @@ func TestPendingCapabilityQueriesDeliveredOnWindowSwitch(t *testing.T) {
 		agentTool:    "copilot",
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		background,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, background)
 	attach := &recordingConn{}
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
@@ -412,11 +408,7 @@ func TestCapabilityHintAnswersBackgroundWindowQueries(t *testing.T) {
 		pty:          pty,
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		background,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, background)
 	attach := &recordingConn{}
 	client := registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 	client.capabilityHint = []byte(capabilityHintFixture)
@@ -448,11 +440,7 @@ func TestCapabilityHintIsNotBorrowedFromAnotherClient(t *testing.T) {
 		pty:          pty,
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		background,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, background)
 	// The session was started by a client that declared its capabilities, but
 	// the client attached now did not.
 	server.capabilityHint = []byte(capabilityHintFixture)

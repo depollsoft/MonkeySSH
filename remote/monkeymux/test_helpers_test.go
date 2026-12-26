@@ -158,6 +158,13 @@ func awaitSignal[T any](
 	}
 }
 
+// useTestWindows gives server an active window "@1" and these windows behind it.
+func useTestWindows(server *muxServer, background ...*muxWindow) {
+	active := &muxWindow{id: "@1", index: 0, lastActivity: time.Now()}
+	server.windows = append([]*muxWindow{active}, background...)
+	server.activeID = "@1"
+}
+
 // assertAttachLockFree fails with message when something holds the server-wide
 // attach lock for 100 ms.
 func assertAttachLockFree(t testing.TB, server *muxServer, message string) {

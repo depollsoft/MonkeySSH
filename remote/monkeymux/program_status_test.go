@@ -667,11 +667,7 @@ func TestProgramStatusReplyPrecedesDeviceAttributesInBackgroundWindow(t *testing
 	server := newMuxServer("program-status-background")
 	pty := &recordingPty{}
 	background := &muxWindow{id: "@2", index: 1, name: "claude", pty: pty, lastActivity: time.Now()}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		background,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, background)
 	client := registerTestAttachClient(t, server, &recordingConn{}, "primary", server.width, server.height)
 	client.capabilityHint = []byte(capabilityHintFixture)
 

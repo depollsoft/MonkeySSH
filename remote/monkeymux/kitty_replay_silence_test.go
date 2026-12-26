@@ -53,11 +53,7 @@ func TestBackgroundKittyQueryReplyReachesItsWindow(t *testing.T) {
 		t.Run(reply, func(t *testing.T) {
 			server := newMuxServer("kitty-probe")
 			background := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-			server.windows = []*muxWindow{
-				{id: "@1", index: 0, lastActivity: time.Now()},
-				background,
-			}
-			server.activeID = "@1"
+			useTestWindows(server, background)
 			attach := &recordingConn{}
 			client := registerTestAttachClient(
 				t, server, attach, "primary", server.width, server.height,

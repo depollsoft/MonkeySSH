@@ -100,11 +100,7 @@ func TestSelectWindowDeliversTargetGeometryWithoutIntermediateSize(t *testing.T)
 		ptyHeight:         47,
 		lastActivity:      time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		target,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, target)
 	conn := &recordingConn{}
 	client := newAttachClient(conn, controlMessage{
 		ClientID:     "phone",

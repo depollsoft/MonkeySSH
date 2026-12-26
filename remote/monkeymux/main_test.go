@@ -638,10 +638,7 @@ func TestMultipleAttachClientsReceiveActiveOutput(t *testing.T) {
 func TestMultipleAttachClientsRouteTerminalQueriesOnlyToPrimary(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	primaryConn := &recordingConn{}
 	registerTestAttachClient(t, server, secondaryConn, "secondary", 120, 40)
@@ -673,10 +670,7 @@ func TestMultipleAttachClientsRouteTerminalQueriesOnlyToPrimary(t *testing.T) {
 func TestMultipleAttachClientsRouteC1QueriesOnlyToPrimary(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	primaryConn := &recordingConn{}
 	registerTestAttachClient(t, server, secondaryConn, "secondary", 120, 40)
@@ -864,10 +858,7 @@ func TestUtf8QueryStateTransfersFromPendingToLiveRouting(t *testing.T) {
 func TestSecondaryAttachQueryFilterCarriesSplitQueries(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	primaryConn := &recordingConn{}
 	secondary := registerTestAttachClient(
@@ -900,10 +891,7 @@ func TestSecondaryAttachQueryFilterCarriesSplitQueries(t *testing.T) {
 func TestTerminalQueryDeliveryFailsOverFromClosedPrimary(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	primaryConn := &recordingConn{}
 	secondary := registerTestAttachClient(
@@ -997,10 +985,7 @@ func TestPrimaryDetachDropsItsDeferredViewport(t *testing.T) {
 func TestTerminalQueryDeliveryRetriesAfterAcceptedWriteFails(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	registerTestAttachClient(
 		t,
@@ -1027,10 +1012,7 @@ func TestTerminalQueryDeliveryRetriesAfterAcceptedWriteFails(t *testing.T) {
 func TestSplitTerminalQueryFailsOverWithItsCarriedPrefix(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	primaryConn := &recordingConn{}
 	registerTestAttachClient(
@@ -1109,10 +1091,7 @@ func TestPendingQueryCarryTransfersToLiveWhenClientAttaches(t *testing.T) {
 func TestWindowOutputSkipsClientsThatJoinedAfterObservation(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	firstConn := &recordingConn{}
 	first := registerTestAttachClient(t, server, firstConn, "first", 80, 24)
 	observedSequence := first.sequence
@@ -1141,10 +1120,7 @@ func TestWindowOutputSkipsClientsThatJoinedAfterObservation(t *testing.T) {
 func TestTerminalQueryRetryCanUseClientThatJoinedAfterObservation(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	primary := registerTestAttachClient(
 		t,
 		server,
@@ -1175,10 +1151,7 @@ func TestTerminalQueryRetryCanUseClientThatJoinedAfterObservation(t *testing.T) 
 func TestLiveQueryWaitDoesNotHoldAttachLock(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	secondaryConn := &recordingConn{}
 	registerTestAttachClient(
 		t,
@@ -4534,11 +4507,7 @@ func TestInactiveWindowOutputIsBufferedForSwitch(t *testing.T) {
 	server := newMuxServer("test")
 	attach := &recordingConn{}
 	inactiveWindow := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
 	server.handleWindowOutput("@2", []byte("background output"))
@@ -4570,11 +4539,7 @@ func TestSelectWindowSignalsResizeAfterReplay(t *testing.T) {
 	server := newMuxServer("test")
 	attach := &recordingConn{}
 	inactiveWindow := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 	inactiveWindow.history = []byte("background output")
 
@@ -4611,11 +4576,7 @@ func TestSelectWindowSkipsSimulatedResizeWithoutAttach(t *testing.T) {
 		history:      []byte("background output"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 
 	defer stubForegroundResize(t)()
 	var simulated []string
@@ -4639,11 +4600,7 @@ func TestSelectWindowSimulatedResizeUsesLatestServerSize(t *testing.T) {
 		history:      []byte("background output"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
 	defer stubForegroundResize(t)()
@@ -4670,11 +4627,7 @@ func TestSelectWindowUsesForegroundRedrawReplayForAgentWindows(t *testing.T) {
 		history:      []byte("stale tui screen"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
 	defer stubForegroundResize(t)()
@@ -4734,11 +4687,7 @@ func TestSelectWindowFallsBackToHistoryWhenForegroundRedrawIsEmpty(t *testing.T)
 		history:      []byte("\x1b[Hlast known tui screen"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
 	defer stubForegroundResize(t)()
@@ -4787,11 +4736,7 @@ func TestEmptyForegroundRedrawFallbackReachesEveryAttachClient(t *testing.T) {
 		history:      []byte("\x1b[Hlast known shared frame"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	firstConn := &recordingConn{}
 	secondConn := &recordingConn{}
 	registerTestAttachClient(t, server, firstConn, "first", 120, 40)
@@ -5031,11 +4976,7 @@ func TestPartialSequenceRedrawKeepsNormalForwarding(t *testing.T) {
 		history:      []byte("\x1b[Hlast known tui screen"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 
 	defer stubForegroundResize(t)()
@@ -6330,11 +6271,7 @@ func TestRedrawResizePreservesPendingReplay(t *testing.T) {
 		history:      []byte("stale tui screen"),
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		window,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, window)
 	registerTestAttachClient(t, server, conn, "primary", server.width, server.height)
 
 	defer stubForegroundResize(t)()
@@ -6532,11 +6469,7 @@ func TestInactiveWindowBellParsing(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			server := newMuxServer("test")
 			inactiveWindow := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-			server.windows = []*muxWindow{
-				{id: "@1", index: 0, lastActivity: time.Now()},
-				inactiveWindow,
-			}
-			server.activeID = "@1"
+			useTestWindows(server, inactiveWindow)
 
 			for _, chunk := range tt.chunks {
 				server.handleWindowOutput("@2", chunk)
@@ -6578,11 +6511,7 @@ func TestInactiveWindowNotificationOscIsCaptured(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			server := newMuxServer("test")
 			inactiveWindow := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-			server.windows = []*muxWindow{
-				{id: "@1", index: 0, lastActivity: time.Now()},
-				inactiveWindow,
-			}
-			server.activeID = "@1"
+			useTestWindows(server, inactiveWindow)
 
 			for _, chunk := range tt.chunks {
 				server.handleWindowOutput("@2", chunk)
@@ -6672,11 +6601,7 @@ func TestSelectWindowClearsPendingNotifications(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
 	inactiveWindow := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 
 	server.handleWindowOutput("@2", []byte("\x1b]99;first\x07"))
 	if inactiveWindow.notificationOscSeq != 1 {
@@ -6702,11 +6627,7 @@ func TestPendingNotificationsBoundOldestFirst(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
 	inactiveWindow := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		inactiveWindow,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, inactiveWindow)
 
 	for i := 0; i < maxPendingWindowOscNotifications+2; i++ {
 		server.handleWindowOutput("@2", []byte("\x1b]99;n\x07"))
@@ -6737,11 +6658,7 @@ func TestWindowSnapshotCarriesPendingNotifications(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
 	window := &muxWindow{id: "@2", index: 1, lastActivity: time.Now()}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		window,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, window)
 
 	server.handleWindowOutput("@2", []byte("\x1b]99;done\x07"))
 	snap := server.snapshotLocked(window)
@@ -10960,10 +10877,7 @@ func TestCloseWindowRemovesFromSnapshotsImmediately(t *testing.T) {
 func TestCloseLastWindowRequestsShutdown(t *testing.T) {
 	t.Parallel()
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 
 	shouldShutdown, err := server.closeWindow("@1")
 	if err != nil {
@@ -11941,10 +11855,7 @@ func BenchmarkStripTerminalQueriesFromReplayWithQueries(b *testing.B) {
 
 func BenchmarkHandleWindowOutputActive(b *testing.B) {
 	server := newMuxServer("test")
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	registerTestAttachClient(b, server, discardConn{}, "primary", server.width, server.height)
 	chunk := bytes.Repeat([]byte("screen output\n"), 2048)
 	b.ReportAllocs()

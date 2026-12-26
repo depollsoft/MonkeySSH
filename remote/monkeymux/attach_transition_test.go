@@ -257,10 +257,7 @@ func TestAttachBarrierAbortsWhenServerCloses(t *testing.T) {
 func TestAttachTransitionLockReleasesWhileClientRemainsConnected(t *testing.T) {
 	t.Parallel()
 	server := newMuxServerWithSize("test", 69, 55)
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-	}
-	server.activeID = "@1"
+	useTestWindows(server)
 	firstInput, firstWriter := io.Pipe()
 	t.Cleanup(func() {
 		_ = firstWriter.Close()

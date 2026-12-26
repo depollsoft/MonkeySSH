@@ -125,11 +125,7 @@ func TestRestoreArmsForegroundRedrawFollowUps(t *testing.T) {
 		agentTool:    "claude",
 		lastActivity: time.Now(),
 	}
-	server.windows = []*muxWindow{
-		{id: "@1", index: 0, lastActivity: time.Now()},
-		window,
-	}
-	server.activeID = "@1"
+	useTestWindows(server, window)
 	attach := &recordingConn{}
 	registerTestAttachClient(t, server, attach, "primary", server.width, server.height)
 	server.markRestoreRedrawPending([]string{"@2"})
