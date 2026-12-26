@@ -12,6 +12,7 @@ const _kReaddirWindowMax = 64;
 const _kReaddirMaxQueueing = Duration(milliseconds: 250);
 
 const _kReaddirProbeAfter = Duration(seconds: 1);
+const _kReaddirDefaultTimeout = Duration(seconds: 10);
 const _kReaddirMaxStalePages = 100;
 
 /// What a connection has found out about its SFTP server, shared by all
@@ -44,13 +45,14 @@ extension on SftpClient {
       stillWanted: stillWanted,
       roundTrip: opening.elapsed,
     );
+    List<SftpName>? names;
     try {
-      final names = await ahead.read();
-      if (names != null) return names;
+      _checkWanted(stillWanted);
+      names = await ahead.read();
     } finally {
       _closeListed(dir, timeout);
     }
-    final names =
+    names ??=
         await _listOneByOne(path, timeout: timeout, stillWanted: stillWanted);
     if (ahead.serverAtFault) _server.parallelReaddir = false;
     return names;
@@ -66,10 +68,11 @@ extension on SftpClient {
     final seen = <String>{};
     var stalePages = 0;
     try {
+      _checkWanted(stillWanted);
       while (true) {
         final names = await _readdir(dir, timeout: timeout);
+        _checkWanted(stillWanted);
         if (names == null) return result;
-        if (stillWanted?.call() == false) throw _unwantedListing();
         result.addAll(names);
         // A server that starts over instead of ending would fill the memory.
         if (_countRepeated(names, seen) == names.length &&
@@ -83,11 +86,14 @@ extension on SftpClient {
   }
 
   void _closeListed(Uint8List dir, Duration? timeout) =>
-      _close(dir, timeout: timeout ?? const Duration(seconds: 10)).ignore();
+      _close(dir, timeout: timeout ?? _kReaddirDefaultTimeout).ignore();
 }
 
-SftpAbortError _unwantedListing() =>
-    SftpAbortError('The listing is no longer wanted');
+void _checkWanted(bool Function()? stillWanted) {
+  if (stillWanted?.call() == false) {
+    throw SftpAbortError('The listing is no longer wanted');
+  }
+}
 
 /// Adds [names] to [seen] and returns how many were already there.
 int _countRepeated(List<SftpName> names, Set<String> seen) {
@@ -122,7 +128,9 @@ class _ReadAhead {
   /// The replies in the order of their requests, which is the order in which
   /// the server went through the folder.
   final _pages = <List<SftpName>>[];
-  final _waiting = <int>{};
+
+  /// The ids of the requests without a reply, by the number of their page.
+  final _waiting = <int, int>{};
   final _seen = <String>{};
   final _clock = clock.stopwatch()..start();
   final _done = Completer<bool>();
@@ -147,7 +155,7 @@ class _ReadAhead {
       if (!await _done.future) return null;
     } finally {
       _silence?.cancel();
-      for (final id in [..._waiting, ..._probes]) {
+      for (final id in [..._waiting.values, ..._probes]) {
         _client._replyWaiters.cancel(id);
       }
     }
@@ -163,22 +171,17 @@ class _ReadAhead {
       _pages.add(const []);
       final request = SftpReadDirPacket(_client._requestId.next, _dir);
       final asked = _clock.elapsed;
-      _waiting.add(request.requestId);
-      _client._sendRequest(request).then<void>(
-        (reply) {
-          _waiting.remove(request.requestId);
-          _answered(page, reply, _clock.elapsed - asked);
-        },
-        onError: _fail,
-      );
+      _waiting[page] = request.requestId;
+      _client._sendRequest(request).then<void>((reply) {
+        _waiting.remove(page);
+        _answered(page, reply, _clock.elapsed - asked);
+      }).catchError(_fail);
     }
   }
 
   void _answered(int page, SftpResponsePacket reply, Duration took) {
     if (_done.isCompleted) return;
-    if (_stillWanted?.call() == false) {
-      return _fail(_unwantedListing(), StackTrace.current);
-    }
+    _checkWanted(_stillWanted);
     _answers++;
     _awaitReply();
     if (reply is SftpNamePacket && reply.names.isNotEmpty) {
@@ -190,6 +193,7 @@ class _ReadAhead {
         // Reading one by one settles both; only the first is worth remembering.
         final start = names.first.identity;
         serverAtFault = names.length > 1 &&
+            repeated == names.length &&
             _pages
                     .where((p) => p.isNotEmpty && p.first.identity == start)
                     .length >
@@ -205,35 +209,42 @@ class _ReadAhead {
     } else if (reply is SftpStatusPacket) {
       _failure = min(_failure ?? page, page);
     } else {
-      return _fail(SftpError('Unexpected reply'), StackTrace.current);
+      throw SftpError('Unexpected reply');
     }
     if (_end == null && _failure == null) {
       _ask();
     } else if (_waiting.isEmpty) {
       // Everything asked is answered, so pages that were overtaken by the end
-      // of the folder are in. A failure behind the end means nothing: some
-      // servers close the handle there.
-      final end = _end;
-      final complete = end != null && end < (_failure ?? _pages.length);
-      if (complete && end > 1) _client._server.parallelReaddir ??= true;
-      serverAtFault = !complete;
-      _done.complete(complete);
+      // of the folder are in.
+      if (_ended && _end! > 1) _client._server.parallelReaddir ??= true;
+      serverAtFault = !_ended;
+      _done.complete(_ended);
     }
+  }
+
+  /// Whether every page before the end of the folder is in. A failure behind
+  /// the end means nothing: some servers close the handle there.
+  bool get _ended {
+    final end = _end;
+    return end != null &&
+        end < (_failure ?? _pages.length) &&
+        _waiting.keys.every((page) => page > end);
   }
 
   /// Starts to wait for the next reply. The limit is on silence rather than on
   /// each request: on a slow link the last of many waits for all the others.
   void _awaitReply() {
     _silence?.cancel();
-    final timeout = _timeout;
+    final timeout = _timeout ?? _kReaddirDefaultTimeout;
     var probeAfter = _kReaddirProbeAfter;
-    if (timeout != null && timeout ~/ 2 < probeAfter) probeAfter = timeout ~/ 2;
+    if (timeout ~/ 2 < probeAfter) probeAfter = timeout ~/ 2;
     _silence = Timer(probeAfter, () {
-      _askForSignOfLife();
-      if (timeout == null) return;
+      if (_client._server.parallelReaddir == null) _askForSignOfLife();
       _silence = Timer(timeout - probeAfter, () {
         // A server that has listed folders this way before only lost its link.
         _client._server.parallelReaddir ??= false;
+        if (_ended) return _done.complete(true);
+        if (_timeout == null) return;
         _fail(
           TimeoutException('SFTP operation timed out', timeout),
           StackTrace.current,
@@ -243,7 +254,8 @@ class _ReadAhead {
   }
 
   /// Asks for something else after a second without a reply. Servers answer in
-  /// order, so if that comes back first, the folder requests were dropped.
+  /// order, so if that comes back first, the folder requests were dropped. Even
+  /// if they are only slow, reading one by one gives the same names.
   void _askForSignOfLife() {
     final answers = _answers;
     final request = SftpRealpathPacket(_client._requestId.next, '.');
@@ -253,7 +265,7 @@ class _ReadAhead {
       if (_done.isCompleted || answers != _answers) return;
       serverAtFault = true;
       _done.complete(false);
-    }, onError: _fail);
+    }).catchError(_fail);
   }
 
   void _fail(Object error, StackTrace stackTrace) {

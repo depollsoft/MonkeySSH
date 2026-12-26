@@ -21,6 +21,9 @@ enum SftpServerHabit {
   /// Fails the requests behind the one that got the end of the folder.
   closesAtEnd,
 
+  /// Never answers the requests behind the one that got the end.
+  dropsAtEnd,
+
   /// Marks the end with a reply that has no names.
   emptyAtEnd,
 
@@ -35,6 +38,9 @@ enum SftpServerHabit {
 
   /// As [drops], and answers nothing else after that either.
   hangs,
+
+  /// As [dropsAtEnd], and answers nothing else after that either.
+  hangsAtEnd,
 
   /// Starts over at the end of the folder.
   startsOver,
@@ -87,7 +93,7 @@ class SftpFolderServer {
   SftpServerHabit habit;
 
   /// Extra time for a reply, so that others overtake it.
-  final Duration Function()? detour;
+  Duration Function()? detour;
 
   /// How long one page keeps the link busy.
   final Duration pageCost;
@@ -148,6 +154,12 @@ class SftpFolderServer {
     if ((habit == SftpServerHabit.drops || habit == SftpServerHabit.hangs) &&
         others > 0) {
       _hung = habit == SftpServerHabit.hangs;
+      return;
+    }
+    if ((habit == SftpServerHabit.dropsAtEnd ||
+            habit == SftpServerHabit.hangsAtEnd) &&
+        at > names.length) {
+      _hung = habit == SftpServerHabit.hangsAtEnd;
       return;
     }
     _open[handle] = others + 1;

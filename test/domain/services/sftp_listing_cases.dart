@@ -1,7 +1,6 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:async';
-import 'dart:convert';
 import 'dart:math';
 
 import 'package:clock/clock.dart';
@@ -179,18 +178,22 @@ void registerDomainServicesSftpListingTests() {
       });
     }
 
-    test('keeps asking ahead after a file was replaced during a listing', () {
-      fakeAsync((async) {
-        final names = [...sftpFolder(1000), utf8.encode(sftpFileName(3))];
-        final server = SftpFolderServer(names);
-        final outcome = _list(async, server);
-        expect(outcome.names, hasLength(names.length));
-        expect(outcome.names, _oneByOne(async, server));
-        names.removeLast();
-        expect(_list(async, server).took, _roundTrip * 3);
-        server.expectNothingLeft(async);
+    // The second time, two batches start with the same name.
+    for (final (replaced, seenAgainAt) in [(3, 1000), (98, 200)]) {
+      test('keeps asking ahead after file $replaced was replaced', () {
+        fakeAsync((async) {
+          final names = sftpFolder(1000);
+          names.insert(seenAgainAt, names[replaced + 2]);
+          final server = SftpFolderServer(names);
+          final outcome = _list(async, server);
+          expect(outcome.names, hasLength(names.length));
+          expect(outcome.names, _oneByOne(async, server));
+          names.removeAt(seenAgainAt);
+          expect(_list(async, server).took, _roundTrip * 3);
+          server.expectNothingLeft(async);
+        });
       });
-    });
+    }
 
     test('gives up on a server that starts over instead of ending', () {
       fakeAsync((async) {
@@ -261,6 +264,39 @@ void registerDomainServicesSftpListingTests() {
       });
     });
 
+    test('has the names when a server hangs behind the end', () {
+      fakeAsync((async) {
+        for (final list in [
+          _list,
+          (FakeAsync async, SftpFolderServer server) =>
+              _run(async, () => server.sftp.listdir('/folder')),
+        ]) {
+          final server = SftpFolderServer(
+            sftpFolder(1000),
+            habit: SftpServerHabit.hangsAtEnd,
+          );
+          expect(list(async, server).names, hasLength(1002));
+          expect(list(async, server).took, _roundTrip * 13);
+          server.expectNothingLeft(async);
+        }
+      });
+    });
+
+    test('waits for slow replies of a server that was fine before', () {
+      fakeAsync((async) {
+        final server = SftpFolderServer(sftpFolder(1000));
+        _list(async, server);
+        server
+          ..opened = 0
+          ..closed.clear()
+          ..detour = () => const Duration(seconds: 3);
+        expect(_list(async, server).names, hasLength(1002));
+        expect(server.opened, 1);
+        server.detour = null;
+        expect(_list(async, server).took, _roundTrip * 3);
+      });
+    });
+
     test('needs no timeout to notice requests that were dropped', () {
       fakeAsync((async) {
         final server = SftpFolderServer(
@@ -289,6 +325,23 @@ void registerDomainServicesSftpListingTests() {
           expect(outcome.error, isA<SftpAbortError>());
           expect(outcome.took, _roundTrip * 4);
           expect(server.readdirs, lessThan(100));
+          server.expectNothingLeft(async);
+        });
+      });
+    }
+
+    for (final parallel in [null, false]) {
+      test('reads nothing when the folder is left while it opens '
+          '(parallel: $parallel)', () {
+        fakeAsync((async) {
+          final server = SftpFolderServer(
+            sftpFolder(1000),
+            connection: SftpServerTraits()..parallelReaddir = parallel,
+          );
+          final outcome = _list(async, server, stillWanted: () => false);
+          expect(outcome.error, isA<SftpAbortError>());
+          expect(outcome.took, _roundTrip);
+          expect(server.readdirs, 0);
           server.expectNothingLeft(async);
         });
       });
