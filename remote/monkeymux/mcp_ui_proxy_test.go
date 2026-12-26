@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -31,6 +32,22 @@ func TestMcpUiHelperProcess(t *testing.T) {
 		os.Exit(0)
 	case "last_words":
 		fmt.Printf("%s\n%s\n", mcpUiLastWords("a", 4000), mcpUiLastWords("b", 1000))
+		os.Exit(0)
+	case "leaves_chatter":
+		chatter := exec.Command(os.Args[0], os.Args[1:]...)
+		chatter.Env = append(os.Environ(), "MCP_UI_HELPER_MODE=chatter")
+		chatter.Stdout = os.Stdout
+		if err := chatter.Start(); err != nil {
+			os.Exit(2)
+		}
+		os.Exit(0)
+	case "chatter":
+		for range 400 {
+			if _, err := fmt.Println(mcpUiLastWords("c", 10)); err != nil {
+				os.Exit(0)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 		os.Exit(0)
 	default:
 		os.Exit(2)
@@ -1103,7 +1120,10 @@ func TestMcpUiStdioProxyEndToEnd(t *testing.T) {
 	}
 }
 
-func TestMcpUiStdioProxyDeliversTheLastOutputOfAServerThatExits(t *testing.T) {
+// wrapMcpUiHelperServer wraps TestMcpUiHelperProcess in the given mode as a
+// stdio MCP server, and returns the socket and token its proxy connects with.
+func wrapMcpUiHelperServer(t *testing.T, mode string) (string, string) {
+	t.Helper()
 	bridge, _, sockPath := newMcpUiTestBridge(t)
 	testExe, err := os.Executable()
 	if err != nil {
@@ -1114,16 +1134,20 @@ func TestMcpUiStdioProxyDeliversTheLastOutputOfAServerThatExits(t *testing.T) {
 		"command": command,
 		"args":    json.RawMessage(`["-test.run=^TestMcpUiHelperProcess$"]`),
 		"env": json.RawMessage(`[{"name":"GO_WANT_MCP_UI_HELPER_PROCESS","value":"1"},
-			{"name":"MCP_UI_HELPER_MODE","value":"last_words"}]`),
-	}, "last-words")
+			{"name":"MCP_UI_HELPER_MODE","value":"` + mode + `"}]`),
+	}, mode)
 	if !ok {
 		t.Fatal("the server was not wrapped")
 	}
+	return sockPath, entry.token
+}
 
+func TestMcpUiStdioProxyDeliversTheLastOutputOfAServerThatExits(t *testing.T) {
+	sockPath, token := wrapMcpUiHelperServer(t, "last_words")
 	agentIn, agentInWriter := io.Pipe()
 	defer agentInWriter.Close()
 	var agentOut bytes.Buffer
-	if err := runMcpStdioProxy(sockPath, entry.token, agentIn, auditAcpWriteCloser{write: func(data []byte) (int, error) {
+	if err := runMcpStdioProxy(sockPath, token, agentIn, auditAcpWriteCloser{write: func(data []byte) (int, error) {
 		if agentOut.Len() == 0 {
 			// The server exits while the agent takes in its first line.
 			time.Sleep(mcpProxyChildStopGrace + 250*time.Millisecond)
@@ -1134,6 +1158,39 @@ func TestMcpUiStdioProxyDeliversTheLastOutputOfAServerThatExits(t *testing.T) {
 	}
 	if want := mcpUiLastWords("a", 4000) + "\n" + mcpUiLastWords("b", 1000) + "\n"; agentOut.String() != want {
 		t.Fatalf("the agent got %d bytes, want %d", agentOut.Len(), len(want))
+	}
+}
+
+func TestMcpUiStdioProxyEndsWhileAProcessTheServerLeftKeepsWriting(t *testing.T) {
+	previousTimeout := mcpProxyDrainTimeout
+	mcpProxyDrainTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { mcpProxyDrainTimeout = previousTimeout })
+	sockPath, token := wrapMcpUiHelperServer(t, "leaves_chatter")
+
+	agentIn, agentInWriter := io.Pipe()
+	heard := make(chan struct{})
+	var hear sync.Once
+	proxyErr := make(chan error, 1)
+	go func() {
+		proxyErr <- runMcpStdioProxy(sockPath, token, agentIn, auditAcpWriteCloser{write: func(data []byte) (int, error) {
+			hear.Do(func() { close(heard) })
+			return len(data), nil
+		}}, io.Discard)
+	}()
+	select {
+	case <-heard:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the agent never heard the process that the server left behind")
+	}
+
+	_ = agentInWriter.Close()
+	select {
+	case err := <-proxyErr:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the proxy still runs after its agent left")
 	}
 }
 
