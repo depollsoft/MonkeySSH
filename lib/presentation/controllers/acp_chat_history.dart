@@ -141,6 +141,9 @@ class AcpChatHistory extends ChangeNotifier {
   /// The terminals of [_pages].
   var _pagedTerminals = const <String, domain.AcpDisplayTerminal>{};
 
+  /// The length of the output in [_pagedTerminals] that no page has as it is.
+  var _joinedOutputSize = 0;
+
   /// The cursors that came with [_pages], and those with the ones of the live
   /// timeline that they were last joined to.
   var _pagedCursors = const AcpSessionCursors.empty();
@@ -810,16 +813,26 @@ class AcpChatHistory extends ChangeNotifier {
     _pagedTerminals = _joinedTerminals([
       for (final page in _pages) page.timeline.terminals,
     ]);
+    final ofPages = Set<String>.identity()
+      ..addAll([
+        for (final page in _pages)
+          for (final terminal in page.timeline.terminals.values)
+            terminal.output,
+      ]);
+    _joinedOutputSize = _pagedTerminals.values
+        .map((terminal) => terminal.output)
+        .where((output) => !ofPages.contains(output))
+        .fold(0, (size, output) => size + output.length);
     _pagedCursors = joinAcpSessionCursors(
       _pages.map((page) => page.timeline.cursors),
     );
     _joinedCursors = null;
   }
 
-  /// About how much memory the pages take, with what the live timeline dropped
-  /// after them.
+  /// About how much memory the pages take, with the output that was joined from
+  /// several of them and what the live timeline dropped after them.
   int get _pagesSize => _dropped.fold(
-    _pages.fold(0, (size, page) => size + page.size),
+    _pages.fold(_joinedOutputSize, (size, page) => size + page.size),
     (size, entry) => size + domain.approximateTimelineEntryBytes(entry),
   );
 

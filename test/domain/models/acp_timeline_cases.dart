@@ -3849,7 +3849,10 @@ void registerDomainModelsAcpTimelineTests() {
             'then on.';
         final bytes = utf8.encode(text);
 
-        AcpDisplayTerminal terminalOf(Iterable<List<int>> chunks) {
+        AcpDisplayTerminal terminalOf(
+          Iterable<List<int>> chunks, {
+          bool exits = false,
+        }) {
           final builder = AcpTimelineBuilder();
           for (final chunk in chunks) {
             builder.apply(
@@ -3857,6 +3860,15 @@ void registerDomainModelsAcpTimelineTests() {
                 'sessionUpdate': 'terminal_output_chunk',
                 'terminalId': 'terminal',
                 'data': base64.encode(chunk),
+              }),
+            );
+          }
+          if (exits) {
+            builder.apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'terminal_update',
+                'terminalId': 'terminal',
+                'exitStatus': {'exitCode': 0},
               }),
             );
           }
@@ -3900,19 +3912,134 @@ void registerDomainModelsAcpTimelineTests() {
           }
         });
 
-        test('and has no more stray bytes than one can', () {
-          final part = terminalOf([
-            [0x80, 0x80],
-          ]);
-          final joined = part.continuedBy(part);
-          expect(joined.strayBytes, [0x80, 0x80, 0x80]);
-          expect(joined.output, '\uFFFD' * 4);
-          // Another character began in between.
+        test('when parts of one character overlap', () {
+          final emoji = utf8.encode('\u{1F600} x');
+          for (var from = 1; from < 4; from++) {
+            for (var laterFrom = from; laterFrom < 4; laterFrom++) {
+              final joined = terminalOf([emoji.sublist(from, 4)])
+                  .continuedBy(terminalOf([emoji.sublist(laterFrom)]));
+              // They follow each other if that can be one character.
+              if (4 - from + 4 - laterFrom <= 3) continue;
+              expect(joined, terminalOf([emoji.sublist(from)]));
+              expect(
+                terminalOf([emoji.sublist(0, from)]).continuedBy(joined).output,
+                '\u{1F600} x',
+                reason: 'from $from and $laterFrom',
+              );
+            }
+          }
+        });
+
+        test('when both parts have the middle of one', () {
+          final emoji = utf8.encode('\u{1F600} x');
+          for (final (to, laterFrom) in [(2, 1), (3, 1), (3, 2)]) {
+            expect(
+              terminalOf([emoji.sublist(0, to)])
+                  .continuedBy(terminalOf([emoji.sublist(laterFrom)]))
+                  .output,
+              '\u{1F600} x',
+              reason: 'to $to and from $laterFrom',
+            );
+          }
+          // Here with what comes after it.
           expect(
-            terminalOf([
-              [0x80, 0xF0],
-            ]).continuedBy(part).strayBytes,
-            [0x80],
+            terminalOf([emoji.sublist(2, 5)])
+                .continuedBy(terminalOf([emoji.sublist(3)])),
+            terminalOf([emoji.sublist(2)]),
+          );
+        });
+
+        test('when the later part is only the start of one', () {
+          final emoji = utf8.encode('\u{1F600}');
+          // It starts with the same bytes.
+          final here = utf8.encode('\u{1F680} on ');
+          final later = terminalOf([emoji.sublist(0, 2)]);
+          for (final since in [0, 1, 2]) {
+            final joined = terminalOf([
+              [...here, ...emoji.take(since)],
+            ]).continuedBy(later);
+            expect(joined.pendingBytes, emoji.sublist(0, 2));
+            expect(
+              joined.continuedBy(terminalOf([emoji.sublist(2)])).output,
+              '\u{1F680} on \u{1F600}',
+              reason: 'after $since bytes of it',
+            );
+          }
+        });
+
+        test('when the later part starts inside one that reads as broken', () {
+          final part = utf8.encode('\uFFFD on');
+          final joined = terminalOf([
+            part,
+          ]).continuedBy(terminalOf([part.sublist(1), utf8.encode(' and on')]));
+          expect(joined, terminalOf([part, utf8.encode(' and on')]));
+        });
+
+        test('that goes on after what a later part has', () {
+          final emoji = utf8.encode('\u{1F600}');
+          final here = terminalOf([utf8.encode(text), emoji.sublist(0, 2)]);
+          for (final part in [bytes.sublist(0, 8), bytes.sublist(12, 40)]) {
+            final joined = here.continuedBy(terminalOf([part]));
+            expect(joined, here);
+            expect(
+              joined.continuedBy(terminalOf([emoji.sublist(2)])).output,
+              '$text\u{1F600}',
+            );
+          }
+        });
+
+        test('and shows one that was unfinished when the command ended', () {
+          final here = terminalOf([
+            [0x61, 0xF0],
+          ]);
+          for (final chunks in [
+            <List<int>>[],
+            [
+              [0x98, 0x80],
+            ],
+          ]) {
+            final joined = here.continuedBy(terminalOf(chunks, exits: true));
+            expect(joined.output, 'a\uFFFD');
+            expect(joined.pendingBytes, isEmpty);
+            expect(joined.exitStatus?.exitCode, 0);
+          }
+          // Something can still come after that.
+          final builder = AcpTimelineBuilder()
+            ..apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'terminal_update',
+                'terminalId': 'terminal',
+                'exitStatus': {'exitCode': 0},
+              }),
+            )
+            ..apply(
+              AcpSessionUpdate.fromJson({
+                'sessionUpdate': 'terminal_output_chunk',
+                'terminalId': 'terminal',
+                'data': base64.encode([0x62, 0xF0]),
+              }),
+            );
+          expect(
+            here
+                .continuedBy(builder.snapshot().terminals.values.single)
+                .pendingBytes,
+            [0xF0],
+          );
+        });
+
+        test('also of a line of few characters', () {
+          // Many bytes, which few characters have by chance.
+          final line = utf8.encode('\u2500' * 12);
+          final here = terminalOf([utf8.encode('a'), line, utf8.encode('b')]);
+          expect(
+            here.continuedBy(terminalOf([line])).output,
+            'a${'\u2500' * 12}b${'\u2500' * 12}',
+          );
+          expect(
+            terminalOf([line.sublist(0, 20)])
+                .continuedBy(terminalOf([line.sublist(20)]))
+                .output,
+            '\u2500' * 12,
           );
         });
 
@@ -3967,6 +4094,11 @@ void registerDomainModelsAcpTimelineTests() {
           );
           expect(joined.outputTruncated, isTrue);
           expect(joined.strayBytes, isEmpty);
+          // With nothing new it stays as it was.
+          expect(
+            joined.continuedBy(terminalOf([utf8.encode('y' * 100)])),
+            joined,
+          );
           // Also when only the later part was too long, and the other has
           // nothing to show.
           expect(
@@ -3988,7 +4120,7 @@ void registerDomainModelsAcpTimelineTests() {
           ]);
           expect(later.output, '\uFFFD\uFFFD on');
           expect(later.strayBytes, emoji.sublist(2));
-          // Another character ended there, or none.
+          // It reads as in one part, also when another character ended there.
           for (final before in [
             utf8.encode('a'),
             [0x61, 0xC3],
@@ -3996,7 +4128,9 @@ void registerDomainModelsAcpTimelineTests() {
           ]) {
             expect(
               terminalOf([before]).continuedBy(later).output,
-              'a\uFFFD\uFFFD on',
+              terminalOf([
+                [...before, ...emoji.skip(2), ...utf8.encode(' on')],
+              ]).output,
             );
           }
         });

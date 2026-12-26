@@ -1603,6 +1603,36 @@ void main() {
       },
     );
 
+    test('counts output that it put together from pages', () async {
+      Map<String, Object?> prints(String text) => {
+        'sessionUpdate': 'terminal_output_chunk',
+        'terminalId': 'terminal',
+        'data': base64.encode(utf8.encode(text)),
+      };
+      start(
+        then: (host) => host
+          ..replaceUpdate(76, prints('a' * 10000))
+          ..replaceUpdate(94, prints('b' * 10000)),
+      );
+      view();
+      await settle();
+      reads(rowsOf(view()).first, nearStart: true);
+      await settle();
+      history.rest();
+      final onePage = history.restedSize;
+      expect(onePage, inInclusiveRange(10000, 19999));
+      view();
+      reads(rowsOf(view()).first, nearStart: true);
+      await catchUp();
+      history.rest();
+      expect(
+        view().session.timeline.terminals.values.single.output,
+        hasLength(20000),
+      );
+      // Each page has its part, and the two have made another.
+      expect(history.restedSize - onePage, inInclusiveRange(30000, 39999));
+    });
+
     test('is one row when the start was dropped only now', () async {
       start(liveMaxEntries: 12);
       view();

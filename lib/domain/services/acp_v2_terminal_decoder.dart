@@ -20,6 +20,15 @@ final class AcpV2TerminalDecoder {
   /// How many bytes of a character can follow its first.
   static const maxStrayBytes = 3;
 
+  /// How many bytes a character of several has that starts with [firstByte], or
+  /// 0 when none does.
+  static int characterLength(int firstByte) => switch (firstByte) {
+    >= 0xC2 && < 0xE0 => 2,
+    >= 0xE0 && < 0xF0 => 3,
+    >= 0xF0 && < 0xF5 => 4,
+    _ => 0,
+  };
+
   /// Maximum UTF-16 code units retained in [output].
   final int maxChars;
 
@@ -42,13 +51,7 @@ final class AcpV2TerminalDecoder {
   List<int> get pendingBytes {
     for (var start = 0; start < _lastBytes.length; start++) {
       final bytes = _lastBytes.sublist(start);
-      final length = switch (bytes.first) {
-        >= 0xC2 && < 0xE0 => 2,
-        >= 0xE0 && < 0xF0 => 3,
-        >= 0xF0 && < 0xF5 => 4,
-        _ => 0,
-      };
-      if (bytes.length >= length) continue;
+      if (bytes.length >= characterLength(bytes.first)) continue;
       // Bytes that cannot start a character were decoded as an error already.
       var decoded = false;
       const Utf8Decoder(allowMalformed: true)
@@ -63,7 +66,8 @@ final class AcpV2TerminalDecoder {
   /// [output] still has its start. Each of them reads as U+FFFD there.
   List<int> get strayBytes => _truncated ? const <int>[] : _strayBytes;
 
-  void _addBytes(List<int> bytes) {
+  /// Goes on with [bytes].
+  void addBytes(List<int> bytes) {
     if (!_begun) {
       final stray = bytes
           .takeWhile((byte) => byte & 0xC0 == 0x80)
@@ -87,7 +91,7 @@ final class AcpV2TerminalDecoder {
     if (base64Data.isEmpty) return;
     final bytes = _decodeBase64Safe(base64Data);
     if (bytes == null || bytes.isEmpty) return;
-    _addBytes(bytes);
+    addBytes(bytes);
   }
 
   /// Replaces all accumulated output with a full base64 snapshot from
@@ -123,7 +127,7 @@ final class AcpV2TerminalDecoder {
         output.length > strayBytes.length || strayBytes.length == maxStrayBytes;
     _appendDecoded(output);
     _truncated = _truncated || truncated;
-    if (pendingBytes.isNotEmpty) _addBytes(pendingBytes);
+    if (pendingBytes.isNotEmpty) addBytes(pendingBytes);
   }
 
   /// Clears all retained output and resets UTF-8 decoder state.

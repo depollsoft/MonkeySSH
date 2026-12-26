@@ -362,10 +362,12 @@ const _certainRepeat = 16;
 
 /// How much of the start of [later] is in [earlier] already, when both are
 /// from one text that only grows, or `null` when [later] has all of it.
-int? _repeatedLength(String earlier, String later) {
+///
+/// Only when it [isLong] can [later] be from the middle of [earlier].
+int? _repeatedLength(String earlier, String later, {bool? isLong}) {
   if (later.contains(earlier)) return null;
   if (earlier.startsWith(later) ||
-      later.length >= _certainRepeat && earlier.contains(later)) {
+      (isLong ?? later.length >= _certainRepeat) && earlier.contains(later)) {
     return later.length;
   }
   return _overlap(earlier.codeUnits, later.codeUnits);
@@ -1529,93 +1531,95 @@ final class AcpDisplayTerminal {
 
   /// This terminal as it went on in [later], the same one from another
   /// timeline, which can have begun after the first updates.
+  ///
+  /// The bytes of both are joined, not what they read as: a character can have
+  /// been cut in two. The output is what one decoder makes of them.
   AcpDisplayTerminal continuedBy(AcpDisplayTerminal later) {
-    final (joined, :isLater, :stray, :pending) = _joinedOutput(later);
-    final kept = _tailSubstring(joined, kAcpToolStreamedOutputMaxChars);
+    final joined = _joinedWith(later);
     final granting = later.hasCapabilities ? later : this;
     return AcpDisplayTerminal(
       terminalId: terminalId,
       command: later.command ?? command,
       cwd: later.cwd ?? cwd,
       size: later.size ?? size,
-      output: kept,
-      strayBytes: kept.length < joined.length ? const [] : stray,
-      pendingBytes: pending,
+      output: joined?.output ?? later.output,
+      strayBytes: joined?.strayBytes ?? later.strayBytes,
+      pendingBytes: joined?.pendingBytes ?? later.pendingBytes,
       hasWholeOutput: later.hasWholeOutput || hasWholeOutput,
-      outputTruncated:
-          (isLater ? later.outputTruncated : outputTruncated) ||
-          kept.length < joined.length,
+      outputTruncated: joined?.truncated ?? later.outputTruncated,
       exitStatus: later.exitStatus ?? exitStatus,
       canCancel: granting.canCancel,
       hasCapabilities: granting.hasCapabilities,
     );
   }
 
-  /// The output of this terminal and of [later], whether that is all from
-  /// [later], and the [strayBytes] and [pendingBytes] of the result.
-  (String, {bool isLater, List<int> stray, List<int> pending}) _joinedOutput(
-    AcpDisplayTerminal later,
-  ) {
-    if (later.hasWholeOutput) {
-      return (
-        later.output,
-        isLater: true,
-        stray: later.strayBytes,
-        pending: later.pendingBytes,
-      );
+  /// A decoder with the output of this and of [later], or `null` when [later]
+  /// has all of it.
+  AcpV2TerminalDecoder? _joinedWith(AcpDisplayTerminal later) {
+    // Most often it does, and this takes no time then.
+    if (later.hasWholeOutput ||
+        strayBytes.isEmpty &&
+            pendingBytes.isEmpty &&
+            later.output.contains(output, later.strayBytes.length)) {
+      return null;
     }
-    // What the stray bytes read as says nothing of a repeat.
-    final whole = output.substring(strayBytes.length);
-    final since = later.output.substring(later.strayBytes.length);
-    final isStray = whole.isEmpty && strayBytes.isNotEmpty;
-    final repeated = isStray
-        ? 0
-        : strayBytes.length > later.strayBytes.length && since.startsWith(whole)
-        // Both start in one character, and this has more of it.
-        ? whole.length
-        : _repeatedLength(whole, since);
-    if ((repeated ?? whole.length) < _certainRepeat &&
-        pendingBytes.isNotEmpty &&
-        later.strayBytes.isNotEmpty) {
-      // One character can have been cut in two here.
-      final cut = [...pendingBytes, ...later.strayBytes];
-      final between = AcpV2TerminalDecoder()
-        ..restore('', truncated: false, pendingBytes: cut);
-      final goesOn = since.isNotEmpty || later.pendingBytes.isNotEmpty;
-      // U+FFFD can also be the character that was cut.
-      if (between.output.isEmpty
-          ? !goesOn
-          : const ListEquality<int>().equals(
-              utf8.encode(between.output),
-              cut,
-            )) {
-        return (
-          '$output${between.output}$since',
-          isLater: false,
-          stray: strayBytes,
-          pending: goesOn ? later.pendingBytes : between.pendingBytes,
-        );
-      }
-    }
-    return (
-      switch (repeated) {
-        null => later.output,
-        0 => '$output${later.output}',
-        _ => '$output${since.substring(repeated)}',
-      },
-      isLater: repeated == null,
-      stray: repeated == null
-          ? later.strayBytes
-          : isStray && pendingBytes.isEmpty
-          ? [
-              ...strayBytes,
-              ...later.strayBytes,
-            ].take(AcpV2TerminalDecoder.maxStrayBytes).toList()
-          : strayBytes,
-      pending: later.output.isEmpty && later.pendingBytes.isEmpty
-          ? pendingBytes
-          : later.pendingBytes,
+    final here = _bytes;
+    final since = later._bytes;
+    final repeated = later.output.isEmpty
+        // The start of a character is in many: only the end can have it too.
+        ? _overlap(here.codeUnits, since.codeUnits)
+        : _repeatedBytes(here, since, endsInside: _endsInside(later));
+    if (repeated == null) return null;
+    final joined = AcpV2TerminalDecoder()
+      ..restore('', truncated: outputTruncated)
+      ..addBytes(latin1.encode('$here${since.substring(repeated)}'));
+    // No more came of a character that was unfinished when the command ended.
+    if (later.exitStatus != null && later.pendingBytes.isEmpty) joined.flush();
+    return joined;
+  }
+
+  /// The bytes of the output, each as one character, to be searched like a text.
+  String get _bytes => [
+    strayBytes,
+    utf8.encode(output.substring(strayBytes.length)),
+    pendingBytes,
+  ].map(latin1.decode).join();
+
+  /// How many bytes [since] starts with that [here] has already, or `null` when
+  /// [since] has all of [here], which can be cut inside one character with it.
+  static int? _repeatedBytes(
+    String here,
+    String since, {
+    required bool endsInside,
+  }) {
+    int charactersIn(String bytes) =>
+        bytes.codeUnits.where((byte) => byte & 0xC0 != 0x80).length;
+    final repeated = _repeatedLength(
+      here,
+      since,
+      isLong: charactersIn(since) >= _certainRepeat,
     );
+    // Few characters can be in both by chance, and then the one that was cut
+    // counts.
+    return endsInside &&
+            charactersIn(
+                  repeated == null ? here : since.substring(0, repeated),
+                ) <
+                _certainRepeat
+        ? 0
+        : repeated;
+  }
+
+  /// Whether this can end inside a character that goes on in [later].
+  bool _endsInside(AcpDisplayTerminal later) {
+    final more = later.strayBytes.length;
+    if (pendingBytes.isNotEmpty) {
+      final length = AcpV2TerminalDecoder.characterLength(pendingBytes.first);
+      return more > 0 && pendingBytes.length + more <= length;
+    }
+    return strayBytes.isNotEmpty &&
+        strayBytes.length == output.length &&
+        strayBytes.length + more <= AcpV2TerminalDecoder.maxStrayBytes;
   }
 
   @override
