@@ -90,6 +90,12 @@ class TestActiveSessionsNotifier extends ActiveSessionsNotifier {
   SshSession? getSession(int connectionId) => _sessions[connectionId];
 
   @override
+  List<int> getConnectionsForHost(int hostId) => [
+    for (final session in _sessions.values)
+      if (session.hostId == hostId) session.connectionId,
+  ];
+
+  @override
   Future<void> syncBackgroundStatus() async {}
 }
 

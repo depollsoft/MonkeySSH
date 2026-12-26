@@ -15,8 +15,8 @@ import 'package:monkeyssh/presentation/widgets/brand_error_state.dart';
 import 'package:monkeyssh/presentation/widgets/host_port_forward_editor_sheet.dart';
 
 import '../helpers/mocks.dart';
-import '../helpers/terminal_session_fixture.dart';
-import '../helpers/test_fixtures.dart' show testPortForward;
+import '../helpers/test_fixtures.dart'
+    show TestActiveSessionsNotifier, testPortForward;
 
 class _RecordingSshSession extends SshSession {
   _RecordingSshSession({
@@ -217,7 +217,7 @@ void main() {
                 portForwardRepository,
               ),
               activeSessionsProvider.overrideWith(
-                () => TestActiveSessionsNotifier(session),
+                () => TestActiveSessionsNotifier(sessions: [session]),
               ),
             ],
             child: MaterialApp.router(routerConfig: router),
@@ -290,11 +290,13 @@ void main() {
           ),
           activeSessionsProvider.overrideWith(
             () => TestActiveSessionsNotifier(
-              _RecordingSshSession(
-                connectionId: 7,
-                hostId: 10,
-                client: MockSshClient(),
-              ),
+              sessions: [
+                _RecordingSshSession(
+                  connectionId: 7,
+                  hostId: 10,
+                  client: MockSshClient(),
+                ),
+              ],
             ),
           ),
         ],
@@ -403,11 +405,13 @@ void main() {
             // Connected to another host only, so nothing applies live.
             activeSessionsProvider.overrideWith(
               () => TestActiveSessionsNotifier(
-                _RecordingSshSession(
-                  connectionId: 7,
-                  hostId: 99,
-                  client: MockSshClient(),
-                ),
+                sessions: [
+                  _RecordingSshSession(
+                    connectionId: 7,
+                    hostId: 99,
+                    client: MockSshClient(),
+                  ),
+                ],
               ),
             ),
           ],

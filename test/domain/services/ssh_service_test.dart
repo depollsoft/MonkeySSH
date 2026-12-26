@@ -942,39 +942,6 @@ class _RecordingAutomaticForwardSession extends SshSession {
   }
 }
 
-class _OwnershipActiveSessionsNotifier extends ActiveSessionsNotifier {
-  _OwnershipActiveSessionsNotifier({
-    required this.sessions,
-    required this.connectionStates,
-  });
-
-  final List<SshSession> sessions;
-  final Map<int, SshConnectionState> connectionStates;
-
-  @override
-  Map<int, SshConnectionState> build() => connectionStates;
-
-  @override
-  List<int> getConnectionsForHost(int hostId) => sessions
-      .where((session) => session.hostId == hostId)
-      .map((session) => session.connectionId)
-      .toList(growable: false);
-
-  @override
-  SshSession? getSession(int connectionId) {
-    for (final session in sessions) {
-      if (session.connectionId == connectionId) {
-        return session;
-      }
-    }
-    return null;
-  }
-
-  @override
-  SshConnectionState getState(int connectionId) =>
-      connectionStates[connectionId] ?? SshConnectionState.disconnected;
-}
-
 HostRepository _hostRepository([Host? host]) {
   final repository = MockHostRepository();
   when(() => repository.getById(host?.id ?? any()))
@@ -1001,15 +968,7 @@ ProviderContainer _sessionsContainer({
       ),
       if (sessions != null)
         activeSessionsProvider.overrideWith(
-          () => _OwnershipActiveSessionsNotifier(
-            sessions: sessions,
-            connectionStates:
-                states ??
-                {
-                  for (final session in sessions)
-                    session.connectionId: SshConnectionState.connected,
-                },
-          ),
+          () => TestActiveSessionsNotifier(sessions: sessions, states: states),
         ),
     ],
   );

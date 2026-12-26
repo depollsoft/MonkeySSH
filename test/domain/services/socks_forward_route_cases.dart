@@ -6,8 +6,7 @@ import 'package:monkeyssh/domain/services/socks_forward_route.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
 import '../../helpers/mocks.dart';
-import '../../helpers/terminal_session_fixture.dart';
-import '../../helpers/test_fixtures.dart' show testSocksForward, testSshSession;
+import '../../helpers/test_fixtures.dart';
 
 /// Registers tests from socks_forward_route_test.dart.
 void registerDomainServicesSocksForwardRouteTests() {
@@ -28,7 +27,7 @@ void registerDomainServicesSocksForwardRouteTests() {
       final container = ProviderContainer(
         overrides: [
           activeSessionsProvider.overrideWith(
-            () => TestActiveSessionsNotifier(session),
+            () => TestActiveSessionsNotifier(sessions: [session]),
           ),
         ],
       );

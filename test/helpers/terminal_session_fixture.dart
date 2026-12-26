@@ -15,35 +15,7 @@ import 'package:monkeyssh/domain/services/ssh_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
 
 import 'mocks.dart';
-import 'test_fixtures.dart' show testHost;
-
-class TestActiveSessionsNotifier extends ActiveSessionsNotifier {
-  TestActiveSessionsNotifier(this.session);
-
-  final SshSession session;
-
-  @override
-  Map<int, SshConnectionState> build() => <int, SshConnectionState>{
-    session.connectionId: SshConnectionState.connected,
-  };
-
-  @override
-  ConnectionAttemptStatus? getConnectionAttempt(int hostId) => null;
-
-  @override
-  List<int> getConnectionsForHost(int hostId) =>
-      hostId == session.hostId ? <int>[session.connectionId] : const <int>[];
-
-  @override
-  ActiveConnection? getActiveConnection(int connectionId) => null;
-
-  @override
-  SshSession? getSession(int connectionId) =>
-      connectionId == session.connectionId ? session : null;
-
-  @override
-  Future<void> syncBackgroundStatus() async {}
-}
+import 'test_fixtures.dart' show TestActiveSessionsNotifier, testHost;
 
 class TerminalSessionFixture {
   TerminalSessionFixture({
@@ -96,7 +68,7 @@ class TerminalSessionFixture {
         hostRepositoryProvider.overrideWithValue(hostRepository),
         sharedClipboardProvider.overrideWith((ref) async => false),
         activeSessionsProvider.overrideWith(
-          () => TestActiveSessionsNotifier(session),
+          () => TestActiveSessionsNotifier(sessions: [session]),
         ),
       ],
     );

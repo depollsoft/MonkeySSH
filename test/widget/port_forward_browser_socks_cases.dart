@@ -25,11 +25,6 @@ import '../helpers/tooltip_finder.dart';
 
 class _Settings extends Mock implements SettingsService {}
 
-class _NoSessions extends ActiveSessionsNotifier {
-  @override
-  Map<int, SshConnectionState> build() => {};
-}
-
 /// Records native proxy calls and web view creation in one timeline.
 final _events = <String>[];
 
@@ -346,7 +341,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
         ProviderScope(
           overrides: [
             settingsServiceProvider.overrideWithValue(settings),
-            activeSessionsProvider.overrideWith(_NoSessions.new),
+            activeSessionsProvider.overrideWith(TestActiveSessionsNotifier.new),
             socksBrowserProxyServiceProvider.overrideWithValue(
               SocksBrowserProxyService(
                 platform: TargetPlatform.iOS,
@@ -994,7 +989,7 @@ void registerWidgetPortForwardBrowserSocksTests() {
         ProviderScope(
           overrides: [
             settingsServiceProvider.overrideWithValue(settings),
-            activeSessionsProvider.overrideWith(_NoSessions.new),
+            activeSessionsProvider.overrideWith(TestActiveSessionsNotifier.new),
             socksBrowserProxyServiceProvider.overrideWithValue(proxy),
           ],
           child: MaterialApp(
