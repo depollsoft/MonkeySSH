@@ -1664,9 +1664,7 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
   }
 
   bool get _isTerminalOutputFollowPaused =>
-      _terminalOutputPauseTouchPointers.isNotEmpty ||
-      (_isNativeSelectionMode && _readSystemSelectionPlainText() != null) ||
-      _hasActiveSystemSelection;
+      _terminalOutputPauseTouchPointers.isNotEmpty || _hasActiveSystemSelection;
 
   bool get _terminalLiveOutputAutoScrollEnabled =>
       _shouldFollowLiveOutput && !_isTerminalOutputFollowPaused;
@@ -4025,6 +4023,8 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
     });
   }
 
+  bool _hadActiveSelection = false;
+
   void _onSelectionChanged() {
     if (!mounted) {
       return;
@@ -4032,7 +4032,13 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
 
     final hasActiveSelection = _hasActiveSystemSelection;
     _syncTerminalLiveOutputAutoScroll();
-    setState(() {});
+    // Dragging a selection gets here for every cell it crosses. Outside the
+    // terminal view, which follows the controller itself, nothing on this
+    // screen shows how far a selection reaches.
+    if (!hasActiveSelection || !_hadActiveSelection) {
+      setState(() {});
+    }
+    _hadActiveSelection = hasActiveSelection;
     if (!hasActiveSelection &&
         _shouldFollowLiveOutput &&
         !_isTerminalOutputFollowPaused) {
@@ -15692,13 +15698,19 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
           label: 'Snippets',
           action: 'snippets',
         ),
-        if (_currentTerminalSelectionText() != null)
-          _terminalOverflowMenuItem(
-            context: context,
-            icon: Icons.bookmark_add_outlined,
-            label: 'Create snippet',
-            action: 'create_snippet',
-          ),
+        // Built while the menu is open, so that a selection being dragged is
+        // not searched for text on every change.
+        ListenableBuilder(
+          listenable: _terminalController,
+          builder: (context, _) => _selectionHasText
+              ? _terminalOverflowMenuItem(
+                  context: context,
+                  icon: Icons.bookmark_add_outlined,
+                  label: 'Create snippet',
+                  action: 'create_snippet',
+                )
+              : const SizedBox.shrink(),
+        ),
         _terminalOverflowSubmenuButton(
           context: context,
           isMobile: isMobile,
@@ -17756,9 +17768,6 @@ class _TerminalScreenState extends ConsumerState<TerminalScreen>
       liveOutputAutoScrollListenable: _liveOutputAutoScrollNotifier,
       useSystemSelection: isMobile || _isNativeSelectionMode,
       systemSelectionContextMenuBuilder: _buildTerminalSelectionContextMenu,
-      onSystemSelectionChanged: _isNativeSelectionMode
-          ? (_) => _onSelectionChanged()
-          : null,
       focusNode: _terminalFocusNode,
       cursorFocusNode: isMobile ? _terminalFocusNode : null,
       theme: terminalTheme.toXtermTheme(),

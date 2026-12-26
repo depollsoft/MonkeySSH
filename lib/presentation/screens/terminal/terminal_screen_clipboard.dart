@@ -359,6 +359,24 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     );
   }
 
+  /// Whether the selection holds anything to make a snippet of. Stops at the
+  /// first text it finds, so a long selection costs no more than a short one.
+  bool get _selectionHasText {
+    final selection = _terminalController.selection;
+    if (selection == null) {
+      return false;
+    }
+    final lines = _terminal.buffer.lines;
+    return selection.toSegments().any(
+      (segment) =>
+          segment.line < lines.length &&
+          lines[segment.line]
+              .getText(segment.start, segment.end)
+              .trim()
+              .isNotEmpty,
+    );
+  }
+
   // Reads the live system selection from the terminal's render object. This is
   // the source of truth on mobile (`useSystemSelection: true`), where Flutter's
   // SelectionArea owns the selection rather than the xterm controller.
