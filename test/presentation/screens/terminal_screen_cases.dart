@@ -2295,6 +2295,16 @@ void registerTerminalScreenTests({
           ),
     );
 
+    List<Override> muxOverrides(
+      MonkeyMuxInstallerService installer,
+      TmuxService tmux,
+      MonkeyMuxService mux,
+    ) => [
+      monkeyMuxInstallerServiceProvider.overrideWithValue(installer),
+      tmuxServiceProvider.overrideWithValue(tmux),
+      monkeyMuxServiceProvider.overrideWithValue(mux),
+    ];
+
     // The terminal as a route that a disconnect can leave.
     Widget terminalOverHome() => MaterialApp(
       initialRoute: '/terminal',
@@ -6759,13 +6769,11 @@ void registerTerminalScreenTests({
         await tester.pumpWidget(
           buildScreen(
             activeSessions: activeSessions,
-            overrides: [
-              tmuxServiceProvider.overrideWithValue(tmuxService),
-              monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-              monkeyMuxInstallerServiceProvider.overrideWithValue(
-                monkeyMuxInstallerService,
-              ),
-            ],
+            overrides: muxOverrides(
+              monkeyMuxInstallerService,
+              tmuxService,
+              monkeyMuxService,
+            ),
           ),
         );
         expect(session.terminal, isNotNull);
@@ -6886,13 +6894,11 @@ void registerTerminalScreenTests({
 
           await tester.pumpWidget(
             buildScreen(
-              overrides: [
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-                monkeyMuxInstallerServiceProvider.overrideWithValue(
-                  monkeyMuxInstallerService,
-                ),
-              ],
+              overrides: muxOverrides(
+                monkeyMuxInstallerService,
+                tmuxService,
+                monkeyMuxService,
+              ),
             ),
           );
           await tester.pump();
@@ -14043,22 +14049,17 @@ void registerTerminalScreenTests({
               on: testSession,
               version: '0.1.279',
             );
-            when(
-              () => monkeyMuxService.hasForegroundClientOrThrow(
-                testSession,
-                'work',
-              ),
-            ).thenAnswer((_) async => true);
           }
-          when(() => monkeyMuxService.listWindows(session, 'work'))
-              .thenAnswer((_) async => initialWindows);
-          when(() => monkeyMuxService.listWindows(reconnectSession, 'work'))
-              .thenAnswer((_) async => initialWindows);
-          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
-              .thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.watchWindowChanges(reconnectSession, 'work'),
-          ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          stubMuxWindows(
+            monkeyMuxService,
+            () => initialWindows,
+            events: windowEvents.stream,
+          );
+          stubMuxWindows(
+            monkeyMuxService,
+            () => initialWindows,
+            on: reconnectSession,
+          );
           when(() => monkeyMuxService.viewAcpWindow(session, 'work', bridgeB))
               .thenAnswer((_) async {
                 if (!switchStarted.isCompleted) switchStarted.complete();
@@ -14183,22 +14184,17 @@ void registerTerminalScreenTests({
               on: testSession,
               version: '0.1.279',
             );
-            when(
-              () => monkeyMuxService.hasForegroundClientOrThrow(
-                testSession,
-                'work',
-              ),
-            ).thenAnswer((_) async => true);
           }
-          when(() => monkeyMuxService.listWindows(session, 'work'))
-              .thenAnswer((_) async => initialWindows);
-          when(() => monkeyMuxService.listWindows(reconnectSession, 'work'))
-              .thenAnswer((_) async => initialWindows);
-          when(() => monkeyMuxService.watchWindowChanges(session, 'work'))
-              .thenAnswer((_) => windowEvents.stream);
-          when(
-            () => monkeyMuxService.watchWindowChanges(reconnectSession, 'work'),
-          ).thenAnswer((_) => const Stream<TmuxWindowChangeEvent>.empty());
+          stubMuxWindows(
+            monkeyMuxService,
+            () => initialWindows,
+            events: windowEvents.stream,
+          );
+          stubMuxWindows(
+            monkeyMuxService,
+            () => initialWindows,
+            on: reconnectSession,
+          );
           when(() => monkeyMuxService.viewAcpWindow(session, 'work', bridgeA))
               .thenAnswer((_) async {
                 if (!openAStarted.isCompleted) openAStarted.complete();
@@ -22570,11 +22566,7 @@ void registerTerminalScreenTests({
               buildScreen(
                 overrides: [
                   settingsServiceProvider.overrideWithValue(settingsService),
-                  monkeyMuxInstallerServiceProvider.overrideWithValue(
-                    installer,
-                  ),
-                  tmuxServiceProvider.overrideWithValue(tmuxService),
-                  monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+                  ...muxOverrides(installer, tmuxService, monkeyMuxService),
                   agentWorktreeLauncherProvider.overrideWithValue(
                     AgentWorktreeLauncher(
                       service: worktrees,
@@ -22775,11 +22767,11 @@ void registerTerminalScreenTests({
             buildScreen(
               overrides: [
                 settingsServiceProvider.overrideWithValue(settingsService),
-                monkeyMuxInstallerServiceProvider.overrideWithValue(
+                ...muxOverrides(
                   monkeyMuxInstallerService,
+                  tmuxService,
+                  monkeyMuxService,
                 ),
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
               ],
               openedFromLink: true,
             ),
@@ -22902,11 +22894,11 @@ void registerTerminalScreenTests({
             buildScreen(
               overrides: [
                 settingsServiceProvider.overrideWithValue(settingsService),
-                monkeyMuxInstallerServiceProvider.overrideWithValue(
+                ...muxOverrides(
                   monkeyMuxInstallerService,
+                  tmuxService,
+                  monkeyMuxService,
                 ),
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
               ],
               startPresetAgent: true,
             ),
@@ -23001,9 +22993,7 @@ void registerTerminalScreenTests({
             buildScreen(
               overrides: [
                 settingsServiceProvider.overrideWithValue(settingsService),
-                monkeyMuxInstallerServiceProvider.overrideWithValue(installer),
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+                ...muxOverrides(installer, tmuxService, monkeyMuxService),
                 agentWorktreeLauncherProvider.overrideWithValue(
                   AgentWorktreeLauncher(
                     service: worktrees,
@@ -23153,11 +23143,7 @@ void registerTerminalScreenTests({
               buildScreen(
                 overrides: [
                   settingsServiceProvider.overrideWithValue(settingsService),
-                  monkeyMuxInstallerServiceProvider.overrideWithValue(
-                    installer,
-                  ),
-                  tmuxServiceProvider.overrideWithValue(tmuxService),
-                  monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+                  ...muxOverrides(installer, tmuxService, monkeyMuxService),
                   agentWorktreeLauncherProvider.overrideWithValue(
                     AgentWorktreeLauncher(
                       service: worktrees,
@@ -23394,11 +23380,11 @@ void registerTerminalScreenTests({
               activeSessions: activeSessions,
               overrides: [
                 settingsServiceProvider.overrideWithValue(settingsService),
-                monkeyMuxInstallerServiceProvider.overrideWithValue(
+                ...muxOverrides(
                   monkeyMuxInstallerService,
+                  tmuxService,
+                  monkeyMuxService,
                 ),
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
               ],
               startPresetAgent: true,
             ),
@@ -23508,11 +23494,11 @@ void registerTerminalScreenTests({
               activeSessions: activeSessions,
               overrides: [
                 settingsServiceProvider.overrideWithValue(settingsService),
-                monkeyMuxInstallerServiceProvider.overrideWithValue(
+                ...muxOverrides(
                   monkeyMuxInstallerService,
+                  tmuxService,
+                  monkeyMuxService,
                 ),
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
               ],
             ),
           );
@@ -23696,11 +23682,11 @@ void registerTerminalScreenTests({
             activeSessions: activeSessions,
             overrides: [
               settingsServiceProvider.overrideWithValue(settingsService),
-              monkeyMuxInstallerServiceProvider.overrideWithValue(
+              ...muxOverrides(
                 monkeyMuxInstallerService,
+                tmuxService,
+                monkeyMuxService,
               ),
-              tmuxServiceProvider.overrideWithValue(tmuxService),
-              monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
               acpSessionManagerProvider.overrideWithValue(acpManager),
             ],
           ),
@@ -24489,13 +24475,11 @@ void registerTerminalScreenTests({
 
         await tester.pumpWidget(
           buildScreen(
-            overrides: [
-              monkeyMuxInstallerServiceProvider.overrideWithValue(
-                monkeyMuxInstallerService,
-              ),
-              tmuxServiceProvider.overrideWithValue(tmuxService),
-              monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-            ],
+            overrides: muxOverrides(
+              monkeyMuxInstallerService,
+              tmuxService,
+              monkeyMuxService,
+            ),
           ),
         );
 
@@ -24560,13 +24544,11 @@ void registerTerminalScreenTests({
 
         await tester.pumpWidget(
           buildScreen(
-            overrides: [
-              monkeyMuxInstallerServiceProvider.overrideWithValue(
-                monkeyMuxInstallerService,
-              ),
-              tmuxServiceProvider.overrideWithValue(tmuxService),
-              monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-            ],
+            overrides: muxOverrides(
+              monkeyMuxInstallerService,
+              tmuxService,
+              monkeyMuxService,
+            ),
           ),
         );
         await tester.pump();
@@ -24668,11 +24650,7 @@ void registerTerminalScreenTests({
               buildScreen(
                 overrides: [
                   settingsServiceProvider.overrideWithValue(settingsService),
-                  monkeyMuxInstallerServiceProvider.overrideWithValue(
-                    installer,
-                  ),
-                  tmuxServiceProvider.overrideWithValue(tmuxService),
-                  monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
+                  ...muxOverrides(installer, tmuxService, monkeyMuxService),
                 ],
               ),
             );
@@ -24897,13 +24875,11 @@ void registerTerminalScreenTests({
 
           await tester.pumpWidget(
             buildScreen(
-              overrides: [
-                monkeyMuxInstallerServiceProvider.overrideWithValue(
-                  monkeyMuxInstallerService,
-                ),
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-              ],
+              overrides: muxOverrides(
+                monkeyMuxInstallerService,
+                tmuxService,
+                monkeyMuxService,
+              ),
             ),
           );
 
@@ -25208,15 +25184,7 @@ void registerTerminalScreenTests({
             );
 
             await tester.pumpWidget(
-              buildScreen(
-                overrides: [
-                  monkeyMuxInstallerServiceProvider.overrideWithValue(
-                    installer,
-                  ),
-                  tmuxServiceProvider.overrideWithValue(tmux),
-                  monkeyMuxServiceProvider.overrideWithValue(mux),
-                ],
-              ),
+              buildScreen(overrides: muxOverrides(installer, tmux, mux)),
             );
             await tester.pump();
             await tester.pump(const Duration(milliseconds: 300));
@@ -25323,13 +25291,11 @@ void registerTerminalScreenTests({
 
           await tester.pumpWidget(
             buildScreen(
-              overrides: [
-                monkeyMuxInstallerServiceProvider.overrideWithValue(
-                  monkeyMuxInstallerService,
-                ),
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-              ],
+              overrides: muxOverrides(
+                monkeyMuxInstallerService,
+                tmuxService,
+                monkeyMuxService,
+              ),
             ),
           );
 
@@ -25377,13 +25343,11 @@ void registerTerminalScreenTests({
 
           await tester.pumpWidget(
             buildScreen(
-              overrides: [
-                monkeyMuxInstallerServiceProvider.overrideWithValue(
-                  monkeyMuxInstallerService,
-                ),
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-              ],
+              overrides: muxOverrides(
+                monkeyMuxInstallerService,
+                tmuxService,
+                monkeyMuxService,
+              ),
             ),
           );
           await tester.pump();
@@ -25426,13 +25390,11 @@ void registerTerminalScreenTests({
 
           await tester.pumpWidget(
             buildScreen(
-              overrides: [
-                monkeyMuxInstallerServiceProvider.overrideWithValue(
-                  monkeyMuxInstallerService,
-                ),
-                tmuxServiceProvider.overrideWithValue(tmuxService),
-                monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-              ],
+              overrides: muxOverrides(
+                monkeyMuxInstallerService,
+                tmuxService,
+                monkeyMuxService,
+              ),
             ),
           );
 
@@ -25498,13 +25460,11 @@ void registerTerminalScreenTests({
 
             await tester.pumpWidget(
               buildScreen(
-                overrides: [
-                  monkeyMuxInstallerServiceProvider.overrideWithValue(
-                    monkeyMuxInstallerService,
-                  ),
-                  tmuxServiceProvider.overrideWithValue(tmuxService),
-                  monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
-                ],
+                overrides: muxOverrides(
+                  monkeyMuxInstallerService,
+                  tmuxService,
+                  monkeyMuxService,
+                ),
               ),
             );
 
@@ -25637,11 +25597,11 @@ void registerTerminalScreenTests({
                   sshServiceProvider.overrideWithValue(
                     _SingleSessionSshService(session),
                   ),
-                  monkeyMuxInstallerServiceProvider.overrideWithValue(
+                  ...muxOverrides(
                     monkeyMuxInstallerService,
+                    tmuxService,
+                    monkeyMuxService,
                   ),
-                  tmuxServiceProvider.overrideWithValue(tmuxService),
-                  monkeyMuxServiceProvider.overrideWithValue(monkeyMuxService),
                 ],
               ),
             );
