@@ -315,6 +315,18 @@ class WaitTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertEqual(output, 'title\nreview\nbody\n\nNEXT: next\n')
 
+    def test_short_deadline_caps_sleep_and_does_not_start_another_query(self):
+        stream = io.StringIO()
+        stream.reconfigure = mock.Mock()
+        with (mock.patch.object(pr_next, 'look', return_value=pr_next.Status(True, 'waiting')) as look,
+              mock.patch.object(sys, 'argv', ['pr_next', '7', '--wait', '--timeout', '2']),
+              mock.patch.object(sys, 'stdout', stream),
+              mock.patch.object(pr_next.time, 'monotonic', side_effect=[0, 0.5, 2]),
+              mock.patch.object(pr_next.time, 'sleep') as sleep):
+            self.assertEqual(pr_next.main(), 75)
+            sleep.assert_called_once_with(1.5)
+            look.assert_called_once_with(7)
+
     def test_timeout_differs_from_a_failure(self):
         self.assertEqual(self.invoke(pr_next.Status(True, 'waiting'))[0], 75)
 

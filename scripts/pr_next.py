@@ -381,12 +381,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('number', type=int)
     parser.add_argument('--wait', action='store_true', help='return only when there is something to do, or it merged')
-    parser.add_argument('--timeout', type=int, default=3000, help='seconds to wait at most (default: 3000)')
+    parser.add_argument('--timeout', type=int, default=3000, help='poll for this many seconds, allowing in-flight queries to finish (default 3000)')
     parser.add_argument('--interval', type=int, default=30, help=argparse.SUPPRESS)
     parser.add_argument('--reply', metavar='THREAD', help='answer a review thread with the text on standard input')
     parser.add_argument('--resolve', action='store_true', help='with --reply: also resolve the thread')
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding='utf-8')
+    if args.timeout < 0 or args.interval < 1:
+        parser.error('timeout must be nonnegative and interval must be positive')
     if args.reply:
         text = sys.stdin.buffer.read().decode('utf-8-sig').strip()
         if not text:
@@ -406,9 +408,12 @@ def main() -> int:
             status = None
         if status and (not args.wait or not status.waiting):
             break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(args.interval, remaining))
         if time.monotonic() >= deadline:
             break
-        time.sleep(args.interval)
     if status is None:
         return 1
     print(plain('\n'.join(status.facts)))
