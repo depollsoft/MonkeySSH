@@ -38,14 +38,6 @@ func TestOrchestratorSaysWhenAnAgentKeepsAnOptionsOldValue(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			if test.chatty {
-				go func() {
-					for ctx.Err() == nil {
-						sendUpdates()
-						time.Sleep(handoffModelUpdateWait / 10)
-					}
-				}()
-			}
 			bridge.stdin = auditAcpWriteCloser{write: func(data []byte) (int, error) {
 				if request := parseAcpEnvelope(data); len(request.ID) > 0 {
 					sendUpdates()
@@ -62,6 +54,14 @@ func TestOrchestratorSaysWhenAnAgentKeepsAnOptionsOldValue(t *testing.T) {
 			}
 			options.mergeConfigOptions(advertised.ConfigOptions)
 			bridge.sessionOptions = map[string]handoffSessionOptions{"chat": options}
+			if test.chatty {
+				go func() {
+					for ctx.Err() == nil {
+						sendUpdates()
+						time.Sleep(handoffModelUpdateWait / 10)
+					}
+				}()
+			}
 
 			err := bridge.applyOrchestratorSessionOptions(ctx, "chat", handoffTurnOptions{
 				configOptions: map[string]any{"fast": true},
