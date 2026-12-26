@@ -25,7 +25,8 @@ import 'package:flutter/widgets.dart';
 /// it.
 ///
 /// Vertical lists that grow either down or up anchor along their growth
-/// direction. Size changes caused by new constraints, such as a width change,
+/// direction. One that grows up keeps the lower end of the viewport that way,
+/// or the upper end while [holdsTop] returns true. Size changes caused by new constraints, such as a width change,
 /// are left to the scroll physics.
 ///
 /// A [SliverList] also lays out every child between where it was and where it
@@ -45,6 +46,7 @@ class ScrollAnchoringSliverList extends SliverList {
     required super.delegate,
     this.deferOffscreenReverseLayout = false,
     this.deferLayout = false,
+    this.holdsTop,
     super.key,
   });
 
@@ -56,12 +58,17 @@ class ScrollAnchoringSliverList extends SliverList {
   /// the surrounding scroll position finishes its initial jump.
   final bool deferLayout;
 
+  /// Whether a reverse-growing list keeps what is at the top of the viewport in
+  /// place now, such as the target of a jump. Read at each layout.
+  final ValueGetter<bool>? holdsTop;
+
   @override
   RenderSliverList createRenderObject(BuildContext context) =>
       RenderScrollAnchoringSliverList(
         childManager: context as SliverMultiBoxAdaptorElement,
         deferOffscreenReverseLayout: deferOffscreenReverseLayout,
         deferLayout: deferLayout,
+        holdsTop: holdsTop,
       );
 
   @override
@@ -72,6 +79,7 @@ class ScrollAnchoringSliverList extends SliverList {
     (renderObject as RenderScrollAnchoringSliverList)
       ..deferOffscreenReverseLayout = deferOffscreenReverseLayout
       ..deferLayout = deferLayout
+      ..holdsTop = holdsTop
       ..noteChildCount(delegate.estimatedChildCount);
   }
 }
@@ -159,6 +167,7 @@ class RenderScrollAnchoringSliverList extends RenderSliverList {
     required super.childManager,
     bool deferOffscreenReverseLayout = false,
     bool deferLayout = false,
+    this.holdsTop,
   }) : _deferOffscreenReverseLayout = deferOffscreenReverseLayout,
        _deferLayout = deferLayout;
 
@@ -187,6 +196,9 @@ class RenderScrollAnchoringSliverList extends RenderSliverList {
     _deferLayout = value;
     markNeedsLayout();
   }
+
+  /// See [ScrollAnchoringSliverList.holdsTop].
+  ValueGetter<bool>? holdsTop;
 
   /// How many children the extent of a deferred layout stands for.
   int? _deferredChildCount;
@@ -488,6 +500,14 @@ class RenderScrollAnchoringSliverList extends RenderSliverList {
   /// changed size in this layout.
   bool _resizedAboveEdge = false;
 
+  /// Whether the layout in progress keeps the top of the viewport in place.
+  bool _holdingTop = false;
+
+  /// The scroll offset of the edge of the viewport that is kept in place.
+  double get _edge =>
+      constraints.scrollOffset +
+      (_holdingTop ? constraints.remainingPaintExtent : 0);
+
   /// The anchor of the layout in progress, and how far it moved.
   _Anchor? _anchor;
   double? _anchorShift;
@@ -527,6 +547,12 @@ class RenderScrollAnchoringSliverList extends RenderSliverList {
     final itemOffset = childScrollOffset(item);
     final inItem = _offsetWithin(box, item);
     if (itemOffset == null || inItem == null) return;
+    if (_holdingTop) {
+      // One that reaches above the top grows out of the viewport.
+      final top = itemOffset + item.size.height - inItem;
+      if (top <= _edge + 0.5) _resizedAboveEdge = true;
+      return;
+    }
     final leadingEdge = _isReverse
         ? itemOffset + item.size.height - (inItem + previousSize.height)
         : itemOffset + inItem;
@@ -562,7 +588,7 @@ class RenderScrollAnchoringSliverList extends RenderSliverList {
   bool get _isReverse => constraints.growthDirection == GrowthDirection.reverse;
 
   bool get _anchors =>
-      constraints.scrollOffset > precisionErrorTolerance &&
+      _edge > precisionErrorTolerance &&
       constraints.axisDirection == AxisDirection.down &&
       (constraints.growthDirection == GrowthDirection.forward ||
           constraints.growthDirection == GrowthDirection.reverse);
@@ -603,6 +629,10 @@ class RenderScrollAnchoringSliverList extends RenderSliverList {
     );
     if (start != null && _startAnew(start)) return;
     _startFoundAt = null;
+    _holdingTop =
+        _isReverse &&
+        constraints.remainingPaintExtent > precisionErrorTolerance &&
+        (holdsTop?.call() ?? false);
     if (_boxes.isNotEmpty && _anchors) {
       // Reading the sizes of descendants is allowed in a layout callback.
       invokeLayoutCallback<SliverConstraints>((_) => _anchor = _findAnchor());
@@ -680,7 +710,7 @@ class RenderScrollAnchoringSliverList extends RenderSliverList {
   /// The first block that starts at or past the leading edge of the viewport
   /// along the growth direction, in the layout the list has before this one.
   _Anchor? _findAnchor() {
-    final edge = constraints.scrollOffset;
+    final edge = _edge;
     _Anchor? holder;
     for (var item = firstChild; item != null; item = childAfter(item)) {
       final offset = childScrollOffset(item);
@@ -720,7 +750,12 @@ class RenderScrollAnchoringSliverList extends RenderSliverList {
     // Nothing starts past the edge, as when it falls in the last paragraph
     // of the list: keep the innermost block that holds it, which moves with
     // whatever changes before it.
-    return holder;
+    if (holder != null || !_holdingTop) return holder;
+    // At the end of a list that grows up, nothing is above the viewport.
+    final last = lastChild;
+    return last == null || childScrollOffset(last) == null
+        ? null
+        : _anchorAt(last, last, childScrollOffset(last)!);
   }
 
   _Anchor _anchorAt(RenderBox box, RenderBox item, double edge) => _Anchor(

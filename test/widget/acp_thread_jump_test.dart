@@ -128,12 +128,6 @@ void main() {
     }
   }
 
-  Future<void> pumpFrames(WidgetTester tester) async {
-    for (var frame = 0; frame < 5; frame++) {
-      await tester.pump(const Duration(milliseconds: 10));
-    }
-  }
-
   void expectAtLatest(WidgetTester tester) {
     expect(position().pixels, closeTo(position().maxScrollExtent, 0.5));
     final last = chat.currentState!.entries.last.id;
@@ -187,13 +181,10 @@ void main() {
                     ),
                   );
               }
-              if (reduceMotion) {
-                // Before the pictures on screen are there, which push up what
-                // is above them in the older part of a chat.
-                await pumpFrames(tester);
-              } else {
-                await tester.pumpAndSettle();
-              }
+              await tester.pumpAndSettle();
+              // The pictures on screen are there after the jump has ended.
+              await tester.pump(const Duration(seconds: 1));
+              await tester.pumpAndSettle();
             });
             switch (jump % 6) {
               case 0 || 1:
@@ -207,10 +198,7 @@ void main() {
                 expectAtTop(tester, match.id, inset: 44);
             }
             expect(built, lessThan(mostRowsBuilt), reason: to);
-            await tester.pumpAndSettle();
           }
-          // Pictures still on their way.
-          await tester.pump(const Duration(seconds: 1));
         });
       }
     }
@@ -277,6 +265,36 @@ void main() {
         chatRowsOnScreen(tester).keys,
         contains((step > 0 ? entries.first : entries.last).id),
       );
+    }
+  });
+
+  testWidgets('a picture that loads after a jump leaves its target in place', (
+    tester,
+  ) async {
+    final entries = generatedChat(math.Random(9), turns: 60);
+    for (final turn in [30, 0]) {
+      entries.insert(
+        entries.indexWhere((entry) => entry.id == 'prompt-$turn') + 1,
+        AcpAssistantMessageEntry(
+          id: 'picture-$turn',
+          markdown: '![picture](/pictures/$turn.png)',
+        ),
+      );
+    }
+    await open(tester, entries, reduceMotion: true);
+    for (final (stop, top) in [(30, 0.0), (0, 8.0)]) {
+      select(tester, stop);
+      for (var frame = 0; frame < 4; frame++) {
+        await tester.pump();
+      }
+      double height() =>
+          tester.getSize(find.byKey(ValueKey('picture-$stop'))).height;
+      final before = height();
+      for (var frame = 0; frame < 30; frame++) {
+        expect(chatRowsOnScreen(tester)['prompt-$stop'], closeTo(top, 0.5));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(height(), isNot(closeTo(before, 1)));
     }
   });
 
@@ -409,25 +427,31 @@ void main() {
       }
     });
 
-    testWidgets('a tap on a row holds the slide to the latest message', (
+    testWidgets('a tap on a row leaves a jump to the latest message its end', (
       tester,
     ) async {
-      await openLong(tester);
+      final entries = [
+        ...generatedChat(math.Random(6), turns: 120, tall: true),
+        for (var tool = 0; tool < 3; tool++)
+          AcpToolCallEntry(
+            id: 'last-tool-$tool',
+            toolCall: AcpToolCall(
+              id: 'last-tool-$tool',
+              title: 'Read',
+              kind: AcpToolKind.read,
+              status: AcpToolStatus.completed,
+            ),
+          ),
+        AcpAssistantMessageEntry(id: 'last-reply', markdown: 'Done. ' * 100),
+      ];
+      // Without a slide, the rows take touches while the end is looked for.
+      await open(tester, entries, reduceMotion: true);
       select(tester, 30);
       await tester.pumpAndSettle();
       select(tester, 120);
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      // The row takes the tap, so the chat goes on following.
       final row = find.byType(AcpToolCallGroupView).hitTestable();
-      final finger = await tester.startGesture(tester.getCenter(row.last));
-      await tester.pump();
-      final held = chatRowsOnScreen(tester);
-      for (var frame = 0; frame < 10; frame++) {
-        await tester.pump(const Duration(milliseconds: 30));
-        expect(chatRowsOnScreen(tester), held);
-      }
-      await finger.up();
+      await tester.tapAt(tester.getCenter(row.last));
       await tester.pumpAndSettle();
       expect(chat.currentState!.follow, isTrue);
       expectAtLatest(tester);

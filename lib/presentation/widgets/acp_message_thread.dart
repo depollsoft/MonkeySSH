@@ -711,10 +711,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   /// is not anchored during that, which would cut it short.
   int? _latestSlide;
   bool get _slidingToLatest => _latestSlide == _searchRevealGeneration;
-
-  /// The finger that stopped such a slide, until it lets go. The tail is not
-  /// anchored under it either.
-  int? _slideHeldBy;
   bool _searchRevealSeeking = false;
 
   /// Whether the last layout had room for the sticky prompt summary.
@@ -886,7 +882,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         _searchRevealSeeking = false;
       }
       _userOwnsScrollPosition = false;
-      _slideHeldBy = null;
       _heldPromptStop = null;
       _setTargetAtViewportTop(false);
     } else if (oldWidget.followTail &&
@@ -1891,7 +1886,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
   }
 
   void _scheduleTailAnchor({bool reset = false}) {
-    if (!widget.followTail || _slidingToLatest || _slideHeldBy != null) return;
+    if (!widget.followTail || _slidingToLatest) return;
     if (reset) {
       _tailAnchorAttempts = 0;
       _tailAnchorStableFrames = 0;
@@ -1905,7 +1900,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
           !widget.followTail ||
           _userOwnsScrollPosition ||
           _slidingToLatest ||
-          _slideHeldBy != null ||
           !_controller.hasClients) {
         return;
       }
@@ -2418,12 +2412,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     _setTargetAtViewportTop(false);
     // The owner shows the newest messages in place of these.
     if (widget.history?.hasLater ?? false) return;
-    _slideToLatest();
-  }
-
-  void _slideToLatest() {
     final generation = _latestSlide = ++_searchRevealGeneration;
-    _slideHeldBy = null;
     unawaited(
       _seekEnd(
         latest: true,
@@ -2576,16 +2565,12 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
     if (!ScrollConfiguration.of(context).dragDevices.contains(event.kind)) {
       return;
     }
-    if (_slidingToLatest) _slideHeldBy = event.pointer;
+    final wasSlidingToLatest = _slidingToLatest;
     _searchRevealGeneration++;
     _searchRevealSeeking = false;
-  }
-
-  void _handlePointerEnd(PointerEvent event) {
-    if (event.pointer != _slideHeldBy) return;
-    _slideHeldBy = null;
-    // Still following, as the finger did not scroll away.
-    if (widget.followTail && !_userOwnsScrollPosition) _slideToLatest();
+    // The list takes a finger put on it during the slide, which ends following.
+    // A row can only take it between two steps, and then the end is still due.
+    if (wasSlidingToLatest) _scheduleTailAnchor(reset: true);
   }
 
   bool _handleThreadScroll(ScrollNotification notification) {
@@ -3825,8 +3810,6 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
         children: [
           Listener(
             onPointerDown: _handlePointerDown,
-            onPointerUp: _handlePointerEnd,
-            onPointerCancel: _handlePointerEnd,
             child: NotificationListener<ScrollNotification>(
               onNotification: _handleThreadScroll,
               child: NotificationListener<ScrollMetricsNotification>(
@@ -3903,6 +3886,7 @@ class _AcpMessageThreadState extends State<AcpMessageThread> {
                                 key: _earlierSliverKey,
                                 deferOffscreenReverseLayout: true,
                                 deferLayout: _awaitingInitialTailJump,
+                                holdsTop: () => _targetAtViewportTop,
                                 delegate: _LazyEarlierSliverChildDelegate(
                                   _buildEarlierListChild,
                                   estimateChildCount: () =>
