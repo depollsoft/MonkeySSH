@@ -1,0 +1,207 @@
+import 'dart:async';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'in_memory_sftp.dart';
+
+/// An [InMemorySftpClient] some distance away: every request takes a round
+/// trip, and can be refused by the server or lost with the connection.
+///
+/// With [roundTrip], requests take that long and are carried out in the order
+/// they were sent, as OpenSSH does. With [shuffle], they take a random number
+/// of event loop turns instead, so that the server also carries them out of
+/// order.
+class DistantSftpClient extends Fake implements SftpClient {
+  /// Puts [host] at a distance.
+  DistantSftpClient(this.host, {this.roundTrip = Duration.zero, this.shuffle});
+
+  /// The host itself, for a look at what is on it.
+  final InMemorySftpClient host;
+
+  /// How long a request takes to come back.
+  final Duration roundTrip;
+
+  /// Source of random delays.
+  final Random? shuffle;
+
+  /// Refuses to open more files than this at a time, with the same generic
+  /// failure as a server that ran out of them.
+  int? maxOpenFiles;
+
+  /// Errors by path, for every request that names it.
+  final failures = <String, SftpStatusError>{};
+
+  /// Called with the number of requests so far, before each is sent.
+  void Function(int requests)? onRequest;
+
+  /// Requests sent so far.
+  int requests = 0;
+
+  /// Requests under way.
+  int pending = 0;
+
+  /// Most requests that were ever under way at the same time.
+  int mostPending = 0;
+
+  /// Files open at the moment.
+  int openFiles = 0;
+
+  /// Most files that were ever open at the same time.
+  int mostOpenFiles = 0;
+
+  final _lost = Completer<Never>()..future.ignore();
+
+  /// Cuts the connection: no request is answered from now on, although the
+  /// host still carries out those that had arrived.
+  void drop() {
+    if (_lost.isCompleted) return;
+    // dartssh2 fails every pending request with this once its channel closes.
+    _lost.completeError(SftpAbortError('SFTP channel closed'));
+  }
+
+  Future<void> _travel() async {
+    if (shuffle case final random?) {
+      for (var turns = random.nextInt(4); turns >= 0; turns--) {
+        await Future<void>(() {});
+      }
+    } else {
+      await Future<void>.delayed(roundTrip ~/ 2);
+    }
+  }
+
+  Future<T> _request<T>(String? path, Future<T> Function() carryOut) async {
+    requests++;
+    onRequest?.call(requests);
+    if (_lost.isCompleted) return _lost.future;
+    pending++;
+    mostPending = max(mostPending, pending);
+    Future<T> answer() async {
+      await _travel();
+      // The error itself also has to travel back.
+      late final T value;
+      Object? refusal;
+      try {
+        // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+        if (failures[path] case final failure?) throw failure;
+        value = await carryOut();
+      } on SftpStatusError catch (error) {
+        refusal = error;
+      }
+      await _travel();
+      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+      if (refusal != null) throw refusal;
+      return value;
+    }
+
+    try {
+      return await Future.any([answer(), _lost.future]);
+    } finally {
+      pending--;
+    }
+  }
+
+  @override
+  Future<String> absolute(String path) =>
+      _request(null, () => host.absolute(path));
+
+  @override
+  Future<SftpFileAttrs> stat(String path, {bool followLink = true}) =>
+      _request(path, () => host.stat(path, followLink: followLink));
+
+  @override
+  Future<void> setStat(String path, SftpFileAttrs attrs) =>
+      _request(path, () => host.setStat(path, attrs));
+
+  @override
+  Future<void> mkdir(String path, [SftpFileAttrs? attrs]) =>
+      _request(path, () => host.mkdir(path, attrs));
+
+  @override
+  Future<void> rmdir(String dirname) =>
+      _request(dirname, () => host.rmdir(dirname));
+
+  @override
+  Future<void> remove(String filename) =>
+      _request(filename, () => host.remove(filename));
+
+  @override
+  Future<void> rename(String oldPath, String newPath) =>
+      _request(oldPath, () => host.rename(oldPath, newPath));
+
+  @override
+  Future<void> renameNoReplace(String oldPath, String newPath) =>
+      _request(oldPath, () => host.renameNoReplace(oldPath, newPath));
+
+  @override
+  Future<SftpFile> open(
+    String path, {
+    SftpFileOpenMode mode = SftpFileOpenMode.read,
+  }) => _request(path, () async {
+    if (openFiles >= (maxOpenFiles ?? openFiles + 1)) {
+      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+      throw SftpStatusError(SftpStatusCode.failure, 'Failure');
+    }
+    final file = await host.open(path, mode: mode);
+    openFiles++;
+    mostOpenFiles = max(mostOpenFiles, openFiles);
+    return _DistantSftpFile(this, path, file);
+  });
+}
+
+class _DistantSftpFile extends Fake implements SftpFile {
+  _DistantSftpFile(this._client, this._path, this._file);
+
+  final DistantSftpClient _client;
+  final String _path;
+  final SftpFile _file;
+  bool _closed = false;
+
+  Future<T> _request<T>(Future<T> Function() carryOut) =>
+      _client._request(null, () {
+        // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+        if (_closed) throw SftpStatusError(SftpStatusCode.failure, 'Failure');
+        return carryOut();
+      });
+
+  @override
+  Future<SftpFileAttrs> stat() => _request(_file.stat);
+
+  /// Like the real one: a stat, then the content in order.
+  @override
+  Stream<Uint8List> read({
+    int? length,
+    int offset = 0,
+    void Function(int bytesRead)? onProgress,
+    int chunkSize = 1024,
+    int maxPendingRequests = 0,
+  }) async* {
+    final size = (await stat()).size ?? 0;
+    for (var at = 0; at < size; at += chunkSize) {
+      yield await _request(
+        () => _file.readBytes(offset: at, length: min(chunkSize, size - at)),
+      );
+    }
+  }
+
+  @override
+  Future<void> writeBytes(
+    Uint8List data, {
+    int offset = 0,
+    int chunkSize = 0,
+    int maxPendingRequests = 0,
+  }) => _request(() async {
+    // A file that was removed while it is open takes writes all the same.
+    if (!_client.host.files.containsKey(_path)) return;
+    await _file.writeBytes(data, offset: offset);
+  });
+
+  @override
+  Future<void> close() => _request(() async {
+    _closed = true;
+    _client.openFiles--;
+    await _file.close();
+  });
+}
