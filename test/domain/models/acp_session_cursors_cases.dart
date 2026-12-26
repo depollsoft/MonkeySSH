@@ -49,6 +49,12 @@ Map<String, Object?> _text(String kind, String id, String text) => {
   'content': {'type': 'text', 'text': text},
 };
 
+/// A part of a message that the agent gave no ID.
+Map<String, Object?> _unnamed(String text) => {
+  'sessionUpdate': 'agent_message_chunk',
+  'content': {'type': 'text', 'text': text},
+};
+
 Map<String, Object?> _tool(String id) => {
   'sessionUpdate': 'tool_call',
   'toolCallId': id,
@@ -576,6 +582,101 @@ void registerDomainModelsAcpSessionCursorsTests() {
           ]);
         },
       );
+
+      test('does not go on with a removed message that has no ID', () {
+        _wire(builder, _unnamed('removed'));
+        final order = builder.awaitRewound();
+        _wire(builder, _unnamed('new'));
+        builder.takeRewound(rest(order));
+        expect(_left(builder), ['zeroth', 'zero', 'new']);
+      });
+
+      group('goes on with a message of a subagent that has no ID', () {
+        void says(String text) =>
+            _wire(builder, _unnamed(text), child: 'early');
+        setUp(() {
+          _wire(builder, subagent('early', 'running'));
+          says('one');
+        });
+
+        for (final (where, isInRest) in [
+          ('that the rest has', true),
+          ('from before the rest', false),
+        ]) {
+          for (final (time, meanwhile) in [
+            ('', false),
+            (', also while the host answers', true),
+          ]) {
+            test('$where$time', () {
+              final order = builder.awaitRewound();
+              if (meanwhile) says(' two');
+              builder.takeRewound(
+                rest(order, [
+                  if (isInRest) ...[
+                    (subagent('early', 'running'), null),
+                    (_unnamed('one'), 'early'),
+                  ],
+                ]),
+                children: {'early'},
+              );
+              if (!meanwhile) says(' two');
+              says(' three');
+              expect(
+                _left(builder),
+                unorderedEquals([
+                  'zeroth',
+                  'zero',
+                  'child:early',
+                  'one two three',
+                ]),
+              );
+            });
+          }
+        }
+
+        test('that ended before a second rewind', () {
+          builder.awaitRewound();
+          says(' two');
+          _wire(builder, _tool('t'), child: 'early');
+          final order = builder.awaitRewound();
+          says('three');
+          builder.takeRewound(
+            rest(order, [
+              (subagent('early', 'running'), null),
+              (_unnamed('one two'), 'early'),
+              (_tool('t'), 'early'),
+            ]),
+          );
+          expect(_left(builder), [
+            'zeroth',
+            'zero',
+            'child:early',
+            'one two',
+            't',
+            'three',
+          ]);
+        });
+
+        test('that went on before a second rewind', () {
+          builder.awaitRewound();
+          says(' two');
+          final order = builder.awaitRewound();
+          says(' three');
+          builder.takeRewound(
+            rest(order, [
+              (subagent('early', 'running'), null),
+              (_unnamed('one two'), 'early'),
+            ]),
+          );
+          says(' four');
+          expect(_left(builder), [
+            'zeroth',
+            'zero',
+            'child:early',
+            'one two three four',
+          ]);
+        });
+      });
 
       test('takes in what went on while the host answered', () {
         _wire(builder, _tool('t0'));

@@ -2486,6 +2486,10 @@ class AcpTimelineBuilder {
 
   /// The first order after the rewind while [takeRewound] is awaited.
   int? _rewoundOrder;
+
+  /// What the messages of subagents that were open at [awaitRewound] went by
+  /// then, by their order. One without an ID goes by its text, and goes on.
+  final _openAtRewind = <int, Object?>{};
   ({int order, int target})? _ambiguousReplayEcho;
   AcpJsonMap? _openTailMeta;
   AcpJsonMap? _openTailExtensions;
@@ -3833,7 +3837,13 @@ class AcpTimelineBuilder {
     final order = _nextOrder;
     _nextOrder += _maxRewoundEntries;
     _rewoundOrder = _nextOrder;
-    _openMessages.clear();
+    _openMessages.remove(null);
+    _openAtRewind
+      ..clear()
+      ..addAll({
+        for (final (:index, :order, plain: _) in _openMessages.values)
+          order: acpTimelineEntryIdentity(_entries[index]),
+      });
     _clearPendingUserEcho();
     _ambiguousReplayEcho = null;
     _turnStartOrder = _nextOrder;
@@ -3893,7 +3903,8 @@ class AcpTimelineBuilder {
         AcpMessageEntry(:final messageId)
             when isSince && (messageId ?? '').isEmpty =>
           null,
-        _ => places[acpTimelineEntryIdentity(entry)],
+        _ =>
+          places[_openAtRewind[entry.order] ?? acpTimelineEntryIdentity(entry)],
       };
       if (isSince ? gone.contains(owner) : isOwnMessage) {
         removed.add(entry);
@@ -3902,10 +3913,16 @@ class AcpTimelineBuilder {
       }
       if (place != null && (!isOwnMessage || place >= lastPrompt)) {
         // It began before the rewind, and can have gone on since.
+        final order = entries[place].order;
         entries[place] = acpTimelineEntryContinued(
           entries[place],
           entry,
-          order: entries[place].order,
+          order: order,
+        );
+        _openMessages.updateAll(
+          (_, open) => open.order == entry.order
+              ? (index: open.index, order: order, plain: open.plain)
+              : open,
         );
       } else if (isSince) {
         if (isPrompt(entry)) lastPrompt = entries.length;
@@ -3924,6 +3941,7 @@ class AcpTimelineBuilder {
       }
       if (group != null) left.add(group);
     }
+    _openAtRewind.clear();
     entries.insertAll(0, before);
     _entries
       ..clear()
