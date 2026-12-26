@@ -210,11 +210,22 @@ final Map<AgentLaunchTool, List<RegExp>> _yoloConflictPatterns = {
       descriptor.tool: [
         for (final pattern in descriptor.yolo.buildConflictPatterns())
           // Also match quoted text, so that no option inside it is found.
-          RegExp('(${pattern.pattern})\\s*|$_quotedShellTextPattern'),
+          RegExp(
+            '(${pattern.pattern})\\s*|$_quotedShellTextPattern',
+            dotAll: true,
+          ),
       ],
 };
 
 const _quotedShellTextPattern = r"""\\.|"(?:[^"\\]|\\.)*"|'[^']*'""";
+
+// A newline between options must not start another shell command. Consume
+// quotes and escapes as whole tokens before matching bare separators.
+final _shellArgumentSpacing = RegExp(
+  '$_quotedShellTextPattern'
+  r'|(\s+)',
+  dotAll: true,
+);
 
 final Map<AgentLaunchTool, Set<String>> _yoloPermissiveFlags = {
   for (final descriptor in agentCatalog)
@@ -1045,6 +1056,10 @@ String? _stripArgumentPatterns(
           pattern,
           (match) => match[1] == null ? match[0]! : '',
         ),
+      )
+      .replaceAllMapped(
+        _shellArgumentSpacing,
+        (match) => match[1] == null ? match[0]! : ' ',
       )
       .trim();
   return normalizedArguments.isEmpty ? null : normalizedArguments;

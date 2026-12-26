@@ -631,10 +631,47 @@ void registerDomainModelsAgentLaunchPresetTests() {
         );
       });
 
+      test(
+        'yolo mode normalizes separators but preserves quoted and escaped text',
+        () {
+          for (final (args, expected) in [
+            ('--model test\n--verbose', '--model test --verbose'),
+            (
+              '--model test\r\n\t--permission-mode plan  --verbose',
+              '--model test --verbose',
+            ),
+            (
+              '--model "two  words\nnext"\t--verbose',
+              '--model "two  words\nnext" --verbose',
+            ),
+            (
+              "--model 'two \t words'\n--verbose",
+              "--model 'two \t words' --verbose",
+            ),
+            (
+              r'--model two\ \ words'
+                  '\n--verbose',
+              r'--model two\ \ words --verbose',
+            ),
+          ]) {
+            expect(
+              buildAgentToolCommand(
+                AgentLaunchTool.claudeCode,
+                additionalArguments: args,
+                startInYoloMode: true,
+              ),
+              'claude --dangerously-skip-permissions $expected',
+              reason: args,
+            );
+          }
+        },
+      );
+
       test('yolo mode leaves quoted arguments as they were typed', () {
         for (final prompt in const [
           '"never pass --dangerously-skip-permissions  to scripts"',
           "'use  --permission-mode plan'",
+          '"keep \\\n --permission-mode plan  inside quotes"',
           r'"a \" --dangerously-skip-permissions  quote"',
         ]) {
           expect(
