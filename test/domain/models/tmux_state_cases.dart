@@ -332,6 +332,26 @@ void registerDomainModelsTmuxStateTests() {
         expect(window.secondaryTitle, isNull);
       });
 
+      test('names the folder of a Windows working directory', () {
+        for (final (path, label) in [
+          (r'C:\Users\me\Code\flutty', 'flutty'),
+          (r'C:\Code\flutty.worktrees\fix\lib', 'fix'),
+          (r'\\server\share\flutty', 'flutty'),
+          (r'/home/me/odd\name', r'odd\name'),
+        ]) {
+          final window = TmuxWindow(
+            index: 1,
+            name: 'claude',
+            isActive: false,
+            currentCommand: 'claude',
+            currentPath: path,
+            paneTitle: '✳ Claude Code',
+          );
+
+          expect(window.displayTitle, 'Claude Code · $label');
+        }
+      });
+
       test('uses agent context when Claude only reports its brand title', () {
         const window = TmuxWindow(
           index: 1,

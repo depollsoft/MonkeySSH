@@ -152,7 +152,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       if (localText == null ||
           localText == _lastObservedLocalClipboardText ||
           localText == _lastObservedRemoteClipboardText ||
-          localText == _lastAppliedLocalClipboardText ||
           !RemoteClipboardSyncService.canSyncText(localText)) {
         _lastObservedLocalClipboardText = localText;
         return;
@@ -170,7 +169,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       }
       _lastObservedLocalClipboardText = localText;
       _setLastObservedRemoteClipboardText(localText);
-      _lastAppliedRemoteClipboardText = localText;
     } on Object catch (error) {
       if (!_ownsClipboardSync(session, generation)) return;
       _handleSharedClipboardRemoteCommandFailure(
@@ -209,8 +207,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         remoteText: remoteText,
         lastObservedRemoteText: _lastObservedRemoteClipboardText,
         lastObservedLocalText: _lastObservedLocalClipboardText,
-        lastAppliedRemoteText: _lastAppliedRemoteClipboardText,
-        recentLocalClipboardText: _recentLocalClipboardText,
         recentLocalClipboardAt: _recentLocalClipboardAt,
         now: DateTime.now(),
       )) {
@@ -228,7 +224,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       if (!_ownsClipboardSync(session, generation)) return;
       _setLastObservedRemoteClipboardText(remoteClipboardText);
       _lastObservedLocalClipboardText = remoteClipboardText;
-      _lastAppliedLocalClipboardText = remoteClipboardText;
     } on PlatformException {
       return;
     } on Object catch (error) {
@@ -359,6 +354,24 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     );
   }
 
+  /// Whether the selection holds anything to make a snippet of. Stops at the
+  /// first text it finds, so a long selection costs no more than a short one.
+  bool get _selectionHasText {
+    final selection = _terminalController.selection;
+    if (selection == null) {
+      return false;
+    }
+    final lines = _terminal.buffer.lines;
+    return selection.toSegments().any(
+      (segment) =>
+          segment.line < lines.length &&
+          lines[segment.line]
+              .getText(segment.start, segment.end)
+              .trim()
+              .isNotEmpty,
+    );
+  }
+
   // Reads the live system selection from the terminal's render object. This is
   // the source of truth on mobile (`useSystemSelection: true`), where Flutter's
   // SelectionArea owns the selection rather than the xterm controller.
@@ -402,7 +415,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
   }
 
   Future<void> _writeLocalClipboardText(String text) async {
-    _recentLocalClipboardText = text;
     _recentLocalClipboardAt = DateTime.now();
     await Clipboard.setData(ClipboardData(text: text));
   }
@@ -930,11 +942,6 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
 
   Future<void> _pastePickedMedia() async {
     if (_isRestartingActiveTerminalWindow) return;
-    unawaited(
-      ref
-          .read(telemetryServiceProvider)
-          .logTerminalPasteUsed(source: 'picked_media', requiredReview: false),
-    );
     final pickerRequest = resolveTerminalUploadPickerRequest(media: true);
     if (shouldUsePhotoLibraryPickerForTerminalMedia(
       platform: defaultTargetPlatform,
@@ -955,16 +962,12 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       itemLabelPlural: pickerRequest.itemLabelPlural,
       allowMultiple: pickerRequest.allowMultiple,
       failureContext: pickerRequest.failureContext,
+      telemetrySource: 'picked_media',
     );
   }
 
   Future<void> _pastePickedFiles() async {
     if (_isRestartingActiveTerminalWindow) return;
-    unawaited(
-      ref
-          .read(telemetryServiceProvider)
-          .logTerminalPasteUsed(source: 'picked_files', requiredReview: false),
-    );
     final pickerRequest = resolveTerminalUploadPickerRequest(media: false);
     await _pickAndPasteFiles(
       dialogTitle: pickerRequest.dialogTitle,
@@ -973,6 +976,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
       itemLabelPlural: pickerRequest.itemLabelPlural,
       allowMultiple: pickerRequest.allowMultiple,
       failureContext: pickerRequest.failureContext,
+      telemetrySource: 'picked_files',
     );
   }
 
@@ -1024,6 +1028,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         selectedFiles,
         itemLabelSingular: itemLabelSingular,
         itemLabelPlural: itemLabelPlural,
+        telemetrySource: 'picked_media',
       );
     } on Object catch (error) {
       _handlePickedFileFailure(error, failureContext);
@@ -1037,6 +1042,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     required String itemLabelPlural,
     required bool allowMultiple,
     required String failureContext,
+    required String telemetrySource,
   }) async {
     try {
       final result = await FilePicker.pickFiles(
@@ -1055,6 +1061,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         result,
         itemLabelSingular: itemLabelSingular,
         itemLabelPlural: itemLabelPlural,
+        telemetrySource: telemetrySource,
       );
     } on Object catch (error) {
       _handlePickedFileFailure(error, failureContext);
@@ -1101,14 +1108,10 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
         sftpDirectory: uploadDirectory,
         windows: session.remoteIsWindows,
       );
-      await remoteFileService.ensureDirectoryExists(
+      await remoteFileService.ensureUploadDirectories(
         sftp,
-        appUploadParentDirectory,
-        mode: uploadTarget.directoryMode,
-      );
-      await remoteFileService.ensureDirectoryExists(
-        sftp,
-        uploadDirectory,
+        parent: appUploadParentDirectory,
+        directory: uploadDirectory,
         mode: uploadTarget.directoryMode,
       );
       return await action(sftp, remoteFileService, uploadTarget);
@@ -1446,6 +1449,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
           remotePath: remotePath,
           bytes: imageBytes,
           applyPrivateMode: uploadTarget.applyPrivateFileMode,
+          expectNew: true,
           onProgress: (uploadedBytes) => _updatePasteUpload(
             uploadGeneration,
             (current) => current.copyWith(uploadedBytes: uploadedBytes),
@@ -1498,8 +1502,8 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
     List<PlatformFile> selectedFiles, {
     required String itemLabelSingular,
     required String itemLabelPlural,
+    required String telemetrySource,
     bool confirm = true,
-    String telemetrySource = 'picked_files',
     Object? inputTarget,
   }) async {
     if (!mounted) {
@@ -1575,6 +1579,7 @@ extension _TerminalScreenClipboard on _TerminalScreenState {
             remotePath: remotePath,
             stream: resolvePickedTerminalUploadReadStream(file),
             applyPrivateMode: uploadTarget.applyPrivateFileMode,
+            expectNew: true,
             onProgress: (uploadedBytes) => _updatePasteUpload(
               uploadGeneration,
               (current) => current.copyWith(

@@ -357,11 +357,12 @@ class _PortForwardEditorFormState extends ConsumerState<PortForwardEditorForm> {
     }
     final isDynamic = _isDynamic;
     final isRemote = _forwardType == 'remote';
-    final bindHost = isDynamic
+    // A SOCKS rule always listens on loopback and has no fixed destination.
+    final localHost = isDynamic
         ? dynamicPortForwardBindHost
-        : isRemote
-        ? _remoteHostController.text.trim()
         : _localHostController.text.trim();
+    final remoteHost = isDynamic ? '' : _remoteHostController.text.trim();
+    final bindHost = isRemote ? remoteHost : localHost;
     if (!isPortForwardLoopbackHost(bindHost)) {
       final confirmed = await confirmPortForwardExposure(
         context: context,
@@ -373,14 +374,9 @@ class _PortForwardEditorFormState extends ConsumerState<PortForwardEditorForm> {
       }
     }
     final name = _nameController.text;
-    // A SOCKS rule always listens on loopback and has no fixed destination.
-    final localHost = isDynamic
-        ? dynamicPortForwardBindHost
-        : _localHostController.text;
     final localPort = isDynamic && _localPortController.text.isEmpty
         ? 0
         : int.parse(_localPortController.text);
-    final remoteHost = isDynamic ? '' : _remoteHostController.text;
     final remotePort = isDynamic ? 0 : int.parse(_remotePortController.text);
     final autoStart = _autoStart;
     final forwardType = _forwardType;

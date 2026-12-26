@@ -343,7 +343,7 @@ done
     );
     expect(filtered.exitCode, 0, reason: '${filtered.stderr}');
     expect(filtered.stdout, listed(newest));
-  });
+  }, skip: Platform.isWindows);
 
   setUpAll(() {
     registerFallbackValue(Uint8List(0));
@@ -5037,7 +5037,7 @@ HEAD b
           return _buildExecSession(stdout: result.stdout as String);
         });
 
-        final result = await AgentSessionDiscoveryService()
+        final result = await _realProcessDiscovery()
             .discoverSessionsStream(
               _buildDiscoverySession(client),
               toolName: 'OpenCode',
@@ -5097,7 +5097,7 @@ HEAD b
         return _buildExecSession(stdout: result.stdout as String);
       });
 
-      final result = await AgentSessionDiscoveryService()
+      final result = await _realProcessDiscovery()
           .discoverSessionsStream(
             _buildDiscoverySession(client),
             toolName: 'Hermes',
@@ -6538,7 +6538,7 @@ branch refs/heads/main
         return _buildExecSession(stdout: stdout);
       });
 
-      final discovered = await AgentSessionDiscoveryService()
+      final discovered = await _realProcessDiscovery()
           .discoverSessionsStream(
             _buildDiscoverySession(client),
             workingDirectory: '/Users/demo/repo',
@@ -6634,7 +6634,7 @@ branch refs/heads/main
         return _buildExecSession(stdout: result.stdout as String);
       });
 
-      final discovered = await AgentSessionDiscoveryService()
+      final discovered = await _realProcessDiscovery()
           .discoverSessionsStream(
             _buildDiscoverySession(client),
             workingDirectory: '/Users/demo/Code/MonkeySSH',

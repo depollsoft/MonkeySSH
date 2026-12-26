@@ -2251,6 +2251,264 @@ void main() {
     },
   );
 
+  testWidgets('one long Markdown fence has one header and copies every row', (
+    tester,
+  ) async {
+    final table = [
+      for (var i = 0; i < 9; i++) '| $i | `main` | ${'long column ' * 74}|',
+      for (var i = 9; i < 15; i++) '| $i | `main` | short |',
+    ].join('\n');
+    final clipboard = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          clipboard.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      },
+    );
+    String? copied;
+    Future<void> showTable(String content, AcpStreamStatus status) async {
+      await tester.pumpWidget(
+        wrap(
+          AcpMessageThread(
+            entries: [
+              AcpAssistantMessageEntry(
+                id: 'table',
+                markdown: 'Review\n\n```markdown\n$content',
+                status: status,
+              ),
+            ],
+            onCopyCode: (value) => copied = value,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await showTable(table, AcpStreamStatus.streaming);
+    expect(find.text('markdown'), findsOneWidget);
+    final complete = '$table\n| 15 | last | row |';
+    await showTable('$complete\n```\n\nDone', AcpStreamStatus.complete);
+    expect(find.text('Review'), findsOneWidget);
+    expect(find.text('Done'), findsOneWidget);
+    expect(find.text('markdown'), findsOneWidget);
+    expect(findTooltip('Copy code'), findsOneWidget);
+    // Both halves are still lazy transcript rows. Their text meets without
+    // a gap, and dragging either half keeps the columns aligned.
+    final views = find.descendant(
+      of: find.byType(AcpCodeBlock),
+      matching: find.byType(SingleChildScrollView),
+    );
+    expect(views, findsNWidgets(2));
+    expect(tester.getBottomLeft(views.first), tester.getTopLeft(views.last));
+    await tester.timedDrag(
+      views.last,
+      const Offset(-140, 0),
+      const Duration(milliseconds: 300),
+    );
+    await tester.pumpAndSettle();
+    final offsets = tester
+        .widgetList<SingleChildScrollView>(views)
+        .map((view) => view.controller!.offset);
+    expect(offsets.first, greaterThan(0));
+    expect(offsets.last, offsets.first);
+    await tester.tap(findTooltip('Copy code'));
+    await tester.pump();
+    expect(clipboard, [complete]);
+    expect(copied, complete);
+    await tester.pump(const Duration(seconds: 2));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets(
+    'growing a fence keeps the columns in view and clamps an edge drag',
+    (tester) async {
+      final row = '| ${'column ' * 80}|\n';
+      Future<void> show(int count) async {
+        await tester.pumpWidget(
+          wrap(
+            AcpMessageThread(
+              entries: [
+                AcpAssistantMessageEntry(
+                  id: 'growing',
+                  markdown: 'Intro\n\n```markdown\n${row * count}',
+                  status: AcpStreamStatus.streaming,
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      final views = find.descendant(
+        of: find.byType(AcpCodeBlock),
+        matching: find.byType(SingleChildScrollView),
+      );
+      Iterable<double> offsets() => tester
+          .stateList<ScrollableState>(
+            find.descendant(of: views, matching: find.byType(Scrollable)),
+          )
+          .where((state) => state.position.axis == Axis.horizontal)
+          .map((state) => state.position.pixels);
+      await show(12);
+      expect(views, findsOneWidget);
+      await tester.timedDrag(
+        views.first,
+        const Offset(-140, 0),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      final before = offsets().first;
+      expect(before, greaterThan(0));
+      await show(18);
+      expect(views, findsNWidgets(2));
+      expect(offsets(), [before, before]);
+
+      final gesture = await tester.startGesture(tester.getCenter(views.last));
+      await gesture.moveBy(const Offset(50, 0));
+      await gesture.moveBy(Offset(before + 100, 0));
+      await tester.pump();
+      expect(offsets(), [0, 0]);
+      await gesture.up();
+      await tester.pumpAndSettle();
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
+  for (final panFirst in [false, true]) {
+    testWidgets(
+      'only the open fence inherits its pan after long prose (pan first: $panFirst)',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(800, 1500));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final row = '| ${'column ' * 80}|\n';
+        final intro = '${'More detail. ' * 750}\n\n```text\n${row * 5}```\n';
+        Future<void> show(int count) async {
+          await tester.pumpWidget(
+            wrap(
+              AcpMessageThread(
+                followTail: true,
+                entries: [
+                  AcpAssistantMessageEntry(
+                    id: 'after-prose',
+                    markdown: '$intro```text\n${row * count}',
+                    status: AcpStreamStatus.streaming,
+                  ),
+                ],
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        Iterable<ScrollPosition> positions() => tester
+            .stateList<ScrollableState>(
+              find.descendant(
+                of: find.byType(AcpCodeBlock),
+                matching: find.byType(Scrollable),
+              ),
+            )
+            .map((state) => state.position)
+            .where((position) => position.axis == Axis.horizontal);
+        await show(5);
+        expect(positions(), hasLength(2));
+        (panFirst ? positions().first : positions().last).jumpTo(100);
+        await tester.pumpAndSettle();
+        await show(18);
+        expect(positions().last.pixels, panFirst ? 0 : 100);
+      },
+    );
+  }
+
+  testWidgets('a code fence in a long plan has no gap between rows', (
+    tester,
+  ) async {
+    final row = '| ${'column ' * 80}|\n';
+    await tester.pumpWidget(
+      wrap(
+        AcpMessageThread(
+          entries: [
+            AcpPlanEntry(
+              id: 'plan',
+              plan: AcpPlan(markdown: '```markdown\n${row * 18}```'),
+            ),
+          ],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final views = find.descendant(
+      of: find.byType(AcpCodeBlock),
+      matching: find.byType(SingleChildScrollView),
+    );
+    expect(views, findsNWidgets(2));
+    expect(tester.getBottomLeft(views.first), tester.getTopLeft(views.last));
+  });
+
+  testWidgets(
+    'a long fence restores its pan and remeasures at a smaller scale',
+    (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      var entries = [
+        AcpAssistantMessageEntry(
+          id: 'wide',
+          markdown: '```text\n${'long row ' * 905}\n${'short\n' * 16}```',
+        ),
+        AcpAssistantMessageEntry(id: 'next', markdown: 'more text\n\n' * 200),
+      ];
+      Future<void> show(double scale) async {
+        await tester.pumpWidget(
+          wrap(
+            MediaQuery(
+              data: MediaQueryData(textScaler: TextScaler.linear(scale)),
+              child: AcpMessageThread(entries: entries, controller: controller),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      final views = find.descendant(
+        of: find.byType(AcpCodeBlock),
+        matching: find.byType(SingleChildScrollView),
+      );
+      ScrollController horizontal() =>
+          tester.widget<SingleChildScrollView>(views.first).controller!;
+      await show(1.5);
+      final wide = horizontal().position.maxScrollExtent;
+      horizontal().jumpTo(200);
+      await tester.pumpAndSettle();
+      controller.jumpTo(3500);
+      await tester.pumpAndSettle();
+      expect(views, findsNothing);
+      controller.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(horizontal().offset, 200);
+      await show(1);
+      expect(horizontal().position.maxScrollExtent, lessThan(wide * 0.8));
+      expect(
+        tester
+            .widgetList<SingleChildScrollView>(views)
+            .map((v) => v.controller!.offset),
+        [200, 200],
+      );
+
+      // The entry and opening fence stay in place, but the widest line is gone.
+      entries = [
+        AcpAssistantMessageEntry(
+          id: 'wide',
+          markdown: '```text\n${'short row\n' * 850}```',
+        ),
+        entries.last,
+      ];
+      await show(1);
+      expect(horizontal().position.maxScrollExtent, 0);
+    },
+  );
+
   testWidgets('keeps long transcripts lazy', (tester) async {
     await tester.pumpWidget(
       wrap(
@@ -3665,6 +3923,7 @@ void main() {
       final blocks = tester.widgetList<AcpCodeBlock>(find.byType(AcpCodeBlock));
       expect(blocks.map((block) => block.language), ['text', 'text']);
       expect(blocks.map((block) => block.code), [line, line]);
+      expect(findTooltip('Copy code'), findsOneWidget);
       await tester.tap(
         find.byKey(const ValueKey('acp-user-text-copy-paste-0')),
       );

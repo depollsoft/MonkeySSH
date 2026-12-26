@@ -645,6 +645,7 @@ Host web
           8: SshConfigSkipKind.unsupported,
         });
         expect(document.skipped[2].reason, contains('SOCKS'));
+        expect(document.skipped.last.reason, contains('Port Forwards'));
         expect(document.resolve('web').localForwards, isEmpty);
       });
 
@@ -771,7 +772,7 @@ Host web
           expect(reasons[keyword]!.kind, SshConfigSkipKind.command);
           expect(reasons[keyword]!.reason, contains('never'));
         }
-        expect(reasons['ForwardAgent']!.reason, contains('doesn’t use'));
+        expect(reasons['ForwardAgent']!.reason, contains('host’s settings'));
         expect(reasons['FrobnicateWidgets']!.reason, 'Unknown option.');
         expect(plan.skipped, hasLength(8));
       });

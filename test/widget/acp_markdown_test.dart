@@ -16,8 +16,32 @@ import 'package:monkeyssh/presentation/widgets/acp_inline_image.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_body.dart';
 import 'package:monkeyssh/presentation/widgets/acp_markdown_paths.dart';
+// ignore: depend_on_referenced_packages
+import 'package:url_launcher_platform_interface/link.dart';
+// ignore: depend_on_referenced_packages
+import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
 import '../helpers/tap_selectable_text.dart';
+
+/// Android 11 and later: [canLaunch] sees no app, yet [launchUrl] works.
+class _HiddenAppsUrlLauncher extends UrlLauncherPlatform {
+  final launched = <String>[];
+
+  @override
+  LinkDelegate? get linkDelegate => null;
+
+  @override
+  Future<bool> canLaunch(String url) async => false;
+
+  @override
+  Future<bool> launchUrl(String url, LaunchOptions options) async {
+    launched.add(url);
+    if (url.startsWith('tel:')) {
+      throw PlatformException(code: 'ACTIVITY_NOT_FOUND');
+    }
+    return true;
+  }
+}
 
 Iterable<TextSpan> leafSpans(
   TextSpan span, [
@@ -52,6 +76,24 @@ void main() {
     clearAcpInlineImageCache();
   });
   tearDown(() => FluttyTheme.debugUseSystemFonts = false);
+
+  test('opens a link whose app Android hides from the check', () async {
+    final previous = UrlLauncherPlatform.instance;
+    final launcher = _HiddenAppsUrlLauncher();
+    UrlLauncherPlatform.instance = launcher;
+    addTearDown(() => UrlLauncherPlatform.instance = previous);
+
+    await launchAcpLink('mailto:help@example.com');
+    await launchAcpLink('https://example.com/docs');
+    await launchAcpLink('javascript:alert(1)');
+    // A device that cannot make calls reports that no app opens the link.
+    await launchAcpLink('tel:123');
+    expect(launcher.launched, [
+      'mailto:help@example.com',
+      'https://example.com/docs',
+      'tel:123',
+    ]);
+  });
 
   testWidgets('renders tables, lists and quotes without error', (tester) async {
     await tester.pumpWidget(

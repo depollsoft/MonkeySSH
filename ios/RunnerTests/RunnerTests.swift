@@ -4,6 +4,36 @@ import XCTest
 @available(iOS 16.1, *)
 @MainActor
 final class RunnerTests: XCTestCase {
+  func testLocalWorkAndRemoteEventDecodeIndependently() throws {
+    let decoder = JSONDecoder()
+    let local = try decoder.decode(
+      ConnectionStatusAttributes.ContentState.self,
+      from: Data(#"{"connectionCount":2,"connectedCount":1}"#.utf8)
+    )
+    XCTAssertNil(local.payload)
+    XCTAssertNil(local.waitingCount)
+    let remote = try decoder.decode(
+      ConnectionStatusAttributes.ContentState.self,
+      from: Data(#"{"payload":"ciphertext","updatedAt":1760000000}"#.utf8)
+    )
+    XCTAssertEqual(remote.payload, "ciphertext")
+    XCTAssertEqual(remote.updatedAt, 1760000000)
+    XCTAssertNil(remote.connectionCount)
+  }
+
+  func testWorkChangesWithoutChangingConnectionCount() async {
+    var statuses: [ConnectionStatusAttributes.ContentState] = []
+    let manager = ConnectionStatusLiveActivityManager { status, _ in
+      if let status { statuses.append(status) }
+    }
+    manager.updateStatus(connectionCount: 1, connectedCount: 1, workingCount: 2, waitingCount: 1)
+    await manager.reconciliationTask?.value
+    manager.updateStatus(connectionCount: 1, connectedCount: 1)
+    await manager.reconciliationTask?.value
+    XCTAssertEqual(statuses.map(\.workingCount), [2, 0])
+    XCTAssertEqual(statuses.map(\.waitingCount), [1, 0])
+  }
+
   func testUpdateThenStopBeforeWorkerStartsDoesNotCreateActivity() async {
     var statuses: [ConnectionStatusAttributes.ContentState?] = []
     let manager = ConnectionStatusLiveActivityManager { status, _ in

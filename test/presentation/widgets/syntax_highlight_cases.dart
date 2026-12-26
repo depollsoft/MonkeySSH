@@ -168,6 +168,7 @@ void registerPresentationWidgetsSyntaxHighlightTests() {
         '.bashrc': 'bash',
         '.zshrc': 'bash',
         '.env': 'bash',
+        'paper.tex': 'tex',
         'data.xyz': null,
         'RANDOMFILE': null,
       };

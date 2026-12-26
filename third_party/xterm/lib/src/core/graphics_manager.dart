@@ -3367,6 +3367,7 @@ class GraphicsManager {
     pruneDetachedPlaceholders();
     final referenced = {
       ..._placementsByAnchor.values.map((p) => p.imageId),
+      ..._relativePlacements.values.map((p) => p.imageId),
       ..._placeholdersByAnchor.values.map((p) => p.imageId),
     };
     for (final id in _images.keys.toList()) {

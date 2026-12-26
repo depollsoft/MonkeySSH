@@ -663,6 +663,10 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('Enter your PIN to unlock'), findsNothing);
+
+        await tester.tap(find.text('Use biometrics'));
+        await tester.pump();
+        expect(find.text('Biometric authentication failed'), findsOneWidget);
       },
     );
 

@@ -222,6 +222,7 @@ func TestParseOrchestratorKeySequence(t *testing.T) {
 		"Enter", "Tab", "Shift+Tab", "Escape", "Backspace", "Space",
 		"Up", "Down", "Left", "Right", "Home", "End", "PageUp", "PageDown",
 		"Delete", "F1", "F12", "Ctrl+C", "c-d", "Ctrl+Space", "Alt+x", "hello",
+		"M-x", "M-Left", "M-C-a", "c-style", "C-", "m-files",
 	})
 	if err != nil {
 		t.Fatalf("parseOrchestratorKeySequence failed: %v", err)
@@ -230,6 +231,7 @@ func TestParseOrchestratorKeySequence(t *testing.T) {
 		"\r", "\t", "\x1b[Z", "\x1b", "\x7f", " ",
 		"\x1b[A", "\x1b[B", "\x1b[D", "\x1b[C", "\x1b[H", "\x1b[F", "\x1b[5~", "\x1b[6~",
 		"\x1b[3~", "\x1bOP", "\x1b[24~", "\x03", "\x04", "\x00", "\x1bx", "hello",
+		"\x1bx", "\x1b\x1b[D", "\x1b\x01", "c-style", "C-", "m-files",
 	}
 	if len(seq) != len(want) {
 		t.Fatalf("len = %d, want %d", len(seq), len(want))
@@ -241,6 +243,12 @@ func TestParseOrchestratorKeySequence(t *testing.T) {
 	}
 	if _, err := parseOrchestratorKeySequence(nil); err == nil {
 		t.Fatal("expected error for empty keys")
+	}
+	// Each prefix used to double the work.
+	prefixes := strings.Repeat("M-", 64)
+	if seq, err := parseOrchestratorKeySequence([]string{prefixes + "x", prefixes + "text"}); err != nil ||
+		string(seq[0]) != strings.Repeat("\x1b", 64)+"x" || string(seq[1]) != prefixes+"text" {
+		t.Fatalf("nested Alt = %q, %v", seq, err)
 	}
 	if _, err := parseOrchestratorKeySequence([]string{"Ctrl+invalid"}); err == nil {
 		t.Fatal("expected error for invalid Ctrl key")

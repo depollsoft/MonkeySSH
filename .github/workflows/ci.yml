@@ -761,23 +761,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Each Linux entry runs every fourth test. The first one also does
-          # the formatting and vet checks.
-          - name: linux 1/4
+          # Each Linux entry with a part runs every third test. The formatting
+          # and vet checks have a runner of their own.
+          - name: linux 1/3
             os: ubicloud-standard-4
-            shard: 0
-            checks: true
-          - name: linux 2/4
+            part: 1/3
+          - name: linux 2/3
             os: ubicloud-standard-4
-            shard: 1
-          - name: linux 3/4
+            part: 2/3
+          - name: linux 3/3
             os: ubicloud-standard-4
-            shard: 2
-          - name: linux 4/4
-            os: ubicloud-standard-4
-            shard: 3
+            part: 3/3
+          - name: linux vet
+            os: ubuntu-latest
           - name: windows
             os: windows-2025
+            part: 1/1
     defaults:
       run:
         shell: bash
@@ -809,7 +808,7 @@ jobs:
       # Checked on Linux only: the repository has no .gitattributes, so a
       # Windows runner checks out CRLF and gofmt would flag every file.
       - name: Check formatting
-        if: matrix.checks
+        if: "!matrix.part"
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
@@ -819,7 +818,7 @@ jobs:
           fi
 
       - name: Vet
-        if: matrix.checks || runner.os == 'Windows'
+        if: "!matrix.part || runner.os == 'Windows'"
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             go vet ./...
@@ -831,20 +830,24 @@ jobs:
       # the Linux runner but not on Windows. Windows-2025 images still report
       # CGO_ENABLED=1 when gcc is on PATH, and a blocking ConPTY close under
       # cgo can stall `go test` until the job is cancelled.
+      # Most tests replace package-level state and cannot run in parallel within
+      # one process, so the script spreads them over several. Twice as many as
+      # here made timing-sensitive tests fail on a busy runner.
       - name: Test
+        if: matrix.part
         env:
-          SHARD: ${{ matrix.shard }}
+          PART: ${{ matrix.part }}
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
-            python3 ../../scripts/ci_go_test_shard.py --total-shards 4 --shard-index "$SHARD"
+            python3 ../../scripts/go_test_parallel.py --race --shards 3 --part "$PART"
           else
-            CGO_ENABLED=0 go test -timeout 8m -count=1 ./...
+            CGO_ENABLED=0 python3 ../../scripts/go_test_parallel.py --shards 4 --part "$PART"
           fi
 
       # Vet the platform-gated sources (including their tests) that this
       # runner's own GOOS excludes from the checks above.
       - name: Vet other platforms
-        if: matrix.checks
+        if: "!matrix.part"
         run: |
           pids=()
           for goos in darwin windows; do
@@ -933,14 +936,6 @@ jobs:
           path: ${{ steps.android-sdk.outputs.path }}/cmake/3.22.1
           key: android-cmake-${{ runner.os }}-3.22.1
 
-      - name: Restore Android NDK cache
-        id: android-ndk-cache
-        background: true
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: ${{ steps.android-sdk.outputs.path }}/.ci-ndk-cache
-          key: android-ndk-v1-${{ runner.os }}-${{ env.FLUTTER_VERSION }}
-
       - uses: actions/setup-java@v6.3.0
         with:
           distribution: 'temurin'
@@ -948,14 +943,13 @@ jobs:
 
       # setup-gradle and download-artifact read the event file, which every
       # step start rewrites, so they run in the foreground, overlapping only the
-      # two cache restores above (see "Background steps in ci.yml" in AGENTS.md).
-      # Skip saving on merge_group: caches written from gh-readonly-queue refs
-      # are throwaway and burn ~25s + quota without ever being read back.
+      # cache restore above (see "Background steps in ci.yml" in AGENTS.md).
+      # Never save: only this branch could read the result, and it takes up to
+      # 24 seconds. The private deploy fills the same cache from main.
       - uses: gradle/actions/setup-gradle@v6.4.1
         id: gradle-setup
         with:
-          cache-cleanup: always
-          cache-read-only: ${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) }}
+          cache-read-only: true
           add-job-summary: on-failure
 
       - name: Fetch MonkeyMux assets
@@ -969,8 +963,8 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           sqlite-targets: android-arm64
 
-      - name: Wait for SDK tool caches
-        wait: [android-cmake-cache, android-ndk-cache]
+      - name: Wait for the CMake cache
+        wait: android-cmake-cache
 
       - name: Configure CI Gradle properties
         run: |
@@ -1006,10 +1000,8 @@ jobs:
 
       # Gradle installs the NDK and CMake on first use with no download
       # timeout, so a stalled transfer from Google hangs the build until the
-      # job limit. Reuse cached CMake 3.22.1 and NDK (or pre-installed NDK)
-      # when present, installing only missing components bounded and retried.
+      # job limit. Install what is missing first, bounded and retried.
       - name: Install Android NDK and CMake
-        id: android-sdk-tools
         run: |
           flutter_root="${FLUTTER_ROOT:-$(cd "$(dirname "$(command -v flutter)")/.." && pwd)}"
           ndk="$(sed -n 's/.*val ndkVersion: String = "\([0-9.]*\)".*/\1/p' \
@@ -1018,16 +1010,8 @@ jobs:
             echo "::warning::Could not read Flutter's NDK version; Gradle will install the NDK itself."
             exit 0
           fi
-          if [ ! -d "$ANDROID_HOME/ndk/$ndk" ] && [ -d "$ANDROID_HOME/.ci-ndk-cache/$ndk" ]; then
-            mkdir -p "$ANDROID_HOME/ndk"
-            mv "$ANDROID_HOME/.ci-ndk-cache/$ndk" "$ANDROID_HOME/ndk/$ndk"
-          fi
           missing=()
-          need_ndk=false
-          if [ ! -d "$ANDROID_HOME/ndk/$ndk" ]; then
-            missing+=("ndk;$ndk")
-            need_ndk=true
-          fi
+          [ -d "$ANDROID_HOME/ndk/$ndk" ] || missing+=("ndk;$ndk")
           [ -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake" ] || missing+=("cmake;3.22.1")
           if [ "${#missing[@]}" -gt 0 ]; then
             sdkmanager="${ANDROID_HOME:?}/cmdline-tools/latest/bin/sdkmanager"
@@ -1043,12 +1027,6 @@ jobs:
               exit 1
             fi
           fi
-          if [ "$need_ndk" = true ] && [ -d "$ANDROID_HOME/ndk/$ndk" ]; then
-            rm -rf "$ANDROID_HOME/.ci-ndk-cache"
-            mkdir -p "$ANDROID_HOME/.ci-ndk-cache"
-            cp -al "$ANDROID_HOME/ndk/$ndk" "$ANDROID_HOME/.ci-ndk-cache/$ndk"
-            echo "ndk-installed=true" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Save Android CMake cache
         if: github.event_name != 'merge_group' && steps.android-cmake-cache.outputs.cache-hit != 'true'
@@ -1056,13 +1034,6 @@ jobs:
         with:
           path: ${{ steps.android-sdk.outputs.path }}/cmake/3.22.1
           key: ${{ steps.android-cmake-cache.outputs.cache-primary-key }}
-
-      - name: Save Android NDK cache
-        if: github.event_name != 'merge_group' && steps.android-ndk-cache.outputs.cache-hit != 'true' && steps.android-sdk-tools.outputs.ndk-installed == 'true'
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: ${{ steps.android-sdk.outputs.path }}/.ci-ndk-cache
-          key: ${{ steps.android-ndk-cache.outputs.cache-primary-key }}
 
       - name: Build release APK
         run: |

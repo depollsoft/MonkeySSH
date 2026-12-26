@@ -2,8 +2,13 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -35,6 +40,104 @@ func TestNormalizeAgentToolForDemote(t *testing.T) {
 			t.Errorf("normalizeAgentToolForDemote(%q) = %q, want %q", input, got, want)
 		}
 	}
+}
+
+// A chat that cannot start must not cost the user the terminal it was to
+// replace.
+func TestPromoteWindowToAcpFailureKeepsTheAgentInItsWindow(t *testing.T) {
+	setupAcpStartTest(t)
+	dir := patientTempDir(t)
+	name := "cursor-agent"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	program, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), program, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MONKEYMUX_TEST_STAND_IN", "1")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	originalStart := startAcpBridgeForPromote
+	originalGOOS := acpRuntimeGOOS
+	originalProbe := cursorAgentKeychainProbe
+	t.Cleanup(func() {
+		startAcpBridgeForPromote = originalStart
+		acpRuntimeGOOS = originalGOOS
+		cursorAgentKeychainProbe = originalProbe
+	})
+	t.Setenv("CURSOR_API_KEY", "")
+	t.Setenv("AGENT_CLI_CREDENTIAL_STORE", "")
+
+	const sessionID = "11111111-1111-4111-8111-111111111111"
+	promote := func(t *testing.T) (*muxServer, *muxWindow, error) {
+		t.Helper()
+		server := newMuxServer("promote-failure")
+		t.Cleanup(server.close)
+		agent := &muxWindow{
+			id: "@2", index: 1, order: 2, name: "agent", cwd: dir, pinned: true,
+			agentTool: "cursor-agent", agentToolConfirmed: true, foregroundCommand: "cursor-agent",
+			agentSessionID: sessionID, agentSessionIdentityExact: true, lastActivity: time.Now(),
+		}
+		server.windows = []*muxWindow{
+			{id: "@1", index: 0, order: 1, pinned: true, lastActivity: time.Now()},
+			agent,
+			{id: "@3", index: 2, order: 3, lastActivity: time.Now()},
+		}
+		server.nextID, server.nextWindowOrder = 3, 3
+		server.activeID = agent.id
+		_, _, _, _, err := server.promoteWindowToAcp(t.Context(), controlMessage{
+			WindowID:   agent.id,
+			ProviderID: cursorAgentAcpProviderID,
+			Provider:   "Cursor",
+			Command:    "cursor-agent acp",
+			Cwd:        dir,
+		})
+		return server, agent, err
+	}
+
+	t.Run("locked keychain", func(t *testing.T) {
+		acpRuntimeGOOS = "darwin"
+		cursorAgentKeychainProbe = func(context.Context) int { return 36 }
+		server, agent, err := promote(t)
+		if !errors.Is(err, errCursorAgentKeychainLocked) {
+			t.Fatalf("promote error = %v", err)
+		}
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		if server.windowByIDLocked(agent.id) != agent || agent.closed || agent.closing || agent.restarting {
+			t.Fatalf("the running agent lost its window: %+v", server.snapshotsLocked())
+		}
+	})
+
+	t.Run("bridge start", func(t *testing.T) {
+		acpRuntimeGOOS = "linux"
+		startErr := errors.New("unable to start ACP provider")
+		startAcpBridgeForPromote = func(
+			context.Context, string, string, string, string, func(*acpBridge),
+		) (*acpBridge, error) {
+			return nil, startErr
+		}
+		server, agent, err := promote(t)
+		if !errors.Is(err, startErr) {
+			t.Fatalf("promote error = %v", err)
+		}
+		windows := server.snapshots()
+		if len(windows) != 3 || windows[1].ID != agent.id {
+			t.Fatalf("the agent lost its window: %+v", windows)
+		}
+		if w := windows[1]; w.AgentTool != "cursor-agent" || w.AgentSessionID != sessionID ||
+			w.NativeAcpBridgeID != "" || !w.Active || !w.Pinned {
+			t.Fatalf("the agent was not resumed in its window: %+v", w)
+		}
+	})
 }
 
 func TestAcpBridgeStopIfIdleRejectsBusyAndBlocksRaces(t *testing.T) {

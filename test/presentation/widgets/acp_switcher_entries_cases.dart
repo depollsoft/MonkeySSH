@@ -1,10 +1,13 @@
 // ignore_for_file: public_member_api_docs
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/models/acp_recent_session.dart';
 import 'package:monkeyssh/domain/models/acp_session_state.dart';
 import 'package:monkeyssh/domain/models/connection_attention.dart';
 import 'package:monkeyssh/domain/models/monkeymux_acp_bridge.dart';
+import 'package:monkeyssh/domain/services/acp_session_manager.dart';
 import 'package:monkeyssh/presentation/providers/connection_attention_provider.dart';
 import 'package:monkeyssh/presentation/widgets/acp_session_switcher.dart';
 
@@ -13,6 +16,48 @@ import '../../support/fake_acp_session_manager.dart';
 /// Registers tests from acp_switcher_entries_test.dart.
 void registerPresentationWidgetsAcpSwitcherEntriesTests() {
   group('acp_switcher_entries', () {
+    testWidgets('a row turns blocked when only its subagent does', (
+      tester,
+    ) async {
+      final key = fakeAcpKey();
+      AcpSessionState session(String childStatus) =>
+          fakeAcpSession(
+            key: key,
+            promptStatus: AcpPromptStatus.streaming,
+          ).copyWith(
+            childStates: {
+              'child': (
+                status: childStatus,
+                title: 'Audit',
+                description: null,
+                canCancel: false,
+                stopping: false,
+              ),
+            },
+          );
+      final manager = FakeAcpSessionManager(sessions: [session('running')]);
+      addTearDown(manager.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [acpSessionManagerProvider.overrideWithValue(manager)],
+          child: MaterialApp(
+            home: Scaffold(body: AcpSessionRail(currentKey: key)),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.textContaining('blocked'), findsNothing);
+
+      manager.emit(
+        AcpSessionManagerState(sessions: [session('requires_action')]),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.textContaining('blocked'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 31));
+    });
+
     group('buildAcpSwitcherEntries', () {
       test('merges tracked sessions and dedupes recents by key', () {
         final trackedKey = fakeAcpKey(acpSessionId: 'live');

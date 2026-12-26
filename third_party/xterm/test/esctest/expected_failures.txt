@@ -6,17 +6,6 @@
 #
 # The harness runs the terminal without the app layer.
 
-# Not implemented: HPA (CSI Ps `), HPR (CSI Ps a) and VPR (CSI Ps e).
-HPATests.test_HPA_DefaultParams
-HPATests.test_HPA_DoesNotChangeRow
-HPATests.test_HPA_StopsAtRightEdge
-HPRTests.test_HPR_DefaultParams
-HPRTests.test_HPR_DoesNotChangeRow
-HPRTests.test_HPR_StopsAtRightEdge
-VPRTests.test_VPR_DefaultParams
-VPRTests.test_VPR_DoesNotChangeColumn
-VPRTests.test_VPR_StopsAtBottomEdge
-
 # Not implemented: XTSAVE and XTRESTORE (CSI ? Pm s, CSI ? Pm r).
 XtermSaveTests.test_XtermSave_SaveResetState
 XtermSaveTests.test_XtermSave_SaveSetState
@@ -142,7 +131,6 @@ DLTests.test_DL_InLeftRightAndTopBottomScrollRegion
 DLTests.test_DL_InLeftRightScrollRegion
 DLTests.test_DL_OutsideLeftRightScrollRegion
 FFTests.test_FF_MovesDoesNotScrollOutsideLeftRight
-HPATests.test_HPA_IgnoresOriginMode
 HPRTests.test_HPR_IgnoresOriginMode
 HVPTests.test_HVP_RespectsOriginMode
 ICHTests.test_ICH_IsNoOpWhenCursorBeginsOutsideScrollRegion

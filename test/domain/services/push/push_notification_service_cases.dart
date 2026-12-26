@@ -128,10 +128,16 @@ class _FakeGateway implements PushMessagingGateway {
     required String platform,
     String? deviceId,
     bool appNotifications = false,
+    String? liveActivityToken,
   }) async {
     calls.add('register');
     appNotificationFlags.add(appNotifications);
-    registrations.add({'fid': fid, 'platform': platform, 'deviceId': deviceId});
+    registrations.add({
+      'fid': fid,
+      'platform': platform,
+      'deviceId': deviceId,
+      'liveActivityToken': ?liveActivityToken,
+    });
     await ticketGate?.future;
     if (registerError case final Exception error) throw error;
     ticketGeneration++;
@@ -949,6 +955,53 @@ void registerDomainServicesPushPushNotificationServiceTests() {
     group('iOS registration', () {
       setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.iOS);
       tearDown(() => debugDefaultTargetPlatformOverride = null);
+
+      test(
+        'a rotating activity token refreshes only reachable host tickets',
+        () async {
+          await h.start();
+          h.controller.setLiveActivityToken('before-opt-in');
+          expect(await h.controller.enable(), isNull);
+          expect(h.gateway.registrations.single['liveActivityToken'], isNull);
+          h.controller.setLiveActivityToken('activity-first');
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(h.gateway.registrations, hasLength(1));
+
+          final link = _FakeLink(connectionId: 10, hostId: 2);
+          h.links.add(link);
+          final gate = h.gateway.ticketGate = Completer<void>();
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(
+            h.gateway.registrations.last['liveActivityToken'],
+            'activity-first',
+          );
+          h.controller.setLiveActivityToken('activity-next');
+          gate.complete();
+          await pumpEventQueue();
+          await h.controller.syncNow();
+          expect(
+            h.gateway.registrations.last['liveActivityToken'],
+            'activity-next',
+          );
+          final register = link.commands.lastWhere(
+            (command) => command['type'] == 'push_register',
+          );
+          expect((register['push']! as Map)['ticket'], '$_ticket-3');
+          expect(link.commands.toString(), isNot(contains('activity-')));
+          expect(h.secrets.values.toString(), isNot(contains('activity-')));
+
+          h.controller.setLiveActivityToken('activity-next');
+          h.controller.setLiveActivityToken(null);
+          await h.controller.syncNow();
+          await h.controller.disable();
+          h.controller.setLiveActivityToken('after-opt-out');
+          await pumpEventQueue();
+          expect(h.gateway.registrations, hasLength(3));
+          h.expectLogsClean();
+        },
+      );
 
       test(
         'an incomplete opt-in retires a confirmed FCM registration',

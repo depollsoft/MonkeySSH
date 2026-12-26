@@ -12,6 +12,7 @@ the cache key in ci.yml covers the pubspec files.
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import subprocess
 
 from ci_test_shard import discover_test_files
@@ -32,10 +33,12 @@ def seed_source(suites: list[str]) -> str:
 
 def main() -> int:
     suites = [path.relative_to('test').as_posix() for path in discover_test_files(Path('test'))]
-    SEED.write_text(seed_source(suites), encoding='utf-8')
+    seed = SEED.open('x', encoding='utf-8')
     try:
+        with seed:
+            seed.write(seed_source(suites))
         return subprocess.run(
-            ['flutter', 'test', '--no-pub', '--no-test-assets', SEED.as_posix()], check=False
+            [shutil.which('flutter') or 'flutter', 'test', '--no-pub', '--no-test-assets', SEED.as_posix()], check=False
         ).returncode
     finally:
         SEED.unlink()

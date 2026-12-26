@@ -563,7 +563,7 @@ printf '%s\\n' "\$ps_output" | $awkSnippet
           mode: FileMode.append,
         );
         expect(await title(), 'Renamed');
-      });
+      }, skip: Platform.isWindows ? 'Requires a POSIX shell.' : false);
 
       test(
         'Codex titles fall back to the first prompt in either format',

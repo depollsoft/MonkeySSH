@@ -596,7 +596,8 @@ class Terminal
     }
   }
 
-  /// Sends a key event to the underlying program.
+  /// Sends a key event to the underlying program. [character] is the text the
+  /// key typed, when known.
   ///
   /// See also:
   /// - [textInput]
@@ -608,6 +609,7 @@ class Terminal
     bool ctrl = false,
     bool meta = false,
     TerminalKeyEventType type = TerminalKeyEventType.press,
+    String? character,
   }) {
     final event = TerminalKeyboardEvent(
       key: key,
@@ -616,6 +618,7 @@ class Terminal
       ctrl: ctrl,
       meta: meta,
       type: type,
+      character: character,
       state: this,
       altBuffer: isUsingAltBuffer,
       platform: platform,
@@ -632,6 +635,11 @@ class Terminal
     }
 
     if (type == TerminalKeyEventType.release) {
+      return false;
+    }
+
+    if (isTypedWithAltGr(event)) {
+      // The character arrives as text input. AltGr+Space is not Ctrl+Space.
       return false;
     }
 
@@ -4051,8 +4059,13 @@ class _PendingKittyPlaceholder {
     final sameImage = previous != null &&
         previous.foreground == foreground &&
         previous.underlineColor == underlineColor;
-    row = sameImage ? previous.row : 0;
-    col = sameImage ? previous.col + 1 : 0;
+    final continuesRow = sameImage &&
+        identical(previous.anchor.line, anchor.line) &&
+        previous.anchor.x == anchor.x - 1;
+    row = continuesRow ? previous.row : 0;
+    col = continuesRow ? previous.col + 1 : 0;
+    // The MonkeyMux screen model, which must find the same image, carries the
+    // high byte over from any earlier cell of the image.
     highByte = sameImage ? previous.highByte : 0;
   }
 

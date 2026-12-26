@@ -580,7 +580,14 @@ void registerPresentationScreensSftpBrowserLogicTests() {
         describeSftpEditorCapabilities('Dockerfile'),
         'Dockerfile · syntax highlighting',
       );
-      expect(describeSftpEditorCapabilities('notes.txt'), isNull);
+      expect(
+        describeSftpEditorCapabilities('paper.tex'),
+        'LaTeX · syntax highlighting',
+      );
+      // The highlighter has no grammar for these.
+      for (final name in ['notes.txt', 'main.tf', 'main.zig']) {
+        expect(describeSftpEditorCapabilities(name), isNull, reason: name);
+      }
       expect(describeSftpEditorCapabilities(''), isNull);
     });
 

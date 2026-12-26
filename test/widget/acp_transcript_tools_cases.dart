@@ -763,6 +763,35 @@ void registerAcpTranscriptToolsTests() {
       expect(sharedName, 'monkeyssh-chat-20261009-1403.md');
     });
 
+    testWidgets('a long preview leaves out an emoji at its cut', (
+      tester,
+    ) async {
+      // One more character shifts the emoji pairs, so that one of the two
+      // exports has a pair across the cut.
+      for (final lead in ['', 'x']) {
+        await pumpSheet(
+          tester,
+          share: (context, markdown, fileName) async {},
+          source: AcpTranscriptExportSource(
+            title: 'Long',
+            agentLabel: 'Copilot CLI',
+            entries: [
+              AcpAssistantMessageEntry(
+                id: 'agent',
+                markdown: '$lead${'😀' * kAcpExportPreviewChars}',
+              ),
+            ],
+          ),
+        );
+        final preview = tester
+            .widget<SelectableText>(find.byType(SelectableText))
+            .data!;
+        expect(preview.length, greaterThan(kAcpExportPreviewChars - 2));
+        expect(preview, endsWith('😀'));
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    });
+
     testWidgets('includes reasoning only when switched on', (tester) async {
       String? shared;
       await pumpSheet(

@@ -27,6 +27,17 @@ void registerWidgetMessageOfTheDayTests() {
       expect(MessageOfTheDay.messages, contains(widget.message));
     });
 
+    // Only fails on a machine whose time zone has daylight saving time.
+    test('selection changes every day of the year', () {
+      for (var day = 1; day < 365; day++) {
+        expect(
+          MessageOfTheDay(date: DateTime(2026, 1, day + 1)).message,
+          isNot(MessageOfTheDay(date: DateTime(2026, 1, day)).message),
+          reason: 'day $day',
+        );
+      }
+    });
+
     test('selection rotates across days', () {
       final seen = <String>{
         for (var day = 0; day < MessageOfTheDay.messages.length; day++)

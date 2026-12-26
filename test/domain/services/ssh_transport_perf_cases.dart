@@ -247,7 +247,7 @@ void registerDomainServicesSshTransportPerfTests() {
     });
 
     group('OpenSSHChaCha20Poly1305 correctness', () {
-      test('round-trips with knownPacketLength and rejects tampered tags', () {
+      test('round-trips with knownPacketLength and rejects tampering', () {
         final key = Uint8List.fromList(
           List.generate(64, (i) => (i * 7) & 0xff),
         );
@@ -271,6 +271,16 @@ void registerDomainServicesSshTransportPerfTests() {
             knownPacketLength: decodedLen,
           );
           expect(decrypted, equals(packet));
+
+          // One flipped bit in the length, the body or the tag.
+          for (final offset in [0, 4, encrypted.length - 1]) {
+            final tampered = Uint8List.fromList(encrypted)..[offset] ^= 0x01;
+            expect(
+              () => dec.decryptPacket(tampered, len),
+              throwsA(isA<InvalidCipherTextException>()),
+              reason: 'len=$len offset=$offset',
+            );
+          }
         }
       });
     });

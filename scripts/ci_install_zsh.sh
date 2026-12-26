@@ -19,9 +19,9 @@ download() {
   sudo apt-get "${apt_options[@]}" update -qq \
     -o Acquire::Languages=none -o Acquire::PDiffs=false \
     -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
-    -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
-  mkdir -p "$packages"
-  rm -f "$packages"/*.deb
+    -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false || return 1
+  mkdir -p "$packages" || return 1
+  rm -f "$packages"/*.deb || return 1
   (cd "$packages" && apt-get "${apt_options[@]}" download zsh zsh-common)
 }
 
@@ -30,7 +30,7 @@ download() {
 unpack() {
   for package in "$packages"/*.deb; do
     dpkg-deb --fsys-tarfile "$package" |
-      sudo tar --extract --directory / --no-overwrite-dir --keep-directory-symlink
+      sudo tar --extract --directory / --no-overwrite-dir --keep-directory-symlink || return 1
   done
   /bin/zsh -c 'zmodload zsh/zpty'
 }

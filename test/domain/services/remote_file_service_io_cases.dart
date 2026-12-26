@@ -406,8 +406,7 @@ void registerRemoteFileServiceIoTests() {
             .thenAnswer((_) async => remoteFile);
         when(() => remoteFile.writeBytes(any(), offset: any(named: 'offset')))
             .thenAnswer((_) async {});
-        when(() => sftp.setStat('/remote/file', any()))
-            .thenAnswer((_) async {});
+        when(() => remoteFile.setStat(any())).thenAnswer((_) async {});
       });
 
       test(

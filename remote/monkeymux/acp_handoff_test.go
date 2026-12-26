@@ -10,6 +10,8 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -96,8 +98,12 @@ func handoffTestServer(t *testing.T, sockPath string, scope string) (func(string
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = runHandoffMcpServer(inReader, outWriter, func(ctx context.Context, request handoffCallRequest) handoffCallOutcome {
-			return callHandoffBridge(ctx, sockPath, scope, request)
+		_ = runHandoffMcpServer(inReader, outWriter, func(
+			ctx context.Context,
+			request handoffCallRequest,
+			emit func(text string, isError bool) bool,
+		) handoffCallOutcome {
+			return callHandoffBridgeWithEmit(ctx, sockPath, scope, request, emit)
 		})
 		_ = outWriter.Close()
 	}()
@@ -1218,6 +1224,22 @@ func TestHandoffAutoApproveIsSessionScopedAndDowngradesChildren(t *testing.T) {
 	}
 }
 
+func TestHandoffTurningAutoApproveOffReportsTheTasksItStops(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	autoApprove := strings.Replace(handoffTestConfig, `"autoApprove":false`, `"autoApprove":true`, 1)
+	rig := newHandoffTestRig(t, autoApprove, child)
+	if text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x"}`); isError {
+		t.Fatal(text)
+	}
+	_ = handoffTestPrompt(t, child)
+	writeMcpUiClientInput(t, rig.conn, `{"jsonrpc":"2.0","id":"off","method":"`+handoffMethodConfigure+`","params":`+handoffTestConfig+`}`)
+	id, wake := rig.wake()
+	if !strings.Contains(wake, "Handed-off task t1 (\"x\") with Codex was stopped. The user turned off automatic approval") {
+		t.Fatalf("wake = %q", wake)
+	}
+	rig.endParentTurn(id)
+}
+
 func TestHandoffStopDuringPendingLaunchStopsChildImmediately(t *testing.T) {
 	child := newHandoffTestAgent(t, "Should never run.")
 	rig := newHandoffTestRig(t, handoffTestConfig)
@@ -1561,4 +1583,693 @@ func TestAcpChildAssociationModelAliasesClearAndHistoricalGuard(t *testing.T) {
 	if !ok || meta.Agent != "Codex" || meta.Model != "GPT-5.4" || meta.PermissionPolicy != "ask" {
 		t.Fatalf("historical load meta = %#v (ok=%v), want Codex / GPT-5.4 / ask", meta, ok)
 	}
+}
+
+func dialRawHandoffCall(
+	t *testing.T,
+	sockPath string,
+	request handoffCallRequest,
+) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, err := net.DialTimeout("unix", sockPath, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial handoff socket: %v", err)
+	}
+	data, err := json.Marshal(request)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("marshal request: %v", err)
+	}
+	for _, frame := range []acpWireMessage{
+		{Version: acpBridgeProtocolVersion, Type: handoffHelloFrameType, ClientToken: handoffTestScope},
+		{Version: acpBridgeProtocolVersion, Type: handoffCallFrameType, Data: data},
+	} {
+		if err := writeAcpWireFrame(conn, frame); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write %s: %v", frame.Type, err)
+		}
+	}
+	return conn, bufio.NewReader(conn)
+}
+
+func TestHandoffAcknowledgedResultNeverWakesAgainWhenCallerClosesFirst(t *testing.T) {
+	t.Run("raw caller acks and closes immediately", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		callerClosed := make(chan struct{})
+		state := rig.parent.ensureHandoffState()
+		state.mu.Lock()
+		state.afterResultWrite = func() {
+			<-callerClosed
+			// Give the disconnect watcher time to observe EOF if it had not
+			// already consumed the ack frame.
+			time.Sleep(50 * time.Millisecond)
+		}
+		state.mu.Unlock()
+
+		conn, reader := dialRawHandoffCall(t, rig.sockPath, handoffCallRequest{
+			CallID:    "call",
+			Tool:      "delegate_task",
+			Arguments: json.RawMessage(`{"agent":"codex","task":"x","wait_seconds":30}`),
+			Ack:       true,
+		})
+		defer conn.Close()
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Acked once."}
+
+		frame, err := readAcpWireFrame(reader)
+		if err != nil {
+			t.Fatalf("read result: %v", err)
+		}
+		var outcome handoffCallOutcome
+		if frame.Type != handoffResultFrameType || json.Unmarshal(frame.Data, &outcome) != nil {
+			t.Fatalf("unexpected frame: %#v", frame)
+		}
+		if !outcome.Ack || !strings.Contains(outcome.Text, "Acked once.") {
+			t.Fatalf("outcome = %#v", outcome)
+		}
+		if err := writeAcpWireFrame(conn, acpWireMessage{
+			Version: acpBridgeProtocolVersion,
+			Type:    handoffAckFrameType,
+		}); err != nil {
+			t.Fatalf("write ack: %v", err)
+		}
+		_ = conn.Close()
+		close(callerClosed)
+
+		rig.noWake(150 * time.Millisecond)
+	})
+
+	t.Run("callHandoffBridge waits for server delivery record", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		state := rig.parent.ensureHandoffState()
+		state.mu.Lock()
+		state.afterResultWrite = func() { time.Sleep(50 * time.Millisecond) }
+		state.mu.Unlock()
+
+		done := make(chan string, 1)
+		go func() {
+			text, isError := rig.call("delegate_task", `{"agent":"codex","task":"x","wait_seconds":30}`)
+			if isError {
+				done <- "ERR:" + text
+				return
+			}
+			done <- text
+		}()
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Delivered once."}
+		if text := <-done; !strings.Contains(text, "Delivered once.") {
+			t.Fatalf("answer = %q", text)
+		}
+		if info := rig.parent.snapshot(); info.ActiveChildren != 0 {
+			t.Fatalf("active children = %d right after callHandoffBridge returned", info.ActiveChildren)
+		}
+		rig.noWake(150 * time.Millisecond)
+	})
+
+	t.Run("legacy caller without ack does not wake again after closing", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		callerClosed := make(chan struct{})
+		state := rig.parent.ensureHandoffState()
+		state.mu.Lock()
+		state.afterResultWrite = func() {
+			<-callerClosed
+			time.Sleep(50 * time.Millisecond)
+		}
+		state.mu.Unlock()
+
+		conn, reader := dialRawHandoffCall(t, rig.sockPath, handoffCallRequest{
+			CallID:    "call",
+			Tool:      "delegate_task",
+			Arguments: json.RawMessage(`{"agent":"codex","task":"x","wait_seconds":30}`),
+		})
+		defer conn.Close()
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Legacy once."}
+
+		frame, err := readAcpWireFrame(reader)
+		if err != nil {
+			t.Fatalf("read result: %v", err)
+		}
+		var outcome handoffCallOutcome
+		if frame.Type != handoffResultFrameType || json.Unmarshal(frame.Data, &outcome) != nil {
+			t.Fatalf("unexpected frame: %#v", frame)
+		}
+		if outcome.Ack || !strings.Contains(outcome.Text, "Legacy once.") {
+			t.Fatalf("outcome = %#v", outcome)
+		}
+		_ = conn.Close()
+		close(callerClosed)
+
+		rig.noWake(150 * time.Millisecond)
+	})
+}
+
+func TestHandoffUnacknowledgedResultStillWakesTheCallingAgent(t *testing.T) {
+	child := newHandoffTestAgent(t, "")
+	rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+	conn, reader := dialRawHandoffCall(t, rig.sockPath, handoffCallRequest{
+		CallID:    "call",
+		Tool:      "delegate_task",
+		Arguments: json.RawMessage(`{"agent":"codex","task":"x","wait_seconds":30}`),
+		Ack:       true,
+	})
+	defer conn.Close()
+	_ = handoffTestPrompt(t, child)
+	child.turns <- handoffTestTurn{message: "Unacked answer."}
+
+	// Read the result frame so we know the bridge wrote it without error, then
+	// close without sending handoff_ack (the same state as a write buffered
+	// into an already-closed Windows socket).
+	frame, err := readAcpWireFrame(reader)
+	if err != nil {
+		t.Fatalf("read result: %v", err)
+	}
+	var outcome handoffCallOutcome
+	if frame.Type != handoffResultFrameType || json.Unmarshal(frame.Data, &outcome) != nil {
+		t.Fatalf("unexpected frame: %#v", frame)
+	}
+	if !outcome.Ack {
+		t.Fatalf("expected bridge to request ack, got %#v", outcome)
+	}
+	_ = conn.Close()
+
+	id, wake := rig.wake()
+	if !strings.Contains(wake, "Unacked answer.") {
+		t.Fatalf("wake = %q", wake)
+	}
+	rig.endParentTurn(id)
+}
+
+type blockingMcpWriter struct {
+	mu      sync.Mutex
+	entered chan struct{}
+	release chan struct{}
+	err     error
+	writes  []string
+	held    bool
+}
+
+func newBlockingMcpWriter(err error) *blockingMcpWriter {
+	return &blockingMcpWriter{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		err:     err,
+	}
+}
+
+func (w *blockingMcpWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	shouldBlock := !w.held
+	if shouldBlock {
+		w.held = true
+	}
+	w.mu.Unlock()
+	if shouldBlock {
+		close(w.entered)
+		<-w.release
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err != nil {
+		return 0, w.err
+	}
+	w.writes = append(w.writes, string(p))
+	return len(p), nil
+}
+
+func (w *blockingMcpWriter) snapshot() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.writes...)
+}
+
+func TestHandoffMcpCancellationCoordinatesWithDeliveryAck(t *testing.T) {
+	t.Run("cancellation during post-ack completion wait cannot suppress emitted answer", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+		releaseBridge := make(chan struct{})
+		state := rig.parent.ensureHandoffState()
+		state.mu.Lock()
+		state.afterResultWrite = func() { <-releaseBridge }
+		state.mu.Unlock()
+		t.Cleanup(func() {
+			select {
+			case <-releaseBridge:
+			default:
+				close(releaseBridge)
+			}
+		})
+
+		send, read := handoffTestServer(t, rig.sockPath, handoffTestScope)
+		send(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"x","wait_seconds":30}}}`)
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Emitted before ack."}
+
+		// The MCP server emits the JSON-RPC result before waiting for the
+		// bridge to finish recording delivery, so a late notifications/cancelled
+		// during that wait cannot drop the answer.
+		answer := read()
+		if !strings.Contains(string(answer["result"]), "Emitted before ack.") {
+			t.Fatalf("answer = %v", answer)
+		}
+		send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}`)
+		close(releaseBridge)
+
+		waitUntil(t, 5*time.Second, 5*time.Millisecond, func() bool {
+			return rig.parent.snapshot().ActiveChildren == 0
+		}, func() {
+			t.Fatalf("active children = %d after acked MCP call", rig.parent.snapshot().ActiveChildren)
+		})
+		rig.noWake(150 * time.Millisecond)
+	})
+
+	t.Run("slow MCP stdout does not trigger a duplicate wake before emission finishes", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		inReader, inWriter := io.Pipe()
+		outReader, outWriter := io.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = runHandoffMcpServer(inReader, outWriter, func(
+				ctx context.Context,
+				request handoffCallRequest,
+				emit func(text string, isError bool) bool,
+			) handoffCallOutcome {
+				return callHandoffBridgeWithEmit(ctx, rig.sockPath, handoffTestScope, request, emit)
+			})
+			_ = outWriter.Close()
+		}()
+		t.Cleanup(func() {
+			_ = inWriter.Close()
+			_ = outReader.Close()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("handoff MCP server did not stop")
+			}
+		})
+
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"x","wait_seconds":30}}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Delayed stdout answer."}
+
+		// Keep outReader unread so emit blocks on outWriter.Write; the bridge
+		// must wait for emission or disconnect rather than time out and
+		// schedule a duplicate fallback wake.
+		rig.noWake(200 * time.Millisecond)
+
+		line, err := bufio.NewReader(outReader).ReadString('\n')
+		if err != nil {
+			t.Fatalf("read MCP reply: %v", err)
+		}
+		if !strings.Contains(line, "Delayed stdout answer.") {
+			t.Fatalf("MCP reply = %q", line)
+		}
+		waitUntil(t, 5*time.Second, 5*time.Millisecond, func() bool {
+			return rig.parent.snapshot().ActiveChildren == 0
+		}, func() {
+			t.Fatalf("active children = %d after delayed stdout ack", rig.parent.snapshot().ActiveChildren)
+		})
+		rig.noWake(150 * time.Millisecond)
+	})
+
+	t.Run("broken MCP stdout prevents ack and falls back to wake", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		inReader, inWriter := io.Pipe()
+		outReader, outWriter := io.Pipe()
+		// Close the read side of stdout so writing the MCP result fails.
+		_ = outReader.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = runHandoffMcpServer(inReader, outWriter, func(
+				ctx context.Context,
+				request handoffCallRequest,
+				emit func(text string, isError bool) bool,
+			) handoffCallOutcome {
+				return callHandoffBridgeWithEmit(ctx, rig.sockPath, handoffTestScope, request, emit)
+			})
+			_ = outWriter.Close()
+		}()
+		t.Cleanup(func() {
+			_ = inWriter.Close()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("handoff MCP server did not stop")
+			}
+		})
+
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"x","wait_seconds":30}}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Fallback after broken stdout."}
+
+		id, wake := rig.wake()
+		if !strings.Contains(wake, "Fallback after broken stdout.") {
+			t.Fatalf("wake = %q", wake)
+		}
+		rig.endParentTurn(id)
+	})
+
+	t.Run("cancellation while waiting for writeMu releases bridge and suppresses response", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		inReader, inWriter := io.Pipe()
+		out := newBlockingMcpWriter(nil)
+		call11EnteredEmit := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = runHandoffMcpServer(inReader, out, func(
+				ctx context.Context,
+				request handoffCallRequest,
+				emit func(text string, isError bool) bool,
+			) handoffCallOutcome {
+				wrappedEmit := emit
+				if request.CallID == "11" {
+					wrappedEmit = func(text string, isError bool) bool {
+						close(call11EnteredEmit)
+						return emit(text, isError)
+					}
+				}
+				return callHandoffBridgeWithEmit(ctx, rig.sockPath, handoffTestScope, request, wrappedEmit)
+			})
+		}()
+		t.Cleanup(func() {
+			_ = inWriter.Close()
+			select {
+			case <-out.release:
+			default:
+				close(out.release)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("handoff MCP server did not stop")
+			}
+		})
+
+		// Start call 10 and wait until it owns writeMu inside out.Write before
+		// sending call 11, so call 11 deterministically blocks on writeMu.
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_agents","arguments":{}}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-out.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("call 10 did not enter stdout writer")
+		}
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"x","wait_seconds":30}}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Cancelled while waiting for stdout lock."}
+		select {
+		case <-call11EnteredEmit:
+		case <-time.After(5 * time.Second):
+			t.Fatal("call 11 did not reach emit")
+		}
+
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":11}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		// Closing the bridge socket via ctx cancellation must wake the calling
+		// agent immediately even while call 10 still holds writeMu.
+		id, wake := rig.wake()
+		if !strings.Contains(wake, "Cancelled while waiting for stdout lock.") {
+			t.Fatalf("wake = %q", wake)
+		}
+		rig.endParentTurn(id)
+
+		// Unblock call 10 and close stdin: only call 10 may emit a response;
+		// call 11 must stay suppressed now that the fallback wake delivered it.
+		close(out.release)
+		_ = inWriter.Close()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("handoff MCP server did not stop")
+		}
+		replies := out.snapshot()
+		if len(replies) != 1 || !strings.Contains(replies[0], `"id":10`) {
+			t.Fatalf("replies = %q, want only id 10", replies)
+		}
+	})
+
+	t.Run("EOF during blocked stdout write finishes once without fallback wake", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		inReader, inWriter := io.Pipe()
+		out := newBlockingMcpWriter(nil)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = runHandoffMcpServer(inReader, out, func(
+				ctx context.Context,
+				request handoffCallRequest,
+				emit func(text string, isError bool) bool,
+			) handoffCallOutcome {
+				return callHandoffBridgeWithEmit(ctx, rig.sockPath, handoffTestScope, request, emit)
+			})
+		}()
+		t.Cleanup(func() {
+			_ = inWriter.Close()
+			select {
+			case <-out.release:
+			default:
+				close(out.release)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("handoff MCP server did not stop")
+			}
+		})
+
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"x","wait_seconds":30}}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Delivered during EOF shutdown."}
+		select {
+		case <-out.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("call 12 did not enter stdout writer")
+		}
+
+		// Stdin EOF while out.Write is already in progress must not close the
+		// bridge connection and schedule a duplicate fallback wake.
+		_ = inWriter.Close()
+		rig.noWake(200 * time.Millisecond)
+
+		close(out.release)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("handoff MCP server did not stop")
+		}
+		replies := out.snapshot()
+		if len(replies) != 1 || !strings.Contains(replies[0], "Delivered during EOF shutdown.") {
+			t.Fatalf("replies = %q", replies)
+		}
+		waitUntil(t, 5*time.Second, 5*time.Millisecond, func() bool {
+			return rig.parent.snapshot().ActiveChildren == 0
+		}, func() {
+			t.Fatalf("active children = %d after EOF write completion", rig.parent.snapshot().ActiveChildren)
+		})
+		rig.noWake(150 * time.Millisecond)
+	})
+
+	t.Run("EOF during blocked stdout write falls back to wake when write fails", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		inReader, inWriter := io.Pipe()
+		out := newBlockingMcpWriter(io.ErrClosedPipe)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = runHandoffMcpServer(inReader, out, func(
+				ctx context.Context,
+				request handoffCallRequest,
+				emit func(text string, isError bool) bool,
+			) handoffCallOutcome {
+				return callHandoffBridgeWithEmit(ctx, rig.sockPath, handoffTestScope, request, emit)
+			})
+		}()
+		t.Cleanup(func() {
+			_ = inWriter.Close()
+			select {
+			case <-out.release:
+			default:
+				close(out.release)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("handoff MCP server did not stop")
+			}
+		})
+
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"x","wait_seconds":30}}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Fallback after EOF write failure."}
+		select {
+		case <-out.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("call 13 did not enter stdout writer")
+		}
+
+		_ = inWriter.Close()
+		close(out.release)
+
+		id, wake := rig.wake()
+		if !strings.Contains(wake, "Fallback after EOF write failure.") {
+			t.Fatalf("wake = %q", wake)
+		}
+		rig.endParentTurn(id)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("handoff MCP server did not stop")
+		}
+	})
+
+	t.Run("reused request id during post-ack wait does not suppress next call", func(t *testing.T) {
+		child1 := newHandoffTestAgent(t, "")
+		child2 := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child1, child2)
+
+		releaseFirst := make(chan struct{})
+		var holdOnce sync.Once
+		state := rig.parent.ensureHandoffState()
+		state.mu.Lock()
+		state.afterResultWrite = func() {
+			holdOnce.Do(func() { <-releaseFirst })
+		}
+		state.mu.Unlock()
+		t.Cleanup(func() {
+			select {
+			case <-releaseFirst:
+			default:
+				close(releaseFirst)
+			}
+		})
+
+		inReader, inWriter := io.Pipe()
+		outReader, outWriter := io.Pipe()
+		firstCtxCh := make(chan context.Context, 1)
+		secondStarted := make(chan struct{})
+		var callCount atomic.Int32
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = runHandoffMcpServer(inReader, outWriter, func(
+				ctx context.Context,
+				request handoffCallRequest,
+				emit func(text string, isError bool) bool,
+			) handoffCallOutcome {
+				switch callCount.Add(1) {
+				case 1:
+					firstCtxCh <- ctx
+				case 2:
+					close(secondStarted)
+				}
+				return callHandoffBridgeWithEmit(ctx, rig.sockPath, handoffTestScope, request, emit)
+			})
+			_ = outWriter.Close()
+		}()
+		t.Cleanup(func() {
+			_ = inWriter.Close()
+			_ = outReader.Close()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("handoff MCP server did not stop")
+			}
+		})
+
+		reader := bufio.NewReader(outReader)
+		readLine := func() string {
+			t.Helper()
+			lineCh := make(chan string, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				line, err := reader.ReadString('\n')
+				if err != nil {
+					errCh <- err
+					return
+				}
+				lineCh <- line
+			}()
+			select {
+			case line := <-lineCh:
+				return line
+			case err := <-errCh:
+				t.Fatalf("read MCP reply: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for MCP reply")
+			}
+			return ""
+		}
+
+		// Call 1 emits its reply while the bridge still blocks in afterResultWrite,
+		// so call 1's goroutine has not run its post-call cleanup yet.
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"first","wait_seconds":30}}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = handoffTestPrompt(t, child1)
+		child1.turns <- handoffTestTurn{message: "First reused id."}
+		if reply := readLine(); !strings.Contains(reply, "First reused id.") {
+			t.Fatalf("first reply = %q", reply)
+		}
+
+		// Call 2 reuses the same JSON-RPC id before call 1 finishes cleanup.
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"second","wait_seconds":30}}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-secondStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("second call did not start")
+		}
+		_ = handoffTestPrompt(t, child2)
+
+		// Let call 1 complete and wait for its callCtx cancellation, which runs
+		// right after call 1's map cleanup, before letting call 2 emit.
+		close(releaseFirst)
+		firstCtx := <-firstCtxCh
+		select {
+		case <-firstCtx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("first call did not finish cleanup")
+		}
+
+		child2.turns <- handoffTestTurn{message: "Second reused id."}
+		if reply := readLine(); !strings.Contains(reply, "Second reused id.") {
+			t.Fatalf("second reply = %q", reply)
+		}
+		waitUntil(t, 5*time.Second, 5*time.Millisecond, func() bool {
+			return rig.parent.snapshot().ActiveChildren == 0
+		}, func() {
+			t.Fatalf("active children = %d after reused id calls", rig.parent.snapshot().ActiveChildren)
+		})
+		rig.noWake(150 * time.Millisecond)
+	})
 }

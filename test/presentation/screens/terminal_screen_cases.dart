@@ -7,6 +7,7 @@ import 'dart:ui';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart'
     show ValueListenable, defaultTargetPlatform;
 import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
@@ -66,6 +67,7 @@ import 'package:monkeyssh/domain/services/agent_worktree_service.dart';
 import 'package:monkeyssh/domain/services/app_review_prompt_service.dart';
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/domain/services/device_debug_service.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/git_working_tree_service.dart';
 import 'package:monkeyssh/domain/services/hidden_agent_tools.dart';
 import 'package:monkeyssh/domain/services/host_cli_launch_preferences_service.dart';
@@ -88,11 +90,13 @@ import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/domain/services/shell_completion_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
+import 'package:monkeyssh/domain/services/telemetry_service.dart';
 import 'package:monkeyssh/domain/services/terminal_notification.dart';
 import 'package:monkeyssh/domain/services/terminal_theme_service.dart';
 import 'package:monkeyssh/domain/services/tmux_service.dart';
 import 'package:monkeyssh/domain/services/user_engagement.dart';
 import 'package:monkeyssh/presentation/controllers/system_keyboard_visibility_controller.dart';
+import 'package:monkeyssh/presentation/models/app_platform_file.dart';
 import 'package:monkeyssh/presentation/models/incoming_share.dart';
 import 'package:monkeyssh/presentation/providers/push_page_focus.dart';
 import 'package:monkeyssh/presentation/screens/agent_chat_screen.dart';
@@ -126,6 +130,7 @@ import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interfac
 import 'package:xterm/xterm.dart';
 
 import '../../helpers/fake_wakelock_plus_platform.dart';
+import '../../helpers/mock_ssh_exec_session.dart';
 import '../../helpers/mocks.dart' show MockSSHSession;
 import '../../helpers/prompt_rail.dart';
 import '../../helpers/terminal_screen_mux_fixture.dart';
@@ -552,6 +557,42 @@ class _MockAgentManagementService extends Mock
 Future<void> _completeSftpClose(Invocation _) async {}
 
 class _MockRemoteFileService extends Mock implements RemoteFileService {}
+
+class _FakeFilePicker extends FilePickerPlatform {
+  List<PlatformFile> files = [];
+
+  @override
+  Future<List<PlatformFile>> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async => files;
+}
+
+class _PasteTelemetryService extends TelemetryService {
+  _PasteTelemetryService()
+    : super(
+        status: TelemetryServiceStatus.disabledByBuild,
+        collectionEnabled: false,
+        diagnosticsLogger: const NoopDiagnosticsLogger(),
+      );
+
+  final pasteSources = <String>[];
+
+  @override
+  Future<void> logTerminalPasteUsed({
+    required String source,
+    required bool requiredReview,
+  }) async => pasteSources.add(source);
+}
 
 class _MockSftpClient extends Mock implements SftpClient {
   _MockSftpClient() {
@@ -1087,6 +1128,31 @@ class _RecordingLocalNotificationService extends LocalNotificationService {
   }
 }
 
+/// The prefix of tap targets that open a path in the SFTP browser.
+const _sftpPathTargetPrefix = 'monkeyssh-sftp-path:';
+
+/// A terminal row that records when its text is read.
+class _TextCountingLine extends BufferLine {
+  _TextCountingLine(BufferLine source)
+    : super(source.length, isWrapped: source.isWrapped) {
+    copyFrom(source, 0, 0, source.length);
+  }
+
+  static final read = <BufferLine>{};
+
+  /// How often a row was read, rows that were read again included.
+  static int reads = 0;
+
+  @override
+  String getGrapheme(int index) {
+    read.add(this);
+    if (index == 0) {
+      reads++;
+    }
+    return super.getGrapheme(index);
+  }
+}
+
 class _TestShellCompletionService extends ShellCompletionService {
   _TestShellCompletionService({
     required this.cachedSuggestions,
@@ -1349,6 +1415,25 @@ class _TestActiveSessionsNotifier extends ActiveSessionsNotifier {
 
   @override
   Future<void> syncBackgroundStatus() async {}
+}
+
+/// Who selects terminal text: the system on a phone, the terminal itself on a
+/// desktop, or the system there after "Native selection" was chosen.
+enum _SelectionOwner { phone, desktopTerminal, desktopSystem }
+
+/// Counts how often its text is read.
+class _CountedLine extends BufferLine {
+  _CountedLine(BufferLine line) : super(line.length) {
+    copyFrom(line, 0, 0, line.length);
+  }
+
+  int reads = 0;
+
+  @override
+  String getText([int? from, int? to]) {
+    reads++;
+    return super.getText(from, to);
+  }
 }
 
 class _TestThemeModeNotifier extends ThemeModeNotifier {
@@ -1747,14 +1832,39 @@ void registerTerminalScreenTests({
         expect(didHideToolbar, isTrue);
       });
 
+      test('native chat failures do not name tmux', () {
+        const resume = TmuxResumeAcpSessionAction(
+          providerId: 'claude',
+          acpSessionId: 'session',
+        );
+        const openWindow = TmuxOpenAcpWindowAction(
+          windowIndex: 1,
+          bridgeId: 'bridge',
+          providerId: 'claude',
+        );
+        for (final action in [resume, openWindow]) {
+          for (final error in [TimeoutException(''), StateError('')]) {
+            expect(
+              tmuxActionFailureMessage(error, action),
+              isNot(contains('tmux')),
+            );
+          }
+        }
+        expect(
+          tmuxActionFailureMessage(
+            StateError(''),
+            const TmuxResumeSessionAction('claude --resume'),
+          ),
+          contains('tmux'),
+        );
+      });
+
       test('does not apply empty remote clipboard text locally', () {
         expect(
           shouldApplyRemoteClipboardTextToLocal(
             remoteText: '',
             lastObservedRemoteText: null,
             lastObservedLocalText: 'alpha',
-            lastAppliedRemoteText: null,
-            recentLocalClipboardText: null,
             recentLocalClipboardAt: null,
             now: DateTime(2026),
           ),
@@ -1770,8 +1880,6 @@ void registerTerminalScreenTests({
             remoteText: 'stale remote',
             lastObservedRemoteText: 'older remote',
             lastObservedLocalText: 'older local',
-            lastAppliedRemoteText: null,
-            recentLocalClipboardText: 'fresh local',
             recentLocalClipboardAt: now.subtract(const Duration(seconds: 1)),
             now: now,
           ),
@@ -1789,8 +1897,6 @@ void registerTerminalScreenTests({
               remoteText: 'fresh remote',
               lastObservedRemoteText: 'older remote',
               lastObservedLocalText: 'older local',
-              lastAppliedRemoteText: null,
-              recentLocalClipboardText: 'local',
               recentLocalClipboardAt: now.subtract(const Duration(seconds: 10)),
               now: now,
             ),
@@ -2886,6 +2992,77 @@ void registerTerminalScreenTests({
             reason:
                 'an unsupported poll must stop both timers, not just flag it',
           );
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+
+      testWidgets(
+        'text copied again after another copy still syncs both ways',
+        (tester) async {
+          var device = 'start';
+          var remote = 'start';
+          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            (call) async {
+              if (call.method == 'Clipboard.setData') {
+                device = (call.arguments as Map)['text'] as String;
+              }
+              return call.method == 'Clipboard.getData'
+                  ? {'text': device}
+                  : null;
+            },
+          );
+          addTearDown(
+            () => tester.binding.defaultBinaryMessenger
+                .setMockMethodCallHandler(SystemChannels.platform, null),
+          );
+          when(() => sshClient.execute(any())).thenAnswer((invocation) async {
+            final command = invocation.positionalArguments.single as String;
+            final written = RegExp("flutty_clipboard_payload='([^']*)'")
+                .firstMatch(command)
+                ?.group(1);
+            if (written != null) remote = utf8.decode(base64Decode(written));
+            final output = written == null
+                ? base64Encode(utf8.encode(remote))
+                : '';
+            final channel = _MockShellChannel();
+            when(() => channel.stdout).thenAnswer(
+              (_) => Stream.value(Uint8List.fromList(utf8.encode(output))),
+            );
+            when(() => channel.stderr)
+                .thenAnswer((_) => const Stream<Uint8List>.empty());
+            when(() => channel.done).thenAnswer((_) async {});
+            return channel;
+          });
+          Future<void> sync() async {
+            for (var tick = 0; tick < 3; tick++) {
+              await tester.pump(const Duration(seconds: 1));
+              await _settle(tester);
+            }
+          }
+
+          await pumpScreen(
+            tester,
+            sharedClipboard: true,
+            sharedClipboardLocalRead: true,
+          );
+          await _settle(tester);
+
+          device = 'first';
+          await sync();
+          expect(remote, 'first');
+          remote = 'second';
+          await sync();
+          expect(device, 'second');
+          remote = 'first';
+          await sync();
+          expect(device, 'first');
+          device = 'second';
+          await sync();
+          expect(remote, 'second');
+
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump();
         },
@@ -4193,6 +4370,52 @@ void registerTerminalScreenTests({
         await tester.pump();
 
         expect(wakelockPlatform.toggleCalls.last, false);
+      });
+
+      testWidgets('a page over the terminal hides it, a dialog does not', (
+        tester,
+      ) async {
+        await SettingsService(db)
+            .setBool(SettingKeys.terminalWakeLock, value: true);
+        await pumpScreen(tester);
+        await tester.pump();
+        final navigator = Navigator.of(
+          tester.element(find.byType(TerminalScreen)),
+        );
+        void expectShown({required bool shown, required String reason}) {
+          expect(session.terminal!.visible, shown, reason: reason);
+          expect(wakelockPlatform.toggleCalls.last, shown, reason: reason);
+        }
+
+        Future<void> settle() async {
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+          await tester.pump();
+        }
+
+        expectShown(shown: true, reason: 'at first');
+
+        unawaited(
+          showDialog<void>(
+            context: navigator.context,
+            builder: (_) => const SizedBox(),
+          ),
+        );
+        await settle();
+        expectShown(shown: true, reason: 'behind a dialog');
+        navigator.pop();
+        await settle();
+
+        unawaited(
+          navigator.push(
+            MaterialPageRoute<void>(builder: (_) => const SizedBox()),
+          ),
+        );
+        await settle();
+        expectShown(shown: false, reason: 'behind a full page');
+        navigator.pop();
+        await settle();
+        expectShown(shown: true, reason: 'after the page has gone');
       });
 
       testWidgets(
@@ -5656,6 +5879,415 @@ void registerTerminalScreenTests({
         variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       );
 
+      group('selection drag', () {
+        late Terminal terminal;
+        late MonkeyTerminalViewState view;
+        var screenBuilds = 0;
+
+        MonkeyRenderTerminal render() => view.renderTerminal;
+        TerminalController controller() => view.widget.controller!;
+        ScrollController scroll() => view.widget.scrollController!;
+        final snippetItem = terminalMenuItemButton('Create snippet');
+
+        /// The middle of a cell, counted from the first row on screen.
+        Offset cell(int column, int row) => render().localToGlobal(
+          Offset(
+            render().cellSize.width * (column + 0.5),
+            render().cellSize.height * (row + 0.5),
+          ),
+        );
+
+        // Not a tap, because the open menu may cover its button.
+        Future<void> pressMenuButton(WidgetTester tester) async {
+          tester
+              .widget<IconButton>(
+                find.ancestor(
+                  of: find.byIcon(Icons.more_vert),
+                  matching: find.byType(IconButton),
+                ),
+              )
+              .onPressed!();
+          await _settle(tester);
+        }
+
+        /// Whether the menu offers "Create snippet" when it is opened now.
+        Future<bool> menuOffersSnippet(WidgetTester tester) async {
+          await pressMenuButton(tester);
+          expect(terminalMenuItemButton('Snippets'), findsOneWidget);
+          final offered = snippetItem.evaluate().isNotEmpty;
+          await pressMenuButton(tester);
+          expect(terminalMenuItemButton('Snippets'), findsNothing);
+          return offered;
+        }
+
+        void observe(WidgetTester tester) {
+          terminal = session.terminal!;
+          view = tester.state(find.byType(MonkeyTerminalView));
+          debugOnRebuildDirtyWidget = (element, _) {
+            if (element.widget is TerminalScreen) screenBuilds++;
+          };
+          addTearDown(() => debugOnRebuildDirtyWidget = null);
+        }
+
+        Future<void> pumpRows(
+          WidgetTester tester,
+          _SelectionOwner owner, {
+          required int rows,
+        }) async {
+          await pumpScreen(tester);
+          await _settle(tester);
+          session.terminal!.write(
+            [for (var i = 0; i < rows; i++) 'row $i\r\n'].join(),
+          );
+          await tester.pump();
+          if (owner == _SelectionOwner.desktopSystem) {
+            await openTerminalOverflowMenu(tester);
+            await tester.tap(terminalMenuItemButton('Native selection'));
+            await _settle(tester);
+          }
+          observe(tester);
+          expect(
+            view.widget.useSystemSelection,
+            owner != _SelectionOwner.desktopTerminal,
+          );
+        }
+
+        /// Selects from [from] on: with a long press on a phone, by dragging
+        /// the mouse on a desktop.
+        Future<TestGesture> startDrag(WidgetTester tester, Offset from) async {
+          final isPhone = defaultTargetPlatform != TargetPlatform.macOS;
+          final gesture = await tester.startGesture(
+            from,
+            kind: isPhone ? PointerDeviceKind.touch : PointerDeviceKind.mouse,
+          );
+          if (isPhone) await tester.pump(const Duration(seconds: 1));
+          for (var step = 1; step <= 3; step++) {
+            await gesture.moveTo(
+              from + Offset(render().cellSize.width * step, 0),
+            );
+            await tester.pump();
+          }
+          expect(controller().selection!.isCollapsed, isFalse);
+          return gesture;
+        }
+
+        for (final owner in _SelectionOwner.values) {
+          final variant = owner == _SelectionOwner.phone
+              ? const TargetPlatformVariant({
+                  TargetPlatform.android,
+                  TargetPlatform.iOS,
+                })
+              : TargetPlatformVariant.only(TargetPlatform.macOS);
+
+          testWidgets('neither rebuilds the screen nor reads the selected text '
+              '(${owner.name})', (tester) async {
+            await pumpRows(tester, owner, rows: 5000);
+            void jumpToRow(int row) =>
+                scroll().jumpTo(row * render().cellSize.height);
+            // Rows that get selected below, off screen where a selection
+            // reaches that far. The terminal's own only spans the screen.
+            final lines = terminal.buffer.lines;
+            final selected = [
+              for (final row
+                  in owner == _SelectionOwner.desktopTerminal
+                      ? [4509]
+                      : [2500, 3000, 3500])
+                lines[row] = _CountedLine(lines[row]),
+            ];
+            jumpToRow(2000);
+            await tester.pump();
+            final drag = await startDrag(tester, cell(2, 8));
+            expect(controller().selection!.normalized.begin.y, 2008);
+
+            jumpToRow(4500);
+            await tester.pump();
+            await drag.moveTo(cell(1, 10));
+            await tester.pump();
+            screenBuilds = 0;
+            for (final line in selected) {
+              line.reads = 0;
+            }
+            for (var i = 0; i < 20; i++) {
+              await drag.moveTo(cell(i % 6, 8 + i % 7));
+              terminal.write('output $i\r\n');
+              await tester.pump();
+              expect(
+                controller().selection!.normalized.end.y,
+                4500 + 8 + i % 7,
+              );
+            }
+            // Back up across thousands of rows, past where it started.
+            jumpToRow(1000);
+            await tester.pump();
+            await drag.moveTo(cell(1, 7));
+            await tester.pump();
+            final selection = controller().selection!.normalized;
+            expect(selection.begin.y, 1007);
+            expect(
+              selection.end.y,
+              owner == _SelectionOwner.desktopTerminal ? 1008 : 2008,
+            );
+
+            expect(screenBuilds, 0);
+            expect(selected.map((line) => line.reads), everyElement(0));
+            await drag.up();
+            await _settle(tester);
+          }, variant: variant);
+
+          testWidgets('pauses following output until the selection is gone '
+              '(${owner.name})', (tester) async {
+            await pumpRows(tester, owner, rows: 200);
+            final drag = await startDrag(tester, cell(1, 8));
+            final top = scroll().offset;
+            expect(top, scroll().position.maxScrollExtent);
+            for (var i = 0; i < 5; i++) {
+              terminal.write('output $i\r\n');
+              await drag.moveTo(cell(3 + i, 9));
+              await tester.pump();
+            }
+            await drag.up();
+            await _settle(tester);
+            terminal.write('output\r\n');
+            await _settle(tester);
+            expect(scroll().offset, top);
+            expect(scroll().position.maxScrollExtent, greaterThan(top));
+
+            controller().clearSelection();
+            await _settle(tester);
+            expect(scroll().offset, scroll().position.maxScrollExtent);
+            terminal.write('output\r\n');
+            await _settle(tester);
+            expect(scroll().offset, scroll().position.maxScrollExtent);
+            expect(scroll().offset, greaterThan(top));
+
+            // Gone because output pushed it out of the scrollback.
+            expect(render().liveOutputAutoScroll, isTrue);
+            final last = terminal.buffer.absoluteCursorY - 1;
+            controller().setSelection(
+              terminal.buffer.createAnchor(0, last),
+              terminal.buffer.createAnchor(4, last),
+            );
+            await _settle(tester);
+            expect(render().liveOutputAutoScroll, isFalse);
+            terminal.write('\r\n' * terminal.maxLines);
+            await _settle(tester);
+            expect(controller().selection, isNull);
+            expect(render().liveOutputAutoScroll, isTrue);
+            expect(scroll().offset, scroll().position.maxScrollExtent);
+          }, variant: variant);
+
+          testWidgets(
+            'leaves the menu offering a snippet only for selected text '
+            '(${owner.name})',
+            (tester) async {
+              await pumpRows(tester, owner, rows: 60);
+              expect(await menuOffersSnippet(tester), isFalse);
+
+              // Opened by another finger or the keyboard while a drag goes on,
+              // the menu follows the selection from blank cells to text.
+              final drag = await startDrag(tester, cell(20, 8));
+              await pressMenuButton(tester);
+              expect(snippetItem, findsNothing);
+              await drag.moveTo(cell(4, 10));
+              await tester.pump();
+              expect(snippetItem, findsOneWidget);
+              controller().clearSelection();
+              await tester.pump();
+              expect(snippetItem, findsNothing);
+              await pressMenuButton(tester);
+              await drag.up();
+              await _settle(tester);
+
+              Future<bool> offersFor(CellOffset from, CellOffset to) async {
+                controller().setSelection(
+                  terminal.buffer.createAnchorFromOffset(from),
+                  terminal.buffer.createAnchorFromOffset(to),
+                );
+                await tester.pump();
+                return menuOffersSnippet(tester);
+              }
+
+              // Rows 20 and 21 hold "row 20" and "row 21", rows from 70 on
+              // hold nothing.
+              terminal.write('\r\n' * 40);
+              await tester.pump();
+              expect(
+                await offersFor(
+                  const CellOffset(30, 20),
+                  const CellOffset(40, 20),
+                ),
+                isFalse,
+                reason: 'the blank end of a row',
+              );
+              expect(
+                await offersFor(
+                  const CellOffset(2, 70),
+                  const CellOffset(5, 90),
+                ),
+                isFalse,
+                reason: 'blank rows',
+              );
+              expect(
+                await offersFor(
+                  const CellOffset(30, 20),
+                  const CellOffset(3, 21),
+                ),
+                isTrue,
+                reason: 'text after blank cells',
+              );
+              final rows = terminal.buffer.lines.length;
+              expect(
+                await offersFor(
+                  const CellOffset(0, 0),
+                  CellOffset(0, rows - 1),
+                ),
+                isTrue,
+                reason: 'everything',
+              );
+
+              // Nothing tells the screen that output pushed a selection out
+              // of the scrollback.
+              expect(
+                await offersFor(
+                  const CellOffset(0, 20),
+                  const CellOffset(6, 20),
+                ),
+                isTrue,
+              );
+              terminal.write('\r\n' * terminal.maxLines);
+              await tester.pump();
+              expect(controller().selection, isNull);
+              expect(await menuOffersSnippet(tester), isFalse);
+              terminal.write('text');
+              await tester.pump();
+              final last = terminal.buffer.absoluteCursorY;
+              expect(
+                await offersFor(CellOffset(0, last), CellOffset(4, last)),
+                isTrue,
+                reason: 'the next selection',
+              );
+            },
+            variant: variant,
+          );
+        }
+
+        testWidgets(
+          'leaves nothing for a rebuild to update',
+          (tester) async {
+            final semantics = tester.ensureSemantics();
+            await pumpRows(
+              tester,
+              defaultTargetPlatform == TargetPlatform.macOS
+                  ? _SelectionOwner.desktopTerminal
+                  : _SelectionOwner.phone,
+              rows: 200,
+            );
+            final drag = await startDrag(tester, cell(0, 8));
+            for (final row in [10, 14, 11]) {
+              await drag.moveTo(cell(4, row));
+              await tester.pump();
+            }
+            await drag.up();
+            await _settle(tester);
+
+            String semanticsTree() => tester
+                .binding
+                .renderViews
+                .single
+                .owner!
+                .semanticsOwner!
+                .rootSemanticsNode!
+                .toStringDeep();
+            final afterDrag = semanticsTree();
+            screenBuilds = 0;
+            tester.element(find.byType(TerminalScreen)).markNeedsBuild();
+            await _settle(tester);
+            expect(screenBuilds, greaterThan(0));
+            expect(semanticsTree(), afterDrag);
+
+            await pressMenuButton(tester);
+            expect(find.semantics.byLabel('Create snippet'), findsOne);
+            semantics.dispose();
+          },
+          variant: const TargetPlatformVariant({
+            TargetPlatform.android,
+            TargetPlatform.iOS,
+            TargetPlatform.macOS,
+          }),
+        );
+
+        testWidgets('survives a dropped connection', (tester) async {
+          await pumpRows(tester, _SelectionOwner.phone, rows: 60);
+          final drag = await startDrag(tester, cell(0, 8));
+          unawaited(
+            ProviderScope.containerOf(
+              tester.element(find.byType(TerminalScreen)),
+            ).read(activeSessionsProvider.notifier).disconnect(7),
+          );
+          await tester.pump();
+          await drag.moveTo(cell(4, 10));
+          await tester.pump();
+          await drag.up();
+          await _settle(tester);
+          expect(find.text('Connection closed'), findsOneWidget);
+          expect(
+            terminal.buffer.getText(controller().selection),
+            allOf(startsWith('row'), contains('\n')),
+          );
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets('ends when the window changes', (tester) async {
+          const sessionName = 'work';
+          host = _buildHost(
+            id: host.id,
+            tmuxSessionName: sessionName,
+            remoteMuxBackend: RemoteMuxBackend.monkeyMux,
+          );
+          const shell = TmuxWindow(
+            index: 0,
+            name: 'shell',
+            isActive: true,
+            id: '@0',
+          );
+          const logs = TmuxWindow(
+            index: 1,
+            name: 'logs',
+            isActive: false,
+            id: '@1',
+          );
+          final muxFixture =
+              createMuxFixture(
+                  _MockTmuxService(),
+                  _MockMonkeyMuxService(),
+                  sessionName,
+                )
+                ..stubPrefetch()
+                ..stubForegroundClient()
+                ..stubWindows(() => const [shell, logs])
+                ..stubWindowEvents()
+                ..stubPaneContext()
+                ..stubThemeRefresh();
+          session.terminal!.write('row\r\n' * 60);
+          await muxFixture.pump(tester);
+          await _settle(tester);
+          observe(tester);
+
+          final drag = await startDrag(tester, cell(0, 8));
+          muxFixture.windowEvents.add(
+            TmuxWindowListEvent([
+              shell.copyWith(isActive: false),
+              logs.copyWith(isActive: true),
+            ]),
+          );
+          await tester.pump();
+          await tester.pump();
+          expect(controller().selection, isNull);
+          await drag.up();
+          await _settle(tester);
+          expect(await menuOffersSnippet(tester), isFalse);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      });
+
       testWidgets('browse files ignores duplicate taps while SFTP is opening', (
         tester,
       ) async {
@@ -6717,9 +7349,10 @@ void registerTerminalScreenTests({
           when(() => files.resolveInitialDirectory(sftp))
               .thenAnswer((_) async => '/home/test');
           when(
-            () => files.ensureDirectoryExists(
+            () => files.ensureUploadDirectories(
               sftp,
-              any(),
+              parent: any(named: 'parent'),
+              directory: any(named: 'directory'),
               mode: any(named: 'mode'),
             ),
           ).thenAnswer((_) async {});
@@ -6729,6 +7362,7 @@ void registerTerminalScreenTests({
               remotePath: any(named: 'remotePath'),
               stream: any(named: 'stream'),
               applyPrivateMode: any(named: 'applyPrivateMode'),
+              expectNew: true,
               onProgress: any(named: 'onProgress'),
             ),
           ).thenAnswer((invocation) async {
@@ -6848,6 +7482,68 @@ void registerTerminalScreenTests({
           await tester.pump();
         }, variant: TargetPlatformVariant.only(TargetPlatform.android));
       }
+
+      testWidgets('a picked upload counts once, and only when it is pasted', (
+        tester,
+      ) async {
+        final files = _MockRemoteFileService();
+        final sftp = _MockSftpClient();
+        when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+        when(() => files.resolveInitialDirectory(sftp))
+            .thenAnswer((_) async => '/home/test');
+        when(
+          () => files.ensureUploadDirectories(
+            sftp,
+            parent: any(named: 'parent'),
+            directory: any(named: 'directory'),
+            mode: any(named: 'mode'),
+          ),
+        ).thenAnswer((_) async {});
+        when(
+          () => files.uploadStream(
+            sftp: sftp,
+            remotePath: any(named: 'remotePath'),
+            stream: any(named: 'stream'),
+            applyPrivateMode: any(named: 'applyPrivateMode'),
+            expectNew: true,
+            onProgress: any(named: 'onProgress'),
+          ),
+        ).thenAnswer((_) async {});
+        final picker = _FakeFilePicker();
+        final previousPicker = FilePickerPlatform.instance;
+        FilePickerPlatform.instance = picker;
+        addTearDown(() => FilePickerPlatform.instance = previousPicker);
+        final telemetry = _PasteTelemetryService();
+        await pumpScreen(
+          tester,
+          remoteFileService: files,
+          overrides: [telemetryServiceProvider.overrideWithValue(telemetry)],
+        );
+        await _settle(tester);
+        Future<void> choose(String label) async {
+          await openTerminalOverflowSubmenu(tester, 'Paste');
+          await tester.tap(terminalMenuItemButton(label));
+          await _settle(tester);
+        }
+
+        await choose('Paste media');
+        await choose('Paste files');
+        expect(telemetry.pasteSources, isEmpty);
+
+        picker.files = [
+          AppPlatformFile(name: 'photo.png', bytes: Uint8List.fromList([1])),
+        ];
+        for (final label in ['Paste media', 'Paste files']) {
+          await choose(label);
+          await tester.tap(find.text('Upload and paste'));
+          await _settle(tester);
+          await tester.pump(const Duration(milliseconds: 300));
+          await _settle(tester);
+        }
+        expect(telemetry.pasteSources, ['picked_media', 'picked_files']);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
       for (final windowChange in ['none', 'away', 'awayAndBack']) {
         testWidgets(
@@ -11197,6 +11893,92 @@ void registerTerminalScreenTests({
         );
       }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
+      testWidgets('completes after output that filled the scrollback without a '
+          'line break', (tester) async {
+        final completionService = _TestShellCompletionService(
+          cachedSuggestions: const <ShellCompletionSuggestion>[],
+        );
+        await pumpScreen(tester, shellCompletionService: completionService);
+
+        // Bash prints its prompt right after such output, on the same line.
+        // It ends two columns before the edge here, so typing moves the cursor
+        // to the next row.
+        const prompt = r'dev@host:~$ ';
+        final terminal = session.terminal!;
+        final cells = 3000 * terminal.viewWidth - prompt.length - 2;
+        terminal.write('${'{"a":1}, ' * (cells ~/ 9)}${' ' * (cells % 9)}');
+        await tester.pump();
+        terminal.write(prompt);
+        await tester.pump();
+        expect(terminal.buffer.cursorX, terminal.viewWidth - 2);
+        for (final character in 'cat abc'.split('')) {
+          terminal.textInput(character);
+          await tester.pump();
+          terminal.write(character);
+          await tester.pump();
+        }
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pump();
+
+        expect(
+          completionService.completeInvocations.last.commandLine,
+          'cat abc',
+        );
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+      for (final (name, extraRows, resize) in [
+        ('while the line grows past what is read', 0, false),
+        ('while the line grows past what is read by a row more', 1, false),
+        ('when the screen turns after a short line', -100, true),
+        ('when the screen turns after a long line', 500, true),
+      ]) {
+        testWidgets('completes $name', (tester) async {
+          final completionService = _TestShellCompletionService(
+            cachedSuggestions: const <ShellCompletionSuggestion>[],
+          );
+          await pumpScreen(tester, shellCompletionService: completionService);
+          addTearDown(tester.view.reset);
+          Future<void> type(String text) async {
+            for (final character in text.split('')) {
+              session.terminal!.textInput(character);
+              await tester.pump();
+              session.terminal!.write(character);
+              await tester.pump();
+            }
+          }
+
+          // The prompt ends two columns before the edge, so typing moves the
+          // cursor to the next row.
+          const prompt = r'dev@host:~$ ';
+          final terminal = session.terminal!;
+          final columns = terminal.viewWidth;
+          final rows = 2 * resolveTerminalCommandScanRows(columns) + extraRows;
+          final cells = rows * columns - prompt.length - 2;
+          terminal.write('${'{"a":1}, ' * (cells ~/ 9)}${' ' * (cells % 9)}');
+          await tester.pump();
+          terminal.write(prompt);
+          await tester.pump();
+          expect(terminal.buffer.cursorX, columns - 2);
+
+          await type('cat ');
+          if (resize) {
+            final size = tester.view.physicalSize;
+            tester.view.physicalSize = Size(size.height, size.width);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 250));
+            expect(terminal.viewWidth, isNot(columns));
+          }
+          await type('abc');
+          await tester.pump(const Duration(milliseconds: 250));
+          await tester.pump();
+
+          expect(
+            completionService.completeInvocations.last.commandLine,
+            'cat abc',
+          );
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      }
+
       testWidgets(
         'accepting a completion sends one Backspace per replaced character',
         (tester) async {
@@ -11667,6 +12449,144 @@ void registerTerminalScreenTests({
           TargetPlatform.iOS,
         }),
       );
+
+      for (final detectPorts in [true, false]) {
+        testWidgets(
+          'tmux window updates leave the port watcher of a split pane running, '
+          'detection: $detectPorts',
+          (tester) async {
+            final tmuxService = _MockTmuxService();
+            final windowEvents = StreamController<TmuxWindowChangeEvent>();
+            addTearDown(windowEvents.close);
+            var activePane = 100;
+            var panes = {100, 200};
+            var lookupFails = false;
+            var lookups = 0;
+            var activity = 0;
+            final watcherRoots = <String>[];
+            TmuxWindow window() => TmuxWindow(
+              index: 0,
+              id: '@0',
+              name: 'shell',
+              isActive: true,
+              panePid: activePane,
+              lastActivityEpochSeconds: activity,
+            );
+            Future<void> settle() async {
+              for (var i = 0; i < 6; i++) {
+                await tester.pump(const Duration(milliseconds: 50));
+              }
+            }
+
+            Future<void> updateWindow() async {
+              activity++;
+              windowEvents.add(TmuxWindowSnapshotEvent(window()));
+              await settle();
+            }
+
+            host = _buildHost(
+              id: host.id,
+              tmuxSessionName: 'work',
+              remoteMuxBackend: RemoteMuxBackend.tmux,
+              autoForwardPorts: detectPorts,
+            );
+            stubTmuxWindows(tmuxService, 'work', [
+              window(),
+            ], events: windowEvents.stream);
+            when(() => tmuxService.foregroundSessionNameOrThrow(session))
+                .thenAnswer((_) async => 'work');
+            when(() => tmuxService.listPanePids(session, 'work'))
+                .thenAnswer((_) async {
+                  lookups++;
+                  await Future<void>.delayed(const Duration(milliseconds: 50));
+                  if (lookupFails) throw StateError('list-panes failed');
+                  return panes;
+                });
+            when(
+              () => sshClient.execute(
+                any(that: contains('root_pids=')),
+                pty: any(named: 'pty'),
+              ),
+            ).thenAnswer((invocation) async {
+              watcherRoots.add(
+                RegExp(r'''root_pids=['"]*([\d,]*)''')
+                    .firstMatch(invocation.positionalArguments.first as String)!
+                    .group(1)!,
+              );
+              final watcher = MockSessionWithChannel();
+              final done = Completer<void>();
+              when(() => watcher.stdout).thenAnswer(
+                (_) => Stream.multi(
+                  (stdout) => stdout
+                    // Otherwise cancelling completes outside fake time.
+                    ..onCancel = (() async {})
+                    ..add(
+                      utf8.encode(
+                        '__monkeyssh_port_snapshot_begin__\n'
+                        '__monkeyssh_port_snapshot_end__\n',
+                      ),
+                    ),
+                ),
+              );
+              when(() => watcher.stderr)
+                  .thenAnswer((_) => const Stream.empty());
+              when(() => watcher.done).thenAnswer((_) => done.future);
+              when(watcher.close).thenAnswer((_) => done.complete());
+              return watcher;
+            });
+
+            await pumpScreen(
+              tester,
+              tmuxService: tmuxService,
+              initialTmuxSessionName: 'work',
+            );
+            await settle();
+            if (!detectPorts) {
+              expect(session.automaticPortForwardProcessRoots, {100});
+              activePane = 200;
+              await updateWindow();
+              expect(session.automaticPortForwardProcessRoots, {200});
+              expect(lookups, 0);
+              return;
+            }
+
+            unawaited(
+              session.configureAutomaticPortForwarding(
+                enabled: true,
+                proxyHost: 'dev-box.localhost',
+              ),
+            );
+            await settle();
+            expect(watcherRoots, ['100,200']);
+
+            lookups = 0;
+            for (var i = 0; i < 20; i++) {
+              await updateWindow();
+            }
+            expect(watcherRoots, ['100,200']);
+            expect(lookups, 20);
+
+            // A pane split off in the background restarts the watcher once,
+            // and once more when it ends.
+            panes = {100, 200, 300};
+            await updateWindow();
+            await updateWindow();
+            panes = {100, 200};
+            await updateWindow();
+            await updateWindow();
+            expect(watcherRoots, ['100,200', '100,200,300', '100,200']);
+
+            lookupFails = true;
+            await updateWindow();
+            expect(watcherRoots, hasLength(3));
+            expect(session.automaticPortForwardProcessRoots, {100, 200});
+
+            unawaited(session.configureAutomaticPortForwarding(enabled: false));
+            await settle();
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
+        );
+      }
 
       testWidgets(
         'does not show a configured tmux bar before foreground confirmation',
@@ -27987,7 +28907,7 @@ void registerTerminalScreenTests({
         await tester.pump(const Duration(milliseconds: 100));
 
         expect(find.byType(AgentChatScreen), findsOneWidget);
-        expect(find.byType(TerminalView), findsNothing);
+        expect(find.byType(MonkeyTerminalView), findsNothing);
 
         // Simulate the SSH connection dropping while backgrounded (which also
         // detaches the live ACP session) and auto-reconnecting on resume.
@@ -28039,7 +28959,7 @@ void registerTerminalScreenTests({
           )),
         );
         expect(find.byType(AgentChatScreen), findsOneWidget);
-        expect(find.byType(TerminalView), findsNothing);
+        expect(find.byType(MonkeyTerminalView), findsNothing);
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
@@ -31942,6 +32862,415 @@ void registerTerminalScreenTests({
         variant: TargetPlatformVariant.only(TargetPlatform.android),
       );
 
+      group('in a line wrapped over thousands of rows', () {
+        const oldPath = '/var/log/old/first-service.log';
+        const newPath =
+            '/var/log/a-directory-with-a-name-that-is-rather-long/'
+            'another-directory-with-a-name-that-is-rather-long/'
+            'and-one-more-directory-with-a-name-that-is-rather-long/new.log';
+        const filler = '{"name":"pkg","size":"12.5 kB"},';
+
+        /// Writes minified JSON that starts with [oldPath] and ends with
+        /// [newPath], and fills 3,000 rows without a line break.
+        Terminal writeLongLine() {
+          final terminal = session.terminal!;
+          final fillers = 3000 * terminal.viewWidth ~/ filler.length;
+          return terminal..write(
+            '{"old":"$oldPath"},${filler * fillers}{"new":"$newPath"},',
+          );
+        }
+
+        MonkeyTerminalView view(WidgetTester tester) =>
+            tester.widget<MonkeyTerminalView>(find.byType(MonkeyTerminalView));
+
+        String underlined(WidgetTester tester) => [
+          for (final underline in view(tester).inlineUnderlines)
+            session.terminal!.buffer.lines[underline.row].getText(
+              underline.startColumn,
+              underline.endColumn + 1,
+            ),
+        ].join();
+
+        /// The cell that shows the character [offset] into [text].
+        CellOffset cellOf(String text, {int offset = 0}) {
+          final buffer = session.terminal!.buffer;
+          final columns = buffer.viewWidth;
+          final content = [
+            for (var i = 0; i < buffer.height; i++)
+              buffer.lines[i].getText(0, columns).padRight(columns),
+          ].join();
+          final index = content.indexOf(text) + offset;
+          return CellOffset(index % columns, index ~/ columns);
+        }
+
+        String? targetAt(WidgetTester tester, CellOffset cell) =>
+            view(tester).resolveLinkTap!(cell);
+
+        testWidgets(
+          'reads only the rows around the screen for output, keys and touches',
+          (tester) async {
+            await pumpScreen(tester);
+            final terminal = writeLongLine();
+            await _settle(tester);
+            expect(underlined(tester), newPath);
+
+            Future<int> rowsReadDuring(Future<void> Function() action) async {
+              final lines = terminal.buffer.lines;
+              for (var i = 0; i < lines.length; i++) {
+                lines[i] = _TextCountingLine(lines[i]);
+              }
+              _TextCountingLine.read.clear();
+              await action();
+              await tester.pump(const Duration(milliseconds: 125));
+              await tester.pump();
+              return _TextCountingLine.read.length;
+            }
+
+            final shown = tester
+                .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
+                .renderTerminal
+                .shownRows!;
+            final shownCount = shown.last - shown.first + 1;
+            final forOutput = await rowsReadDuring(
+              () async => terminal.write(filler),
+            );
+            expect(forOutput, greaterThanOrEqualTo(shownCount));
+            expect(forOutput, lessThanOrEqualTo(shownCount + 2 * (128 + 64)));
+            expect(underlined(tester), newPath);
+
+            terminal.write(r'dev@host:~$ ');
+            await _settle(tester);
+            final lineScanRows = resolveTerminalLineScanRows(
+              terminal.viewWidth,
+            );
+            expect(lineScanRows, lessThan(400));
+            final forKey = await rowsReadDuring(() async {
+              terminal
+                ..textInput('l')
+                ..write('l');
+            });
+            expect(forKey, greaterThanOrEqualTo(shownCount));
+            expect(forKey, lessThanOrEqualTo(shownCount + 2 * lineScanRows));
+
+            final forTouch = await rowsReadDuring(() async {
+              final touch = await tester.startGesture(
+                tester.getCenter(find.byType(MonkeyTerminalView)),
+              );
+              await touch.cancel();
+            });
+            expect(
+              forTouch,
+              lessThanOrEqualTo(shownCount + 2 * (lineScanRows + 64)),
+            );
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
+        );
+
+        testWidgets(
+          'links paths wherever it is scrolled to, and after a resize',
+          (tester) async {
+            await pumpScreen(tester);
+            addTearDown(tester.view.reset);
+            writeLongLine();
+            await _settle(tester);
+
+            const path = '$_sftpPathTargetPrefix$newPath';
+            expect(targetAt(tester, cellOf(newPath)), path);
+            expect(targetAt(tester, cellOf(newPath, offset: 150)), path);
+
+            // Turning the phone wraps the line, and the path in it, anew.
+            final size = tester.view.physicalSize;
+            tester.view.physicalSize = Size(size.height, size.width);
+            await _settle(tester);
+            // Underlines follow once the program has written something.
+            session.terminal!.write(filler);
+            await _settle(tester);
+            expect(underlined(tester), newPath);
+            expect(targetAt(tester, cellOf(newPath)), path);
+            expect(targetAt(tester, cellOf(newPath, offset: 150)), path);
+
+            view(tester).scrollController!.jumpTo(0);
+            await _settle(tester);
+            expect(underlined(tester), oldPath);
+            expect(
+              targetAt(tester, cellOf(oldPath, offset: 10)),
+              '$_sftpPathTargetPrefix$oldPath',
+            );
+          },
+          variant: TargetPlatformVariant.only(TargetPlatform.android),
+        );
+
+        testWidgets('opens a long link whole or not at all', (tester) async {
+          tester.view
+            ..physicalSize = const Size(390, 844)
+            ..devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+          await pumpScreen(tester);
+          final terminal = writeLongLine();
+          final link =
+              'https://example.com/play?next=https://example.org/#'
+              '${'0123456789abcdef' * 700}';
+          terminal.write('$link done');
+          await _settle(tester);
+          expect(link.length ~/ terminal.viewWidth, greaterThan(250));
+          final end = link.length - 1;
+          expect(targetAt(tester, cellOf(link, offset: end)), link);
+
+          final longer = '${link.substring(0, end)}${'fedcba98' * 4000}';
+          terminal.write(' $longer done');
+          await _settle(tester);
+          final longerEnd = longer.length - 1;
+          expect(targetAt(tester, cellOf(longer, offset: longerEnd)), isNull);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets('scrolling reads only the paths that come into view', (
+          tester,
+        ) async {
+          await pumpScreen(tester);
+          final terminal = session.terminal!
+            ..write([for (var i = 0; i < 500; i++) 'lib/$i.dart'].join('\r\n'));
+          await _settle(tester);
+          final lines = terminal.buffer.lines;
+          for (var i = 0; i < lines.length; i++) {
+            lines[i] = _TextCountingLine(lines[i]);
+          }
+          final scroll = view(tester).scrollController!;
+          Future<int> rowsReadAfterScrolling(int rows) async {
+            final render = tester
+                .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
+                .renderTerminal;
+            _TextCountingLine.read.clear();
+            scroll.jumpTo(scroll.offset - rows * render.lineHeight);
+            await _settle(tester);
+            return _TextCountingLine.read.length;
+          }
+
+          await rowsReadAfterScrolling(64);
+          for (var i = 0; i < 70; i++) {
+            // One path, and up to 128 lines before it that it could go on from.
+            expect(await rowsReadAfterScrolling(1), lessThanOrEqualTo(131));
+          }
+
+          // The paths on a new screen share one scan of the rows before them.
+          _TextCountingLine.reads = 0;
+          final rows = await rowsReadAfterScrolling(64);
+          expect(rows, greaterThan(131));
+          expect(_TextCountingLine.reads, lessThanOrEqualTo(2 * rows));
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets('opens no part of a path or link over many lines', (
+          tester,
+        ) async {
+          await pumpScreen(tester);
+          final terminal = session.terminal!;
+          final columns = terminal.viewWidth;
+          final shown = tester
+              .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
+              .renderTerminal
+              .shownRows!;
+          final shownCount = shown.last - shown.first + 1;
+
+          /// Writes [lines] with row [row] at the top of the screen.
+          Future<void> showFrom(int row, List<String> lines) async {
+            terminal
+              ..write('\x1b[2J\x1b[H')
+              ..eraseScrollbackOnly()
+              ..write(lines.join('\r\n'));
+            final missing = row + shownCount - terminal.buffer.height;
+            terminal.write('\r\n' * missing);
+            await _settle(tester);
+          }
+
+          await showFrom(195, [
+            for (var i = 0; i < 63; i++) '',
+            '│ https://example.com/oauth?state=seed00 │',
+            for (var i = 1; i < 100; i++)
+              '│ frag${i.toString().padLeft(3, '0')}abcdef │',
+            for (var i = 100; i < 140; i++) '│ /seg/part │',
+          ]);
+          // Too far from the start of the link to be joined with it.
+          expect(
+            targetAt(tester, const CellOffset(4, 202)),
+            '$_sftpPathTargetPrefix/seg/part',
+          );
+
+          // The start of the first path is read, and that of the second isn't.
+          for (final (rowsPerLine, isRead) in [(4, true), (12, false)]) {
+            final parts = [
+              '/root/base',
+              for (var i = 1; i < 79; i++) '/p$i/q',
+              '/file/end.dart',
+            ];
+            final width = rowsPerLine * columns - 4;
+            final row = 79 * rowsPerLine;
+            await showFrom(row - 3, [
+              for (final part in parts) '│ ${part.padRight(width)} │',
+            ]);
+            expect(terminal.buffer.lines[row].getText(0, 11), '│ /file/end');
+            expect(
+              view(tester).inlineUnderlines.any((line) => line.row == row),
+              isRead,
+            );
+            expect(
+              targetAt(tester, CellOffset(4, row)),
+              isRead ? '$_sftpPathTargetPrefix${parts.join()}' : isNull,
+            );
+          }
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets('asks the server about no part of a path', (tester) async {
+          final sftp = _MockSftpClient();
+          final asked = <String>{};
+          when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
+          when(() => sftp.stat(any())).thenAnswer((invocation) {
+            asked.add(invocation.positionalArguments.single as String);
+            return Future<SftpFileAttrs>.error(
+              SftpStatusError(SftpStatusCode.noSuchFile, 'no such file'),
+            );
+          });
+          await pumpScreen(tester);
+          final terminal = session.terminal!;
+          final columns = terminal.viewWidth;
+
+          // Both paths reach further than what is read around the screen, one
+          // in a single line and one over many lines in a box.
+          final inOneLine = '/one${'/seg/part' * (60 * columns)}/end.dart';
+          final inBox = [
+            '/box',
+            for (var i = 0; i < 80; i++) '/seg/part',
+            '/end.dart',
+          ];
+          terminal
+            ..write('/whole/a.dart $inOneLine /whole/b.dart\r\n')
+            ..write('\r\n/whole/c.dart\r\n\r\n')
+            ..write(
+              [
+                for (final part in inBox)
+                  '│ ${part.padRight(12 * columns - 4)} │',
+              ].join('\r\n'),
+            )
+            ..write('\r\n\r\n/whole/d.dart');
+          await _settle(tester);
+
+          final scroll = view(tester).scrollController!;
+          final rowHeight = tester
+              .state<MonkeyTerminalViewState>(find.byType(MonkeyTerminalView))
+              .renderTerminal
+              .lineHeight;
+          expect(terminal.buffer.height, greaterThan(1400));
+          while (scroll.offset > 0) {
+            scroll.jumpTo(
+              (scroll.offset - 15 * rowHeight).clamp(0, double.infinity),
+            );
+            await tester.pump(const Duration(milliseconds: 200));
+            await tester.pump(const Duration(milliseconds: 200));
+          }
+
+          expect(asked, {
+            for (final name in ['a', 'b', 'c', 'd'])
+              ...resolveTerminalFilePathExistenceCandidates(
+                '/whole/$name.dart',
+              ),
+          });
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets('gives the command typed at the cursor whole', (
+          tester,
+        ) async {
+          await pumpScreen(tester);
+          final command = [
+            r'dev@host:~$ deploy',
+            for (var i = 0; i < 400; i++) '--set key$i=value$i',
+            '',
+          ].join(' ');
+          String textBeforeCursor() => tester
+              .widget<TerminalTextInputHandler>(
+                find.byType(TerminalTextInputHandler),
+              )
+              .resolveTextBeforeCursor!()!;
+
+          session.terminal!.write(command);
+          await _settle(tester);
+          expect(textBeforeCursor(), command);
+
+          session.terminal!.write('\r\n');
+          writeLongLine().write(command);
+          await _settle(tester);
+          expect(textBeforeCursor(), endsWith('},$command'));
+          expect(textBeforeCursor().length, lessThan(3 * 16 * 1024));
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+        testWidgets('reviews inserted text with the whole command', (
+          tester,
+        ) async {
+          const inserted = r' $(printf probe)';
+          const pasteboard = MethodChannel('pasteboard');
+          tester.binding.defaultBinaryMessenger
+            ..setMockMethodCallHandler(
+              SystemChannels.platform,
+              (call) async => switch (call.method) {
+                'Clipboard.getData' => {'text': inserted},
+                'Clipboard.hasStrings' => {'value': true},
+                _ => null,
+              },
+            )
+            ..setMockMethodCallHandler(
+              pasteboard,
+              (call) async => call.method == 'files' ? <String>[] : null,
+            );
+          addTearDown(() {
+            tester.binding.defaultBinaryMessenger
+              ..setMockMethodCallHandler(SystemChannels.platform, null)
+              ..setMockMethodCallHandler(pasteboard, null);
+          });
+          await pumpScreen(tester);
+
+          // Without the opening quote, the closing one would seem to open a
+          // quote around the inserted text.
+          final command = "dev@host:~\$ echo '${'0123456789' * 6000}'";
+          session.terminal!.write(command);
+          await _settle(tester);
+
+          expect(
+            tester
+                .widget<TerminalTextInputHandler>(
+                  find.byType(TerminalTextInputHandler),
+                )
+                .buildReviewTextForInsertedText!((
+              deletedCount: 0,
+              appendedText: inserted,
+            ), inserted),
+            '$command$inserted',
+          );
+
+          shellWrites.clear();
+          await tester.ensureVisible(findTooltip('Paste'));
+          await tester.tap(findTooltip('Paste'));
+          await _settle(tester);
+          expect(find.text('Review clipboard paste'), findsOneWidget);
+          expect(shellWrites, isEmpty);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+        testWidgets('survives losing the connection with a refresh pending', (
+          tester,
+        ) async {
+          final activeSessions = _TestActiveSessionsNotifier(session);
+          await pumpScreen(tester, activeSessions: activeSessions);
+          final terminal = writeLongLine();
+          await _settle(tester);
+
+          terminal
+            ..write(filler)
+            ..textInput('l');
+          await activeSessions.disconnect(session.connectionId);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 200));
+
+          expect(tester.takeException(), isNull);
+          expect(find.text('Disconnected'), findsOneWidget);
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      });
+
       testWidgets('prompt path underline stays inline while scrolling', (
         tester,
       ) async {
@@ -32428,16 +33757,41 @@ void registerTerminalScreenTests({
         );
       }
 
-      testWidgets(
-        'mobile path underline taps open SFTP while system selection is enabled',
-        (tester) async {
+      for (final (description, initiallyMissing, parentExists) in [
+        (
+          'mobile path underline taps open SFTP while system selection is enabled',
+          false,
+          false,
+        ),
+        (
+          'a direct tap retries a file created after a missing path check',
+          true,
+          false,
+        ),
+        (
+          'a direct tap retries a file when only its parent was cached',
+          true,
+          true,
+        ),
+      ]) {
+        testWidgets(description, (tester) async {
           const remotePath = '/var/log/app.log';
           final sftp = _MockSftpClient();
           final openedPaths = <String>[];
 
           when(() => sshClient.sftp()).thenAnswer((_) async => sftp);
-          when(() => sftp.stat(remotePath))
-              .thenAnswer((_) async => SftpFileAttrs());
+          var exists = !initiallyMissing;
+          when(() => sftp.stat(any())).thenAnswer((invocation) async {
+            final path = invocation.positionalArguments.single;
+            if (parentExists && path == '/var/log') {
+              return SftpFileAttrs(mode: const SftpFileMode.value(1 << 14));
+            }
+            if (exists && path == remotePath) {
+              return SftpFileAttrs();
+            }
+            // ignore: only_throw_errors
+            throw SftpStatusError(SftpStatusCode.noSuchFile, 'missing');
+          });
 
           final router = GoRouter(
             initialLocation:
@@ -32475,17 +33829,25 @@ void registerTerminalScreenTests({
           final terminalView = tester.widget<MonkeyTerminalView>(
             find.byType(MonkeyTerminalView),
           );
-          expect(terminalView.inlineUnderlines, hasLength(1));
+          expect(
+            terminalView.inlineUnderlines,
+            hasLength(initiallyMissing && !parentExists ? 0 : 1),
+          );
+          verify(() => sftp.stat(remotePath)).called(1);
+          exists = true;
           expect(find.byType(SelectionArea), findsOneWidget);
 
           final terminalState = tester.state<MonkeyTerminalViewState>(
             find.byType(MonkeyTerminalView),
           );
-          final underline = terminalView.inlineUnderlines.single;
+          final cell = initiallyMissing
+              ? CellOffset(parentExists ? 18 : 7, 0)
+              : CellOffset(
+                  terminalView.inlineUnderlines.single.startColumn,
+                  terminalView.inlineUnderlines.single.row,
+                );
           final tapPosition = terminalState.renderTerminal.localToGlobal(
-            terminalState.renderTerminal.getOffset(
-                  CellOffset(underline.startColumn, underline.row),
-                ) +
+            terminalState.renderTerminal.getOffset(cell) +
                 terminalState.renderTerminal.cellSize.center(Offset.zero),
           );
 
@@ -32498,10 +33860,13 @@ void registerTerminalScreenTests({
           await _settle(tester);
 
           expect(openedPaths, [remotePath]);
-          verify(() => sftp.stat(remotePath)).called(1);
-        },
-        variant: TargetPlatformVariant.only(TargetPlatform.android),
-      );
+          if (initiallyMissing) {
+            verify(() => sftp.stat(remotePath)).called(1);
+          } else {
+            verifyNever(() => sftp.stat(remotePath));
+          }
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      }
 
       testWidgets(
         'a desktop touch opens one target when a link sits above a path',

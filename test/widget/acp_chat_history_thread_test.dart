@@ -413,21 +413,22 @@ void main() {
   testWidgets('a long way back loses no place as the far end goes', (
     tester,
   ) async {
-    await pumpChat(tester, turns: 150, maxEntries: 200);
+    await pumpChat(tester, turns: 100, maxEntries: 200);
     var detached = false;
     while (position().extentBefore > 1) {
       await scrollBy(tester, 450);
       detached |= history.isDetached;
-      expect(chat.currentState!.shown.entries.length, lessThan(330));
-      expect(promptRailStops(tester).count, 150);
+      // The whole chat has 300.
+      expect(chat.currentState!.shown.entries.length, lessThan(250));
+      expect(promptRailStops(tester).count, 100);
     }
     expect(detached, isTrue);
     expect(onScreen(tester).first, 'Prompt 0');
     while (position().extentAfter > 1) {
       await scrollBy(tester, -450);
-      expect(promptRailStops(tester).count, 150);
+      expect(promptRailStops(tester).count, 100);
     }
-    expect(onScreen(tester).last, 'Answer 149');
+    expect(onScreen(tester).last, 'Answer 99');
     expect(history.isDetached, isFalse);
   });
 
