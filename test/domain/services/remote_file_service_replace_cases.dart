@@ -8,7 +8,7 @@ import 'package:monkeyssh/domain/services/remote_file_service.dart';
 import '../../helpers/in_memory_sftp.dart';
 
 const _path = '/home/demo/notes.txt';
-const _group = ['close', 'chown', 'chmod', 'guard'];
+const _group = ['close', 'chown', 'chmod'];
 const _upToWrite = [
   ['lstat'],
   ['mkdir'],
@@ -185,11 +185,12 @@ void registerRemoteFileServiceReplaceTests() {
       expect(sftp.modes[_path], mode);
     }
 
-    test('takes seven round trips and leaves the folder removal', () async {
+    test('takes eight round trips and leaves the folder removal', () async {
       final result = save();
       expect(await sftp.drive(result), [
         ..._upToWrite,
         _group,
+        ['guard'],
         ['rename'],
       ]);
       await result;
@@ -243,6 +244,8 @@ void registerRemoteFileServiceReplaceTests() {
         expect(await sftp.drive(result), [
           ..._upToWrite,
           _group,
+          ['guard'],
+          [refused],
           ['guard'],
           ['truncate'],
           ['write'],
@@ -307,6 +310,7 @@ void registerRemoteFileServiceReplaceTests() {
       expect(trips, [
         ..._upToWrite,
         _group,
+        ['guard'],
         ['remove'],
         ['rmdir'],
       ]);
@@ -329,7 +333,7 @@ void registerRemoteFileServiceReplaceTests() {
     });
 
     test('a host edit during a delayed close prevents replacement', () async {
-      // This host answers the guard while it is still closing the staged file.
+      // A concurrent check would see the old size before the close finishes.
       sftp
         ..reversed = true
         ..afterClose = (path) {
@@ -379,13 +383,14 @@ void registerRemoteFileServiceReplaceTests() {
     });
 
     for (final last in _group) {
-      test('does not rename before $last is answered', () async {
+      test('does not check the target before $last is answered', () async {
         final result = save();
         for (var trip = 0; trip < _upToWrite.length; trip++) {
           await pumpEventQueue();
           await sftp.held.removeLast().answer();
         }
         await pumpEventQueue();
+        expect(sftp.held.map((r) => r.name), isNot(contains('guard')));
         final waiting = sftp.held.singleWhere((r) => r.name == last);
         for (final request in [...sftp.held]) {
           if (request != waiting) await request.answer();
@@ -394,7 +399,10 @@ void registerRemoteFileServiceReplaceTests() {
         await pumpEventQueue();
         expect(sftp.held, isEmpty);
         await waiting.answer();
-        await sftp.drive(result);
+        expect(await sftp.drive(result), [
+          ['guard'],
+          ['rename'],
+        ]);
         await result;
         expectSaved();
       });
@@ -409,6 +417,7 @@ void registerRemoteFileServiceReplaceTests() {
         expect(await sftp.drive(result), [
           ..._upToWrite,
           for (final request in _group) [request],
+          ['guard'],
           ['rename'],
         ]);
         await result;
@@ -473,6 +482,7 @@ void registerRemoteFileServiceReplaceTests() {
       expect(await sftp.drive(result), [
         ..._upToWrite,
         _group,
+        ['guard'],
         ['rename'],
         ['guard'],
         ['rename'],

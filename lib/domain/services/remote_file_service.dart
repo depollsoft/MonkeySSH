@@ -1163,8 +1163,8 @@ class RemoteFileService {
   /// [beforeReplace] runs just before the rename or in-place write, and
   /// again before the original is moved aside on servers without
   /// posix-rename; it may throw to abandon the save with the original
-  /// untouched. If the check finishes before the copy is ready it runs again,
-  /// as it does before falling back to writing in place.
+  /// untouched. A refused metadata update is checked before retrying it
+  /// and the target is checked again before publishing or writing in place.
   Future<void> replaceFileBytes({
     required SftpClient sftp,
     required String remotePath,
@@ -1350,54 +1350,34 @@ class RemoteFileService {
         // change of owner clears setuid and setgid. A server that answers out
         // of order could then drop them, so those files go one at a time.
         final inTurn = (mode?.value ?? 0) & _setIdBits != 0;
-        // A server may answer the check first. In that case another writer
-        // has the whole remaining close or metadata delay to change the file.
-        var pending = 1 + access.length;
-        var recheck = false;
-        var closed = false;
-        Future<void> closeCopy() async {
-          await temporaryFile.close();
-          closed = true;
-          pending--;
-        }
-
-        final closing = closeCopy();
-        Future<void> setAccess(SftpFileAttrs attrs) async {
-          try {
-            await sftp.setStat(temporaryPath, attrs);
-          } on SftpStatusError {
-            // Some servers refuse to change an open file. Give the staged
-            // save one chance after close before falling back to truncation.
-            if (closed) rethrow;
-            await closing;
-            await sftp.setStat(temporaryPath, attrs);
-          }
-          pending--;
-        }
-
         final replies = _sendTogether([
-          () => closing,
-          for (final attrs in access) () => setAccess(attrs),
-          () async {
-            await beforeReplace?.call();
-            recheck = pending != 0;
-          },
+          temporaryFile.close,
+          for (final attrs in access) () => sftp.setStat(temporaryPath, attrs),
         ], inTurn: inTurn);
         // A failed close can mean a full disk, where writing in place would
         // destroy the original, so it counts before a refused owner or mode.
         await replies.first;
-        try {
-          for (final reply in replies.sublist(1, replies.length - 1)) {
-            await reply;
+        final refused = <SftpFileAttrs>[];
+        for (var i = 0; i < access.length; i++) {
+          try {
+            await replies[i + 1];
+          } on SftpStatusError {
+            if (inTurn) return await writeInPlace();
+            refused.add(access[i]);
           }
-        } on SftpStatusError {
-          // A change the check already saw ends the save, although writing in
-          // place checks again. In turn, that check was never sent.
-          if (!inTurn) await replies.last;
-          return await writeInPlace();
         }
-        await replies.last;
-        if (recheck) await beforeReplace?.call();
+        if (refused.isNotEmpty) {
+          // Some servers refuse to change an open file. Retry only those
+          // updates after close, before considering an in-place write.
+          await beforeReplace?.call();
+          try {
+            for (final attrs in refused) {
+              await sftp.setStat(temporaryPath, attrs);
+            }
+          } on SftpStatusError {
+            return await writeInPlace();
+          }
+        }
       } else {
         await temporaryFile.close();
         if (newFileMode != null) {
@@ -1412,8 +1392,10 @@ class RemoteFileService {
             return await writeInPlace();
           }
         }
-        await beforeReplace?.call();
       }
+      // Send this only after the staged copy is ready. A server can process
+      // a concurrent stat early even when it delivers the reply last.
+      await beforeReplace?.call();
       try {
         await sftp.rename(temporaryPath, target);
       } on SftpStatusError catch (error) {
