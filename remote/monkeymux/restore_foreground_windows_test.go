@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -55,7 +56,11 @@ func TestRestoreShellOverrideRequiresActiveWindowsConsoleProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	rolloutPath := filepath.Join(rolloutDir, "rollout-2026-12-05T00-00-00-"+codexID+".jsonl")
-	if err := os.WriteFile(rolloutPath, []byte(`{"type":"session_meta","payload":{"id":"`+codexID+`","cwd":"`+cwd+`"}}`+"\n"), 0o600); err != nil {
+	sessionMeta, err := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]string{"id": codexID, "cwd": cwd}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rolloutPath, append(sessionMeta, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -265,6 +270,9 @@ func TestRestoreShellOverrideRequiresActiveWindowsConsoleProcess(t *testing.T) {
 			}
 			if window.AgentToolConfirmed != tc.wantConfirmed {
 				t.Fatalf("AgentToolConfirmed = %v, want %v", window.AgentToolConfirmed, tc.wantConfirmed)
+			}
+			if tc.wantConfirmed && window.AgentSessionID != codexID {
+				t.Fatalf("AgentSessionID = %q, want %q", window.AgentSessionID, codexID)
 			}
 			options := createWindowOptionsForRestore(window, false)
 			if tc.wantShellHistory {

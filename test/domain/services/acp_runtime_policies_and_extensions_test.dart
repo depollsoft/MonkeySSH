@@ -34,6 +34,8 @@ import 'package:monkeyssh/domain/services/acp_transport.dart';
 import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/monkeymux_installer_service.dart';
 
+import '../../helpers/uncaught_errors.dart';
+
 Future<void> _settle([int rounds = 6]) async {
   for (var i = 0; i < rounds; i++) {
     await Future<void>.delayed(Duration.zero);
@@ -2677,8 +2679,7 @@ void main() {
     });
 
     test('Review fixes — v2 unrelated idle guard, early error without uncaught zone error, messageId correlation, and scoped unprompted cancel', () async {
-      final uncaughtErrors = <Object>[];
-      await runZonedGuarded(() async {
+      final uncaughtErrors = await collectUncaughtErrors(() async {
         late _ScriptedAcpServer serverRef;
         Object? pendingPromptId;
         var promptCallCount = 0;
@@ -2917,7 +2918,7 @@ void main() {
         );
 
         await manager.dispose();
-      }, (error, _) => uncaughtErrors.add(error));
+      });
       expect(uncaughtErrors, isEmpty);
     });
 

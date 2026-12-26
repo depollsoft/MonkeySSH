@@ -22,7 +22,6 @@ import 'package:monkeyssh/domain/services/host_key_verification.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
 import 'package:monkeyssh/presentation/screens/terminal_screen.dart';
-import 'package:monkeyssh/presentation/widgets/monkey_terminal_view.dart';
 import 'package:xterm/src/ui/palette_builder.dart';
 import 'package:xterm/xterm.dart' hide TerminalThemes;
 
@@ -166,7 +165,6 @@ void main() {
       tester,
       description: 'SSH connection to validation host',
     );
-    await pumpUntilFound(tester, find.byType(MonkeyTerminalView));
 
     var terminal = terminalFromView(tester);
     await waitForTerminalText(
