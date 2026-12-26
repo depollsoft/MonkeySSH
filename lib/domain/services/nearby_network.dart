@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:bonsoir/bonsoir.dart';
+import 'package:flutter/services.dart';
 
 import 'nearby_group.dart';
+import 'nearby_pro.dart';
 import 'sync_snapshot.dart';
 
 /// The listener and DNS-SD registration need a fresh LAN address.
@@ -77,9 +79,16 @@ class NearbyNetwork {
     final interfaces = await NetworkInterface.list(
       type: InternetAddressType.IPv4,
     );
+    final windowsLan = Platform.isWindows
+        ? await const MethodChannel('xyz.depollsoft.monkeyssh/nearby')
+                  .invokeListMethod<int>('lanInterfaces') ??
+              const <int>[]
+        : null;
     for (final interface in interfaces) {
-      if (!RegExp(r'^(en|eth|wlan|ap|bridge)[0-9]+$')
-          .hasMatch(interface.name)) {
+      if (windowsLan != null
+          ? !windowsLan.contains(interface.index)
+          : !RegExp(r'^(en|eth|wlan|ap|bridge)[0-9]+$')
+                .hasMatch(interface.name)) {
         continue;
       }
       for (final address in interface.addresses) {
@@ -203,7 +212,7 @@ class NearbyNetwork {
     InternetAddress? address;
     try {
       address = await _address();
-    } on SocketException {
+    } on Exception {
       // Losing the interface also invalidates the current registration.
     }
     if (_closed) return;
@@ -342,6 +351,7 @@ class NearbyNetwork {
     if (!initiator) _incoming++;
     var authenticated = false;
     var preview = false;
+    var paused = false;
     try {
       await group.exchange(
         socket,
@@ -352,11 +362,13 @@ class NearbyNetwork {
         active: () => !_closed,
         onAuthenticated: () => authenticated = true,
         onPreview: () => preview = true,
+        onPaused: () => paused = true,
         onPreviewFailure: (error) {
           if (!_closed) onError(error);
         },
       );
-      if (!_closed && !preview) onReceipt();
+      if (!_closed && !preview && !paused) onReceipt();
+      if (!_closed && paused && group.previewOnly) onError(const NoNearbyPro());
     } on Object catch (error) {
       // Previewing or cancelling a join must not change a member's status.
       // A lost connection only means that member didn't finish replying.

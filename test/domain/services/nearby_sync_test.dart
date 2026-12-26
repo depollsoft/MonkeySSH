@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:bonsoir/bonsoir.dart';
 import 'package:drift/drift.dart' hide isNotNull, isNull;
 import 'package:drift/native.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
@@ -12,8 +13,11 @@ import 'package:monkeyssh/data/repositories/key_repository.dart';
 import 'package:monkeyssh/data/repositories/nearby_sync_repository.dart';
 import 'package:monkeyssh/data/security/secret_encryption_service.dart';
 import 'package:monkeyssh/domain/models/initial_sync.dart';
+import 'package:monkeyssh/domain/models/monetization.dart';
+import 'package:monkeyssh/domain/services/monetization_service.dart';
 import 'package:monkeyssh/domain/services/nearby_group.dart';
 import 'package:monkeyssh/domain/services/nearby_network.dart';
+import 'package:monkeyssh/domain/services/nearby_pro.dart';
 import 'package:monkeyssh/domain/services/nearby_sync_controller.dart';
 import 'package:monkeyssh/domain/services/secure_transfer_service.dart';
 import 'package:monkeyssh/domain/services/settings_service.dart';
@@ -55,10 +59,25 @@ class _Discovery extends Fake implements BonsoirDiscovery {
   Future<void> stop() => events.close();
 }
 
+class _PaidBilling extends Fake implements MonetizationService {
+  _PaidBilling([MonetizationState? state])
+    : currentState =
+          state ??
+          MonetizationState.initial(debugUnlockAvailable: false)
+              .copyWith(entitlements: const MonetizationEntitlements.pro());
+
+  @override
+  final MonetizationState currentState;
+
+  @override
+  void setNearbyProUntil(DateTime? until) {}
+}
+
 class _Network extends Fake implements NearbyNetwork {
   final started = Completer<void>();
   bool closed = false;
   int checks = 0;
+  Future<void> Function()? onCheck;
   late void Function() receipt;
   @override
   late Future<void> Function(SyncLibrary) accept;
@@ -76,6 +95,7 @@ class _Network extends Fake implements NearbyNetwork {
   @override
   Future<void> sync() async {
     checks++;
+    await onCheck?.call();
     receipt();
   }
 
@@ -143,6 +163,9 @@ Future<void> _exchange(
   _Device a,
   _Device b, {
   bool failCommit = false,
+  void Function()? onPaused,
+  NearbyProExchange? clientPro,
+  NearbyProExchange? serverPro,
   int schema = 1,
   void Function(SyncLibrary)? preview,
 }) async {
@@ -153,16 +176,19 @@ Future<void> _exchange(
   final name = NearbyGroup(b.code).advertise();
   try {
     await Future.wait([
-      (preview == null ? NearbyGroup(a.code) : NearbyGroup.preview(a.code))
+      (preview == null
+              ? NearbyGroup(a.code, pro: clientPro)
+              : NearbyGroup.preview(a.code, pro: clientPro))
           .exchange(
             client,
             initiator: true,
+            onPaused: onPaused,
             advertisement: name,
             snapshot: a.snapshot,
             accept: preview == null ? a.accept : (data) async => preview(data),
             active: () => true,
           ),
-      NearbyGroup(b.code).exchange(
+      NearbyGroup(b.code, pro: serverPro).exchange(
         server,
         initiator: false,
         schemaVersion: schema,
@@ -213,6 +239,342 @@ void main() {
       expect([a.reads, wrong.reads], [0, 0]);
     },
   );
+
+  group('shared Pro', () {
+    const phone = '12345678-0000-4000-8000-000000000001';
+    const tablet = '12345678-0000-4000-8000-000000000002';
+    final start = DateTime.utc(2026);
+    DateTime day(int days) => start.add(Duration(days: days));
+
+    final free = MonetizationState.initial(
+      debugUnlockAvailable: false,
+    ).copyWith(billingAvailability: MonetizationBillingAvailability.available);
+    MonetizationState paid(DateTime at) => free.copyWith(
+      entitlements: const MonetizationEntitlements.pro(),
+      activeProductId: MonetizationProductIds.androidPro,
+      storeVerifiedAt: at,
+    );
+
+    test('relays across different clocks never extend the original month', () {
+      final a = NearbyProSources()
+        ..observe(start)
+        ..publish(phone, paid(start));
+      final b = NearbyProSources.fromWire(a.toWire(day(2)), day(5));
+      final c = NearbyProSources.fromWire(b.toWire(day(13)), day(8));
+      expect(c.sharedUntil()!.isAtSameMomentAs(day(28)), isTrue);
+      b.merge(NearbyProSources.fromWire(c.toWire(day(10)), day(19)));
+      expect(b.sharedUntil()!.isAtSameMomentAs(day(33)), isTrue);
+      final stored = b.save('enrollment');
+      final restored = NearbyProSources.restore(stored, 'enrollment')
+        ..observe(day(33))
+        ..merge(NearbyProSources.fromWire(a.toWire(day(3)), day(33)));
+      expect(restored.sharedUntil(), isNull);
+      expect(
+        () => NearbyProSources.restore(stored, 'other'),
+        throwsFormatException,
+      );
+      a
+        ..observe(day(34))
+        ..publish(phone, paid(day(34)));
+      restored.merge(NearbyProSources.fromWire(a.toWire(day(34)), day(37)));
+      expect(restored.sharedUntil(), isNotNull);
+      restored
+        ..observe(day(38))
+        ..observe(day(36));
+      expect(restored.sharedUntil(), isNull);
+    });
+
+    test(
+      'withdrawal survives stale peers and leaves the second source intact',
+      () {
+        final first = NearbyProSources()
+          ..observe(start)
+          ..publish(phone, paid(start));
+        final stale = NearbyProSources.fromWire(first.toWire(start), start);
+        final second = NearbyProSources()
+          ..observe(start)
+          ..publish(tablet, paid(start));
+        final relay = NearbyProSources()
+          ..observe(start)
+          ..merge(first)
+          ..merge(second);
+        first.publish(phone, free);
+        relay
+          ..merge(first)
+          ..merge(stale);
+        expect(relay.sharedUntil(), isNotNull);
+        expect(relay.sharedUntil(writer: tablet), isNull);
+        second.publish(tablet, paid(start), leaving: true);
+        relay.merge(second);
+        final downstream = NearbyProSources()
+          ..observe(start)
+          ..merge(relay)
+          ..merge(stale);
+        expect(downstream.sharedUntil(), isNull);
+        first
+          ..observe(day(1))
+          ..publish(phone, paid(day(1)));
+        downstream.merge(first);
+        expect(downstream.sharedUntil(), isNotNull);
+        final own = NearbyProSources()
+          ..observe(start)
+          ..merge(first, writer: phone);
+        expect(own.sharedUntil(), isNull);
+      },
+    );
+
+    test('debug, cached and relayed access cannot issue a fresh grant', () {
+      final grants = NearbyProSources()
+        ..observe(start)
+        ..publish(phone, free.copyWith(nearbyPro: true))
+        ..publish(
+          phone,
+          free.copyWith(
+            debugUnlocked: true,
+            entitlements: const MonetizationEntitlements.pro(),
+          ),
+        )
+        ..publish(phone, paid(start).copyWith(storeVerifiedAt: null));
+      expect(grants.toWire(start), isEmpty);
+      for (final bad in [
+        {
+          phone: [1, -1],
+        },
+        {
+          phone: [0, 100],
+        },
+        {
+          phone: [1, 2592000001],
+        },
+        {
+          'bad': [1, 1],
+        },
+        {phone: 'active'},
+      ]) {
+        expect(
+          () => NearbyProSources.fromWire(bad, start),
+          throwsFormatException,
+        );
+      }
+    });
+
+    test('real sockets carry a purchase through a relay, then stop both libraries on revocation', () async {
+      final now = DateTime.now();
+      final origin = NearbyProSources()
+        ..observe(now)
+        ..publish(phone, paid(now));
+      final relay = NearbyProSources();
+      final desktop = NearbyProSources();
+      NearbyProExchange sharing(NearbyProSources sources) => (
+        read: () async => sources,
+        receive: (peer) async => sources.merge(peer),
+        allowed: () => sources.sharedUntil() != null,
+      );
+      await a.add('phone');
+      await _exchange(
+        a,
+        b,
+        clientPro: sharing(origin),
+        serverPro: sharing(relay),
+      );
+      await _exchange(
+        b,
+        c,
+        clientPro: sharing(relay),
+        serverPro: sharing(desktop),
+      );
+      expect(desktop.sharedUntil(), isNotNull);
+      expect((await c.hosts.getAll()).single.label, 'phone');
+      origin.publish(phone, free);
+      await _exchange(
+        a,
+        b,
+        clientPro: sharing(origin),
+        serverPro: sharing(relay),
+      );
+      await _exchange(
+        b,
+        c,
+        clientPro: sharing(relay),
+        serverPro: sharing(desktop),
+      );
+      expect([a.reads, b.reads, c.reads], [1, 2, 1]);
+      expect(desktop.sharedUntil(), isNull);
+      final renewal = DateTime.now();
+      origin
+        ..observe(renewal)
+        ..publish(phone, paid(renewal));
+      await _exchange(
+        b,
+        a,
+        clientPro: sharing(relay),
+        serverPro: sharing(origin),
+      );
+      expect(relay.sharedUntil(), isNotNull);
+      // An older client can still exchange when local access is active.
+      await _exchange(b, c, clientPro: sharing(relay));
+      expect(c.reads, 2);
+    });
+
+    test(
+      'leaving broadcasts the source withdrawal before deleting membership',
+      () async {
+        final relay = NearbyProSources();
+        final network = _Network();
+        final controller = NearbySyncController(
+          a.sync,
+          billing: _PaidBilling(paid(DateTime.now())),
+          networkFactory:
+              ({
+                required group,
+                required snapshot,
+                required accept,
+                required onReceipt,
+                required onError,
+              }) => network
+                ..receipt = onReceipt
+                ..onCheck = () => _exchange(
+                  a,
+                  b,
+                  clientPro: group.pro,
+                  serverPro: (
+                    read: () async => relay,
+                    receive: (incoming) async => relay.merge(incoming),
+                    allowed: () => relay.sharedUntil() != null,
+                  ),
+                ),
+        );
+        addTearDown(controller.dispose);
+        controller.setAllowed(allowed: true);
+        await network.started.future;
+        await controller.syncNow();
+        expect(relay.sharedUntil(), isNotNull);
+        await controller.forget();
+        expect(relay.sharedUntil(), isNull);
+        expect(await a.sync.enrollment.first, isNull);
+        expect(a.reads, 1);
+      },
+    );
+
+    test('free Windows join rechecks the grant, persists only on commit, and forgets immediately', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      await c.sync.forget();
+      final settings = SettingsService(c.db);
+      final billing = MonetizationService(settings);
+      addTearDown(billing.dispose);
+      await billing.initialize();
+      expect(
+        billing.currentState.billingAvailability,
+        MonetizationBillingAvailability.unsupported,
+      );
+      final now = DateTime.now();
+      final member = NearbyProSources()
+        ..observe(now)
+        ..publish(phone, paid(now));
+      var joined = Completer<NearbyGroup>();
+      final controller = NearbySyncController(
+        c.sync,
+        billing: billing,
+        networkFactory:
+            ({
+              required group,
+              required snapshot,
+              required accept,
+              required onReceipt,
+              required onError,
+            }) {
+              final network = _Network()
+                ..receipt = onReceipt
+                ..capture = snapshot;
+              if (group.previewOnly) {
+                network.onCheck = () async {
+                  await _exchange(
+                    c,
+                    b,
+                    clientPro: group.pro,
+                    onPaused: () => onError(const NoNearbyPro()),
+                    serverPro: (
+                      read: () async => member,
+                      receive: (_) async => fail('preview cannot publish'),
+                      allowed: () => true,
+                    ),
+                    preview: (library) => unawaited(accept(library)),
+                  );
+                };
+              } else {
+                joined.complete(group);
+              }
+              return network;
+            },
+      );
+      addTearDown(controller.dispose);
+      controller.setAllowed(allowed: true);
+      await expectLater(controller.enroll(c.code), throwsStateError);
+      final preview = await controller.previewJoin(c.code, current: () => true);
+      expect(billing.currentState.isProUnlocked, isFalse);
+      expect(await settings.getString(SettingKeys.nearbyProSources), isNull);
+      member.publish(phone, free);
+      // A revoked member rejects the second sample. Even an otherwise
+      // unchanged preview cannot unlock or persist a group membership.
+      await expectLater(
+        controller.join(
+          c.code,
+          preview,
+          InitialSyncMode.merge,
+          current: () => true,
+        ),
+        throwsA(isA<NoNearbyPro>()),
+      );
+      expect(await c.sync.enrollment.first, isNull);
+      final renewed = DateTime.now();
+      member
+        ..observe(renewed)
+        ..publish(phone, paid(renewed));
+      await controller.join(
+        c.code,
+        preview,
+        InitialSyncMode.merge,
+        current: () => true,
+      );
+      await joined.future;
+      expect(billing.currentState.usesNearbyPro, isTrue);
+      // Simulate starting a new foreground session with no in-memory lease
+      // and no reachable peers. Only the committed map can restore access.
+      controller.setAllowed(allowed: false);
+      billing.setNearbyProUntil(null);
+      joined = Completer<NearbyGroup>();
+      controller.setAllowed(allowed: true);
+      final group = await joined.future;
+      expect(billing.currentState.usesNearbyPro, isTrue);
+      expect(billing.currentState.storeVerifiedAt, isNull);
+      expect(
+        await settings.getBool(SettingKeys.monetizationProUnlocked),
+        isFalse,
+      );
+      expect(
+        await settings.getString(SettingKeys.nearbyProSources),
+        startsWith('ENCv1:'),
+      );
+      for (final feature in MonetizationFeature.values) {
+        expect(await billing.canUseFeature(feature), isTrue);
+      }
+      member.publish(phone, free);
+      await group.pro!.receive(member);
+      expect(billing.currentState.isProUnlocked, isFalse);
+      await expectLater(controller.pairingCode(), throwsStateError);
+      final next = DateTime.now();
+      member
+        ..observe(next)
+        ..publish(phone, paid(next));
+      await group.pro!.receive(member);
+      expect(billing.currentState.usesNearbyPro, isTrue);
+      await controller.forget();
+      expect(billing.currentState.isProUnlocked, isFalse);
+      expect(await settings.getString(SettingKeys.nearbyProSources), isNull);
+      await expectLater(group.pro!.receive(member), throwsStateError);
+    });
+  });
 
   test('a failed commit cannot be mistaken for a confirmed sync', () async {
     await a.add('shared');
@@ -406,6 +768,7 @@ void main() {
       final network = _Network();
       final controller = NearbySyncController(
         a.sync,
+        billing: _PaidBilling(),
         networkFactory:
             ({
               required group,
@@ -1007,6 +1370,7 @@ void main() {
       final network = _Network();
       final controller = NearbySyncController(
         a.sync,
+        billing: _PaidBilling(),
         networkFactory:
             ({
               required group,
@@ -1140,6 +1504,7 @@ void main() {
     final open = Completer<void>();
     final controller = NearbySyncController(
       a.sync,
+      billing: _PaidBilling(),
       networkFactory:
           ({
             required group,
@@ -1498,6 +1863,7 @@ void main() {
     var count = 0;
     final controller = NearbySyncController(
       a.sync,
+      billing: _PaidBilling(),
       networkFactory:
           ({
             required group,
@@ -2263,8 +2629,13 @@ void main() {
 
   test('the migration path never carries pairing authority', () async {
     final transfer = SecureTransferService(a.db, a.keys, a.hosts);
+    final local = SettingsService(a.db);
+    await local.setBool(SettingKeys.monetizationProUnlocked, value: true);
+    await local.setString(SettingKeys.nearbyProSources, 'local');
     final archive = await transfer.createMigrationData();
     final settings = archive['settings'] as Map;
+    expect(settings.containsKey(SettingKeys.nearbyProSources), isFalse);
+    expect(settings.containsKey(SettingKeys.monetizationProUnlocked), isFalse);
     expect(settings.containsKey(SettingKeys.nearbySyncKey), isFalse);
     expect(settings.containsKey(SettingKeys.nearbySyncState), isFalse);
     expect(a.link, startsWith('ENCv1:'));
@@ -2275,10 +2646,26 @@ void main() {
         'settings': {
           SettingKeys.nearbySyncKey: a.link,
           SettingKeys.nearbySyncState: 'forged',
+          SettingKeys.nearbyProSources: 'forged',
+          SettingKeys.monetizationProUnlocked: 'true',
         },
       },
       mode: MigrationImportMode.merge,
     );
     expect(await b.sync.enrollment.first, isNull);
+    expect(
+      await SettingsService(b.db).getString(SettingKeys.nearbyProSources),
+      isNull,
+    );
+    expect(
+      await SettingsService(b.db).getBool(SettingKeys.monetizationProUnlocked),
+      isFalse,
+    );
+    await transfer.importMigrationData(
+      data: archive,
+      mode: MigrationImportMode.replace,
+    );
+    expect(await local.getBool(SettingKeys.monetizationProUnlocked), isTrue);
+    expect(await local.getString(SettingKeys.nearbyProSources), isNull);
   });
 }

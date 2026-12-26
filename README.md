@@ -100,9 +100,12 @@ Core SSH, terminal, SFTP, the agent window mode choice, and one connected native
 
 ## Backup and sync
 
-On Mac, iPhone, iPad and Android, open **Settings → Import & Export → Nearby sync**.
-Start a group on one device. On each additional device, choose **Scan code**
-or **Enter code**. For camera-free pairing, choose **Show text code** on
+On Mac, iPhone, iPad, Android or Windows, open **Settings → Import & Export → Nearby sync**.
+Start a group on a device with Pro. Your other devices can join to share Pro
+and the library, including passwords and private keys. Keep at least one
+purchase device syncing with the group every 30 days. On each additional
+device, choose **Scan code** or **Enter code** (Windows uses **Enter code**).
+For camera-free pairing, choose **Show text code** on
 the device displaying the QR. Select **Preview libraries** to compare item
 counts. Merge both libraries or confirm which one should replace the other.
 Keep MonkeySSH active on the same local network

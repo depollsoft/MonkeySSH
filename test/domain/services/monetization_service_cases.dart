@@ -1521,6 +1521,68 @@ void registerDomainServicesMonetizationServiceTests() {
           );
         });
 
+        testWidgets(
+          'shared Pro expires without a sync and never becomes a purchase',
+          (tester) async {
+            final service = buildService()
+              ..setNearbyProUntil(DateTime.now().add(const Duration(days: 30)));
+            expect(service.currentState.usesNearbyPro, isTrue);
+            await tester.pump(const Duration(days: 29));
+            expect(service.currentState.usesNearbyPro, isTrue);
+            await tester.pump(const Duration(days: 1));
+            expect(service.currentState.isProUnlocked, isFalse);
+            expect(service.currentState.activeProductId, isNull);
+          },
+        );
+
+        test(
+          'Play renewal and loss of store access stay separate from shared Pro',
+          () async {
+            debugDefaultTargetPlatformOverride = TargetPlatform.android;
+            addTearDown(() => debugDefaultTargetPlatformOverride = null);
+            await settings.setBool(
+              SettingKeys.monetizationProUnlocked,
+              value: true,
+            );
+            await settings.setString(
+              SettingKeys.monetizationActiveProductId,
+              MonetizationProductIds.androidProLifetime,
+            );
+            await settings.setString(SettingKeys.nearbySyncKey, 'paired');
+            when(() => inAppPurchase.isAvailable())
+                .thenAnswer((_) async => false);
+            var purchased = true;
+            when(androidPlatformAddition.queryPastPurchases).thenAnswer(
+              (_) async => QueryPurchaseDetailsResponse(
+                pastPurchases: [
+                  if (purchased)
+                    _androidPastLifetimePurchase(
+                      purchaseTimeMillis: 1712732400000,
+                    ),
+                ],
+              ),
+            );
+            final service = buildService(android: true);
+            await service.initialize();
+            expect(service.currentState.storeVerifiedAt, isNotNull);
+            service.setNearbyProUntil(
+              DateTime.now().add(const Duration(days: 1)),
+            );
+            expect(service.currentState.usesNearbyPro, isFalse);
+            purchased = false;
+            await service.refreshStoreEntitlement();
+            expect(service.currentState.storeVerifiedAt, isNull);
+            expect(service.currentState.isLifetimeUnlocked, isFalse);
+            expect(service.currentState.usesNearbyPro, isTrue);
+            expect(
+              await settings.getBool(SettingKeys.monetizationProUnlocked),
+              isFalse,
+            );
+            service.setNearbyProUntil(null);
+            expect(service.currentState.isProUnlocked, isFalse);
+          },
+        );
+
         test('Android reconcile promotes lifetime when a previously cached subscription has lapsed', () async {
           debugDefaultTargetPlatformOverride = TargetPlatform.android;
           addTearDown(() => debugDefaultTargetPlatformOverride = null);
@@ -2135,6 +2197,7 @@ void registerDomainServicesMonetizationServiceTests() {
             );
 
             expect(service.currentState.isProUnlocked, isTrue);
+            expect(service.currentState.storeVerifiedAt, isNotNull);
             expect(
               await settings.getBool(SettingKeys.monetizationProUnlocked),
               isTrue,
@@ -2160,6 +2223,7 @@ void registerDomainServicesMonetizationServiceTests() {
                 storeReachable: false,
               );
               expect(offline.currentState.isProUnlocked, isTrue);
+              expect(offline.currentState.storeVerifiedAt, isNull);
               verifyNever(() => inAppPurchase.restorePurchases());
               expect(
                 await settings.getBool(SettingKeys.monetizationProUnlocked),

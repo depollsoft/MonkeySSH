@@ -19,7 +19,12 @@ on your local network while the app is open and unlocked. Devices on that networ
 can see the advertisement, network addresses and any local host name published by the operating system. Paired devices exchange encrypted
 copies of hosts, passwords, SSH keys and passphrases, snippets, folders, forwarding
 rules and their change history directly. Each group member can read and change
-those records. MonkeySSH operates no relay or storage for this feature.
+those records. Paired devices also share Pro access. They exchange a group-specific
+device identifier, a revision number and the remaining time for shared access.
+They do not exchange store receipts, payment details or account identifiers.
+While library sync is paused for lack of Pro, paired devices can still discover
+each other and check for renewed access. MonkeySSH operates no relay or storage
+for this feature.
 
 When you preview a group, the joining device receives encrypted copies from
 responding members to compare the libraries locally. It sends none of its

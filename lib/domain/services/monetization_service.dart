@@ -114,6 +114,25 @@ class MonetizationService {
   final Future<String> Function() _packageNameLoader;
   final DiagnosticsLogger _diagnostics;
   Timer? _restoreEmptyResultTimer;
+  Timer? _nearbyExpiry;
+  DateTime? _nearbyUntil;
+
+  /// Refresh group access without changing the local store or debug state.
+  void setNearbyProUntil(DateTime? until) {
+    if (_disposed) return;
+    final remaining = until?.difference(DateTime.now());
+    final active = remaining != null && remaining > Duration.zero;
+    if (active && _nearbyUntil == until && _nearbyExpiry?.isActive == true) {
+      return;
+    }
+    _nearbyExpiry?.cancel();
+    _nearbyUntil = active ? until : null;
+    if (active) {
+      _nearbyExpiry = Timer(remaining, () => setNearbyProUntil(null));
+    }
+    if (_state.nearbyPro != active) _emit(_state.copyWith(nearbyPro: active));
+  }
+
   final _controller = StreamController<MonetizationState>.broadcast();
   final _purchaseOptionsByOfferId = <String, _MonetizationPurchaseOption>{};
 
@@ -205,24 +224,25 @@ class MonetizationService {
 
   Future<void> _initializeInternal() async {
     try {
-      _purchaseSubscription ??= _inAppPurchase.purchaseStream.listen(
-        _handlePurchaseUpdates,
-        onError: (Object error, StackTrace stackTrace) {
-          if (kDebugMode) {
-            debugPrint('Purchase stream error: $error\n$stackTrace');
-          }
-          _emit(
-            _state.copyWith(
-              isLoading: false,
-              lastError: 'Could not update purchase status. Try again.',
-            ),
-          );
-        },
-      );
-
-      final cachedProUnlocked = await _settings.getBool(
-        SettingKeys.monetizationProUnlocked,
-      );
+      if (_supportsStoreBilling) {
+        _purchaseSubscription ??= _inAppPurchase.purchaseStream.listen(
+          _handlePurchaseUpdates,
+          onError: (Object error, StackTrace stackTrace) {
+            if (kDebugMode) {
+              debugPrint('Purchase stream error: $error\n$stackTrace');
+            }
+            _emit(
+              _state.copyWith(
+                isLoading: false,
+                lastError: 'Could not update purchase status. Try again.',
+              ),
+            );
+          },
+        );
+      }
+      final cachedProUnlocked =
+          _supportsStoreBilling &&
+          await _settings.getBool(SettingKeys.monetizationProUnlocked);
       var debugUnlocked = false;
       if (_allowDebugUnlock) {
         debugUnlocked = await _settings.getBool(
@@ -249,8 +269,8 @@ class MonetizationService {
               : const MonetizationEntitlements.free(),
           debugUnlockAvailable: _allowDebugUnlock,
           debugUnlocked: debugUnlocked,
-          activeProductId: activeProductId,
-          activeOfferId: activeOfferId,
+          activeProductId: cachedProUnlocked ? activeProductId : null,
+          activeOfferId: cachedProUnlocked ? activeOfferId : null,
           entitlementUpdatedAt: updatedAt,
         ),
       );
@@ -271,14 +291,20 @@ class MonetizationService {
     }
   }
 
-  /// Re-checks Apple's current entitlements, for example when the app returns
-  /// to the foreground. Joins a check that is already running.
-  ///
-  /// Android reconciles against Google Play's purchase query at startup.
+  /// Re-checks Apple entitlements and enrolled Play purchases on resume.
   Future<void> refreshStoreEntitlement() async {
-    if (!_isApplePlatform) {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      // Recheck enrolled sources on resume too. A long-running phone
+      // shouldn't have to restart to renew or withdraw a shared purchase.
+      await initialize();
+      if (!_storeActionInProgress &&
+          _state.activeProductId != null &&
+          await _settings.getString(SettingKeys.nearbySyncKey) != null) {
+        await _reconcileAndroidStoreEntitlement();
+      }
       return;
     }
+    if (!_isApplePlatform) return;
     await initialize();
     if (!await _settings.getBool(SettingKeys.monetizationProUnlocked)) {
       return;
@@ -736,9 +762,9 @@ class MonetizationService {
       SettingKeys.monetizationDebugUnlocked,
       value: unlocked,
     );
-    final hasStoreUnlock = await _settings.getBool(
-      SettingKeys.monetizationProUnlocked,
-    );
+    final hasStoreUnlock =
+        _supportsStoreBilling &&
+        await _settings.getBool(SettingKeys.monetizationProUnlocked);
     _emit(
       _state.copyWith(
         debugUnlocked: unlocked,
@@ -754,6 +780,7 @@ class MonetizationService {
   Future<void> dispose() async {
     _restoreEmptyResultTimer?.cancel();
     _restoreEmptyResultTimer = null;
+    _nearbyExpiry?.cancel();
     _timedOutAttemptsByProductId.clear();
     _disposed = true;
     for (final abandon in _abandonStoreCalls.toList()) {
@@ -938,6 +965,7 @@ class MonetizationService {
           activeProductId: purchase.productID,
           activeOfferId: activeOfferId,
           entitlementUpdatedAt: timestamp,
+          storeVerifiedAt: DateTime.now(),
           lastError: null,
         ),
       );
@@ -1006,6 +1034,7 @@ class MonetizationService {
         activeProductId: null,
         activeOfferId: null,
         entitlementUpdatedAt: null,
+        storeVerifiedAt: null,
         lastError: null,
       ),
     );
@@ -1211,36 +1240,45 @@ class MonetizationService {
   }
 
   Future<void> _reconcileAndroidStoreEntitlement() async {
+    final before = _state;
     final response = await _queryPlayPurchases();
-    if (response == null) {
-      return;
-    }
-    final selected = _selectAndroidEntitlement(response).selected;
-    if (selected == null) {
-      await _clearCachedStoreEntitlement();
-      return;
-    }
+    if (response == null) return;
+    await _enqueuePurchaseHandler(() async {
+      if (_disposed ||
+          _storeActionInProgress ||
+          _state.storeVerifiedAt != before.storeVerifiedAt ||
+          _state.activeProductId != before.activeProductId) {
+        return;
+      }
+      final selected = _selectAndroidEntitlement(response).selected;
+      if (selected == null) {
+        await _clearCachedStoreEntitlement();
+        return;
+      }
 
-    _activePurchaseId = _normalizedPurchaseId(selected.purchaseID);
-    final isLifetime = MonetizationProductIds.isLifetime(selected.productID);
-    if (_state.activeProductId == selected.productID &&
-        (!isLifetime || _state.activeOfferId == null)) {
-      return;
-    }
+      _activePurchaseId = _normalizedPurchaseId(selected.purchaseID);
+      final isLifetime = MonetizationProductIds.isLifetime(selected.productID);
+      if (_state.activeProductId == selected.productID &&
+          (!isLifetime || _state.activeOfferId == null)) {
+        _emit(_state.copyWith(storeVerifiedAt: DateTime.now()));
+        return;
+      }
 
-    await _settings.setString(
-      SettingKeys.monetizationActiveProductId,
-      selected.productID,
-    );
-    if (isLifetime) {
-      await _settings.delete(SettingKeys.monetizationActiveOfferId);
-    }
-    _emit(
-      _state.copyWith(
-        activeProductId: selected.productID,
-        activeOfferId: isLifetime ? null : _state.activeOfferId,
-      ),
-    );
+      await _settings.setString(
+        SettingKeys.monetizationActiveProductId,
+        selected.productID,
+      );
+      if (isLifetime) {
+        await _settings.delete(SettingKeys.monetizationActiveOfferId);
+      }
+      _emit(
+        _state.copyWith(
+          activeProductId: selected.productID,
+          storeVerifiedAt: DateTime.now(),
+          activeOfferId: isLifetime ? null : _state.activeOfferId,
+        ),
+      );
+    });
   }
 
   Future<void> _tryRecoverStaleAndroidPurchaseAttempt() async {

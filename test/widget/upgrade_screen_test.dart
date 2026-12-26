@@ -155,6 +155,19 @@ void main() {
     }
 
     testWidgets(
+      'Windows links to Nearby sync instead of offering local purchases',
+      (tester) async {
+        await showUpgrade(tester);
+        expect(find.text('Open Nearby sync'), findsOneWidget);
+        await tester.drag(find.byType(ListView), const Offset(0, -1500));
+        await tester.pumpAndSettle();
+        expect(find.text('Restore purchases'), findsNothing);
+        expect(find.text('Manage subscription'), findsNothing);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.windows),
+    );
+
+    testWidgets(
       'omits Apple EULA link on non-Apple platforms',
       (tester) async {
         await showUpgrade(tester);

@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../data/repositories/nearby_sync_repository.dart';
 import '../../../domain/models/initial_sync.dart';
+import '../../../domain/services/nearby_pro.dart';
 import '../../../domain/services/nearby_sync_controller.dart';
 import '../../../domain/services/sync_snapshot.dart';
 
@@ -96,6 +97,7 @@ class _InitialSyncDialogState extends State<InitialSyncDialog> {
         AmbiguousSyncMatches() => 'Too many identical linked items to match safely. Rename duplicate folders or hosts and try again.',
         InitialSyncChanged() => 'The libraries or responding devices changed. Review a fresh preview before joining.',
         MemberLibraryUnavailable() => 'A paired device couldn’t read its library. Open Nearby sync on your existing devices, resolve any issues and try again.',
+        NoNearbyPro() => 'No device shared active Pro access. Update both apps and open MonkeySSH on a paired device with a current purchase.',
         NoSyncMember() => 'No paired device replied. Keep MonkeySSH open and unlocked on an existing member of this group on the same local network.',
         SyncConflict(localOnly: true) =>
           'Fix missing links on this device before joining the group.',

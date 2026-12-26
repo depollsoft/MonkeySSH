@@ -152,6 +152,15 @@ class _FixedAuthStateNotifier extends AuthStateNotifier {
   AuthState build() => _value;
 }
 
+MonetizationService _paidBilling() {
+  final billing = _MockMonetizationService();
+  when(() => billing.currentState).thenReturn(
+    MonetizationState.initial(debugUnlockAvailable: false)
+        .copyWith(entitlements: const MonetizationEntitlements.pro()),
+  );
+  return billing;
+}
+
 Future<void> _pumpSettingsScreen(
   WidgetTester tester, {
   required AppDatabase db,
@@ -2376,6 +2385,7 @@ void main() {
         Completer<void>? stalledPeer;
         final sync = NearbySyncController(
           repo,
+          billing: _paidBilling(),
           networkFactory:
               ({
                 required group,
@@ -2514,6 +2524,7 @@ void main() {
         when(network.start).thenAnswer((_) async {});
         final sync = NearbySyncController(
           repo,
+          billing: _paidBilling(),
           networkFactory:
               ({
                 required group,
@@ -2649,6 +2660,38 @@ void main() {
       variant: TargetPlatformVariant.only(TargetPlatform.macOS),
     );
 
+    testWidgets(
+      'free Windows users can enter a code without a camera or a purchase',
+      (tester) async {
+        final db = AppDatabase.forTesting(NativeDatabase.memory());
+        addTearDown(db.close);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await _pumpSettingsScreen(tester, db: db, pro: false);
+        await _openCategory(tester, SettingsCategory.transfer);
+        await tester.tap(find.text('Nearby sync'));
+        await tester.pumpAndSettle();
+        expect(find.text('Scan code'), findsNothing);
+        expect(find.text('Start group'), findsNothing);
+        expect(find.textContaining('private keys'), findsOneWidget);
+        await tester.tap(find.text('Enter code'));
+        await tester.pumpAndSettle();
+        expect(find.text('Keep your pairing code private'), findsOneWidget);
+        await tester.tap(find.text('Enter code'));
+        await tester.pumpAndSettle();
+        expect(find.text('Enter pairing code'), findsOneWidget);
+        expect(find.byType(MobileScanner), findsNothing);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(
+          await SettingsService(db).getString(SettingKeys.nearbySyncKey),
+          isNull,
+        );
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.windows),
+    );
+
     testWidgets('Mac offers camera pairing only after a privacy reminder', (
       tester,
     ) async {
@@ -2706,6 +2749,7 @@ void main() {
       when(network.start).thenAnswer((_) async {});
       final sync = NearbySyncController(
         repo,
+        billing: _paidBilling(),
         networkFactory:
             ({
               required group,

@@ -28,6 +28,9 @@ abstract final class SettingKeys {
   /// Device-local mappings and per-record versions for nearby sync.
   static const nearbySyncState = 'nearby_sync_state';
 
+  /// Encrypted group purchase sightings, unrelated to library revisions.
+  static const nearbyProSources = 'nearby_pro_sources';
+
   /// Theme mode: 'system', 'light', 'dark'.
   static const themeMode = 'theme_mode';
 
@@ -297,6 +300,7 @@ class SettingsService {
   static const _uncachedPrefixes = <String>[
     SettingKeys.nearbySyncKey,
     SettingKeys.nearbySyncState,
+    SettingKeys.nearbyProSources,
     SettingKeys.acpAgentConfig,
     SettingKeys.acpInlineTranscriptPrefix,
     SettingKeys.acpComposerDraftPrefix,

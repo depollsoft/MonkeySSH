@@ -9,6 +9,7 @@ import '../../domain/models/auto_connect_command.dart';
 import '../../domain/models/initial_sync.dart';
 import '../../domain/models/port_forward_type.dart';
 import '../../domain/services/key_service.dart';
+import '../../domain/services/nearby_pro.dart';
 import '../../domain/services/serial_task_queue.dart';
 import '../../domain/services/settings_service.dart';
 import '../../domain/services/sync_snapshot.dart';
@@ -53,6 +54,7 @@ class _LocalGrants {
 typedef _Joining = ({
   String code,
   List<SyncLibrary> members,
+  NearbyProSources? sources,
   ({InitialSyncPreview preview, InitialSyncMode mode})? choice,
 });
 
@@ -292,7 +294,7 @@ class NearbySyncRepository {
     try {
       await _reconcile(
         active: active,
-        joining: (code: code, members: members, choice: null),
+        joining: (code: code, members: members, choice: null, sources: null),
       );
     } on _PreviewReady catch (ready) {
       return ready.preview;
@@ -307,16 +309,61 @@ class NearbySyncRepository {
     required InitialSyncPreview preview,
     required InitialSyncMode mode,
     required bool Function() active,
+    NearbyProSources? sources,
   }) async {
     await _reconcile(
       active: active,
       joining: (
         code: code,
         members: members,
+        sources: sources,
         choice: (preview: preview, mode: mode),
       ),
     );
   }
+
+  Future<void> _saveSources(
+    String key,
+    String writer,
+    NearbyProSources sources,
+  ) async => _write(
+    SettingKeys.nearbyProSources,
+    await secrets.encryptRequired(
+      jsonEncode({'writer': writer, ...sources.save(key)}),
+    ),
+  );
+
+  /// Merge source updates atomically with respect to other sockets and
+  /// enrollment changes. Only the first read needs the full library metadata.
+  Future<({NearbyProSources sources, String writer})> updateSources(
+    String enrollment, {
+    required bool Function() active,
+    required void Function(NearbyProSources, String) update,
+  }) => _exchanges.run(
+    () => db.transaction(() async {
+      if (!active() || await _read(SettingKeys.nearbySyncKey) != enrollment) {
+        throw StateError('Sync stopped');
+      }
+      final saved = await _read(SettingKeys.nearbyProSources);
+      final String writer;
+      final NearbyProSources sources;
+      if (saved == null) {
+        writer = (await _state())['writer'] as String;
+        sources = NearbyProSources();
+      } else {
+        final record = jsonDecode(await readPairingCode(saved)) as _Row;
+        writer = record['writer'] as String;
+        sources = NearbyProSources.restore(record, enrollment);
+      }
+      sources.observe(DateTime.now());
+      update(sources, writer);
+      if (saved == null || sources.needsSave) {
+        await _saveSources(enrollment, writer, sources);
+      }
+      if (!active()) throw StateError('Sync stopped');
+      return (sources: sources, writer: writer);
+    }),
+  );
 
   /// Stops sharing without deleting the user's records.
   Future<void> forget() async {
@@ -324,6 +371,7 @@ class NearbySyncRepository {
           (s) => s.key.isIn([
             SettingKeys.nearbySyncKey,
             SettingKeys.nearbySyncState,
+            SettingKeys.nearbyProSources,
           ]),
         ))
         .go();
@@ -583,10 +631,11 @@ class NearbySyncRepository {
         if (joining.choice!.mode == InitialSyncMode.group) {
           merged.removeWhere((id, _) => !peer.containsKey(id));
         }
-        await _write(
-          SettingKeys.nearbySyncKey,
-          await secrets.encryptRequired(joining.code),
-        );
+        final key = await secrets.encryptRequired(joining.code);
+        await _write(SettingKeys.nearbySyncKey, key);
+        if (joining.sources case final sources?) {
+          await _saveSources(key, writer, sources);
+        }
       }
       final next = {
         for (final entry in merged.entries)

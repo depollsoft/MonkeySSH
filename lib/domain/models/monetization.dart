@@ -316,6 +316,8 @@ class MonetizationState {
     this.activeProductId,
     this.activeOfferId,
     this.entitlementUpdatedAt,
+    this.storeVerifiedAt,
+    this.nearbyPro = false,
     this.lastError,
     this.isLoading = false,
   });
@@ -333,7 +335,8 @@ class MonetizationState {
   /// Store billing availability on the current device.
   final MonetizationBillingAvailability billingAvailability;
 
-  /// Current premium entitlements.
+  /// Local store and debug access. Use [isProUnlocked] or [allowsFeature]
+  /// for the combined result including group access.
   final MonetizationEntitlements entitlements;
 
   /// Loaded subscription offers.
@@ -354,6 +357,15 @@ class MonetizationState {
   /// Timestamp of the most recent entitlement update.
   final DateTime? entitlementUpdatedAt;
 
+  /// Most recent positive store check in this process, never a cached unlock.
+  final DateTime? storeVerifiedAt;
+
+  /// Whether another device in the current sync group supplies Pro.
+  final bool nearbyPro;
+
+  /// Whether this device depends on the group for access.
+  bool get usesNearbyPro => nearbyPro && !entitlements.proUnlocked;
+
   /// Last billing-related error surfaced to the UI.
   final String? lastError;
 
@@ -361,7 +373,7 @@ class MonetizationState {
   final bool isLoading;
 
   /// Whether MonkeySSH Pro is currently unlocked.
-  bool get isProUnlocked => entitlements.proUnlocked;
+  bool get isProUnlocked => entitlements.proUnlocked || nearbyPro;
 
   /// Whether the active product is the lifetime (one-time) purchase.
   ///
@@ -370,7 +382,8 @@ class MonetizationState {
   /// not exposed in the in-app paywall, so this is the canonical signal
   /// for UI surfaces that need to render lifetime-specific copy.
   bool get isLifetimeUnlocked =>
-      isProUnlocked && MonetizationProductIds.isLifetime(activeProductId);
+      entitlements.proUnlocked &&
+      MonetizationProductIds.isLifetime(activeProductId);
 
   /// Default offer to preselect on the paywall, if any.
   MonetizationOffer? get defaultOffer =>
@@ -406,7 +419,7 @@ class MonetizationState {
 
   /// Whether [feature] is currently available.
   bool allowsFeature(MonetizationFeature feature) =>
-      entitlements.allows(feature);
+      nearbyPro || entitlements.allows(feature);
 
   /// Returns a copy of this state with selected fields replaced.
   MonetizationState copyWith({
@@ -418,6 +431,8 @@ class MonetizationState {
     Object? activeProductId = _unsetField,
     Object? activeOfferId = _unsetField,
     Object? entitlementUpdatedAt = _unsetField,
+    Object? storeVerifiedAt = _unsetField,
+    bool? nearbyPro,
     Object? lastError = _unsetField,
     bool? isLoading,
   }) => MonetizationState(
@@ -435,6 +450,10 @@ class MonetizationState {
     entitlementUpdatedAt: identical(entitlementUpdatedAt, _unsetField)
         ? this.entitlementUpdatedAt
         : entitlementUpdatedAt as DateTime?,
+    nearbyPro: nearbyPro ?? this.nearbyPro,
+    storeVerifiedAt: identical(storeVerifiedAt, _unsetField)
+        ? this.storeVerifiedAt
+        : storeVerifiedAt as DateTime?,
     lastError: identical(lastError, _unsetField)
         ? this.lastError
         : lastError as String?,
