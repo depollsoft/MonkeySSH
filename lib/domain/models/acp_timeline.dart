@@ -1554,21 +1554,39 @@ final class AcpDisplayTerminal {
   }
 
   /// A decoder with the output of this and of [later], or `null` when [later]
-  /// has all of it.
+  /// has all of it that can be shown.
   AcpV2TerminalDecoder? _joinedWith(AcpDisplayTerminal later) {
-    // Most often it does, and this takes no time then.
+    // Often it does, and this takes no time then.
     if (later.hasWholeOutput ||
         strayBytes.isEmpty &&
             pendingBytes.isEmpty &&
             later.output.contains(output, later.strayBytes.length)) {
       return null;
     }
+    int charactersIn(String bytes) =>
+        bytes.codeUnits.where((byte) => byte & 0xC0 != 0x80).length;
     final here = _bytes;
     final since = later._bytes;
-    final repeated = later.output.isEmpty
-        // The start of a character is in many: only the end can have it too.
-        ? _overlap(here.codeUnits, since.codeUnits)
-        : _repeatedBytes(here, since, endsInside: _endsInside(later));
+    int? repeated;
+    if (latin1.decode(pendingBytes).startsWith(since)) {
+      repeated = since.length;
+    } else if (later.output.isEmpty || output.length == strayBytes.length) {
+      // One has only a part of a character. That is in many, so only where the
+      // two meet does it say something.
+      repeated = _overlap(here.codeUnits, since.codeUnits);
+    } else {
+      repeated = _repeatedLength(
+        here,
+        since,
+        isLong: charactersIn(since) >= _certainRepeat,
+      );
+    }
+    if (charactersIn(repeated == null ? here : since.substring(0, repeated)) <
+        _certainRepeat) {
+      // Something can be missing before what is left of a long output.
+      if (later.outputTruncated) return null;
+      if (_endsInside(later)) repeated = 0;
+    }
     if (repeated == null) return null;
     final joined = AcpV2TerminalDecoder()
       ..restore('', truncated: outputTruncated)
@@ -1585,37 +1603,16 @@ final class AcpDisplayTerminal {
     pendingBytes,
   ].map(latin1.decode).join();
 
-  /// How many bytes [since] starts with that [here] has already, or `null` when
-  /// [since] has all of [here], which can be cut inside one character with it.
-  static int? _repeatedBytes(
-    String here,
-    String since, {
-    required bool endsInside,
-  }) {
-    int charactersIn(String bytes) =>
-        bytes.codeUnits.where((byte) => byte & 0xC0 != 0x80).length;
-    final repeated = _repeatedLength(
-      here,
-      since,
-      isLong: charactersIn(since) >= _certainRepeat,
-    );
-    // Few characters can be in both by chance, and then the one that was cut
-    // counts.
-    return endsInside &&
-            charactersIn(
-                  repeated == null ? here : since.substring(0, repeated),
-                ) <
-                _certainRepeat
-        ? 0
-        : repeated;
-  }
-
   /// Whether this can end inside a character that goes on in [later].
   bool _endsInside(AcpDisplayTerminal later) {
     final more = later.strayBytes.length;
     if (pendingBytes.isNotEmpty) {
-      final length = AcpV2TerminalDecoder.characterLength(pendingBytes.first);
-      return more > 0 && pendingBytes.length + more <= length;
+      final missing =
+          AcpV2TerminalDecoder.characterLength(pendingBytes.first) -
+          pendingBytes.length;
+      // With less than it takes, [later] can have nothing else.
+      final isAll = more == later.output.length && later.pendingBytes.isEmpty;
+      return more == missing || more < missing && isAll;
     }
     return strayBytes.isNotEmpty &&
         strayBytes.length == output.length &&

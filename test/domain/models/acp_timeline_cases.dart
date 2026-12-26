@@ -1,6 +1,7 @@
 // ignore_for_file: public_member_api_docs
 
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:monkeyssh/domain/models/acp_content.dart';
@@ -3893,8 +3894,10 @@ void registerDomainModelsAcpTimelineTests() {
         });
 
         test('when each part has only a few bytes', () {
-          // Each character once: one of them says little of a repeat.
-          const text = 'a\u20ACb\u{1F600}\uFFFD\u00E9\u2500c\u{1F680}d';
+          // Each character once: one of them says little of a repeat. The bytes
+          // of one repeat themselves.
+          const text =
+              'a\u20ACb\u{1F600}\uFFFD\u00E9\u2500c\u{1F680}d\u{1F7E0}';
           final bytes = utf8.encode(text);
           for (final size in [1, 2, 3]) {
             final parts = [
@@ -3941,12 +3944,35 @@ void registerDomainModelsAcpTimelineTests() {
               reason: 'to $to and from $laterFrom',
             );
           }
-          // Here with what comes after it.
+          // Here with what comes after it, or what comes before the next one.
           expect(
             terminalOf([emoji.sublist(2, 5)])
                 .continuedBy(terminalOf([emoji.sublist(3)])),
             terminalOf([emoji.sublist(2)]),
           );
+          final both = [...emoji.skip(3), 0xE2, 0x94, 0x80];
+          expect(
+            terminalOf([both.take(4).toList()]).continuedBy(terminalOf([both])),
+            terminalOf([both]),
+          );
+          final start = terminalOf([
+            [0x80, 0xE2],
+          ]);
+          expect(start.continuedBy(start), start);
+        });
+
+        test('when the first part is only a part of one', () {
+          final emoji = utf8.encode('\u{1F600}');
+          // The later part has the same bytes again.
+          final since = [...utf8.encode(' then \u{1F600}')];
+          for (final (from, to, laterFrom) in [(0, 2, 1), (1, 3, 1)]) {
+            expect(
+              terminalOf([emoji.sublist(from, to)])
+                  .continuedBy(terminalOf([emoji.sublist(laterFrom), since])),
+              terminalOf([emoji.sublist(from), since]),
+              reason: '$from to $to and from $laterFrom',
+            );
+          }
         });
 
         test('when the later part is only the start of one', () {
@@ -3954,13 +3980,14 @@ void registerDomainModelsAcpTimelineTests() {
           // It starts with the same bytes.
           final here = utf8.encode('\u{1F680} on ');
           final later = terminalOf([emoji.sublist(0, 2)]);
-          for (final since in [0, 1, 2]) {
+          for (final since in [0, 1, 2, 3]) {
             final joined = terminalOf([
               [...here, ...emoji.take(since)],
             ]).continuedBy(later);
-            expect(joined.pendingBytes, emoji.sublist(0, 2));
+            final had = math.max(since, 2);
+            expect(joined.pendingBytes, emoji.sublist(0, had));
             expect(
-              joined.continuedBy(terminalOf([emoji.sublist(2)])).output,
+              joined.continuedBy(terminalOf([emoji.sublist(had)])).output,
               '\u{1F680} on \u{1F600}',
               reason: 'after $since bytes of it',
             );
@@ -4111,6 +4138,22 @@ void registerDomainModelsAcpTimelineTests() {
               isTrue,
             ),
           );
+        });
+
+        test('and nothing before output that lost its start', () {
+          // One less than fits, as the cut was inside a character.
+          final later = terminalOf([
+            utf8.encode('\u{1F600}\u{1F600}${'x' * 65535}'),
+          ]);
+          expect(later.output, 'x' * 65535);
+          expect(
+            terminalOf([
+              [0xF0],
+            ]).continuedBy(later),
+            later,
+          );
+          expect(terminalOf([utf8.encode('a')]).continuedBy(later), later);
+          expect(terminalOf([utf8.encode('ax')]).continuedBy(later), later);
         });
 
         test('and shows what is left of one whose start is not here', () {
