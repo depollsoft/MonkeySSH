@@ -148,6 +148,7 @@ class _TransferService extends RemoteFileService {
     required String remotePath,
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
+    bool expectNew = false,
     void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
   }) async {

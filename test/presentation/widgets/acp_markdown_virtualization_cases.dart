@@ -232,6 +232,70 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       },
     );
 
+    test('moves a short fence out of a nearly full segment intact', () {
+      const before = 'A paragraph of prose.\n\n';
+      const block = '```text\none\ntwo\n```';
+      final split = splitAcpMarkdownForVirtualizationIncremental(
+        '$before$block',
+        targetChars: 32,
+      );
+      expect(split.chunks, [before, block]);
+      expect(split.sourceStarts, [0, before.length]);
+      expect(split.fencePartAt(1), isNull);
+    });
+
+    test(
+      'keeps adjacent fences separate and copies without synthetic breaks',
+      () {
+        final line = '🙂 long line ' * 20;
+        final source =
+            'Intro\n  ~~~~md  \r\n  $line\r\n  ~~~\r\n  ~~~~~\r\n'
+            '```dart\n${'x' * 130}\n```\nDone';
+        final split = splitAcpMarkdownForVirtualizationIncremental(
+          source,
+          targetChars: 48,
+        );
+        expect(split.chunks.first, 'Intro\n');
+        expect(split.chunks.last, 'Done');
+        final starts = [
+          for (var i = 0; i < split.chunks.length; i++)
+            if (split.fencePartAt(i)?.first ?? false) i,
+        ];
+        expect(starts, hasLength(2));
+        expect(split.fencePartAt(starts.first)!.fullCode!(), '$line\n~~~');
+        expect(split.fencePartAt(starts.last)!.fullCode!(), 'x' * 130);
+        expect(split.fencePartAt(starts.last - 1)!.last, isTrue);
+        expect(split.fencePartAt(split.chunks.length - 2)!.last, isTrue);
+        expect(split.fencePartAt(0), isNull);
+        expect(split.fencePartAt(split.chunks.length - 1), isNull);
+      },
+    );
+
+    test('a resumed stream keeps one fence and copies the latest text', () {
+      final rows = '| cell | value |\n' * 24;
+      final partial = 'Intro\n```markdown\n$rows';
+      final initial = splitAcpMarkdownForVirtualizationIncremental(
+        partial,
+        targetChars: 64,
+      );
+      expect(initial.safeChunkCount, greaterThan(2));
+      expect(initial.fencePartAt(1)!.fullCode!(), rows.trimRight());
+      final complete = splitAcpMarkdownForVirtualizationIncremental(
+        '${partial}final row\n```\nAfter',
+        previous: initial,
+        targetChars: 64,
+      );
+      final last = complete.chunks.length - 2;
+      for (var index = 1; index <= last; index++) {
+        final part = complete.fencePartAt(index)!;
+        expect(part.sourceStart, 'Intro\n'.length);
+        expect(part.first, index == 1);
+        expect(part.last, index == last);
+      }
+      expect(complete.fencePartAt(1)!.fullCode!(), '${rows}final row');
+      expect(complete.chunks.last, 'After');
+    });
+
     test('splits one giant line without breaking surrogate pairs', () {
       final source = List.filled(10000, '🙂 word').join(' ');
 
