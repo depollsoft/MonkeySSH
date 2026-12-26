@@ -30,18 +30,14 @@ type mcpStdioServerConfig struct {
 // closes. Tool calls run concurrently and respect notifications/cancelled.
 func runMcpStdioServer(in io.Reader, out io.Writer, cfg mcpStdioServerConfig) error {
 	var writeMu sync.Mutex
-	writeErr := func(id json.RawMessage, key string, value any) error {
+	write := func(id json.RawMessage, key string, value any) {
 		data, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, key: value})
 		if err != nil {
-			return err
+			return
 		}
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		_, err = out.Write(append(data, '\n'))
-		return err
-	}
-	write := func(id json.RawMessage, key string, value any) {
-		_ = writeErr(id, key, value)
+		_, _ = out.Write(append(data, '\n'))
 	}
 	fail := func(id json.RawMessage, code int, message string) {
 		write(id, "error", map[string]any{"code": code, "message": message})
@@ -138,6 +134,21 @@ func runMcpStdioServer(in io.Reader, out io.Writer, cfg mcpStdioServerConfig) er
 					wrote := false
 					emitOnce.Do(func() {
 						emitted = true
+						data, err := json.Marshal(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      message.ID,
+							"result": map[string]any{
+								"content": []map[string]any{{"type": "text", "text": text}},
+								"isError": isError,
+							},
+						})
+						if err != nil {
+							return
+						}
+						// Acquire writeMu before checking calls so a request
+						// waiting on a blocked stdout stays cancellable.
+						writeMu.Lock()
+						defer writeMu.Unlock()
 						callsMu.Lock()
 						_, active := calls[key]
 						if active {
@@ -148,10 +159,8 @@ func runMcpStdioServer(in io.Reader, out io.Writer, cfg mcpStdioServerConfig) er
 						if cancelled {
 							return
 						}
-						wrote = writeErr(message.ID, "result", map[string]any{
-							"content": []map[string]any{{"type": "text", "text": text}},
-							"isError": isError,
-						}) == nil
+						_, err = out.Write(append(data, '\n'))
+						wrote = err == nil
 					})
 					return wrote
 				}

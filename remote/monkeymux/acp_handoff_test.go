@@ -1887,4 +1887,73 @@ func TestHandoffMcpCancellationCoordinatesWithDeliveryAck(t *testing.T) {
 		}
 		rig.endParentTurn(id)
 	})
+
+	t.Run("cancellation while waiting for writeMu releases bridge and suppresses response", func(t *testing.T) {
+		child := newHandoffTestAgent(t, "")
+		rig := newHandoffTestRig(t, handoffTestConfig, child)
+
+		inReader, inWriter := io.Pipe()
+		outReader, outWriter := io.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = runHandoffMcpServer(inReader, outWriter, func(
+				ctx context.Context,
+				request handoffCallRequest,
+				emit func(text string, isError bool) bool,
+			) handoffCallOutcome {
+				return callHandoffBridgeWithEmit(ctx, rig.sockPath, handoffTestScope, request, emit)
+			})
+			_ = outWriter.Close()
+		}()
+		t.Cleanup(func() {
+			_ = inWriter.Close()
+			_ = outReader.Close()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("handoff MCP server did not stop")
+			}
+		})
+
+		// First call finishes immediately and blocks in outWriter.Write while
+		// holding writeMu because outReader is unread.
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_agents","arguments":{}}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		// Second call delivers a task result whose emit blocks on writeMu.
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"delegate_task","arguments":{"agent":"codex","task":"x","wait_seconds":30}}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = handoffTestPrompt(t, child)
+		child.turns <- handoffTestTurn{message: "Cancelled while waiting for stdout lock."}
+		// Let the second call reach emit and block on writeMu before cancelling.
+		time.Sleep(50 * time.Millisecond)
+
+		if _, err := io.WriteString(inWriter, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":11}}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		// Closing the bridge socket via ctx cancellation must wake the calling
+		// agent immediately even while outReader is still blocked.
+		id, wake := rig.wake()
+		if !strings.Contains(wake, "Cancelled while waiting for stdout lock.") {
+			t.Fatalf("wake = %q", wake)
+		}
+		rig.endParentTurn(id)
+
+		// Unblock stdout and close stdin: only call 10 may emit a response;
+		// call 11 must stay suppressed now that the fallback wake delivered it.
+		_ = inWriter.Close()
+		var replies []string
+		scanner := bufio.NewScanner(outReader)
+		for scanner.Scan() {
+			replies = append(replies, scanner.Text())
+		}
+		if err := scanner.Err(); err != nil {
+			t.Fatalf("read replies: %v", err)
+		}
+		if len(replies) != 1 || !strings.Contains(replies[0], `"id":10`) {
+			t.Fatalf("replies = %q, want only id 10", replies)
+		}
+	})
 }

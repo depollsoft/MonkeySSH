@@ -698,12 +698,20 @@ func callHandoffBridgeWithEmit(
 		return unreachable
 	}
 	if outcome.Ack {
-		if !stop() || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return unreachable
 		}
-		// Emit the MCP response before acknowledging delivery so cancellation
-		// or a broken stdout pipe can never suppress an already-acked answer.
-		if emit != nil && !emit(outcome.Text, outcome.IsError) {
+		// Emit the MCP response before stopping the context-close hook or
+		// sending handoff_ack. Keeping the hook active during emit lets
+		// cancellation or MCP stdin EOF close conn and release the bridge if
+		// stdout or writeMu is blocked, while emit's atomic cancellation check
+		// prevents a cancelled response from being written afterward.
+		if emit != nil {
+			if !emit(outcome.Text, outcome.IsError) {
+				return unreachable
+			}
+			stop()
+		} else if !stop() || ctx.Err() != nil {
 			return unreachable
 		}
 		_ = conn.SetWriteDeadline(time.Now().Add(handoffAckTimeout))
