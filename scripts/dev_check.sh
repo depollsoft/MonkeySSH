@@ -188,7 +188,7 @@ if [[ "$mode" == "changed" ]]; then
       changed_go=true
       [[ "$f" == *.go ]] && changed_go_files+=("$f")
       case "$f" in
-      *_test.go | *.md) ;;
+      *_test.go | *.md | remote/monkeymux/testdata/* | remote/monkeymux/*/testdata/*) ;;
       *) changed_helper=true ;;
       esac
       ;;
@@ -198,7 +198,7 @@ if [[ "$mode" == "changed" ]]; then
   while IFS= read -r f; do
     case "$f" in
     "") continue ;;
-    *_test.go | *.md) ;;
+    *_test.go | *.md | remote/monkeymux/testdata/* | remote/monkeymux/*/testdata/*) ;;
     *) changed_helper=true ;;
     esac
     changed_go=true

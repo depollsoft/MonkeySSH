@@ -61,6 +61,8 @@ class OnMainTest(unittest.TestCase):
         for args in (
             ['--dir', '..', 'git', 'status'],
             ['git', 'log', str(file)],
+            ['git', 'log', f'{self.repo.parent.as_posix()}/./repo/file.txt'],
+            ['git', 'log', f'{self.repo.parent.as_posix()}/other/../repo/file.txt'],
             ['git', 'log', file.as_posix()],
             ['git', '-C', str(self.repo), 'status'],
         ):
@@ -70,6 +72,9 @@ class OnMainTest(unittest.TestCase):
         path = self.repo.as_posix()
         for place in {path, f'/{path[0].lower()}{path[2:]}' if os.name == 'nt' else path}:
             self.assertEqual(self.on_main(script=f'(cd {place}) && git status').returncode, 2, place)
+        for middle in ('.', 'other/..'):
+            target = f'{self.repo.parent.as_posix()}/{middle}/repo'
+            self.assertEqual(self.on_main(script=f'(cd "{target}") && git status').returncode, 2)
         beside = f'{self.repo}.worktrees/other'
         self.assertEqual(self.on_main(sys.executable, '-c', 'import sys; print(sys.argv[1])', beside).stdout.strip(), beside)
 

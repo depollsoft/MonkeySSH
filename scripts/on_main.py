@@ -26,6 +26,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import shutil
@@ -67,7 +68,22 @@ def names_checkout(word: str, root: Path) -> bool:
     # Git Bash writes C:/x as /c/x.
     places = [path, f'/{path[0]}{path[2:]}'] if root.drive else [path]
     text = word.replace('\\', '/')
-    return any(re.search(re.escape(place) + r'(?![\w.-])', text, re.IGNORECASE) for place in places)
+    # Look inside shell scripts and --option=/path arguments as well. Normalize
+    # one path at a time so that ".." cannot consume part of another argument.
+    candidates = [text]
+    try:
+        candidates += shlex.split(text)
+    except ValueError:
+        pass  # An incomplete quote should not suppress the literal check.
+    for candidate in candidates:
+        for place in places:
+            if re.search(re.escape(place) + r'(?![\w.-])', candidate, re.IGNORECASE):
+                return True
+        for match in re.finditer(r'''(?:[a-zA-Z]:)?/[^'"|;&<>()\r\n]*''', candidate):
+            normalized = posixpath.normpath(match[0])
+            if any(re.match(re.escape(place) + r'(?![\w.-])', normalized, re.IGNORECASE) for place in places):
+                return True
+    return False
 
 
 def main() -> int:
