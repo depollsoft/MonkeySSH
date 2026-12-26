@@ -95,6 +95,18 @@ Be respectful and constructive in all interactions.
    git push origin feature/your-feature-name
    ```
 
+### PR review evidence
+
+Run `/pr-artifacts` to prepare a local report for the current change. Use
+`/pr-artifacts 123 --publish` to prepare, inspect and publish evidence for
+PR #123. The [skill](.agents/skills/pr-artifacts/SKILL.md) explains how to run
+`python3 scripts/pr_artifacts.py` directly and which tools each mode needs.
+
+The report can combine before/after screenshots and pixel differences, a short
+recording and a regression test result. Use synthetic data and keep captures
+out of git. Publishing updates **MonkeySSH verification** in the PR's Artifacts
+tab and checks that the PR still points to the tested commit.
+
 ### Store Screenshots and Demo Videos
 
 Regenerated store media (screenshots, App Previews, demo videos) is **not
