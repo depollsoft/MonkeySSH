@@ -146,7 +146,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Comment on PR
-        uses: marocchino/sticky-pull-request-comment@v3.0.5
+        uses: marocchino/sticky-pull-request-comment@v4.0.2
         with:
           header: preview-build
           recreate: true
@@ -290,7 +290,7 @@ jobs:
             core.setOutput('android-link', androidLink);
 
       - name: Comment on PR
-        uses: marocchino/sticky-pull-request-comment@v3.0.5
+        uses: marocchino/sticky-pull-request-comment@v4.0.2
         with:
           header: preview-build
           recreate: true

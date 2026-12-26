@@ -170,7 +170,7 @@ jobs:
             core.setOutput('run-url', runUrl);
 
       - name: Comment iOS status on PR
-        uses: marocchino/sticky-pull-request-comment@v3.0.5
+        uses: marocchino/sticky-pull-request-comment@v4.0.2
         with:
           header: preview-build-ios
           number: ${{ github.event.pull_request.number }}

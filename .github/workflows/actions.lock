@@ -11,8 +11,8 @@ workflows:
         - 'actions/setup-go@v7.1.0'
         - 'actions/setup-java@v6.3.0'
         - 'actions/upload-artifact@v7.0.2'
-        - 'gradle/actions@v6.4.1'
-        - 'ruby/setup-ruby@v1.345.0'
+        - 'gradle/actions@v6.5.0'
+        - 'ruby/setup-ruby@v1.349.0'
         - 'subosito/flutter-action@v2.23.0'
     '.github/workflows/ci.yml':
         - 'actions/cache@v6.1.0'
@@ -20,15 +20,16 @@ workflows:
         - 'actions/download-artifact@v8.0.2'
         - 'actions/setup-go@v7.1.0'
         - 'actions/setup-java@v6.3.0'
-        - 'actions/setup-node@v7.1.0'
+        - 'actions/setup-node@v7.2.0'
         - 'actions/upload-artifact@v7.0.2'
-        - 'gradle/actions@v6.4.1'
-        - 'ruby/setup-ruby@v1.345.0'
+        - 'gradle/actions@v6.5.0'
+        - 'ruby/setup-ruby@v1.349.0'
         - 'subosito/flutter-action@v2.23.0'
+        - 'subosito/flutter-action@v2.24.0'
     '.github/workflows/deploy-functions.yml':
         - 'actions/checkout@v7.0.1'
-        - 'actions/setup-node@v7.1.0'
-        - 'google-github-actions/auth@v3.0.0'
+        - 'actions/setup-node@v7.2.0'
+        - 'google-github-actions/auth@v3.1.0'
     '.github/workflows/deploy-private.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/github-script@v9.0.0'
@@ -40,7 +41,7 @@ workflows:
         - 'actions/download-artifact@v8.0.2'
         - 'actions/setup-go@v7.1.0'
         - 'actions/upload-artifact@v7.0.2'
-        - 'ruby/setup-ruby@v1.345.0'
+        - 'ruby/setup-ruby@v1.349.0'
     '.github/workflows/preview-deploy-command.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/github-script@v9.0.0'
@@ -52,31 +53,31 @@ workflows:
         - 'actions/download-artifact@v8.0.2'
         - 'actions/github-script@v9.0.0'
         - 'actions/setup-java@v6.3.0'
-        - 'ruby/setup-ruby@v1.345.0'
+        - 'ruby/setup-ruby@v1.349.0'
     '.github/workflows/preview-ios.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/github-script@v9.0.0'
-        - 'marocchino/sticky-pull-request-comment@v3.0.5'
+        - 'marocchino/sticky-pull-request-comment@v4.0.2'
     '.github/workflows/preview.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/github-script@v9.0.0'
-        - 'marocchino/sticky-pull-request-comment@v3.0.5'
+        - 'marocchino/sticky-pull-request-comment@v4.0.2'
     '.github/workflows/publish-store-assets.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
     '.github/workflows/regenerate-ios-profiles.yml':
         - 'actions/checkout@v7.0.1'
-        - 'ruby/setup-ruby@v1.345.0'
+        - 'ruby/setup-ruby@v1.349.0'
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
-        - 'ruby/setup-ruby@v1.345.0'
-        - 'softprops/action-gh-release@v3.0.4'
+        - 'ruby/setup-ruby@v1.349.0'
+        - 'softprops/action-gh-release@v3.1.0'
     '.github/workflows/security.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
-        - 'github/codeql-action@v4.39.5'
-        - 'google/osv-scanner-action@v2.7.1'
+        - 'github/codeql-action@v4.39.7'
+        - 'google/osv-scanner-action@v2.8.1'
     '.github/workflows/sign-windows-monkeymux.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
@@ -84,13 +85,13 @@ workflows:
         - 'actions/setup-go@v7.1.0'
         - 'actions/upload-artifact@v7.0.2'
         - 'azure/artifact-signing-action@v2.0.0'
-        - 'azure/login@v3.1.0'
+        - 'azure/login@v3.1.1'
     '.github/workflows/sync-metadata.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/github-script@v9.0.0'
         - 'actions/upload-artifact@v7.0.2'
-        - 'ruby/setup-ruby@v1.345.0'
+        - 'ruby/setup-ruby@v1.349.0'
 dependencies:
     'actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7':
         ref: 'v5.0.4'
@@ -132,9 +133,9 @@ dependencies:
         commit: 'sha1-d1374f8ac74474200d16ef8ecee22c7ae7a51880'
         owner_id: 44036562
         repo_id: 196057608
-    'actions/setup-node@v7.1.0':
-        ref: 'v7.1.0'
-        commit: 'sha1-949feb2413d6458794dcd2491c4babbbce0c15c1'
+    'actions/setup-node@v7.2.0':
+        ref: 'v7.2.0'
+        commit: 'sha1-8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce'
         owner_id: 44036562
         repo_id: 189476904
     'actions/upload-artifact@v7.0.2':
@@ -149,49 +150,56 @@ dependencies:
         repo_id: 771200572
         uses:
             - 'actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7'
-    'azure/login@v3.1.0':
-        ref: 'v3.1.0'
-        commit: 'sha1-a641126d1b8aa4d1fa005f4f92df94a3a4c4c906'
+    'azure/login@v3.1.1':
+        ref: 'v3.1.1'
+        commit: 'sha1-dd104cccd42cbd608de2c6d3d0c5822097a29b4e'
         owner_id: 6844498
         repo_id: 210798615
-    'github/codeql-action@v4.39.5':
-        ref: 'v4.39.5'
-        commit: 'sha1-915412ff23e8b7659517e607487dbeae018f2934'
+    'github/codeql-action@v4.39.7':
+        ref: 'v4.39.7'
+        commit: 'sha1-536ab0cf61cdc964bbc218ac93b5274e7c297b2c'
         owner_id: 9919
         repo_id: 259445878
-    'google-github-actions/auth@v3.0.0':
-        ref: 'v3.0.0'
-        commit: 'sha1-7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'
+    'google-github-actions/auth@v3.1.0':
+        ref: 'v3.1.0'
+        commit: 'sha1-9f7340860df7cdfaba9f643d21e26ff0024a5e77'
         owner_id: 71461757
         repo_id: 407242578
-    'google/osv-scanner-action@v2.7.1':
-        ref: 'v2.7.1'
-        commit: 'sha1-32d3cd482bdadfb38b186c0ad1b031902d55d932'
+    'google/osv-scanner-action@v2.8.1':
+        ref: 'v2.8.1'
+        commit: 'sha1-b063649de1d90608953d3544d68935524358a428'
         owner_id: 1342004
         repo_id: 736073144
-    'gradle/actions@v6.4.1':
-        ref: 'v6.4.1'
-        commit: 'sha1-8da46b539cd8fe6ab27ca75128919a18d757604c'
+    'gradle/actions@v6.5.0':
+        ref: 'v6.5.0'
+        commit: 'sha1-e8fca55a592a1b6a1217db26eec54c8faaf5aceb'
         owner_id: 124156
         repo_id: 743626948
-    'marocchino/sticky-pull-request-comment@v3.0.5':
-        ref: 'v3.0.5'
-        commit: 'sha1-5770ad5eb8f42dd2c4f34da00c94c5381e49af88'
+    'marocchino/sticky-pull-request-comment@v4.0.2':
+        ref: 'v4.0.2'
+        commit: 'sha1-c3e6139e1aa911ef0265c0fbefdcf036f68acdfe'
         owner_id: 128431
         repo_id: 223043916
-    'ruby/setup-ruby@v1.345.0':
-        ref: 'v1.345.0'
-        commit: 'sha1-145243922b4465b78e04dd66294782c7de45901f'
+    'ruby/setup-ruby@v1.349.0':
+        ref: 'v1.349.0'
+        commit: 'sha1-d04e0ade5751d863a3a446549819cebffb0a6973'
         owner_id: 210414
         repo_id: 231208785
-    'softprops/action-gh-release@v3.0.4':
-        ref: 'v3.0.4'
-        commit: 'sha1-8a0cd651e5b2365bd640854a3fa5dfc70e4875f3'
+    'softprops/action-gh-release@v3.1.0':
+        ref: 'v3.1.0'
+        commit: 'sha1-b8fc24e13ab96efed5a0dd7ec0e96411a26065e3'
         owner_id: 2242
         repo_id: 204253808
     'subosito/flutter-action@v2.23.0':
         ref: 'v2.23.0'
         commit: 'sha1-1a449444c387b1966244ae4d4f8c696479add0b2'
+        owner_id: 73028
+        repo_id: 202116560
+        uses:
+            - 'actions/cache@v5'
+    'subosito/flutter-action@v2.24.0':
+        ref: 'v2.24.0'
+        commit: 'sha1-65e5822761c45b7f5db6a348c78e39e77e3ff2dc'
         owner_id: 73028
         repo_id: 202116560
         uses:
