@@ -39,6 +39,10 @@ String? encodeHostProjects(List<HostProject> projects) => projects.isEmpty
           {'name': project.name, 'directory': project.directory},
       ]);
 
+/// Normalizes imported and locally stored lists to the same portable form.
+String? canonicalHostProjects(String? data) =>
+    encodeHostProjects(decodeHostProjects(data));
+
 /// Reads saved projects, ignoring malformed or duplicate entries.
 List<HostProject> decodeHostProjects(String? data) {
   if (data == null) return const [];
@@ -72,24 +76,28 @@ extension HostProjects on Host {
   RemoteMuxBackend? get projectBackend =>
       RemoteMuxBackendPresentation.fromStorageValue(remoteMuxBackend);
 
+  /// Projects are available on plain hosts and explicit mux sessions.
+  /// Adding one must never replace a command, snippet or legacy auto mode.
+  bool get supportsProjects {
+    if (autoConnectSnippetId != null ||
+        (autoConnectCommand?.trim().isNotEmpty ?? false)) {
+      return false;
+    }
+    if (tmuxSessionName?.trim().isNotEmpty != true) {
+      return remoteMuxBackend == null;
+    }
+    return projectBackend == RemoteMuxBackend.monkeyMux ||
+        projectBackend == RemoteMuxBackend.tmux;
+  }
+
   /// Plain SSH opens the first saved project by default. Multiplexers retain
   /// their original primary workspace, even when its directory is unset.
   List<HostProject> get projects {
-    if (projectDirectories == null ||
-        autoConnectSnippetId != null ||
-        (autoConnectCommand?.trim().isNotEmpty ?? false)) {
-      return const [];
-    }
+    if (projectDirectories == null || !supportsProjects) return const [];
     final primary = tmuxSessionName?.trim();
     final backend = projectBackend;
     final entries = decodeHostProjects(projectDirectories);
-    if (primary == null || primary.isEmpty) {
-      return remoteMuxBackend == null ? entries : const [];
-    }
-    if (backend != RemoteMuxBackend.monkeyMux &&
-        backend != RemoteMuxBackend.tmux) {
-      return const [];
-    }
+    if (primary == null || primary.isEmpty) return entries;
     final additional = entries.where(
       (entry) =>
           entry.name != primary &&

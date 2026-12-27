@@ -912,11 +912,9 @@ class SecureTransferService {
     tmuxSessionName: Value(_optionalString(item['tmuxSessionName'])),
     tmuxWorkingDirectory: Value(_optionalString(item['tmuxWorkingDirectory'])),
     projectDirectories: Value(
-      encodeHostProjects(
-        decodeHostProjects(
-          _optionalString(
-            item['projectDirectories'] ?? item['monkeyMuxProjects'],
-          ),
+      canonicalHostProjects(
+        _optionalString(
+          item['projectDirectories'] ?? item['monkeyMuxProjects'],
         ),
       ),
     ),
