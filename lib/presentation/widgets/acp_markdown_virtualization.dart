@@ -535,10 +535,11 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   var consumed = startOffset;
   int? currentStart;
 
-  // Even a divider wider than the render budget can end the table on
-  // the line above. Do not commit that line until the divider is complete.
+  // The final, incomplete line can become a divider or stop being one.
+  // Even a flush *before* the preceding row can depend on that choice,
+  // so the checkpoint must be strictly earlier than the row's start.
   final lastBreak = normalizedSource.lastIndexOf('\n');
-  final lastCompletePair = lastBreak < 1
+  final lastCompleteLineStart = lastBreak < 1
       ? 0
       : normalizedSource.lastIndexOf('\n', lastBreak - 1) + 1;
   var safeChunkCount = prefixChunks.length;
@@ -584,7 +585,7 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     if (recordCheckpoint &&
         !hasDataImage &&
         consumed > 0 &&
-        consumed <= lastCompletePair &&
+        consumed < lastCompleteLineStart &&
         consumed + targetChars <= normalizedSource.length &&
         normalizedSource.codeUnitAt(consumed - 1) == 0x0A) {
       safeChunkCount = chunks.length;

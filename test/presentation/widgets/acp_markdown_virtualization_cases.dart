@@ -275,6 +275,29 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       }
     });
 
+    test('invalidating an unfinished divider restores the previous table', () {
+      const header = 'A | B\n--- | ---\n';
+      const budget = 64;
+      final prefix = '$header${'| a | b |\n' * 8}x|y\n|${'-' * 70}|---';
+      final before = splitAcpMarkdownForVirtualizationIncremental(
+        prefix,
+        targetChars: budget,
+      );
+      final text = '${prefix}z\n${'| x | y |\n' * 20}';
+      final split = splitAcpMarkdownForVirtualizationIncremental(
+        text,
+        targetChars: budget,
+        previous: before,
+      );
+      final fresh = splitAcpMarkdownForVirtualizationIncremental(
+        text,
+        targetChars: budget,
+      );
+      expect(fresh.chunks.last, startsWith(header));
+      expect(split.chunks, fresh.chunks);
+      expect(split.sourceStarts, fresh.sourceStarts);
+    });
+
     test('a growing divider can still change the preceding row', () {
       final prefix =
           'A | B\n--- | ---\n${'abc | xyz\n' * 12}next | heading\n|${'-' * 63}';
