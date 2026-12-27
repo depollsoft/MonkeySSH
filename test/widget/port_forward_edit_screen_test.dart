@@ -471,6 +471,67 @@ void main() {
     },
   );
 
+  testWidgets('saves both hosts without stray spaces', (tester) async {
+    final portForwardRepository = _MockPortForwardRepository();
+    when(() => portForwardRepository.getById(12)).thenAnswer((_) async => null);
+    when(() => portForwardRepository.insert(any())).thenAnswer((_) async => 12);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          portForwardRepositoryProvider.overrideWithValue(
+            portForwardRepository,
+          ),
+          activeSessionsProvider.overrideWith(
+            () => TestActiveSessionsNotifier(
+              _RecordingSshSession(
+                connectionId: 7,
+                hostId: 99,
+                client: MockSshClient(),
+              ),
+            ),
+          ),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showHostPortForwardEditorSheet(
+                  context: context,
+                  hostId: 10,
+                ),
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    final fields = find.byType(TextFormField);
+    await tester.enterText(fields.at(0), 'Database');
+    await tester.enterText(fields.at(1), 'localhost ');
+    await tester.enterText(fields.at(2), '5432');
+    await tester.enterText(fields.at(3), '  ');
+    await tester.enterText(fields.at(4), '5432');
+    final saveButton = find.widgetWithText(FilledButton, 'Add');
+    await tester.ensureVisible(saveButton);
+    await tester.tap(saveButton);
+    await tester.pumpAndSettle();
+    expect(find.text('Required'), findsOneWidget);
+    verifyNever(() => portForwardRepository.insert(any()));
+
+    await tester.enterText(fields.at(3), ' db.internal ');
+    await tester.ensureVisible(saveButton);
+    await tester.tap(saveButton);
+    await tester.pumpAndSettle();
+    final saved =
+        verify(() => portForwardRepository.insert(captureAny())).captured.single
+            as PortForwardsCompanion;
+    expect(saved.localHost.value, 'localhost');
+    expect(saved.remoteHost.value, 'db.internal');
+  });
+
   testWidgets('host sheet keeps its defaults and cancels without saving', (
     tester,
   ) async {

@@ -81,6 +81,7 @@ void registerAppPushNativeConfigTests() {
           'NotificationServiceExtension/NotificationServiceExtension.entitlements';
       var checked = 0;
       var extensionChecked = 0;
+      var activityChecked = 0;
       var shares = 0;
       for (final match in configurations) {
         final entitlements = RegExp('CODE_SIGN_ENTITLEMENTS = ([^;]+);')
@@ -88,7 +89,22 @@ void registerAppPushNativeConfigTests() {
             ?.group(1);
         if (entitlements == null) continue;
         if (entitlements == extensionEntitlements) {
-          extensionChecked++;
+          final settings = match.group(2)!;
+          if (settings.contains(
+            'PRODUCT_NAME = ConnectionStatusLiveActivityExtension;',
+          )) {
+            activityChecked++;
+          } else {
+            expect(
+              settings,
+              contains('PRODUCT_NAME = NotificationServiceExtension;'),
+            );
+            extensionChecked++;
+          }
+          final app = RegExp('MONKEYSSH_APP_BUNDLE_ID = ([^;]+);')
+              .firstMatch(settings)!
+              .group(1);
+          expect(settings, contains('PRODUCT_BUNDLE_IDENTIFIER = $app.'));
           continue;
         }
         if (entitlements == 'ShareExtension/ShareExtension.entitlements') {
@@ -107,6 +123,7 @@ void registerAppPushNativeConfigTests() {
       }
       expect(checked, 9);
       expect(extensionChecked, 9);
+      expect(activityChecked, 9);
       expect(shares, 9);
     });
 
@@ -139,7 +156,7 @@ void registerAppPushNativeConfigTests() {
       }
     });
 
-    test('the app shares one keychain group with its notification service', () {
+    test('both push extensions share only the push keychain group', () {
       const pushGroup =
           r'$(AppIdentifierPrefix)$(MONKEYSSH_APP_BUNDLE_ID).push';
       List<String> groups(String path) {
@@ -175,6 +192,7 @@ void registerAppPushNativeConfigTests() {
       for (final path in [
         'ios/Runner/Info.plist',
         'ios/NotificationServiceExtension/Info.plist',
+        'ios/ConnectionStatusLiveActivityExtension/Info.plist',
       ]) {
         expect(
           read(path),

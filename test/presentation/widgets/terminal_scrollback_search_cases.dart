@@ -304,7 +304,9 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
         // Each retried search would report again.
         var updates = 0;
         search.addListener(() => updates++);
-        await Future<void>.delayed(const Duration(milliseconds: 700));
+        // The writer keeps going, so a retry is scheduled or running by now.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(search.isBusy, isFalse);
         writer.cancel();
 
         expect(search.status, TerminalSearchStatus.tooSlow);
@@ -334,7 +336,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
           // Both screens' text would match at once, so only a rerun of the
           // pattern could find anything.
           terminal.write('\x1b[?1049h\x1b[Haaa');
-          await Future<void>.delayed(const Duration(milliseconds: 400));
+          await _settle(search);
           expect(search.status, TerminalSearchStatus.tooSlow);
           expect(search.matchCount, 0);
           expect(search.searchesAlternateScreen, isTrue);
@@ -343,7 +345,7 @@ void registerPresentationWidgetsTerminalScrollbackSearchTests() {
           search.terminal = Terminal()
             ..resize(80, 10)
             ..write('aaa');
-          await Future<void>.delayed(const Duration(milliseconds: 400));
+          await _settle(search);
           expect(search.status, TerminalSearchStatus.tooSlow);
           expect(search.matchCount, 0);
           expect(search.searchesAlternateScreen, isFalse);

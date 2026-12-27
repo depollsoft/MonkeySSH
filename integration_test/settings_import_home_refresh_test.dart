@@ -152,7 +152,7 @@ void main() {
         if (testCase.checkConnections) {
           await tester.tap(find.text('Connections').first);
           await tester.pumpAndSettle();
-          expect(find.text('No active connections'), findsOneWidget);
+          expect(find.text('no active sessions'), findsOneWidget);
         }
       },
     );

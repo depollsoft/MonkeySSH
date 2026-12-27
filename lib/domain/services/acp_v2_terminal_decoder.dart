@@ -17,6 +17,18 @@ final class AcpV2TerminalDecoder {
     _resetSink();
   }
 
+  /// How many bytes of a character can follow its first.
+  static const maxStrayBytes = 3;
+
+  /// How many bytes a character of several has that starts with [firstByte], or
+  /// 0 when none does.
+  static int characterLength(int firstByte) => switch (firstByte) {
+    >= 0xC2 && < 0xE0 => 2,
+    >= 0xE0 && < 0xF0 => 3,
+    >= 0xF0 && < 0xF5 => 4,
+    _ => 0,
+  };
+
   /// Maximum UTF-16 code units retained in [output].
   final int maxChars;
 
@@ -25,6 +37,9 @@ final class AcpV2TerminalDecoder {
   bool _truncated = false;
   // The last bytes fed to [_byteSink], enough to hold an unfinished character.
   List<int> _lastBytes = const <int>[];
+  List<int> _strayBytes = const <int>[];
+  // Whether anything but [_strayBytes] has come.
+  bool _begun = false;
 
   /// Current bounded decoded output (never logged).
   String get output => _output;
@@ -36,13 +51,7 @@ final class AcpV2TerminalDecoder {
   List<int> get pendingBytes {
     for (var start = 0; start < _lastBytes.length; start++) {
       final bytes = _lastBytes.sublist(start);
-      final length = switch (bytes.first) {
-        >= 0xC2 && < 0xE0 => 2,
-        >= 0xE0 && < 0xF0 => 3,
-        >= 0xF0 && < 0xF5 => 4,
-        _ => 0,
-      };
-      if (bytes.length >= length) continue;
+      if (bytes.length >= characterLength(bytes.first)) continue;
       // Bytes that cannot start a character were decoded as an error already.
       var decoded = false;
       const Utf8Decoder(allowMalformed: true)
@@ -53,7 +62,21 @@ final class AcpV2TerminalDecoder {
     return const <int>[];
   }
 
-  void _addBytes(List<int> bytes) {
+  /// The bytes at the start that go on with a character from before it, when
+  /// [output] still has its start. Each of them reads as U+FFFD there.
+  List<int> get strayBytes => _truncated ? const <int>[] : _strayBytes;
+
+  /// Goes on with [bytes].
+  void addBytes(List<int> bytes) {
+    if (!_begun) {
+      final stray = bytes
+          .takeWhile((byte) => byte & 0xC0 == 0x80)
+          .take(maxStrayBytes - _strayBytes.length)
+          .toList();
+      _strayBytes = List.unmodifiable([..._strayBytes, ...stray]);
+      _begun =
+          stray.length < bytes.length || _strayBytes.length == maxStrayBytes;
+    }
     _byteSink.add(bytes);
     final last = bytes.length < 3 ? [..._lastBytes, ...bytes] : bytes;
     _lastBytes = last.sublist(last.length > 3 ? last.length - 3 : 0);
@@ -68,7 +91,7 @@ final class AcpV2TerminalDecoder {
     if (base64Data.isEmpty) return;
     final bytes = _decodeBase64Safe(base64Data);
     if (bytes == null || bytes.isEmpty) return;
-    _addBytes(bytes);
+    addBytes(bytes);
   }
 
   /// Replaces all accumulated output with a full base64 snapshot from
@@ -90,22 +113,29 @@ final class AcpV2TerminalDecoder {
     _resetSink();
   }
 
-  /// Goes on from the [output] and [pendingBytes] of an earlier decoder.
+  /// Goes on from the [output], [strayBytes] and [pendingBytes] of an earlier
+  /// decoder.
   void restore(
     String output, {
     required bool truncated,
+    List<int> strayBytes = const <int>[],
     List<int> pendingBytes = const <int>[],
   }) {
     reset();
+    _strayBytes = strayBytes;
+    _begun =
+        output.length > strayBytes.length || strayBytes.length == maxStrayBytes;
     _appendDecoded(output);
     _truncated = _truncated || truncated;
-    if (pendingBytes.isNotEmpty) _addBytes(pendingBytes);
+    if (pendingBytes.isNotEmpty) addBytes(pendingBytes);
   }
 
   /// Clears all retained output and resets UTF-8 decoder state.
   void reset() {
     _output = '';
     _truncated = false;
+    _strayBytes = const <int>[];
+    _begun = false;
     _resetSink();
   }
 

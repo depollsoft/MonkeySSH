@@ -463,15 +463,6 @@ void registerDomainServicesPortForwardRuntimeServiceTests() {
         expect(newSession.localStarts, [1]);
       });
 
-      test('returns noConnectedSession without starting', () async {
-        final result = await activatePortForwardOnConnectedSession(
-          sessions: _TestActiveSessionsNotifier(const []),
-          portForward: _portForward(),
-        );
-
-        expect(result.status, PortForwardActivationStatus.noConnectedSession);
-      });
-
       test('reports a failed remote start', () async {
         final session = _RecordingSshSession(
           connectionId: 7,

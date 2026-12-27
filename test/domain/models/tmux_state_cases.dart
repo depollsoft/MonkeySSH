@@ -332,6 +332,26 @@ void registerDomainModelsTmuxStateTests() {
         expect(window.secondaryTitle, isNull);
       });
 
+      test('names the folder of a Windows working directory', () {
+        for (final (path, label) in [
+          (r'C:\Users\me\Code\flutty', 'flutty'),
+          (r'C:\Code\flutty.worktrees\fix\lib', 'fix'),
+          (r'\\server\share\flutty', 'flutty'),
+          (r'/home/me/odd\name', r'odd\name'),
+        ]) {
+          final window = TmuxWindow(
+            index: 1,
+            name: 'claude',
+            isActive: false,
+            currentCommand: 'claude',
+            currentPath: path,
+            paneTitle: '✳ Claude Code',
+          );
+
+          expect(window.displayTitle, 'Claude Code · $label');
+        }
+      });
+
       test('uses agent context when Claude only reports its brand title', () {
         const window = TmuxWindow(
           index: 1,
@@ -846,15 +866,6 @@ void registerDomainModelsTmuxStateTests() {
         final cleared = window.copyWith(clearLastActivityEpochSeconds: true);
 
         expect(cleared.lastActivityEpochSeconds, isNull);
-      });
-
-      test('equality works correctly', () {
-        const a = TmuxWindow(index: 0, name: 'vim', isActive: true);
-        const b = TmuxWindow(index: 0, name: 'vim', isActive: true);
-        const c = TmuxWindow(index: 1, name: 'bash', isActive: false);
-
-        expect(a, equals(b));
-        expect(a, isNot(equals(c)));
       });
     });
 

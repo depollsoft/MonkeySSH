@@ -43,6 +43,15 @@ enum AgentPackageRegistry {
   pipx,
 }
 
+/// Interpreter the vendor documents for its POSIX installer.
+enum AgentInstallerShell {
+  /// POSIX shell.
+  sh,
+
+  /// Bash.
+  bash,
+}
+
 /// Static metadata for a supported coding-agent CLI or ACP adapter.
 class AgentRuntimeDefinition {
   /// Creates runtime metadata.
@@ -58,7 +67,9 @@ class AgentRuntimeDefinition {
     this.packageExtras = const [],
     this.homebrewFormula,
     this.posixInstallerUrl,
+    this.posixInstallerShell = AgentInstallerShell.bash,
     this.windowsInstallerUrl,
+    this.wingetId,
     this.installerEnvironment = const {},
     this.installerPicksBinFromPath = false,
     this.selfUpdateArguments = const [],
@@ -121,11 +132,17 @@ class AgentRuntimeDefinition {
   /// Homebrew formula used when an existing installation resolves to Homebrew.
   final String? homebrewFormula;
 
-  /// Official bootstrap script for macOS and Linux hosts (run with Bash).
+  /// Official bootstrap script for macOS and Linux hosts.
   final String? posixInstallerUrl;
+
+  /// Shell to run [posixInstallerUrl] with.
+  final AgentInstallerShell posixInstallerShell;
 
   /// Official PowerShell bootstrap script for native Windows hosts.
   final String? windowsInstallerUrl;
+
+  /// WinGet package for new Windows installations without a PowerShell script.
+  final String? wingetId;
 
   /// Environment applied to the official installer (for example to skip
   /// interactive onboarding, which an SSH exec channel cannot answer).
@@ -250,7 +267,8 @@ class AgentRuntimeDefinition {
       !deprecated &&
       ((registry != null && packageName != null) ||
           posixInstallerUrl != null ||
-          windowsInstallerUrl != null);
+          windowsInstallerUrl != null ||
+          wingetId != null);
 }
 
 /// Probe result for one runtime on the active remote host.

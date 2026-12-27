@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:markdown/markdown.dart' as md;
 
 import 'acp_markdown_data_images.dart';
@@ -164,6 +166,29 @@ String _promptPreviewText(md.Node node) {
   return node.children?.map(_promptPreviewText).join(separator) ?? '';
 }
 
+/// One independently laid out piece of a fenced code block. Only the first
+/// piece shows the copy action. Resolve the complete code only on that tap.
+typedef AcpMarkdownFencePart = ({
+  int sourceStart,
+  Object sourceVersion,
+  bool first,
+  bool last,
+  String Function()? fullCode,
+});
+
+// A tag such as <span> can open a raw block but cannot interrupt a
+// paragraph. Remember where the surrounding block can have started even
+// when the tag is the first line after an incremental checkpoint.
+typedef _HtmlContext = ({
+  AcpHtmlBlock? active,
+  int blockStart,
+  int? indentStart,
+  bool afterInline,
+});
+
+_HtmlContext _htmlBoundary(int offset) =>
+    (active: null, blockStart: offset, indentStart: null, afterInline: false);
+
 /// Cached segmentation result that supports O(tail) incremental updates when
 /// text is appended to a streaming Markdown message.
 final class AcpMarkdownVirtualSplitState {
@@ -177,10 +202,16 @@ final class AcpMarkdownVirtualSplitState {
     required this.safeResumeOffset,
     required String? safeFenceMarker,
     required String? safeFenceOpening,
-    required bool safeReopenFence,
-  }) : _safeFenceMarker = safeFenceMarker,
+    required String? safeTableHeader,
+    required _HtmlContext safeHtmlBlock,
+    required Map<int, int> continuations,
+    required Object sourceVersion,
+  }) : _sourceVersion = sourceVersion,
+       _safeFenceMarker = safeFenceMarker,
        _safeFenceOpening = safeFenceOpening,
-       _safeReopenFence = safeReopenFence;
+       _safeTableHeader = safeTableHeader,
+       _safeHtmlBlock = safeHtmlBlock,
+       _continuations = continuations;
 
   /// Original unnormalized Markdown source used to produce [chunks].
   final String rawSource;
@@ -203,9 +234,67 @@ final class AcpMarkdownVirtualSplitState {
   /// Character offset in [rawSource] where segment [safeChunkCount] begins.
   final int safeResumeOffset;
 
+  // Keep measurements through appends. Replacing text can remove the widest
+  // line even when the entry ID and fence offset do not change.
+  final Object _sourceVersion;
   final String? _safeFenceMarker;
   final String? _safeFenceOpening;
-  final bool _safeReopenFence;
+  final String? _safeTableHeader;
+  final _HtmlContext _safeHtmlBlock;
+
+  // Index of each synthetic reopening -> index of its real opening fence.
+  final Map<int, int> _continuations;
+
+  /// The shared fence at [index], or null for ordinary Markdown segments.
+  AcpMarkdownFencePart? fencePartAt(int index) {
+    final first = _continuations[index] ?? index;
+    final last = !_continuations.containsKey(index + 1);
+    if (first == index && last) return null;
+    return (
+      sourceStart: sourceStarts[first],
+      sourceVersion: _sourceVersion,
+      first: first == index,
+      last: last,
+      fullCode: first == index ? () => _fullCode(first) : null,
+    );
+  }
+
+  String _fullCode(int first) {
+    var after = first + 1;
+    while (_continuations[after] == first) {
+      after++;
+    }
+    // Parse just the original fence, so a split within a line never inserts
+    // a newline and indented fences copy exactly as an unsplit block would.
+    final source = normalizeAcpMarkdownDataImages(rawSource);
+    final fence = source.substring(
+      sourceStarts[first],
+      after < sourceStarts.length ? sourceStarts[after] : null,
+    );
+    return _fenceCode(fence);
+  }
+}
+
+String _fenceCode(String fence) {
+  final text = md.Document(encodeHtml: false).parse(fence).first.textContent;
+  return text.endsWith('\n') ? text.substring(0, text.length - 1) : text;
+}
+
+/// Finds the open fence being scrolled in the last, still unsplit segment.
+/// Only called on scroll start, with the last segment's source offset.
+int? acpOpenFenceStart(String segment, int offset) {
+  String? marker;
+  var start = offset;
+  var opening = start;
+  while (start < segment.length) {
+    final end = segment.indexOf('\n', start);
+    final line = segment.substring(start, end < 0 ? null : end);
+    if (marker == null) opening = start;
+    marker = acpMarkdownFenceAfterLine(line, marker);
+    if (end < 0) break;
+    start = end + 1;
+  }
+  return marker == null ? null : opening;
 }
 
 /// Splits a large Markdown document into independently renderable segments.
@@ -218,7 +307,7 @@ final class AcpMarkdownVirtualSplitState {
 ///
 /// When [sourceStarts] is given, it receives, for each segment, the offset in
 /// [normalizeAcpMarkdownDataImages]`(source)` where the segment's own text
-/// begins, ignoring the fence lines added to keep segments valid.
+/// begins, ignoring synthetic fence delimiters and repeated table headers.
 List<String> splitAcpMarkdownForVirtualization(
   String source, {
   int targetChars = kAcpMarkdownVirtualChunkChars,
@@ -258,14 +347,17 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
           previous.rawSource.length >= dataImageMarker.length - 1
       ? previous.rawSource.length - (dataImageMarker.length - 1)
       : 0;
-  final canResume =
+  final appending =
       previous != null &&
       previous.targetChars == targetChars &&
+      source.length >= previous.rawSource.length &&
+      source.startsWith(previous.rawSource);
+  final sourceVersion = appending ? previous._sourceVersion : Object();
+  final canResume =
+      appending &&
       !previous.hasDataImage &&
       previous.safeChunkCount > 0 &&
       previous.safeResumeOffset > 0 &&
-      source.length >= previous.rawSource.length &&
-      source.startsWith(previous.rawSource) &&
       source.indexOf(dataImageMarker, markerOverlapStart) < 0;
 
   if (!canResume) {
@@ -284,7 +376,10 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
         safeResumeOffset: 0,
         safeFenceMarker: null,
         safeFenceOpening: null,
-        safeReopenFence: false,
+        safeTableHeader: null,
+        safeHtmlBlock: _htmlBoundary(0),
+        sourceVersion: sourceVersion,
+        continuations: const {},
       );
     }
     return _splitMarkdownFromOffset(
@@ -297,7 +392,10 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
       startOffset: 0,
       initialFenceMarker: null,
       initialFenceOpening: null,
-      reopenInitialFence: false,
+      initialTableHeader: null,
+      initialHtmlBlock: _htmlBoundary(0),
+      sourceVersion: sourceVersion,
+      continuations: {},
     );
   }
 
@@ -316,12 +414,105 @@ AcpMarkdownVirtualSplitState splitAcpMarkdownForVirtualizationIncremental(
     startOffset: previous.safeResumeOffset,
     initialFenceMarker: previous._safeFenceMarker,
     initialFenceOpening: previous._safeFenceOpening,
-    reopenInitialFence: previous._safeReopenFence,
+    initialTableHeader: previous._safeTableHeader,
+    initialHtmlBlock: previous._safeHtmlBlock,
+    sourceVersion: sourceVersion,
+    continuations: {
+      for (final entry in previous._continuations.entries)
+        if (entry.key <= previous.safeChunkCount) entry.key: entry.value,
+    },
   );
+}
+
+/// Look ahead as the Markdown table syntax does. Even a heading whose
+/// column count is wrong ends the preceding table when a divider follows.
+String? _tableDividerAfter(String source, int next) {
+  if (next >= source.length) return null;
+  final end = source.indexOf('\n', next);
+  final divider = source.substring(next, end < 0 ? null : end + 1);
+  if (!divider.contains('|') ||
+      !divider.contains('-') ||
+      !_tableDivider.hasMatch(divider)) {
+    return null;
+  }
+  final parser = md.BlockParser([
+    md.Line(''),
+    md.Line(divider.trimRight()),
+  ], md.Document(extensionSet: md.ExtensionSet.gitHubFlavored));
+  return const md.TableSyntax().canParse(parser) ? divider : null;
+}
+
+final _tableDivider = RegExp(r'^[ |:\t\r\n-]+$');
+
+/// A logical line can include earlier physical lines of a wrapped link.
+/// Only its last physical line can supply the column labels.
+String? _tableHeading(String line, String divider) {
+  final start = line.lastIndexOf('\n', line.length - 2) + 1;
+  final heading = line.substring(start);
+  final nodes = md.Document(
+    blockSyntaxes: const [md.HorizontalRuleSyntax()],
+    extensionSet: md.ExtensionSet.gitHubFlavored,
+  ).parseLines([heading.trimRight(), divider.trimRight()]);
+  return nodes.length == 1 &&
+          nodes.single is md.Element &&
+          (nodes.single as md.Element).tag == 'table'
+      ? heading
+      : null;
+}
+
+bool _interruptsBlock(String line) {
+  if (line.startsWith('|')) return false;
+  final parser = md.BlockParser([
+    md.Line(line.trimRight()),
+  ], md.Document(extensionSet: md.ExtensionSet.gitHubFlavored));
+  return md.BlockSyntax.isAtBlockEnd(parser);
+}
+
+bool _startsHtml(
+  String source,
+  int offset,
+  String line, {
+  required bool inTable,
+  required _HtmlContext context,
+}) {
+  if (_interruptsBlock(line)) return true;
+  if (inTable) return false;
+  // Collapse the trailing run of indented lines to a single representative
+  // line. It is the block *before* the indentation that decides whether the
+  // run is code or part of a paragraph. It can be many chunks behind us.
+  final end = context.indentStart ?? offset;
+  final blockStart = context.blockStart;
+  if (end == blockStart) return !context.afterInline;
+
+  // The last line alone cannot distinguish indented code from a lazy
+  // paragraph continuation, or a setext underline from ordinary text.
+  // Let the renderer classify the block, without parsing inline content.
+  // Bound the lookback to one render budget in long unbroken paragraphs.
+  // Treat a truncated first line as prose so it cannot invent a new block.
+  final cut = end - kAcpMarkdownVirtualChunkChars;
+  final before = cut > blockStart
+      ? 'x${source.substring(cut, end)}'
+      : source.substring(blockStart, end);
+  final blocks = md.BlockParser(
+    [
+      // After an inline tag we already know a paragraph is open. Keep
+      // that context without reparsing every earlier tag on each update.
+      if (context.afterInline && cut <= blockStart) md.Line('text'),
+      ...const LineSplitter().convert(before).map(md.Line.new),
+      if (context.indentStart != null) md.Line('    code'),
+      md.Line(line.trimRight()),
+    ],
+    md.Document(
+      blockSyntaxes: const [md.HorizontalRuleSyntax()],
+      extensionSet: md.ExtensionSet.gitHubFlavored,
+    ),
+  ).parseLines();
+  return blocks.lastOrNull is md.Text;
 }
 
 AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   required String rawSource,
+  required Object sourceVersion,
   required String normalizedSource,
   required int targetChars,
   required bool hasDataImage,
@@ -330,14 +521,16 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   required int startOffset,
   required String? initialFenceMarker,
   required String? initialFenceOpening,
-  required bool reopenInitialFence,
+  required String? initialTableHeader,
+  required _HtmlContext initialHtmlBlock,
+  required Map<int, int> continuations,
 }) {
   final chunks = <String>[...prefixChunks];
   final starts = <int>[...prefixSourceStarts];
   var current = StringBuffer();
   var fenceMarker = initialFenceMarker;
   var fenceOpening = initialFenceOpening;
-  if (reopenInitialFence && fenceOpening != null) {
+  if (fenceOpening != null) {
     current
       ..write(fenceOpening)
       ..write('\n');
@@ -346,11 +539,24 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
   var consumed = startOffset;
   int? currentStart;
 
+  // The final, incomplete line can become a divider or stop being one.
+  // Even a flush *before* the preceding row can depend on that choice,
+  // so the checkpoint must be strictly earlier than the row's start.
+  final lastBreak = normalizedSource.lastIndexOf('\n');
+  final lastCompleteLineStart = lastBreak < 1
+      ? 0
+      : normalizedSource.lastIndexOf('\n', lastBreak - 1) + 1;
   var safeChunkCount = prefixChunks.length;
   var safeResumeOffset = startOffset;
   var safeFenceMarker = initialFenceMarker;
   var safeFenceOpening = initialFenceOpening;
-  var safeReopenFence = reopenInitialFence;
+  var fenceStart = startOffset;
+  var tableHeader = initialTableHeader;
+  var safeTableHeader = initialTableHeader;
+  var html = initialHtmlBlock;
+  var safeHtmlBlock = initialHtmlBlock;
+  var htmlBeforeLine = initialHtmlBlock;
+  var pos = startOffset;
 
   void writeSource(String text) {
     currentStart ??= consumed;
@@ -371,8 +577,9 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     currentStart = null;
     current = StringBuffer();
     hasPayload = false;
-    final shouldReopen = reopenFence && fenceOpening != null;
-    if (shouldReopen) {
+    if (reopenFence && fenceOpening != null) {
+      final previous = chunks.length - 1;
+      continuations[chunks.length] = continuations[previous] ?? previous;
       current
         ..write(fenceOpening)
         ..write('\n');
@@ -382,19 +589,24 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     if (recordCheckpoint &&
         !hasDataImage &&
         consumed > 0 &&
+        consumed < lastCompleteLineStart &&
         consumed + targetChars <= normalizedSource.length &&
         normalizedSource.codeUnitAt(consumed - 1) == 0x0A) {
       safeChunkCount = chunks.length;
       safeResumeOffset = consumed;
       safeFenceMarker = fenceMarker;
       safeFenceOpening = fenceOpening;
-      safeReopenFence = shouldReopen;
+      safeTableHeader = tableHeader;
+      // An overflow can flush the previous chunk before this line is written.
+      safeHtmlBlock = consumed == pos ? html : htmlBeforeLine;
     }
   }
 
-  var pos = startOffset;
   while (pos < normalizedSource.length) {
-    final newline = fenceMarker == null
+    // Markdown parses a table one physical row at a time. Link-like
+    // text cannot join rows or hide the block that ends the table.
+    final newline =
+        fenceMarker == null && html.active == null && tableHeader == null
         ? _lineBreakOutsideLinks(normalizedSource, pos, targetChars)
         : normalizedSource.indexOf('\n', pos);
     final String originalLine;
@@ -406,18 +618,143 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       pos = newline + 1;
     }
 
-    final nextFence = acpMarkdownFenceAfterLine(originalLine, fenceMarker);
+    htmlBeforeLine = html;
+    var htmlBlock = html.active;
+    final content = originalLine.trimRight();
+    // A tag can itself be a one-column table heading. Match the
+    // renderer's precedence, but never probe inside a raw block or fence.
+    final canStartBlock = fenceMarker == null && htmlBlock == null;
+    final divider = canStartBlock
+        ? _tableDividerAfter(normalizedSource, pos)
+        : null;
+    // Bound the heading and divider separately. Together with the first
+    // complete row this allows a display chunk of at most three budgets.
+    final heading =
+        divider != null &&
+            originalLine.length <= targetChars &&
+            divider.length <= targetChars &&
+            content.isNotEmpty
+        ? _tableHeading(originalLine, divider)
+        : null;
+    final possibleTag =
+        canStartBlock &&
+        heading == null &&
+        const md.HtmlBlockSyntax().pattern.hasMatch(content);
+    if (possibleTag &&
+        _startsHtml(
+          normalizedSource,
+          consumed,
+          originalLine,
+          inTable: tableHeader != null,
+          context: html,
+        )) {
+      htmlBlock = acpHtmlBlockStart(originalLine);
+    }
+    final inHtml = htmlBlock != null;
+    if (htmlBlock != null) {
+      tableHeader = null;
+      if (acpEndsHtmlBlock(originalLine, htmlBlock)) htmlBlock = null;
+    }
+    // Record standalone blocks as we read them. A long heading can
+    // otherwise put its own opening marker outside the lookback window.
+    final markdown = !inHtml && fenceMarker == null;
+    final blockEnded =
+        (inHtml && htmlBlock == null) ||
+        content.isEmpty ||
+        (markdown &&
+            (const md.HeaderSyntax().pattern.hasMatch(content) ||
+                const md.HorizontalRuleSyntax().pattern.hasMatch(content)));
+    final indented =
+        markdown &&
+        !blockEnded &&
+        const md.CodeBlockSyntax().pattern.hasMatch(content);
+    final inline = possibleTag && !inHtml && tableHeader == null;
+    html = (
+      active: htmlBlock,
+      blockStart: blockEnded || inline ? pos : html.blockStart,
+      afterInline: !blockEnded && (inline || html.afterInline),
+      indentStart: indented ? html.indentStart ?? consumed : null,
+    );
+    final nextFence = inHtml
+        ? null
+        : acpMarkdownFenceAfterLine(originalLine, fenceMarker);
     if (nextFence != fenceMarker) {
+      tableHeader = null;
+      // Relocating a fence later uses the raw source, which omits an
+      // earlier table's synthetic header. Finish that segment first.
+      final syntheticPrefix =
+          currentStart != null && current.length > consumed - currentStart!;
       if (nextFence != null &&
-          current.length + originalLine.length > targetChars) {
+          (syntheticPrefix ||
+              current.length + originalLine.length > targetChars)) {
         flush();
+      }
+      if (nextFence != null) {
+        fenceStart = consumed;
+        hasPayload = false;
+      }
+      if (nextFence == null) {
+        html = _htmlBoundary(pos);
       }
       fenceMarker = nextFence;
       fenceOpening = nextFence == null ? null : originalLine.trimRight();
       // Fence delimiters stay atomic even when the requested budget is tiny.
       writeSource(originalLine);
-      if (fenceMarker == null && current.length >= targetChars) flush();
+      // Keep the final slice separate from any following prose or fence.
+      if (fenceMarker == null &&
+          (current.length >= targetChars ||
+              continuations.containsKey(chunks.length))) {
+        flush();
+      }
       continue;
+    }
+    var oversizedTableRow = false;
+    if (fenceMarker == null && !inHtml) {
+      if (divider != null) {
+        final wasTable = tableHeader != null;
+        tableHeader = null;
+        if (wasTable) flush();
+        if (heading != null) {
+          if (current.length + originalLine.length + divider.length >
+              targetChars) {
+            flush();
+          }
+          writeSource(originalLine);
+          writeSource(divider);
+          pos = consumed;
+          tableHeader = '$heading$divider';
+          continue;
+        }
+      }
+      final active = tableHeader;
+      if (active != null) {
+        if (_interruptsBlock(originalLine)) {
+          tableHeader = null;
+        } else if (originalLine.length <= targetChars) {
+          // On a continuation reserve at least half a budget for actual
+          // rows. An unusually wide heading must not be copied for every
+          // tiny row. Like a fence opener it can add to the display budget.
+          final sourceLength = consumed - (currentStart ?? consumed);
+          // Keep the first complete row with its heading, even if the
+          // heading and divider already fill the display budget.
+          if (current.length > active.length &&
+              current.length + originalLine.length > targetChars &&
+              (current.length == sourceLength ||
+                  sourceLength + originalLine.length > targetChars ~/ 2)) {
+            flush();
+          }
+          // The prefix only exists for the renderer. Search positions still
+          // refer to the first real row, not to the repeated heading.
+          if (current.isEmpty) current.write(active);
+          writeSource(originalLine);
+          continue;
+        } else {
+          // Split this one line normally, then resume the table with the
+          // next complete row.
+          flush();
+          oversizedTableRow = true;
+        }
+      }
     }
     var line = originalLine;
     while (line.isNotEmpty) {
@@ -436,6 +773,20 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
       }
       final remaining = targetChars - current.length;
       if (line.length > remaining) {
+        if (fenceMarker != null &&
+            currentStart != null &&
+            currentStart! < fenceStart) {
+          // Move the opener and its lines together before splitting the code.
+          // A short block may now fit. If it still spills, each of its parts
+          // contains only that fence, never another block sharing its header.
+          chunks.add(normalizedSource.substring(currentStart!, fenceStart));
+          starts.add(currentStart!);
+          currentStart = fenceStart;
+          current = StringBuffer(
+            normalizedSource.substring(fenceStart, consumed),
+          );
+          continue;
+        }
         if (current.isNotEmpty && (fenceMarker == null || hasPayload)) {
           // Prefer a line boundary, but never flush just a reopened fence.
           flush(reopenFence: fenceMarker != null);
@@ -465,10 +816,12 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
         flush();
       }
     }
+    if (oversizedTableRow) flush();
   }
   flush(recordCheckpoint: false);
   return AcpMarkdownVirtualSplitState._(
     rawSource: rawSource,
+    sourceVersion: sourceVersion,
     targetChars: targetChars,
     hasDataImage: hasDataImage,
     chunks: List<String>.unmodifiable(chunks),
@@ -477,7 +830,9 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     safeResumeOffset: safeResumeOffset,
     safeFenceMarker: safeFenceMarker,
     safeFenceOpening: safeFenceOpening,
-    safeReopenFence: safeReopenFence,
+    safeTableHeader: safeTableHeader,
+    safeHtmlBlock: safeHtmlBlock,
+    continuations: continuations,
   );
 }
 

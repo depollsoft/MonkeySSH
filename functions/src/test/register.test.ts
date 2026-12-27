@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { encodeBase64Url } from "../base64url";
+import { maxBodyBytes, maxPayloadLength } from "../notify";
 import { handleRegisterPushDevice, RegisterError, type RegisterDeps } from "../register";
 import { openTicket, parseTicketKeys, TicketKeyConfigError } from "../ticket";
 
@@ -72,6 +73,44 @@ test("a ticket says when the app posts its own notifications", () => {
     );
     assert.equal(openTicket(keys, result.ticket)?.appNotifications, undefined);
   }
+});
+
+test("only iOS FID registrations seal a bounded ActivityKit update token", () => {
+  const { deps: d, logs } = deps();
+  const liveActivityToken = "ab".repeat(64);
+  const data = { fid, platform: "ios", liveActivityToken };
+  const result = handleRegisterPushDevice(data, d);
+  assert.equal(openTicket(keys, result.ticket)?.liveActivityToken, liveActivityToken);
+  assert.ok(!JSON.stringify({ result, logs }).includes(liveActivityToken));
+  for (const other of [
+    { ...data, platform: "android" },
+    { ...data, fid: undefined, token },
+    ...[123, null, "", "xx".repeat(20), "a".repeat(33), "ff".repeat(193)].map(
+      (value) => ({ ...data, liveActivityToken: value }),
+    ),
+  ]) {
+    const ordinary = handleRegisterPushDevice(other, d);
+    assert.equal(openTicket(keys, ordinary.ticket)?.liveActivityToken, undefined);
+  }
+});
+
+test("the largest activity registration leaves room for a full host event", () => {
+  const keyId = "k".repeat(32);
+  const longest = { current: keyId, keys: new Map([[keyId, Buffer.alloc(32, 1)]]) };
+  const { deps: d } = deps({ keys: () => longest });
+  const liveActivityToken = "ac".repeat(192);
+  const { ticket } = handleRegisterPushDevice(
+    { fid: "f".repeat(64), deviceId: "d".repeat(64), platform: "ios", liveActivityToken },
+    d,
+  );
+  assert.equal(openTicket(longest, ticket)?.liveActivityToken, liveActivityToken);
+  const event = {
+    ticket,
+    kind: "permission",
+    collapse: "c".repeat(64),
+    payload: "p".repeat(maxPayloadLength),
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(event)) <= maxBodyBytes);
 });
 
 test("an existing device id is kept across re-registration", () => {

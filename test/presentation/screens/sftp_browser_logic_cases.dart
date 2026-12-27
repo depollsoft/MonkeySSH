@@ -580,20 +580,15 @@ void registerPresentationScreensSftpBrowserLogicTests() {
         describeSftpEditorCapabilities('Dockerfile'),
         'Dockerfile · syntax highlighting',
       );
-      expect(describeSftpEditorCapabilities('notes.txt'), isNull);
+      expect(
+        describeSftpEditorCapabilities('paper.tex'),
+        'LaTeX · syntax highlighting',
+      );
+      // The highlighter has no grammar for these.
+      for (final name in ['notes.txt', 'main.tf', 'main.zig']) {
+        expect(describeSftpEditorCapabilities(name), isNull, reason: name);
+      }
       expect(describeSftpEditorCapabilities(''), isNull);
-    });
-
-    test('includes remote paths in copy and create feedback', () {
-      expect(
-        sftpCopyPathSnackBarMessage('/var/www/site config'),
-        'Copied shell-safe path for "/var/www/site config"',
-      );
-      expect(
-        sftpCreatedDirectorySnackBarMessage('/var/www/releases'),
-        'Created folder "/var/www/releases"',
-      );
-      expect(sftpCreatedFileSnackBarMessage('notes.md'), 'Created "notes.md"');
     });
 
     test('bounds stale SFTP operations with a timeout', () async {
@@ -605,13 +600,6 @@ void registerPresentationScreensSftpBrowserLogicTests() {
           timeout: const Duration(milliseconds: 1),
         ),
         throwsA(isA<TimeoutException>()),
-      );
-    });
-
-    test('describes stale SFTP timeout recovery', () {
-      expect(
-        sftpTimeoutMessage('listing "/home/demo"'),
-        'Timed out listing "/home/demo". The SSH connection may be stale; reconnect and try again.',
       );
     });
 

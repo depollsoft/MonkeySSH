@@ -402,6 +402,30 @@ class GitDiffTest(unittest.TestCase):
         self.assertEqual(set(self.classify().values()), {'false'})
 
 
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Ubuntu runner packages')
+class ZshInstallTest(unittest.TestCase):
+    def test_failed_extraction_retries_even_when_zpty_already_works(self):
+        # All package and installation commands are stand-ins. The module probe
+        # succeeds on every attempt, like an older installed copy.
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / 'old.deb').touch()
+            installer = (ROOT / 'scripts/ci_install_zsh.sh').read_text().replace('/bin/zsh -c', 'true -c')
+            helpers = """
+sudo() {
+  if [ "$1" = tar ]; then cat >/dev/null; fi
+}
+dpkg-deb() {
+  echo "$2" >> attempts
+  [[ "$2" != *old.deb ]]
+}
+apt-get() { touch new.deb; }
+"""
+            subprocess.run(['bash', '-c', helpers + installer, 'test', str(root)], cwd=root, check=True)
+            self.assertEqual([Path(line).name for line in (root / 'attempts').read_text().splitlines()],
+                             ['old.deb', 'new.deb'])
+
+
 class WorkflowContractsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -435,11 +459,13 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(keyed['swiftpm']['with']['restore-keys'], 'spm-${{ runner.os }}-')
         self.assertEqual(save[-1]['with']['key'], spm_key)
         self.assertEqual(restore[1]['run'], 'rm -rf ~/Library/Caches/org.swift.swiftpm/manifests')
-        for step_id in ['toolchain', 'workspace', 'compilation']:
-            self.assertEqual(
-                keyed[step_id]['if'],
-                "inputs.phase == 'build' && inputs.restore-build == 'true'",
-            )
+        build_phase = "inputs.phase == 'build' && inputs.restore-build == 'true'"
+        for step_id in ['toolchain', 'workspace']:
+            self.assertEqual(keyed[step_id]['if'], build_phase)
+        self.assertEqual(
+            keyed['compilation']['if'],
+            build_phase + " && inputs.restore-compilation == 'true'",
+        )
         for kind in ['compilation', 'workspace']:
             step = next(step for step in save if step.get('with', {}).get('key') == '${{ inputs.' + kind + '-key }}')
             self.assertEqual(step['if'], "steps.sizes.outputs." + kind + " == 'true' && inputs." + kind + "-hit != 'true'")
@@ -494,6 +520,20 @@ class WorkflowContractsTest(unittest.TestCase):
                 self.assertEqual(ruby_step['if'], "inputs.deploy-ios-to != 'none'")
                 self.assertFalse(any(step.get('with', {}).get('phase') == 'swiftpm' and
                                      step.get('uses') == '$/.github/actions/apple-cache-save' for step in steps))
+        # A macOS deploy starts from the resolved packages that main saved, and
+        # saves nothing back.
+        macos_deploy = self.workflows['build-deploy.yml']['jobs']['build-macos']['steps']
+        restore_step, save_step = [
+            step for step in macos_deploy if step.get('with', {}).get('phase') == 'build']
+        self.assertNotIn('restore-build', restore_step['with'])
+        self.assertEqual(
+            restore_step['with']['restore-compilation'],
+            "${{ inputs.deploy-macos-to == 'none' }}",
+        )
+        self.assertEqual(
+            save_step['if'],
+            "inputs.deploy-macos-to == 'none' && steps.apple-cache.outcome == 'success'",
+        )
         # CI Build macOS is single-arch arm64 only.
         macos_steps = self.workflows['ci.yml']['jobs']['build-macos']['steps']
         macos_setup = next(s for s in macos_steps if s.get('uses') == '$/.github/actions/flutter-setup')
@@ -680,7 +720,7 @@ class WorkflowContractsTest(unittest.TestCase):
         jobs = ci['jobs']
         warm = {
             'changes', 'cache-probe', 'monkeymux-assets', 'warm-linux-flutter',
-            'ci', 'build-ios', 'build-macos', 'warm-windows-pub',
+            'warm-linux-tests', 'ci', 'build-ios', 'build-macos', 'warm-windows-pub',
             'warm-windows-go', 'build-windows',
         }
         for name, job in jobs.items():
@@ -694,7 +734,8 @@ class WorkflowContractsTest(unittest.TestCase):
                     job['if'],
                 )
         # Push-only cache-warming jobs must never run on PRs or merge_group.
-        for name in ['cache-probe', 'warm-linux-flutter', 'warm-windows-pub', 'warm-windows-go']:
+        for name in ['cache-probe', 'warm-linux-flutter', 'warm-linux-tests',
+                     'warm-windows-pub', 'warm-windows-go']:
             self.assertIn("github.event_name == 'push'", jobs[name]['if'])
             self.assertIn("github.ref == 'refs/heads/main'", jobs[name]['if'])
         # The payload cache is written from main, so that job stays enabled on push.
@@ -733,6 +774,8 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertIn('"warm-windows-go:$WARM_WINDOWS_GO_RESULT"', jobs['ci']['steps'][0]['run'])
         self.assertIn('warm-linux-flutter', jobs['ci']['needs'])
         self.assertIn('"warm-linux-flutter:$WARM_LINUX_FLUTTER_RESULT"', jobs['ci']['steps'][0]['run'])
+        self.assertIn('warm-linux-tests', jobs['ci']['needs'])
+        self.assertIn('"warm-linux-tests:$WARM_LINUX_TESTS_RESULT"', jobs['ci']['steps'][0]['run'])
         # CI Apple builds and unsigned build-deploy iOS builds skip dsymutil,
         # while signed/archive deploy builds retain dwarf-with-dsym.
         for platform in ['ios', 'macos']:
@@ -788,25 +831,65 @@ class WorkflowContractsTest(unittest.TestCase):
             self.assertNotIn("needs.monkeymux-assets.result == 'skipped'", jobs[name]['if'])
         for name in ['changes', 'monkeymux-assets', 'tooling']:
             self.assertEqual(jobs[name]['runs-on'], 'ubuntu-latest')
-        # Build Android caches the Android NDK in background alongside CMake.
-        android_steps = jobs['build-android']['steps']
-        ndk_restore = next(s for s in android_steps if s.get('id') == 'android-ndk-cache')
-        self.assertTrue(ndk_restore['background'])
-        self.assertIn('android-ndk-v1-', ndk_restore['with']['key'])
-        ndk_save = next(s for s in android_steps if s.get('name') == 'Save Android NDK cache')
-        self.assertIn("github.event_name != 'merge_group'", ndk_save['if'])
-        self.assertIn("steps.android-sdk-tools.outputs.ndk-installed == 'true'", ndk_save['if'])
         # Linux test shards install zsh in background so /bin/zsh tests execute.
         test_steps = jobs['test']['steps']
         zsh_step = next(s for s in test_steps if s.get('id') == 'install-zsh')
         self.assertTrue(zsh_step['background'])
-        self.assertIn('zsh', zsh_step['run'])
+        self.assertIn('scripts/ci_install_zsh.sh', zsh_step['run'])
+        zsh_script = (ROOT / 'scripts/ci_install_zsh.sh').read_text(encoding='utf-8')
         linux_step = next(s for s in jobs['build-linux']['steps'] if s.get('id') == 'apt-packages')
-        for step in (zsh_step, linux_step):
-            self.assertIn('Acquire::Retries=3', step['run'])
-            self.assertIn('Acquire::Languages=none', step['run'])
-            self.assertIn('Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false', step['run'])
-            self.assertIn('Acquire::IndexTargets::deb::CNF::DefaultEnabled=false', step['run'])
+        for script in (zsh_script, linux_step['run']):
+            self.assertIn('Acquire::Retries=3', script)
+            self.assertIn('Acquire::Languages=none', script)
+            self.assertIn('Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false', script)
+            self.assertIn('Acquire::IndexTargets::deb::CNF::DefaultEnabled=false', script)
+            # A vendor archive that is down must not fail the update.
+            self.assertIn('Dir::Etc::sourceparts=-', script)
+
+    def test_test_shards_start_from_caches_that_main_writes(self):
+        jobs = self.workflows['ci.yml']['jobs']
+
+        def cache_steps(job, path):
+            return {
+                step['uses'].split('@')[0].split('/')[-1] + ('-lookup' if step['with'].get('lookup-only') else ''): step
+                for step in jobs[job]['steps']
+                if step.get('uses', '').startswith('actions/cache') and step['with']['path'] == path
+            }
+
+        for path in ['~/zsh-packages', 'build/test_cache/build']:
+            with self.subTest(path=path):
+                # Runs outside main only read: a pull request must not decide
+                # what another one starts from.
+                shard = cache_steps('test', path)
+                self.assertEqual(list(shard), ['restore'])
+                warm = cache_steps('warm-linux-tests', path)
+                self.assertEqual(sorted(warm), ['restore-lookup', 'save'])
+                lookup = warm['restore-lookup']
+                self.assertEqual(
+                    warm['save']['with']['key'],
+                    f"${{{{ steps.{lookup['id']}.outputs.cache-primary-key }}}}",
+                )
+                self.assertEqual(
+                    warm['save']['if'], f"steps.{lookup['id']}.outputs.cache-hit != 'true'"
+                )
+                wanted = shard['restore']['with']
+                prefix = wanted.get('restore-keys', wanted['key'])
+                self.assertTrue(lookup['with']['key'].startswith(prefix), prefix)
+        # The compiler checks sources, but not package versions or language
+        # versions, so a kernel must come from the same pubspec files.
+        self.assertIn(
+            "hashFiles('pubspec.yaml', 'pubspec.lock', 'third_party/*/pubspec.yaml')", prefix
+        )
+        self.assertIn('env.FLUTTER_VERSION', prefix)
+
+    def test_test_kernel_covers_every_suite(self):
+        import ci_test_kernel
+
+        source = ci_test_kernel.seed_source(['a_test.dart', 'app/b_test.dart'])
+        self.assertIn("import 'a_test.dart' as s0;\nimport 'app/b_test.dart' as s1;\n", source)
+        self.assertIn('expect([s0.main, s1.main], hasLength(2))', source)
+        # The shards must neither run the seed nor find one left behind.
+        self.assertFalse((ROOT / ci_test_kernel.SEED).exists())
 
     def test_writeback_benchmark_requires_opt_in_on_same_repo_pr(self):
         steps = self.workflows['ci.yml']['jobs']['test']['steps']
@@ -908,7 +991,10 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(jobs['build-linux']['runs-on'], 'ubicloud-standard-4')
         self.assertEqual(jobs['build-android']['runs-on'], 'ubicloud-standard-8')
         gradle = next(s for s in jobs['build-android']['steps'] if s.get('id') == 'gradle-setup')
-        self.assertIn("github.event_name == 'merge_group'", gradle['with']['cache-read-only'])
+        self.assertIs(gradle['with']['cache-read-only'], True)
+        deploy_gradle = next(s for s in self.workflows['build-deploy.yml']['jobs']['build-android']['steps']
+                             if s.get('uses', '').startswith('gradle/actions/setup-gradle@'))
+        self.assertEqual(deploy_gradle['with']['cache-read-only'], "${{ github.event_name == 'pull_request' }}")
         # Release platform builds must NOT pass --no-pub: Flutter skips
         # regeneratePlatformSpecificTooling(releaseMode: true) when --no-pub is
         # set, leaving dev-only plugins (e.g. integration_test) in generated
@@ -942,30 +1028,35 @@ class WorkflowContractsTest(unittest.TestCase):
         ])
 
     def test_go_suite_runs_every_test_in_exactly_one_linux_shard(self):
-        import ci_go_test_shard as sharder
+        import go_test_parallel as runner
         job = self.workflows['ci.yml']['jobs']['go-test']
         entries = job['strategy']['matrix']['include']
-        linux = [entry for entry in entries if 'shard' in entry]
-        self.assertEqual([entry['shard'] for entry in linux], list(range(len(linux))))
-        self.assertTrue(all(entry['os'].startswith('ubicloud-') for entry in linux))
-        # A missing matrix value equals 0 in an `if:`, so the Linux-only checks
-        # hang on a flag that Windows lacks, not on the shard number.
-        self.assertEqual([entry.get('checks') for entry in linux], [True] + [None] * (len(linux) - 1))
-        self.assertEqual([entry for entry in entries if 'shard' not in entry],
-                         [{'name': 'windows', 'os': 'windows-2025'}])
+        linux = [entry for entry in entries if entry['os'] == 'ubicloud-standard-4']
+        self.assertEqual([entry['part'] for entry in linux],
+                         [f'{index}/{len(linux)}' for index in range(1, len(linux) + 1)])
+        self.assertEqual([entry for entry in entries if entry not in linux], [
+            {'name': 'linux vet', 'os': 'ubuntu-latest'},
+            {'name': 'windows', 'os': 'windows-2025', 'part': '1/1'},
+        ])
         steps = {step.get('name'): step for step in job['steps']}
-        self.assertEqual(steps['Check formatting']['if'], 'matrix.checks')
-        self.assertEqual(steps['Vet other platforms']['if'], 'matrix.checks')
-        self.assertEqual(steps['Vet']['if'], "matrix.checks || runner.os == 'Windows'")
-        self.assertIn(f'ci_go_test_shard.py --total-shards {len(linux)} ', steps['Test']['run'])
-        self.assertNotIn('if', steps['Test'])
-        self.assertTrue(changes.classify(['scripts/ci_go_test_shard.py'])['go'])
+        self.assertEqual(steps['Check formatting']['if'], '!matrix.part')
+        self.assertEqual(steps['Vet other platforms']['if'], '!matrix.part')
+        self.assertEqual(steps['Vet']['if'], "!matrix.part || runner.os == 'Windows'")
+        self.assertEqual(steps['Test']['if'], 'matrix.part')
+        self.assertIn('go_test_parallel.py --race ', steps['Test']['run'])
+        self.assertEqual(steps['Test']['run'].count('--part "$PART"'), 2)
+        self.assertTrue(changes.classify(['scripts/go_test_parallel.py'])['go'])
+        # The script tests one package. A second one would need it to test more.
+        packages = {path.parent for path in runner.PACKAGE_DIR.rglob('*.go')}
+        self.assertEqual(packages, {runner.PACKAGE_DIR})
 
-        listing = 'TestA\nTestB\nExampleC\nFuzzD\nTestE\nok  \texample.com/pkg\t0.1s\n?   \texample.com/x\t[no test files]\n'
-        names = sharder.parse_names(listing)
-        self.assertEqual(names, ['TestA', 'TestB', 'ExampleC', 'FuzzD', 'TestE'])
-        shards = [sharder.select_shard(names, 4, index) for index in range(4)]
-        self.assertEqual(sorted(name for shard in shards for name in shard), sorted(names))
+        names = ['TestA', 'TestB', 'ExampleC', 'FuzzD', 'TestE']
+        parts = [runner.select_part(names, f'{index}/4') for index in range(1, 5)]
+        self.assertEqual(sorted(name for part in parts for name in part), sorted(names))
+        self.assertEqual(runner.select_part(names, '1/1'), names)
+        for invalid in ['0/4', '5/4', '1', 'a/b', '1/2/3']:
+            with self.assertRaises(ValueError):
+                runner.select_part(names, invalid)
 
     def test_flutter_setup_is_shared_and_pins_the_action(self):
         action = json.loads(subprocess.check_output(
@@ -1015,8 +1106,8 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertEqual(action['inputs']['pub-cache']['default'], 'true')
         self.assertEqual(action['inputs']['run-pub-get']['default'], 'true')
         for workflow, expected in [
-                ('ci.yml', {'warm-linux-flutter', 'check', 'test', 'build-android', 'build-ios',
-                            'build-macos', 'warm-windows-pub', 'build-windows', 'build-linux'}),
+                ('ci.yml', {'warm-linux-flutter', 'warm-linux-tests', 'check', 'test', 'build-android',
+                            'build-ios', 'build-macos', 'warm-windows-pub', 'build-windows', 'build-linux'}),
                 ('build-deploy.yml', {'build-android', 'build-ios', 'build-macos'})]:
             jobs = self.workflows[workflow]['jobs']
             users = {name for name, job in jobs.items() for step in job.get('steps', [])
@@ -1246,12 +1337,16 @@ class WorkflowContractsTest(unittest.TestCase):
 
         prefixes = cache_probe.required_cache_prefixes(ROOT, flutter_version)
 
-        # Windows pub cache: warm-windows-pub and build-windows run on Windows
-        # without .gitattributes, so hashFiles('pubspec.lock') hashes CRLF bytes.
-        self.assertFalse(
-            (ROOT / '.gitattributes').exists(),
-            'If .gitattributes is added, update Windows EOL handling in scripts/ci_cache_probe.py',
+        # Windows checks these files out with CRLF, and hashFiles hashes those
+        # bytes, as long as .gitattributes sets no line endings for them.
+        attributes = subprocess.check_output(
+            ['git', 'check-attr', 'text', 'eol', '--', 'pubspec.lock', 'windows/CMakeLists.txt',
+             'windows/runner/CMakeLists.txt', 'remote/monkeymux/go.sum'], cwd=ROOT, text=True)
+        self.assertEqual(
+            [line for line in attributes.splitlines() if not line.endswith(': unspecified')], [],
+            'Update the Windows EOL handling in scripts/ci_cache_probe.py',
         )
+        # Windows pub cache: warm-windows-pub and build-windows run on Windows.
         self.assertTrue(jobs['warm-windows-pub']['runs-on'].startswith('windows-'))
         self.assertTrue(jobs['build-windows']['runs-on'].startswith('windows-'))
         warm_win = next(s for s in jobs['warm-windows-pub']['steps']
@@ -1274,8 +1369,8 @@ class WorkflowContractsTest(unittest.TestCase):
         self.assertNotEqual(expected_win_key, lf_win_key)
         self.assertEqual(prefixes['warm_windows_pub'], [expected_win_key])
 
-        # Windows Go cache: warm-windows-go and go-test (windows) run on Windows
-        # without .gitattributes, so actions/setup-go hashes CRLF go.sum bytes.
+        # Windows Go cache: warm-windows-go and go-test (windows) run on Windows,
+        # so actions/setup-go hashes CRLF go.sum bytes.
         self.assertTrue(jobs['warm-windows-go']['runs-on'].startswith('windows-'))
         warm_go = next(s for s in jobs['warm-windows-go']['steps']
                        if s.get('uses', '').startswith('actions/setup-go@'))
@@ -1433,6 +1528,7 @@ class WorkflowContractsTest(unittest.TestCase):
             'CACHE_PROBE_RESULT': 'skipped',
             'MONKEYMUX_ASSETS_RESULT': 'skipped',
             'WARM_LINUX_FLUTTER_RESULT': 'skipped',
+            'WARM_LINUX_TESTS_RESULT': 'skipped',
             'CHECK_RESULT': 'skipped',
             'TOOLING_RESULT': 'skipped',
             'TEST_RESULT': 'skipped',

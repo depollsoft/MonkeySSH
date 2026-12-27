@@ -61,10 +61,19 @@ void registerWidgetPublicKeyShareSheetTests() {
       expect(find.text('$_publicKey Phone-key'), findsOneWidget);
       expect(find.text('Share Install Command'), findsOneWidget);
 
+      // The sheet covers the page's snackbars, so its buttons confirm.
+      final copied = find.descendant(
+        of: find.byType(PublicKeyShareSheet),
+        matching: find.text('Copied'),
+      );
       await tester.tap(find.text('Copy Key'));
       await tester.pump();
+      expect(copied, findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      expect(copied, findsNothing);
       await tester.tap(find.text('Copy Command'));
       await tester.pump();
+      expect(copied, findsOneWidget);
 
       expect(clipboard, [
         '$_publicKey Phone-key',

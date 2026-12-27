@@ -354,6 +354,14 @@ class SettingsService {
     return load;
   }
 
+  /// Reads [key] again after another service wrote it to the database, so that
+  /// the cache does not keep the old value.
+  Future<void> reload(String key) async {
+    _invalidateInFlightPreloadIfNeeded(key);
+    final generation = _cacheGeneration;
+    _updateCacheEntry(key, await _readStringFromDb(key), generation);
+  }
+
   /// Drops the in-memory settings cache so subsequent reads query SQLite.
   void clearCache() {
     _cacheGeneration++;

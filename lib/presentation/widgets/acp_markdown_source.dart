@@ -1,5 +1,67 @@
 import 'package:markdown/markdown.dart' as md;
 
+final _htmlType1StartPattern = RegExp(
+  r'^<(?:pre|script|style|textarea)(?:\s|>|$)',
+  caseSensitive: false,
+);
+final _htmlType1EndPattern = RegExp(
+  '</(?:pre|script|style|textarea)>',
+  caseSensitive: false,
+);
+final _htmlDeclarationStartPattern = RegExp('^<![A-Za-z]');
+final _htmlCdataStartPattern = RegExp(r'^<!\[CDATA\[', caseSensitive: false);
+
+/// The delimiter that ends a raw HTML block in a Markdown reply.
+enum AcpHtmlBlock {
+  /// Preformatted text, scripts, styles or text areas.
+  type1,
+
+  /// HTML comment.
+  comment,
+
+  /// Processing instruction.
+  processingInstruction,
+
+  /// Markup declaration.
+  declaration,
+
+  /// CDATA section.
+  cdata,
+
+  /// A block that continues until a blank line.
+  blankLineTerminated,
+}
+
+/// Recognizes a possible HTML block opener at the beginning of a line.
+AcpHtmlBlock? acpHtmlBlockStart(String line) {
+  var index = 0;
+  var spaces = 0;
+  while (index < line.length && line.codeUnitAt(index) == 0x20 && spaces < 3) {
+    index++;
+    spaces++;
+  }
+  if (index >= line.length || line.codeUnitAt(index) != 0x3C) return null;
+  final rest = index == 0 ? line : line.substring(index);
+  if (rest.startsWith('<!--')) return AcpHtmlBlock.comment;
+  if (rest.startsWith('<?')) return AcpHtmlBlock.processingInstruction;
+  if (_htmlCdataStartPattern.hasMatch(rest)) return AcpHtmlBlock.cdata;
+  if (_htmlDeclarationStartPattern.hasMatch(rest)) {
+    return AcpHtmlBlock.declaration;
+  }
+  if (_htmlType1StartPattern.hasMatch(rest)) return AcpHtmlBlock.type1;
+  return AcpHtmlBlock.blankLineTerminated;
+}
+
+/// Whether this line finishes the current HTML block.
+bool acpEndsHtmlBlock(String line, AcpHtmlBlock kind) => switch (kind) {
+  AcpHtmlBlock.type1 => _htmlType1EndPattern.hasMatch(line),
+  AcpHtmlBlock.comment => line.contains('-->'),
+  AcpHtmlBlock.processingInstruction => line.contains('?>'),
+  AcpHtmlBlock.declaration => line.contains('>'),
+  AcpHtmlBlock.cdata => line.contains(']]>'),
+  AcpHtmlBlock.blankLineTerminated => line.trim().isEmpty,
+};
+
 final _fencePattern = RegExp('^ {0,3}(`{3,}|~{3,})');
 
 /// Tracks fenced code in both the editable draft and virtual transcript.

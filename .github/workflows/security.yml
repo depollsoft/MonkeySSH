@@ -87,6 +87,9 @@ jobs:
                 pubspec.yaml|pubspec.lock)
                   printf '%s\n' 'scan:pubspec.lock'
                   ;;
+                functions/package.json|functions/package-lock.json)
+                  printf '%s\n' 'scan:functions/package-lock.json'
+                  ;;
                 ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved)
                   printf '%s\n' 'skip:ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved'
                   ;;

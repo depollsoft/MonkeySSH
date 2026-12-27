@@ -975,12 +975,10 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
     final isVirtual = _isVirtualTextInputKeyEvent(event);
     // Toolbar modifiers are not mirrored into HardwareKeyboard. Merge them so
     // extended-keyboard Shift/Alt/Ctrl apply on this path.
-    final ctrl =
-        HardwareKeyboard.instance.isControlPressed ||
-        (toolbarModifiers?.ctrl ?? false);
-    final alt =
-        HardwareKeyboard.instance.isAltPressed ||
-        (toolbarModifiers?.alt ?? false);
+    final physicalCtrl = HardwareKeyboard.instance.isControlPressed;
+    final physicalAlt = HardwareKeyboard.instance.isAltPressed;
+    final ctrl = physicalCtrl || (toolbarModifiers?.ctrl ?? false);
+    final alt = physicalAlt || (toolbarModifiers?.alt ?? false);
     final physicalShift = HardwareKeyboard.instance.isShiftPressed;
     // Enter + live IME: trust toolbar Shift always, and physical Shift only on
     // non-virtual keys (external keyboard). Virtual soft-keyboard Enter must
@@ -1005,6 +1003,11 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
       meta: meta,
       hasShortcutModifier: hasShortcutModifier,
       type: type,
+      // The platform typed it without the toolbar's modifiers.
+      character:
+          ctrl == physicalCtrl && alt == physicalAlt && shift == physicalShift
+          ? event.character
+          : null,
     );
 
     if (handled &&
@@ -1173,8 +1176,7 @@ class _TerminalTextInputHandlerState extends State<TerminalTextInputHandler>
   @override
   void connectionClosed() {
     _connection = null;
-    _isInputConnectionShown = false;
-    _AndroidTerminalImeKeyBridge.setEnabled(this, enabled: false);
+    _setInputConnectionShown(shown: false);
     _stopHardwareKeyRepeat();
     _ime
       ..cancelDeferredTrailingBackspaceImeClear()

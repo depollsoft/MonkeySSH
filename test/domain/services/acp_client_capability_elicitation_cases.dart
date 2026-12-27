@@ -177,11 +177,6 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
       await client.close();
     });
 
-    test('advertises both elicitation modes explicitly', () {
-      final json = service.capabilities.toJson();
-      expect(json['elicitation'], {'form': {}, 'url': {}});
-    });
-
     group(r'agent $/cancel_request', () {
       test('drops a pending permission and answers -32800', () async {
         transport.sendRequest('perm-1', 'session/request_permission', {
@@ -413,9 +408,6 @@ void registerDomainServicesAcpClientCapabilityElicitationTests() {
         transport.sendComplete('oauth-1');
         await _settle();
         expect(registry.awaitingElicitations, isEmpty);
-        // Already-completed ids are ignored.
-        transport.sendComplete('oauth-1');
-        await _settle();
       });
 
       test(

@@ -3836,17 +3836,19 @@ final class MonkeyMuxAcpTransport
     _replayWindowHighWaterSequence = null;
     if (metadata.state == MonkeyMuxAcpProviderState.exited ||
         metadata.state == MonkeyMuxAcpProviderState.stopped) {
-      _emitState(
-        MonkeyMuxAcpTransportStatus.providerExited,
-        providerState: metadata.state,
-      );
-      _failTerminal(
-        const MonkeyMuxAcpBridgeException(
-          MonkeyMuxAcpBridgeErrorKind.providerExited,
-          'The remote ACP provider exited.',
-        ),
-        emitFailedState: false,
-      );
+      // Never write queued prompts to a finished provider. A late attach
+      // can still have a final reply followed by its sequenced exit, or a
+      // pending-only snapshot that ends with replay_end instead.
+      if (metadata.drainingExit &&
+          (pendingOnly || metadata.nextSequence > _lastDeliveredSequence)) {
+        _handshakeTimer = Timer(_handshakeTimeout, () {
+          if (_connected && !_terminalFailure && !_closed) {
+            _finishExitedHandshake(metadata.state);
+          }
+        });
+        return;
+      }
+      _finishExitedHandshake(metadata.state);
       return;
     }
     _emitState(
@@ -3860,6 +3862,20 @@ final class MonkeyMuxAcpTransport
     // changed since.
     if (_helloSessions.isNotEmpty) _declaredSessions = _helloSessions;
     _declareOpenSessions();
+  }
+
+  void _finishExitedHandshake(MonkeyMuxAcpProviderState state) {
+    _emitState(
+      MonkeyMuxAcpTransportStatus.providerExited,
+      providerState: state,
+    );
+    _failTerminal(
+      const MonkeyMuxAcpBridgeException(
+        MonkeyMuxAcpBridgeErrorKind.providerExited,
+        'The remote ACP provider exited.',
+      ),
+      emitFailedState: false,
+    );
   }
 
   void _finishDirectReplayIfComplete() {
@@ -3923,6 +3939,10 @@ final class MonkeyMuxAcpTransport
     }
     if (message['earlierSessions'] case final List<Object?> sessions) {
       _earlierSessions = sessions.whereType<String>().toSet();
+    }
+    if (_handshakeMetadata?.drainingExit ?? false) {
+      _finishExitedHandshake(MonkeyMuxAcpProviderState.exited);
+      return;
     }
     _markReplayComplete();
     _flushPendingInput();
@@ -4623,7 +4643,8 @@ final class MonkeyMuxAcpTransport
   }
 
   void _flushPendingInput() {
-    if (_directReplayInProgress ||
+    if ((_handshakeMetadata?.drainingExit ?? false) ||
+        _directReplayInProgress ||
         !_connected ||
         _channel == null ||
         _closed ||
@@ -5179,6 +5200,7 @@ MonkeyMuxAcpBridgeMetadata _parseBridgeMetadata(Object? value) {
     inFlightSessionRefs: _readSessionRefs(map['inFlightSessionRefs']),
     openSessionIds: _readOpenSessionIds(map['openSessionIds']),
     recoveryPending: map['recoveryPending'] == true,
+    drainingExit: map['drainingExit'] == true && stateValue == 'exited',
     activeSubagentCount: _readNonNegativeInt(map['activeSubagentCount']) ?? 0,
     lastActivity: DateTime.fromMillisecondsSinceEpoch(
       lastActivity * 1000,

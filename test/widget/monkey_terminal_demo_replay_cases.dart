@@ -118,7 +118,8 @@ void registerMonkeyTerminalDemoReplayTests() {
         await tester.runAsync(raster);
         expect(tester.takeException(), isNull);
 
-        for (var cycle = 0; cycle < 5; cycle++) {
+        // The second cycle replays over a swept terminal; later ones repeat it.
+        for (var cycle = 0; cycle < 2; cycle++) {
           // MonkeyMux replay clear + retained history.
           terminal
             ..write('\x1b[H\x1b[2J\x1b[3J')

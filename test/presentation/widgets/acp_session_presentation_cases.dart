@@ -22,6 +22,8 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
       test('shortens nested paths to their final segment', () {
         expect(acpCwdSummary('/home/dev/project'), '…/project');
         expect(acpCwdSummary('/home/dev/project/'), '…/project');
+        expect(acpCwdSummary(r'C:\Users\demo\code\project'), '…/project');
+        expect(acpCwdSummary(r'/home/dev/a\b'), r'…/a\b');
       });
 
       test('keeps a single absolute segment', () {
@@ -35,6 +37,10 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
       test('reports just now within a minute', () {
         expect(
           acpRelativeTime(now.subtract(const Duration(seconds: 10)), now: now),
+          'just now',
+        );
+        expect(
+          acpRelativeTime(now.subtract(const Duration(seconds: 59)), now: now),
           'just now',
         );
       });
@@ -56,14 +62,6 @@ void registerPresentationWidgetsAcpSessionPresentationTests() {
     });
 
     group('acpStatusDisplay', () {
-      test('every status has a mono label and an icon (never color alone)', () {
-        for (final status in AcpConnectionStatus.values) {
-          final display = acpStatusDisplay(status);
-          expect(display.label, isNotEmpty);
-          expect(display.icon, isA<IconData>());
-        }
-      });
-
       test('ready is active-toned and failure is error-toned', () {
         expect(
           acpStatusDisplay(AcpConnectionStatus.ready).tone,

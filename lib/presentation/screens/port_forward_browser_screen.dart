@@ -1906,7 +1906,9 @@ class _PortForwardBrowserScreenState
     final currentUrl = await _selectedTab.controller.currentUrl();
     if (!mounted) return;
 
-    final uri = Uri.tryParse(currentUrl ?? '') ?? _selectedTab.currentUri;
+    final uri = currentUrl == null || currentUrl.isEmpty
+        ? _selectedTab.currentUri
+        : Uri.tryParse(currentUrl) ?? _selectedTab.currentUri;
     if (uri.scheme != 'http' && uri.scheme != 'https') {
       _showMessage('Only HTTP and HTTPS pages can open in the system browser');
       return;

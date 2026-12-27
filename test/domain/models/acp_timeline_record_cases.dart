@@ -140,6 +140,21 @@ final _steps = <(String?, void Function(AcpTimelineBuilder, String?))>[
         'data': base64.encode(utf8.encode('more\n')),
       }),
     ),
+    // A terminal whose start is not here, cut inside of a character.
+    (
+      null,
+      _update('terminal_output_chunk', {
+        'terminalId': 'cut',
+        'data': base64.encode([0x9F, 0x98]),
+      }),
+    ),
+    (
+      null,
+      _update('terminal_output_chunk', {
+        'terminalId': 'cut',
+        'data': base64.encode([0x80, 0x0A, 0xE2]),
+      }),
+    ),
     // A character the agent sent in three parts.
     for (final part in [
       [0x20, 0xF0, 0x9F],
@@ -325,7 +340,11 @@ void registerDomainModelsAcpTimelineRecordTests() {
       );
       expect(summary.body.isWhole, isTrue);
       expect(after.terminals, before.terminals);
-      expect(after.terminals.values.single.output, 'file\nmore\n \u{1F600}\n');
+      expect(after.terminals['v2']?.output, 'file\nmore\n \u{1F600}\n');
+      final cut = after.terminals['cut']!;
+      expect(cut.output, '\uFFFD\uFFFD\uFFFD\n');
+      expect(cut.strayBytes, [0x9F, 0x98, 0x80]);
+      expect(cut.pendingBytes, [0xE2]);
       expect(after.cursors, before.cursors);
       expect(after.userMessageAliases, before.userMessageAliases);
       expect(after.userMessageAliases, isNotEmpty);

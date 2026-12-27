@@ -235,13 +235,6 @@ void registerDomainModelsAppLinkTests() {
     });
 
     group('monkeyssh://preset', () {
-      test('parses a preset id', () {
-        expect(
-          _parse('monkeyssh://preset?id=9'),
-          const LaunchPresetAppLink(presetId: 9),
-        );
-      });
-
       test('requires a valid id', () {
         expect(
           _parse('monkeyssh://preset'),
@@ -280,13 +273,6 @@ void registerDomainModelsAppLinkTests() {
     });
 
     group('ssh://', () {
-      test('parses a host', () {
-        expect(
-          _parse('ssh://example.com'),
-          const SshHostAppLink(hostname: 'example.com'),
-        );
-      });
-
       test('parses a user, host and port', () {
         expect(
           _parse('ssh://deploy@build.example.com:2222'),

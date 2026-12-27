@@ -14,6 +14,7 @@ import 'acp_session_cursors.dart';
 import 'acp_tool_meta.dart';
 import 'acp_updates.dart';
 import 'mcp_ui.dart';
+import 'utf16_prefix.dart';
 
 part 'acp_timeline_record.dart';
 
@@ -357,13 +358,17 @@ final class AcpMessageEntry extends AcpTimelineEntry {
   );
 }
 
+/// Fewer characters than this can be in two texts by chance.
+const _certainRepeat = 16;
+
 /// How much of the start of [later] is in [earlier] already, when both are
 /// from one text that only grows, or `null` when [later] has all of it.
-int? _repeatedLength(String earlier, String later) {
+///
+/// Only when it [isLong] can [later] be from the middle of [earlier].
+int? _repeatedLength(String earlier, String later, {bool? isLong}) {
   if (later.contains(earlier)) return null;
-  // A few characters can be anywhere in it by chance.
   if (earlier.startsWith(later) ||
-      later.length >= 16 && earlier.contains(later)) {
+      (isLong ?? later.length >= _certainRepeat) && earlier.contains(later)) {
     return later.length;
   }
   return _overlap(earlier.codeUnits, later.codeUnits);
@@ -1477,6 +1482,8 @@ final class AcpDisplayTerminal {
     this.cwd,
     this.size,
     this.output = '',
+    this.strayBytes = const <int>[],
+    this.pendingBytes = const <int>[],
     this.hasWholeOutput = false,
     this.outputTruncated = false,
     this.exitStatus,
@@ -1499,6 +1506,13 @@ final class AcpDisplayTerminal {
   /// Bounded UTF-8 decoded output (never logged).
   final String output;
 
+  /// The bytes that [output] starts with of a character whose start is not
+  /// here. Each of them reads as U+FFFD.
+  final List<int> strayBytes;
+
+  /// The bytes of a character after [output] whose rest has yet to arrive.
+  final List<int> pendingBytes;
+
   /// Whether the agent sent all output so far at once, replacing what came
   /// before, so that nothing goes before [output].
   final bool hasWholeOutput;
@@ -1518,29 +1532,92 @@ final class AcpDisplayTerminal {
 
   /// This terminal as it went on in [later], the same one from another
   /// timeline, which can have begun after the first updates.
+  ///
+  /// The bytes of both are joined, not what they read as: a character can have
+  /// been cut in two. The output is what one decoder makes of them.
   AcpDisplayTerminal continuedBy(AcpDisplayTerminal later) {
-    final repeated = later.hasWholeOutput
-        ? null
-        : _repeatedLength(output, later.output);
-    final joined = repeated == null
-        ? later.output
-        : '$output${later.output.substring(repeated)}';
-    final kept = _tailSubstring(joined, kAcpToolStreamedOutputMaxChars);
+    final joined = _joinedWith(later);
     final granting = later.hasCapabilities ? later : this;
     return AcpDisplayTerminal(
       terminalId: terminalId,
       command: later.command ?? command,
       cwd: later.cwd ?? cwd,
       size: later.size ?? size,
-      output: kept,
+      output: joined?.output ?? later.output,
+      strayBytes: joined?.strayBytes ?? later.strayBytes,
+      pendingBytes: joined?.pendingBytes ?? later.pendingBytes,
       hasWholeOutput: later.hasWholeOutput || hasWholeOutput,
-      outputTruncated:
-          (repeated == null ? later.outputTruncated : outputTruncated) ||
-          kept.length < joined.length,
+      outputTruncated: joined?.truncated ?? later.outputTruncated,
       exitStatus: later.exitStatus ?? exitStatus,
       canCancel: granting.canCancel,
       hasCapabilities: granting.hasCapabilities,
     );
+  }
+
+  /// A decoder with the output of this and of [later], or `null` when [later]
+  /// has all of it that can be shown.
+  AcpV2TerminalDecoder? _joinedWith(AcpDisplayTerminal later) {
+    // Often it does, and this takes no time then.
+    if (later.hasWholeOutput ||
+        strayBytes.isEmpty &&
+            pendingBytes.isEmpty &&
+            later.output.contains(output, later.strayBytes.length)) {
+      return null;
+    }
+    int charactersIn(String bytes) =>
+        bytes.codeUnits.where((byte) => byte & 0xC0 != 0x80).length;
+    final here = _bytes;
+    final since = later._bytes;
+    int? repeated;
+    if (latin1.decode(pendingBytes).startsWith(since)) {
+      repeated = since.length;
+    } else if (later.output.isEmpty || output.length == strayBytes.length) {
+      // One has only a part of a character. That is in many, so only where the
+      // two meet does it say something.
+      repeated = _overlap(here.codeUnits, since.codeUnits);
+    } else {
+      repeated = _repeatedLength(
+        here,
+        since,
+        isLong: charactersIn(since) >= _certainRepeat,
+      );
+    }
+    if (charactersIn(repeated == null ? here : since.substring(0, repeated)) <
+        _certainRepeat) {
+      // Something can be missing before what is left of a long output.
+      if (later.outputTruncated) return null;
+      if (_endsInside(later)) repeated = 0;
+    }
+    if (repeated == null) return null;
+    final joined = AcpV2TerminalDecoder()
+      ..restore('', truncated: outputTruncated)
+      ..addBytes(latin1.encode('$here${since.substring(repeated)}'));
+    // No more came of a character that was unfinished when the command ended.
+    if (later.exitStatus != null && later.pendingBytes.isEmpty) joined.flush();
+    return joined;
+  }
+
+  /// The bytes of the output, each as one character, to be searched like a text.
+  String get _bytes => [
+    strayBytes,
+    utf8.encode(output.substring(strayBytes.length)),
+    pendingBytes,
+  ].map(latin1.decode).join();
+
+  /// Whether this can end inside a character that goes on in [later].
+  bool _endsInside(AcpDisplayTerminal later) {
+    final more = later.strayBytes.length;
+    if (pendingBytes.isNotEmpty) {
+      final missing =
+          AcpV2TerminalDecoder.characterLength(pendingBytes.first) -
+          pendingBytes.length;
+      // With less than it takes, [later] can have nothing else.
+      final isAll = more == later.output.length && later.pendingBytes.isEmpty;
+      return more == missing || more < missing && isAll;
+    }
+    return strayBytes.isNotEmpty &&
+        strayBytes.length == output.length &&
+        strayBytes.length + more <= AcpV2TerminalDecoder.maxStrayBytes;
   }
 
   @override
@@ -1552,6 +1629,8 @@ final class AcpDisplayTerminal {
           cwd == other.cwd &&
           size == other.size &&
           output == other.output &&
+          const ListEquality<int>().equals(strayBytes, other.strayBytes) &&
+          const ListEquality<int>().equals(pendingBytes, other.pendingBytes) &&
           hasWholeOutput == other.hasWholeOutput &&
           outputTruncated == other.outputTruncated &&
           exitStatus == other.exitStatus &&
@@ -1565,6 +1644,8 @@ final class AcpDisplayTerminal {
     cwd,
     size,
     output,
+    const ListEquality<int>().hash(strayBytes),
+    const ListEquality<int>().hash(pendingBytes),
     hasWholeOutput,
     outputTruncated,
     exitStatus,
@@ -2466,7 +2547,17 @@ class AcpTimelineBuilder {
   final AcpTimelineLimits _limits;
   final Object _source = Object();
   final List<AcpTimelineEntry> _entries = <AcpTimelineEntry>[];
-  final Map<String, int> _toolCallIndex = <String, int>{};
+
+  /// How many entries were dropped from the start of [_entries] since
+  /// [_rebuildIndexes].
+  ///
+  /// [_toolCallPositions] and [_openMessages] count these too, so that
+  /// dropping the oldest entry moves no position: an entry's index in
+  /// [_entries] is its position less this.
+  int _dropped = 0;
+
+  /// The position of the newest entry of each tool call.
+  final _toolCallPositions = <String, int>{};
   final Map<String, AcpToolCallEntry> _toolCallDefaults;
   DateTime Function() _clock;
   final bool _recordTimestamps;
@@ -2476,7 +2567,7 @@ class AcpTimelineBuilder {
   int _lastResponseOrder = -1;
   int _nextActivityUpdateSequence;
   int _legacyPlanUpdateSequence = 0;
-  final _openMessages = <String?, ({int index, int order, bool plain})>{};
+  final _openMessages = <String?, ({int position, int order, bool plain})>{};
   int? _lastChunkOrder;
   // An echo adopts the replayed row's earlier order. Its later chunks and
   // edits must never consume a second replayed prompt.
@@ -2617,7 +2708,7 @@ class AcpTimelineBuilder {
     var parent = parentToolCallId;
     if (childSessionId != null) {
       parent = acpChildGroup(childSessionId);
-    } else if (_toolCallIndex[toolCallId] case final index?) {
+    } else if (_toolCallIndex(toolCallId) case final index?) {
       parent ??= (_entries[index] as AcpToolCallEntry).parentToolCallId;
     }
     final entry = AcpQuestionResponseEntry(
@@ -2636,7 +2727,8 @@ class AcpTimelineBuilder {
     _totalBytes += bytes;
     _lastResponseOrder = entry.order;
     if (_openMessages[childSessionId] case final open?
-        when (_entries[open.index] as AcpMessageEntry).parentToolCallId ==
+        when (_entries[open.position - _dropped] as AcpMessageEntry)
+                .parentToolCallId ==
             parent) {
       _openMessages.remove(childSessionId);
     }
@@ -3678,7 +3770,7 @@ class AcpTimelineBuilder {
         mcpUiAttachments: <McpUiAttachment>[incomingAttachment],
       ),
     );
-    _toolCallIndex[syntheticId] = _entries.length;
+    _toolCallPositions[syntheticId] = _dropped + _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
     _openMessages.remove(null);
@@ -3841,8 +3933,8 @@ class AcpTimelineBuilder {
     _openAtRewind
       ..clear()
       ..addAll({
-        for (final (:index, :order, plain: _) in _openMessages.values)
-          order: acpTimelineEntryIdentity(_entries[index]),
+        for (final (:position, :order, plain: _) in _openMessages.values)
+          order: acpTimelineEntryIdentity(_entries[position - _dropped]),
       });
     _clearPendingUserEcho();
     _ambiguousReplayEcho = null;
@@ -3921,7 +4013,7 @@ class AcpTimelineBuilder {
         );
         _openMessages.updateAll(
           (_, open) => open.order == entry.order
-              ? (index: open.index, order: order, plain: open.plain)
+              ? (position: open.position, order: order, plain: open.plain)
               : open,
         );
       } else if (isSince) {
@@ -4004,12 +4096,9 @@ class AcpTimelineBuilder {
     keep(since: false);
     earlier.forEach((key, terminal) {
       final later = here[key];
-      _terminals[key] = later == null
-          ? _MutableDisplayTerminal.of(terminal)
-          : _MutableDisplayTerminal.of(
-              terminal.continuedBy(later.snapshot()),
-              pendingBytes: later.decoder.pendingBytes,
-            );
+      _terminals[key] = _MutableDisplayTerminal.of(
+        later == null ? terminal : terminal.continuedBy(later.snapshot()),
+      );
     });
     keep(since: true);
     while (_terminals.length > _kMaxRetainedTerminals) {
@@ -4116,7 +4205,7 @@ class AcpTimelineBuilder {
 
   /// Whether tool call [id] is here and has ended.
   bool hasFinishedToolCall(String id) {
-    final index = _toolCallIndex[id];
+    final index = _toolCallIndex(id);
     if (index == null) return false;
     final entry = _entries[index];
     return entry is AcpToolCallEntry && _isTerminalToolStatus(entry.status);
@@ -4126,7 +4215,7 @@ class AcpTimelineBuilder {
   /// Replayed tools already inherited their defaults before applying updates.
   void retainPendingToolCalls(Set<String> pendingToolCallIds) {
     for (final id in pendingToolCallIds) {
-      if (_toolCallIndex.containsKey(id) ||
+      if (_toolCallPositions.containsKey(id) ||
           !_toolCallDefaults.containsKey(id)) {
         continue;
       }
@@ -4205,7 +4294,8 @@ class AcpTimelineBuilder {
     // the IDs are identical.
     final tail = _openMessages[child];
     if (tail != null) {
-      final open = _entries[tail.index];
+      final index = tail.position - _dropped;
+      final open = _entries[index];
       if (open is AcpMessageEntry &&
           open.role == role &&
           open.messageId == messageId &&
@@ -4227,13 +4317,13 @@ class AcpTimelineBuilder {
                       _openTailExtensions,
                     ));
         _replaceEntry(
-          tail.index,
+          index,
           open.appendContent(
             block,
             maxCoalescedTextChars: coalesce ? _maxCoalescedTextChars : 0,
           ),
         );
-        _rememberOpenTail(child, tail.index, update);
+        _rememberOpenTail(child, index, update);
         return;
       }
     }
@@ -4353,7 +4443,11 @@ class AcpTimelineBuilder {
           if (parsedUri != null &&
               parsedUri.scheme == 'file' &&
               parsedUri.path.isNotEmpty) {
-            fields['path'] = Uri.decodeComponent(parsedUri.path);
+            try {
+              fields['path'] = Uri.decodeComponent(parsedUri.path);
+            } on FormatException {
+              // Not UTF-8, so there is no path to open; the link still shows.
+            }
           }
         }
       }
@@ -4643,7 +4737,7 @@ class AcpTimelineBuilder {
         : messageIndex;
     final order = _entries[index].order;
     _openMessages[child] = (
-      index: index,
+      position: _dropped + index,
       order: order,
       plain: update.meta.isEmpty && update.extensions.isEmpty,
     );
@@ -4952,7 +5046,7 @@ class AcpTimelineBuilder {
     if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
       _clearPendingUserEcho();
     }
-    final existingIndex = _toolCallIndex[id];
+    final existingIndex = _toolCallIndex(id);
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];
       if (existing is AcpToolCallEntry) {
@@ -4963,7 +5057,7 @@ class AcpTimelineBuilder {
         final absorbed = child == null
             ? _absorbMatchingSyntheticMcpUi(merged)
             : merged;
-        final currentIndex = _toolCallIndex[id] ?? existingIndex;
+        final currentIndex = _toolCallIndex(id) ?? existingIndex;
         if (currentIndex < _entries.length) {
           _replaceEntry(currentIndex, absorbed);
         }
@@ -4984,7 +5078,7 @@ class AcpTimelineBuilder {
         !acpMetaIsSubagentTurn(update.meta)) {
       _settleReplayEcho();
     }
-    _toolCallIndex[id] = _entries.length;
+    _toolCallPositions[id] = _dropped + _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
     // A tool call interrupts streaming in its own session.
@@ -5001,7 +5095,7 @@ class AcpTimelineBuilder {
     if (child == null && !acpMetaIsSubagentTurn(update.meta)) {
       _clearPendingUserEcho();
     }
-    final existingIndex = _toolCallIndex[id];
+    final existingIndex = _toolCallIndex(id);
     if (existingIndex != null && existingIndex < _entries.length) {
       final existing = _entries[existingIndex];
       if (existing is AcpToolCallEntry) {
@@ -5027,7 +5121,7 @@ class AcpTimelineBuilder {
         !acpMetaIsSubagentTurn(update.meta)) {
       _settleReplayEcho();
     }
-    _toolCallIndex[id] = _entries.length;
+    _toolCallPositions[id] = _dropped + _entries.length;
     _totalBytes += approximateTimelineEntryBytes(entry);
     _entries.add(entry);
     _openMessages.remove(child);
@@ -5597,25 +5691,34 @@ class AcpTimelineBuilder {
 
   /// Drops the oldest entries so the timeline stays within its entry-count
   /// and total-byte budgets, preserving the most recent context.
+  ///
+  /// At the limit every new entry drops one, so this takes out only what
+  /// points at the dropped entries rather than call [_rebuildIndexes].
   void _enforceLimits() {
-    var droppedThisCall = false;
+    final droppedBefore = _dropped;
     while (_entries.length > _limits.maxEntries ||
         (_totalBytes > _limits.maxTotalBytes && _entries.length > 1)) {
       final dropped = _entries.removeAt(0);
+      final position = _dropped++;
       _totalBytes -= approximateTimelineEntryBytes(dropped);
       _overflowed = true;
-      droppedThisCall = true;
       if (dropped is AcpMessageEntry) {
         if (dropped.messageId case final id?) {
           _forgetSteerEcho(id, enforceLimits: false);
           _forgetEchoedRemoteUserMessageIds(id);
         }
+      } else if (dropped is AcpToolCallEntry) {
+        // Unless a newer entry has the ID.
+        if (_toolCallPositions[dropped.toolCallId] == position) {
+          _toolCallPositions.remove(dropped.toolCallId);
+        }
       } else if (dropped is AcpActivityRecord && dropped.kind == 'child') {
         _markChildEvicted(dropped.id);
       }
     }
-    if (droppedThisCall) {
-      _rebuildIndexes();
+    if (_dropped != droppedBefore) {
+      _openMessages.removeWhere((_, open) => open.position < _dropped);
+      _forgetPendingPromptIfGone();
     }
   }
 
@@ -5722,29 +5825,51 @@ class AcpTimelineBuilder {
     _evictedChildren.add(id);
   }
 
+  /// The index of the newest entry of tool call [id].
+  int? _toolCallIndex(String? id) => switch (_toolCallPositions[id]) {
+    final position? => position - _dropped,
+    null => null,
+  };
+
+  /// How often all positions were found again, for tests.
+  @visibleForTesting
+  int debugIndexRebuilds = 0;
+
+  /// Finds all positions again, which must change nothing that shows.
+  @visibleForTesting
+  void debugRebuildIndexes() => _rebuildIndexes();
+
+  /// Finds every position again after entries were moved or were removed
+  /// from between others.
   void _rebuildIndexes() {
+    debugIndexRebuilds++;
     final openByOrder = {
       for (final entry in _openMessages.entries) entry.value.order: entry,
     };
+    _dropped = 0;
     _openMessages.clear();
-    _toolCallIndex.clear();
+    _toolCallPositions.clear();
     for (var i = 0; i < _entries.length; i++) {
       final entry = _entries[i];
       final open = openByOrder[entry.order];
       if (open != null) {
         _openMessages[open.key] = (
-          index: i,
+          position: i,
           order: entry.order,
           plain: open.value.plain,
         );
       }
       if (entry is AcpToolCallEntry) {
-        _toolCallIndex[entry.toolCallId] = i;
+        _toolCallPositions[entry.toolCallId] = i;
       }
     }
+    _forgetPendingPromptIfGone();
+  }
+
+  void _forgetPendingPromptIfGone() {
     final pendingId = _pendingLocalUserMessageId;
     if (pendingId != null &&
-        !_entries.whereType<AcpMessageEntry>().any(
+        !_entries.reversed.whereType<AcpMessageEntry>().any(
           (entry) => entry.messageId == pendingId,
         )) {
       _clearPendingUserEcho();
@@ -5895,24 +6020,22 @@ class AcpTimelineBuilder {
 final class _MutableDisplayTerminal {
   _MutableDisplayTerminal(this.terminalId, {this.order = 0});
 
-  /// Goes on from [terminal], whose output ended with [pendingBytes] of a
-  /// character.
-  factory _MutableDisplayTerminal.of(
-    AcpDisplayTerminal terminal, {
-    List<int> pendingBytes = const [],
-  }) => _MutableDisplayTerminal(terminal.terminalId)
-    ..command = terminal.command
-    ..cwd = terminal.cwd
-    ..size = terminal.size
-    ..exitStatus = terminal.exitStatus
-    ..hasWholeOutput = terminal.hasWholeOutput
-    ..canCancel = terminal.canCancel
-    ..hasCapabilities = terminal.hasCapabilities
-    ..decoder.restore(
-      terminal.output,
-      truncated: terminal.outputTruncated,
-      pendingBytes: pendingBytes,
-    );
+  /// Goes on from [terminal].
+  factory _MutableDisplayTerminal.of(AcpDisplayTerminal terminal) =>
+      _MutableDisplayTerminal(terminal.terminalId)
+        ..command = terminal.command
+        ..cwd = terminal.cwd
+        ..size = terminal.size
+        ..exitStatus = terminal.exitStatus
+        ..hasWholeOutput = terminal.hasWholeOutput
+        ..canCancel = terminal.canCancel
+        ..hasCapabilities = terminal.hasCapabilities
+        ..decoder.restore(
+          terminal.output,
+          truncated: terminal.outputTruncated,
+          strayBytes: terminal.strayBytes,
+          pendingBytes: terminal.pendingBytes,
+        );
 
   final String terminalId;
 
@@ -5933,6 +6056,8 @@ final class _MutableDisplayTerminal {
     cwd: cwd,
     size: size,
     output: decoder.output,
+    strayBytes: decoder.strayBytes,
+    pendingBytes: decoder.pendingBytes,
     hasWholeOutput: hasWholeOutput,
     outputTruncated: decoder.truncated,
     exitStatus: exitStatus,
@@ -6093,17 +6218,6 @@ String _tailSubstring(String value, int maxCodeUnits) {
   return value.substring(start);
 }
 
-/// Returns the first [maxCodeUnits] UTF-16 code units of [value] without
-/// splitting a surrogate pair at the trailing boundary.
-String _headSubstring(String value, int maxCodeUnits) {
-  if (value.length <= maxCodeUnits) return value;
-  var end = maxCodeUnits;
-  if (end > 0 && (value.codeUnitAt(end - 1) & 0xFC00) == 0xD800) {
-    end--;
-  }
-  return value.substring(0, end);
-}
-
 /// Returns a prefix or suffix of [value] whose UTF-8 length fits [maxBytes],
 /// never splitting UTF-16 surrogate pairs.
 String _truncateUtf8String(
@@ -6123,7 +6237,7 @@ String _truncateUtf8String(
   // most [bodyBudget] code units avoids allocating multi-megabyte byte lists.
   final slice = keepTail
       ? _tailSubstring(value, bodyBudget)
-      : _headSubstring(value, bodyBudget);
+      : utf16Prefix(value, bodyBudget);
   final bytes = utf8.encode(slice);
   if (keepTail) {
     var start = math.max(0, bytes.length - bodyBudget);

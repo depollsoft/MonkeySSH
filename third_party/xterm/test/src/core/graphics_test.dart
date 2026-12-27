@@ -2057,6 +2057,30 @@ void main() {
     ]);
   });
 
+  testWidgets(
+      'Kitty Unicode placeholders inherit only from the cell to the '
+      'left', (tester) async {
+    final terminal = Terminal();
+    final placeholder = String.fromCharCode(kittyGraphicsPlaceholderCodePoint);
+    final row = '\x1b[38;5;42m$placeholder\u0305$placeholder$placeholder';
+
+    // Repainted in place, on the next line, and after a gap.
+    terminal.write('$row\r$row\r\n$row \x1b[C$placeholder$placeholder');
+
+    final placeholders = terminal.graphics.placeholders;
+    expect(
+      {
+        for (final p in placeholders) (p.anchor.y, p.anchor.x): (p.row, p.col),
+      },
+      {
+        for (final line in [0, 1])
+          for (final column in [0, 1, 2]) (line, column): (0, column),
+        (1, 5): (0, 0),
+        (1, 6): (0, 1),
+      },
+    );
+  });
+
   testWidgets('Kitty Unicode placeholders anchor where they land', (
     tester,
   ) async {

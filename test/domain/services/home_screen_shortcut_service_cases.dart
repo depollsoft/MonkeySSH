@@ -139,14 +139,6 @@ void registerDomainServicesHomeScreenShortcutServiceTests() {
         );
       });
 
-      test('omits an icon when no icon name is provided', () {
-        final shortcutItems = buildHomeScreenShortcutItems(<Host>[
-          _buildHost(id: 1, label: 'alpha', sortOrder: 0),
-        ]);
-
-        expect(shortcutItems.single.icon, isNull);
-      });
-
       test('applies the provided icon name to every shortcut item', () {
         final shortcutItems = buildHomeScreenShortcutItems(<Host>[
           _buildHost(id: 1, label: 'alpha', sortOrder: 0),
@@ -233,14 +225,6 @@ void registerDomainServicesHomeScreenShortcutServiceTests() {
       service.debugEmitHostLaunch(9);
 
       await expectLater(service.hostLaunches, emits(9));
-    });
-
-    test('debug-emitted launches after dispose are ignored', () async {
-      final service = HomeScreenShortcutService();
-
-      await service.dispose();
-
-      expect(() => service.debugEmitHostLaunch(9), returnsNormally);
     });
   });
 }

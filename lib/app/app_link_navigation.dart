@@ -156,8 +156,8 @@ class _AppLinkNavigationBridgeState
         _next = null;
         if (!_canNavigate()) {
           // Locked while an earlier link was being reviewed: hold this one
-          // until the user unlocks again.
-          _scheduler.add(link);
+          // until the user unlocks again, unless a newer link already waits.
+          _scheduler.restore(link);
           break;
         }
         _blockedByLock = false;

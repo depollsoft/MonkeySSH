@@ -13,7 +13,6 @@ library;
 
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
@@ -72,6 +71,7 @@ import '../controllers/acp_composer_controller.dart';
 import '../controllers/acp_composer_draft_persistence.dart';
 import '../controllers/acp_inline_terminal_controller.dart';
 import '../controllers/acp_open_chats.dart';
+import '../controllers/acp_remote_image_cache.dart';
 import '../controllers/acp_sftp_client_cache.dart';
 import '../controllers/acp_transcript_search_controller.dart';
 import '../controllers/acp_unread_tracker.dart';
@@ -187,7 +187,8 @@ class AcpChatScrollState {
     this.expandedActivities = const <String>{},
   });
 
-  /// Logical scroll offset from the viewport's center anchor.
+  /// Scroll offset in a transcript that starts at [anchor]: how much of that
+  /// row is above the viewport.
   final double offset;
 
   /// Whether new output should continue following the bottom.
@@ -198,8 +199,7 @@ class AcpChatScrollState {
   /// the top rather than the newest lines.
   final bool targetAtTop;
 
-  /// Transcript child at scroll offset `0.0`, so restoring [offset] aligns
-  /// with the same origin across remounts.
+  /// The topmost row on screen.
   final AcpThreadScrollAnchor? anchor;
 
   /// Activity and large-prompt disclosure keys expanded when this state was
@@ -443,6 +443,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   late AcpChatScrollState? _retainedScroll = widget.initialScrollState;
   late bool _targetAtTop = _retainedScroll?.targetAtTop ?? false;
   late AcpThreadScrollAnchor? _scrollAnchor = _retainedScroll?.anchor;
+  late double _scrollOffset = _retainedScroll?.offset ?? 0;
   late Set<String> _expandedActivities = Set<String>.unmodifiable(
     widget.initialScrollState?.expandedActivities ?? const <String>{},
   );
@@ -474,6 +475,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   var _providerSignInRequested = false;
   final AcpTimelineMapperCache _timelineMapperCache = AcpTimelineMapperCache();
   final AcpSftpClientCache _sftpCache = AcpSftpClientCache();
+  final AcpRemoteImageCache _remoteImages = AcpRemoteImageCache();
   // Standalone chats own a focus controller for the focus-composer shortcut.
   final _ownComposerFocusController = AcpComposerFocusController();
   final _inlineTerminalToolbar = KeyboardToolbarController();
@@ -577,14 +579,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     if (!_hasRetainedPlace()) {
       _retainedScroll = null;
       _scrollAnchor = null;
+      _scrollOffset = 0;
       _targetAtTop = false;
       _autoScroll = true;
       _history.showLatest();
     }
     _awayFromLatest = !_autoScroll;
-    _scroll = ScrollController(
-      initialScrollOffset: _retainedScroll?.offset ?? 0,
-    );
+    _scroll = ScrollController(initialScrollOffset: _scrollOffset);
     final manager = ref.read(acpSessionManagerProvider)
       ..markSessionViewed(_key);
     _composer = AcpComposerController(
@@ -921,19 +922,24 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
 
   /// Shows [next] in this view from now on, carrying the draft over.
   void _moveTo(AcpSessionKey next, AcpSessionState? session) {
+    final previous = _key;
     // Messages handed back under the old key, and not yet in the composer,
     // come along.
-    ref.read(acpSessionManagerProvider).moveReturnedPrompts(_key, next);
-    ref.read(acpPendingComposerContextProvider.notifier).rekey(_key, next);
-    _inlineTerminals.rekey(_key, next);
+    ref.read(acpSessionManagerProvider).moveReturnedPrompts(previous, next);
+    ref.read(acpPendingComposerContextProvider.notifier).rekey(previous, next);
+    _inlineTerminals.rekey(previous, next);
     unawaited(_inlineTerminals.restore(next));
     _openChats
-      ..remove(_key, _isOnScreen)
+      ..remove(previous, _isOnScreen)
       ..add(next, _isOnScreen);
-    if (next.hostId != _key.hostId || next.providerId != _key.providerId) {
+    if (next.hostId != previous.hostId ||
+        next.providerId != previous.providerId) {
       _installedAgentVersion = null;
       _loadingSwitchAgents = null;
       _switchAgents = const [];
+      _lastSession = session;
+      _autoScroll = true;
+      _awayFromLatest = false;
     }
     _detachHistory();
     _key = next;
@@ -1755,7 +1761,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     widget.onScrollChanged?.call(
       _key,
       AcpChatScrollState(
-        offset: _scroll.offset,
+        offset: _scrollOffset,
         autoScroll: _autoScroll,
         targetAtTop: _targetAtTop,
         anchor: _scrollAnchor,
@@ -1835,6 +1841,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         return;
       }
       final position = _scroll.position;
+      // The transcript may be sliding there, and stays at the end after that.
+      if (position.isScrollingNotifier.value) return;
       if ((position.pixels - position.maxScrollExtent).abs() > 0.5) {
         _scroll.jumpTo(position.maxScrollExtent);
       }
@@ -2166,31 +2174,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   /// so a hostile path can never force an unbounded read into memory.
   Future<Uint8List?> _readRemoteImageBytes(String path) async {
     final sftp = await _ensureSftpClient();
-    if (sftp == null) {
-      return null;
-    }
-    try {
-      final stat = await sftp.stat(path);
-      final size = stat.size;
-      if (size != null && size > kAcpMaxInlineImageBytes) {
-        return null;
-      }
-      final file = await sftp.open(path);
-      final builder = BytesBuilder(copy: false);
-      try {
-        await for (final chunk in file.read()) {
-          builder.add(chunk);
-          if (builder.length > kAcpMaxInlineImageBytes) {
-            return null;
-          }
-        }
-      } finally {
-        await file.close();
-      }
-      return builder.takeBytes();
-    } on Object {
-      return null;
-    }
+    if (sftp == null) return null;
+    return _remoteImages.read(sftp, path, maxBytes: kAcpMaxInlineImageBytes);
   }
 
   void _openImageViewer(ui.AcpImageContent image) {
@@ -2417,8 +2402,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     _publishScrollState();
   }
 
-  void _handleScrollAnchorChanged(AcpThreadScrollAnchor? anchor) {
-    _scrollAnchor = anchor;
+  void _handleReaderMoved(AcpThreadScrollAnchor row, double offset) {
+    _scrollAnchor = row;
+    _scrollOffset = offset;
     _publishScrollState();
   }
 
@@ -2847,13 +2833,19 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
           .setupFailure(_key);
       final restartProviderLabel =
           _lastSession?.providerLabel ??
-          acpBuiltinProviderForId(widget.providerId)?.label ??
+          acpBuiltinProviderForId(_key.providerId)?.label ??
           'agent';
       final content = _restartingSession
           ? AcpNativeStartingView(
               providerLabel: restartProviderLabel,
               resuming: true,
               detail: 'Restarting $restartProviderLabel…',
+            )
+          : _handingOffTo != null
+          ? AcpNativeStartingView(
+              providerLabel: _handingOffTo!,
+              resuming: false,
+              detail: 'Handing off to $_handingOffTo…',
             )
           : setupFailure != null
           ? _buildSetupFailure(setupFailure)
@@ -3811,7 +3803,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
                 initialTargetAtTop: _targetAtTop,
                 onTargetAtTopChanged: _handleTargetAtTopChanged,
                 initialScrollAnchor: _scrollAnchor,
-                onScrollAnchorChanged: _handleScrollAnchorChanged,
+                onReaderMoved: _handleReaderMoved,
                 initialExpandedActivities: _expandedActivities,
                 onExpandedActivitiesChanged: _handleExpandedActivitiesChanged,
                 onLastVisibleEntryChanged: _handleLastVisibleEntryChanged,
@@ -3997,14 +3989,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
     AcpUnreadState? unread,
     List<ui.AcpTimelineEntry> entries,
   ) {
-    final liveIndex = unread?.dividerEntryIndex;
-    if (unread == null || liveIndex == null) return null;
-    var index = liveIndex;
-    if (!identical(entries, _lastLiveEntries)) {
-      final id = _lastLiveEntries?.elementAtOrNull(liveIndex)?.id;
-      index = entries.indexWhere((entry) => entry.id == id);
-      if (index < 0) return null;
-    }
+    final index = unread?.dividerIndexIn(_lastLiveEntries, entries);
+    if (unread == null || index == null) return null;
     return AcpThreadUnreadDivider(
       entryIndex: index,
       earlierHistoryUnavailable: unread.earlierHistoryUnavailable,
@@ -4655,11 +4641,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   bool get _hasProviderSignInCommand =>
-      acpTerminalAuthCommandFor(widget.providerId) != null;
+      acpTerminalAuthCommandFor(_key.providerId) != null;
 
   String _terminalAuthButtonLabel(AcpSessionErrorKind? errorKind) {
     final hasCommand =
-        acpTerminalAuthCommandFor(widget.providerId, errorKind: errorKind) !=
+        acpTerminalAuthCommandFor(_key.providerId, errorKind: errorKind) !=
         null;
     if (!hasCommand) return 'Open Terminal';
     return errorKind == AcpSessionErrorKind.keychainLocked
@@ -4963,13 +4949,13 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }) async {
     final providerLabel =
         _lastSession?.providerLabel ??
-        acpBuiltinProviderForId(widget.providerId)?.label ??
+        acpBuiltinProviderForId(_key.providerId)?.label ??
         'this agent';
     final signedIn = await runAcpProviderTerminalSignIn(
       context,
       ref,
       hostId: widget.hostId,
-      providerId: widget.providerId,
+      providerId: _key.providerId,
       providerLabel: providerLabel,
       registerShareRoute: share?.register,
       workingDirectory: _lastSession?.cwd ?? '~',
@@ -5780,8 +5766,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
   }
 
   /// Switches this conversation directly to a native chat with [agent],
-  /// carrying the conversation context so [agent] receives it with the user's
-  /// next prompt.
+  /// keeping the same window and composer draft while carrying the
+  /// conversation context so [agent] receives it with the user's next prompt.
   Future<void> _handOffTo(AcpHandoffAgent agent) async {
     final manager = ref.read(acpSessionManagerProvider);
     final session = manager.state.byKeyValue(_key.value);
@@ -5793,6 +5779,8 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       _showSnack('Stop the current turn before handing off.');
       return;
     }
+    final router = GoRouter.maybeOf(context);
+    final openEmbedded = widget.embedded ? widget.onSessionChanged : null;
     final previous = _key;
     final pendingHandoff = buildAcpHandoffContext(
       timeline: session.timeline,
@@ -5803,10 +5791,36 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
       previousHandoff: session.pendingHandoffContext,
       resetAfterOrder: session.handoffContextResetAfterOrder,
     );
+    AcpSessionKey? publishedKey;
+    var providerCommandRequested = false;
+    AcpTerminalAuthLaunch? terminalSignIn;
+    AcpSessionErrorKind? providerAuthErrorKind;
+
+    void notifyEmbedded(AcpSessionKey from, AcpSessionKey to) {
+      if (!widget.embedded) return;
+      if (widget.onSessionRekeyed case final onRekeyed?) {
+        onRekeyed(from, to);
+      } else {
+        widget.onSessionChanged?.call(to);
+      }
+    }
+
+    void follow(AcpSessionKey next) {
+      publishedKey = next;
+      if (!mounted || _key != previous) return;
+      final nextSession = manager.state.byKeyValue(next.value);
+      setState(() {
+        _dismissedOutdatedOfferKey = null;
+        _connectError = null;
+        _moveTo(next, nextSession);
+      });
+      notifyEmbedded(previous, next);
+    }
+
     setState(() => _handingOffTo = agent.label);
     // A prompt sent now would go to the chat being replaced.
     _composer.sendingPaused = true;
-    AcpSessionLaunchResult? result;
+    AcpSessionLaunchResult result;
     try {
       final launchCommandOverride = await _resolveSwitchLaunchCommand(
         hostId: previous.hostId,
@@ -5814,21 +5828,22 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         autoApprovePermissions: session.autoApprovePermissions,
       );
       if (!mounted) return;
-      Future<AcpSessionLaunchResult> launch(List<AcpSessionKey> replace) =>
-          manager.startNewSession(
-            hostId: previous.hostId,
-            providerId: agent.providerId,
-            cwd: session.cwd,
-            launchCommandOverride: launchCommandOverride,
-            autoApprovePermissions: session.autoApprovePermissions,
-            permissionPolicy: session.permissionPolicy,
-            pendingHandoffContext: pendingHandoff,
-            replace: replace,
-          );
-      // This chat stays as it is until the other one opens.
-      // When no further chat may run, it gives up its place first.
-      result = await launch(const <AcpSessionKey>[]);
-      if (result is AcpSessionLaunchBlocked) result = await launch([previous]);
+      result = await manager.handOffSession(
+        previous,
+        providerId: agent.providerId,
+        cwd: session.cwd,
+        launchCommandOverride: launchCommandOverride,
+        autoApprovePermissions: session.autoApprovePermissions,
+        permissionPolicy: session.permissionPolicy,
+        pendingHandoffContext: pendingHandoff,
+        chooseAuthentication: acpAuthenticationChooser(
+          context,
+          offerProviderCommand:
+              acpTerminalAuthCommandFor(agent.providerId) != null,
+          onProviderCommand: () => providerCommandRequested = true,
+        ),
+        onSessionPublished: follow,
+      );
     } on Object {
       result = AcpSessionLaunchFailed(
         previous,
@@ -5838,33 +5853,117 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen>
         ),
       );
     } finally {
+      _composer.sendingPaused = false;
       if (mounted) {
-        _composer.sendingPaused = false;
         setState(() => _handingOffTo = null);
       }
     }
-    switch (result) {
-      case AcpSessionLaunchStarted(:final key):
-        // The new chat is on screen before this one's window closes, so
-        // closing it does not move the user to some other window.
-        if (mounted) {
-          if (widget.embedded) {
-            widget.onSessionChanged?.call(key);
-          } else {
-            context.replace(
-              buildAgentChatLocation(
-                hostId: key.hostId,
-                providerId: key.providerId,
-                bridgeId: key.bridgeId,
-                acpSessionId: key.acpSessionId,
+
+    if (mounted && result is AcpSessionLaunchFailed) {
+      if (result.terminalAuthentication case final signIn?) {
+        terminalSignIn = signIn;
+      } else if (providerCommandRequested) {
+        providerAuthErrorKind = result.error.kind;
+      }
+    }
+
+    if (terminalSignIn == null && providerAuthErrorKind == null) {
+      if ((result, publishedKey) case (
+        AcpSessionLaunchFailed(),
+        final AcpSessionKey nextKey,
+      )) {
+        notifyNativeAcpSetupFailed(
+          openChats: _openChats,
+          manager: manager,
+          key: nextKey,
+          show: () {
+            if (openEmbedded != null && mounted) {
+              openEmbedded(nextKey);
+              return;
+            }
+            unawaited(
+              router?.push<void>(
+                buildAgentChatLocation(
+                  hostId: nextKey.hostId,
+                  providerId: nextKey.providerId,
+                  bridgeId: nextKey.bridgeId,
+                  acpSessionId: nextKey.acpSessionId,
+                ),
               ),
             );
-          }
+          },
+        );
+      }
+    }
+
+    if (!mounted) return;
+    if (terminalSignIn != null) {
+      if (_key != previous) {
+        await _signInAndRetry(terminalSignIn);
+      } else {
+        final signedIn = await runAcpTerminalSignIn(
+          context,
+          ref,
+          terminalSignIn,
+          terminalTheme: widget.preferredTerminalTheme,
+          fontFamily: widget.preferredFontFamily,
+          fontSize: widget.preferredFontSize,
+        );
+        if (signedIn && mounted && _key == previous) {
+          await _handOffTo(agent);
         }
-        // The conversation moved to the new agent; stop the outgoing bridge.
-        unawaited(manager.stopSession(previous));
+      }
+      return;
+    }
+    if (providerAuthErrorKind != null) {
+      if (_key != previous) {
+        await _openTerminalForAuth(
+          errorKind: providerAuthErrorKind,
+          retrySetup: true,
+        );
+      } else {
+        final signedIn = await runAcpProviderTerminalSignIn(
+          context,
+          ref,
+          hostId: widget.hostId,
+          providerId: agent.providerId,
+          providerLabel: agent.label,
+          workingDirectory: session.cwd,
+          errorKind: providerAuthErrorKind,
+          terminalTheme: widget.preferredTerminalTheme,
+          fontFamily: widget.preferredFontFamily,
+          fontSize: widget.preferredFontSize,
+        );
+        if (signedIn == true && mounted && _key == previous) {
+          await _handOffTo(agent);
+        }
+      }
+      return;
+    }
+    switch (result) {
+      case AcpSessionLaunchStarted(key: final next):
+        final nextSession = manager.state.byKeyValue(next.value);
+        if (next != _key) {
+          final previousKey = _key;
+          setState(() {
+            _dismissedOutdatedOfferKey = null;
+            _connectError = null;
+            _moveTo(next, nextSession);
+          });
+          notifyEmbedded(previousKey, next);
+        } else {
+          _syncInstalledAgentVersion(nextSession);
+        }
       case AcpSessionLaunchFailed(:final error):
-        if (mounted) _showSnack(error.message);
+        // A failure after follow() already moved this view to the new key,
+        // where the setup-failure state with Retry is shown.
+        if (_key == previous) {
+          if (manager.state.byKeyValue(_key.value) == null &&
+              manager.setupFailure(_key) == null) {
+            setState(() => _connectError = error);
+          }
+          _showSnack(error.message);
+        }
       case AcpSessionLaunchBlocked():
         break;
     }
@@ -7024,7 +7123,6 @@ class _SessionStatusBanner extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      label: message,
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: scheme.surfaceContainerHigh,
@@ -7162,7 +7260,6 @@ class _DisconnectRecoveryCard extends StatelessWidget {
     return Semantics(
       container: true,
       liveRegion: true,
-      label: '$message Reconnect to resume this session.',
       child: AcpFloatingSurface(
         borderColor: errorInk.withValues(alpha: 0.55),
         child: Padding(

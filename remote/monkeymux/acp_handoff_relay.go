@@ -639,7 +639,10 @@ func (s *handoffBridgeState) downgradeSessionPermissions(b *acpBridge, session s
 		task.child.hostAutoApproveBySession = nil
 		task.child.mu.Unlock()
 		if task.launchedAutoApprove {
-			s.stopTask(b, task, true)
+			s.mu.Lock()
+			task.stopCause = "The user turned off automatic approval, which ends the agents that started with it."
+			s.mu.Unlock()
+			s.stopTask(b, task, false)
 			s.closeTask(task)
 		}
 	}
