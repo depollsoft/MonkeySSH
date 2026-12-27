@@ -161,7 +161,7 @@ class DistantSftpClient extends Fake implements SftpClient {
           mode: shared && path == '/to'
               ? const SftpFileMode.value(0x41ff)
               : attr.mode,
-          userID: path == '/' ? 0 : 1000,
+          userID: path == '/' ? 0 : parentOwner,
         );
       });
 
@@ -209,6 +209,7 @@ class DistantSftpClient extends Fake implements SftpClient {
 
   bool hardLinks = true;
   bool shared = false;
+  int parentOwner = 1000;
   bool hangClose = false;
   bool hangStat = false;
   bool hangLink = false;

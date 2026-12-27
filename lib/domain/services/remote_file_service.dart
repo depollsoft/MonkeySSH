@@ -594,6 +594,14 @@ class RemoteFileRefusedException implements Exception {
   String toString() => message;
 }
 
+/// A private handle did not confirm ownership of its parent directory.
+/// No bytes have been sent. Only an exclusive direct create is safe now.
+class RemoteStagingOwnerMismatch extends RemoteFileRefusedException {
+  /// The empty staging name is unsafe to remove by path.
+  const RemoteStagingOwnerMismatch()
+    : super('Cannot verify the staging owner.');
+}
+
 /// A request may have changed the destination before its reply was lost.
 class RemoteUploadUnconfirmed extends RemoteFileRefusedException {
   /// Warn callers before a further upload can replace the file.
@@ -1260,19 +1268,41 @@ class RemoteFileService {
             .createPrivateFile(remotePath)
             .timeout(_uploadReplyLimit);
       } on SftpStatusError {
+        if (staging == null) {
+          final bool taken;
+          try {
+            taken = await exists(sftp, remotePath).timeout(_uploadReplyLimit);
+          } on Object {
+            throw const RemoteUploadUnconfirmed();
+          }
+          if (taken) {
+            throw const RemoteFileRefusedException(
+              'A file with this name is already here. Check the destination before retrying.',
+            );
+          }
+        }
         rethrow;
       } on Object {
         if (staging == null) throw const RemoteUploadUnconfirmed();
         rethrow;
       }
+      // With only root-owned ancestors the path is already protected.
+      // Otherwise use the empty handle as the ownership probe. Do not
+      // unlink it until the handle proves the whole path is trustworthy.
+      var verifiedParent = staging != null && staging.owner == null;
       try {
         try {
           // A server may ignore the requested mode. Do not write any
           // content to a file that another user could already have open.
           final attrs = await file.stat().timeout(_uploadReplyLimit);
+          if (staging != null && !verifiedParent) {
+            if (attrs.userID != staging.owner) {
+              throw const RemoteStagingOwnerMismatch();
+            }
+            verifiedParent = true;
+          }
           final mode = attrs.mode;
-          if ((staging?.owner != null && attrs.userID != staging?.owner) ||
-              mode == null ||
+          if (mode == null ||
               mode.type != SftpFileType.regularFile ||
               (mode.value & 0xFFF) != remoteUploadFileMode.value) {
             throw const RemoteFileRefusedException(
@@ -1297,7 +1327,9 @@ class RemoteFileService {
         if (staging == null) {
           throw const RemoteUploadUnconfirmed();
         }
-        await _batchCleanup(() => sftp.remove(remotePath));
+        if (verifiedParent) {
+          await _batchCleanup(() => sftp.remove(remotePath));
+        }
         rethrow;
       }
       return;

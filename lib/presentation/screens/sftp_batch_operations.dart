@@ -253,8 +253,8 @@ class SftpBatchProgress extends ChangeNotifier {
   }
 }
 
-// The filesystem refused a hard link before publication and a fresh
-// lookup confirmed no destination. Drain the pool before exclusive creation.
+// No publication took place. Drain the pool before trying the original
+// request as an exclusive create. Never turn it into a replacement.
 class _NeedsExclusiveCreate implements Exception {
   const _NeedsExclusiveCreate();
 }
@@ -786,6 +786,13 @@ Future<SftpBatchReport> uploadSftpFiles({
           }
         }
       }
+    } on RemoteStagingOwnerMismatch {
+      // Nothing was written. Leave the untrusted name alone. All pending
+      // files must drain before trying a new, exclusive destination.
+      stage = false;
+      cleanupFailed = true;
+      createOnly.add(index);
+      throw const _NeedsExclusiveCreate();
     } on RemoteUploadUnconfirmed {
       unconfirmed = true;
       rethrow;

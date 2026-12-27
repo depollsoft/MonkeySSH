@@ -967,6 +967,28 @@ void registerPresentationScreensSftpBatchPoolTests() {
       expect(host.modeAtFirstWrite, isEmpty);
     });
 
+    test('an unverified staging name is never written or removed', () async {
+      final host = emptyHost();
+      final sftp = DistantSftpClient(host)..parentOwner = 2000;
+      var removed = 0;
+      sftp.onRemove = () async {
+        removed++;
+      };
+      final report = await upload(sftp, [local('a', 'one'), local('b', 'two')]);
+      expect(removed, 0);
+      expect(sftp.linksAttempted, 0);
+      expect(report.allDone, isTrue);
+      expect(report.warning, contains('hidden'));
+      expect(contentOf(host)['/to/a'], 'one');
+      expect(contentOf(host)['/to/b'], 'two');
+      expect(host.modeAtFirstWrite.keys, unorderedEquals(['/to/a', '/to/b']));
+      final probes = host.files.entries.where(
+        (entry) => entry.key.startsWith('/to/.monkeyssh-upload-'),
+      );
+      expect(probes, isNotEmpty);
+      expect(probes.every((entry) => entry.value.isEmpty), isTrue);
+    });
+
     test('a late create also blocks the serial fallback', () async {
       final host = emptyHost();
       final sftp = DistantSftpClient(host)
@@ -975,6 +997,8 @@ void registerPresentationScreensSftpBatchPoolTests() {
           if (n == 2) host.writeFile('/to/a', 'theirs'.codeUnits);
         };
       final report = await upload(sftp, [local('a', 'a'), local('b', 'b')]);
+      expect(report.results.first.detail, contains('already here'));
+      expect(report.firstError, isA<RemoteFileRefusedException>());
       expect(report.doneCount, 0);
       expect(contentOf(host), {'/to/a': 'theirs'});
     });
