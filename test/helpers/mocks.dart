@@ -48,7 +48,10 @@ class MockPortForwardRepository extends Mock implements PortForwardRepository {}
 class MockSnippetRepository extends Mock implements SnippetRepository {}
 
 /// Mock [AuthService].
-class MockAuthService extends Mock implements AuthService {}
+class MockAuthService extends Mock implements AuthService {
+  @override
+  final pinRetry = PinRetryStatus();
+}
 
 /// Mock [MonetizationService].
 class MockMonetizationService extends Mock implements MonetizationService {}

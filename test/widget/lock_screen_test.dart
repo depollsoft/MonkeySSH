@@ -11,6 +11,7 @@ import 'package:mocktail/mocktail.dart';
 
 import 'package:monkeyssh/domain/services/auth_service.dart';
 import 'package:monkeyssh/presentation/screens/lock_screen.dart';
+import 'package:monkeyssh/presentation/screens/transfer_screen.dart';
 
 import '../helpers/mocks.dart';
 import '../helpers/tooltip_finder.dart';
@@ -39,6 +40,120 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('LockScreen', () {
+    testWidgets('a transfer and the lock screen share the PIN wait', (
+      tester,
+    ) async {
+      final store = MockFlutterSecureStorage();
+      final records = <String, String>{};
+      when(() => store.read(key: any(named: 'key')))
+          .thenAnswer((i) async => records[i.namedArguments[#key]]);
+      when(
+        () => store.write(
+          key: any(named: 'key'),
+          value: any(named: 'value'),
+        ),
+      ).thenAnswer((i) async {
+        records[i.namedArguments[#key] as String] =
+            i.namedArguments[#value] as String;
+      });
+      var now = 0;
+      final service = AuthService(
+        storage: store,
+        pinKdfIterations: 10,
+        monotonicMicros: () => now,
+      );
+      await tester.runAsync(() async {
+        await service.setupPin('123456');
+        for (var i = 0; i < 5; i++) {
+          expect(await service.verifyPin('000000'), isFalse);
+        }
+      });
+      expect(service.pinRetry.secondsLeft, 30);
+      final semantics = tester.ensureSemantics();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: TextButton(
+                onPressed: () async {
+                  await authorizeSensitiveTransferExport(
+                    context: context,
+                    authService: service,
+                    readAuthState: () => AuthState.unlocked,
+                    reason: 'Confirm transfer',
+                  );
+                },
+                child: const Text('Export'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Export'));
+      await tester.pumpAndSettle();
+      expect(find.text('Try again in 0:30'), findsOneWidget);
+      expect(
+        tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+        isNull,
+      );
+      await tester.enterText(find.byType(TextField), '123456');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(find.text('Enter PIN'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      final auth = _MockLocalAuthentication();
+      when(() => auth.canCheckBiometrics).thenAnswer((_) async => true);
+      when(auth.getAvailableBiometrics)
+          .thenAnswer((_) async => [BiometricType.fingerprint]);
+      records['flutty_biometric_enabled'] = 'true';
+      final restored = AuthService(
+        storage: store,
+        localAuth: auth,
+        monotonicMicros: () => now,
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            authServiceProvider.overrideWithValue(restored),
+            authStateProvider.overrideWith(_LockedAuthStateNotifier.new),
+          ],
+          child: const MaterialApp(home: LockScreen()),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Try again in 0:30'), findsOneWidget);
+      expect(
+        find.bySemanticsLabel(RegExp('Try again in 30 seconds')),
+        findsWidgets,
+      );
+      expect(
+        tester.widget<ElevatedButton>(find.byType(ElevatedButton)).onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<TextButton>(
+              find.widgetWithText(TextButton, 'Use biometrics'),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      now += 29000000;
+      await tester.pump(const Duration(seconds: 29));
+      expect(find.text('Try again in 0:01'), findsOneWidget);
+      now += 1000000;
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Unlock'), findsOneWidget);
+      expect(
+        tester.widget<ElevatedButton>(find.byType(ElevatedButton)).onPressed,
+        isNotNull,
+      );
+      semantics.dispose();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('stays fail-closed when auth method lookup throws', (
       tester,
     ) async {
