@@ -4962,6 +4962,87 @@ exit 17
         },
       );
 
+      test('an unchanged empty list can confirm a close after another connection restores a chat', () async {
+        const old = '0123456789abcdef0123456789abcdef';
+        const restored = 'fedcba9876543210fedcba9876543210';
+        const first = 88904;
+        const second = 88905;
+        final connections = {first, second};
+        final installer = _MockMonkeyMuxInstaller();
+        final service = MonkeyMuxService(installer: installer);
+        final outputs = <int, StreamController<Uint8List>>{};
+        final tracker = MonkeyMuxWindowTracker(
+          isListed: (_, id) =>
+              MonkeyMuxService.cachedWindowForAcpBridge(
+                connections,
+                id,
+                includePrevious: true,
+              ) !=
+              null,
+        );
+        addTearDown(tracker.dispose);
+        final states = <MonkeyMuxSessionWindowState>[];
+        addTearDown(tracker.states.listen(states.add).cancel);
+        for (final id in connections) {
+          final client = MockSshClient();
+          when(() => client.isClosed).thenReturn(false);
+          final session = _buildSession(client, connectionId: id);
+          when(
+            () => installer.ensureInstalled(
+              session,
+              priority: any(named: 'priority'),
+            ),
+          ).thenAnswer((_) async => _fakeInstallation);
+          final output = outputs[id] = StreamController<Uint8List>();
+          final control = _buildSilentControlSession(output);
+          when(() => client.execute(any(), pty: any(named: 'pty')))
+              .thenAnswer((_) async => control);
+          addTearDown(() => service.clearCache(id));
+          addTearDown(
+            service.watchWindowChanges(session, 'work').listen((_) {}).cancel,
+          );
+        }
+        await pumpEventQueue();
+
+        Future<void> report(int connection, [String? bridge]) async {
+          final frame = jsonEncode({
+            'type': 'window_list',
+            'status': 'ok',
+            'windows': [
+              if (bridge != null)
+                {
+                  ..._fakeWindowJson,
+                  'id': '@1',
+                  'index': 0,
+                  'nativeAcpBridgeId': bridge,
+                  if (bridge == restored) 'nativeAcpPreviousBridgeIds': [old],
+                },
+            ],
+          });
+          outputs[connection]!.add(Uint8List.fromList(utf8.encode('$frame\n')));
+          await pumpEventQueue();
+        }
+
+        await report(second, old);
+        await report(first);
+        await report(second, restored);
+        expect(states, hasLength(3));
+        await report(first);
+        expect(states, hasLength(3), reason: 'no duplicate update for the UI');
+        connections.remove(second);
+        tracker.handleSessionEvent(
+          const ActiveSessionDisconnectedEvent(
+            hostId: 1,
+            connectionId: second,
+            explicit: false,
+          ),
+        );
+        expect(
+          states.expand((state) => state.closedBridgeIds),
+          unorderedEquals([old, restored]),
+        );
+      });
+
       test('emits sessionWindowStates for initial lists, window_removed, and missing windows', () async {
         const bridge = '0123456789abcdef0123456789abcdef';
         final client = MockSshClient();

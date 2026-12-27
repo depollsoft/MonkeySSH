@@ -164,7 +164,6 @@ final monkeyMuxSessionWindowStatesProvider =
     Provider<Stream<MonkeyMuxSessionWindowState>>((ref) {
       final ssh = ref.watch(sshServiceProvider);
       final tracker = MonkeyMuxWindowTracker(
-        MonkeyMuxService.sessionWindowStates,
         isListed: (hostId, bridgeId) =>
             MonkeyMuxService.cachedWindowForAcpBridge(
               ssh
@@ -187,11 +186,12 @@ final monkeyMuxSessionWindowStatesProvider =
 /// happened while this device was disconnected.
 class MonkeyMuxWindowTracker {
   /// [isListed] checks the host's other connections before inferring a close.
-  MonkeyMuxWindowTracker(
-    Stream<MonkeyMuxSessionWindowState> source, {
+  MonkeyMuxWindowTracker({
     required bool Function(int hostId, String bridgeId) isListed,
+    Stream<MonkeyMuxSessionWindowState>? source,
   }) : _isListed = isListed {
-    _subscription = source.listen(_onState);
+    _subscription = (source ?? MonkeyMuxService._sessionWindowStates.stream)
+        .listen(_onState);
   }
 
   final bool Function(int hostId, String bridgeId) _isListed;
@@ -253,7 +253,7 @@ class MonkeyMuxWindowTracker {
     }
     if (known.isEmpty) _windowBridges.remove(workspace);
     if (closed.length == state.closedBridgeIds.length) {
-      _updates.add(state);
+      if (!state.repeatedList) _updates.add(state);
       return;
     }
     _updates.add(
@@ -319,6 +319,7 @@ class MonkeyMuxSessionWindowState {
     this.serverId,
     this.liveWindowIds,
     this.bridgeOwners,
+    this.repeatedList = false,
     this.closedWindowIds = const <String>{},
     this.closedBridgeIds = const <String>{},
     this.maxTimestamp,
@@ -344,6 +345,10 @@ class MonkeyMuxSessionWindowState {
   /// A restored window owns both its current and previous bridge IDs.
   /// Null for individual close events.
   final Map<String, String>? bridgeOwners;
+
+  /// An unchanged list on this connection can still confirm an omission
+  /// since another connection reported a new or restored chat.
+  final bool repeatedList;
 
   /// Specific window ids observed closing.
   final Set<String> closedWindowIds;
@@ -854,7 +859,7 @@ class MonkeyMuxService
 
   /// Broadcasts live/closed window state updates for MonkeyMux sessions.
   static Stream<MonkeyMuxSessionWindowState> get sessionWindowStates =>
-      _sessionWindowStates.stream;
+      _sessionWindowStates.stream.where((state) => !state.repeatedList);
 
   /// Fires when a workspace control channel completes its hello handshake with
   /// `acp-stream-v1`, allowing reconnecting ACP transports to retry immediately
@@ -3992,8 +3997,9 @@ class MonkeyMuxService
     state
       ..lastReportedLiveWindowIds = liveIds
       ..lastReportedBridgeOwners = bridgeOwners;
-    if ((liveChanged || closedIds.isNotEmpty) &&
-        !_sessionWindowStates.isClosed) {
+    // The tracker reconciles every accepted list across connections before
+    // suppressing repeats for downstream listeners.
+    if (!_sessionWindowStates.isClosed) {
       _sessionWindowStates.add(
         MonkeyMuxSessionWindowState(
           hostId: hostId,
@@ -4002,6 +4008,7 @@ class MonkeyMuxService
           serverId: state.layoutController.activeServerId,
           liveWindowIds: liveIds,
           bridgeOwners: bridgeOwners,
+          repeatedList: !liveChanged && closedIds.isEmpty,
           closedWindowIds: closedIds,
           closedBridgeIds: closedBridges,
         ),

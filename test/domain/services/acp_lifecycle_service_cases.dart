@@ -121,7 +121,7 @@ void registerDomainServicesAcpLifecycleServiceTests() {
       focusedBridge = null;
       cachedBridge = null;
       tracker = MonkeyMuxWindowTracker(
-        windows.stream,
+        source: windows.stream,
         isListed: (_, id) => id == cachedBridge,
       );
       lifecycle = AcpLifecycleService(
