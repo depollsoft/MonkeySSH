@@ -2344,15 +2344,9 @@ void main() {
       Exception('upload failed'),
       NoSuchMethodError.withInvocation(Object(), Invocation.method(#write, [])),
     ]) {
-      for (final (hasEarlierSuccess, modeByPath) in [
-        (false, false),
-        (true, false),
-        // A host that cannot change the mode of an open file.
-        (true, true),
-      ]) {
+      for (final hasEarlierSuccess in [false, true]) {
         testWidgets('upload handles ${failure.runtimeType} and stops the batch'
-            '${hasEarlierSuccess ? ' after an earlier success' : ''}'
-            '${modeByPath ? ' with its mode set by path' : ''}', (
+            '${hasEarlierSuccess ? ' after an earlier success' : ''}', (
           tester,
         ) async {
           final picker = _SftpFilePicker()
@@ -2382,19 +2376,19 @@ void main() {
           final successfulFile = MockSftpFile();
           // Uploads that may run together get their names when complete.
           final isStaged = startsWith('/home/demo/.monkeyssh-upload-');
-          Future<SftpFile> open() => sftp.open(
-            any(that: isStaged),
-            mode: any(named: 'mode'),
-          );
+          when(() => sftp.supportsHardLink).thenAnswer((_) async => true);
+          Future<SftpFile> open() =>
+              sftp.createPrivateFile(any(that: isStaged));
           Future<void> publish(String name) =>
-              sftp.renameNoReplace(any(that: isStaged), '/home/demo/$name');
+              sftp.hardLink(any(that: isStaged), '/home/demo/$name');
           final files = [if (hasEarlierSuccess) successfulFile, failedFile];
+          for (final file in files) {
+            when(file.stat).thenAnswer(
+              (_) async =>
+                  SftpFileAttrs(mode: const SftpFileMode.value(0x8180)),
+            );
+          }
           when(open).thenAnswer((_) async => files.removeAt(0));
-          final isPrivate = isA<SftpFileMode>().having(
-            (mode) => mode.value,
-            'value',
-            remoteUploadFileMode.value,
-          );
           if (hasEarlierSuccess) {
             when(
               () => successfulFile.writeBytes(
@@ -2403,17 +2397,8 @@ void main() {
               ),
             ).thenAnswer((_) async {});
             when(successfulFile.close).thenAnswer((_) async {});
-            when(() => successfulFile.setStat(any())).thenAnswer((_) async {
-              if (modeByPath) {
-                // ignore: only_throw_errors, dartssh2 models protocol errors this way.
-                throw SftpStatusError(SftpStatusCode.opUnsupported, 'denied');
-              }
-            });
-            when(() => sftp.setStat(any(that: isStaged), any()))
-                .thenAnswer((_) async {});
             when(() => publish('first.txt')).thenAnswer((_) async {});
           }
-          when(() => failedFile.setStat(any())).thenAnswer((_) async {});
           when(() => sftp.remove(any(that: isStaged))).thenAnswer((_) async {});
           when(() => failedFile.writeBytes(any(), offset: any(named: 'offset')))
               .thenAnswer((_) => Future<void>.error(failure));
@@ -2449,24 +2434,18 @@ void main() {
           verify(failedFile.close).called(1);
           verifyNever(() => publish(failedName));
           verify(open).called(hasEarlierSuccess ? 2 : 1);
-          // Only the partial file is cleaned up.
-          expect(verify(() => sftp.remove(captureAny())).captured, [isStaged]);
+          expect(verify(() => sftp.remove(captureAny())).captured, [
+            if (hasEarlierSuccess) isStaged,
+            isStaged,
+          ]);
+          verify(failedFile.stat).called(1);
           if (hasEarlierSuccess) {
+            verify(successfulFile.stat).called(1);
             verify(() => successfulFile.writeBytes(any())).called(1);
             verify(successfulFile.close).called(1);
             verify(() => publish('first.txt')).called(1);
-            final onHandle = verify(() => successfulFile.setStat(captureAny()))
-                .captured;
-            expect((onHandle.single as SftpFileAttrs).mode, isPrivate);
           }
-          if (hasEarlierSuccess && modeByPath) {
-            final onPath = verify(
-              () => sftp.setStat(any(that: isStaged), captureAny()),
-            ).captured;
-            expect((onPath.single as SftpFileAttrs).mode, isPrivate);
-          } else {
-            verifyNever(() => sftp.setStat(any(), any()));
-          }
+          verifyNever(() => sftp.setStat(any(), any()));
           verify(() => sftp.listdir('/home/demo'))
               .called(hasEarlierSuccess ? 2 : 1);
           expect(tester.takeException(), isNull);
@@ -2930,7 +2909,9 @@ void main() {
           when(sshClient.sftp).thenAnswer((_) async => sftp);
           when(() => sftp.absolute('.')).thenAnswer((_) async => '/home/demo');
           final published = <String>[];
-          when(() => sftp.renameNoReplace(any(), any()))
+          when(() => sftp.supportsHardLink).thenAnswer((_) async => true);
+          when(() => sftp.remove(any())).thenAnswer((_) async {});
+          when(() => sftp.hardLink(any(), any()))
               .thenAnswer((invocation) async {
                 published.add(invocation.positionalArguments.last as String);
               });
@@ -2947,7 +2928,8 @@ void main() {
               sftp: sftp,
               remotePath: any(named: 'remotePath'),
               stream: any(named: 'stream'),
-              expectNew: true,
+              createOnly: true,
+              beforeWrite: any(named: 'beforeWrite'),
               onProgress: any(named: 'onProgress'),
             ),
           ).thenAnswer((invocation) async {

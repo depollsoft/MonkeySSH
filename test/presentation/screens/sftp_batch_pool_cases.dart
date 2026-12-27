@@ -550,6 +550,20 @@ void registerPresentationScreensSftpBatchPoolTests() {
     String at(InMemorySftpClient host, String path) =>
         utf8.decode(host.files[path] ?? const []);
 
+    test(
+      'cancel while checking a destination stops the pending move',
+      () async {
+        final host = hostWith(['/a/file']);
+        final progress = SftpBatchProgress(verb: 'Moving', total: 1);
+        final sftp = DistantSftpClient(host)
+          ..onRequest = (_) => progress.cancel();
+        final report = await move(sftp, ['/a/file'], progress: progress);
+        expect(report.cancelled, isTrue);
+        expect(at(host, '/a/file'), '/a/file');
+        expect(host.files, isNot(contains('/to/file')));
+      },
+    );
+
     test('waits for two round trips per sixteen files', () {
       final paths = [for (var i = 0; i < 100; i++) '/a/$i.txt'];
       final host = hostWith(paths);
@@ -613,28 +627,31 @@ void registerPresentationScreensSftpBatchPoolTests() {
       expect(at(host, '/b/color'), '/b/color');
     });
 
-    test('works on servers that cannot rename without replacing', () async {
-      final paths = [for (var i = 0; i < 40; i++) '/a/$i.txt'];
-      for (final code in [
-        SftpStatusCode.permissionDenied,
-        SftpStatusCode.opUnsupported,
-      ]) {
-        final host = hostWith([...paths, '/to/7.txt']);
-        final sftp = DistantSftpClient(host)
-          ..plainRenameFailure = SftpStatusError(code, 'refused');
-        final report = await move(sftp, paths);
-        expect(report.doneCount, 39);
-        expect(
-          report.results[7].detail,
-          'A file with this name is already here',
-        );
-        expect(at(host, '/to/7.txt'), '/to/7.txt');
-        expect(host.files.keys.where((p) => p.startsWith('/a/')), ['/a/7.txt']);
-        // Two requests each, and two more for those that were refused before
-        // the batch went back to one at a time.
-        expect(sftp.requests, lessThanOrEqualTo(40 * 2 + 2 * 31));
-      }
-    });
+    test(
+      'keeps every source when non-replacing rename is unsupported',
+      () async {
+        final paths = [for (var i = 0; i < 40; i++) '/a/$i.txt'];
+        for (final code in [
+          SftpStatusCode.permissionDenied,
+          SftpStatusCode.opUnsupported,
+        ]) {
+          final host = hostWith([...paths, '/to/7.txt']);
+          final sftp = DistantSftpClient(host)
+            ..plainRenameFailure = SftpStatusError(code, 'refused');
+          final report = await move(sftp, paths);
+          expect(report.doneCount, 0);
+          expect(
+            report.results[7].detail,
+            'A file with this name is already here',
+          );
+          expect(at(host, '/to/7.txt'), '/to/7.txt');
+          for (final path in paths) {
+            expect(at(host, path), path);
+          }
+          expect(host.files, hasLength(paths.length + 1));
+        }
+      },
+    );
   });
 
   test('random moves end like one file at a time and lose nothing', () async {
@@ -788,29 +805,146 @@ void registerPresentationScreensSftpBatchPoolTests() {
     Map<String, String> contentOf(InMemorySftpClient host) =>
         host.files.map((path, content) => MapEntry(path, utf8.decode(content)));
 
-    test('waits for five round trips per sixteen files', () {
-      Duration timeFor({required int width}) {
+    test(
+      'a file staged for publication is private on the first write',
+      () async {
         final host = emptyHost();
-        final sftp = DistantSftpClient(
-          host,
-          roundTrip: const Duration(milliseconds: 100),
-        );
-        final took = _timeFor(() async {
-          final report = await upload(sftp, [
-            for (var i = 0; i < 100; i++) local('$i.txt', '$i'),
-          ], width: width);
-          expect(report.allDone, isTrue);
-        });
-        expect(contentOf(host), {
-          for (var i = 0; i < 100; i++) '/to/$i.txt': '$i',
-        });
-        expect(host.modes.values.toSet(), {0x180});
-        return took;
-      }
+        final report = await upload(DistantSftpClient(host), [
+          local('a', 'ours'),
+          local('b', 'other'),
+        ]);
+        expect(report.allDone, isTrue);
+        expect(host.modeAtFirstWrite.values, everyElement(0x180));
+      },
+    );
 
-      expect(timeFor(width: 1), const Duration(milliseconds: 100 * 5 * 100));
-      expect(timeFor(width: 16), const Duration(milliseconds: 100 * 5 * 7));
+    test('publishing does not overwrite a concurrent create on a server whose rename replaces', () async {
+      final host = emptyHost();
+      final sftp = DistantSftpClient(host)..plainRenameReplaces = true;
+      host.afterClose = (_) {
+        host.files.putIfAbsent(
+          '/to/a',
+          () => Uint8List.fromList('theirs'.codeUnits),
+        );
+      };
+      final report = await upload(sftp, [
+        local('a', 'ours'),
+        local('b', 'other'),
+      ]);
+      expect(contentOf(host)['/to/a'], 'theirs');
+      expect(report.results.first.outcome, SftpBatchOutcome.failed);
     });
+
+    test('a disappeared replacement is never recreated', () async {
+      final host = emptyHost()..writeFile('/to/a', 'old'.codeUnits);
+      final sftp = DistantSftpClient(host);
+      host.afterWrite = (_) {
+        host.deleteFile('/to/a');
+      };
+      final report = await upload(sftp, [
+        local('a', 'ours'),
+        local('b', 'other'),
+      ]);
+      expect(report.results.first.outcome, SftpBatchOutcome.failed);
+      expect(host.files, isNot(contains('/to/a')));
+    });
+
+    test('a group change blocks a replacement', () async {
+      final host = emptyHost()..writeFile('/to/a', 'old'.codeUnits);
+      host.afterWrite = (_) {
+        host.groups['/to/a'] = 2000;
+      };
+      final report = await upload(DistantSftpClient(host), [
+        local('a', 'ours'),
+        local('b', 'other'),
+      ]);
+      expect(report.results.first.outcome, SftpBatchOutcome.failed);
+      expect(contentOf(host)['/to/a'], 'old');
+      expect(host.groups['/to/a'], 2000);
+    });
+
+    test(
+      'private creation, publication and cleanup take seven trips per group',
+      () {
+        Duration timeFor({required int width}) {
+          final host = emptyHost();
+          final sftp = DistantSftpClient(
+            host,
+            roundTrip: const Duration(milliseconds: 100),
+          );
+          final took = _timeFor(() async {
+            final report = await upload(sftp, [
+              for (var i = 0; i < 100; i++) local('$i.txt', '$i'),
+            ], width: width);
+            expect(report.allDone, isTrue);
+          });
+          expect(contentOf(host), {
+            for (var i = 0; i < 100; i++) '/to/$i.txt': '$i',
+          });
+          expect(host.modes.values.toSet(), {0x180});
+          return took;
+        }
+
+        expect(timeFor(width: 1), const Duration(milliseconds: 100 * 5 * 100));
+        expect(timeFor(width: 16), const Duration(milliseconds: 100 * 7 * 7));
+      },
+    );
+
+    test('Cancel while opening a file prevents the first write', () async {
+      final host = emptyHost();
+      final progress = SftpBatchProgress(verb: 'Uploading', total: 2);
+      final sftp = DistantSftpClient(host);
+      sftp.onRequest = (_) {
+        if (sftp.openFiles > 0) progress.cancel();
+      };
+      final report = await upload(sftp, [
+        local('a', 'a'),
+        local('b', 'b'),
+      ], progress: progress);
+      expect(report.cancelled, isTrue);
+      expect(report.doneCount, 0);
+      expect(host.files, isEmpty);
+      expect(host.modeAtFirstWrite, isEmpty);
+    });
+
+    test('a late create also blocks the serial fallback', () async {
+      final host = emptyHost();
+      final sftp = DistantSftpClient(host)
+        ..hardLinks = false
+        ..onRequest = (n) {
+          if (n == 2) host.writeFile('/to/a', 'theirs'.codeUnits);
+        };
+      final report = await upload(sftp, [local('a', 'a'), local('b', 'b')]);
+      expect(report.doneCount, 0);
+      expect(contentOf(host), {'/to/a': 'theirs'});
+    });
+
+    test(
+      'a refused replacement never recreates or overwrites an intervening edit',
+      () async {
+        for (final removed in [true, false]) {
+          final host = emptyHost()
+            ..posixRename = false
+            ..writeFile('/to/a', 'old'.codeUnits);
+          var attempts = 0;
+          host.onRefusedRename = (_, path) {
+            attempts++;
+            if (removed) {
+              host.deleteFile(path);
+            } else {
+              host.writeFile(path, 'new'.codeUnits);
+            }
+          };
+          final report = await upload(DistantSftpClient(host), [
+            local('a', 'ours'),
+            local('b', 'b'),
+          ]);
+          expect(report.results.first.outcome, SftpBatchOutcome.failed);
+          expect(attempts, 1);
+          expect(contentOf(host)['/to/a'], removed ? isNull : 'new');
+        }
+      },
+    );
 
     test('the last of several files with one name stays', () async {
       final host = emptyHost()..writeFile('/to/old.txt', 'old'.codeUnits);
@@ -842,7 +976,10 @@ void registerPresentationScreensSftpBatchPoolTests() {
       final report = await upload(sftp, [
         // Several writes each, so that Cancel falls between them.
         AppPlatformFile(name: 'new.bin', bytes: large),
-        AppPlatformFile(name: 'old.txt', bytes: large),
+        AppPlatformFile(
+          name: 'old.txt',
+          bytes: Uint8List.sublistView(large, 0, _mib ~/ 2),
+        ),
         for (var i = 0; i < 18; i++) local('$i.txt', '$i'),
       ], progress: progress);
 
@@ -851,7 +988,10 @@ void registerPresentationScreensSftpBatchPoolTests() {
         'new.bin: skipped Cancelled',
         'old.txt: done',
       ]);
-      expect(host.files['/to/old.txt'], large);
+      expect(
+        host.files['/to/old.txt'],
+        Uint8List.sublistView(large, 0, _mib ~/ 2),
+      );
       expect(host.files, isNot(contains('/to/new.bin')));
       for (final (index, result) in report.results.indexed.skip(2)) {
         expect(
@@ -903,7 +1043,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
       expect(contentOf(host), {'/to/a.txt': 'theirs', '/to/b.txt': 'b'});
     });
 
-    test('a file that changed before the second try stays', () async {
+    test('a refused replacement is never retried or moved aside', () async {
       final host = emptyHost()
         ..posixRename = false
         ..writeFile('/to/a.txt', 'old'.codeUnits)
@@ -918,15 +1058,57 @@ void registerPresentationScreensSftpBatchPoolTests() {
         local('a.txt', 'ours'),
       ]);
       expect(_results(report), [
-        'b.txt: done',
-        'a.txt: failed The file here has changed',
+        'b.txt: failed The server refused it',
+        'a.txt: failed The server refused it',
       ]);
-      expect(contentOf(host), {'/to/a.txt': 'theirs', '/to/b.txt': 'b'});
+      expect(contentOf(host), {'/to/a.txt': 'theirs', '/to/b.txt': 'old'});
     });
 
-    test('goes one at a time where temporary names are refused', () async {
+    test(
+      'a host that opens a staging file too broadly receives no bytes',
+      () async {
+        final host = emptyHost();
+        final sftp = DistantSftpClient(host)..ignoresPrivateMode = true;
+        final report = await upload(sftp, [
+          local('a', 'private'),
+          local('b', 'secret'),
+        ]);
+        expect(report.doneCount, 0);
+        expect(host.modeAtFirstWrite, isEmpty);
+        expect(host.files, isEmpty);
+        expect(sftp.openFiles, 0);
+      },
+    );
+
+    test('missing attributes cannot authorize replacing a file', () async {
+      final host = emptyHost()
+        ..omitMetadata = true
+        ..writeFile('/to/a', 'old'.codeUnits);
+      final report = await upload(DistantSftpClient(host), [
+        local('a', 'ours'),
+      ]);
+      expect(report.doneCount, 0);
+      expect(contentOf(host), {'/to/a': 'old'});
+    });
+
+    test(
+      'a hidden-name refusal does not trigger a write to the final name',
+      () async {
+        final host = emptyHost();
+        final report = await upload(
+          DistantSftpClient(host)..refusesTemporaryNames = true,
+          [local('a', 'ours'), local('b', 'b')],
+        );
+        expect(report.doneCount, 0);
+        expect(host.files, isEmpty);
+      },
+    );
+
+    test('goes one at a time on hosts without atomic publication', () async {
       final host = emptyHost();
-      final sftp = DistantSftpClient(host)..refusesTemporaryNames = true;
+      final sftp = DistantSftpClient(host)
+        ..hardLinks = false
+        ..refusesTemporaryNames = true;
       final report = await upload(sftp, [
         for (var i = 0; i < 40; i++) local('$i.txt', '$i'),
       ]);
@@ -984,7 +1166,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
         // Every other file is there already.
         bool existed(int index) => index.isOdd;
         var mostMissing = 0;
-        // Without posix-rename, replacing a file takes a second try.
+        // A refusal never authorizes moving an original aside.
         for (var dropAt = 1; dropAt < (posixRename ? 200 : 400); dropAt += 3) {
           final host = emptyHost()..posixRename = posixRename;
           for (var i = 0; i < 30; i++) {
@@ -1001,7 +1183,12 @@ void registerPresentationScreensSftpBatchPoolTests() {
           await pumpEventQueue();
 
           expect(report.cancelled, isFalse);
-          expect(report.firstError, isA<SftpAbortError>());
+          expect(
+            report.firstError,
+            posixRename
+                ? isA<SftpAbortError>()
+                : anyOf(isA<SftpAbortError>(), isA<SftpStatusError>()),
+          );
           var missing = 0;
           for (final (index, result) in report.results.indexed) {
             final onHost = host.files['/to/$index.bin'];
@@ -1022,7 +1209,7 @@ void registerPresentationScreensSftpBatchPoolTests() {
         }
         // Without posix-rename the old file is set aside for a moment, as it
         // always was, but never more than one.
-        expect(mostMissing, posixRename ? 0 : lessThanOrEqualTo(1));
+        expect(mostMissing, 0);
       });
     }
 
@@ -1128,16 +1315,20 @@ void registerPresentationScreensSftpBatchPoolTests() {
                 // Published, but the answer was lost.
                 for (final i in tries)
                   if (done.isEmpty || i >= done.last) 'content $i',
-                // Set aside to make room for the new one.
-                if (!posixRename) null,
                 // One file by itself is written under its own name.
-                if (files.length == 1 || noPlainRename) '',
+                if (files.length == 1) '',
               ]),
               reason: '$name, $reason',
             );
           }
         }
-        if (cancelAt < 0 && dropAt < 0 && failAt < 0) {
+        // On a host refusing replacement, different peers are in flight at
+        // the time of the refusal. Check their outcomes above. A successful
+        // batch must still agree with the serial run byte for byte.
+        if (cancelAt < 0 &&
+            dropAt < 0 &&
+            failAt < 0 &&
+            (posixRename || !results.any((r) => r.contains(': failed')))) {
           final (reference, expected) = await run(width: 1);
           expect(results, reference, reason: reason);
           expect(content, expected, reason: reason);

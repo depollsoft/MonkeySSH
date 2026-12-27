@@ -106,6 +106,18 @@ class _HostSftp extends Fake implements SftpClient {
   }
 
   @override
+  Future<bool> get supportsHardLink async => true;
+
+  @override
+  Future<void> hardLink(String source, String target) async {
+    if (files.containsKey(target)) {
+      // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+      throw SftpStatusError(SftpStatusCode.failure, 'exists');
+    }
+    files[target] = files[source] ?? _missing();
+  }
+
+  @override
   Future<void> renameNoReplace(String oldPath, String newPath) async {
     if (files.containsKey(newPath)) {
       // ignore: only_throw_errors, dartssh2 models protocol errors this way.
@@ -166,7 +178,8 @@ class _TransferService extends RemoteFileService {
     required String remotePath,
     required Stream<List<int>> stream,
     bool applyPrivateMode = true,
-    bool mayMoveAside = true,
+    bool createOnly = false,
+    SftpFileAttrs? replacing,
     bool expectNew = false,
     void Function()? beforeWrite,
     FutureOr<void> Function(int uploadedBytes)? onProgress,
@@ -176,6 +189,7 @@ class _TransferService extends RemoteFileService {
     final created = !host.files.containsKey(remotePath);
     if (created) host.files[remotePath] = 0;
     try {
+      beforeWrite?.call();
       await onProgress?.call(1);
       await uploadGate?.future;
       // ignore: only_throw_errors, dartssh2 models protocol errors this way.
@@ -1325,12 +1339,11 @@ void main() {
     transfers.uploadGate!.complete();
     await tester.pumpAndSettle();
 
-    expect(
-      transfers.uploads,
-      unorderedEquals(['$_home/first.txt', startsWith(_staged)]),
-    );
-    expect(sftp.removed, [startsWith(_staged)]);
-    expect(transfers.completedUploads, ['$_home/first.txt']);
+    expect(transfers.uploads, hasLength(2));
+    expect(transfers.uploads, everyElement(startsWith(_staged)));
+    expect(sftp.removed, unorderedEquals(transfers.uploads));
+    expect(transfers.completedUploads, [transfers.uploads.first]);
+    expect(sftp.files.keys, ['$_home/first.txt']);
     expect(find.text('Upload cancelled. Uploaded 1 of 2 files.'), findsOne);
     await tester.pumpWidget(const SizedBox.shrink());
   });

@@ -144,6 +144,32 @@ class SftpClient {
     throw SftpStatusError.fromStatus(reply);
   }
 
+  /// Creates a new private file. Never follows or replaces an existing entry.
+  Future<SftpFile> createPrivateFile(String path) async {
+    final reply = await _sendOpen(
+      path,
+      SftpFileOpenMode.write |
+          SftpFileOpenMode.create |
+          SftpFileOpenMode.exclusive,
+      SftpFileAttrs(mode: const SftpFileMode.value(0x180)),
+    );
+    if (reply is SftpHandlePacket) return SftpFile(this, reply.handle);
+    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
+    throw SftpStatusError.fromStatus(reply);
+  }
+
+  /// Whether the server advertises OpenSSH's hard-link extension.
+  Future<bool> get supportsHardLink async =>
+      (await handshake).extensions['hardlink@openssh.com'] == '1';
+
+  /// Adds a second name to an existing file, failing if newPath exists.
+  Future<void> hardLink(String oldPath, String newPath) async {
+    await _checkExtension('hardlink@openssh.com', '1');
+    final reply = await _sendExtended(SftpHardLinkRequest(oldPath, newPath));
+    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
+    SftpStatusError.check(reply);
+  }
+
   /// Downloads a remote file from [path] into [destination].
   ///
   /// This is a convenience API built on top of [SftpFile.read] and keeps the

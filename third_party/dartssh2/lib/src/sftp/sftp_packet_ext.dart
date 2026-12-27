@@ -27,6 +27,22 @@ abstract class SftpExtendedRequest {
 /// [SftpExtendedReplyPacket] before being sent.
 abstract class SftpExtendedReply {}
 
+/// OpenSSH hard link. The existing path comes first on the wire.
+class SftpHardLinkRequest extends SftpExtendedRequest {
+  SftpHardLinkRequest(this.oldPath, this.newPath);
+
+  @override
+  final String name = 'hardlink@openssh.com';
+  final String oldPath;
+  final String newPath;
+
+  @override
+  void writeTo(SSHMessageWriter writer) {
+    writer.writeUtf8(oldPath);
+    writer.writeUtf8(newPath);
+  }
+}
+
 /// Represents the `posix-rename@openssh.com` extension request.
 ///
 /// Performs an atomic rename with POSIX semantics (replace destination if it

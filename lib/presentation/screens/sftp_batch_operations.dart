@@ -260,8 +260,7 @@ class SftpBatchProgress extends ChangeNotifier {
 /// at once.
 ///
 /// Items that [clash] never run together, so that the one given first is done
-/// with before the other one starts. [runAlone] replaces [run] for an item
-/// that runs by itself.
+/// with before the other one starts.
 ///
 /// A cancellation marks the interrupted and remaining items as skipped. With
 /// [stopOnFailure], the first failure skips the remaining items too. Either
@@ -277,7 +276,6 @@ Future<SftpBatchReport> runSftpBatch<T>({
   bool retryRefused = false,
   int? Function(T item, int index)? sizeOf,
   bool Function(T first, T second)? clash,
-  Future<void> Function(T item, int index)? runAlone,
 }) async {
   final results = List<SftpBatchItemResult?>.filled(items.length, null);
   final running = <int, Future<void>>{};
@@ -317,8 +315,7 @@ Future<SftpBatchReport> runSftpBatch<T>({
     progress.start(index, name);
     try {
       progress.throwIfCancelled();
-      final alone = retry || limit == 1 || items.length == 1 || sizeAt(index)>sftpBatchBytes;
-      await (alone ? runAlone ?? run : run)(items[index],index);
+      await run(items[index], index);
       record(SftpBatchOutcome.done);
     } on SftpBatchItemSkipped catch (skip) {
       record(SftpBatchOutcome.skipped, detail: skip.detail);
@@ -583,10 +580,7 @@ Future<SftpBatchReport> moveSftpFiles({
   required String destination,
   required SftpBatchProgress progress,
 }) {
-  Future<void> move(
-    RemoteFileSelection file,
-    Future<void> Function(String from, String to) rename,
-  ) async {
+  Future<void> move(RemoteFileSelection file, int index) async {
     if (parentSftpPath(file.remotePath) == destination) {
       throw const SftpBatchItemSkipped('Already in this folder');
     }
@@ -595,7 +589,20 @@ Future<SftpBatchReport> moveSftpFiles({
       // posix-rename would replace it, so never rename onto a name.
       throw const SftpBatchItemFailure(_nameTaken);
     }
-    await rename(file.remotePath, target);
+    progress.throwIfCancelled();
+    try {
+      // Never fall back to an overwriting rename after a refusal.
+      await sftp.renameNoReplace(file.remotePath, target);
+    } on Object catch (error) {
+      if (progress.cancelRequested) {
+        throw SftpBatchItemFailure(describeSftpBatchError(error));
+      }
+      if (error is! SftpStatusError) rethrow;
+      if (await RemoteFileService.exists(sftp, target)) {
+        throw const SftpBatchItemFailure(_nameTaken);
+      }
+      rethrow;
+    }
   }
 
   return runSftpBatch<RemoteFileSelection>(
@@ -607,20 +614,7 @@ Future<SftpBatchReport> moveSftpFiles({
     // time, and one would replace the other.
     clash: (first, second) =>
         mayBeSameFileName(first.displayName, second.displayName),
-    run: (file, _) => move(file, (from, to) async {
-      try {
-        // Most servers refuse to replace a file this way, whatever they make
-        // of its name.
-        await sftp.renameNoReplace(from, to);
-      } on SftpStatusError catch (error) {
-        if (error.code == SftpStatusCode.noSuchFile) rethrow;
-        // Some file systems cannot do it. A plain refusal has the file moved
-        // by itself, with the other kind of rename.
-        // ignore: only_throw_errors, dartssh2 models protocol errors this way.
-        throw SftpStatusError(SftpStatusCode.failure, error.message);
-      }
-    }),
-    runAlone: (file, _) => move(file, sftp.rename),
+    run: move,
   );
 }
 
@@ -645,38 +639,32 @@ Future<SftpBatchReport> uploadSftpFiles({
   }
 
   final sizes = await Future.wait(files.map(sizeOf));
-  // What had a file's name when its upload was first tried.
-  final firstSeen = <int, SftpFileAttrs?>{};
-  // Cleared when the server does not let the app use names of its own here.
-  var mayStage = true;
-  Future<void> upload(
-    PlatformFile file,
-    int index, {
-    required bool staged,
-  }) async {
-    final totalBytes = sizes[index];
-    progress.start(index, file.name, totalBytes: totalBytes);
-    final remotePath = joinRemotePath(destination, file.name);
-    // Once this is cleared, no other file runs beside a new one.
-    final stageNew = staged && mayStage;
-    final found = await _statOrNull(sftp, remotePath);
-    final existed = found != null;
-    progress.throwIfCancelled();
-    if (existed) {
-      final before = firstSeen.putIfAbsent(index, () => found);
-      if (before == null) throw const SftpBatchItemFailure(_nameTaken);
-      if (before.size != found.size || before.modifyTime != found.modifyTime) {
-        throw const SftpBatchItemFailure('The file here has changed');
-      }
-      // Once a replacement starts, finish publishing it before stopping the
-      // batch. The service owns the staged file and its cleanup.
-      progress.finishCurrentItem(index: index);
-    } else {
-      firstSeen[index] = null;
+  // Only a hard link publishes the finished file without relying on a
+  // server's plain rename refusing existing names. Otherwise create one
+  // file at a time, exclusively. Never retry an uncertain publication.
+  var stage = false;
+  Object? setupFailure;
+  if (width > 1 && files.length > 1 && !progress.cancelRequested) {
+    try {
+      stage = await sftp.supportsHardLink;
+    } on Object catch (error) {
+      setupFailure = error;
     }
-    // A dropped connection leaves every new file that is under way half
-    // written, so with several at once they only get their names when complete.
-    final stagedPath = stageNew && !existed
+  }
+  Future<void> upload(PlatformFile file, int index) async {
+    if (setupFailure case final failure?) return Future<void>.error(failure);
+    final stageNew = stage;
+    final totalBytes = sizes[index];
+    progress
+      ..start(index, file.name, totalBytes: totalBytes)
+      ..throwIfCancelled();
+    final remotePath = joinRemotePath(destination, file.name);
+    final found = await _statOrNull(sftp, remotePath);
+    progress.throwIfCancelled();
+    if (found != null) {
+      progress.finishCurrentItem(index: index);
+    }
+    final stagedPath = stageNew && found == null
         ? joinRemotePath(
             destination,
             '.monkeyssh-upload-'
@@ -684,53 +672,46 @@ Future<SftpBatchReport> uploadSftpFiles({
             '${math.Random.secure().nextInt(1 << 32).toRadixString(16)}',
           )
         : null;
-    Future<bool>? taken;
+    var publishing = false;
     try {
       await service.uploadStream(
         sftp: sftp,
         remotePath: stagedPath ?? remotePath,
         stream: file.readAsByteStream(),
-        // Of several files, only one at a time.
-        mayMoveAside: !(staged && existed),
-        expectNew: stagedPath != null,
+        createOnly: found == null,
+        replacing: found,
+        beforeWrite: found == null ? progress.throwIfCancelled : null,
         onProgress: (uploadedBytes) {
-          // A file whose last byte is written is kept even when Cancel
-          // arrives as it finishes.
-          if (!existed && (totalBytes == null || uploadedBytes < totalBytes)) {
+          if (found == null &&
+              (totalBytes == null || uploadedBytes < totalBytes)) {
             progress.throwIfCancelled();
           }
           progress.updateBytes(uploadedBytes, index: index);
-          if (stagedPath != null && uploadedBytes == totalBytes) {
-            // Asked while the file is being closed, to save a round trip.
-            taken = RemoteFileService.exists(sftp, remotePath)..ignore();
-          }
         },
       );
       if (stagedPath != null) {
         try {
-          // Some servers replace a file even with this kind of rename.
-          if (await (taken ?? RemoteFileService.exists(sftp, remotePath))) {
+          publishing = true;
+          await sftp.hardLink(stagedPath, remotePath);
+        } on SftpStatusError {
+          if (await RemoteFileService.exists(sftp, remotePath)) {
             throw const SftpBatchItemFailure(_nameTaken);
           }
-          await sftp.renameNoReplace(stagedPath, remotePath);
-        } on Object {
-          await withSftpOperationTimeout(sftp.remove(stagedPath))
-              .then((_) {}, onError: (Object _) {});
           rethrow;
+        } finally {
+          try {
+            await withSftpOperationTimeout(sftp.remove(stagedPath));
+          } on Object {
+            // The destination already has its own link. A refusal to
+            // clean up must not leave hidden aliases for the whole batch.
+            stage = false;
+          }
         }
       }
+    } on RemoteFileRefusedException catch (error) {
+      throw SftpBatchItemFailure(error.message);
     } on Object catch (error) {
-      if (stagedPath != null && error is SftpStatusError) {
-        if (error.code == SftpStatusCode.permissionDenied ||
-            error.code == SftpStatusCode.opUnsupported) {
-          mayStage = false;
-        }
-        // Uploaded again by itself, straight to its name.
-        // ignore: only_throw_errors, dartssh2 models protocol errors this way.
-        throw SftpStatusError(SftpStatusCode.failure, error.message);
-      }
-      if (!existed || !progress.cancelRequested) rethrow;
-      // A failed publish still needs to be reported after Cancel.
+      if (!progress.cancelRequested || (found == null && !publishing)) rethrow;
       throw SftpBatchItemFailure(describeSftpBatchError(error));
     }
   }
@@ -741,13 +722,12 @@ Future<SftpBatchReport> uploadSftpFiles({
     progress: progress,
     stopOnFailure: true,
     stoppedDetail: 'Not uploaded',
-    width: width,
+    width: stage ? width : 1,
     sizeOf: (_, index) => sizes[index],
     // The later one of two files with one name replaces the earlier one.
     clash: (first, second) =>
-        !mayStage || mayBeSameFileName(first.name, second.name),
-    run: (file, index) => upload(file, index, staged: true),
-    runAlone: (file, index) => upload(file, index, staged: false),
+        !stage || mayBeSameFileName(first.name, second.name),
+    run: upload,
   );
 }
 

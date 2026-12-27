@@ -184,6 +184,41 @@ class DistantSftpClient extends Fake implements SftpClient {
         return _plainRename(oldPath, newPath);
       });
 
+  bool hardLinks = true;
+  bool ignoresPrivateMode = false;
+
+  @override
+  Future<bool> get supportsHardLink async => hardLinks;
+
+  @override
+  Future<SftpFile> createPrivateFile(String path) async {
+    final file = await open(
+      path,
+      mode:
+          SftpFileOpenMode.write |
+          SftpFileOpenMode.create |
+          SftpFileOpenMode.exclusive,
+    );
+    if (!ignoresPrivateMode) host.modes[_found(path)] = 0x180;
+    return file;
+  }
+
+  @override
+  Future<void> hardLink(String source, String target) => _request(
+    source,
+    () async {
+      final from = _found(source);
+      final to = _found(target);
+      if (host.files.containsKey(to) ||
+          host.links.containsKey(to) ||
+          host.directories.contains(to)) {
+        // ignore: only_throw_errors, dartssh2 models protocol errors this way.
+        throw SftpStatusError(SftpStatusCode.failure, 'exists');
+      }
+      host.writeFile(to, host.files[from]!, mode: host.modes[from]);
+    },
+  );
+
   @override
   Future<SftpFile> open(
     String path, {
