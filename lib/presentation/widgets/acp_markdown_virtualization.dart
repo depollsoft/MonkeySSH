@@ -553,7 +553,8 @@ AcpMarkdownVirtualSplitState _splitMarkdownFromOffset({
     htmlBeforeLine = htmlBlock;
     if (fenceMarker == null &&
         htmlBlock == null &&
-        const md.HtmlBlockSyntax().pattern.hasMatch(originalLine.trimRight())) {
+        const md.HtmlBlockSyntax().pattern.hasMatch(originalLine.trimRight()) &&
+        (tableHeader == null || _endsTable(originalLine))) {
       htmlBlock = acpHtmlBlockStart(originalLine);
     }
     final inHtml = htmlBlock != null;

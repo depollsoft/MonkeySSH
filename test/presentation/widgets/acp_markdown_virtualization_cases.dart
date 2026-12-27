@@ -224,6 +224,20 @@ void registerPresentationWidgetsAcpMarkdownVirtualizationTests() {
       });
     }
 
+    for (final html in ['<span>', '<br>']) {
+      test('inline $html in a body row leaves the table active', () {
+        const header = '| A | B |\n|---|---|\n';
+        final source =
+            '$header| one | two |\n$html\n${'| next | row |\n' * 16}';
+        final chunks = splitAcpMarkdownForVirtualization(
+          source,
+          targetChars: 60,
+        );
+        expect(chunks, hasLength(greaterThan(1)));
+        expect(chunks, everyElement(startsWith(header)));
+      });
+    }
+
     test('bounds long prose without dropping or reordering content', () {
       final source = List.generate(
         1200,
