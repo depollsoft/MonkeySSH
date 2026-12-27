@@ -1,5 +1,6 @@
 """Exercise unpacking, content checks and packaging of signed Windows helpers."""
 
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -62,12 +63,18 @@ class WindowsMonkeyMuxSigningTest(unittest.TestCase):
         for entry in self.manifest()['entries']:
             platform = entry['platform']
             data = helpers[platform]
+            # Each CPU archive contains one changed Windows executable.
+            # All three members need its new archive digest.
+            path = self.root / entry['asset']
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertEqual(entry['archiveSha256'], digest)
+            self.assertNotEqual(digest, before[platform]['archiveSha256'])
             if platform.startswith('windows-'):
                 self.assertEqual(data, sign(self.payloads[platform]))
-                self.assertNotEqual(entry, before[platform])
+                self.assertNotEqual(entry['sha256'], before[platform]['sha256'])
             else:
                 self.assertEqual(data, self.payloads[platform])
-                self.assertEqual(entry, before[platform])
+                self.assertEqual(entry, {**before[platform], 'archiveSha256': digest})
 
     def test_a_missing_or_wrong_helper_leaves_every_payload_unchanged(self):
         manifest = (self.assets / 'manifest.json').read_bytes()

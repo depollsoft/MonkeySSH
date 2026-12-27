@@ -22,9 +22,10 @@ ARCHES = ('amd64', 'arm64')
 SYSTEMS = ('linux', 'darwin', 'windows')
 PLATFORMS = {f'{system}-{arch}' for system in SYSTEMS for arch in ARCHES}
 ENCODING = 'xz'
+MAX_MEMBER_BYTES = 32 << 20
 # The dictionary has to reach back over a whole helper to find the same code in
 # the previous one. The app needs this much memory while it unpacks.
-FILTERS = [{'id': lzma.FILTER_LZMA2, 'preset': 9 | lzma.PRESET_EXTREME, 'dict_size': 32 << 20}]
+FILTERS = [{'id': lzma.FILTER_LZMA2, 'preset': 9 | lzma.PRESET_EXTREME, 'dict_size': 16 << 20}]
 
 
 def _asset(entry):
@@ -49,13 +50,17 @@ def _unpack_archive(path, entries):
         raise ValueError('helpers are not in their archive order')
     end = 0
     for entry in entries:
-        if entry['offset'] != end or entry['size'] <= 0:
+        if entry['offset'] != end or not 0 < entry['size'] <= MAX_MEMBER_BYTES:
             raise ValueError('helpers do not fill their archive')
         end += entry['size']
-    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+    archive = path.read_bytes()
+    digest = hashlib.sha256(archive).hexdigest()
+    if any(entry.get('archiveSha256') != digest for entry in entries):
+        raise ValueError('archive digest does not match manifest')
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=20 << 20)
     try:
         # One byte more than expected is enough to notice extra data.
-        data = decoder.decompress(path.read_bytes(), max_length=end + 1)
+        data = decoder.decompress(archive, max_length=end + 1)
     except lzma.LZMAError as error:
         raise ValueError(f'damaged archive: {error}') from error
     if len(data) != end or not decoder.eof or decoder.unused_data:
@@ -104,6 +109,8 @@ def write_helpers(asset_dir, version, helpers, entries=()):
         for system in SYSTEMS:
             platform = f'{system}-{arch}'
             data = helpers[platform]
+            if not 0 < len(data) <= MAX_MEMBER_BYTES:
+                raise ValueError('helper size outside the supported range')
             entry = {**previous.get(platform, {}), 'platform': platform, 'encoding': ENCODING}
             entry.update(asset=_asset(entry), offset=len(solid[arch]), size=len(data),
                          sha256=hashlib.sha256(data).hexdigest())
@@ -113,6 +120,9 @@ def write_helpers(asset_dir, version, helpers, entries=()):
     with ThreadPoolExecutor(len(ARCHES)) as pool:
         packed = dict(zip(ARCHES, pool.map(
             lambda arch: lzma.compress(solid[arch], check=lzma.CHECK_CRC32, filters=FILTERS), ARCHES)))
+    digests = {arch: hashlib.sha256(data).hexdigest() for arch, data in packed.items()}
+    for entry in packed_entries:
+        entry['archiveSha256'] = digests[entry['platform'].split('-')[1]]
     (asset_dir / 'bin').mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=asset_dir.parent) as staging:
         pending = []

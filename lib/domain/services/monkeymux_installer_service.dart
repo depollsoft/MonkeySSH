@@ -13,6 +13,7 @@ import 'command_output_marker_reader.dart';
 import 'diagnostics_log_service.dart';
 import 'monkeymux_windows_cleanup.dart';
 import 'remote_file_service.dart';
+import 'serial_task_queue.dart';
 import 'shell_quoting.dart';
 import 'ssh_exec_queue.dart';
 import 'ssh_service.dart';
@@ -113,6 +114,7 @@ class MonkeyMuxManifestEntry {
     required this.size,
     this.encoding,
     this.offset = 0,
+    this.archiveSha256,
     this.macosSigningIdentifier,
   });
 
@@ -123,6 +125,7 @@ class MonkeyMuxManifestEntry {
         asset: json['asset'] as String? ?? '',
         encoding: json['encoding'] as String?,
         offset: json['offset'] as int? ?? 0,
+        archiveSha256: json['archiveSha256'] as String?,
         macosSigningIdentifier: json['macosSigningIdentifier'] as String?,
         sha256: json['sha256'] as String? ?? '',
         size: json['size'] as int? ?? 0,
@@ -140,6 +143,9 @@ class MonkeyMuxManifestEntry {
 
   /// Where the binary starts in the unpacked archive.
   final int offset;
+
+  /// Digest of the entire compressed archive, including the index and footer.
+  final String? archiveSha256;
 
   /// Set by the release packager after Developer ID verification. The normal
   /// bundled and remote SHA-256 checks cover the complete signed executable.
@@ -1244,22 +1250,37 @@ class MonkeyMuxInstallerService {
     return null;
   }
 
+  // Multiple restored hosts can need a helper together. Share in-flight
+  // work for the same entry and avoid concurrent decompression dictionaries.
+  // No decoded helper is retained after its request completes.
+  static final _unpackQueue = SerialTaskQueue();
+  static final _unpacking =
+      <(AssetBundle, MonkeyMuxManifestEntry), Future<Uint8List>>{};
+
   /// Unpacks the helper for [entry] on a worker and checks it.
   @visibleForTesting
-  Future<Uint8List> loadAssetBytes(MonkeyMuxManifestEntry entry) async {
+  Future<Uint8List> loadAssetBytes(MonkeyMuxManifestEntry entry) {
     final bundle = _assetBundle ?? rootBundle;
-    final bytes = await bundle.load(entry.asset);
-    final assetBytes = bytes.buffer.asUint8List(
-      bytes.offsetInBytes,
-      bytes.lengthInBytes,
+    final key = (bundle, entry);
+    return _unpacking.putIfAbsent(
+      key,
+      () => _unpackQueue
+          .run(() async {
+            final bytes = await bundle.load(entry.asset);
+            final verified = await compute(_verifyAssetBytes, (
+              Uint8List.sublistView(bytes),
+              entry.encoding,
+              entry.offset,
+              entry.size,
+              entry.sha256,
+              entry.archiveSha256,
+            ));
+            return verified.asUnmodifiableView();
+          })
+          .whenComplete(() {
+            _unpacking.remove(key);
+          }),
     );
-    return compute(_verifyAssetBytes, (
-      assetBytes,
-      entry.encoding,
-      entry.offset,
-      entry.size,
-      entry.sha256,
-    ));
   }
 
   Future<bool> _remoteShaMatches(
@@ -1353,8 +1374,25 @@ class MonkeyMuxInstallerService {
   }
 }
 
-Uint8List _verifyAssetBytes((Uint8List, String?, int, int, String) input) {
-  final (assetBytes, encoding, offset, size, expectedSha) = input;
+Uint8List _verifyAssetBytes(
+  (Uint8List, String?, int, int, String, String?) input,
+) {
+  final (assetBytes, encoding, offset, size, expectedSha, archiveSha) = input;
+  if (encoding == 'xz') {
+    // Check the complete stream before early termination, including data
+    // after the selected member. Bound allocations before trusting a size.
+    const maxMemberBytes = 32 << 20;
+    if (size <= 0 ||
+        size > maxMemberBytes ||
+        offset < 0 ||
+        offset > 2 * maxMemberBytes ||
+        archiveSha == null ||
+        sha256.convert(assetBytes).toString() != archiveSha) {
+      throw const MonkeyMuxInstallException(
+        'The bundled MonkeyMux archive is damaged.',
+      );
+    }
+  }
   final bytes = switch (encoding) {
     null || '' || 'none' => assetBytes,
     'xz' => _unpackXzMember(assetBytes, offset, size),
@@ -1380,9 +1418,13 @@ Uint8List _unpackXzMember(Uint8List archive, int offset, int size) {
     // rest of the archive as missing.
     // ignore: close_sinks
     final member = _ArchiveMemberSink(offset, size);
-    // The caller checks the SHA-256, so skip the checksum of the archive.
+    // The archive and the extracted member have independent SHA-256 checks.
     // ignore: close_sinks
-    final decoder = XzChunkedDecoder(member, verify: false);
+    final decoder = XzChunkedDecoder(
+      member,
+      verify: false,
+      maxDictionarySize: 16 << 20,
+    );
     const pieceLength = 64 * 1024;
     for (
       var start = 0;

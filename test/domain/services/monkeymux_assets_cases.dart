@@ -58,7 +58,12 @@ class _BytesAssetBundle extends CachingAssetBundle {
   final Uint8List _bytes;
 
   @override
-  Future<ByteData> load(String key) async => ByteData.sublistView(_bytes);
+  Future<ByteData> load(String key) async {
+    loads++;
+    return ByteData.sublistView(_bytes);
+  }
+
+  int loads = 0;
 }
 
 /// Registers tests from monkeymux_assets_test.dart.
@@ -121,6 +126,22 @@ void registerDomainServicesMonkeymuxAssetsTests() {
       }
     });
 
+    test('overlapping requests for the same member use one decode', () async {
+      final entry = manifest.entryForPlatform('linux-arm64')!;
+      final archive = Uint8List.sublistView(await rootBundle.load(entry.asset));
+      final bundle = _BytesAssetBundle(archive);
+      final loader = _installer(manifest, bundle);
+      final values = await Future.wait([
+        loader.loadAssetBytes(entry),
+        loader.loadAssetBytes(entry),
+      ]);
+      expect(bundle.loads, 1);
+      expect(identical(values[0], values[1]), isTrue);
+      expect(() => values.first[0] = 0, throwsUnsupportedError);
+      await loader.loadAssetBytes(entry);
+      expect(bundle.loads, 2);
+    });
+
     test('damaged archives and wrong positions never give a helper', () async {
       final entry = manifest.entryForPlatform('darwin-arm64')!;
       final archive = Uint8List.sublistView(await rootBundle.load(entry.asset));
@@ -133,6 +154,7 @@ void registerDomainServicesMonkeymuxAssetsTests() {
               asset: entry.asset,
               encoding: entry.encoding,
               offset: offset ?? entry.offset,
+              archiveSha256: entry.archiveSha256,
               size: size ?? entry.size,
               sha256: entry.sha256,
             ),
@@ -142,6 +164,11 @@ void registerDomainServicesMonkeymuxAssetsTests() {
       final corrupt = Uint8List.fromList(archive);
       corrupt[archive.length ~/ 3] ^= 0xff;
       for (final (name, attempt) in [
+        (
+          'last byte missing',
+          () => load(Uint8List.sublistView(archive, 0, archive.length - 1)),
+        ),
+        ('appended bytes', () => load(Uint8List.fromList([...archive, 0]))),
         ('empty', () => load(Uint8List(0))),
         (
           'truncated',
@@ -153,6 +180,7 @@ void registerDomainServicesMonkeymuxAssetsTests() {
         ('past the end', () => load(archive, offset: 1 << 40)),
         ('short', () => load(archive, size: entry.size - 1)),
         ('negative size', () => load(archive, size: -1)),
+        ('oversized', () => load(archive, size: 1 << 40)),
       ]) {
         await expectLater(
           attempt(),

@@ -1658,6 +1658,10 @@ class _InstallHarness {
               'asset': 'assets/test/monkeymux',
               'encoding': (encoding?.contains('xz') ?? false) ? 'xz' : encoding,
               'sha256': digest,
+              if (encoding?.contains('xz') ?? false)
+                'archiveSha256': sha256
+                    .convert(bundle.assets['assets/test/monkeymux']!)
+                    .toString(),
               'size': binary.length,
               if (signed)
                 'macosSigningIdentifier': 'xyz.depollsoft.monkeyssh.monkeymux',

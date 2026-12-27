@@ -15,7 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from verify_monkeymux_assets import PLATFORMS, read_helpers, verify, write_helpers
-from sign_monkeymux_assets import IDENTIFIER, TEAM, sign_assets
+from sign_monkeymux_assets import IDENTIFIER, TEAM, sign_assets, verify_signature
 
 
 class MonkeyMuxCacheTest(unittest.TestCase):
@@ -163,6 +163,18 @@ class MonkeyMuxCacheTest(unittest.TestCase):
         entries['darwin-amd64']['platform'] = 'linux-amd64'
         self.write_manifest()
         with self.assertRaisesRegex(ValueError, 'order'):
+            verify(self.assets, '1.2.3')
+
+    def test_all_members_must_name_the_digest_of_their_archive(self):
+        self.manifest['entries'][1]['archiveSha256'] = '0' * 64
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, 'archive digest'):
+            verify(self.assets, '1.2.3')
+
+    def test_rejects_sizes_before_decompressing(self):
+        self.manifest['entries'][0]['size'] = 1 << 40
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, 'fill their archive'):
             verify(self.assets, '1.2.3')
 
     def test_damaged_archives_are_rejected(self):
@@ -331,6 +343,38 @@ class MonkeyMuxCacheTest(unittest.TestCase):
                     verify(self.assets, '1.2.3')
                 self.manifest = original
                 self.write_manifest()
+
+
+class SignedMacHelpersTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'darwin' and os.getenv('MONKEYMUX_SIGNED_TEST_CACHE'),
+                         'requires the macOS release fixture')
+    def test_repack_preserves_both_developer_id_signatures(self):
+        cache = Path(os.environ['MONKEYMUX_SIGNED_TEST_CACHE'])
+        original = ROOT / 'assets/monkeymux'
+        manifest = json.loads((original / 'manifest.json').read_text())
+        version = manifest['version']
+        expected = read_helpers(original, manifest)
+        signed = {}
+        for entry in manifest['entries']:
+            if entry['platform'].startswith('darwin-'):
+                binary = cache / entry['sha256'] / 'monkeymux'
+                if not binary.is_file():
+                    self.skipTest('No release signature for this exact build')
+                signed[entry['platform']] = binary.read_bytes()
+        self.assertEqual(set(signed), {'darwin-arm64', 'darwin-amd64'})
+        with tempfile.TemporaryDirectory() as scratch:
+            work = Path(scratch)
+            assets = work / 'monkeymux'
+            shutil.copytree(original, assets)
+            sign_assets(assets, version, cache, reuse=True)
+            _, result = verify(assets, version)
+            expected.update(signed)
+            self.assertTrue(result == expected, 'repacking changed executable bytes')
+            for platform in signed:
+                unpacked = work / platform
+                unpacked.write_bytes(result[platform])
+                unpacked.chmod(0o700)
+                verify_signature(unpacked)
 
 
 if __name__ == '__main__':

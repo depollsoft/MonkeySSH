@@ -29,10 +29,14 @@ executables, and the same SHA-256 digests, on every supported build host.
 
 The helpers for each CPU share most of their code, so they are packed one after
 another into one xz archive per CPU (`assets/monkeymux/bin/helpers-<cpu>.xz`).
-The manifest records the offset, size and SHA-256 of each helper. The app
-unpacks an archive only when it installs a helper. Archive bytes can differ
-between liblzma versions. Nothing depends on them, because every check covers
-the unpacked helper.
+The manifest records the offset, size and SHA-256 of each helper and the SHA-256 of its archive.
+The app verifies the archive before decoding and the selected helper before
+upload. Each build records its own archive digest because liblzma versions can
+produce different bytes. Helper identity still uses the executable digest.
+
+The decoder uses a 16 MiB dictionary and accepts individual helpers up to
+32 MiB. Concurrent installs share an in-flight decode of the same helper.
+Different decodes run one at a time to limit peak memory.
 
 ## CI and releases
 

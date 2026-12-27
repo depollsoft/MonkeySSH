@@ -49,11 +49,14 @@ class WidgetShotsTest(unittest.TestCase):
                 self.assertTrue(shots.take(self.tree, self.scenes, self.tree / 'build/shots/after', args))
 
     def test_baseline_resolves_its_own_packages_without_building_helpers(self):
-        (self.tree / 'pubspec.yaml').write_text('    - assets/monkeymux/bin/linux-amd64/\n')
+        (self.tree / 'pubspec.yaml').write_text(
+            '    - assets/monkeymux/bin/linux-amd64/\n'
+            '    - assets/monkeymux/bin/helpers-arm64.xz\n')
         with mock.patch.object(shots, 'prepare_checkout') as prepare:
             shots.prepare_baseline(self.tree)
         prepare.assert_called_once_with(self.tree)
         self.assertTrue((self.tree / 'assets/monkeymux/bin/linux-amd64').is_dir())
+        self.assertTrue((self.tree / 'assets/monkeymux/bin/helpers-arm64.xz').is_file())
         self.assertTrue((self.tree / 'assets/monkeymux/manifest.json').is_file())
 
 

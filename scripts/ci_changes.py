@@ -34,7 +34,6 @@ DEPENDENCY_LOCKS = {
 }
 PAYLOAD_SCRIPTS = {
     'scripts/build_monkeymux_assets.sh',
-    'scripts/deterministic_gzip.go',
     'scripts/verify_monkeymux_assets.py',
 }
 
