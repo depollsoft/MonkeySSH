@@ -6,6 +6,8 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:markdown/markdown.dart' as md;
 import 'package:material_ui/material_ui.dart';
 
+import 'acp_markdown_source.dart';
+
 /// A [MarkdownBody] for a reply that grows while it is on screen.
 ///
 /// [MarkdownBody] replaces every text it shows each time its source changes.
@@ -67,26 +69,6 @@ bool _mayContainReferenceDefinition(String text) => text.contains(']:');
 final _openingFencePattern = RegExp(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$');
 final _listMarkerPattern = RegExp(r'^(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)');
 final _partialOrderedListMarkerPattern = RegExp(r'^[ ]{0,3}\d{1,9}$');
-final _htmlType1StartPattern = RegExp(
-  r'^<(?:pre|script|style|textarea)(?:\s|>|$)',
-  caseSensitive: false,
-);
-final _htmlType1EndPattern = RegExp(
-  '</(?:pre|script|style|textarea)>',
-  caseSensitive: false,
-);
-final _htmlDeclarationStartPattern = RegExp('^<![A-Za-z]');
-final _htmlCdataStartPattern = RegExp(r'^<!\[CDATA\[', caseSensitive: false);
-
-enum _HtmlBlockKind {
-  type1,
-  comment,
-  processingInstruction,
-  declaration,
-  cdata,
-  blankLineTerminated,
-}
-
 (String, int)? _matchOpeningFence(String line) {
   final match = _openingFencePattern.firstMatch(line);
   if (match == null) return null;
@@ -119,34 +101,6 @@ bool _isClosingFence(String line, String fenceChar, int minLength) {
   }
   return true;
 }
-
-_HtmlBlockKind? _matchHtmlBlockStart(String line) {
-  var index = 0;
-  var spaces = 0;
-  while (index < line.length && line.codeUnitAt(index) == 0x20 && spaces < 3) {
-    index++;
-    spaces++;
-  }
-  if (index >= line.length || line.codeUnitAt(index) != 0x3C) return null;
-  final rest = index == 0 ? line : line.substring(index);
-  if (rest.startsWith('<!--')) return _HtmlBlockKind.comment;
-  if (rest.startsWith('<?')) return _HtmlBlockKind.processingInstruction;
-  if (_htmlCdataStartPattern.hasMatch(rest)) return _HtmlBlockKind.cdata;
-  if (_htmlDeclarationStartPattern.hasMatch(rest)) {
-    return _HtmlBlockKind.declaration;
-  }
-  if (_htmlType1StartPattern.hasMatch(rest)) return _HtmlBlockKind.type1;
-  return _HtmlBlockKind.blankLineTerminated;
-}
-
-bool _endsHtmlBlock(String line, _HtmlBlockKind kind) => switch (kind) {
-  _HtmlBlockKind.type1 => _htmlType1EndPattern.hasMatch(line),
-  _HtmlBlockKind.comment => line.contains('-->'),
-  _HtmlBlockKind.processingInstruction => line.contains('?>'),
-  _HtmlBlockKind.declaration => line.contains('>'),
-  _HtmlBlockKind.cdata => line.contains(']]>'),
-  _HtmlBlockKind.blankLineTerminated => line.trim().isEmpty,
-};
 
 /// Whether [line] begins an independent top-level block that cannot continue a
 /// preceding loose list, blockquote, indented code block, or HTML block.
@@ -211,7 +165,7 @@ int findFinalizedMarkdownPrefixLength(String data) {
 
   String? fenceChar;
   var fenceLength = 0;
-  _HtmlBlockKind? htmlBlock;
+  AcpHtmlBlock? htmlBlock;
   var sawNonBlankBefore = false;
   var lastBlankEndOffset = 0;
   var lastSafeSplitOffset = 0;
@@ -230,7 +184,7 @@ int findFinalizedMarkdownPrefixLength(String data) {
     }
 
     if (htmlBlock != null) {
-      if (htmlBlock == _HtmlBlockKind.blankLineTerminated) {
+      if (htmlBlock == AcpHtmlBlock.blankLineTerminated) {
         if (trimmed.isEmpty) {
           htmlBlock = null;
           if (sawNonBlankBefore) {
@@ -241,7 +195,7 @@ int findFinalizedMarkdownPrefixLength(String data) {
         }
         continue;
       }
-      if (_endsHtmlBlock(line, htmlBlock)) {
+      if (acpEndsHtmlBlock(line, htmlBlock)) {
         htmlBlock = null;
       }
       sawNonBlankBefore = true;
@@ -275,10 +229,10 @@ int findFinalizedMarkdownPrefixLength(String data) {
       continue;
     }
 
-    final htmlStart = _matchHtmlBlockStart(line);
+    final htmlStart = acpHtmlBlockStart(line);
     if (htmlStart != null &&
-        (htmlStart == _HtmlBlockKind.blankLineTerminated ||
-            !_endsHtmlBlock(line, htmlStart))) {
+        (htmlStart == AcpHtmlBlock.blankLineTerminated ||
+            !acpEndsHtmlBlock(line, htmlStart))) {
       htmlBlock = htmlStart;
     }
     sawNonBlankBefore = true;
