@@ -220,7 +220,7 @@ func (s *muxServer) setWindowWorktree(windowID, rawPath string) (windowSnapshot,
 		s.refreshProcessMetadata(windowID)
 	}
 
-	var persistKey sessionWorktreeKey
+	var persistKey sessionMetadataKey
 	shouldPersist := false
 	s.mu.Lock()
 	window = s.windowByIDLocked(windowID)
@@ -232,13 +232,13 @@ func (s *muxServer) setWindowWorktree(windowID, rawPath string) (windowSnapshot,
 		window.nativeAcpSessionID = discoveredNativeSessionID
 	}
 	window.worktreePath = resolvedPath
-	if key, ok := window.sessionWorktreeKeyLocked(); ok {
+	if key, ok := window.sessionMetadataKeyLocked(); ok {
 		window.worktreeSessionKey = key
 		window.worktreeSessionPending = false
 		persistKey = key
 		shouldPersist = true
 	} else {
-		window.worktreeSessionKey = sessionWorktreeKey{}
+		window.worktreeSessionKey = sessionMetadataKey{}
 		window.worktreeSessionPending = resolvedPath != ""
 	}
 	updated := s.snapshotLocked(window)
