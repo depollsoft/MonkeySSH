@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import '../../domain/models/app_distribution.dart';
+
 /// Secure storage that keeps iOS keychain items at
 /// `first_unlock_this_device` accessibility.
 ///
@@ -21,6 +23,12 @@ class HardenedKeychainStore {
     accessibility: KeychainAccessibility.first_unlock_this_device,
   );
   static const _legacyIosOptions = IOSOptions.defaultOptions;
+  // The Developer ID app has no provisioning profile for the data-protection
+  // keychain. Use its own service name in the user's login keychain.
+  static const _directMacOptions = MacOsOptions(
+    accountName: 'xyz.depollsoft.monkeyssh.direct',
+    usesDataProtectionKeychain: false,
+  );
   static const _macosDataProtectionOptions = MacOsOptions.defaultOptions;
   static const _macosFileKeychainOptions = MacOsOptions(
     usesDataProtectionKeychain: false,
@@ -33,6 +41,9 @@ class HardenedKeychainStore {
   /// falling back to the login keychain on macOS builds without data-protection
   /// keychain entitlements.
   Future<String?> read(String key) async {
+    if (isDirectMac) {
+      return _storage.read(key: key, mOptions: _directMacOptions);
+    }
     if (defaultTargetPlatform == TargetPlatform.macOS) {
       String? current;
       try {
@@ -88,6 +99,13 @@ class HardenedKeychainStore {
   /// Writes [value] for [key] with hardened iOS accessibility, or falls back to
   /// the macOS login keychain when data-protection entitlements are absent.
   Future<void> write(String key, String value) async {
+    if (isDirectMac) {
+      return _storage.write(
+        key: key,
+        value: value,
+        mOptions: _directMacOptions,
+      );
+    }
     if (defaultTargetPlatform == TargetPlatform.macOS) {
       try {
         await _storage.write(

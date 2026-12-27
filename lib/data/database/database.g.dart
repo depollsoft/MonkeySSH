@@ -3116,7 +3116,7 @@ class Host extends DataClass implements Insertable<Host> {
   final int? notificationsMutedUntilMs;
 
   /// Whether native agent chats on this host may delegate tasks to other host
-  /// agents and start "Any agent" chats.
+  /// agents.
   final bool agentHandoff;
 
   /// Whether MonkeyMux on this host exposes workspace orchestrator MCP tools

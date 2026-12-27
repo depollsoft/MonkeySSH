@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:monkeyssh/domain/services/diagnostics_log_service.dart';
 import 'package:monkeyssh/domain/services/ssh_exec_queue.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
 
@@ -452,6 +454,177 @@ void registerDomainServicesSshSessionRuntimeTests() {
 
       loginOpen.complete(loginShell);
       expect(await session.getShell(), same(loginShell));
+    });
+
+    group('terminal output diagnostics', () {
+      late DiagnosticsLogService log;
+
+      setUp(() {
+        log = DiagnosticsLogService.debugInstance = DiagnosticsLogService(
+          enabled: true,
+        );
+      });
+
+      tearDown(() {
+        DiagnosticsLogService.debugInstance = null;
+        log.dispose();
+      });
+
+      /// Runs [body] with an open shell and an empty log.
+      void withShell(
+        void Function(
+          FakeAsync async,
+          SshSession session,
+          void Function(String data) receive,
+        )
+        body,
+      ) => fakeAsync((async) {
+        final client = MockSshClient();
+        final shell = MockSessionWithChannel();
+        final stdout = StreamController<Uint8List>();
+        when(() => client.execute(any(), pty: any(named: 'pty')))
+            .thenAnswer((_) async => shell);
+        when(() => shell.stdout).thenAnswer((_) => stdout.stream);
+        when(() => shell.stderr).thenAnswer((_) => const Stream.empty());
+        when(() => shell.done).thenAnswer((_) => Completer<void>().future);
+        final session = SshSession(
+          connectionId: 88012,
+          hostId: 1,
+          client: client,
+          config: const SshConnectionConfig(
+            hostname: 'example.com',
+            port: 22,
+            username: 'tester',
+          ),
+        )..getOrCreateTerminal();
+        unawaited(session.getShell(requestPty: false, command: 'attach'));
+        async.elapse(const Duration(seconds: 2));
+        log.clear();
+        body(
+          async,
+          session,
+          (data) => stdout.add(Uint8List.fromList(utf8.encode(data))),
+        );
+        unawaited(session.closeShell(waitForStreams: false));
+        unawaited(stdout.close());
+        async.elapse(abandonedSshExecCloseGrace);
+      });
+
+      List<DiagnosticsLogEntry> logged(String message) => [
+        for (final entry in log.snapshot())
+          if (entry.message == message) entry,
+      ];
+
+      int summed(String field) => logged('io_summary')
+          .fold(0, (sum, entry) => sum + ((entry.fields[field] as int?) ?? 0));
+
+      test('an animated title is counted rather than logged per frame', () {
+        withShell((async, session, receive) {
+          for (var frame = 0; frame < 30; frame += 1) {
+            final spinner = r'|/-\'[frame % 4];
+            receive('\x1b]0;$spinner Working\x07\r$spinner step $frame');
+            async.elapse(const Duration(milliseconds: 100));
+          }
+        });
+
+        // A pump is timed with a real clock, so a busy machine can make some of
+        // them slow enough to be logged on their own.
+        final pumps = logged('pump');
+        for (final pump in pumps) {
+          expect(pump.fields['durationMs'], greaterThanOrEqualTo(8));
+        }
+        expect(summed('parsePumps') + pumps.length, 30);
+        expect(summed('titleChanges'), 30);
+        final summaries = logged('io_summary');
+        expect(summaries.length, lessThanOrEqualTo(4));
+        for (final summary in summaries) {
+          expect(summary.fields['worstSliceMs'], isA<int>());
+        }
+        expect(logged('window_title_changed'), hasLength(1));
+        expect(logged('icon_name_changed'), hasLength(1));
+        expect(log.exportText(), isNot(contains('Working')));
+      });
+
+      test('a pump that leaves a backlog is logged with all its fields', () {
+        withShell((async, session, receive) {
+          // Far more than one frame's budget can parse.
+          receive('line of output\r\n' * (128 * 1024));
+          async.flushMicrotasks();
+          session.debugFlushPendingTerminalOutput();
+
+          final pump = logged('pump').single;
+          expect(pump.category, 'terminal.parse');
+          expect(pump.fields.keys, [
+            'connectionId',
+            'slices',
+            'chars',
+            'durationMs',
+            'worstSliceMs',
+            'remainingChars',
+            'heldChars',
+          ]);
+          expect(pump.fields['remainingChars'], greaterThan(0));
+          expect(pump.fields['chars'], greaterThan(0));
+        });
+      });
+
+      test('title entries mark only a title appearing or going away', () {
+        withShell((async, session, receive) {
+          for (final title in ['first', 'second', '', '', 'third']) {
+            receive('\x1b]0;$title\x07');
+            async.elapse(const Duration(milliseconds: 100));
+          }
+          expect(session.windowTitle, 'third');
+          expect(session.iconName, 'third');
+        });
+
+        expect(
+          logged('window_title_changed').map((e) => e.fields['hasTitle']),
+          [true, false, true],
+        );
+        expect(logged('icon_name_changed').map((e) => e.fields['hasIcon']), [
+          true,
+          false,
+          true,
+        ]);
+        expect(summed('titleChanges'), 4);
+      });
+
+      test('closing the shell reports a pump after the last summary', () {
+        withShell((async, session, receive) {
+          // Longer than the default, so no chunk is parsed as it arrives.
+          session.debugTerminalOutputFlushInterval = const Duration(
+            milliseconds: 10,
+          );
+          receive('first');
+          async.elapse(const Duration(milliseconds: 995));
+          // Arrives before the summary at 1 s and is parsed after it.
+          receive('second');
+          async.elapse(const Duration(milliseconds: 100));
+          expect(summed('stdoutChunks'), 2);
+        });
+
+        expect(summed('stdoutChunks'), 2);
+        expect(summed('parsePumps') + logged('pump').length, 2);
+      });
+
+      test('closing the shell reports a title after the last summary', () {
+        withShell((async, session, receive) {
+          receive('first');
+          async.elapse(const Duration(milliseconds: 900));
+          // A frame that is never closed is held back past the summary at 1 s.
+          receive('\x1b[?2026h\x1b]0;held\x07');
+          async.elapse(const Duration(milliseconds: 150));
+          expect(summed('stdoutChunks'), 2);
+          expect(session.windowTitle, isNull);
+
+          async.elapse(const Duration(milliseconds: 150));
+          expect(session.windowTitle, 'held');
+          expect(summed('titleChanges'), 0);
+        });
+
+        expect(summed('titleChanges'), 1);
+      });
     });
   });
 }

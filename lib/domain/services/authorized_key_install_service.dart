@@ -20,6 +20,7 @@ import 'diagnostics_log_service.dart';
 import 'host_key_prompt_handler_provider.dart';
 import 'remote_file_service.dart' show shellEscapePosix;
 import 'ssh_exec_queue.dart';
+import 'ssh_identity_cache.dart';
 import 'ssh_service.dart';
 
 /// Marker printed by the install script so login banners cannot confuse the
@@ -527,6 +528,7 @@ final keyOnlyVerifierSshServiceProvider = Provider<SshService>(
   (ref) => SshService(
     knownHostsRepository: ref.watch(knownHostsRepositoryProvider),
     hostKeyPromptHandler: ref.watch(hostKeyPromptHandlerProvider),
+    identityCache: ref.watch(sshIdentityCacheProvider),
   ),
 );
 

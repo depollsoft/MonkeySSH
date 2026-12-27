@@ -6,12 +6,15 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:markdown/markdown.dart' as md;
 import 'package:material_ui/material_ui.dart';
 
+import 'acp_markdown_source.dart';
+
 /// A [MarkdownBody] for a reply that grows while it is on screen.
 ///
 /// [MarkdownBody] replaces every text it shows each time its source changes.
 /// This keeps both the parsed Markdown blocks and their widgets for finalized
-/// top-level prefixes, so a word that streams in only parses and rebuilds the
-/// trailing open block instead of re-parsing the full message.
+/// top-level prefixes, so a word that streams in only parses the trailing open
+/// block instead of re-parsing the full message. Within that block, it keeps
+/// the widgets of the list items and table rows that did not change.
 class AcpMarkdownBody extends MarkdownBody {
   /// Creates a Markdown body.
   const AcpMarkdownBody({
@@ -37,6 +40,21 @@ class AcpMarkdownBody extends MarkdownBody {
   @visibleForTesting
   final ValueChanged<String>? debugOnParse;
 
+  /// Whether [context] is inside the last block of this Markdown body.
+  /// Check on scroll start so identical code blocks can be distinguished
+  /// without wrapping or rebuilding a block when another follows it.
+  static bool isLastBlock(BuildContext context) {
+    final body = context.findAncestorStateOfType<_AcpMarkdownBodyState>();
+    if (body == null || body._children.isEmpty) return false;
+    final last = body._children.last;
+    var found = false;
+    context.visitAncestorElements((ancestor) {
+      found = identical(ancestor.widget, last);
+      return !found && ancestor != body.context;
+    });
+    return found;
+  }
+
   @override
   State<MarkdownWidget> createState() => _AcpMarkdownBodyState();
 
@@ -51,26 +69,6 @@ bool _mayContainReferenceDefinition(String text) => text.contains(']:');
 final _openingFencePattern = RegExp(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$');
 final _listMarkerPattern = RegExp(r'^(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)');
 final _partialOrderedListMarkerPattern = RegExp(r'^[ ]{0,3}\d{1,9}$');
-final _htmlType1StartPattern = RegExp(
-  r'^<(?:pre|script|style|textarea)(?:\s|>|$)',
-  caseSensitive: false,
-);
-final _htmlType1EndPattern = RegExp(
-  '</(?:pre|script|style|textarea)>',
-  caseSensitive: false,
-);
-final _htmlDeclarationStartPattern = RegExp('^<![A-Za-z]');
-final _htmlCdataStartPattern = RegExp(r'^<!\[CDATA\[', caseSensitive: false);
-
-enum _HtmlBlockKind {
-  type1,
-  comment,
-  processingInstruction,
-  declaration,
-  cdata,
-  blankLineTerminated,
-}
-
 (String, int)? _matchOpeningFence(String line) {
   final match = _openingFencePattern.firstMatch(line);
   if (match == null) return null;
@@ -103,34 +101,6 @@ bool _isClosingFence(String line, String fenceChar, int minLength) {
   }
   return true;
 }
-
-_HtmlBlockKind? _matchHtmlBlockStart(String line) {
-  var index = 0;
-  var spaces = 0;
-  while (index < line.length && line.codeUnitAt(index) == 0x20 && spaces < 3) {
-    index++;
-    spaces++;
-  }
-  if (index >= line.length || line.codeUnitAt(index) != 0x3C) return null;
-  final rest = index == 0 ? line : line.substring(index);
-  if (rest.startsWith('<!--')) return _HtmlBlockKind.comment;
-  if (rest.startsWith('<?')) return _HtmlBlockKind.processingInstruction;
-  if (_htmlCdataStartPattern.hasMatch(rest)) return _HtmlBlockKind.cdata;
-  if (_htmlDeclarationStartPattern.hasMatch(rest)) {
-    return _HtmlBlockKind.declaration;
-  }
-  if (_htmlType1StartPattern.hasMatch(rest)) return _HtmlBlockKind.type1;
-  return _HtmlBlockKind.blankLineTerminated;
-}
-
-bool _endsHtmlBlock(String line, _HtmlBlockKind kind) => switch (kind) {
-  _HtmlBlockKind.type1 => _htmlType1EndPattern.hasMatch(line),
-  _HtmlBlockKind.comment => line.contains('-->'),
-  _HtmlBlockKind.processingInstruction => line.contains('?>'),
-  _HtmlBlockKind.declaration => line.contains('>'),
-  _HtmlBlockKind.cdata => line.contains(']]>'),
-  _HtmlBlockKind.blankLineTerminated => line.trim().isEmpty,
-};
 
 /// Whether [line] begins an independent top-level block that cannot continue a
 /// preceding loose list, blockquote, indented code block, or HTML block.
@@ -195,7 +165,7 @@ int findFinalizedMarkdownPrefixLength(String data) {
 
   String? fenceChar;
   var fenceLength = 0;
-  _HtmlBlockKind? htmlBlock;
+  AcpHtmlBlock? htmlBlock;
   var sawNonBlankBefore = false;
   var lastBlankEndOffset = 0;
   var lastSafeSplitOffset = 0;
@@ -214,7 +184,7 @@ int findFinalizedMarkdownPrefixLength(String data) {
     }
 
     if (htmlBlock != null) {
-      if (htmlBlock == _HtmlBlockKind.blankLineTerminated) {
+      if (htmlBlock == AcpHtmlBlock.blankLineTerminated) {
         if (trimmed.isEmpty) {
           htmlBlock = null;
           if (sawNonBlankBefore) {
@@ -225,7 +195,7 @@ int findFinalizedMarkdownPrefixLength(String data) {
         }
         continue;
       }
-      if (_endsHtmlBlock(line, htmlBlock)) {
+      if (acpEndsHtmlBlock(line, htmlBlock)) {
         htmlBlock = null;
       }
       sawNonBlankBefore = true;
@@ -259,10 +229,10 @@ int findFinalizedMarkdownPrefixLength(String data) {
       continue;
     }
 
-    final htmlStart = _matchHtmlBlockStart(line);
+    final htmlStart = acpHtmlBlockStart(line);
     if (htmlStart != null &&
-        (htmlStart == _HtmlBlockKind.blankLineTerminated ||
-            !_endsHtmlBlock(line, htmlStart))) {
+        (htmlStart == AcpHtmlBlock.blankLineTerminated ||
+            !acpEndsHtmlBlock(line, htmlStart))) {
       htmlBlock = htmlStart;
     }
     sawNonBlankBefore = true;
@@ -284,12 +254,12 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
   String _finalizedPrefix = '';
   final _finalizedBlocks = <_Block>[];
   final _trailingBlocks = <_Block>[];
-  late MarkdownStyleSheet _styleSheet;
+
+  /// Holds the widgets of every block that is kept, so a new one replaces them
+  /// all.
+  late MarkdownBuilder _builder;
   late Widget _spacer;
   List<Widget> _children = const [];
-
-  /// Collects the recognizers of the block that is being built.
-  var _recognizers = <GestureRecognizer>[];
 
   @override
   void didChangeDependencies() {
@@ -304,7 +274,13 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
         widget.styleSheet == oldWidget.styleSheet &&
         widget.blockInputs == oldWidget.blockInputs;
     if (!keepsBlocks || widget.data != oldWidget.data) {
-      _update(keepsBlocks: keepsBlocks);
+      // A late reference can change the layout of an earlier table. Reusing
+      // widgets below it can leave link focus rectangles at their old offsets.
+      final referencesInTable =
+          widget.data.contains('|') &&
+          (_mayContainReferenceDefinition(widget.data) ||
+              _mayContainReferenceDefinition(oldWidget.data));
+      _update(keepsBlocks: keepsBlocks && !referencesInTable);
     }
   }
 
@@ -314,18 +290,14 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
     super.dispose();
   }
 
-  void _dropBlocksFrom(List<_Block> target, int start) {
-    for (final block in target.skip(start)) {
+  void _dropAllBlocks() {
+    for (final block in [..._finalizedBlocks, ..._trailingBlocks]) {
       for (final recognizer in block.recognizers) {
         recognizer.dispose();
       }
     }
-    target.length = start;
-  }
-
-  void _dropAllBlocks() {
-    _dropBlocksFrom(_finalizedBlocks, 0);
-    _dropBlocksFrom(_trailingBlocks, 0);
+    _finalizedBlocks.clear();
+    _trailingBlocks.clear();
     _finalizedPrefix = '';
   }
 
@@ -349,31 +321,34 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
     return blocks;
   }
 
-  MarkdownBuilder _createBuilder() => MarkdownBuilder(
-    delegate: this,
-    selectable: widget.selectable,
-    styleSheet: _styleSheet,
-    imageDirectory: widget.imageDirectory,
-    imageBuilder: widget.imageBuilder,
-    checkboxBuilder: widget.checkboxBuilder,
-    bulletBuilder: widget.bulletBuilder,
-    builders: widget.builders,
-    paddingBuilders: widget.paddingBuilders,
-    fitContent: widget.fitContent,
-    listItemCrossAxisAlignment: widget.listItemCrossAxisAlignment,
-    onSelectionChanged: widget.onSelectionChanged,
-    onTapText: widget.onTapText,
-    contextMenuBuilder: widget.contextMenuBuilder,
-    softLineBreak: widget.softLineBreak,
-  );
+  MarkdownBuilder _createBuilder(MarkdownStyleSheet styleSheet) =>
+      MarkdownBuilder(
+        delegate: this,
+        selectable: widget.selectable,
+        styleSheet: styleSheet,
+        imageDirectory: widget.imageDirectory,
+        imageBuilder: widget.imageBuilder,
+        checkboxBuilder: widget.checkboxBuilder,
+        bulletBuilder: widget.bulletBuilder,
+        builders: widget.builders,
+        paddingBuilders: widget.paddingBuilders,
+        fitContent: widget.fitContent,
+        listItemCrossAxisAlignment: widget.listItemCrossAxisAlignment,
+        onSelectionChanged: widget.onSelectionChanged,
+        onTapText: widget.onTapText,
+        contextMenuBuilder: widget.contextMenuBuilder,
+        softLineBreak: widget.softLineBreak,
+        reusesBlocks: true,
+      );
 
   void _update({required bool keepsBlocks}) {
     if (!keepsBlocks) {
-      _styleSheet = MarkdownStyleSheet.fromTheme(Theme.of(context))
+      final styleSheet = MarkdownStyleSheet.fromTheme(Theme.of(context))
           .copyWith(textScaler: MediaQuery.textScalerOf(context))
           .merge(widget.styleSheet);
-      _spacer = SizedBox(height: _styleSheet.blockSpacing);
       _dropAllBlocks();
+      _builder = _createBuilder(styleSheet);
+      _spacer = SizedBox(height: styleSheet.blockSpacing);
     }
 
     final data = widget.data;
@@ -393,68 +368,48 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
         ? data
         : data.substring(_finalizedPrefix.length);
     final newlyFinalizedLength = findFinalizedMarkdownPrefixLength(suffix);
-    final builder = _createBuilder();
-
+    final finalized = _parseTopLevelBlocks(
+      suffix.substring(0, newlyFinalizedLength),
+    );
+    final trailing = _parseTopLevelBlocks(
+      suffix.substring(newlyFinalizedLength),
+    );
     if (newlyFinalizedLength > 0) {
-      final newlyFinalizedSlice = suffix.substring(0, newlyFinalizedLength);
-      final parsedFinalized = _parseTopLevelBlocks(newlyFinalizedSlice);
-      // Reuse any leading trailing-block widgets whose AST already matches
-      // before freezing them into [_finalizedBlocks].
-      var reused = 0;
-      if (keepsBlocks) {
-        while (reused < _trailingBlocks.length &&
-            reused < parsedFinalized.length &&
-            _areSameNodes(
-              _trailingBlocks[reused].nodes,
-              parsedFinalized[reused],
-            )) {
-          _finalizedBlocks.add(_trailingBlocks[reused]);
-          reused++;
-        }
-      }
-      // Drop remaining stale trailing blocks before building newly finalized
-      // blocks and the new trailing open slice.
-      _dropBlocksFrom(_trailingBlocks, reused);
-      _trailingBlocks.clear();
-      for (final nodes in parsedFinalized.skip(reused)) {
-        _recognizers = [];
-        final children = builder.build(nodes);
-        _finalizedBlocks.add((
-          nodes: nodes,
-          children: children,
-          recognizers: _recognizers,
-        ));
-      }
       _finalizedPrefix = data.substring(
         0,
         _finalizedPrefix.length + newlyFinalizedLength,
       );
     }
 
-    final trailingSlice = _finalizedPrefix.isEmpty
-        ? data
-        : data.substring(_finalizedPrefix.length);
-    final trailingParsed = _parseTopLevelBlocks(trailingSlice);
-    var keptTrailing = 0;
-    if (keepsBlocks) {
-      while (keptTrailing < _trailingBlocks.length &&
-          keptTrailing < trailingParsed.length &&
-          _areSameNodes(
-            _trailingBlocks[keptTrailing].nodes,
-            trailingParsed[keptTrailing],
-          )) {
-        keptTrailing++;
+    final keepsParts = !_isTextJoined(
+      [..._finalizedBlocks, ..._trailingBlocks].expand((block) => block.nodes),
+      _finalizedBlocks
+          .expand((block) => block.nodes)
+          .followedBy(finalized.followedBy(trailing).expand((nodes) => nodes)),
+    );
+    final old = [..._trailingBlocks];
+    _trailingBlocks.clear();
+    final usedRecognizers = Set<GestureRecognizer>.identity();
+    for (final (index, nodes) in finalized.followedBy(trailing).indexed) {
+      final _Block block;
+      if (index < old.length &&
+          _reuseNodes(old[index].nodes, nodes, keepsParts: keepsParts)) {
+        block = old[index];
+      } else {
+        final children = _builder.build(nodes);
+        block = (nodes: nodes, children: children, recognizers: _builder.links);
       }
+      (index < finalized.length ? _finalizedBlocks : _trailingBlocks).add(
+        block,
+      );
+      usedRecognizers.addAll(block.recognizers);
     }
-    _dropBlocksFrom(_trailingBlocks, keptTrailing);
-    for (final nodes in trailingParsed.skip(keptTrailing)) {
-      _recognizers = [];
-      final children = builder.build(nodes);
-      _trailingBlocks.add((
-        nodes: nodes,
-        children: children,
-        recognizers: _recognizers,
-      ));
+    // The items that a block keeps bring their links along from the block that
+    // it replaces.
+    for (final block in old) {
+      for (final recognizer in block.recognizers) {
+        if (!usedRecognizers.contains(recognizer)) recognizer.dispose();
+      }
     }
 
     _children = [];
@@ -471,12 +426,9 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
   }
 
   @override
-  GestureRecognizer createLink(String text, String? href, String title) {
-    final recognizer = TapGestureRecognizer()
-      ..onTap = () => widget.onTapLink?.call(text, href, title);
-    _recognizers.add(recognizer);
-    return recognizer;
-  }
+  GestureRecognizer createLink(String text, String? href, String title) =>
+      TapGestureRecognizer()
+        ..onTap = () => widget.onTapLink?.call(text, href, title);
 
   @override
   TextSpan formatText(MarkdownStyleSheet styleSheet, String code) => TextSpan(
@@ -488,27 +440,68 @@ class _AcpMarkdownBodyState extends State<AcpMarkdownBody>
   Widget build(BuildContext context) => widget._arrange(context, _children);
 }
 
-bool _isSameNode(md.Node a, md.Node b) {
-  if (identical(a, b)) return true;
-  if (a is md.Element && b is md.Element) {
-    return a.tag == b.tag &&
-        mapEquals(a.attributes, b.attributes) &&
-        _areSameNodes(a.children, b.children);
+/// Whether [next] shows the same as [old].
+///
+/// If [keepsParts], puts each node of [old] that [next] repeats in the same
+/// place back into [next], because [MarkdownBuilder] finds the widgets of an
+/// element by its identity.
+bool _reuseNodes(
+  List<md.Node>? old,
+  List<md.Node>? next, {
+  required bool keepsParts,
+}) {
+  if (old == null || next == null) return old == next;
+  var same = old.length == next.length;
+  for (var i = 0; i < old.length && i < next.length; i++) {
+    if (_reuseNode(old[i], next[i], keepsParts: keepsParts)) {
+      if (keepsParts) next[i] = old[i];
+    } else {
+      same = false;
+    }
   }
-  return a is md.Text && b is md.Text && a.text == b.text;
+  return same;
 }
 
-/// Whether [nodes] show nothing. [MarkdownBuilder] adds an empty text to an
-/// empty table cell or list item.
-bool _isBlank(List<md.Node>? nodes) =>
-    nodes == null ||
-    nodes.every((node) => node is md.Text && node.text.isEmpty);
-
-bool _areSameNodes(List<md.Node>? a, List<md.Node>? b) {
-  if (_isBlank(a) && _isBlank(b)) return true;
-  if (a == null || b == null || a.length != b.length) return a == b;
-  for (var i = 0; i < a.length; i++) {
-    if (!_isSameNode(a[i], b[i])) return false;
+bool _reuseNode(md.Node old, md.Node next, {required bool keepsParts}) {
+  if (old is md.Element && next is md.Element) {
+    return old.tag == next.tag &&
+        mapEquals(old.attributes, next.attributes) &&
+        _reuseNodes(old.children, next.children, keepsParts: keepsParts);
   }
-  return true;
+  return old is md.Text && next is md.Text && old.text == next.text;
+}
+
+/// Whether [next] is the first to have a second text next to the one of [old].
+///
+/// A screen reader finds the only text of a reply as part of the reply, and
+/// each of several texts by itself. Flutter 3.50.1 moves a text with a link to
+/// the wrong place when that changes, unless its widget is new.
+bool _isTextJoined(Iterable<md.Node> old, Iterable<md.Node> next) =>
+    _countTexts(old, countsCode: false) < 2 &&
+    _countTexts(next, countsCode: true) > _countTexts(old, countsCode: true);
+
+/// The number of texts in [nodes], without those in tables, whose cells a
+/// screen reader always finds by themselves.
+int _countTexts(Iterable<md.Node> nodes, {required bool countsCode}) {
+  var count = 0;
+  var hasInlineText = false;
+  for (final node in nodes) {
+    switch (node) {
+      case md.Element(tag: 'table'):
+        break;
+      case md.Element(tag: 'pre'):
+        if (countsCode) count++;
+      case md.Element(
+        tag: 'ul' || 'ol' || 'li' || 'blockquote' || 'section',
+        :final children,
+      ):
+        count += _countTexts(children ?? const [], countsCode: countsCode);
+      case md.Element(tag: 'p' || 'h1' || 'h2' || 'h3' || 'h4' || 'h5' || 'h6'):
+        // A heading is empty until the text after its # arrives.
+        if (node.textContent.trim().isNotEmpty) count++;
+      default:
+        hasInlineText = hasInlineText || node.textContent.trim().isNotEmpty;
+    }
+  }
+  return hasInlineText ? count + 1 : count;
 }

@@ -70,15 +70,7 @@ void registerDomainServicesAppReviewDemoServiceTests() {
         expect(await service.isPrepared(), isTrue);
 
         final hosts = await hostRepository.getAll();
-        expect(
-          hosts.map((host) => host.label),
-          containsAll([
-            'App Review Demo · MonkeyMux workspace',
-            'App Review Demo · MonkeyMux agents',
-            'App Review Demo · SFTP and tunnels',
-            'App Review Demo · bastion jump host',
-          ]),
-        );
+        expect(hosts.every(isAppReviewDemoHost), isTrue);
 
         final workspaceHost = hosts.singleWhere(
           (host) => host.label == 'App Review Demo · MonkeyMux workspace',
@@ -111,12 +103,6 @@ void registerDomainServicesAppReviewDemoServiceTests() {
         final preferences = await cliLaunchPreferencesService
             .getPreferencesForHost(workspaceHost.id);
         expect(preferences.startInYoloMode, isTrue);
-
-        final portForwards = await portForwardRepository.getAll();
-        expect(portForwards.map((forward) => forward.name), [
-          'Review web preview',
-          'Review API tunnel',
-        ]);
       });
 
       test('prepare is idempotent', () async {

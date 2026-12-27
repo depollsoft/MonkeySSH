@@ -16,6 +16,7 @@ import 'package:monkeyssh/data/database/database.dart';
 import 'package:monkeyssh/data/repositories/host_repository.dart';
 import 'package:monkeyssh/domain/models/agent_launch_preset.dart';
 import 'package:monkeyssh/domain/models/monetization.dart';
+import 'package:monkeyssh/domain/models/terminal_themes.dart';
 import 'package:monkeyssh/domain/models/tmux_state.dart';
 import 'package:monkeyssh/domain/services/local_notification_service.dart';
 import 'package:monkeyssh/domain/services/monetization_service.dart';
@@ -67,6 +68,7 @@ void main() {
     registerFallbackValue(<int>[]);
     registerFallbackValue(Uint8List(0));
     registerFallbackValue(MonetizationFeature.autoConnectAutomation);
+    registerFallbackValue(TerminalThemes.defaultDarkTheme);
   });
 
   testWidgets(
@@ -103,7 +105,7 @@ void main() {
       )..getOrCreateTerminal();
 
       when(() => hostRepository.getById(host.id)).thenAnswer((_) async => host);
-      when(() => sshClient.shell(pty: any(named: 'pty')))
+      when(() => sshClient.execute(any(), pty: any(named: 'pty')))
           .thenAnswer((_) async => shellChannel);
       when(() => shellChannel.stdout)
           .thenAnswer((_) => shellStdoutController.stream);
@@ -120,6 +122,19 @@ void main() {
           .thenAnswer((_) => Future<void>.value());
       when(() => monetizationService.canUseFeature(any()))
           .thenAnswer((_) async => true);
+      when(() => tmuxService.foregroundSessionNameOrThrow(session))
+          .thenAnswer((_) async => tmuxSessionName);
+      when(
+        () => tmuxService.hasForegroundClientOrThrow(session, tmuxSessionName),
+      ).thenAnswer((_) async => true);
+      when(
+        () => tmuxService.refreshTerminalTheme(
+          session,
+          tmuxSessionName,
+          any(),
+          extraFlags: any(named: 'extraFlags'),
+        ),
+      ).thenAnswer((_) async {});
       when(() => tmuxService.listWindows(session, tmuxSessionName)).thenAnswer(
         (_) async => const <TmuxWindow>[
           TmuxWindow(index: 1, id: '@8', name: 'shell', isActive: true),
@@ -137,6 +152,7 @@ void main() {
           tmuxSessionName,
           currentTargetWindowIndex,
           windowId: targetWindowId,
+          clientImageSignatures: any(named: 'clientImageSignatures'),
         ),
       ).thenAnswer((_) async {});
       when(() => tmuxService.watchWindowChanges(session, tmuxSessionName))
@@ -184,6 +200,7 @@ void main() {
           tmuxSessionName,
           currentTargetWindowIndex,
           windowId: targetWindowId,
+          clientImageSignatures: any(named: 'clientImageSignatures'),
         ),
       ).called(1);
     },

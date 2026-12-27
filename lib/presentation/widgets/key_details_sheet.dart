@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -11,6 +10,7 @@ import '../../domain/services/auth_service.dart';
 import '../screens/transfer_screen.dart';
 import 'adaptive_button_row.dart';
 import 'brand_empty_state.dart';
+import 'copy_button.dart';
 import 'public_key_share_sheet.dart';
 
 /// Icon representing an SSH key algorithm.
@@ -197,11 +197,7 @@ class _SshKeyDetailsSheetState extends ConsumerState<SshKeyDetailsSheet> {
             const SizedBox(height: 8),
             AdaptiveButtonRow(
               children: [
-                OutlinedButton.icon(
-                  onPressed: () => _copyToClipboard(context, sshKey.publicKey),
-                  icon: const Icon(Icons.copy),
-                  label: const Text('Copy Public Key'),
-                ),
+                CopyButton(text: sshKey.publicKey, label: 'Copy Public Key'),
                 OutlinedButton.icon(
                   onPressed: () => showPublicKeyShareSheet(context, sshKey),
                   icon: const Icon(Icons.qr_code_2),
@@ -250,10 +246,11 @@ class _SshKeyDetailsSheetState extends ConsumerState<SshKeyDetailsSheet> {
                   ),
                   if (_isPrivateKeyVisible) ...[
                     const SizedBox(height: 8),
-                    OutlinedButton.icon(
-                      onPressed: () => _confirmAndCopyPrivateKey(context),
-                      icon: const Icon(Icons.key),
-                      label: const Text('Copy Private Key'),
+                    CopyButton(
+                      text: sshKey.privateKey,
+                      label: 'Copy Private Key',
+                      icon: Icons.key,
+                      confirm: _confirmPrivateKeyCopy,
                     ),
                   ],
                 ],
@@ -272,13 +269,7 @@ class _SshKeyDetailsSheetState extends ConsumerState<SshKeyDetailsSheet> {
     );
   }
 
-  void _copyToClipboard(BuildContext context, String text) {
-    unawaited(Clipboard.setData(ClipboardData(text: text)));
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('Copied to clipboard')));
-  }
-
-  Future<void> _confirmAndCopyPrivateKey(BuildContext context) async {
+  Future<bool> _confirmPrivateKeyCopy() async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -298,9 +289,6 @@ class _SshKeyDetailsSheetState extends ConsumerState<SshKeyDetailsSheet> {
         ],
       ),
     );
-    if (confirmed != true || !context.mounted) {
-      return;
-    }
-    _copyToClipboard(context, widget.sshKey.privateKey);
+    return confirmed ?? false;
   }
 }

@@ -17,6 +17,9 @@ class SSHEd25519PublicKey implements SSHHostKey {
       throw Exception('Invalid key type: $type');
     }
     final key = reader.readString();
+    if (!reader.isDone) {
+      throw const FormatException('Trailing bytes in Ed25519 public key');
+    }
     return SSHEd25519PublicKey(key);
   }
 

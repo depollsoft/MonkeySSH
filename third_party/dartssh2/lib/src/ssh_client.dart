@@ -4,6 +4,9 @@ import 'dart:typed_data';
 
 import 'package:dartssh2/src/http/http_client.dart';
 import 'package:dartssh2/src/sftp/sftp_client.dart';
+import 'package:dartssh2/src/forward/port_forward_stub.dart'
+    if (dart.library.io) 'package:dartssh2/src/forward/port_forward_io.dart';
+import 'package:dartssh2/src/forward/port_forward_types.dart';
 import 'package:dartssh2/src/forward/dynamic_forward.dart';
 import 'package:dartssh2/src/ssh_algorithm.dart';
 import 'package:dartssh2/src/ssh_agent.dart';
@@ -209,6 +212,14 @@ class SSHClient {
   /// trusted certificate store.
   final SSHHostkeyVerifyHandler? onVerifyHostKey;
 
+  /// Like [onVerifyHostKey], and also given the host key blob in SSH wire
+  /// format, so a client can store the key itself (for example as a
+  /// `known_hosts` entry) on first contact. Like [onVerifyHostKey], it is
+  /// consulted once per connection: a rekey that presents a different key
+  /// closes the connection without asking it again. Set at most one of the
+  /// two; setting both throws [ArgumentError].
+  final SSHHostkeyBlobVerifyHandler? onVerifyHostKeyBlob;
+
   /// List of identities (key pairs or external signers) to use for
   /// authentication. Set this field to enable authentication with public key.
   final List<SSHIdentity>? identities;
@@ -227,6 +238,9 @@ class SSHClient {
 
   /// Set this field to enable the 'password' authentication method. Return null
   /// to skip to the next available authentication method.
+  ///
+  /// With [maxPasswordAttempts] above 1 it is called again after the server
+  /// rejects a password, so it can ask the user to retype it.
   final SSHPasswordRequestHandler? onPasswordRequest;
 
   /// Set this field to enable setting new passwords when the server requests
@@ -240,6 +254,40 @@ class SSHClient {
   /// This may be called multiple times to request additional prompts. Return
   /// null to skip to the next available authentication method.
   final SSHUserInfoRequestHandler? onUserInfoRequest;
+
+  /// The authentication methods to try, in order: an ordered allow-list.
+  ///
+  /// A method left out is never tried, even if the server offers it and its
+  /// credentials are set. A listed method with nothing to offer (no
+  /// [identities], no [onPasswordRequest], and so on) is skipped. After a
+  /// failure, the next method is the first one here that the server still
+  /// allows. Put [SSHAuthMethod.none] first to learn which methods the server
+  /// allows before offering any credentials. `none` is only sent if it is
+  /// reached before the server has rejected anything: after a rejection the
+  /// client follows the methods the server lists, which never include it.
+  /// Duplicates are ignored, and the list is copied.
+  ///
+  /// Null keeps the default order: public key, password, keyboard-interactive,
+  /// hostbased, then `none`. OpenSSH's default tries keyboard-interactive
+  /// before password.
+  final List<SSHAuthMethod>? preferredAuthMethods;
+
+  /// How many passwords to send, per authentication factor, before giving up
+  /// on the password method. Must be positive. Defaults to 1; OpenSSH's
+  /// `NumberOfPasswordPrompts` defaults to 3.
+  ///
+  /// A password-change exchange belongs to the attempt that started it, and
+  /// [onPasswordRequest] returning null gives up on the method at once. After
+  /// a partial success the next factor starts with a fresh count.
+  final int maxPasswordAttempts;
+
+  /// How many keyboard-interactive conversations to start, per authentication
+  /// factor, before giving up on that method. Must be positive. Defaults to 1.
+  ///
+  /// The prompts of one conversation count as one attempt, however many
+  /// rounds the server asks for; only a rejection starts another. Returning
+  /// null from [onUserInfoRequest] gives up on the method at once.
+  final int maxKeyboardInteractiveAttempts;
 
   /// The SSH server may send banner message at any time before authentication
   /// is successful. Set this field to receive the banner message.
@@ -331,6 +379,7 @@ class SSHClient {
     this.printTrace,
     this.algorithms = const SSHAlgorithms(),
     this.onVerifyHostKey,
+    this.onVerifyHostKeyBlob,
     this.identities,
     this.hostbasedIdentities,
     this.hostName,
@@ -338,6 +387,9 @@ class SSHClient {
     this.onPasswordRequest,
     this.onChangePasswordRequest,
     this.onUserInfoRequest,
+    List<SSHAuthMethod>? preferredAuthMethods,
+    int maxPasswordAttempts = 1,
+    int maxKeyboardInteractiveAttempts = 1,
     this.onUserauthBanner,
     this.onAuthenticated,
     this.onX11Forward,
@@ -351,7 +403,21 @@ class SSHClient {
     this.disableHostkeyVerification = false,
     this.pipelineChannelRequests = false,
     String ident = 'DartSSH_2.0',
-  }) : ident = _validateIdent(ident) {
+  })  : ident = _validateIdent(ident),
+        preferredAuthMethods = preferredAuthMethods == null
+            ? null
+            : List.unmodifiable(preferredAuthMethods.toSet()),
+        maxPasswordAttempts =
+            _validateAuthAttempts(maxPasswordAttempts, 'maxPasswordAttempts'),
+        maxKeyboardInteractiveAttempts = _validateAuthAttempts(
+          maxKeyboardInteractiveAttempts,
+          'maxKeyboardInteractiveAttempts',
+        ) {
+    if (onVerifyHostKey != null && onVerifyHostKeyBlob != null) {
+      throw ArgumentError(
+        'Set onVerifyHostKey or onVerifyHostKeyBlob, not both',
+      );
+    }
     _liveClients[this] = this;
     _transport = SSHTransport(
       socket,
@@ -360,6 +426,7 @@ class SSHClient {
       printTrace: printTrace,
       algorithms: algorithms,
       onVerifyHostKey: onVerifyHostKey,
+      onVerifyHostKeyBlob: onVerifyHostKeyBlob,
       onReady: _handleTransportReady,
       onMessage: _handlePacket,
       disableHostkeyVerification: disableHostkeyVerification,
@@ -390,6 +457,13 @@ class SSHClient {
     if (handshakeTimeout != null) {
       _handshakeTimeoutTimer = Timer(handshakeTimeout, _handleHandshakeTimeout);
     }
+  }
+
+  static int _validateAuthAttempts(int attempts, String name) {
+    if (attempts <= 0) {
+      throw ArgumentError.value(attempts, name, 'must be positive');
+    }
+    return attempts;
   }
 
   static String _validateIdent(String ident) {
@@ -437,9 +511,18 @@ class SSHClient {
 
   final _authMethodsLeft = Queue<SSHAuthMethod>();
 
-  final _preferredAuthMethods = <SSHAuthMethod>[];
+  /// [preferredAuthMethods], or the default order, narrowed to the methods
+  /// that have something to offer, plus `none` wherever it is listed: the
+  /// order the client actually follows.
+  final _effectiveAuthMethods = <SSHAuthMethod>[];
 
   final _exhaustedAuthMethods = <SSHAuthMethod>{};
+
+  /// Passwords and keyboard-interactive conversations sent in the current
+  /// authentication factor, against [maxPasswordAttempts] and
+  /// [maxKeyboardInteractiveAttempts].
+  var _passwordAttempts = 0;
+  var _keyboardInteractiveAttempts = 0;
 
   /// Advances every time authentication moves on, so a credential callback or
   /// signer that completes after its attempt was superseded can tell, and
@@ -456,6 +539,9 @@ class SSHClient {
   final _remoteForwards = <SSHRemoteForward>{};
 
   final _pendingRemoteForwardCancellations = <SSHRemoteForward, Future<bool>>{};
+
+  /// The forwards listening on a port, to close with the connection.
+  final _portForwards = <SSHPortForward>{};
 
   var _transportClosed = false;
 
@@ -545,8 +631,12 @@ class SSHClient {
   /// `null` when the server sent no EXT_INFO or omitted the extension.
   List<String>? get serverSigAlgs => _transport.serverSigAlgs;
 
-  /// Request connections to a port on the other side be forwarded to the local
-  /// side.
+  /// Asks the server to listen on a port, and gives its connections in
+  /// [SSHRemoteForward.connections], to handle each one yourself. Use
+  /// [forwardRemotePort] to forward them to a port on this side, like `ssh -R`.
+  ///
+  /// Returns null if the server refuses.
+  ///
   /// Set [host] to null to listen on all interfaces, `"0.0.0.0"` to
   /// listen on all IPv4 interfaces, `"::"` to listen on all IPv6 interfaces,
   /// and `"localhost"` to listen on the loopback interface on all protocols.
@@ -568,6 +658,9 @@ class SSHClient {
       SSH_Message_Global_Request.tcpipForward(host, port),
     );
 
+    // The connection may have ended since the server replied.
+    _terminalState.throwIfTerminated();
+
     if (reply is SSH_Message_Request_Failure) return null;
 
     if (reply is! SSH_Message_Request_Success) {
@@ -584,8 +677,8 @@ class SSHClient {
   }
 
   /// Cancel a previous request to forward connections to a port on the other
-  /// side. Returns [true] if the server accepted cancellation (or if this
-  /// forward was already cancelled on the server), or [false] if the server
+  /// side. Returns `true` if the server accepted cancellation (or if this
+  /// forward was already cancelled on the server), or `false` if the server
   /// rejected it, the forward is not registered, or the transport closed.
   ///
   /// Waits for the server's global-request reply up to [timeout] when given.
@@ -688,9 +781,12 @@ class SSHClient {
     return true;
   }
 
-  /// Forward connections to a [localHost]:[localPort] to [remoteHost]:[remotePort]
-  /// [localHost] and [localPort] are only required by the protocol and do not
-  /// need to be specified in most cases.
+  /// Opens a channel to [remoteHost]:[remotePort] as seen from the server, for
+  /// a single connection. Use [forwardLocalPort] to listen on a local port and
+  /// forward its connections, like `ssh -L`.
+  ///
+  /// [localHost] and [localPort] tell the server where the connection comes
+  /// from. The protocol requires them, but they seldom matter.
   Future<SSHForwardChannel> forwardLocal(
     String remoteHost,
     int remotePort, {
@@ -714,6 +810,8 @@ class SSHClient {
   /// is supported. Use [filter] to optionally deny specific target
   /// destinations. Use [options] to tune timeouts and connection limits.
   ///
+  /// The server closes by itself when the SSH connection ends.
+  ///
   /// Not supported on platforms without `dart:io`.
   Future<SSHDynamicForward> forwardDynamic({
     String bindHost = '127.0.0.1',
@@ -722,19 +820,170 @@ class SSHClient {
     SSHDynamicConnectionFilter? filter,
   }) async {
     await _authenticated.future;
-    return startDynamicForward(
+    _terminalState.throwIfTerminated();
+    final forward = await startDynamicForward(
       bindHost: bindHost,
       bindPort: bindPort,
       options: options,
       filter: filter,
       dial: forwardLocal,
     );
+    return _closeWithConnection(forward);
   }
 
-  /// Forward local connections to a remote Unix domain socket at [remoteSocketPath] on the
-  /// remote side via a `direct-streamlocal@openssh.com` channel.
+  T _closeWithConnection<T extends SSHPortForward>(T forward) {
+    _portForwards.add(forward);
+    forward.done.whenComplete(() => _portForwards.remove(forward)).ignore();
+    // The connection may have ended while the port was being bound.
+    if (_terminalState.isTerminated) forward.close().ignore();
+    return forward;
+  }
+
+  /// Listens on [bindHost]:[bindPort], and forwards each connection to
+  /// [remoteHost]:[remotePort] as seen from the server, like
+  /// `ssh -L bindPort:remoteHost:remotePort`.
   ///
-  /// This is the equivalent of `ssh -L localPort:remoteSocketPath`.
+  /// Listens on a free port if [bindPort] is null; see [SSHPortForward.port].
+  ///
+  /// A connection that fails, such as one the target refuses, is closed
+  /// without affecting the others, and reported to [onConnectionError].
+  ///
+  /// The forward closes by itself when the SSH connection ends. Use
+  /// [forwardLocal] to open a single channel instead.
+  ///
+  /// Not supported on platforms without `dart:io`.
+  Future<SSHPortForward> forwardLocalPort(
+    String remoteHost,
+    int remotePort, {
+    String bindHost = '127.0.0.1',
+    int? bindPort,
+    SSHForwardErrorHandler? onConnectionError,
+  }) {
+    return _forwardLocalPort(
+      bindHost,
+      bindPort,
+      onConnectionError,
+      (originHost, originPort) => forwardLocal(
+        remoteHost,
+        remotePort,
+        localHost: originHost,
+        localPort: originPort,
+      ),
+    );
+  }
+
+  /// Like [forwardLocalPort], but to the Unix domain socket at
+  /// [remoteSocketPath] on the server, like
+  /// `ssh -L bindPort:remoteSocketPath`.
+  Future<SSHPortForward> forwardLocalPortToUnix(
+    String remoteSocketPath, {
+    String bindHost = '127.0.0.1',
+    int? bindPort,
+    SSHForwardErrorHandler? onConnectionError,
+  }) {
+    return _forwardLocalPort(
+      bindHost,
+      bindPort,
+      onConnectionError,
+      (_, __) => forwardLocalUnix(remoteSocketPath),
+    );
+  }
+
+  Future<SSHPortForward> _forwardLocalPort(
+    String bindHost,
+    int? bindPort,
+    SSHForwardErrorHandler? onConnectionError,
+    LocalPortForwardDial dial,
+  ) async {
+    await _authenticated.future;
+    _terminalState.throwIfTerminated();
+    return _closeWithConnection(
+      await startLocalPortForward(
+        bindHost: bindHost,
+        bindPort: bindPort,
+        dial: dial,
+        onConnectionError: onConnectionError,
+      ),
+    );
+  }
+
+  /// Has the server listen on [bindHost]:[bindPort], and forwards each
+  /// connection to [localHost]:[localPort] as seen from here, like
+  /// `ssh -R bindPort:localHost:localPort`.
+  ///
+  /// The server picks a free port if [bindPort] is null; see
+  /// [SSHPortForward.port]. Set [bindHost] to `''` to listen on all its
+  /// interfaces, which OpenSSH only does with `GatewayPorts` enabled.
+  ///
+  /// Throws [SSHForwardError] if the server refuses.
+  ///
+  /// A connection that fails, such as one nothing accepts here, is closed
+  /// without affecting the others, and reported to [onConnectionError].
+  ///
+  /// The forward closes by itself when the SSH connection ends. Use
+  /// [forwardRemote] to handle the connections yourself instead.
+  ///
+  /// Not supported on platforms without `dart:io`.
+  Future<SSHPortForward> forwardRemotePort(
+    String localHost,
+    int localPort, {
+    String bindHost = 'localhost',
+    int? bindPort,
+    SSHForwardErrorHandler? onConnectionError,
+  }) async {
+    await _authenticated.future;
+    _terminalState.throwIfTerminated();
+    return _closeWithConnection(
+      await startRemotePortForward(
+        localHost: localHost,
+        localPort: localPort,
+        onConnectionError: onConnectionError,
+        request: () async {
+          final forward = await forwardRemote(host: bindHost, port: bindPort);
+          if (forward == null) {
+            throw SSHForwardError(
+              'The server refused to listen on $bindHost:${bindPort ?? 0}',
+            );
+          }
+          return (
+            host: forward.host,
+            port: forward.port,
+            connections: forward.connections,
+            cancel: () => _cancelRemotePort(forward),
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _cancelRemotePort(SSHRemoteForward forward) async {
+    // Stop accepting new forwarded-tcpip channels immediately so the client
+    // answers with SSH_Message_Channel_Open_Failure if the server rejects
+    // cancellation or keeps sending channels while cancel is in flight.
+    forward._closeConnections();
+    try {
+      final cancelled = await cancelForwardRemote(forward);
+      if (!cancelled &&
+          !isClosed &&
+          !_transportClosed &&
+          _remoteForwards.contains(forward)) {
+        throw SSHForwardError(
+          'The server refused to cancel remote forward '
+          '${forward.host}:${forward.port}',
+        );
+      }
+    } on SSHForwardError {
+      rethrow;
+    } catch (_) {
+      // The connection ended, and the server's port with it.
+      if (!isClosed && !_transportClosed) rethrow;
+    }
+  }
+
+  /// Opens a channel to the Unix domain socket at [remoteSocketPath] on the
+  /// server, for a single connection, with OpenSSH's
+  /// `direct-streamlocal@openssh.com`. Use [forwardLocalPortToUnix] to listen on
+  /// a local port and forward its connections, like `ssh -L`.
   Future<SSHForwardChannel> forwardLocalUnix(
     String remoteSocketPath,
   ) async {
@@ -972,6 +1221,8 @@ class SSHClient {
     }
   }
 
+  final _sftpServer = SftpServerTraits();
+
   /// Open a new SFTP session. Returns a [SftpClient] that can be used to
   /// interact with the remote side.
   Future<SftpClient> sftp() async {
@@ -983,6 +1234,7 @@ class SSHClient {
       channelController.channel,
       printDebug: printDebug,
       printTrace: printTrace,
+      server: _sftpServer,
     );
     unawaited(
       subsystemReply.then<void>(
@@ -1121,6 +1373,8 @@ class SSHClient {
   Future<void> close() async {
     _handshakeTimeoutTimer?.cancel();
     _authTimeoutTimer?.cancel();
+    // First, so that they don't report what this ends as failed connections.
+    _closePortForwards();
     final error = SSHStateError('SSH client closed');
     _terminatePendingOperations(error);
     _closeChannels(error);
@@ -1225,6 +1479,7 @@ class SSHClient {
     final terminalError = error ?? SSHStateError('SSH connection closed');
     _terminatePendingOperations(terminalError, stackTrace);
 
+    _closePortForwards();
     for (final forward in _remoteForwards.toList(growable: false)) {
       forward._closeConnections();
     }
@@ -1234,6 +1489,12 @@ class SSHClient {
       _closeChannels(terminalError, stackTrace);
     } catch (e) {
       printDebug?.call("SSHClient::_handleTransportClosed - error: $e");
+    }
+  }
+
+  void _closePortForwards() {
+    for (final forward in _portForwards.toList()) {
+      forward.close().ignore();
     }
   }
 
@@ -1447,7 +1708,7 @@ class SSHClient {
     }
 
     final continuableMethods = selectContinuableAuthMethods(
-      preferredMethods: _preferredAuthMethods,
+      preferredMethods: _effectiveAuthMethods,
       serverMethods: message.methodsLeft,
       availableMethods: _availableAuthMethods,
       onNote: printDebug,
@@ -1766,6 +2027,7 @@ class SSHClient {
       (forward) =>
           forward.host == host &&
           forward.port == port &&
+          // Until the server is told to stop, it goes on sending them.
           !forward._connections.isClosed,
     );
     return result.isEmpty ? null : result.first;
@@ -1865,28 +2127,22 @@ class SSHClient {
   void _startAuthentication() {
     printDebug?.call('SSHClient._startAuthentication');
 
-    if (identities != null && identities!.isNotEmpty) {
-      _preferredAuthMethods.add(SSHAuthMethod.publicKey);
+    final preference = preferredAuthMethods ??
+        const [
+          SSHAuthMethod.publicKey,
+          SSHAuthMethod.password,
+          SSHAuthMethod.keyboardInteractive,
+          SSHAuthMethod.hostbased,
+          SSHAuthMethod.none,
+        ];
+    // `none` needs no credentials, so it is always available when listed.
+    final available = _availableAuthMethods;
+    for (final method in preference) {
+      if (method == SSHAuthMethod.none || available.contains(method)) {
+        _effectiveAuthMethods.add(method);
+      }
     }
-
-    if (onPasswordRequest != null) {
-      _preferredAuthMethods.add(SSHAuthMethod.password);
-    }
-
-    if (onUserInfoRequest != null) {
-      _preferredAuthMethods.add(SSHAuthMethod.keyboardInteractive);
-    }
-
-    if (hostbasedIdentities != null &&
-        hostbasedIdentities!.isNotEmpty &&
-        hostName != null &&
-        userNameOnClientHost != null) {
-      _preferredAuthMethods.add(SSHAuthMethod.hostbased);
-    }
-
-    _authMethodsLeft
-      ..addAll(_preferredAuthMethods)
-      ..add(SSHAuthMethod.none);
+    _authMethodsLeft.addAll(_effectiveAuthMethods);
 
     _tryNextAuthMethod();
   }
@@ -1942,6 +2198,7 @@ class SSHClient {
       return;
     }
 
+    _passwordAttempts++;
     _sendMessage(
       SSH_Message_Userauth_Request.password(user: username, password: password),
     );
@@ -2002,6 +2259,7 @@ class SSHClient {
 
   void _authWithKeyboardInteractive() {
     printDebug?.call('SSHClient._authWithKeyboardInteractive');
+    _keyboardInteractiveAttempts++;
     _sendMessage(
       SSH_Message_Userauth_Request.keyboardInteractive(user: username),
     );
@@ -2063,9 +2321,17 @@ class SSHClient {
   void _markCurrentAuthMethodAttempted() {
     switch (_currentAuthMethod) {
       case SSHAuthMethod.password:
+        if (_passwordAttempts >= maxPasswordAttempts) {
+          _exhaustedAuthMethods.add(SSHAuthMethod.password);
+        }
+        break;
       case SSHAuthMethod.keyboardInteractive:
+        if (_keyboardInteractiveAttempts >= maxKeyboardInteractiveAttempts) {
+          _exhaustedAuthMethods.add(SSHAuthMethod.keyboardInteractive);
+        }
+        break;
       case SSHAuthMethod.none:
-        _exhaustedAuthMethods.add(_currentAuthMethod!);
+        _exhaustedAuthMethods.add(SSHAuthMethod.none);
         break;
       case SSHAuthMethod.publicKey:
         if (_identitiesLeft.isEmpty) {
@@ -2084,6 +2350,8 @@ class SSHClient {
 
   void _resetAuthStateForNextFactor() {
     _exhaustedAuthMethods.clear();
+    _passwordAttempts = 0;
+    _keyboardInteractiveAttempts = 0;
     // OpenSSH resets public-key attempt state after partial success so the
     // next authentication factor may use publickey again. Hostbased keys are
     // consumed as they are tried and are intentionally not replenished.
@@ -2250,15 +2518,21 @@ class SSHClientTestHooks {
       );
 }
 
+/// A port the server listens on for this client, from
+/// [SSHClient.forwardRemote].
 class SSHRemoteForward {
   static final _liveForwards = Expando<SSHRemoteForward>(
     'SSHRemoteForward.live',
   );
 
+  /// The host or interface the server was asked to listen on.
   final String host;
 
+  /// The port the server listens on.
   final int port;
 
+  /// Decides which connections to accept, given the host and port the server
+  /// took them on, not where they come from. Accepts them all if null.
   final SSHRemoteConnectionFilter? filter;
 
   SSHRemoteForward(this._client, this.host, this.port, this.filter) {
@@ -2271,6 +2545,9 @@ class SSHRemoteForward {
 
   final _connections = StreamController<SSHForwardChannel>();
 
+  /// The connections the server accepts, each as a channel.
+  ///
+  /// Ends when this is closed or cancelled, and when the SSH connection ends.
   Stream<SSHForwardChannel> get connections => _connections.stream;
 
   void _closeConnections() {
@@ -2288,6 +2565,7 @@ class SSHRemoteForward {
   Future<bool> cancel({Duration? timeout}) =>
       _client.cancelForwardRemote(this, timeout: timeout);
 
+  /// Asks the server to stop listening. Open connections are not closed.
   void close() {
     _closeConnections();
     unawaited(

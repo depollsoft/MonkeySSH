@@ -614,6 +614,28 @@ void main() {
     expect(calls.opened.single, Uri.parse(url));
   });
 
+  testWidgets('link consent actions stay on screen with large text', (
+    tester,
+  ) async {
+    tester.view
+      ..physicalSize = const Size(390, 844)
+      ..devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      _host(_Calls(), items: [_url('https://auth.example.com/x')]),
+    );
+    await tester.tap(find.text('Review link'));
+    await tester.pumpAndSettle();
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    final open = tester.getRect(
+      find.widgetWithText(FilledButton, 'Open in browser'),
+    );
+    expect(open.right, lessThanOrEqualTo(390));
+  });
+
   testWidgets('non-web URLs can only be declined', (tester) async {
     final calls = _Calls();
     await tester.pumpWidget(_host(calls, items: [_url('javascript:alert(1)')]));
@@ -669,21 +691,25 @@ void main() {
     await tester.tap(find.text('Answer'));
     await tester.pumpAndSettle();
 
-    Future<void> submit(String value) async {
+    Future<void> submit(String value, bool Function() answered) async {
       await tester.enterText(find.byType(TextField), value);
       await tester.tap(find.text('Send'));
       // The pattern runs in a worker isolate, which needs real time.
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 300)),
-      );
+      for (var i = 0; i < 1000 && !answered(); i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
       await tester.pumpAndSettle();
     }
 
-    await submit('Not A Slug');
-    expect(find.text('Does not match the expected format'), findsOneWidget);
+    final mismatch = find.text('Does not match the expected format');
+    await submit('Not A Slug', () => mismatch.evaluate().isNotEmpty);
+    expect(mismatch, findsOneWidget);
     expect(calls.log, isEmpty);
 
-    await submit('fix-payments');
+    await submit('fix-payments', () => calls.log.isNotEmpty);
     expect(calls.log, ['accept:s:slug']);
     expect(calls.accepted.single.$2, {'slug': 'fix-payments'});
   });

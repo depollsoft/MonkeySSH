@@ -155,9 +155,16 @@ class DiagnosticsLogService extends ChangeNotifier
        _maxEntries = maxEntries < 1 ? 1 : maxEntries;
 
   /// Shared diagnostics logger used by app services.
-  static final instance = DiagnosticsLogService(
+  static DiagnosticsLogService get instance => debugInstance ?? _instance;
+
+  static final _instance = DiagnosticsLogService(
     enabled: isDiagnosticsLoggingEnabled,
   );
+
+  /// Replaces [instance] so a test can read what services log; test builds
+  /// leave the shared log off. Set it back to null afterwards.
+  @visibleForTesting
+  static DiagnosticsLogService? debugInstance;
 
   static final _quietDebugZoneKey = Object();
 

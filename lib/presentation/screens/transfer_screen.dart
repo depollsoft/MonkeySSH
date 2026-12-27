@@ -15,6 +15,7 @@ import '../../app/theme.dart';
 import '../../domain/services/auth_service.dart';
 import '../../domain/services/secure_transfer_service.dart';
 import '../widgets/file_picker_helpers.dart';
+import '../widgets/pin_retry_button.dart';
 
 /// File extension used for encrypted MonkeySSH transfer packages.
 const monkeySshTransferFileExtension = 'monkeysshx';
@@ -339,7 +340,8 @@ Future<bool> authorizeSensitiveTransferExport({
   required String reason,
 }) async {
   final isAuthEnabled = await authService.isAuthEnabled();
-  if (!isAuthEnabled || !context.mounted) {
+  if (!context.mounted) return false;
+  if (!isAuthEnabled) {
     return true;
   }
 
@@ -375,11 +377,7 @@ Future<bool> authorizeSensitiveTransferExport({
       }
       return biometricSuccess;
     case AuthMethod.pin:
-      final pin = await _showPinDialog(context);
-      if (pin == null) {
-        return false;
-      }
-      return authService.verifyPin(pin);
+      return _confirmPin(context, authService, readAuthState);
     case AuthMethod.both:
       final biometricSuccess = await authService.authenticateWithBiometrics(
         reason: reason,
@@ -393,11 +391,7 @@ Future<bool> authorizeSensitiveTransferExport({
       if (!context.mounted) {
         return false;
       }
-      final pin = await _showPinDialog(context);
-      if (pin == null) {
-        return false;
-      }
-      return authService.verifyPin(pin);
+      return _confirmPin(context, authService, readAuthState);
   }
 }
 
@@ -405,16 +399,70 @@ bool _isSensitiveTransferAuthSessionUnlocked(
   AuthState Function() readAuthState,
 ) => readAuthState() == AuthState.unlocked;
 
-Future<String?> _showPinDialog(BuildContext context) =>
-    showDialog<String>(context: context, builder: (context) => _PinDialog());
+Future<bool> _confirmPin(
+  BuildContext context,
+  AuthService service,
+  AuthState Function() readState,
+) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (_) => _PinDialog(service),
+  );
+  return confirmed == true &&
+      context.mounted &&
+      _isSensitiveTransferAuthSessionUnlocked(readState);
+}
 
 class _PinDialog extends StatefulWidget {
+  const _PinDialog(this.service);
+  final AuthService service;
+
   @override
   State<_PinDialog> createState() => _PinDialogState();
 }
 
 class _PinDialogState extends State<_PinDialog> {
   final _controller = TextEditingController();
+  bool _checking = false;
+  String? _error;
+
+  Future<void> _submit() async {
+    final service = widget.service;
+    if (_checking || service.pinRetry.secondsLeft > 0) return;
+    final pin = _controller.text.trim();
+    if (pin.isEmpty) return;
+    setState(() {
+      _checking = true;
+      _error = null;
+    });
+    final bool accepted;
+    try {
+      accepted = await service.verifyPin(pin);
+    } on Object {
+      if (!mounted) return;
+      _controller.clear();
+      setState(() {
+        _checking = false;
+        _error = 'Could not check PIN. Try again.';
+      });
+      return;
+    }
+    if (!mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      _controller.clear();
+      setState(() => _checking = false);
+      return;
+    }
+    if (!accepted && service.pinRetry.secondsLeft > 0) {
+      _controller.clear();
+      setState(() {
+        _checking = false;
+        _error = 'Incorrect PIN';
+      });
+      return;
+    }
+    Navigator.pop(context, accepted);
+  }
 
   @override
   void dispose() {
@@ -436,17 +484,22 @@ class _PinDialogState extends State<_PinDialog> {
       maxLength: 8,
       textInputAction: TextInputAction.done,
       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-      onSubmitted: (value) => Navigator.pop(context, value.trim()),
-      decoration: const InputDecoration(labelText: 'PIN', counterText: ''),
+      onSubmitted: (_) => _submit(),
+      decoration: InputDecoration(
+        labelText: 'PIN',
+        counterText: '',
+        errorText: _error,
+      ),
     ),
     actions: [
       TextButton(
         onPressed: () => Navigator.pop(context),
         child: const Text('Cancel'),
       ),
-      FilledButton(
-        onPressed: () => Navigator.pop(context, _controller.text.trim()),
-        child: const Text('Confirm'),
+      PinRetryButton(
+        status: widget.service.pinRetry,
+        onPressed: _checking ? null : _submit,
+        label: 'Confirm',
       ),
     ],
   );

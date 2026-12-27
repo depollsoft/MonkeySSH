@@ -178,6 +178,9 @@ platform :mac do
       },
       output_directory: '../build/macos/pkg',
       archive_path: '../build/macos/archive/Runner.xcarchive',
+      # `flutter build macos` has already resolved the packages here. Without
+      # this, each xcodebuild call checks them all out again in DerivedData.
+      cloned_source_packages_path: '../build/macos/SourcePackages',
       xcargs: [
         "DEVELOPMENT_TEAM=#{TEAM_ID}",
         "PRODUCT_BUNDLE_IDENTIFIER=#{app_id}",

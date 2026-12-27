@@ -68,7 +68,7 @@ Follow the appropriate conditional workflow to launch and interact with the Widg
 ### Basic Preview
 ```dart
 import 'package:flutter/widget_previews.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 @Preview(name: 'My Sample Text', group: 'Typography')
 Widget mySampleText() {
@@ -79,7 +79,7 @@ Widget mySampleText() {
 ### Custom Preview with Runtime Transformation
 ```dart
 import 'package:flutter/widget_previews.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 final class TransformativePreview extends Preview {
   const TransformativePreview({
@@ -114,7 +114,7 @@ Widget myButton() => const ElevatedButton(onPressed: null, child: Text('Click'))
 ### MultiPreview Implementation
 ```dart
 import 'package:flutter/widget_previews.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Creates light and dark mode previews automatically.
 final class MultiBrightnessPreview extends MultiPreview {

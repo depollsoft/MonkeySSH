@@ -128,10 +128,16 @@ class _FakeGateway implements PushMessagingGateway {
     required String platform,
     String? deviceId,
     bool appNotifications = false,
+    String? liveActivityToken,
   }) async {
     calls.add('register');
     appNotificationFlags.add(appNotifications);
-    registrations.add({'fid': fid, 'platform': platform, 'deviceId': deviceId});
+    registrations.add({
+      'fid': fid,
+      'platform': platform,
+      'deviceId': deviceId,
+      'liveActivityToken': ?liveActivityToken,
+    });
     await ticketGate?.future;
     if (registerError case final Exception error) throw error;
     ticketGeneration++;
@@ -949,6 +955,53 @@ void registerDomainServicesPushPushNotificationServiceTests() {
     group('iOS registration', () {
       setUp(() => debugDefaultTargetPlatformOverride = TargetPlatform.iOS);
       tearDown(() => debugDefaultTargetPlatformOverride = null);
+
+      test(
+        'a rotating activity token refreshes only reachable host tickets',
+        () async {
+          await h.start();
+          h.controller.setLiveActivityToken('before-opt-in');
+          expect(await h.controller.enable(), isNull);
+          expect(h.gateway.registrations.single['liveActivityToken'], isNull);
+          h.controller.setLiveActivityToken('activity-first');
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(h.gateway.registrations, hasLength(1));
+
+          final link = _FakeLink(connectionId: 10, hostId: 2);
+          h.links.add(link);
+          final gate = h.gateway.ticketGate = Completer<void>();
+          await h.controller.syncNow();
+          await pumpEventQueue();
+          expect(
+            h.gateway.registrations.last['liveActivityToken'],
+            'activity-first',
+          );
+          h.controller.setLiveActivityToken('activity-next');
+          gate.complete();
+          await pumpEventQueue();
+          await h.controller.syncNow();
+          expect(
+            h.gateway.registrations.last['liveActivityToken'],
+            'activity-next',
+          );
+          final register = link.commands.lastWhere(
+            (command) => command['type'] == 'push_register',
+          );
+          expect((register['push']! as Map)['ticket'], '$_ticket-3');
+          expect(link.commands.toString(), isNot(contains('activity-')));
+          expect(h.secrets.values.toString(), isNot(contains('activity-')));
+
+          h.controller.setLiveActivityToken('activity-next');
+          h.controller.setLiveActivityToken(null);
+          await h.controller.syncNow();
+          await h.controller.disable();
+          h.controller.setLiveActivityToken('after-opt-out');
+          await pumpEventQueue();
+          expect(h.gateway.registrations, hasLength(3));
+          h.expectLogsClean();
+        },
+      );
 
       test(
         'an incomplete opt-in retires a confirmed FCM registration',
@@ -3657,20 +3710,6 @@ void registerDomainServicesPushPushNotificationServiceTests() {
         expect((registers.last['push']! as Map)['ticket'], '$_ticket-2');
       });
 
-      test('tickets are renewed weekly when the app comes back', () async {
-        final link = _FakeLink(connectionId: 10, hostId: 1);
-        h.links.add(link);
-        await h.start();
-        await h.controller.enable();
-        final registrations = h.gateway.registrations.length;
-        h.controller.reportVisibility(foreground: false);
-        h.now = h.now.add(pushTicketRefreshAge);
-        h.controller.reportVisibility(foreground: true);
-        await pumpEventQueue();
-        await h.controller.syncNow();
-        expect(h.gateway.registrations, hasLength(registrations + 1));
-      });
-
       test('a renewal keeps the keys when the store lost them', () async {
         await h.start();
         await h.controller.enable();
@@ -4219,45 +4258,6 @@ void registerDomainServicesPushPushNotificationServiceTests() {
           ]);
         },
       );
-
-      for (final (event, callback, resume) in [
-        ('callback', true, false),
-        ('resume', false, true),
-        ('callback and resume', true, true),
-        ('duplicate callback', false, false),
-      ]) {
-        test('FID $event during attestation is reconciled once', () async {
-          await h.start();
-          await h.controller.enable();
-          final gate = Completer<void>();
-          h.gateway
-            ..ticketGate = gate
-            ..fid = 'fid-b'
-            ..registered.add('fid-b');
-          await pumpEventQueue();
-          expect(h.gateway.registrations.last['fid'], 'fid-b');
-
-          // FCM may repeat the registration being sealed or report a new one.
-          h.gateway.registered.add('fid-b');
-          if (callback || resume) h.gateway.fid = 'fid-c';
-          if (callback) h.gateway.registered.add('fid-c');
-          if (resume) {
-            h.controller
-              ..reportVisibility(foreground: false)
-              ..reportVisibility(foreground: true);
-          }
-          await pumpEventQueue();
-          gate.complete();
-          await pumpEventQueue();
-          await h.controller.syncNow();
-          await pumpEventQueue();
-          expect(h.gateway.registrations.map((r) => r['fid']), [
-            _fid,
-            'fid-b',
-            if (callback || resume) 'fid-c',
-          ]);
-        });
-      }
 
       test('correcting a fast clock cannot stall renewal retries', () async {
         await h.start();

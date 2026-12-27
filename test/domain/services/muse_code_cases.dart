@@ -250,9 +250,17 @@ void registerDomainServicesMuseCodeTests() {
         expect(parseMuseSessionMetadata('{broken'), isNull);
       },
     );
-    for (final length in [0, 199, 200, 201, 500]) {
-      test('Muse log summary truncates $length characters safely', () {
-        final summary = 'x' * length;
+    for (final (length, end) in [
+      (0, ''),
+      (199, ''),
+      (200, ''),
+      (201, ''),
+      (500, ''),
+      // An emoji on the limit is left out, not cut in half.
+      (199, '😀'),
+    ]) {
+      test('Muse log summary truncates $length$end characters safely', () {
+        final summary = 'x' * length + end;
         final metadata = parseMuseSessionMetadata(
           [
             jsonEncode({

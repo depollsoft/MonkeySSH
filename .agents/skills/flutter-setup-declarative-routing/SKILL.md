@@ -46,7 +46,7 @@ flutter pub add go_router
 Define a top-level `GoRouter` instance. Handle authentication or state-based routing using the `redirect` parameter.
 
 ```dart
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:go_router/go_router.dart';
 import 'package:flutter_web_plugins/url_strategy.dart';
 

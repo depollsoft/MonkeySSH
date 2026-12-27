@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/theme.dart';
 import '../../domain/models/terminal_theme.dart' show legibleColor;
+import '../../domain/models/utf16_prefix.dart';
 import '../models/acp_ongoing_activity.dart';
 import '../models/acp_task_board.dart';
 import '../models/acp_timeline.dart';
@@ -1032,15 +1033,10 @@ class _AcpTaskSectionState extends State<AcpTaskSection> {
   static final _markdownSyntax = RegExp(r'[`*_#>\[\]]');
   static final _whitespace = RegExp(r'\s+');
 
-  static String _plainMarkdownPreview(String markdown) {
-    final sample = markdown.length <= 600
-        ? markdown
-        : markdown.substring(0, 600);
-    return sample
-        .replaceAll(_markdownSyntax, '')
-        .replaceAll(_whitespace, ' ')
-        .trim();
-  }
+  static String _plainMarkdownPreview(String markdown) => utf16Prefix(
+    markdown,
+    600,
+  ).replaceAll(_markdownSyntax, '').replaceAll(_whitespace, ' ').trim();
 }
 
 class _TaskStepRow extends StatelessWidget {

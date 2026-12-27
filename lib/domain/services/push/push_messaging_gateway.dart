@@ -142,6 +142,7 @@ abstract interface class PushMessagingGateway {
     required String platform,
     String? deviceId,
     bool appNotifications = false,
+    String? liveActivityToken,
   });
 }
 
@@ -426,6 +427,7 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
     required String platform,
     String? deviceId,
     bool appNotifications = false,
+    String? liveActivityToken,
   }) async {
     final appCheckToken = await _appCheckToken();
     final projectId = _appCheck.app.options.projectId;
@@ -447,6 +449,7 @@ class FirebasePushMessagingGateway implements PushMessagingGateway {
                 pushRegistrationField(fid): fid,
                 'platform': platform,
                 'deviceId': ?deviceId,
+                'liveActivityToken': ?liveActivityToken,
                 if (appNotifications) 'appNotifications': true,
               },
             }),

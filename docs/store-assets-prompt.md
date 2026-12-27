@@ -23,7 +23,10 @@ The listing is for people who run coding agents and are not always at their desk
 
 ## How the media is made
 
-Everything inside a device frame is the real app. `scripts/store_demo_workspace.py` starts a private `sshd` and a MonkeyMux workspace, copies the small shop in `tool/store_demo_project`, and gives real agents real work on it: Claude Code finds and fixes a planted bug, a second Claude Code chat asks to deploy, a third runs a load test, a fourth has Codex review the fix as its subagent, and Codex, Copilot CLI and OpenCode answer questions. `tool/store_screenshot_app.dart` runs the normal app with seeded hosts and keys and taps its way to each scene. The workspace has its own runtime directory, so a capture never touches the MonkeyMux workspaces or settings of the person running it. If the workspace cannot start, the capture fails. Do not replace it with mockups.
+Everything inside a device frame is the real app. `scripts/store_demo_workspace.py` starts a private `sshd` and a MonkeyMux workspace, copies the small shop in `tool/store_demo_project`, and gives real agents real work on it: Claude Code finds and fixes a planted bug, a second Claude Code chat asks to deploy, a third runs a load test, a fourth has Codex review the fix as its subagent, and Codex, Copilot CLI and OpenCode answer questions. `tool/store_screenshot_app.dart` runs the normal app with seeded hosts and keys and taps its way to each scene. The workspace has its own `XDG_RUNTIME_DIR`, so a capture never touches the MonkeyMux workspaces or settings of the person running it. If the workspace cannot start, the capture fails. Do not replace it with mockups.
+
+Confine app-side capture code to [`lib/app/store_capture.dart`](../lib/app/store_capture.dart).
+Don't add fixtures, redaction or capture flags elsewhere in the app.
 
 The app sends the position of every label and keyed widget with each capture. `scripts/render_store_screenshots.swift` then draws the page: the device frame, the headline, the mascot, and the notes that point at parts of the app. Notes look up their target by text, so they follow layout changes, and rendering fails when a target is gone. The iPad runs with larger system text (`ios_text_size`), because the app would look tiny on a store page otherwise.
 
@@ -41,7 +44,21 @@ python3 scripts/generate_store_demo_videos.py both
 - Set `ANDROID_SERIAL` to a dedicated emulator when other projects are running. The capture fails rather than saving another app's screen.
 - `STORE_SCREENSHOT_IOS_PHONE_SIMULATOR`, `STORE_SCREENSHOT_IOS_IPAD_SIMULATOR` and `STORE_SCREENSHOT_IOS_DUO_SIMULATOR` pick simulators by name.
 - The Mac captures run on the capture host itself, in a window that draws its own picture at three pixels per point. So they work with the screen locked and on any display, and need no permission to record the screen. A debug-only plugin (`macos/Runner/StoreCapturePlugin.swift`) sizes the window and adds the web page, which Flutter cannot draw. The app runs under its own bundle ID, away from the data and keychain of an installed MonkeySSH.
-- The iPhone Duo captures come from the real simulator with its hinge moved by `hingectl` or Device Hub, never from a resized window or an injected fold. See `AGENTS.md`.
+
+### iPhone Duo capture
+
+Use the real iPhone Duo simulator. Move its hinge with `hingectl` or Device Hub.
+A resized window or an injected fold cannot stand in for the device.
+
+The [screenshot generator](../scripts/generate_store_screenshots.py) uses
+`~/.agents/skills/iphone-duo-simulator/scripts/hingectl` by default. Set
+`STORE_SCREENSHOT_DUO_HINGECTL` to point to another copy. This works with
+the screen locked and requires no Accessibility permission.
+
+If the default tool is missing or you set `STORE_SCREENSHOT_DUO_HINGECTL` to
+an empty string, keep Device Hub running and the Mac unlocked. This path uses
+the Accessibility helper at `~/Library/Application Support/SimAXHelper/ax.py`
+(override with `STORE_SCREENSHOT_AX_HELPER`).
 
 ## Videos
 

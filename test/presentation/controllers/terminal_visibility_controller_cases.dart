@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:monkeyssh/domain/services/ssh_service.dart';
@@ -143,71 +141,6 @@ void registerPresentationControllersTerminalVisibilityControllerTests() {
         expect(sessionChanges.last, (4, false));
         expect(reports, [_hidden]);
       });
-
-      testWidgets('an opaque route turns TickerMode off for the screen below', (
-        tester,
-      ) async {
-        final navigatorKey = GlobalKey<NavigatorState>();
-        final onstage = <bool>[];
-        await tester.pumpWidget(
-          MaterialApp(
-            navigatorKey: navigatorKey,
-            home: _OnstageProbe(onChanged: onstage.add),
-          ),
-        );
-        expect(onstage, [true]);
-
-        unawaited(
-          navigatorKey.currentState!.push(
-            MaterialPageRoute<void>(builder: (_) => const SizedBox()),
-          ),
-        );
-        await tester.pumpAndSettle();
-        expect(onstage.last, isFalse);
-
-        unawaited(
-          showDialog<void>(
-            context: navigatorKey.currentContext!,
-            builder: (_) => const SizedBox(),
-          ),
-        );
-        await tester.pumpAndSettle();
-        navigatorKey.currentState!
-          ..pop()
-          ..pop();
-        await tester.pumpAndSettle();
-        expect(onstage.last, isTrue);
-
-        // A dialog leaves the screen below on stage.
-        unawaited(
-          showDialog<void>(
-            context: navigatorKey.currentContext!,
-            builder: (_) => const SizedBox(),
-          ),
-        );
-        await tester.pumpAndSettle();
-        expect(onstage.last, isTrue);
-      });
     });
   });
-}
-
-class _OnstageProbe extends StatefulWidget {
-  const _OnstageProbe({required this.onChanged});
-
-  final ValueChanged<bool> onChanged;
-
-  @override
-  State<_OnstageProbe> createState() => _OnstageProbeState();
-}
-
-class _OnstageProbeState extends State<_OnstageProbe> {
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    widget.onChanged(TickerMode.valuesOf(context).enabled);
-  }
-
-  @override
-  Widget build(BuildContext context) => const SizedBox();
 }

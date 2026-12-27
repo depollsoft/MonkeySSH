@@ -157,8 +157,10 @@ func TestAcpWholeTranscriptEndsWithAnythingLeftOut(t *testing.T) {
 			publishTranscriptTest(t, bridge, childAnnouncement("root", "child"))
 		},
 		"more unplaced losses than are kept": func(t *testing.T, bridge *acpBridge) {
+			// An update of an unknown kind is as lost as a large one, and small.
 			for index := range acpTranscriptSessionsMax + 1 {
-				publishTranscriptTest(t, bridge, sessionChunk(fmt.Sprint("child-", index), large))
+				publishTranscriptTest(t, bridge, strings.Replace(
+					sessionChunk(fmt.Sprint("child-", index), "new"), "agent_message_chunk", "hologram_update", 1))
 			}
 		},
 		"copilot subagent": func(t *testing.T, bridge *acpBridge) {

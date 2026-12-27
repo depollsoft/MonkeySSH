@@ -59,6 +59,10 @@ class _SshSessionRuntime {
   int _shellStderrCharCount = 0;
   int _shellStdinWriteCount = 0;
   int _shellStdinCharCount = 0;
+  // Parse pumps too quick to be logged on their own, and their worst slice.
+  int _quickParsePumpCount = 0;
+  int _quickParsePumpWorstSliceMicros = 0;
+  int _windowTitleChangeCount = 0;
   TerminalWindowMetrics? _terminalWindowMetrics;
   String _terminalWindowQueryPendingInput = '';
   final _terminalTmuxPassthroughDecoder = TerminalTmuxPassthroughDecoder();
@@ -1183,12 +1187,20 @@ if(!$__flResolved){$__flResolved='cmd'}
     }
   }
 
+  /// Counts a title change for the next summary. An agent animates its title
+  /// many times a second, too often for an entry each.
+  void _recordWindowTitleChange() {
+    if (DiagnosticsLogService.instance.enabled) _windowTitleChangeCount += 1;
+  }
+
   void _flushShellIoDiagnostics() {
     _shellIoDiagnosticsTimer?.cancel();
     _shellIoDiagnosticsTimer = null;
     if (_shellStdoutChunkCount == 0 &&
         _shellStderrChunkCount == 0 &&
-        _shellStdinWriteCount == 0) {
+        _shellStdinWriteCount == 0 &&
+        _quickParsePumpCount == 0 &&
+        _windowTitleChangeCount == 0) {
       return;
     }
     DiagnosticsLogService.instance.debug(
@@ -1202,6 +1214,9 @@ if(!$__flResolved){$__flResolved='cmd'}
         'stderrChars': _shellStderrCharCount,
         'stdinWrites': _shellStdinWriteCount,
         'stdinChars': _shellStdinCharCount,
+        'parsePumps': _quickParsePumpCount,
+        'worstSliceMs': (_quickParsePumpWorstSliceMicros / 1000).round(),
+        'titleChanges': _windowTitleChangeCount,
       },
     );
     _shellStdoutChunkCount = 0;
@@ -1210,6 +1225,9 @@ if(!$__flResolved){$__flResolved='cmd'}
     _shellStderrCharCount = 0;
     _shellStdinWriteCount = 0;
     _shellStdinCharCount = 0;
+    _quickParsePumpCount = 0;
+    _quickParsePumpWorstSliceMicros = 0;
+    _windowTitleChangeCount = 0;
   }
 
   void _enqueueShellOutput({
@@ -1574,8 +1592,16 @@ if(!$__flResolved){$__flResolved='cmd'}
       _notifyTerminalParseProgress(terminal, drained: remaining == 0);
       if (!_terminalParsingPaused) _scheduleTerminalPreviewRefresh();
     }
-    if (processedAny) {
-      if (diagnosticsEnabled) {
+    if (processedAny && diagnosticsEnabled) {
+      // Output pumps many times a second. An entry each would push connection
+      // history out of the log, so the next summary counts the quick pumps. Do
+      // not start its timer from here: it could then outlive the shell.
+      if (remaining == 0 && stopwatch.elapsed < _terminalParseFrameBudget) {
+        _quickParsePumpCount += 1;
+        if (worstSliceMicros > _quickParsePumpWorstSliceMicros) {
+          _quickParsePumpWorstSliceMicros = worstSliceMicros;
+        }
+      } else {
         DiagnosticsLogService.instance.debug(
           'terminal.parse',
           'pump',

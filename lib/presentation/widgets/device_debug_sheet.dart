@@ -30,6 +30,9 @@ class _DeviceDebugSheet extends StatefulWidget {
 class _DeviceDebugSheetState extends State<_DeviceDebugSheet>
     with WidgetsBindingObserver {
   bool _refreshAfterSettings = false;
+  bool _settingsFailed = false;
+  bool _copied = false;
+  Timer? _copiedReset;
 
   DeviceDebugSessionController get _controller => widget.controller;
 
@@ -51,6 +54,7 @@ class _DeviceDebugSheetState extends State<_DeviceDebugSheet>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _controller.removeListener(_handleControllerChanged);
+    _copiedReset?.cancel();
     super.dispose();
   }
 
@@ -69,7 +73,7 @@ class _DeviceDebugSheetState extends State<_DeviceDebugSheet>
     if (!mounted) {
       return;
     }
-    setState(() {});
+    setState(() => _settingsFailed = false);
   }
 
   @override
@@ -169,11 +173,22 @@ class _DeviceDebugSheetState extends State<_DeviceDebugSheet>
                       ),
                       IconButton(
                         onPressed: () => _copyRemoteAddress(address),
-                        icon: const Icon(Icons.copy_rounded),
-                        tooltip: 'Copy ADB serial',
+                        icon: Icon(
+                          _copied ? Icons.check_rounded : Icons.copy_rounded,
+                        ),
+                        tooltip: _copied ? 'Copied' : 'Copy ADB serial',
                       ),
                     ],
                   ),
+                ),
+              ),
+            ],
+            if (_settingsFailed) ...[
+              const SizedBox(height: 12),
+              Text(
+                'Could not open Developer options.',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: colorScheme.error,
                 ),
               ),
             ],
@@ -250,9 +265,13 @@ class _DeviceDebugSheetState extends State<_DeviceDebugSheet>
   Future<void> _openDeveloperOptions() async {
     final opened = await _controller.openDeveloperOptions();
     _refreshAfterSettings = opened;
-    if (!opened && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not open Developer options.')),
+    if (mounted) {
+      // The controller's own error already says so.
+      setState(
+        () => _settingsFailed =
+            !opened &&
+            _controller.state.errorKind !=
+                DeviceDebugErrorKind.settingsUnavailable,
       );
     }
   }
@@ -266,10 +285,15 @@ class _DeviceDebugSheetState extends State<_DeviceDebugSheet>
 
   Future<void> _copyRemoteAddress(String address) async {
     await Clipboard.setData(ClipboardData(text: address));
-    if (mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('ADB serial copied')));
+    if (!mounted) {
+      return;
     }
+    setState(() => _copied = true);
+    _copiedReset?.cancel();
+    _copiedReset = Timer(
+      const Duration(seconds: 2),
+      () => setState(() => _copied = false),
+    );
   }
 }
 

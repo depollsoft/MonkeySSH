@@ -12,6 +12,16 @@ When you connect to a server, your device sends the information required by SSH,
 
 Saved credentials and private keys are stored locally using platform security features where available. MonkeySSH supports PIN and biometric app unlock to help protect local app data. You are responsible for the servers, accounts, and keys you add to the app.
 
+## Desktop updates
+
+MonkeySSH Direct for Mac and the Windows and Linux builds from GitHub Releases
+check GitHub for a stable release
+by default. GitHub and its download providers see the network address and the
+requested release files. When verifying a download, the updater also requests
+public signing metadata from Sigstore. No saved hosts, SSH credentials, session
+content or account identifiers are sent. Turn off future automatic checks in
+**Settings → About**. You can still check and update manually.
+
 ## Nearby sync
 
 If you enable nearby sync, MonkeySSH advertises a temporary service name and port
@@ -19,7 +29,12 @@ on your local network while the app is open and unlocked. Devices on that networ
 can see the advertisement, network addresses and any local host name published by the operating system. Paired devices exchange encrypted
 copies of hosts, passwords, SSH keys and passphrases, snippets, folders, forwarding
 rules and their change history directly. Each group member can read and change
-those records. MonkeySSH operates no relay or storage for this feature.
+those records. Paired devices also share Pro access. They exchange a group-specific
+device identifier, a revision number and the remaining time for shared access.
+They do not exchange store receipts, payment details or account identifiers.
+While library sync is paused for lack of Pro, paired devices can still discover
+each other and check for renewed access. MonkeySSH operates no relay or storage
+for this feature.
 
 When you preview a group, the joining device receives encrypted copies from
 responding members to compare the libraries locally. It sends none of its
@@ -46,7 +61,7 @@ MonkeySSH saves an encrypted copy of your native chats on this device, so that a
 
 While an agent runs in a native window, MonkeyMux keeps the older part of a long conversation in files on your own server, in `~/.monkeyssh/history`, so that you can scroll back to the first message. These files are not encrypted. Only your account on that server can read them. They take up to 512 MB for each running agent, and past that the oldest messages are dropped. MonkeyMux deletes them when the agent ends. If it was interrupted before it could, the next agent that needs such files deletes what was left.
 
-Agent Management runs package-manager commands (npm, pipx, Homebrew, or the agent's own update command) on your server over SSH to install, repair, or update agents. Those commands download packages from the corresponding registries from your server, not from your device. Version checks query the same registries from your server.
+Agent Management runs package-manager commands (npm, pipx, Homebrew, or the agent's own update command) on your server over SSH to install, repair, or update agents. Those commands download packages from the corresponding registries from your server, not from your device. Version checks query the same registries from your server. When you open an agent's changelog, your device reads that agent's public release notes from GitHub or the agent's own website. As with any web request, that site sees your device's IP address.
 
 ## Purchases
 
@@ -63,6 +78,8 @@ App store platforms may also provide aggregate crash, purchase, and usage inform
 ## Push notifications
 
 "Notify me when the app is closed" is off by default, and until you turn it on the app does not contact Firebase Cloud Messaging or Firebase App Check. When you turn it on, your device gets a push token from Google Firebase Cloud Messaging. It sends that token, its platform (iOS or Android) and a one-time app attestation from Apple App Attest or DeviceCheck, or Google Play Integrity, to a MonkeySSH Firebase Function, which can therefore see your device's IP address. The function returns the token in sealed form (encrypted with a key only the function holds) together with a random device identifier; this is renewed about once a week. Your device gives the servers you connect to the sealed token, the device identifier, a public encryption key and an opaque reference for each saved server. While connected it also tells each server whether you are looking at it, and, on Android while the app keeps running in the background, which alerts the app is showing itself, so the server does not notify you twice. When an agent on one of those servers needs you, the server sends the sealed token, a coarse event kind (such as "approval needed" or "turn finished"), and a payload encrypted to your device to the function, which forwards it through Google Firebase Cloud Messaging and, on iPhone and iPad, Apple Push Notification service. Only your device can decrypt the payload: it holds the server reference, the multiplexer session name and window number to open, the event kind, the time, the coding agent's name when known, and the window's title as the app's window list shows it, so the notification can say which window it is about. A window title is whatever the agent, the program or you named the window, such as an agent's short summary of its task or a folder's name. No prompts, agent replies, or terminal output are included. The function and these push services can see the sealed token, the event kind, the time, and the server's IP address. The function keeps no database. Google Cloud keeps its request logs, which include IP addresses, for no more than 30 days, and the function's own logs record only the outcome, the event kind, the platform and push-service error codes, for up to 30 days. Servers drop a registration they have not seen refreshed for 30 days, and the function stops accepting a sealed token after 90 days. Turning the feature off removes your registration from servers that are reachable (and from the others the next time you connect to them), deletes the push token (retrying if you are offline), and deletes the key needed to read any notification still in flight.
+
+When push is on and an SSH Live Activity is running on iOS, the app can also send its temporary update token to the same function. The function seals it in the ticket and uses it to forward the same encrypted event to the Live Activity. The SSH server cannot read this token. The Live Activity can show the agent, window title, saved server label and workspace on your Lock Screen and Dynamic Island. Working and waiting counts are calculated on your device and stay there.
 
 ## Permissions
 

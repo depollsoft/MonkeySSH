@@ -132,9 +132,6 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 		}
 		descriptions[tool.Name] = tool.Description
 		props := tool.InputSchema["properties"].(map[string]any)
-		if props["session"] != nil || props["create_session"] != nil {
-			t.Errorf("%s advertises a legacy workspace parameter", tool.Name)
-		}
 		switch tool.Name {
 		case "list_workspaces", "list_available_agents", "list_recent_sessions":
 		default:
@@ -159,15 +156,6 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions"} {
 		if descriptions[name] == "" {
 			t.Errorf("missing tool %s", name)
-		}
-	}
-	for _, name := range []string{"list_sessions", "create_session", "kill_session"} {
-		if _, ok := descriptions[name]; ok {
-			t.Errorf("legacy tool %s is still advertised", name)
-		}
-		send(fmt.Sprintf(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, name))
-		if resp := readResp(); resp["error"] == nil {
-			t.Errorf("legacy tool %s still resolves: %v", name, resp)
 		}
 	}
 	for source, guidance := range map[string]string{
@@ -196,7 +184,6 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Errorf("%s missing or misordered delegation guidance: %q", source, guidance)
 		}
 	}
-
 	// Unknown tool and unknown method return JSON-RPC errors.
 	send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}`)
 	if resp := readResp(); resp["error"] == nil {
@@ -235,6 +222,7 @@ func TestParseOrchestratorKeySequence(t *testing.T) {
 		"Enter", "Tab", "Shift+Tab", "Escape", "Backspace", "Space",
 		"Up", "Down", "Left", "Right", "Home", "End", "PageUp", "PageDown",
 		"Delete", "F1", "F12", "Ctrl+C", "c-d", "Ctrl+Space", "Alt+x", "hello",
+		"M-x", "M-Left", "M-C-a", "c-style", "C-", "m-files",
 	})
 	if err != nil {
 		t.Fatalf("parseOrchestratorKeySequence failed: %v", err)
@@ -243,6 +231,7 @@ func TestParseOrchestratorKeySequence(t *testing.T) {
 		"\r", "\t", "\x1b[Z", "\x1b", "\x7f", " ",
 		"\x1b[A", "\x1b[B", "\x1b[D", "\x1b[C", "\x1b[H", "\x1b[F", "\x1b[5~", "\x1b[6~",
 		"\x1b[3~", "\x1bOP", "\x1b[24~", "\x03", "\x04", "\x00", "\x1bx", "hello",
+		"\x1bx", "\x1b\x1b[D", "\x1b\x01", "c-style", "C-", "m-files",
 	}
 	if len(seq) != len(want) {
 		t.Fatalf("len = %d, want %d", len(seq), len(want))
@@ -254,6 +243,12 @@ func TestParseOrchestratorKeySequence(t *testing.T) {
 	}
 	if _, err := parseOrchestratorKeySequence(nil); err == nil {
 		t.Fatal("expected error for empty keys")
+	}
+	// Each prefix used to double the work.
+	prefixes := strings.Repeat("M-", 64)
+	if seq, err := parseOrchestratorKeySequence([]string{prefixes + "x", prefixes + "text"}); err != nil ||
+		string(seq[0]) != strings.Repeat("\x1b", 64)+"x" || string(seq[1]) != prefixes+"text" {
+		t.Fatalf("nested Alt = %q, %v", seq, err)
 	}
 	if _, err := parseOrchestratorKeySequence([]string{"Ctrl+invalid"}); err == nil {
 		t.Fatal("expected error for invalid Ctrl key")

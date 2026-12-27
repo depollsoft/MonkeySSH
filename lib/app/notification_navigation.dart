@@ -8,13 +8,27 @@ import '../domain/services/local_notification_service.dart';
 const _homeTabQueryKey = 'tab';
 const _connectionsTabQueryValue = 'connections';
 
-/// Builds the home route that should sit underneath a tmux alert terminal.
-String buildTmuxAlertHomeLocation() => Uri(
+/// Query parameter that tells one navigation to home from the next.
+const homeNavigationQueryKey = 'nav';
+
+int _homeNavigations = 0;
+
+/// Builds a home route that selects [tab], such as `connections`.
+///
+/// Home keeps its state across navigations and the user can switch tabs
+/// there, so each location is unique: without that, going to the tab home was
+/// last sent to would change nothing.
+String buildHomeTabLocation(String tab) => Uri(
   path: '/',
-  queryParameters: const <String, String>{
-    _homeTabQueryKey: _connectionsTabQueryValue,
+  queryParameters: <String, String>{
+    _homeTabQueryKey: tab,
+    homeNavigationQueryKey: '${++_homeNavigations}',
   },
 ).toString();
+
+/// Builds the home route that should sit underneath a tmux alert terminal.
+String buildTmuxAlertHomeLocation() =>
+    buildHomeTabLocation(_connectionsTabQueryValue);
 
 String _appendNotificationTapId(String location, String notificationTapId) {
   final targetUri = Uri.parse(location);

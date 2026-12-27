@@ -1,17 +1,24 @@
 # dartssh2 (vendored)
 
 > **Vendored fork.** This is a copy of [`dartssh2`](https://pub.dev/packages/dartssh2)
-> **4.3.0** from pub.dev (`vicajilau/dartssh2`), with local patches.
+> **4.5.1** from pub.dev (`vicajilau/dartssh2`), with local patches.
 > Upstream is MIT licensed. See [`LICENSE`](LICENSE). The upstream tests,
 > examples and tooling live in the upstream repository.
 
 MonkeySSH lets a host use the phone's keys through agent forwarding. Upstream
-4.3.0 lets a process on that host stall the app and exhaust its memory through
+4.5.1 lets a process on that host stall the app and exhaust its memory through
 `$SSH_AUTH_SOCK`, and makes every session after the first on an OpenSSH
 connection fail once forwarding is on. The patch fixes both and should go
 upstream; replace this directory with the released package once it does.
 
 ## Patch
+
+The SFTP batch uploader uses two additions in `lib/src/sftp/sftp_client.dart`.
+`createPrivateFile` requests owner-only permissions at exclusive creation.
+The caller verifies them on the handle before writing. On servers advertising
+version 1 of `hardlink@openssh.com`, `hardLink` publishes a completed file
+without replacing a destination created by another client. Its request
+payload lives in `sftp_packet_ext.dart`.
 
 `lib/src/ssh_agent.dart`, `SSHAgentChannel`:
 
@@ -68,6 +75,50 @@ patch; that would need backpressure on the transport's socket writes.
   is still open, so OpenSSH kept unstarted session channels open until
   disconnect and burned `MaxSessions` slots (for example when Windows OpenSSH
   refused `AcceptEnv`).
+- `_cancelRemotePort` closes `forward._connections` immediately (so incoming
+  `forwarded-tcpip` channels are rejected with `SSH_Message_Channel_Open_Failure`)
+  and throws `SSHForwardError` if the server rejects `cancel-tcpip-forward`
+  while the connection is still open. Together with `PortForwardBase.close`
+  clearing its in-flight future on error (`lib/src/forward/socket_tunnel_io.dart`),
+  callers can retry `close()` until the server accepts or the connection ends.
+
+`lib/src/forward/socket_tunnel_io.dart`:
+
+- `joinSocket` observes `socket.done` with `.ignore()` so a peer reset during a
+  write does not leave an uncaught asynchronous error outside `addStream`.
+
+`lib/src/ssh_known_hosts.dart`, `lib/src/ssh_certificate.dart`, and `lib/src/hostkey/hostkey_*.dart`:
+
+- `SSHEd25519PublicKey.decode`, `SSHRsaPublicKey.decode`, and
+  `SSHEcdsaPublicKey.decode` reject trailing bytes after the key fields, and
+  `SSHKnownHosts` compares canonical public-key encodings (normalizing ECDSA
+  points between compressed and uncompressed forms and matching trailing-byte
+  blobs against `@revoked` entries so revoked keys cannot fall through as
+  `unknown`).
+- `_isValidHostCertificate` checks `signatureIsValid` before reading
+  `signatureAlgorithm` so malformed/empty certificate signatures return `false`
+  instead of throwing.
+- `SSHCertificateIdentity._check` parses the complete certificate layout with
+  `OpenSSHCertificate.parse` so certificates truncated after the certificate
+  type fail at construction with `SSHKeyDecodeError`.
+
+`lib/src/sftp/sftp_listing.dart` (new; `sftp_client.dart` and `ssh_client.dart`
+call it):
+
+- `listdir` and `listdirWithPageTimeout` keep 8 to 64 READDIR requests in
+  flight. Upstream waits a round trip for every 100 names. sshfs does the same
+  with up to 32, lftp with up to 16. `readdir` still asks for one chunk at a
+  time.
+- A server that fails, drops or answers such requests twice is asked again one
+  request at a time, and `SftpServerTraits` remembers that for every SFTP
+  client of the connection. A name that merely comes twice repeats only that
+  listing one by one, because a file may have been replaced meanwhile.
+- `listdirWithPageTimeout` stops once its `stillWanted` returns false, and
+  gives up after the server was silent for `pageTimeout`.
+- `SftpName.identity` tells names apart that differ only in bytes that aren't
+  valid UTF-8.
+- `package:clock` measures how long replies wait for each other, so that tests
+  can do so on a fake clock.
 
 When a channel open or request write throws, `SSHClient._openChannel` cancels
 its private waiter and `SSHChannelController._sendRequest` observes the reply

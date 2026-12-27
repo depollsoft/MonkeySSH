@@ -58,7 +58,7 @@ func processImageIdentity(pgrp int) string {
 	if exeID == "" && exePath == "" {
 		return ""
 	}
-	if isGenericRuntimeCommandName(cleanProcessCommandName(exePath)) {
+	if isGenericRuntimeCommandName(executableName(exePath)) {
 		argv := processCommandLine(pgrp)
 		limit := min(len(argv), 4)
 		for i := 1; i < limit; i++ {
@@ -563,7 +563,7 @@ func detectRunningAgentVersion(
 				return version
 			}
 		}
-		exeName := cleanProcessCommandName(exe)
+		exeName := executableName(exe)
 		if isGenericRuntimeCommandName(exeName) {
 			sawGenericRuntime = true
 			for i := 1; i < limit; i++ {

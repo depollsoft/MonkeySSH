@@ -53,6 +53,12 @@ IOS_TEST_INPUTS = {
     'docs/push-notification-vectors.json',
     'scripts/test_ios_push_notification_content.sh',
 }
+# The Linux shards cannot exercise the CommonCrypto implementation.
+MACOS_PIN_INPUTS = {
+    'lib/data/security/pbkdf2_sha256.dart',
+    'test/data/security/pbkdf2_sha256_cases.dart',
+}
+
 # Cross-language contract verified by Dart, Go, and Node test suites.
 AGENT_CONTRACT_INPUTS = {
     'docs/agent-contract.json',
@@ -158,7 +164,7 @@ def classify(paths):
         ) or path in PAYLOAD_SCRIPTS
         contract = path in AGENT_CONTRACT_INPUTS
         tooling = (
-            path.startswith(('scripts/', 'test/scripts/', '.github/', 'tool/store_'))
+            path.startswith(('scripts/', 'test/scripts/', '.github/', 'tool/store_', 'tool/agent_evals/'))
             # The script tests hold the store scenes and the capture app together.
             or path in {'Gemfile', 'Gemfile.lock', 'store/scenes.json'}
             or '/fastlane/' in path
@@ -178,8 +184,8 @@ def classify(paths):
         )
         result['windows'] |= windows_test_input
         result['windows_native'] |= path in WINDOWS_TEST_INPUTS
-        result['go'] |= daemon or payload or contract or path in {
-            '.github/workflows/ci.yml', 'scripts/ci_go_test_shard.py',
+        result['go'] |= daemon or payload or contract or path.startswith('desktop/updater/') or path in {
+            '.github/workflows/ci.yml', 'scripts/go_test_parallel.py',
         }
         result['functions'] |= (
             path.startswith('functions/')
@@ -215,6 +221,8 @@ def classify(paths):
             platform_source = (
                 path.startswith(f'{platform}/') and '/fastlane/' not in path
             ) or (platform == 'ios' and path in IOS_TEST_INPUTS) or (
+                platform == 'macos' and path in MACOS_PIN_INPUTS
+            ) or (
                 platform == 'windows' and path == 'scripts/fetch_windows_firebase_sdk.py'
             )
             result[f'{platform}_native'] |= platform_source
@@ -228,6 +236,8 @@ def classify(paths):
             or path.endswith('.dart')
             or path in {
                 'analysis_options.yaml',
+                'scripts/ci_install_zsh.sh',
+                'scripts/ci_test_kernel.py',
                 'scripts/ci_test_shard.py',
                 'scripts/ci_test_timings.json',
                 '.github/actions/fetch-monkeymux-assets/action.yml',
