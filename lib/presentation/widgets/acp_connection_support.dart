@@ -561,6 +561,9 @@ String? _acpInstallSummary(
   required bool windows,
 }) =>
     (windows ? runtime.windowsInstallerUrl : runtime.posixInstallerUrl) ??
+    (windows && runtime.wingetId != null
+        ? 'winget install ${runtime.wingetId}'
+        : null) ??
     switch (runtime.registry) {
       AgentPackageRegistry.npm =>
         'npm install -g ${runtime.packageName}@latest',

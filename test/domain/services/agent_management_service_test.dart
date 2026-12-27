@@ -1811,7 +1811,12 @@ void main() {
             update: false,
           )!;
           final script = windows ? decodeEncodedPowerShell(install) : install;
-          expect(script, contains('@opencode/cli'));
+          if (windows) {
+            expect(script, contains("'@opencode/cli@latest'"));
+          } else {
+            expect(script, contains('https://opencode.ai/v2/install'));
+            expect(script, isNot(contains('npm install')));
+          }
           expect(
             buildAgentInstallCommand(
               definition,
@@ -2830,78 +2835,103 @@ EOF
   });
 
   group('buildAgentInstallCommand', () {
-    test('builds npm install and update commands for POSIX and Windows', () {
-      final definition = agentCliRuntimeDefinitions.first;
+    test('Copilot installs with GitHub’s script or WinGet', () {
+      final definition = agentCliRuntimeDefinitions.singleWhere(
+        (d) => d.id == 'cli:copilot',
+      );
       final posix = buildAgentInstallCommand(
         definition,
         windows: false,
         update: false,
       );
-      expect(posix, contains(r'export PATH="$HOME/.opencode/bin'));
-      expect(posix, contains(r'"$SHELL" -lic'));
-      expect(
-        posix,
-        endsWith(
-          "npm install -g --foreground-scripts --ignore-scripts=false '--allow-scripts=@anthropic-ai/claude-code' '@anthropic-ai/claude-code'@latest",
-        ),
+      expect(posix, contains('https://gh.io/copilot-install'));
+      expect(posix, isNot(contains('npm install')));
+      final windows = decodeEncodedPowerShell(
+        buildAgentInstallCommand(definition, windows: true, update: false)!,
       );
-      final windows = buildAgentInstallCommand(
-        definition,
-        windows: true,
-        update: true,
-      );
-      expect(windows, isNotNull);
-      final script = decodeEncodedPowerShell(windows!);
-      expect(script, contains(r'$PROFILE.CurrentUserAllHosts'));
-      expect(
-        script,
-        contains('npm install -g --foreground-scripts --ignore-scripts=false'),
-      );
-      expect(script, contains("'@anthropic-ai/claude-code@latest'"));
+      expect(windows, contains("winget install --id 'GitHub.Copilot' --exact"));
+      expect(windows, contains('--disable-interactivity'));
+      expect(windows, contains(r'exit $LASTEXITCODE'));
+      expect(windows, isNot(contains('npm install')));
     });
 
-    test('enables lifecycle scripts for every managed npm install', () {
-      // Pi's npm package is only detected; new installs use its installer.
-      final npmDefinitions = agentRuntimeDefinitions.where(
-        (definition) =>
-            definition.registry == AgentPackageRegistry.npm &&
-            definition.posixInstallerUrl == null,
+    for (final windows in [false, true]) {
+      test(
+        'existing npm copies keep their updater and repair, windows=$windows',
+        () {
+          for (final id in [
+            'cli:claude',
+            'cli:codex',
+            'cli:copilot',
+            'cli:opencode',
+          ]) {
+            final definition = agentCliRuntimeDefinitions.singleWhere(
+              (d) => d.id == id,
+            );
+            String command({bool repair = false, String? path}) {
+              final result = buildAgentInstallCommand(
+                definition,
+                windows: windows,
+                update: !repair,
+                repair: repair,
+                detectionSource: 'npm global',
+                executablePath: path,
+              )!;
+              return windows ? decodeEncodedPowerShell(result) : result;
+            }
+
+            final executable = definition.executableNames.first;
+            expect(
+              command(path: executable),
+              contains(
+                "'$executable' '${definition.selfUpdateArguments.first}'",
+              ),
+              reason: id,
+            );
+            // Without a resolved launcher, keep using the known package owner.
+            expect(command(), contains('npm install -g'), reason: id);
+            expect(
+              command(repair: true),
+              contains("npm uninstall -g '${definition.packageName}'"),
+              reason: id,
+            );
+          }
+        },
       );
 
-      for (final definition in npmDefinitions) {
-        final posix = buildAgentInstallCommand(
-          definition,
-          windows: false,
-          update: false,
-        );
-        expect(
-          posix,
-          contains(
-            'npm install -g --foreground-scripts --ignore-scripts=false',
-          ),
-          reason: definition.id,
-        );
-        // npm 12 runs a global package's install scripts only when named.
-        expect(
-          posix,
-          contains("'--allow-scripts=${definition.packageName}'"),
-          reason: definition.id,
-        );
-
-        final windows = buildAgentInstallCommand(
-          definition,
-          windows: true,
-          update: false,
-        );
-        expect(
-          decodeEncodedPowerShell(windows!),
-          contains(
-            "npm install -g --foreground-scripts --ignore-scripts=false '--allow-scripts=${definition.packageName}'",
-          ),
-          reason: definition.id,
-        );
-      }
-    });
+      test('enables lifecycle scripts for managed npm installs, windows=$windows', () {
+        for (final definition in agentRuntimeDefinitions.where(
+          (d) =>
+              d.registry == AgentPackageRegistry.npm &&
+              (windows
+                  ? d.windowsInstallerUrl == null && d.wingetId == null
+                  : d.posixInstallerUrl == null),
+        )) {
+          final command = buildAgentInstallCommand(
+            definition,
+            windows: windows,
+            update: false,
+          )!;
+          final script = windows ? decodeEncodedPowerShell(command) : command;
+          if (windows) {
+            expect(script, contains(r'$PROFILE.CurrentUserAllHosts'));
+            expect(script, contains("'${definition.packageName}@latest'"));
+          } else {
+            expect(script, contains(r'export PATH="$HOME/.opencode/bin'));
+            expect(script, contains(r'"$SHELL" -lic'));
+            expect(script, endsWith("'${definition.packageName}'@latest"));
+          }
+          // npm 12 runs a global package's install scripts only when named.
+          expect(
+            script,
+            contains(
+              "npm install -g --foreground-scripts --ignore-scripts=false '--allow-scripts=${definition.packageName}'",
+            ),
+            reason: definition.id,
+          );
+        }
+      });
+    }
 
     test('repair reinstalls broken managed packages', () {
       final openCode = agentCliRuntimeDefinitions.firstWhere(

@@ -309,7 +309,9 @@ AgentRuntimeDefinition _cliRuntime(
   List<String> packageExtras = const [],
   String? homebrewFormula,
   String? posixInstallerUrl,
+  AgentInstallerShell posixInstallerShell = AgentInstallerShell.bash,
   String? windowsInstallerUrl,
+  String? wingetId,
   Map<String, String> installerEnvironment = const {},
   bool installerPicksBinFromPath = false,
   List<String> selfUpdateArguments = const [],
@@ -344,7 +346,9 @@ AgentRuntimeDefinition _cliRuntime(
     packageExtras: packageExtras,
     homebrewFormula: homebrewFormula,
     posixInstallerUrl: posixInstallerUrl,
+    posixInstallerShell: posixInstallerShell,
     windowsInstallerUrl: windowsInstallerUrl,
+    wingetId: wingetId,
     installerEnvironment: installerEnvironment,
     installerPicksBinFromPath: installerPicksBinFromPath,
     selfUpdateArguments: selfUpdateArguments,
@@ -384,7 +388,9 @@ AgentRuntimeDefinition _sharedAcpRuntime(AgentLaunchTool tool) {
     packageExtras: cli.packageExtras,
     homebrewFormula: cli.homebrewFormula,
     posixInstallerUrl: cli.posixInstallerUrl,
+    posixInstallerShell: cli.posixInstallerShell,
     windowsInstallerUrl: cli.windowsInstallerUrl,
+    wingetId: cli.wingetId,
     installerEnvironment: cli.installerEnvironment,
     sharesCliInstallation: true,
     deprecated: cli.deprecated,
@@ -420,6 +426,8 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         AgentLaunchTool.claudeCode,
         registry: AgentPackageRegistry.npm,
         packageName: '@anthropic-ai/claude-code',
+        posixInstallerUrl: 'https://claude.ai/install.sh',
+        windowsInstallerUrl: 'https://claude.ai/install.ps1',
         selfUpdateArguments: const ['update'],
         changelog: _claudeChangelog,
       ),
@@ -427,6 +435,8 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         AgentLaunchTool.copilotCli,
         registry: AgentPackageRegistry.npm,
         packageName: '@github/copilot',
+        posixInstallerUrl: 'https://gh.io/copilot-install',
+        wingetId: 'GitHub.Copilot',
         selfUpdateArguments: const ['update'],
         changelog: _copilotChangelog,
       ),
@@ -434,6 +444,9 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         AgentLaunchTool.codex,
         registry: AgentPackageRegistry.npm,
         packageName: '@openai/codex',
+        posixInstallerUrl: 'https://chatgpt.com/codex/install.sh',
+        posixInstallerShell: AgentInstallerShell.sh,
+        windowsInstallerUrl: 'https://chatgpt.com/codex/install.ps1',
         selfUpdateArguments: const ['update'],
         changelog: _codexChangelog,
       ),
@@ -441,6 +454,9 @@ final List<AgentRuntimeDefinition> agentCliRuntimeDefinitions =
         AgentLaunchTool.openCode,
         registry: AgentPackageRegistry.npm,
         packageName: '@opencode/cli',
+        // V2 publishes a Bash installer. On native Windows its npm package
+        // selects the right binary for the host CPU.
+        posixInstallerUrl: 'https://opencode.ai/v2/install',
         homebrewFormula: 'opencode-v2',
         selfUpdateArguments: const ['upgrade'],
         repairScript: _openCodeRepairScript,
@@ -746,11 +762,9 @@ String? buildAgentInstallCommand(
           0;
   if (upgradeThroughInstaller) {
     return _buildOfficialAgentInstallerCommand(
+      definition,
       installerUrl,
       windows: windows,
-      environment: definition.installerEnvironment,
-      userPath: definition.installerPicksBinFromPath,
-      binaryName: definition.executableNames.first,
     );
   }
   if (update &&
@@ -800,15 +814,28 @@ String? buildAgentInstallCommand(
         ? null
         : '$_profilePrefix brew upgrade ${shellEscapePosix(formula)}';
   }
-  // A repair finishes the package that is there; it never switches an
-  // installation to the official installer.
-  if (installerUrl != null && !(repair && definition.registry != null)) {
+  // Repairs and updates without a resolved launcher must not replace a
+  // known package-manager installation with a second copy.
+  final useRegistry =
+      definition.registry != null &&
+      (repair ||
+          (update && detectionSource == _registrySource(definition.registry)));
+  if (installerUrl != null && !useRegistry) {
     return _buildOfficialAgentInstallerCommand(
+      definition,
       installerUrl,
       windows: windows,
-      environment: definition.installerEnvironment,
-      userPath: definition.installerPicksBinFromPath,
-      binaryName: definition.executableNames.first,
+    );
+  }
+  final wingetId = definition.wingetId;
+  if (windows && wingetId != null && !update && !repair) {
+    return buildCompactWindowsPowerShellCommand(
+      '$powerShellProfilePathPreamble'
+      r"$ErrorActionPreference='Stop';"
+      '& winget install --id ${powerShellSingleQuote(wingetId)} --exact '
+      '--source winget --silent --disable-interactivity; '
+      r'exit $LASTEXITCODE',
+      plainTextOutput: true,
     );
   }
   final package = definition.packageName;
@@ -4945,12 +4972,11 @@ String _powerShellEnvironment(Map<String, String> environment) => environment
 // Download completely before execution: a failed download must never run a
 // partial installer or look successful because the receiving shell exited zero.
 String _buildOfficialAgentInstallerCommand(
+  AgentRuntimeDefinition definition,
   String url, {
   required bool windows,
-  Map<String, String> environment = const {},
-  bool userPath = false,
-  String? binaryName,
 }) {
+  final environment = definition.installerEnvironment;
   if (windows) {
     return buildCompactWindowsPowerShellCommand(
       '$powerShellProfilePathPreamble'
@@ -4971,12 +4997,15 @@ String _buildOfficialAgentInstallerCommand(
   final script =
       r'__fl_file=$(mktemp "${TMPDIR:-/tmp}/monkeyssh-install.XXXXXX") || exit 1; '
       'if curl -fLsS --connect-timeout 15 --max-time 60 ${shellEscapePosix(url)} -o "\$__fl_file"; then '
-      r'bash "$__fl_file"; __fl_code=$?; else __fl_code=$?; fi; '
+      '${definition.posixInstallerShell.name} '
+      r'"$__fl_file"; __fl_code=$?; else __fl_code=$?; fi; '
       r'rm -f "$__fl_file"; exit "$__fl_code"';
   final run =
       '${_posixEnvironment(environment)}sh -c ${shellEscapePosix(script)}';
-  if (!userPath) return '$_profilePrefix$run';
-  final targetBinary = binaryName ?? 'agent';
+  // Probes add ~/.local/bin and ~/.opencode/bin. Installers that see these
+  // temporary additions can skip configuring the user's actual shell.
+  if (!definition.installerPicksBinFromPath) return '$_userPathPrefix$run';
+  final targetBinary = definition.executableNames.first;
   // Debian and Ubuntu profiles add ~/.local/bin only once it exists, so it
   // exists while they are read and is removed again if nothing went in.
   return r'__fl_new_bin=; [ -d "$HOME/.local/bin" ] || '
