@@ -30,6 +30,9 @@ class SSHRsaPublicKey implements SSHHostKey {
     }
     final e = reader.readMpint();
     final n = reader.readMpint();
+    if (!reader.isDone) {
+      throw const FormatException('Trailing bytes in RSA public key');
+    }
     return SSHRsaPublicKey(e, n);
   }
 

@@ -69,6 +69,9 @@ class SftpFolderServer {
     int Function()? pageSize,
     this.detour,
     this.pageCost = Duration.zero,
+    this.hardLinkStatus,
+    this.dropHardLink = false,
+    this.dropWrites = false,
     SftpServerTraits? connection,
   }) : pageSize = pageSize ?? (() => 100) {
     _channel = SSHChannelController(
@@ -100,6 +103,9 @@ class SftpFolderServer {
 
   /// How long one page keeps the link busy.
   final Duration pageCost;
+  final int? hardLinkStatus;
+  final bool dropHardLink;
+  final bool dropWrites;
 
   late final SSHChannelController _channel;
   late final SftpClient sftp;
@@ -119,7 +125,25 @@ class SftpFolderServer {
   void _handle(Uint8List payload) {
     switch (payload[0]) {
       case SftpInitPacket.packetType:
-        _send(SftpVersionPacket(3).encode());
+        _send(
+          SftpVersionPacket(3, {
+            if (hardLinkStatus != null || dropHardLink)
+              'hardlink@openssh.com': '1',
+          }).encode(),
+        );
+      case SftpWritePacket.packetType:
+        final reader = SSHMessageReader(payload)..readUint8();
+        final id = reader.readUint32();
+        requestIds.add(id);
+        if (!dropWrites) _send(_status(id, SftpStatusCode.ok));
+      case SftpExtendedPacket.packetType:
+        final packet = SftpExtendedPacket.decode(payload);
+        final reader = SSHMessageReader(packet.payload);
+        expect(reader.readUtf8(), 'hardlink@openssh.com');
+        expect(reader.readUtf8(), '/tmp/stage');
+        expect(reader.readUtf8(), '/tmp/final');
+        requestIds.add(packet.requestId);
+        if (!dropHardLink) _send(_status(packet.requestId, hardLinkStatus!));
       case SftpOpenDirPacket.packetType:
         opened++;
         _positions[opened] = 0;

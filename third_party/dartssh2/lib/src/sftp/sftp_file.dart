@@ -18,7 +18,10 @@ class SftpFile {
   final SftpClient _client;
 
   /// Creates an [SftpFile] representing an open handle on the remote server.
-  SftpFile(this._client, this._handle);
+  SftpFile(this._client, this._handle, {Duration? timeout})
+      : _timeout = timeout;
+
+  final Duration? _timeout;
 
   var _isClosed = false;
 
@@ -29,13 +32,13 @@ class SftpFile {
   Future<void> close() async {
     if (_isClosed) return;
     _isClosed = true;
-    await _client._close(_handle);
+    await _client._close(_handle, timeout: _timeout);
   }
 
   /// Retrieves metadata and attributes for this open file handle.
   Future<SftpFileAttrs> stat() async {
     _mustNotBeClosed();
-    final reply = await _client._sendFStat(_handle);
+    final reply = await _client._sendFStat(_handle, timeout: _timeout);
     if (reply is SftpAttrsPacket) return reply.attrs;
     if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
     throw SftpStatusError.fromStatus(reply);
@@ -45,8 +48,7 @@ class SftpFile {
   Future<void> setStat(SftpFileAttrs attrs) async {
     _mustNotBeClosed();
     final reply = await _client._sendFSetStat(_handle, attrs);
-    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-    SftpStatusError.check(reply);
+    _requireSftpSuccess(reply);
   }
 
   /// Reads at most [length] bytes from the file starting at [offset]. If
@@ -453,8 +455,7 @@ class SftpFile {
     // print('_writeChunk: offset=$offset');
     _mustNotBeClosed();
     final reply = await _client._sendWrite(_handle, offset, data);
-    if (reply is! SftpStatusPacket) throw SftpError('Unexpected reply');
-    SftpStatusError.check(reply);
+    _requireSftpSuccess(reply);
   }
 
   /// Reads one chunk from the remote file.
