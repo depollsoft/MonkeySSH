@@ -43,6 +43,7 @@ const (
 	orchestratorMcpMaxLineBytes = 4 * 1024 * 1024
 	orchestratorMaxReadLines    = 1000
 	orchestratorDefaultLines    = 120
+	maxWorktreePathBytes        = 4096
 )
 
 var (
@@ -178,6 +179,95 @@ func (s *muxServer) renameWindow(windowID, rawName string) (windowSnapshot, erro
 		Windows: snapshots,
 	})
 	return updated, nil
+}
+
+func (s *muxServer) setWindowWorktree(windowID, rawPath string) (windowSnapshot, string, uint64, uint64, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if strings.ContainsRune(trimmed, 0) {
+		return windowSnapshot{}, "", 0, 0, errors.New("worktree path contains NUL byte")
+	}
+	if len(trimmed) > maxWorktreePathBytes {
+		return windowSnapshot{}, "", 0, 0, errors.New("worktree path is too long")
+	}
+
+	s.mu.Lock()
+	window := s.windowByIDLocked(windowID)
+	if window == nil || window.closed {
+		s.mu.Unlock()
+		return windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q not found", windowID)
+	}
+	windowCwd := window.cwd
+	bridgeID := window.nativeAcpBridgeID
+	needNativeSessionID := bridgeID != "" && strings.TrimSpace(window.nativeAcpSessionID) == ""
+	needTerminalSessionID := bridgeID == "" && strings.TrimSpace(window.agentSessionID) == ""
+	s.mu.Unlock()
+
+	resolvedPath := ""
+	if trimmed != "" {
+		var err error
+		resolvedPath, err = resolveOrchestratorCwd(trimmed, windowCwd)
+		if err != nil {
+			return windowSnapshot{}, "", 0, 0, err
+		}
+	}
+
+	var discoveredNativeSessionID string
+	if needNativeSessionID {
+		if info, err := acpBridgeStatusForMetadata(bridgeID); err == nil {
+			discoveredNativeSessionID = strings.TrimSpace(info.SessionID)
+		}
+	} else if needTerminalSessionID {
+		s.refreshProcessMetadata(windowID)
+	}
+
+	var persistKey sessionWorktreeKey
+	shouldPersist := false
+	s.mu.Lock()
+	window = s.windowByIDLocked(windowID)
+	if window == nil || window.closed {
+		s.mu.Unlock()
+		return windowSnapshot{}, "", 0, 0, fmt.Errorf("window %q not found", windowID)
+	}
+	if discoveredNativeSessionID != "" && window.nativeAcpBridgeID == bridgeID && window.nativeAcpSessionID == "" {
+		window.nativeAcpSessionID = discoveredNativeSessionID
+	}
+	window.worktreePath = resolvedPath
+	if key, ok := window.sessionWorktreeKeyLocked(); ok {
+		window.worktreeSessionKey = key
+		window.worktreeSessionPending = false
+		persistKey = key
+		shouldPersist = true
+	} else {
+		window.worktreeSessionKey = sessionWorktreeKey{}
+		window.worktreeSessionPending = resolvedPath != ""
+	}
+	updated := s.snapshotLocked(window)
+	snapshots := s.snapshotsLocked()
+	serverID := s.serverIDLocked()
+	orderRevision := s.orderRevisionLocked()
+	stateRevision := s.bumpStateRevisionLocked()
+	s.broadcastLocked(controlResponse{
+		Type:          "window_updated",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Window:        ptrWindowSnapshot(updated),
+	})
+	s.broadcastLocked(controlResponse{
+		Type:          "window_list",
+		Session:       s.session,
+		ServerID:      serverID,
+		OrderRevision: orderRevision,
+		StateRevision: stateRevision,
+		Windows:       snapshots,
+	})
+	s.mu.Unlock()
+
+	if shouldPersist {
+		_ = saveSessionWorktree(persistKey, resolvedPath)
+	}
+	return updated, serverID, orderRevision, stateRevision, nil
 }
 
 func (s *muxServer) readWindowContent(
@@ -1130,7 +1220,9 @@ const orchestratorMcpInstructions = "A MonkeyMux workspace holds terminal and na
 	"native ACP chat windows, resume recent agent sessions, switch/rename/resize/close windows, configure ACP " +
 	"models and modes, read terminal screens or native ACP transcripts (incrementally with `cursor`/`since_cursor` " +
 	"or filtered with `pattern`), inject prompts or keys, broadcast prompts across windows, wait or register async " +
-	"watches (`watch_windows`) for native ACP wakeups, and alert the user's devices with `notify_user`. " +
+	"watches (`watch_windows`) for native ACP wakeups, report an active git worktree with `set_worktree` so " +
+	"MonkeySSH shows working-tree diffs from that directory instead of the window's starting cwd, and alert the " +
+	"user's devices with `notify_user`. " +
 	"New windows persist in the user's workspace. When opening one, use `create_window` with " +
 	"`kind: \"acp\"` for structured chat, model/mode control, and deterministic prompt delivery with supported " +
 	"agents. Use `kind: \"terminal\"` for TUI sessions or shell commands. " +
@@ -1518,6 +1610,27 @@ var orchestratorMcpTools = []orchestratorMcpTool{
 			"name": map[string]any{
 				"type":        "string",
 				"description": "New window label.",
+			},
+		}),
+	},
+	{
+		Name:  "set_worktree",
+		Title: "Report active git worktree for a window",
+		Description: "Notify MonkeyMux that a window is working in a git worktree so MonkeySSH shows " +
+			"working-tree diffs from that location instead of the window's starting directory. Call this " +
+			"when entering or switching worktrees, and pass `clear: true` (or `path: \"\"`) when leaving " +
+			"the worktree. Defaults to your own window if `window` is omitted.",
+		InputSchema: orchestratorObjectSchema(nil, map[string]any{
+			"workspace": orchestratorWorkspaceParamSchema,
+			"window":    orchestratorWindowParamSchema,
+			"path": map[string]any{
+				"type": "string",
+				"description": "Path to the active git worktree directory (absolute, ~-prefixed, or relative " +
+					"to the window's current directory). Pass \"\" (or set `clear: true`) to clear the override.",
+			},
+			"clear": map[string]any{
+				"type":        "boolean",
+				"description": "Set true to clear the reported worktree and return diffs to the window's normal directory.",
 			},
 		}),
 	},

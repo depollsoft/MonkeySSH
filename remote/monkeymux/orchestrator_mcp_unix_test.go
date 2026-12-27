@@ -3294,3 +3294,344 @@ done
 		}
 	})
 }
+
+func TestOrchestratorMcpSetWorktree(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	setTestHomeDir(t, t.TempDir())
+	baseDir := t.TempDir()
+	repoDir := filepath.Join(baseDir, "repo")
+	wtA := filepath.Join(baseDir, "wt-a")
+	wtB := filepath.Join(baseDir, "wt-b")
+	for _, dir := range []string{repoDir, wtA, wtB} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	server, sock := startOrchestratorTestServer(t, "orch-worktree")
+	if err := server.setOrchestratorMcpEnabled(true); err != nil {
+		t.Fatalf("enable orchestrator: %v", err)
+	}
+	initial, err := server.createWindow(createWindowOptions{
+		name: "primary",
+		cwd:  repoDir,
+		args: []string{"/bin/sh"},
+	})
+	if err != nil {
+		t.Fatalf("create initial window: %v", err)
+	}
+	other, err := server.createWindow(createWindowOptions{
+		name:                   "worker",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create second window: %v", err)
+	}
+
+	// Open a control watcher to verify live window_updated broadcasts and
+	// query_active_context responses.
+	watchConn, _, watchDec, _, err := dialControlClient("orch-worktree")
+	if err != nil {
+		t.Fatalf("dialControlClient: %v", err)
+	}
+	defer watchConn.Close()
+
+	// Drain initial window_list frame on the watch connection.
+	_ = watchConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var initialList controlResponse
+	if err := watchDec.Decode(&initialList); err != nil {
+		t.Fatalf("read initial window_list: %v", err)
+	}
+	if initialList.Type != "window_list" {
+		t.Fatalf("expected initial window_list, got %+v", initialList)
+	}
+	prevStateRev := initialList.StateRevision
+
+	readWindowUpdated := func(wantID, wantPath string) {
+		t.Helper()
+		_ = watchConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for {
+			var frame controlResponse
+			if err := watchDec.Decode(&frame); err != nil {
+				t.Fatalf("waiting for window_updated (%s -> %q): %v", wantID, wantPath, err)
+			}
+			if frame.Type != "window_updated" || frame.Window == nil || frame.Window.ID != wantID {
+				continue
+			}
+			// Initial process metadata refreshes can arrive before the
+			// set_worktree broadcast; keep reading until the target update lands.
+			if frame.Window.WorktreePath != wantPath {
+				if frame.StateRevision > prevStateRev {
+					prevStateRev = frame.StateRevision
+				}
+				continue
+			}
+			if frame.Window.CurrentPath != repoDir {
+				t.Fatalf("window_updated currentPath = %q, want %q", frame.Window.CurrentPath, repoDir)
+			}
+			if frame.StateRevision <= prevStateRev {
+				t.Fatalf("window_updated stateRevision = %d, want > %d", frame.StateRevision, prevStateRev)
+			}
+			prevStateRev = frame.StateRevision
+			return
+		}
+	}
+
+	client := newOrchestratorClient(sock, "orch-worktree", initial.id, initial.envToken)
+	ctx := context.Background()
+
+	// 1. Set worktree on caller's own window using a path relative to window cwd.
+	setRes := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"path": filepath.Join("..", "wt-a"),
+	})
+	if setRes["worktreePath"] != wtA {
+		t.Fatalf("set_worktree worktreePath = %v, want %q", setRes["worktreePath"], wtA)
+	}
+	winObj := setRes["window"].(map[string]any)
+	if winObj["id"] != initial.id || winObj["worktreePath"] != wtA || winObj["cwd"] != repoDir {
+		t.Fatalf("unexpected set_worktree window payload: %+v", winObj)
+	}
+	readWindowUpdated(initial.id, wtA)
+
+	// 2. query_active_context reports both currentPath and worktreePath.
+	ctxResp := sendControlRequestAndWait(t, sock, controlMessage{
+		ID:   "ctx-1",
+		Type: "query_active_context",
+	})
+	if ctxResp.CurrentPath != repoDir || ctxResp.WorktreePath != wtA {
+		t.Fatalf("active_context = (currentPath=%q, worktreePath=%q), want (%q, %q)",
+			ctxResp.CurrentPath, ctxResp.WorktreePath, repoDir, wtA)
+	}
+
+	// 3. list_windows and read_window include worktreePath.
+	listed := callOrchestratorToolJSON(t, client, "list_windows", map[string]any{})
+	var foundInitial bool
+	for _, raw := range listed["windows"].([]any) {
+		entry := raw.(map[string]any)
+		if entry["id"] == initial.id {
+			foundInitial = true
+			if entry["worktreePath"] != wtA || entry["cwd"] != repoDir {
+				t.Fatalf("list_windows entry = %+v, want worktreePath=%q cwd=%q", entry, wtA, repoDir)
+			}
+		}
+	}
+	if !foundInitial {
+		t.Fatalf("initial window %q not found in list_windows", initial.id)
+	}
+	readOut := callOrchestratorToolJSON(t, client, "read_window", map[string]any{"window": "self"})
+	if readOut["window"].(map[string]any)["worktreePath"] != wtA {
+		t.Fatalf("read_window missing worktreePath: %+v", readOut["window"])
+	}
+
+	// 4. Target a sibling window explicitly with an absolute path.
+	setOther := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"window": other.id,
+		"path":   wtB,
+	})
+	if setOther["worktreePath"] != wtB {
+		t.Fatalf("set_worktree on sibling = %v, want %q", setOther["worktreePath"], wtB)
+	}
+	readWindowUpdated(other.id, wtB)
+
+	// 5. Restore and recovery snapshots preserve worktreePath.
+	server.mu.Lock()
+	restoredState := server.restoreWindowStateLocked(initial)
+	snaps := server.snapshotsLocked()
+	recov := windowRecovery{Windows: server.recoveryWindowsLocked()}
+	server.mu.Unlock()
+	if restoredState.WorktreePath != wtA {
+		t.Fatalf("restoreWindowStateLocked worktreePath = %q, want %q", restoredState.WorktreePath, wtA)
+	}
+	fromSnaps := restoreFromWindowSnapshots(snaps)
+	if len(fromSnaps.Windows) < 2 || fromSnaps.Windows[0].WorktreePath != wtA || fromSnaps.Windows[1].WorktreePath != wtB {
+		t.Fatalf("restoreFromWindowSnapshots did not preserve worktreePath: %+v", fromSnaps.Windows)
+	}
+	recovRestore := recov.restore()
+	if len(recovRestore.Windows) < 2 || recovRestore.Windows[0].WorktreePath != wtA || recovRestore.Windows[1].WorktreePath != wtB {
+		t.Fatalf("windowRecovery.restore did not preserve worktreePath: %+v", recovRestore.Windows)
+	}
+	opts := createWindowOptionsForRestore(restoredState, false)
+	if opts.worktreePath != wtA {
+		t.Fatalf("createWindowOptionsForRestore worktreePath = %q, want %q", opts.worktreePath, wtA)
+	}
+
+	// 6. Clear via clear: true.
+	cleared := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"clear": true,
+	})
+	if cleared["worktreePath"] != "" {
+		t.Fatalf("expected empty worktreePath after clear: true, got %+v", cleared)
+	}
+	readWindowUpdated(initial.id, "")
+
+	ctxAfterClear := sendControlRequestAndWait(t, sock, controlMessage{
+		ID:   "ctx-2",
+		Type: "query_active_context",
+	})
+	if ctxAfterClear.WorktreePath != "" || ctxAfterClear.CurrentPath != repoDir {
+		t.Fatalf("active_context after clear = (currentPath=%q, worktreePath=%q), want (%q, \"\")",
+			ctxAfterClear.CurrentPath, ctxAfterClear.WorktreePath, repoDir)
+	}
+
+	// 7. Clear sibling via path: "".
+	clearedSibling := callOrchestratorToolJSON(t, client, "set_worktree", map[string]any{
+		"window": other.id,
+		"path":   "",
+	})
+	if clearedSibling["worktreePath"] != "" {
+		t.Fatalf("expected empty worktreePath after path=\"\", got %+v", clearedSibling)
+	}
+	readWindowUpdated(other.id, "")
+
+	// 8. Validation errors.
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"missing_args", `{}`},
+		{"both_path_and_clear", fmt.Sprintf(`{"path":%q,"clear":true}`, wtA)},
+		{"nonexistent_dir", fmt.Sprintf(`{"path":%q}`, filepath.Join(baseDir, "does-not-exist"))},
+	} {
+		out := client.callTool(ctx, "set_worktree", json.RawMessage(tc.args))
+		if !out.IsError {
+			t.Fatalf("%s: expected error, got %s", tc.name, out.Text)
+		}
+	}
+}
+
+func TestOrchestratorMcpSetWorktreePersistsAcrossResumesAndSwitches(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	setTestHomeDir(t, t.TempDir())
+
+	baseDir := t.TempDir()
+	repoDir := filepath.Join(baseDir, "repo")
+	wtA := filepath.Join(baseDir, "wt-a")
+	wtB := filepath.Join(baseDir, "wt-b")
+	for _, dir := range []string{repoDir, wtA, wtB} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	server, sock := startOrchestratorTestServer(t, "orch-wt-resume")
+	if err := server.setOrchestratorMcpEnabled(true); err != nil {
+		t.Fatalf("enable orchestrator: %v", err)
+	}
+
+	// 1. Agent calls set_worktree BEFORE its terminal session ID binds.
+	win1, err := server.createWindow(createWindowOptions{
+		name:               "claude",
+		cwd:                repoDir,
+		args:               []string{"/bin/sh"},
+		agentTool:          "claude",
+		agentToolConfirmed: true,
+	})
+	if err != nil {
+		t.Fatalf("create win1: %v", err)
+	}
+	client1 := newOrchestratorClient(sock, "orch-wt-resume", win1.id, win1.envToken)
+	callOrchestratorToolJSON(t, client1, "set_worktree", map[string]any{"path": wtA})
+
+	// Simulate the agent binding session ID "sess-alpha" afterwards.
+	server.mu.Lock()
+	win1.agentSessionID = "sess-alpha"
+	win1.agentSessionIdentityExact = true
+	server.mu.Unlock()
+	server.syncWindowSessionWorktree(win1.id)
+
+	// 2. Resuming "sess-alpha" in a brand-new terminal window hydrates wtA immediately.
+	resumedTerm, err := server.createWindow(createWindowOptions{
+		name:                      "claude-resumed",
+		cwd:                       repoDir,
+		args:                      []string{"/bin/sh"},
+		agentTool:                 "claude",
+		agentToolConfirmed:        true,
+		agentSessionID:            "sess-alpha",
+		agentSessionIdentityExact: true,
+		activateOnlyIfNoActive:    true,
+	})
+	if err != nil {
+		t.Fatalf("create resumedTerm: %v", err)
+	}
+	server.mu.Lock()
+	gotTermWT := resumedTerm.worktreePath
+	server.mu.Unlock()
+	if gotTermWT != wtA {
+		t.Fatalf("resumed terminal worktreePath = %q, want %q", gotTermWT, wtA)
+	}
+
+	// 3. Resuming "sess-alpha" in a native ACP window hydrates wtA via setNativeAcpSessionID.
+	acpWin, err := server.createWindow(createWindowOptions{
+		name:                   "Claude chat",
+		cwd:                    repoDir,
+		args:                   []string{"/bin/sh"},
+		nativeAcpBridgeID:      "bridge-wt-1",
+		nativeAcpProviderID:    "claude-agent-acp",
+		activateOnlyIfNoActive: true,
+	})
+	if err != nil {
+		t.Fatalf("create acpWin: %v", err)
+	}
+	server.updateNativeAcpSessionID(acpWin.id, "bridge-wt-1", "sess-alpha")
+	server.mu.Lock()
+	gotAcpWT := acpWin.worktreePath
+	server.mu.Unlock()
+	if gotAcpWT != wtA {
+		t.Fatalf("resumed native ACP worktreePath = %q, want %q", gotAcpWT, wtA)
+	}
+
+	// 4. Switching the native ACP window to another session with no worktree clears
+	// the window's worktree without erasing sess-alpha's persisted record.
+	server.updateNativeAcpSessionID(acpWin.id, "bridge-wt-1", "sess-beta")
+	server.mu.Lock()
+	gotBetaWT := acpWin.worktreePath
+	server.mu.Unlock()
+	if gotBetaWT != "" {
+		t.Fatalf("switched native ACP worktreePath = %q, want empty", gotBetaWT)
+	}
+
+	// Setting wtB on sess-beta persists independently of sess-alpha.
+	acpClient := newOrchestratorClient(sock, "orch-wt-resume", acpWin.id, "")
+	acpClient.bridgeID = "bridge-wt-1"
+	callOrchestratorToolJSON(t, acpClient, "set_worktree", map[string]any{"path": wtB})
+
+	// Switching back to sess-alpha restores wtA; switching to sess-beta restores wtB.
+	server.updateNativeAcpSessionID(acpWin.id, "bridge-wt-1", "sess-alpha")
+	server.mu.Lock()
+	gotBackAlpha := acpWin.worktreePath
+	server.mu.Unlock()
+	if gotBackAlpha != wtA {
+		t.Fatalf("switched back to sess-alpha: worktreePath = %q, want %q", gotBackAlpha, wtA)
+	}
+	server.updateNativeAcpSessionID(acpWin.id, "bridge-wt-1", "sess-beta")
+	server.mu.Lock()
+	gotBackBeta := acpWin.worktreePath
+	server.mu.Unlock()
+	if gotBackBeta != wtB {
+		t.Fatalf("switched back to sess-beta: worktreePath = %q, want %q", gotBackBeta, wtB)
+	}
+
+	// 5. Clearing sess-beta via set_worktree(clear: true) prevents resurrection on next resume.
+	callOrchestratorToolJSON(t, acpClient, "set_worktree", map[string]any{"clear": true})
+	resumedBeta, err := server.createWindow(createWindowOptions{
+		name:                      "claude-beta",
+		cwd:                       repoDir,
+		args:                      []string{"/bin/sh"},
+		agentTool:                 "claude",
+		agentToolConfirmed:        true,
+		agentSessionID:            "sess-beta",
+		agentSessionIdentityExact: true,
+		activateOnlyIfNoActive:    true,
+	})
+	if err != nil {
+		t.Fatalf("create resumedBeta: %v", err)
+	}
+	server.mu.Lock()
+	gotResumedBeta := resumedBeta.worktreePath
+	server.mu.Unlock()
+	if gotResumedBeta != "" {
+		t.Fatalf("resumed cleared session worktreePath = %q, want empty", gotResumedBeta)
+	}
+}

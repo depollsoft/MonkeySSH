@@ -79,7 +79,7 @@ type muxProcess interface {
 }
 
 const (
-	monkeyMuxVersion                  = "0.1.361"
+	monkeyMuxVersion                  = "0.1.362"
 	defaultColumns                    = 80
 	defaultRows                       = 24
 	maxTitleBytes                     = 160
@@ -790,6 +790,10 @@ type controlMessage struct {
 	// (window-promote-demote-v1).
 	AgentTool      string `json:"agentTool,omitempty"`
 	AgentSessionID string `json:"agentSessionId,omitempty"`
+
+	// WorktreePath reports or clears the active git worktree path for a window
+	// via set_window_worktree.
+	WorktreePath string `json:"worktreePath,omitempty"`
 }
 
 type controlResponse struct {
@@ -809,6 +813,7 @@ type controlResponse struct {
 	WindowContent      *windowContentSnapshot `json:"windowContent,omitempty"`
 	CallerWindowID     string                 `json:"callerWindowId,omitempty"`
 	CurrentPath        string                 `json:"currentPath,omitempty"`
+	WorktreePath       string                 `json:"worktreePath,omitempty"`
 	CurrentCommand     string                 `json:"currentCommand,omitempty"`
 	Data               string                 `json:"data,omitempty"`
 	ExitCode           int                    `json:"exitCode,omitempty"`
@@ -842,6 +847,7 @@ type windowSnapshot struct {
 	Pinned                    bool   `json:"pinned,omitempty"`
 	CurrentCommand            string `json:"currentCommand,omitempty"`
 	CurrentPath               string `json:"currentPath,omitempty"`
+	WorktreePath              string `json:"worktreePath,omitempty"`
 	PanePid                   int    `json:"panePid,omitempty"`
 	Flags                     string `json:"flags,omitempty"`
 	BellSeq                   uint64 `json:"bellSeq,omitempty"`
@@ -929,6 +935,7 @@ type restoreWindowState struct {
 	Name                      string `json:"name,omitempty"`
 	Pinned                    bool   `json:"pinned,omitempty"`
 	Cwd                       string `json:"cwd,omitempty"`
+	WorktreePath              string `json:"worktreePath,omitempty"`
 	CurrentCommand            string `json:"currentCommand,omitempty"`
 	PanePid                   int    `json:"panePid,omitempty"`
 	PaneTitle                 string `json:"paneTitle,omitempty"`
@@ -1140,6 +1147,9 @@ type muxWindow struct {
 	pinned                    bool
 	name                      string
 	cwd                       string
+	worktreePath              string
+	worktreeSessionKey        sessionWorktreeKey
+	worktreeSessionPending    bool
 	command                   string
 	launchCommand             string
 	restoreCommand            string
@@ -1438,6 +1448,7 @@ type terminalOutputParserSnapshot struct {
 type windowBroadcastIdentity struct {
 	name                      string
 	cwd                       string
+	worktreePath              string
 	command                   string
 	paneTitle                 string
 	agentTool                 string
@@ -4113,6 +4124,7 @@ func restoreFromWindowSnapshots(windows []windowSnapshot) *serverRestore {
 			Name:                       window.Name,
 			Pinned:                     window.Pinned,
 			Cwd:                        window.CurrentPath,
+			WorktreePath:               window.WorktreePath,
 			CurrentCommand:             window.CurrentCommand,
 			PanePid:                    window.PanePid,
 			PaneTitle:                  window.PaneTitle,
@@ -5757,6 +5769,7 @@ func createWindowOptionsForRestore(
 			name:                       firstNonEmptyString(state.Name, state.PaneTitle, "Native agent"),
 			pinned:                     state.Pinned,
 			cwd:                        state.Cwd,
+			worktreePath:               state.WorktreePath,
 			args:                       args,
 			paneTitle:                  firstNonEmptyString(state.PaneTitle, state.Name),
 			agentTool:                  agentTool,
@@ -5883,6 +5896,7 @@ func createWindowOptionsForRestore(
 		name:                       firstNonEmptyString(state.Name, state.PaneTitle, state.CurrentCommand, "shell"),
 		pinned:                     state.Pinned,
 		cwd:                        state.Cwd,
+		worktreePath:               state.WorktreePath,
 		command:                    command,
 		env:                        env,
 		programResume:              resume,
@@ -5932,6 +5946,7 @@ type createWindowOptions struct {
 	name                       string
 	pinned                     bool
 	cwd                        string
+	worktreePath               string
 	command                    string
 	args                       []string
 	env                        []string
@@ -6181,6 +6196,17 @@ func (s *muxServer) createWindowWithStarter(
 		return nil, err
 	}
 
+	initialWorktreePath := options.worktreePath
+	var initialWorktreeKey sessionWorktreeKey
+	if options.nativeAcpBridgeID == "" {
+		if key, ok := makeSessionWorktreeKey(agentTool, options.agentSessionID); ok {
+			initialWorktreeKey = key
+			if initialWorktreePath == "" {
+				initialWorktreePath = hydrateSessionWorktree(key)
+			}
+		}
+	}
+
 	s.attachMu.Lock()
 	s.mu.Lock()
 	s.pendingWindowStartCount--
@@ -6232,6 +6258,8 @@ func (s *muxServer) createWindowWithStarter(
 		pinned:                     options.pinned,
 		name:                       name,
 		cwd:                        cwd,
+		worktreePath:               initialWorktreePath,
+		worktreeSessionKey:         initialWorktreeKey,
 		command:                    filepath.Base(cmd.Path),
 		launchCommand:              options.launchCommand,
 		restoreCommand:             options.restoreCommand,
@@ -9898,7 +9926,7 @@ func (s *muxServer) handleControl(conn net.Conn, reader *bufio.Reader) {
 		if request.Type == "create_window" || pendingWindowOps.Load() > 0 {
 			switch request.Type {
 			case "create_window", "select_window", "close_window", "kill_window",
-				"rename_window", "inject_input", "replay_active_window", "pin_window", "move_window":
+				"rename_window", "set_window_worktree", "inject_input", "replay_active_window", "pin_window", "move_window":
 				pendingWindowOps.Add(1)
 				select {
 				case windowOps <- request:
@@ -10065,6 +10093,29 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 			Status:  "ok",
 			Session: s.session,
 			Window:  ptrWindowSnapshot(window),
+		})
+	case "set_window_worktree":
+		id := request.WindowID
+		if id == "" && request.WindowIndex != nil {
+			id = s.windowIDForIndex(*request.WindowIndex)
+		}
+		if id == "" {
+			id = s.activeWindowID()
+		}
+		window, serverID, orderRevision, stateRevision, err := s.setWindowWorktree(id, request.WorktreePath)
+		if err != nil {
+			client.sendError(request, err)
+			return
+		}
+		client.send(controlResponse{
+			ID:            request.ID,
+			Type:          "window_worktree_updated",
+			Status:        "ok",
+			Session:       s.session,
+			ServerID:      serverID,
+			OrderRevision: orderRevision,
+			StateRevision: stateRevision,
+			Window:        ptrWindowSnapshot(window),
 		})
 	case "read_window":
 		respond := func() {
@@ -10286,6 +10337,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				return
 			}
 			currentPath := window.cwd
+			worktreePath := window.worktreePath
 			currentCommand := window.currentCommandLocked()
 			s.mu.Unlock()
 			client.send(controlResponse{
@@ -10294,6 +10346,7 @@ func (s *muxServer) handleControlRequest(client *controlClient, request controlM
 				Status:         "ok",
 				Session:        s.session,
 				CurrentPath:    currentPath,
+				WorktreePath:   worktreePath,
 				CurrentCommand: currentCommand,
 			})
 		}
@@ -10874,10 +10927,56 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 		s.mu.Unlock()
 		return
 	}
+	providerID := window.nativeAcpProviderID
+	pending := window.worktreeSessionPending
+	pendingPath := window.worktreePath
+	prevKey := window.worktreeSessionKey
+	s.mu.Unlock()
+
+	key, hasKey := makeSessionWorktreeKey(providerID, sessionID)
+	var hydrated string
+	if hasKey && pending {
+		_ = saveSessionWorktree(key, pendingPath)
+	} else if hasKey && prevKey != key {
+		hydrated = hydrateSessionWorktree(key)
+	}
+
+	var persistRestoredPath string
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	window = s.windowByIDLocked(windowID)
+	if window == nil || window.closed ||
+		window.nativeAcpBridgeID != bridgeID ||
+		window.nativeAcpSessionID == sessionID ||
+		(!overwrite && window.nativeAcpSessionID != "") {
+		s.mu.Unlock()
+		return
+	}
 	if window.nativeAcpSessionID != "" {
 		window.agentSessionTitle = ""
 	}
 	window.nativeAcpSessionID = sessionID
+	if hasKey {
+		if window.worktreeSessionPending {
+			window.worktreeSessionPending = false
+			window.worktreeSessionKey = key
+			if window.worktreePath != pendingPath {
+				persistRestoredPath = window.worktreePath
+			}
+		} else if window.worktreeSessionKey != key {
+			priorKey := window.worktreeSessionKey
+			window.worktreeSessionKey = key
+			nextPath := hydrated
+			if nextPath == "" && priorKey == (sessionWorktreeKey{}) && window.worktreePath != "" {
+				nextPath = window.worktreePath
+				persistRestoredPath = nextPath
+			}
+			window.worktreePath = nextPath
+		}
+	}
 	snapshot := s.snapshotLocked(window)
 	serverID := s.serverIDLocked()
 	orderRevision := s.orderRevisionLocked()
@@ -10892,6 +10991,10 @@ func (s *muxServer) setNativeAcpSessionID(windowID, bridgeID, sessionID string, 
 		Window:        &snapshot,
 	})
 	s.mu.Unlock()
+
+	if persistRestoredPath != "" && hasKey {
+		_ = saveSessionWorktree(key, persistRestoredPath)
+	}
 }
 
 // acpBridgeForChat sets up the bridge of a chat's agent before any client
@@ -11244,6 +11347,7 @@ func (s *muxServer) snapshotLocked(window *muxWindow) windowSnapshot {
 		Notifications:              copyPendingWindowOscNotifications(window.notificationOscs),
 		CurrentCommand:             window.currentCommandLocked(),
 		CurrentPath:                window.cwd,
+		WorktreePath:               window.worktreePath,
 		PanePid:                    window.metadataProcessIDLocked(),
 		Flags:                      flags,
 		BellSeq:                    window.bellSeq,
@@ -18906,6 +19010,7 @@ func (w *muxWindow) broadcastIdentityLocked() windowBroadcastIdentity {
 	identity := windowBroadcastIdentity{
 		name:                      w.name,
 		cwd:                       w.cwd,
+		worktreePath:              w.worktreePath,
 		command:                   w.currentCommandLocked(),
 		paneTitle:                 w.paneTitle,
 		agentTool:                 w.agentToolLocked(),
@@ -18968,6 +19073,7 @@ func (s *muxServer) refreshProcessMetadataWithForce(windowID string, force bool)
 		return
 	}
 	wasInitialRefresh := w.lastProcessMetadataRefresh.IsZero()
+	defer s.syncWindowSessionWorktree(windowID)
 	defer s.refreshAgentSessionBinding(windowID)
 	w.lastProcessMetadataRefresh = now
 	pgrp := w.foregroundProcessGroupLocked()
@@ -20857,6 +20963,9 @@ func (s *muxServer) refreshQuietAgentSessionTitles() bool {
 			Window:        &snapshot,
 		})
 		s.mu.Unlock()
+		if nativeSessionID != "" {
+			s.syncWindowSessionWorktree(window.id)
+		}
 	}
 	return true
 }

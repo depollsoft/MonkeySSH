@@ -153,10 +153,17 @@ func TestOrchestratorMcpServerProtocol(t *testing.T) {
 			t.Fatalf("tool %q missing object inputSchema", tool.Name)
 		}
 	}
-	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions"} {
+	for _, name := range []string{"list_workspaces", "create_workspace", "kill_workspace", "list_recent_sessions", "set_worktree"} {
 		if descriptions[name] == "" {
 			t.Errorf("missing tool %s", name)
 		}
+	}
+	if !strings.Contains(initResult.Instructions, "set_worktree") {
+		t.Errorf("expected instructions to mention set_worktree, got %q", initResult.Instructions)
+	}
+	setWorktreeProps := orchestratorToolProperties("set_worktree")
+	if setWorktreeProps["path"] == nil || setWorktreeProps["clear"] == nil || setWorktreeProps["window"] == nil {
+		t.Fatalf("unexpected set_worktree properties: %v", setWorktreeProps)
 	}
 	for source, guidance := range map[string]string{
 		"initialize":       initResult.Instructions,

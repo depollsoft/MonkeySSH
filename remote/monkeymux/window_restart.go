@@ -83,6 +83,7 @@ func (s *muxServer) restoreWindowStateLocked(window *muxWindow) restoreWindowSta
 		Name:                       window.name,
 		Pinned:                     window.pinned,
 		Cwd:                        window.cwd,
+		WorktreePath:               window.worktreePath,
 		CurrentCommand:             window.currentCommandLocked(),
 		LaunchCommand:              window.launchCommand,
 		RestoreCommand:             window.restoreCommand,

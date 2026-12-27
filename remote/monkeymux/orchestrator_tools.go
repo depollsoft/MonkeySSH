@@ -135,6 +135,8 @@ func (c *orchestratorClient) callTool(
 		return c.toolSelectWindow(ctx, rawArgs)
 	case "rename_window":
 		return c.toolRenameWindow(ctx, rawArgs)
+	case "set_worktree":
+		return c.toolSetWorktree(ctx, rawArgs)
 	case "close_window":
 		return c.toolCloseWindow(ctx, rawArgs)
 	case "read_window":
@@ -398,6 +400,7 @@ type orchestratorWindowInfo struct {
 	StatusMessage      string                  `json:"statusMessage,omitempty"`
 	Progress           *int                    `json:"progress,omitempty"`
 	Cwd                string                  `json:"cwd,omitempty"`
+	WorktreePath       string                  `json:"worktreePath,omitempty"`
 	CurrentCommand     string                  `json:"currentCommand,omitempty"`
 	PaneTitle          string                  `json:"paneTitle,omitempty"`
 	PanePid            int                     `json:"panePid,omitempty"`
@@ -556,6 +559,7 @@ func classifyOrchestratorWindowWithMeta(
 		IsSelf:             callerWindowID != "" && w.ID == callerWindowID,
 		Kind:               kind,
 		Cwd:                w.CurrentPath,
+		WorktreePath:       w.WorktreePath,
 		CurrentCommand:     w.CurrentCommand,
 		PaneTitle:          w.PaneTitle,
 		PanePid:            w.PanePid,
@@ -1980,6 +1984,65 @@ func (c *orchestratorClient) toolRenameWindow(ctx context.Context, rawArgs json.
 	return orchestratorJSONOutcome(map[string]any{
 		"workspace": resp.Session,
 		"window":    info,
+	})
+}
+
+func (c *orchestratorClient) toolSetWorktree(ctx context.Context, rawArgs json.RawMessage) orchestratorToolOutcome {
+	var args struct {
+		Workspace string  `json:"workspace"`
+		Window    string  `json:"window"`
+		Path      *string `json:"path"`
+		Clear     bool    `json:"clear"`
+	}
+	if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &args) != nil {
+		return orchestratorErrorOutcome("invalid arguments")
+	}
+	hasPath := args.Path != nil && strings.TrimSpace(*args.Path) != ""
+	if args.Clear && hasPath {
+		return orchestratorErrorOutcome("pass either `path` or `clear: true`, not both")
+	}
+	if !args.Clear && args.Path == nil {
+		return orchestratorErrorOutcome("`path` or `clear: true` is required")
+	}
+	_, windows, callerID, err := c.fetchWindows(ctx, args.Workspace)
+	if err != nil {
+		return orchestratorErrorOutcome("%v", err)
+	}
+	target := strings.TrimSpace(args.Window)
+	if target == "" && callerID != "" {
+		target = "self"
+	}
+	resolved, err := resolveWindowTarget(windows, callerID, target)
+	if err != nil {
+		return orchestratorErrorOutcome("%v", err)
+	}
+	worktreePath := ""
+	if !args.Clear && hasPath {
+		fallbackCwd := firstNonEmptyString(resolved.CurrentPath, c.callerFallbackCwd(ctx, args.Workspace))
+		worktreePath, err = resolveOrchestratorCwd(*args.Path, fallbackCwd)
+		if err != nil {
+			return orchestratorErrorOutcome("%v", err)
+		}
+	}
+	resp, err := c.controlRoundTrip(ctx, args.Workspace, controlMessage{
+		Type:         "set_window_worktree",
+		WindowID:     resolved.ID,
+		WorktreePath: worktreePath,
+	})
+	if err != nil {
+		return orchestratorErrorOutcome("failed to update window worktree: %v", err)
+	}
+	var info *orchestratorWindowInfo
+	reportedPath := worktreePath
+	if resp.Window != nil {
+		reportedPath = resp.Window.WorktreePath
+		classified := classifyOrchestratorWindowLive(ctx, *resp.Window, callerID, orchestratorNow())
+		info = &classified
+	}
+	return orchestratorJSONOutcome(map[string]any{
+		"workspace":    resp.Session,
+		"worktreePath": reportedPath,
+		"window":       info,
 	})
 }
 
