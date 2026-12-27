@@ -25,13 +25,16 @@ Uint8List derivePbkdf2Sha256({
   required int iterations,
   @visibleForTesting
   Pbkdf2NativeDerivation native = derivePbkdf2Sha256WithCommonCrypto,
-}) =>
-    native(password: password, salt: salt, iterations: iterations) ??
-    derivePbkdf2Sha256InDart(
-      password: password,
-      salt: salt,
-      iterations: iterations,
-    );
+}) {
+  // Reject invalid counts before crossing a native unsigned boundary.
+  RangeError.checkValueInInterval(iterations, 1, 1000000, 'iterations');
+  return native(password: password, salt: salt, iterations: iterations) ??
+      derivePbkdf2Sha256InDart(
+        password: password,
+        salt: salt,
+        iterations: iterations,
+      );
+}
 
 const _keyLength = 32;
 
@@ -43,7 +46,11 @@ Uint8List? derivePbkdf2Sha256WithCommonCrypto({
   required Uint8List salt,
   required int iterations,
 }) {
-  if (!Platform.isIOS && !Platform.isMacOS) return null;
+  if (iterations < 1 ||
+      iterations > 1000000 ||
+      (!Platform.isIOS && !Platform.isMacOS)) {
+    return null;
+  }
   final library = DynamicLibrary.process();
   const symbol = 'CCKeyDerivationPBKDF';
   if (!library.providesSymbol(symbol)) return null;
@@ -112,6 +119,7 @@ Uint8List derivePbkdf2Sha256InDart({
   required Uint8List salt,
   required int iterations,
 }) {
+  RangeError.checkValueInInterval(iterations, 1, 1000000, 'iterations');
   final hmacKey = Uint8List(_blockBytes)
     ..setAll(
       0,

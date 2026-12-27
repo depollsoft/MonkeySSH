@@ -10,8 +10,32 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:monkeyssh/data/security/pbkdf2_sha256.dart';
 
+/// The implementation the app used before, as the reference.
+Future<List<int>> _packageDerive(
+  List<int> password,
+  List<int> salt,
+  int iterations,
+) async {
+  final key = await Pbkdf2(
+    macAlgorithm: Hmac.sha256(),
+    iterations: iterations,
+    bits: 256,
+  ).deriveKey(secretKey: SecretKey(password), nonce: salt);
+  return key.extractBytes();
+}
+
 String _hex(List<int> bytes) =>
     bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+
+Uint8List _derive({
+  required List<int> password,
+  required List<int> salt,
+  required int iterations,
+}) => derivePbkdf2Sha256(
+  password: Uint8List.fromList(password),
+  salt: Uint8List.fromList(salt),
+  iterations: iterations,
+);
 
 /// Registers the PBKDF2 tests.
 void registerPbkdf2Sha256Tests() {
@@ -64,6 +88,92 @@ void registerPbkdf2Sha256Tests() {
       });
     }
 
+    test('matches OpenSSL for a password and a salt over one block', () {
+      final key = _derive(
+        password: utf8.encode('p' * 200),
+        salt: utf8.encode('s' * 100),
+        iterations: 4096,
+      );
+      expect(
+        _hex(key),
+        'fbaaf98e3918be440662ab1c20fc658b8b24b10453a8b13e4493f763f5fb72d4',
+      );
+    });
+
+    test('matches package:cryptography around every block boundary', () async {
+      final random = Random(20261225);
+      List<int> bytes(int length) =>
+          List.generate(length, (_) => random.nextInt(256));
+      const lengths = [0, 1, 4, 16, 51, 52, 55, 56, 63, 64, 65, 119, 128, 200];
+      for (final passwordLength in lengths) {
+        for (final saltLength in lengths) {
+          final password = bytes(passwordLength);
+          final salt = bytes(saltLength);
+          final iterations = 1 + random.nextInt(4);
+          expect(
+            _derive(password: password, salt: salt, iterations: iterations),
+            await _packageDerive(password, salt, iterations),
+            reason:
+                'password $passwordLength bytes, salt $saltLength bytes, '
+                '$iterations iterations',
+          );
+        }
+      }
+    });
+
+    test('matches package:cryptography for many PINs', () async {
+      final random = Random(7);
+      final pins = [
+        '',
+        '0',
+        '0000',
+        'пароль',
+        '1234५६',
+        '🔒🔑',
+        'é' * 32,
+        '7' * 64,
+        '7' * 65,
+        for (var i = 0; i < 300; i++)
+          random
+              .nextInt(10000)
+              .toString()
+              .padLeft(4, '0')
+              .substring(0, 1 + random.nextInt(4)),
+        for (var i = 0; i < 300; i++) '${random.nextInt(1 << 32)}',
+      ];
+      for (final pin in pins) {
+        final password = utf8.encode(pin);
+        final salt = List.generate(16, (_) => random.nextInt(256));
+        final iterations = 1 + random.nextInt(20);
+        expect(
+          _derive(password: password, salt: salt, iterations: iterations),
+          await _packageDerive(password, salt, iterations),
+          reason: '$pin, $salt, $iterations iterations',
+        );
+      }
+    });
+
+    test("matches package:cryptography at the app's work factor", () async {
+      final password = utf8.encode('123456');
+      final salt = List.generate(16, (i) => 255 - i);
+      expect(
+        _derive(password: password, salt: salt, iterations: 120000),
+        await _packageDerive(password, salt, 120000),
+      );
+    });
+
+    test('refuses counts outside the stored PIN record limits', () {
+      for (final iterations in [0, -1, 1000001]) {
+        expect(
+          () => _derive(
+            password: const [1],
+            salt: const [2],
+            iterations: iterations,
+          ),
+          throwsArgumentError,
+        );
+      }
+    });
     test('matches the package that made the stored PIN hashes', () async {
       final random = Random(7);
       Uint8List bytes(int length) =>
@@ -123,8 +233,8 @@ void registerPbkdf2Sha256Tests() {
       );
     });
 
-    test('returns no native key when CommonCrypto refuses the call', () {
-      // CommonCrypto rejects zero rounds.
+    test('invalid counts do not reach CommonCrypto', () {
+      // Do not pass invalid work factors through unsigned native types.
       expect(
         derivePbkdf2Sha256WithCommonCrypto(
           password: utf8.encode('password'),
