@@ -837,6 +837,23 @@ void registerPresentationScreensSftpBatchPoolTests() {
     });
   });
 
+  test('batch deadlines do not interrupt a slow editor save', () {
+    final host = InMemorySftpClient()..writeFile('/home/demo/note', [1]);
+    final sftp = DistantSftpClient(
+      host,
+      roundTrip: const Duration(seconds: 15),
+    );
+    final elapsed = _timeFor(() async {
+      await const RemoteFileService().replaceFileBytes(
+        sftp: sftp,
+        remotePath: '/home/demo/note',
+        bytes: Uint8List.fromList([2, 3]),
+      );
+    });
+    expect(elapsed, greaterThan(const Duration(seconds: 12)));
+    expect(host.files['/home/demo/note'], [2, 3]);
+  });
+
   group('uploadSftpFiles', () {
     AppPlatformFile local(String name, String content) =>
         AppPlatformFile(name: name, bytes: utf8.encode(content));

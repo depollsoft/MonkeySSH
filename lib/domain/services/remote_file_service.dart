@@ -134,7 +134,10 @@ Future<int?> _shareParentOwner(
   final parts = remotePath.substring(root.length).split('/');
   for (var i = 0; i < parts.length; i++) {
     checkCancelled?.call();
-    final attrs = await _statOrNull(sftp, directory).timeout(_uploadReplyLimit);
+    final lookup = _statOrNull(sftp, directory);
+    final attrs = await (checkCancelled == null
+        ? lookup
+        : lookup.timeout(_uploadReplyLimit));
     final mode = attrs?.mode;
     final uid = attrs?.userID;
     if (mode == null ||
@@ -1490,10 +1493,14 @@ class RemoteFileService {
         // change of owner clears setuid and setgid. A server that answers out
         // of order could then drop them, so those files go one at a time.
         final inTurn = (mode?.value ?? 0) & _setIdBits != 0;
+        // Editors and non-batch uploads share this path. Keep their
+        // existing save semantics when a slow host is still responding.
+        Future<void> closeOrSet(Future<void> reply) =>
+            replacing == null ? reply : reply.timeout(_uploadReplyLimit);
         final replies = _sendTogether([
-          () => temporaryFile.close().timeout(_uploadReplyLimit),
+          () => closeOrSet(temporaryFile.close()),
           for (final attrs in access)
-            () => sftp.setStat(temporaryPath, attrs).timeout(_uploadReplyLimit),
+            () => closeOrSet(sftp.setStat(temporaryPath, attrs)),
         ], inTurn: inTurn);
         // A failed close can mean a full disk, where writing in place would
         // destroy the original, so it counts before a refused owner or mode.
