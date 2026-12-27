@@ -7275,7 +7275,23 @@ class _BridgeAttachment {
   bool reconnectNow({bool resetAttempts = false}) =>
       _session.reconnectNow(resetAttempts: resetAttempts);
   Future<void> waitForReplay() => _session.waitForReplay();
-  Future<MonkeyMuxAcpBridgeMetadata> readStatus() => _session.readStatus();
+  Completer<void>? _readingStatus;
+
+  Future<MonkeyMuxAcpBridgeMetadata> readStatus({bool fresh = false}) async {
+    // The wire coalesces status requests. A snapshot requested before a
+    // new turn began may already say idle. Let that read settle before
+    // asking whether a newly observed prompt has finished.
+    final previous = _readingStatus;
+    if (fresh && previous != null) await previous.future;
+    final reading = _readingStatus = Completer<void>();
+    try {
+      return await _session.readStatus();
+    } finally {
+      if (identical(_readingStatus, reading)) _readingStatus = null;
+      reading.complete();
+    }
+  }
+
   AcpInputDelivery promptDelivery(String sessionId, {Object? requestId}) =>
       _session.promptDelivery(sessionId, requestId: requestId);
 
@@ -19104,7 +19120,7 @@ class _SessionController {
     final hold = _detachedTurnRefreshesSetup ? _holdSharing() : null;
     _turnEndHinted = false;
     try {
-      final status = await attachment.readStatus();
+      final status = await attachment.readStatus(fresh: true);
       if (_disposed || generation != _detachedTurnMonitorGeneration) return;
       // Another chat on this bridge may be busy; that is not this one's.
       if (status.hasTurnInFlightFor(_key.acpSessionId)) {

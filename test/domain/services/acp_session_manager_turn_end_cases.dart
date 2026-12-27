@@ -53,16 +53,22 @@ class _Connector extends FakeAcpBridgeConnector {
   _Connector({super.metadataBuilder, super.transportFactory});
 
   Completer<void>? answerGate;
+  bool shareStatus = false;
+  Future<MonkeyMuxAcpBridgeMetadata>? shared;
 
   @override
-  Future<MonkeyMuxAcpBridgeMetadata> bridgeStatus(
-    int hostId,
-    String bridgeId,
-  ) async {
-    final gate = answerGate;
-    final answer = await super.bridgeStatus(hostId, bridgeId);
-    await gate?.future;
-    return answer;
+  Future<MonkeyMuxAcpBridgeMetadata> bridgeStatus(int hostId, String bridgeId) {
+    Future<MonkeyMuxAcpBridgeMetadata> read() async {
+      final gate = answerGate;
+      final answer = await super.bridgeStatus(hostId, bridgeId);
+      await gate?.future;
+      return answer;
+    }
+
+    if (!shareStatus) return read();
+    return shared ??= read().whenComplete(() {
+      shared = null;
+    });
   }
 }
 
@@ -431,6 +437,41 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       });
     }
 
+    test(
+      'a new monitor cannot take a shared idle result from an old turn',
+      () async {
+        final key = await start();
+        await peerTurn(key, requestId: 'first');
+        connector.shareStatus = true;
+        final idle = connector.answerGate = Completer<void>();
+        turnsInFlight = 0;
+        wireOf(key).reply('first', _endTurn);
+        await _pump();
+        await peerTurn(key, requestId: 'second');
+        await peerTurn(key, requestId: 'steer');
+        final waiting = manager.prompt(key, const [
+          AcpTextContent('wait for second'),
+        ]);
+        wireOf(key).replyError('steer', -32603, 'declined');
+        await _pump();
+        connector.answerGate = null;
+        idle.complete();
+        await _pump();
+        expect(statusOf(key), AcpPromptStatus.streaming);
+        expect(promptIds, isEmpty);
+        expect(connector.statusCount, 1);
+        turnsInFlight = 0;
+        wireOf(key).reply('second', _endTurn);
+        for (var i = 0; i < 100 && promptIds.isEmpty; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 2));
+        }
+        expect(promptIds, hasLength(1));
+        wireOf(key).reply(promptIds.single, _endTurn);
+        await waiting;
+        await untilIdle(key);
+      },
+    );
+
     test('a check that fails after a newer turn began does not lose what was '
         'heard of that turn', () async {
       final key = await start();
@@ -442,11 +483,12 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       final newer = connector.answerGate = Completer<void>();
       // This check still finds a turn, and the end comes during it.
       wireOf(key).reply('two', _endTurn);
-      turnsInFlight = 0;
-      wireOf(key).reply('three', _endTurn);
-      expect(connector.statusCount, 1);
+      expect(connector.statusCount, 0);
       older.completeError(StateError('connection lost'));
       await _pump();
+      expect(connector.statusCount, 1);
+      turnsInFlight = 0;
+      wireOf(key).reply('three', _endTurn);
       connector.answerGate = null;
       newer.complete();
       await untilIdle(key);
@@ -524,8 +566,10 @@ void registerDomainServicesAcpSessionManagerTurnEndTests() {
       };
       await reattach(key);
       expect(hinted, 1);
-      await untilIdle(key);
+      final reads = connector.statusCount;
       gate.complete();
+      await untilIdle(key);
+      expect(connector.statusCount, greaterThan(reads));
     });
 
     test('an ACP v2 agent that reports idle while a reattach sets up ends the '
