@@ -8831,6 +8831,13 @@ LISTEN 0 4096 0.0.0.0:8000 0.0.0.0:*
             sessions.first.getOrCreateTerminal(),
             isNot(same(sessions.last.getOrCreateTerminal())),
           );
+          if (mode == null) {
+            // Detecting tmux started inside a plain shell must not change
+            // which project owns the live terminal.
+            sessions.last
+              ..remoteMuxBackend = RemoteMuxBackend.tmux
+              ..remoteMuxSessionName = 'manual';
+          }
           // Even with a sibling first in the pool, reopening api must select
           // the existing terminal. A borrowed result owns no extra channel.
           final reopened = await service.connectToHost(

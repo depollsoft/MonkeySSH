@@ -2322,11 +2322,13 @@ class _HostProjects extends ConsumerWidget {
       if (assignment == null) continue;
       final workspace = ref.watch(
         activeConnectionProvider(id).select(
-          (connection) =>
-              connection?.state == SshConnectionState.connected &&
-                  (connection?.remoteMuxBackend ?? assignment.backend) ==
-                      backend
-              ? connection?.remoteMuxSessionName ?? assignment.project.name
+          (connection) => connection?.state == SshConnectionState.connected
+              ? assignment.project.resumeName(
+                  hostBackend: backend,
+                  projectBackend: assignment.backend,
+                  attachedBackend: connection?.remoteMuxBackend,
+                  workspace: connection?.remoteMuxSessionName,
+                )
               : null,
         ),
       );

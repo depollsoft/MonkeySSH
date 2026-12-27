@@ -2209,6 +2209,65 @@ void main() {
   );
 
   testWidgets(
+    'Continue assigns a secondary project to a legacy host-only restore',
+    (tester) async {
+      const project = HostProject(name: _workspace, directory: '/src/api');
+      final saved = testHost(
+        tmuxSessionName: 'main',
+        remoteMuxBackend: 'monkey_mux',
+      ).copyWith(projectDirectories: Value(encodeHostProjects([project])));
+      when(() => hosts.getById(saved.id)).thenAnswer((_) async => saved);
+      final original =
+          _Terminal(
+              saved,
+              8,
+              project: project,
+              projectBackend: saved.projectBackend,
+            )
+            ..remoteMuxBackend = saved.projectBackend
+            ..remoteMuxSessionName = project.name
+            ..activeMuxWindowSessionName = project.name
+            ..activeMuxWindowId = '@2';
+      container
+          .read(lastSessionProvider.notifier)
+          .remember(saved, original, serverId: 'daemon');
+      await tester.pump();
+      final mux = MockMonkeyMuxService();
+      final installer = _Installer();
+      final restored = _Terminal(saved, 21, cold: true, isAutoRestored: true);
+      stubColdAttach(mux, installer, restored);
+      stubMux(mux, restored, const [
+        TmuxWindow(index: 1, id: '@2', name: '', isActive: true),
+      ]);
+      container = makeContainer(
+        savedHost: saved,
+        mux: mux,
+        installer: installer,
+        initialSessions: [restored],
+      );
+      await pumpHome(tester);
+      final identities = <String?>[];
+      sessions.addLifecycleListener((event) {
+        if (event is ActiveSessionConnectedEvent) {
+          identities.add(event.projectIdentity);
+        }
+      });
+      await tester.tap(find.text(_title));
+      await tester.pumpAndSettle();
+      expect(find.byType(TerminalScreen), findsOneWidget);
+      expect(sessions.attempts, 0);
+      expect(sessions.ordinaryConnects, 0);
+      expect(restored.remoteMuxSessionName, project.name);
+      expect(restored.project, project);
+      expect(restored.projectBackend, saved.projectBackend);
+      expect(identities, [
+        projectRestoreIdentity(project, saved.projectBackend),
+      ]);
+      expect(restored.clipboardAccessSuspended, isFalse);
+    },
+  );
+
+  testWidgets(
     'cold start does not adopt an unattached non-auto-restored connection',
     (tester) async {
       rememberWindow();

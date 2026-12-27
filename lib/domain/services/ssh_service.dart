@@ -1980,9 +1980,13 @@ class SshService {
         if (session.isUnclaimedRestore) sibling = session;
         continue;
       }
-      if ((session.remoteMuxBackend ?? session.projectBackend) ==
-              host.projectBackend &&
-          (session.remoteMuxSessionName ?? assigned.name) == project.name &&
+      final name = assigned.resumeName(
+        hostBackend: host.projectBackend,
+        projectBackend: session.projectBackend,
+        attachedBackend: session.remoteMuxBackend,
+        workspace: session.remoteMuxSessionName,
+      );
+      if (name == project.name &&
           (host.projectBackend != null ||
               assigned.directory == project.directory)) {
         return (session: session, resume: true);
@@ -2212,13 +2216,12 @@ class SshService {
       String? darkTheme(HostProject? entry) => useHostThemeOverrides
           ? entry?.themes.dark ?? host.terminalThemeDarkId
           : null;
-      if (existing != null && existing.isUnclaimedRestore) {
-        existing
-          ..terminalThemeLightId = lightTheme(project)
-          ..terminalThemeDarkId = darkTheme(project)
-          .._project = project
-          .._projectBackend = host.projectBackend
-          .._notifyMetadataChanged();
+      if (existing != null && existing.isUnclaimedRestore && project != null) {
+        existing._assignRestoredProject(
+          host,
+          project,
+          useHostThemeOverrides: useHostThemeOverrides,
+        );
         return SshConnectionResult(
           success: true,
           connectionId: existing.connectionId,
@@ -2228,10 +2231,8 @@ class SshService {
           releaseSession: () => disconnect(existing.connectionId),
         );
       }
-      final pool =
-          project != null ||
-          (cancellationToken?.isAutoRestore == true &&
-              host.projects.isNotEmpty);
+      // A project can be added after an unassigned recovery login opens.
+      final pool = project != null || cancellationToken?.isAutoRestore == true;
       final shared = existing?._projectTransport;
       final result =
           shared?.result ??
@@ -4760,6 +4761,23 @@ class SshSession {
   /// Null for a plain login shell.
   RemoteMuxBackend? get projectBackend => _projectBackend;
   RemoteMuxBackend? _projectBackend;
+
+  void _assignRestoredProject(
+    Host host,
+    HostProject entry, {
+    required bool useHostThemeOverrides,
+  }) {
+    assert(isUnclaimedRestore);
+    _project = entry;
+    _projectBackend = host.projectBackend;
+    terminalThemeLightId = useHostThemeOverrides
+        ? entry.themes.light ?? host.terminalThemeLightId
+        : null;
+    terminalThemeDarkId = useHostThemeOverrides
+        ? entry.themes.dark ?? host.terminalThemeDarkId
+        : null;
+    _notifyMetadataChanged();
+  }
 
   /// A recovery login can be claimed only before anything has attached.
   bool get isUnclaimedRestore => project == null && isUnopenedRestore;
@@ -9247,8 +9265,38 @@ class ActiveSessionsNotifier extends Notifier<Map<int, SshConnectionState>> {
     return const SshConnectionResult.userCancelled();
   }
 
+  /// Assign a host-only restore after Continue verifies the bookmarked
+  /// workspace. Publish the assignment to Connections and the next snapshot.
+  bool claimRestoredProject(
+    SshSession session,
+    Host host,
+    HostProject project, {
+    required bool useHostThemeOverrides,
+  }) {
+    final id = session.connectionId;
+    if (!identical(getSession(id), session) ||
+        state[id] != SshConnectionState.connected ||
+        session.hostId != host.id ||
+        session.isClosing ||
+        !session.isUnclaimedRestore ||
+        !host.projects.contains(project) ||
+        (session.connectedHostIdentity != null &&
+            session.connectedHostIdentity !=
+                computeOpenHostRestoreIdentity(host))) {
+      return false;
+    }
+    session._assignRestoredProject(
+      host,
+      project,
+      useHostThemeOverrides: useHostThemeOverrides,
+    );
+    state = {...state};
+    _publishConnected(host.id, id);
+    return true;
+  }
+
   void _publishConnected(int hostId, int id) {
-    final session = _sshService.getSession(id);
+    final session = getSession(id);
     final project = session?.project;
     _emitLifecycleEvent(
       ActiveSessionConnectedEvent(

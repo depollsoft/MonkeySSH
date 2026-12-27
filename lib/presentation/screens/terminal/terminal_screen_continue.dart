@@ -449,17 +449,34 @@ extension _TerminalContinuation on _TerminalScreenState {
       }
       final saved = await ref.read(hostRepositoryProvider).getById(host.id);
       if (!_continuationCurrent ||
+          saved == null ||
           !target.matchesHost(saved) ||
           ref.read(lastSessionProvider) != target ||
           sessions.getState(session.connectionId) !=
               SshConnectionState.connected ||
           !identical(session, sessions.getSession(session.connectionId)) ||
           session.isClosing ||
-          (adopted && !target.canAdoptRestoredConnection(host, session)) ||
+          (adopted && !target.canAdoptRestoredConnection(saved, session)) ||
           (created == null &&
               !adopted &&
               !target.matchesConnection(host, session))) {
         return;
+      }
+      if (adopted && session.isUnclaimedRestore) {
+        final project = target.projectFor(saved);
+        if (project == null && target.projectFor(host) != null) return;
+        if (project != null &&
+            !sessions.claimRestoredProject(
+              session,
+              saved,
+              project,
+              useHostThemeOverrides: ref
+                  .read(monetizationServiceProvider)
+                  .currentState
+                  .allowsFeature(MonetizationFeature.hostSpecificThemes),
+            )) {
+          return;
+        }
       }
       _connectionId = session.connectionId;
       final reusedTerminal = session.terminal != null;

@@ -34,6 +34,22 @@ final class HostProject {
   /// Per-appearance terminal theme overrides.
   final ProjectThemes themes;
 
+  /// Plain shells keep their assigned project even if the user starts tmux
+  /// inside them. Mux projects follow the workspace actually attached.
+  String? resumeName({
+    required RemoteMuxBackend? hostBackend,
+    required RemoteMuxBackend? projectBackend,
+    required RemoteMuxBackend? attachedBackend,
+    required String? workspace,
+  }) {
+    if (hostBackend != projectBackend) return null;
+    if (projectBackend == null) return name;
+    if (attachedBackend != null && attachedBackend != projectBackend) {
+      return null;
+    }
+    return workspace ?? name;
+  }
+
   @override
   bool operator ==(Object other) =>
       other is HostProject &&

@@ -602,6 +602,51 @@ void main() {
     },
   );
 
+  testWidgets('a plain project stays resumable after starting tmux manually', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    final host = _buildHost(id: 1, label: 'Studio', sortOrder: 0).copyWith(
+      projectDirectories: const Value(
+        '[{"name":"api","directory":"/src/api"}]',
+      ),
+    );
+    final connection = _buildActiveConnection(
+      connectionId: 1,
+      hostId: host.id,
+      remoteMuxBackend: RemoteMuxBackend.tmux,
+      remoteMuxSessionName: 'manual',
+    );
+    final sessions = _MutableActiveSessionsNotifier(
+      initialConnections: [connection],
+      initialSessions: [
+        SshSession(
+            connectionId: 1,
+            hostId: host.id,
+            client: MockSshClient(),
+            config: connection.config,
+            project: host.projects.single,
+          )
+          ..remoteMuxBackend = RemoteMuxBackend.tmux
+          ..remoteMuxSessionName = 'manual',
+      ],
+    );
+    await tester.pumpWidget(
+      buildMobileHomeScreen(
+        db: db,
+        overrides: [
+          activeSessionsProvider.overrideWith(() => sessions),
+          allHostsProvider.overrideWith((ref) => Stream.value([host])),
+        ],
+        child: const MaterialApp(home: Scaffold(body: HostsPanel())),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Resume'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'Connections groups a restored login as soon as a project claims its ID',
     (tester) async {
